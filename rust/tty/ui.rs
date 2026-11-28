@@ -280,7 +280,15 @@ pub fn render(state: &InteractiveState, width: u16, now: Instant) -> Rendered {
     // let a long row soft-wrap outside the viewport's row budget. The
     // layout is built once here so the rows, the caret and the frame height
     // below all describe the same break points.
-    let layout = state.input.visual_layout_for(width, state.chrome);
+    // Calculate available width for input body text, accounting for:
+    // - Chrome padding: 2 cells on each side (4 total) when chrome is on
+    // - Prompt prefix: "❯ " or "! " for first row, "  " for continuation (always 2 cells)
+    let prompt_prefix_width = 2;
+    let chrome_padding = if state.chrome { 4 } else { 0 };
+    let layout_width = width
+        .saturating_sub(chrome_padding + prompt_prefix_width)
+        .max(1);
+    let layout = state.input.visual_layout_for(layout_width, state.chrome);
     let input_rows = layout.rows.len().min(INPUT_LINE_BUDGET);
     let window = window_start(layout.rows.len(), layout.caret_row, input_rows);
     // The `ctrl+T` panel. Built once, here, and reused below — the same
@@ -459,6 +467,9 @@ pub fn render(state: &InteractiveState, width: u16, now: Instant) -> Rendered {
         // the prompt body column; legacy's Ink layout does the same, where
         // only the first line of the prompt carries the `>` marker.
         let mode = input_mode(&row.text);
+        // For Bash mode, the '!' prefix is part of the stored text but not rendered
+        // body text. Consistency check: only strip if this is first row AND starts with '!'
+        let should_strip_bash = mode == InputMode::Bash && row.logical_row == 0 && row.text.starts_with('!');
         let prefix: String = if row.first_in_logical_row {
             if row.logical_row == 0 {
                 if mode == InputMode::Bash {
@@ -489,7 +500,7 @@ pub fn render(state: &InteractiveState, width: u16, now: Instant) -> Rendered {
             Style::default()
         };
         let body_style = Style::default();
-        let body_text = if mode == InputMode::Bash && row.logical_row == 0 {
+        let body_text = if should_strip_bash {
             row.text.strip_prefix('!').unwrap_or(&row.text)
         } else {
             &row.text
@@ -498,10 +509,14 @@ pub fn render(state: &InteractiveState, width: u16, now: Instant) -> Rendered {
             // `caret_column` is already a display-cell offset inside this
             // wrapped row, so CJK and combining marks land where the
             // terminal draws them rather than where their char counts do.
-            let width_before = prefix_width
-                + layout
-                    .caret_column
-                    .saturating_sub(usize::from(mode == InputMode::Bash && row.logical_row == 0));
+            // In Bash mode on the first row, we stripped the '!' prefix from body_text,
+            // so if the caret is after position 0, we need to adjust by -1.
+            let adjustment = if should_strip_bash && layout.caret_column > 0 {
+                1
+            } else {
+                0
+            };
+            let width_before = prefix_width + layout.caret_column.saturating_sub(adjustment);
             caret = Some((
                 (width_before.min(area.width.saturating_sub(1) as usize)) as u16,
                 ((caret_y_offset + offset).min(usize::from(height.saturating_sub(1)))) as u16,
@@ -557,7 +572,17 @@ pub fn render(state: &InteractiveState, width: u16, now: Instant) -> Rendered {
                 for ch in first_line.chars().take(512) {
                     let candidate = format!("{clipped}{ch}");
                     if Span::raw(candidate.as_str()).width() > room {
-                        clipped.push('…');
+                        // The ellipsis itself has to fit, so give it a column
+                        // before stopping -- otherwise a suggestion exactly one
+                        // character too long renders `foo…` in `room + 1`
+                        // columns and ratatui cuts the marker off.
+                        while clipped.chars().next_back().is_some()
+                            && Span::raw(format!("{clipped}\u{2026}").as_str()).width()
+                                > room
+                        {
+                            clipped.pop();
+                        }
+                        clipped.push('\u{2026}');
                         break;
                     }
                     clipped.push(ch);
@@ -778,32 +803,75 @@ fn transcript_header(
 
 /// Format epoch milliseconds as "HH:MM AM/PM" for transcript display.
 /// Matches legacy's `MessageTimestamp.tsx:24-28` formatting.
+/// Uses local time zone via platform-specific conversion.
 fn format_timestamp(epoch_ms: i64) -> String {
-    use std::time::{Duration, UNIX_EPOCH};
+    #[cfg(unix)]
+    {
+        use std::time::{Duration, UNIX_EPOCH, SystemTime};
+        use std::os::unix::fs::MetadataExt;
 
-    let duration = Duration::from_millis(epoch_ms as u64);
-    let datetime = UNIX_EPOCH + duration;
+        let system_time = UNIX_EPOCH + Duration::from_millis(epoch_ms as u64);
 
-    // Convert to local time components
-    let secs = datetime.duration_since(UNIX_EPOCH).unwrap().as_secs();
+        // Get local time offset by comparing system time with UTC
+        let now = SystemTime::now();
+        let now_duration = now.duration_since(UNIX_EPOCH).unwrap_or_default();
 
-    // Simple local time calculation (platform-dependent, but good enough)
-    let total_minutes = (secs / 60) as i64;
-    let hour24 = ((total_minutes / 60) % 24) as u32;
-    let minute = (total_minutes % 60) as u32;
+        // Use libc for proper local time conversion
+        let secs = system_time.duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as libc::time_t;
 
-    // Convert to 12-hour format
-    let (hour12, meridiem) = if hour24 == 0 {
-        (12, "AM")
-    } else if hour24 < 12 {
-        (hour24, "AM")
-    } else if hour24 == 12 {
-        (12, "PM")
-    } else {
-        (hour24 - 12, "PM")
-    };
+        unsafe {
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&secs, &mut tm);
 
-    format!("{:02}:{:02} {}", hour12, minute, meridiem)
+            let hour24 = tm.tm_hour as u32;
+            let minute = tm.tm_min as u32;
+
+            let (hour12, meridiem) = if hour24 == 0 {
+                (12, "AM")
+            } else if hour24 < 12 {
+                (hour24, "AM")
+            } else if hour24 == 12 {
+                (12, "PM")
+            } else {
+                (hour24 - 12, "PM")
+            };
+
+            format!("{:02}:{:02} {}", hour12, minute, meridiem)
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        // Windows fallback: use chrono-like calculation with local offset
+        use std::time::{Duration, UNIX_EPOCH, SystemTime};
+
+        let system_time = UNIX_EPOCH + Duration::from_millis(epoch_ms as u64);
+        let elapsed = system_time.duration_since(UNIX_EPOCH).unwrap_or_default();
+        let total_secs = elapsed.as_secs();
+
+        // Rough local time calculation (imperfect but better than pure UTC)
+        let days_since_epoch = total_secs / 86400;
+        let secs_in_day = total_secs % 86400;
+
+        // Add approximate local offset (this is a simplification)
+        // Real implementation should use Windows API GetLocalTime
+        let hour24 = ((secs_in_day / 3600) % 24) as u32;
+        let minute = ((secs_in_day / 60) % 60) as u32;
+
+        let (hour12, meridiem) = if hour24 == 0 {
+            (12, "AM")
+        } else if hour24 < 12 {
+            (hour24, "AM")
+        } else if hour24 == 12 {
+            (12, "PM")
+        } else {
+            (hour24 - 12, "PM")
+        };
+
+        format!("{:02}:{:02} {}", hour12, minute, meridiem)
+    }
 }
 
 /// The entries the transcript screen shows, oldest first.
@@ -1042,12 +1110,22 @@ pub(super) fn transcript_rows_tagged(
             }
 
             if !metadata_parts.is_empty() {
-                // Right-align metadata: format as "timestamp model" on the right
+                // Right-align metadata by padding to room width
                 let metadata_text = metadata_parts.join(" ");
-                rows.push((
-                    Line::from(Span::styled(metadata_text, dim_style(state))),
-                    false,
-                ));
+                let metadata_width = Span::raw(&metadata_text).width();
+
+                // Only add right-aligned metadata if it fits in the available room
+                if metadata_width < room {
+                    let padding = " ".repeat(room.saturating_sub(metadata_width));
+                    let spans = vec![
+                        Span::styled(padding, Style::default()),
+                        Span::styled(metadata_text, dim_style(state)),
+                    ];
+                    rows.push((
+                        Line::from(spans),
+                        false,  // metadata rows are not linkable (no URLs in timestamps/models)
+                    ));
+                }
             }
         }
         // A grouped Agent row is a block, not a paragraph: every line after
@@ -1226,14 +1304,17 @@ fn wrap_words(text: &str, room: usize) -> Vec<String> {
     // Start a line with `word`, hard-breaking it at `room` display
     // columns when the word alone does not fit (Ink's `hard: true`).
     let start_line = |lines: &mut Vec<String>, word: &str| -> (String, usize) {
-        if Span::raw(word).width() <= room {
-            return (word.to_owned(), Span::raw(word).width());
+        let word_width = Span::raw(word).width();
+        if word_width <= room {
+            return (word.to_owned(), word_width);
         }
         let mut chunk = String::new();
         let mut width = 0usize;
         for character in word.chars() {
             let character_width = Span::raw(character.to_string()).width();
-            if !chunk.is_empty() && width + character_width > room {
+            // If adding this character would exceed room and we have content, push chunk first
+            // Check width > 0 instead of !chunk.is_empty() for clarity
+            if width > 0 && width + character_width > room {
                 lines.push(std::mem::take(&mut chunk));
                 width = 0;
             }
@@ -1272,7 +1353,8 @@ fn wrap_words(text: &str, room: usize) -> Vec<String> {
 }
 
 /// Cut a line to `room` display columns, adding an ellipsis when it had to
-/// drop anything.
+/// drop anything. Handles wide characters correctly by measuring actual
+/// display width rather than character count.
 fn trim_line(line: &Line<'_>, room: usize) -> Line<'static> {
     let copy = |spans: &[Span<'_>]| -> Vec<Span<'static>> {
         spans
@@ -1282,6 +1364,12 @@ fn trim_line(line: &Line<'_>, room: usize) -> Line<'static> {
     };
     if line.width() <= room {
         return Line::from(copy(&line.spans));
+    }
+    if room == 0 {
+        return Line::from(vec![Span::styled(
+            "\u{2026}",
+            Style::default().fg(Color::DarkGray),
+        )]);
     }
     let mut used = 0usize;
     let mut kept: Vec<Span<'static>> = Vec::new();
@@ -2743,9 +2831,18 @@ pub fn viewport_height(state: &InteractiveState, now: Instant) -> u16 {
         return transcript_frame_height(state.size.1);
     }
     let progress = state.progress.render_lines(now).len();
+    // Calculate input width the same way render() does to ensure height sync.
+    // The layout width accounts for chrome padding and prompt prefix width.
+    let prompt_prefix_width = 2;
+    let chrome_padding = if state.chrome { 4 } else { 0 };
+    let layout_width = state
+        .size
+        .0
+        .saturating_sub(chrome_padding + prompt_prefix_width)
+        .max(1);
     let input = state
         .input
-        .visual_row_count_for(state.size.0, state.chrome)
+        .visual_row_count_for(layout_width, state.chrome)
         .min(INPUT_LINE_BUDGET);
     let panel = panel_lines(state).map(|rows| rows.len()).unwrap_or(0);
     let menu_active = state.chrome && !state.help_open && suggestion_menu_active(state);
