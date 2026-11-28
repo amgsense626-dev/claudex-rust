@@ -183,7 +183,7 @@ pub fn helper_execution_decision(
 
 /// The answer to [`helper_execution_decision`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ApiKeyHelperExecution {
+pub(crate) struct ApiKeyHelperExecution {
     /// Where the effective `apiKeyHelper` came from, for the caller's labels.
     pub provenance: ApiKeyHelperProvenance,
     /// Whether the helper may be executed at this position. `false` is

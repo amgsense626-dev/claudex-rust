@@ -3680,7 +3680,7 @@ fn native_declares_helper(
 /// repeating the same command counts as project-sourced too; ported verbatim,
 /// warts included, because a gate that "fixed" this would be looser than the
 /// thing it guards.
-pub fn api_key_helper_from_project_or_local_settings(
+pub(crate) fn api_key_helper_from_project_or_local_settings(
     paths: &crate::config::SettingsPaths,
     enabled: &[crate::config::SettingSource],
     policy: &crate::config::PolicySources,

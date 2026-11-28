@@ -3248,7 +3248,7 @@ pub const TASKLIST_WINDOWS_DETECT_COMMAND: &str = "tasklist | findstr /I \"Code.
 
 /// `detectRunningIDEsImpl()` — the Windows process scan, mapping output
 /// through the Windows keyword table in `Object.entries` order.
-pub fn detect_running_ides_impl(shell: &dyn ShellRunner) -> Vec<IdeType> {
+pub(crate) fn detect_running_ides_impl(shell: &dyn ShellRunner) -> Vec<IdeType> {
     let mut running_ides: Vec<IdeType> = Vec::new();
     let result = shell.shell(TASKLIST_WINDOWS_DETECT_COMMAND);
     let normalized_stdout = result.stdout.to_lowercase();

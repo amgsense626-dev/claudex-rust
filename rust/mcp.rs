@@ -7760,7 +7760,7 @@ impl McpServerEntry {
 /// `getMcpHeadersFromHelper`: the payload must be a JSON object whose every
 /// value is a string. Anything else is `None`, which the caller treats as
 /// "no dynamic headers" rather than a fatal error.
-pub fn parse_headers_helper_output(stdout: &str) -> Option<BTreeMap<String, String>> {
+pub(crate) fn parse_headers_helper_output(stdout: &str) -> Option<BTreeMap<String, String>> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return None;
