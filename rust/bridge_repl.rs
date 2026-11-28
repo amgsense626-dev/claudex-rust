@@ -2453,14 +2453,22 @@ impl ReplBridgeTransport for WsPostTransport {
             let mut socket = match result {
                 Ok((socket, _response)) => socket,
                 Err(_) => {
-                    if let Some(callback) = on_close.lock().unwrap().as_mut() {
+                    if let Some(callback) = on_close
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .as_mut()
+                    {
                         callback(None);
                     }
                     return;
                 }
             };
             connected_flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(callback) = on_connect.lock().unwrap().as_mut() {
+            if let Some(callback) = on_connect
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_mut()
+            {
                 callback();
             }
             // Blocking reads: the loop ends on server close. `close()` does
@@ -2474,7 +2482,11 @@ impl ReplBridgeTransport for WsPostTransport {
                 }
                 match socket.read() {
                     Ok(WsMessage::Text(text)) => {
-                        if let Some(callback) = on_data.lock().unwrap().as_mut() {
+                        if let Some(callback) = on_data
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .as_mut()
+                        {
                             callback(text.to_string());
                         }
                         if close_flag.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2494,7 +2506,11 @@ impl ReplBridgeTransport for WsPostTransport {
                 }
             }
             let _ = socket.close(None);
-            if let Some(callback) = on_close.lock().unwrap().as_mut() {
+            if let Some(callback) = on_close
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .as_mut()
+            {
                 callback(close_code);
             }
         }));

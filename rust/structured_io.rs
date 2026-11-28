@@ -2383,7 +2383,7 @@ impl<T: RemoteTransport> RemoteRouteTransport<T> {
 
 impl<T: RemoteTransport> IoTransport for RemoteRouteTransport<T> {
     fn read_line(&mut self) -> io::Result<Option<String>> {
-        if self.input.lock().unwrap().closed {
+        if self.input.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).closed {
             return Ok(None);
         }
         self.transport.read_line()
@@ -2395,9 +2395,13 @@ impl<T: RemoteTransport> IoTransport for RemoteRouteTransport<T> {
             // this module just serialized is semantically identical.
             let message: Value = serde_json::from_str(line)
                 .map_err(|error| io::Error::other(format!("remote write is not JSON: {error}")))?;
-            return ccr
+            let guard = ccr
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .unwrap_or_else(|poisoned| {
+                    // Mutex poisoned: recover last-known state to avoid cascade failure
+                    poisoned.into_inner()
+                });
+            return guard
                 .write_event(&message)
                 .map_err(io::Error::other);
         }
@@ -2493,14 +2497,20 @@ impl<T: RemoteTransport> RemoteIo<T> {
             let stdout = Arc::clone(&stdout);
             transport.set_on_data(Box::new(move |data: &str| {
                 if is_bridge && is_debug {
-                    let mut stdout = stdout.lock().unwrap();
+                    let mut stdout = stdout
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if data.ends_with('\n') {
                         stdout.push(data.to_string());
                     } else {
                         stdout.push(format!("{data}\n"));
                     }
                 }
-                inbound.lock().unwrap().queue.push_back(data.to_string());
+                inbound
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .queue
+                    .push_back(data.to_string());
             }));
         }
 
@@ -2510,7 +2520,10 @@ impl<T: RemoteTransport> RemoteIo<T> {
         {
             let inbound = Arc::clone(&inbound);
             transport.set_on_close(Box::new(move || {
-                inbound.lock().unwrap().closed = true;
+                inbound
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .closed = true;
             }));
         }
 
@@ -2598,7 +2611,7 @@ impl<T: RemoteTransport> RemoteIo<T> {
                 if is_control_request || is_debug {
                     stdout
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .push(format!("{}\n", ndjson_safe_stringify(message)));
                 }
             });

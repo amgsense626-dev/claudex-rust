@@ -554,7 +554,10 @@ pub fn upload_session_files(
                     }
                     let spec = &files[index];
                     let result = upload_file(&spec.path, &spec.relative_path, config);
-                    results.lock().unwrap()[index] = Some(result);
+                    results
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())[index] =
+                        Some(result);
                 }
             });
         }
@@ -798,7 +801,10 @@ pub fn download_session_files_with_base(
                         break;
                     }
                     let result = download_and_save_file_with_base(&files[index], config, base_path);
-                    results.lock().unwrap()[index] = Some(result);
+                    results
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())[index] =
+                        Some(result);
                 }
             });
         }
