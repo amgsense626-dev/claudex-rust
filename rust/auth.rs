@@ -3800,7 +3800,7 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
         // (`auth.ts:563`, which captures both streams) can never produce.
         // Caught only by spawning a real child: the recording fakes for this
         // trait return `ApiKeyHelperRun` directly and cannot see the spawn setup.
-        let mut child = std::process::Command::new("cmd")
+        let child = std::process::Command::new("cmd")
             .args(["/C", command])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -3840,7 +3840,7 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
             .expect("apiKeyHelper child lock poisoned")
             .stdout
             .take();
-        let mut stderr_pipe = child
+        let stderr_pipe = child
             .lock()
             .expect("apiKeyHelper child lock poisoned")
             .stderr

@@ -84,7 +84,28 @@ const FAST_MODE_SHORT_RETRY_THRESHOLD: Duration = Duration::from_secs(20);
 /// Legacy `MIN_COOLDOWN_MS` (`src/services/api/withRetry.ts:801`).
 const FAST_MODE_MIN_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
-/// Rich turns are persisted in the Rust-native session alongside text messages.
+/// A content block in a message.
+///
+/// Messages contain one or more content blocks representing different types of data:
+/// text, images, tool uses, tool results, reasoning, etc.
+///
+/// # Variants
+///
+/// - `Text`: Plain text content
+/// - `Image`: HTTPS URL or data URL (base64-encoded)
+/// - `Document`: PDF document (base64-encoded)
+/// - `ToolUse`: Request to invoke a tool
+/// - `ToolResult`: Result from tool execution
+/// - `ToolReferences`: Structured tool search results
+/// - `InstructionAttachment`: Nested memory attachment (not user input)
+/// - `Reasoning`: Provider reasoning text (Chat `reasoning_content`, Gemini thoughts)
+/// - `Thinking`: Anthropic thinking block (replayable with signature)
+/// - `RedactedThinking`: Anthropic redacted thinking block (opaque data)
+///
+/// # Serialization
+///
+/// ContentBlocks are persisted in Rust-native session format and converted to
+/// provider-specific wire formats during API requests.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ContentBlock {
     Text(String),
@@ -3903,7 +3924,7 @@ impl ApiClient {
     /// Legacy `options.fastMode` (`withRetry.ts:132`, `claude.ts:1657`):
     /// the per-client fast-mode intent. `None` means no intent was supplied;
     /// `Some(true)` enables fast mode exactly when the remaining gates pass.
-    pub fn with_fast_mode(mut self, intent: Option<bool>) -> Self {
+    pub fn with_fast_mode(self, intent: Option<bool>) -> Self {
         *self
             .fast_mode_intent
             .lock()
@@ -4945,10 +4966,12 @@ impl ApiClient {
                     continue;
                 }
                 let retry_after = get_retry_after_ms(&headers);
-                if retry_after.is_some_and(|delay| delay < FAST_MODE_SHORT_RETRY_THRESHOLD) {
-                    drop(response);
-                    cancellable_wait(retry_after.unwrap(), cancel)?;
-                    continue;
+                if let Some(delay) = retry_after {
+                    if delay < FAST_MODE_SHORT_RETRY_THRESHOLD {
+                        drop(response);
+                        cancellable_wait(delay, cancel)?;
+                        continue;
+                    }
                 }
                 drop(response);
                 self.trigger_fast_mode_cooldown(retry_after, self.is_fast_mode_enabled());

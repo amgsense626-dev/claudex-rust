@@ -8343,7 +8343,7 @@ pub fn attachment_content_blocks(
                 let mut blocks: Vec<ContentBlock> = Vec::new();
                 let mut merged_text = String::new();
                 let mut has_text = false;
-                let mut flush_text = |merged: &mut String, has: &mut bool, blocks: &mut Vec<ContentBlock>| {
+                let flush_text = |merged: &mut String, has: &mut bool, blocks: &mut Vec<ContentBlock>| {
                     if *has {
                         blocks.push(ContentBlock::Text(wrap_in_system_reminder(&create_tool_result_message(
                             FILE_READ_TOOL_NAME,

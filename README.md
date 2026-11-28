@@ -1,10 +1,75 @@
 # Claudex
 
-Claudex is a Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completions endpoints. The Rust migration is in progress: the original restored TypeScript CLI is retained under `src/` for reference and for features not yet ported.
+A Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completions endpoints.
 
 > This is an independent research fork, not an official Anthropic product. The retained TypeScript sources include restored upstream code; see [LICENSE](LICENSE) for the existing notice.
 >
 > The repository currently carries the existing `LICENSE` notice as its license file. Review that notice before redistributing the package.
+
+## Documentation
+
+- **[ARCHITECTURE.md](ARCHITECTURE.md)** - System design, module structure, and data flow
+- **[CONTRIBUTING.md](CONTRIBUTING.md)** - Development setup, coding standards, and contribution workflow
+- **[CHANGELOG.md](CHANGELOG.md)** - Version history and release notes
+- **[API Documentation](https://docs.rs/claudex)** - Generated rustdoc for public APIs
+
+## Features
+
+**Core Capabilities**:
+- 🤖 Multi-turn conversations with Anthropic Claude and OpenAI-compatible models
+- 💾 Session management (create, resume, fork, rewind, export)
+- 🔧 Built-in tools (file operations, search, bash execution)
+- 🔌 MCP (Model Context Protocol) server integration
+- 🎯 Permission system with multiple security modes
+- 📋 Interactive REPL with external editor support
+- ⚙️ Background job execution and scheduling
+
+**Advanced Features**:
+- Subagent spawning for parallel work
+- Git worktree management
+- WebSocket remote sessions
+- OAuth PKCE authentication flow
+- Hooks system (command, HTTP)
+- Plugin system (prompt-only, local/remote sources)
+- Slash commands for common workflows
+
+**Migration Status**: The Rust migration is in progress. This version provides core functionality with the original TypeScript CLI retained under `src/` for features not yet ported. See [CHANGELOG.md](CHANGELOG.md) for detailed feature status.
+
+## Quick Start
+
+```bash
+# Set your API key
+export ANTHROPIC_API_KEY="sk-ant-..."
+
+# Single request
+cargo run -- --model claude-sonnet-4-20250514 -p "Explain Rust ownership"
+
+# Interactive conversation
+cargo run -- --model claude-sonnet-4-20250514
+
+# Use an existing session
+cargo run -- --continue
+
+# Background job
+cargo run -- --background -p "Analyze this codebase"
+```
+
+**Common Commands**:
+```bash
+claudex --help                          # Show all options
+claudex session list                    # List sessions
+claudex ps                              # List background jobs
+claudex mcp list ~/.claudex/mcp.json    # List MCP servers
+claudex auth login                      # OAuth login flow
+claudex doctor --details                # Diagnostics
+```
+
+**Interactive Slash Commands**:
+- `/model` - Switch model
+- `/clear` - New conversation
+- `/diff` - Show Git status
+- `/export` - Export session
+- `/help` - Show all commands
 
 ## Build
 

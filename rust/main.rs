@@ -89,6 +89,7 @@ mod hooks;
 mod ide;
 mod image_paste;
 mod image_resizer;
+mod github_oauth;
 mod install_github_app;
 mod instruction_context;
 mod json;
@@ -289,7 +290,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use clap::Parser;
 
 use api::{
     ApiClient, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT, Message, OUTPUT_TOKEN_LIMIT_RECOVERY_MESSAGE,

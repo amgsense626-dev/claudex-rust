@@ -3210,7 +3210,7 @@ impl AppsPlatform for Win32Backend {
     fn open(&self, name: &str) -> Result<(), String> {
         let office = self.office.as_deref();
         match detect_app_type(name) {
-            app_type @ (AppType::Excel | AppType::Word) => {
+            _app_type @ (AppType::Excel | AppType::Word) => {
                 let outcome = open_with_controller(office, name)?;
                 // `if (result.filePath) bindFile(result.filePath, result.type)`.
                 if let Some(file_path) = outcome.file_path {

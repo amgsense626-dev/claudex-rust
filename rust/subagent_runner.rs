@@ -720,7 +720,7 @@ impl SubagentRunnerImpl {
     }
 
     fn build_client(&self, request: &SubagentRequest) -> Result<ApiClient> {
-        let mut client = match &self.client_factory {
+        let client = match &self.client_factory {
             Some(factory) => factory()?,
             // Without a factory the runner can only rebuild from `Settings`,
             // but it still selects the wire family the way `main.rs` does, so

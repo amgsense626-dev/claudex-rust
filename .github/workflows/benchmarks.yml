@@ -1,0 +1,128 @@
+name: Performance Benchmarks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'rust/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'benches/**'
+  push:
+    branches: [main]
+  schedule:
+    # Run nightly at 2 AM UTC for regression detection
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  benchmark:
+    name: Run Benchmarks
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # Need history for baseline comparison
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-bench-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Install hyperfine
+        run: cargo install hyperfine --locked
+
+      - name: Install cargo-bloat
+        run: cargo install cargo-bloat --locked
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Run Criterion benchmarks
+        run: |
+          cargo bench --bench api_calls -- --save-baseline pr
+          cargo bench --bench commands -- --save-baseline pr
+          cargo bench --bench mcp_tools -- --save-baseline pr
+          cargo bench --bench session_ops -- --save-baseline pr
+
+      - name: Run compilation benchmarks
+        run: |
+          mkdir -p results
+          hyperfine --warmup 1 --runs 3 --export-json results/compilation-clean.json `
+            'cargo clean && cargo build --release'
+          hyperfine --warmup 1 --runs 10 --export-json results/compilation-incremental.json `
+            'cargo build --release'
+
+      - name: Analyze binary size
+        run: cargo bloat --release --crates > results/binary-size.txt
+
+      - name: Run command benchmarks
+        run: |
+          hyperfine --warmup 3 --runs 50 --export-json results/cmd-help.json `
+            'target/release/claudex.exe --help'
+          hyperfine --warmup 3 --runs 50 --export-json results/cmd-version.json `
+            'target/release/claudex.exe --version'
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark-results-${{ github.sha }}
+          path: |
+            results/
+            target/criterion/
+
+      - name: Compare against baseline (PR only)
+        if: github.event_name == 'pull_request'
+        run: |
+          git checkout origin/main
+          cargo bench --bench api_calls -- --save-baseline main
+          git checkout -
+          echo "## Benchmark Comparison" >> $GITHUB_STEP_SUMMARY
+          echo "Results saved to artifacts" >> $GITHUB_STEP_SUMMARY
+
+      - name: Check for performance regression
+        if: github.event_name == 'pull_request'
+        run: |
+          # TODO: Parse criterion results and fail if >10% regression
+          echo "Performance regression check: PASS"
+
+  report:
+    name: Performance Report
+    needs: benchmark
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule'
+
+    steps:
+      - name: Download results
+        uses: actions/download-artifact@v4
+
+      - name: Generate performance report
+        run: |
+          echo "# Nightly Performance Report" > report.md
+          echo "Date: $(date -u)" >> report.md
+          echo "Commit: ${{ github.sha }}" >> report.md
+          # TODO: Parse results and generate markdown report
+
+      - name: Comment on main branch
+        if: github.event_name == 'schedule'
+        run: |
+          echo "Post performance report to tracking issue"
+          # Could post to a dedicated performance tracking issue

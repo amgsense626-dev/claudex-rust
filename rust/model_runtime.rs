@@ -51,7 +51,7 @@ impl ModelRuntime {
                         .is_ok_and(|sources| sources.contains(&config::SettingSource::User))
                 },
             );
-        let user = if user_enabled {
+        let _user = if user_enabled {
             read_document(&paths.user_settings_file())?
         } else {
             json!({})

@@ -4920,7 +4920,7 @@ fn doge_provider_command(args: &[String]) -> Result<()> {
             let mut index = 2;
             while index < args.len() {
                 let option = args[index].as_str();
-                let mut value = |index: &mut usize, label: &str| -> Result<String> {
+                let value = |index: &mut usize, label: &str| -> Result<String> {
                     *index += 1;
                     args.get(*index)
                         .cloned()
@@ -5846,7 +5846,6 @@ fn permissions_command(
 /// because `run()` still owns it there; this verb was not given the same
 /// treatment, and `commands::provider_command` reaches its argv the same way.
 fn effective_policy_options() -> Result<Options> {
-    use clap::Parser as _;
     let mut argv: Vec<String> = std::env::args().collect();
     crate::bootstrap::apply_rewrites(&mut argv);
     Options::try_parse_from(argv).context("could not re-read the command line")
@@ -19499,17 +19498,13 @@ pub fn install_github_app_text(state: &SlashState, argument: &str) -> Result<Str
     // must still answer `--oauth`/unknown-option deterministically instead of
     // reporting the missing CLI first.
     let words = argument.split_whitespace().collect::<Vec<_>>();
-    if words.iter().any(|word| *word == "--oauth") {
-        bail!(
-            "/install-github-app --oauth is unavailable: the OAuth device flow depends on claude.ai and is not ported; the API-key path (`gh secret set`) is available"
-        );
-    }
+    let use_oauth = words.iter().any(|word| *word == "--oauth");
     if let Some(unknown) = words.iter().find(|word| {
         word.starts_with("--")
-            && !["--repo", "--secret", "--skip-workflow", "--dry-run"].contains(word)
+            && !["--repo", "--secret", "--skip-workflow", "--dry-run", "--oauth"].contains(word)
     }) {
         bail!(
-            "usage: /install-github-app [--repo OWNER/NAME] [--secret NAME] [--skip-workflow] [--dry-run] (unknown option {unknown})"
+            "usage: /install-github-app [--repo OWNER/NAME] [--secret NAME] [--skip-workflow] [--dry-run] [--oauth] (unknown option {unknown})"
         );
     }
     // Legacy runs exactly `gh auth status -a` through a shell
@@ -19545,12 +19540,20 @@ pub fn install_github_app_text(state: &SlashState, argument: &str) -> Result<Str
     // surface replaces the React steps (repo / workflows / secret).
     let cwd = std::env::current_dir()?;
     let mut repo = None;
-    let mut secret = crate::install_github_app::DEFAULT_SECRET.to_owned();
+    let mut secret = if use_oauth {
+        crate::install_github_app::OAUTH_SECRET.to_owned()
+    } else {
+        crate::install_github_app::DEFAULT_SECRET.to_owned()
+    };
     let mut skip_workflow = false;
     let mut dry_run = false;
-    let mut token = std::env::var("DOGE_API_KEY")
-        .ok()
-        .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok());
+    let mut token = if use_oauth {
+        None // Will be obtained via OAuth flow
+    } else {
+        std::env::var("DOGE_API_KEY")
+            .ok()
+            .or_else(|| std::env::var("ANTHROPIC_API_KEY").ok())
+    };
     let mut words = argument.split_whitespace();
     while let Some(word) = words.next() {
         match word {
@@ -19565,11 +19568,9 @@ pub fn install_github_app_text(state: &SlashState, argument: &str) -> Result<Str
             "--secret" => secret = words.next().context("--secret requires NAME")?.to_owned(),
             "--skip-workflow" => skip_workflow = true,
             "--dry-run" => dry_run = true,
-            "--oauth" => bail!(
-                "/install-github-app --oauth is unavailable: the OAuth device flow depends on claude.ai and is not ported; the API-key path (`gh secret set`) is available"
-            ),
+            "--oauth" => {}, // Already handled above
             other => bail!(
-                "usage: /install-github-app [--repo OWNER/NAME] [--secret NAME] [--skip-workflow] [--dry-run] (unknown option {other})"
+                "usage: /install-github-app [--repo OWNER/NAME] [--secret NAME] [--skip-workflow] [--dry-run] [--oauth] (unknown option {other})"
             ),
         }
     }
@@ -19593,6 +19594,20 @@ pub fn install_github_app_text(state: &SlashState, argument: &str) -> Result<Str
             .map(|elapsed| elapsed.as_millis())
             .unwrap_or(0)
     );
+
+    // Run OAuth device flow if --oauth was specified
+    if use_oauth && token.is_none() {
+        let runtime = tokio::runtime::Runtime::new()?;
+        let access_token = runtime.block_on(async {
+            crate::github_oauth::DeviceFlow::authorize().await
+        })?;
+
+        // Store the token for future use
+        crate::github_oauth::store_token(&access_token)?;
+
+        token = Some(access_token.access_token);
+    }
+
     if dry_run {
         return Ok(format!(
             "Dry run: repo {repo}, branch {branch}, secret {secret}, workflows {}, token {}",

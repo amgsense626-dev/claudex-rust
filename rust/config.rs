@@ -15,12 +15,20 @@ use crate::cli_args::Options;
 #[path = "doge_config.rs"]
 mod doge_config;
 
-/// Resolve the user's home directory exactly as Node's `os.homedir()` does on
-/// Windows: `USERPROFILE` when it is defined and non-empty, otherwise the
-/// profile known folder (`SHGetKnownFolderPath(FOLDERID_Profile)`, wrapped by
-/// `dirs::home_dir()`). Legacy's `getClaudeConfigHomeDir()`
-/// (`src/utils/envUtils.ts:7-14`) calls `homedir()` directly, and Node never
-/// reads `HOME` on Windows, so neither does this port.
+/// Resolves the user's home directory for Windows.
+///
+/// Uses the same resolution order as Node.js `os.homedir()`:
+/// 1. `USERPROFILE` environment variable (if non-empty)
+/// 2. Known folder path (via `dirs::home_dir()`)
+///
+/// # Returns
+///
+/// The home directory path, or `None` if neither source is available.
+///
+/// # Platform Notes
+///
+/// This function matches Node.js behavior on Windows, which never reads `HOME`.
+/// For cross-platform code, use `dirs::home_dir()` directly.
 pub fn home_dir() -> Option<PathBuf> {
     home_dir_from(env::var_os("USERPROFILE"), dirs::home_dir())
 }
@@ -38,24 +46,33 @@ fn home_dir_from(
         .or(known_folder)
 }
 
-/// NFC-normalize a path the way legacy's `getClaudeConfigHomeDir()`
-/// (`src/utils/envUtils.ts:7-14`) does: `(process.env.CLAUDE_CONFIG_DIR ??
-/// join(homedir(), '.doge')).normalize('NFC')`.
+/// Normalizes a path to NFC (Canonical Composition) form.
 ///
-/// On macOS, HFS+/APFS normalize filenames to NFD (decomposed) while many
-/// applications present NFC (composed) spellings. Without NFC, a
-/// `CLAUDE_CONFIG_DIR` given as composed characters resolves to a different
-/// directory than legacy computes for the same value, so the Rust process
-/// would read sessions/settings from (and write backups to) a different root
-/// than the legacy fork sees. `String::normalize` is not stable in `std`, so
-/// this delegates to `icu_normalizer`'s `ComposingNormalizerBorrowed`
-/// (`new_nfc()`), which is exactly the UAX#15 NFC form JS's
-/// `String.prototype.normalize('NFC')` produces.
+/// This ensures cross-platform consistency, particularly on macOS where HFS+/APFS
+/// normalize filenames to NFD (decomposed) while applications often use NFC (composed).
 ///
-/// Non-UTF-8 `OsString` values cannot be normalized as `str` and pass through
-/// unchanged (legacy receives only JS strings, so its env values are always
-/// valid UTF-8 from `process.env`; a non-UTF-8 env value is a host artifact
-/// with no legacy spelling to match).
+/// # Arguments
+///
+/// * `path` - The path to normalize
+///
+/// # Returns
+///
+/// The NFC-normalized path. Non-UTF-8 paths pass through unchanged.
+///
+/// # Examples
+///
+/// ```
+/// use std::path::Path;
+/// use claudex::config::normalize_path_nfc;
+///
+/// let path = Path::new("/Users/café");
+/// let normalized = normalize_path_nfc(path);
+/// ```
+///
+/// # Platform Notes
+///
+/// This matches JavaScript's `String.prototype.normalize('NFC')` behavior,
+/// ensuring Rust and TypeScript code resolve the same directories.
 pub fn normalize_path_nfc(path: &Path) -> PathBuf {
     let Some(text) = path.to_str() else {
         return path.to_path_buf();
@@ -70,12 +87,18 @@ pub fn normalize_path_nfc(path: &Path) -> PathBuf {
     }
 }
 
+/// API format for provider requests.
+///
+/// Determines the request/response format and authentication scheme.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, ValueEnum, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ApiFormat {
+    /// Anthropic Messages API (default)
     #[default]
     Anthropic,
+    /// OpenAI Chat Completions API
     Openai,
+    /// OpenAI-compatible with response format extensions
     #[serde(rename = "openai_responses")]
     #[value(name = "openai-responses")]
     OpenaiResponses,
@@ -126,6 +149,31 @@ struct OAuthFile {
     scopes: Vec<String>,
 }
 
+/// Resolved runtime configuration.
+///
+/// Combines settings from CLI arguments, environment variables, config files,
+/// and legacy Doge configuration (read-only).
+///
+/// # Resolution Order
+///
+/// Settings are resolved in this priority (highest to lowest):
+/// 1. CLI arguments (`--model`, `--base-url`, etc.)
+/// 2. `CLAUDEX_*` environment variables
+/// 3. Explicit config file (`--settings`)
+/// 4. Default config (`~/.claudex/config.json`)
+/// 5. Legacy Doge config (read-through, no writes)
+///
+/// # Examples
+///
+/// ```no_run
+/// use claudex::config::{SettingsResolver, Settings};
+/// use claudex::cli_args::Options;
+///
+/// let options = Options::default();
+/// let resolver = SettingsResolver::new(&options);
+/// let settings = resolver.resolve()?;
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub api_format: ApiFormat,

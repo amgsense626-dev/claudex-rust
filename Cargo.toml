@@ -90,3 +90,24 @@ icu_normalizer = "2"
 [dev-dependencies]
 tempfile = "3"
 filetime = "0.2"
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "compilation"
+harness = false
+
+[[bench]]
+name = "commands"
+harness = false
+
+[[bench]]
+name = "api_calls"
+harness = false
+
+[[bench]]
+name = "mcp_tools"
+harness = false
+
+[[bench]]
+name = "session_ops"
+harness = false

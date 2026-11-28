@@ -159,7 +159,7 @@ impl ComputerUseMcpServer {
     /// through [`Self::create`] (one frozen read); tests pin a literal mode.
     pub fn with_coordinate_mode(
         host: &dyn ComputerUseMcpHost,
-        home_dir: Option<&str>,
+        _home_dir: Option<&str>,
         app_enum: AppEnumeration,
         coordinate_mode: CoordinateMode,
     ) -> Self {

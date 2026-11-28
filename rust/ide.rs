@@ -3601,7 +3601,7 @@ pub fn is_ide_extension_installed(
     ide_type: &str,
     env: &IdeEnv,
     runner: &dyn CommandRunner,
-    fs: &dyn IdeFsProbe,
+    _fs: &dyn IdeFsProbe,
     jetbrains_installed: &dyn Fn(&str) -> bool,
 ) -> bool {
     if is_vscode_ide(Some(ide_type)) {

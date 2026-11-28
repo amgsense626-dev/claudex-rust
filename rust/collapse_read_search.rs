@@ -1537,7 +1537,7 @@ fn bash_command_parts(command: &str) -> Vec<String> {
     let mut current = String::new();
     let chars: Vec<char> = command.chars().collect();
     let mut i = 0usize;
-    let mut push = |current: &mut String, parts: &mut Vec<String>| {
+    let push = |current: &mut String, parts: &mut Vec<String>| {
         let token = current.trim().to_string();
         if !token.is_empty() {
             parts.push(token);

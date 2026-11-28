@@ -1590,7 +1590,7 @@ fn levenshtein(left: &[char], right: &[char]) -> usize {
 fn fuzzy_command_score(command: &DiscoveredCommand, query: &str) -> Option<f64> {
     let mut score = 1.0;
     let mut matched = false;
-    let mut apply = |text: &str, weight: f64, score: &mut f64, matched: &mut bool| {
+    let apply = |text: &str, weight: f64, score: &mut f64, matched: &mut bool| {
         if let Some(value) = fuzzy_text_score(text, query) {
             *score *= value.powf(weight * fuse_norm(text));
             *matched = true;

@@ -270,7 +270,6 @@ impl ApiSuggestionProvider {
     /// Suggestions are an enhancement; they must not be able to stop the TUI
     /// from opening.
     pub fn from_resolved_settings() -> Option<Self> {
-        use clap::Parser as _;
         // Parsing the bare program name is how the rest of this repo builds a
         // default `Options` (see `cli_args` tests): flags come from the real
         // argv, everything else from env + settings files.

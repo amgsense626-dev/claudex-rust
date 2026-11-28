@@ -89,10 +89,28 @@ impl SessionStartInitialMessage {
     }
 }
 
-/// Legacy's `validateUuid` (`src/utils/uuid.ts:5-17`): 8-4-4-4-12 hex,
-/// case-insensitive. Used for the CLI `--session-id` contract; internal ids
-/// created by the port are UUIDs too, but this check is only applied at the
-/// flag boundary.
+/// Checks if a string is a valid UUID (version 4 format).
+///
+/// Validates the format: `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` where each `x`
+/// is a hexadecimal digit (case-insensitive).
+///
+/// # Arguments
+///
+/// * `id` - The string to validate
+///
+/// # Returns
+///
+/// `true` if the string is a valid UUID, `false` otherwise.
+///
+/// # Examples
+///
+/// ```
+/// use claudex::session::is_uuid;
+///
+/// assert!(is_uuid("550e8400-e29b-41d4-a716-446655440000"));
+/// assert!(!is_uuid("not-a-uuid"));
+/// assert!(!is_uuid("550e8400-e29b-41d4-a716"));  // Too short
+/// ```
 pub fn is_uuid(id: &str) -> bool {
     let bytes = id.as_bytes();
     if bytes.len() != 36 {
@@ -115,6 +133,33 @@ pub fn is_uuid(id: &str) -> bool {
     true
 }
 
+/// Validates a session ID is a safe filename.
+///
+/// Session IDs must be:
+/// - Non-empty
+/// - Alphanumeric, hyphens, or underscores only
+/// - Not `.` or `..`
+/// - Not an absolute path
+/// - Under 128 characters
+/// - Not a Windows reserved device name (CON, PRN, AUX, etc.)
+///
+/// # Arguments
+///
+/// * `id` - The session ID to validate
+///
+/// # Errors
+///
+/// Returns an error if the ID violates any safety constraint.
+///
+/// # Examples
+///
+/// ```
+/// use claudex::session::validate_session_id;
+///
+/// assert!(validate_session_id("my-session-123").is_ok());
+/// assert!(validate_session_id("../etc/passwd").is_err());
+/// assert!(validate_session_id("CON").is_err());
+/// ```
 pub(crate) fn validate_session_id(id: &str) -> Result<()> {
     let path = Path::new(id);
     if id.trim().is_empty()
@@ -2678,9 +2723,10 @@ pub fn replay_history_for_provider(
             })
         })
     {
+        let provider = saved_provider.expect("saved_provider must be Some when condition is true");
         bail!(
             "rich session history was created for {:?}; replay with {:?} is unsupported",
-            saved_provider.unwrap(),
+            provider,
             requested_provider
         );
     }

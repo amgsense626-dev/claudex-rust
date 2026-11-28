@@ -47,3 +47,10 @@ ormal
 # removes them; every `python -I .loop/.../tally.py` run dirtied the tree until then.
 __pycache__/
 *.py[cod]
+
+# Benchmarks
+results/
+target/criterion/
+*.json
+massif.out.*
+heaptrack.*
