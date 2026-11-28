@@ -1,0 +1,2187 @@
+//! The interactive MCP elicitation prompt.
+//!
+//! Ported from `src/components/mcp/ElicitationDialog.tsx` (mounted by
+//! `src/screens/REPL.tsx:55`) and the validation helpers in
+//! `src/utils/mcp/elicitationValidation.ts`. Legacy queues the request from
+//! `src/services/mcp/elicitationHandler.ts`; this port answers it from the
+//! threaded responder seam in [`crate::mcp`], which `run_tui` installs for the
+//! lifetime of the interactive loop.
+//!
+//! # Form mode
+//!
+//! [`ElicitationDialog`] renders the `requestedSchema` properties in the order
+//! `serde_json` stores them (alphabetical: this crate builds JSON maps with a
+//! `BTreeMap`, so the server's insertion order is not preserved) and reproduces
+//! the dialog's field contract:
+//!
+//! * `string` (plain, or `format: email|uri|date|date-time`) is an inline text
+//!   field. Typing validates on every keystroke exactly as legacy's
+//!   `handleTextInputChange` -> `commitTextField` does; an invalid value is kept
+//!   as text, carries the legacy error string, and blocks Accept.
+//! * `number` / `integer` are text fields whose value is coerced and range
+//!   checked by [`crate::mcp::validate_elicitation_input`] (the port of
+//!   `validateElicitationInput`).
+//! * `boolean` is toggled with Space (unset -> `true` -> `false`), unset with
+//!   Backspace, and accepts `y`/`n` as direct answers (legacy's yes/no
+//!   typeahead, `ElicitationDialog.tsx:671-675`).
+//! * a single-select enum (`enum`, `enumNames`, or `oneOf` const/title) renders
+//!   as a collapsed accordion: Right expands, Up/Down move, Space selects and
+//!   collapses, Enter selects/collapses/advances, Backspace unsets.
+//! * a multi-select enum (`type: "array"` with `items.enum`/`items.anyOf`)
+//!   renders the same accordion with Space toggling an option and Enter
+//!   checking the focused one before advancing. `minItems`/`maxItems` use
+//!   legacy's error text (`"Select at least N item(s)"`).
+//! * `required` fields carry the `This field is required` error when Accept is
+//!   pressed without a value (`validateRequired`, `:731-743`).
+//! * `title` and `description` render above the value; the field name is the
+//!   fallback label, as in legacy (`schema.title || name`, `:807-809`).
+//! * `default` values seed the form and text defaults are validated at open
+//!   time, matching `ElicitationDialog.tsx:161-185`.
+//!
+//! Up/Down cycle through the fields and the two buttons (`schemaFields.length +
+//! 2`, `:314-327`), Enter on a field advances, Left/Right switch Accept and
+//! Decline, and Esc is `cancel` (the `Dialog`'s `onCancel`,
+//! `:957`). There is no phase-2 waiting state: this port answers the server
+//! request directly, so Accept returns `{action:"accept"}` for URL mode and the
+//! caller opens the page ([`ask`]) the way legacy's `handleAccept` does
+//! (`:1050-1056`).
+//!
+//! # URL mode
+//!
+//! The URL branch is the consent screen only: the message, the URL with its
+//! host emphasised, and Accept/Decline. Accept opens the page with the same
+//! `rundll32 url,OpenURL` invocation [`crate::auth`] uses (no shell, so a query
+//! string is not re-parsed); the accept result carries no content because
+//! `ElicitResultSchema` has none for that mode.
+//!
+//! # Row accounting
+//!
+//! Same rule as [`super::approval_dialog`] and [`super::question_dialog`]:
+//! [`ElicitationDialog::render`] builds one buffer, and its height is both what
+//! the painter prints and what it erases. Tests drive `drive` with constructed
+//! [`Event`]s and assert the printed rows are walked back exactly.
+//!
+//! # Keys a test cannot prove
+//!
+//! The tests below construct [`KeyEvent`]s, so they prove the mapping from
+//! crossterm codes to answers, not that a real console delivers those codes.
+//! No PTY test is run for this dialog; `crate::pty` covers the shell's turn
+//! loop, not this responder.
+use std::io::{self, Write};
+use std::time::Duration;
+
+use crossterm::{
+    cursor::MoveToColumn,
+    event::{Event, KeyEvent, KeyEventKind, poll, read},
+    queue,
+    style::Print,
+    terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size as terminal_size},
+};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Paragraph, Widget},
+};
+use serde_json::{Map, Value};
+
+use super::{
+    InputEvent, busy_turn::DialogPause, colour, interactive_terminal_available, map_key, theme, ui,
+};
+use crate::mcp::{
+    ElicitationAction, ElicitationPrompt, ElicitationRequest, ElicitationResponder,
+    ElicitationResult, validate_elicitation_input,
+};
+
+/// Legacy's required-field message (`updateValidationError(field, 'This field is
+/// required')`, `ElicitationDialog.tsx:342,615`).
+const REQUIRED_ERROR: &str = "This field is required";
+
+/// Placeholder shown for an unset value (`not set`, a dim italic span in
+/// legacy's renderer, `:851-924`).
+const NOT_SET: &str = "not set";
+
+/// One answer from the dialog. `Pending` is not returned by [`drive`]/[`run`];
+/// it is the per-keystroke "still open" value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ElicitationOutcome {
+    Pending,
+    Answered(ElicitationResult),
+}
+
+/// One selectable value and its display label.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EnumOption {
+    value: String,
+    label: String,
+}
+
+/// The field shapes `PrimitiveSchemaDefinitionSchema` allows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FieldKind {
+    /// `string` (plain) or a formatted/number string coerced on commit.
+    /// `plain` is `true` only when the schema has no `format`; legacy's
+    /// `commitTextField` keeps an empty value set for a plain string and unsets
+    /// every other text type (`:365-382`).
+    Text {
+        plain: bool,
+    },
+    Boolean,
+    Enum,
+    MultiSelect {
+        min_items: Option<usize>,
+        max_items: Option<usize>,
+    },
+}
+
+/// One `requestedSchema.properties` entry.
+#[derive(Clone, Debug)]
+struct Field {
+    name: String,
+    title: Option<String>,
+    description: Option<String>,
+    required: bool,
+    kind: FieldKind,
+    options: Vec<EnumOption>,
+    schema: Value,
+}
+
+impl Field {
+    fn label(&self) -> &str {
+        self.title.as_deref().unwrap_or(&self.name)
+    }
+}
+
+/// The mutable value/error state of one field.
+#[derive(Clone, Debug, Default)]
+struct FieldState {
+    /// Raw text for [`FieldKind::Text`].
+    text: String,
+    /// Caret position in `text`, counted in characters.
+    caret: usize,
+    /// Committed value. `None` means the field is unset.
+    value: Option<Value>,
+    /// Legacy's `validationErrors[fieldName]`.
+    error: Option<String>,
+    /// Enum/multi-select accordion state (`expandedAccordion`,
+    /// `accordionOptionIndex`).
+    expanded: bool,
+    option: usize,
+}
+
+/// Which row owns the keyboard: a field, or one of the two buttons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Focus {
+    Field(usize),
+    Accept,
+    Decline,
+}
+
+/// The form half of the dialog.
+struct FormState {
+    fields: Vec<Field>,
+    states: Vec<FieldState>,
+    focus: Focus,
+}
+
+/// The URL half of the dialog.
+struct UrlState {
+    url: String,
+    accept_focused: bool,
+}
+
+enum DialogKind {
+    Form(FormState),
+    Url(UrlState),
+}
+
+/// The whole dialog: the server's message plus the mode-specific state.
+pub struct ElicitationDialog {
+    server: String,
+    message: String,
+    kind: DialogKind,
+}
+
+impl ElicitationDialog {
+    pub fn new(server: &str, request: &ElicitationRequest) -> Self {
+        match request {
+            ElicitationRequest::Form {
+                message,
+                requested_schema,
+            } => {
+                let fields = fields_from_schema(requested_schema);
+                let states = fields.iter().map(default_state).collect();
+                let focus = if fields.is_empty() {
+                    Focus::Accept
+                } else {
+                    Focus::Field(0)
+                };
+                Self {
+                    server: server.to_owned(),
+                    message: message.clone(),
+                    kind: DialogKind::Form(FormState {
+                        fields,
+                        states,
+                        focus,
+                    }),
+                }
+            }
+            ElicitationRequest::Url { message, url, .. } => Self {
+                server: server.to_owned(),
+                message: message.clone(),
+                kind: DialogKind::Url(UrlState {
+                    url: url.clone(),
+                    accept_focused: true,
+                }),
+            },
+        }
+    }
+
+    /// One keystroke. A non-press/repeat event is ignored so a console's
+    /// release events cannot double-apply, matching both sibling dialogs.
+    pub fn handle_key_event(&mut self, key: &KeyEvent) -> ElicitationOutcome {
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return ElicitationOutcome::Pending;
+        }
+        self.handle(map_key(key))
+    }
+
+    fn handle(&mut self, event: InputEvent) -> ElicitationOutcome {
+        match &mut self.kind {
+            DialogKind::Form(form) => form.handle(event),
+            DialogKind::Url(url) => url.handle(event),
+        }
+    }
+
+    /// The dialog's rows. Everything the frame shows is built here once, so the
+    /// printed and erased row counts always agree.
+    fn lines(&self, width: u16) -> Vec<Line<'static>> {
+        match &self.kind {
+            DialogKind::Form(form) => form.lines(&self.server, &self.message, width),
+            DialogKind::Url(url) => url.lines(&self.server, &self.message),
+        }
+    }
+
+    /// The rendered frame. Its buffer height *is* the row count the painter
+    /// prints and later erases.
+    pub fn render(&self, width: u16) -> ui::Rendered {
+        let lines = self.lines(width);
+        let area = Rect::new(0, 0, width.max(1), lines.len() as u16);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(lines).render(area, &mut buffer);
+        ui::Rendered {
+            buffer,
+            caret: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// schema -> fields
+// ---------------------------------------------------------------------------
+
+fn string_field(definition: &Value, key: &str) -> Option<String> {
+    definition
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn usize_field(definition: &Value, key: &str) -> Option<usize> {
+    definition
+        .get(key)
+        .and_then(Value::as_f64)
+        .map(|value| value.max(0.0) as usize)
+}
+
+fn field_kind(definition: &Value) -> FieldKind {
+    match definition.get("type").and_then(Value::as_str) {
+        Some("boolean") => FieldKind::Boolean,
+        Some("array") => FieldKind::MultiSelect {
+            min_items: usize_field(definition, "minItems"),
+            max_items: usize_field(definition, "maxItems"),
+        },
+        Some("string") if definition.get("enum").is_some() || definition.get("oneOf").is_some() => {
+            FieldKind::Enum
+        }
+        Some("string") => FieldKind::Text {
+            plain: definition.get("format").and_then(Value::as_str).is_none(),
+        },
+        // `number` / `integer`; `parse_elicitation_request` rejected anything
+        // else before this dialog was built.
+        _ => FieldKind::Text { plain: false },
+    }
+}
+
+/// Option values and labels for a single- or multi-select enum.
+///
+/// `oneOf`/`anyOf` carry `{const, title}`; the legacy `enum` shape pairs values
+/// with `enumNames` when present (`getEnumLabels`,
+/// `elicitationValidation.ts:102-119`).
+fn enum_options(definition: &Value) -> Vec<EnumOption> {
+    let collection = definition
+        .get("items")
+        .filter(|_| definition.get("type").and_then(Value::as_str) == Some("array"))
+        .unwrap_or(definition);
+    if let Some(one_of) = collection.get("oneOf").and_then(Value::as_array) {
+        return one_of
+            .iter()
+            .filter_map(|item| {
+                let value = item.get("const")?.as_str()?.to_owned();
+                let label = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&value)
+                    .to_owned();
+                Some(EnumOption { value, label })
+            })
+            .collect();
+    }
+    if let Some(any_of) = collection.get("anyOf").and_then(Value::as_array) {
+        return any_of
+            .iter()
+            .filter_map(|item| {
+                let value = item.get("const")?.as_str()?.to_owned();
+                let label = item
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&value)
+                    .to_owned();
+                Some(EnumOption { value, label })
+            })
+            .collect();
+    }
+    let Some(values) = collection.get("enum").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let names = definition.get("enumNames").and_then(Value::as_array);
+    values
+        .iter()
+        .enumerate()
+        .filter_map(|(index, value)| {
+            let value = value.as_str()?.to_owned();
+            let label = names
+                .and_then(|names| names.get(index))
+                .and_then(Value::as_str)
+                .unwrap_or(&value)
+                .to_owned();
+            Some(EnumOption { value, label })
+        })
+        .collect()
+}
+
+fn fields_from_schema(schema: &Value) -> Vec<Field> {
+    let required: Vec<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    properties
+        .iter()
+        .map(|(name, definition)| {
+            let kind = field_kind(definition);
+            let options = match kind {
+                FieldKind::Enum | FieldKind::MultiSelect { .. } => enum_options(definition),
+                _ => Vec::new(),
+            };
+            Field {
+                name: name.clone(),
+                title: string_field(definition, "title"),
+                description: string_field(definition, "description"),
+                required: required.contains(&name.as_str()),
+                kind,
+                options,
+                schema: definition.clone(),
+            }
+        })
+        .collect()
+}
+
+/// `String(value)` for the JSON scalars a text field can default to. Integral
+/// numbers render without `.0`, as JavaScript's `String(n)` does.
+fn js_string(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn default_state(field: &Field) -> FieldState {
+    let default = field.schema.get("default");
+    match &field.kind {
+        FieldKind::Text { .. } => {
+            let Some(default) = default else {
+                return FieldState::default();
+            };
+            let text = js_string(default);
+            let mut state = FieldState {
+                caret: text.chars().count(),
+                text,
+                // Legacy seeds `formValues` with the raw default and only then
+                // validates the string form (`ElicitationDialog.tsx:161-185`).
+                value: Some(default.clone()),
+                ..FieldState::default()
+            };
+            if !state.text.is_empty() {
+                // The default stays in `formValues`; validation only decides
+                // whether the seeded value already carries an error.
+                state.error = validate_elicitation_input(&state.text, &field.schema).error;
+            }
+            state
+        }
+        FieldKind::Boolean => FieldState {
+            value: default.and_then(Value::as_bool).map(Value::Bool),
+            ..FieldState::default()
+        },
+        FieldKind::Enum => FieldState {
+            // Legacy seeds `formValues` with the raw default, in-enum or not;
+            // the renderer and `getEnumLabel` fall back to the raw value.
+            value: default
+                .and_then(Value::as_str)
+                .map(|value| Value::String(value.to_owned())),
+            ..FieldState::default()
+        },
+        FieldKind::MultiSelect { .. } => {
+            let selected: Vec<Value> = default
+                .and_then(Value::as_array)
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(|value| Value::String(value.to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            FieldState {
+                value: if selected.is_empty() {
+                    None
+                } else {
+                    Some(Value::Array(selected))
+                },
+                ..FieldState::default()
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// text editing
+// ---------------------------------------------------------------------------
+
+fn byte_index(text: &str, character_index: usize) -> usize {
+    text.char_indices()
+        .nth(character_index)
+        .map(|(index, _)| index)
+        .unwrap_or(text.len())
+}
+
+fn insert_character(text: &mut String, caret: &mut usize, character: char) {
+    let index = byte_index(text, *caret);
+    text.insert(index, character);
+    *caret += 1;
+}
+
+fn remove_before(text: &mut String, caret: &mut usize) {
+    if *caret == 0 {
+        return;
+    }
+    let index = byte_index(text, *caret - 1);
+    text.remove(index);
+    *caret -= 1;
+}
+
+fn remove_at(text: &mut String, caret: usize) {
+    if caret >= text.chars().count() {
+        return;
+    }
+    let index = byte_index(text, caret);
+    text.remove(index);
+}
+
+// ---------------------------------------------------------------------------
+// form state machine
+// ---------------------------------------------------------------------------
+
+/// `validateRequired`'s notion of a missing value
+/// (`ElicitationDialog.tsx:731-743`): unset, `null`, the empty string, or an
+/// empty array.
+fn value_is_missing(value: &Option<Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) => text.is_empty(),
+        Some(Value::Array(values)) => values.is_empty(),
+        Some(_) => false,
+    }
+}
+
+impl FormState {
+    fn row_count(&self) -> usize {
+        self.fields.len() + 2
+    }
+
+    fn focus_row(&self) -> usize {
+        match self.focus {
+            Focus::Field(index) => index,
+            Focus::Accept => self.fields.len(),
+            Focus::Decline => self.fields.len() + 1,
+        }
+    }
+
+    fn set_focus_row(&mut self, row: usize) {
+        self.focus = if row < self.fields.len() {
+            Focus::Field(row)
+        } else if row == self.fields.len() {
+            Focus::Accept
+        } else {
+            Focus::Decline
+        };
+    }
+
+    fn focused_field(&self) -> Option<usize> {
+        match self.focus {
+            Focus::Field(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    fn move_focus(&mut self, delta: isize) {
+        // Leaving a field collapses its accordion, as legacy's
+        // `handleNavigation` does before computing the next row (`:289-327`).
+        if let Some(index) = self.focused_field() {
+            self.states[index].expanded = false;
+        }
+        let count = self.row_count() as isize;
+        let next = (self.focus_row() as isize + delta).rem_euclid(count);
+        self.set_focus_row(next as usize);
+        if let Some(index) = self.focused_field() {
+            self.states[index].caret = self.states[index].text.chars().count();
+        }
+    }
+
+    fn handle(&mut self, event: InputEvent) -> ElicitationOutcome {
+        match event {
+            // Legacy consumes Esc inside an expanded accordion and only
+            // collapses it; the dialog's `confirm:no` cancel is inactive while
+            // `expandedAccordion` is set (`ElicitationDialog.tsx:490-603`).
+            InputEvent::Cancel if self.accordion_open() => {
+                self.collapse_accordion();
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::Cancel | InputEvent::Interrupt | InputEvent::Eof => {
+                return ElicitationOutcome::Answered(ElicitationResult {
+                    action: ElicitationAction::Cancel,
+                    content: None,
+                });
+            }
+            InputEvent::Up => {
+                if self.accordion_open() {
+                    self.move_accordion(-1);
+                } else {
+                    self.move_focus(-1);
+                }
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::Down => {
+                if self.accordion_open() {
+                    self.move_accordion(1);
+                } else {
+                    self.move_focus(1);
+                }
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::Tab => {
+                self.move_focus(1);
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::BackTab | InputEvent::CycleMode => {
+                self.move_focus(-1);
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::Submit => return self.submit(),
+            InputEvent::Char(' ') if self.text_focused() => {
+                self.edit_text(|text, caret| insert_character(text, caret, ' '));
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::Char(' ') => {
+                self.space();
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::Char(character) => {
+                if self.text_focused() {
+                    self.edit_text(|text, caret| insert_character(text, caret, character));
+                } else {
+                    self.typed_character(character);
+                }
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::Backspace => {
+                if self.text_focused() {
+                    self.edit_text(|text, caret| remove_before(text, caret));
+                } else {
+                    self.unset_focused();
+                }
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::Delete => {
+                if self.text_focused() {
+                    self.edit_text(|text, caret| remove_at(text, *caret));
+                } else {
+                    self.unset_focused();
+                }
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::Left => {
+                if self.accordion_open() {
+                    self.collapse_accordion();
+                } else if self.text_focused() {
+                    if let Some(index) = self.focused_field() {
+                        let caret = &mut self.states[index].caret;
+                        *caret = caret.saturating_sub(1);
+                    }
+                } else if self.focus == Focus::Accept {
+                    self.focus = Focus::Decline;
+                } else if self.focus == Focus::Decline {
+                    self.focus = Focus::Accept;
+                }
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::Right => {
+                if self.accordion_open() {
+                    // Right is not bound inside the accordion; legacy only
+                    // consumes it to expand a collapsed row.
+                } else if self.text_focused() {
+                    if let Some(index) = self.focused_field() {
+                        let state = &mut self.states[index];
+                        state.caret = (state.caret + 1).min(state.text.chars().count());
+                    }
+                } else if self.focus == Focus::Accept {
+                    self.focus = Focus::Decline;
+                } else if self.focus == Focus::Decline {
+                    self.focus = Focus::Accept;
+                } else {
+                    self.expand_accordion();
+                }
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::Home => {
+                if let Some(index) = self.focused_field() {
+                    self.states[index].caret = 0;
+                }
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::End => {
+                if let Some(index) = self.focused_field() {
+                    let state = &mut self.states[index];
+                    state.caret = state.text.chars().count();
+                }
+                return ElicitationOutcome::Pending;
+            }
+            InputEvent::Paste(text) if self.text_focused() => {
+                for character in text.chars().filter(|character| !character.is_control()) {
+                    self.edit_text(|text, caret| insert_character(text, caret, character));
+                }
+                return ElicitationOutcome::Pending;
+            }
+            _ => return ElicitationOutcome::Pending,
+        }
+    }
+
+    fn text_focused(&self) -> bool {
+        self.focused_field().is_some_and(|index| {
+            matches!(self.fields[index].kind, FieldKind::Text { .. })
+                && !self.states[index].expanded
+        })
+    }
+
+    fn accordion_open(&self) -> bool {
+        self.focused_field()
+            .is_some_and(|index| self.states[index].expanded)
+    }
+
+    fn collapse_accordion(&mut self) {
+        let Some(index) = self.focused_field() else {
+            return;
+        };
+        // Legacy's Left/Esc arm re-runs `validateMultiSelect` when the
+        // accordion closes (`ElicitationDialog.tsx:495-499`), which is what
+        // turns a pre-seeded short selection into a visible error.
+        if matches!(self.fields[index].kind, FieldKind::MultiSelect { .. }) {
+            self.validate_multi(index);
+        }
+        self.states[index].expanded = false;
+    }
+
+    fn move_accordion(&mut self, delta: isize) {
+        let Some(index) = self.focused_field() else {
+            return;
+        };
+        let count = self.fields[index].options.len();
+        if count == 0 {
+            self.states[index].expanded = false;
+            return;
+        }
+        let current = self.states[index].option as isize;
+        let next = (current + delta).clamp(0, count as isize - 1);
+        if next == current {
+            // Up at the first row / Down at the last collapses; Down also
+            // advances to the next row, matching `:500-517`.
+            self.states[index].expanded = false;
+            if delta > 0 {
+                self.move_focus(1);
+            }
+        } else {
+            self.states[index].option = next as usize;
+        }
+    }
+
+    fn expand_accordion(&mut self) {
+        let Some(index) = self.focused_field() else {
+            return;
+        };
+        let start = match &self.fields[index].kind {
+            FieldKind::Enum => self.states[index]
+                .value
+                .as_ref()
+                .and_then(Value::as_str)
+                .and_then(|value| {
+                    self.fields[index]
+                        .options
+                        .iter()
+                        .position(|option| option.value == value)
+                })
+                .unwrap_or(0),
+            FieldKind::MultiSelect { .. } => 0,
+            _ => return,
+        };
+        self.states[index].option = start;
+        self.states[index].expanded = true;
+    }
+
+    fn edit_text(&mut self, edit: impl FnOnce(&mut String, &mut usize)) {
+        let Some(index) = self.focused_field() else {
+            return;
+        };
+        {
+            let state = &mut self.states[index];
+            edit(&mut state.text, &mut state.caret);
+        }
+        self.commit_text(index);
+    }
+
+    /// Legacy `commitTextField` (`:365-383`): empty non-plain strings unset,
+    /// an empty plain string stays set once it had a value, and every other
+    /// input keeps the raw text plus the validation result.
+    fn commit_text(&mut self, index: usize) {
+        let field = &self.fields[index];
+        let FieldKind::Text { plain } = field.kind else {
+            return;
+        };
+        let raw = self.states[index].text.clone();
+        let state = &mut self.states[index];
+        if raw.is_empty() {
+            if plain && state.value.is_some() {
+                state.value = Some(Value::String(String::new()));
+                state.error = None;
+            } else {
+                state.value = None;
+                state.error = None;
+            }
+            return;
+        }
+        let validation = validate_elicitation_input(&raw, &field.schema);
+        state.value = validation
+            .value
+            .or_else(|| Some(Value::String(raw.clone())));
+        state.error = validation.error;
+    }
+
+    fn space(&mut self) {
+        let Some(index) = self.focused_field() else {
+            return;
+        };
+        if self.states[index].expanded {
+            match &self.fields[index].kind {
+                FieldKind::Enum => {
+                    let option = self.fields[index]
+                        .options
+                        .get(self.states[index].option)
+                        .map(|option| option.value.clone());
+                    if let Some(option) = option {
+                        self.states[index].value = Some(Value::String(option));
+                        self.states[index].error = None;
+                    }
+                    self.states[index].expanded = false;
+                }
+                FieldKind::MultiSelect { .. } => {
+                    self.toggle_multi_option(index, self.states[index].option);
+                }
+                _ => self.states[index].expanded = false,
+            }
+            return;
+        }
+        match self.fields[index].kind {
+            FieldKind::Boolean => {
+                let next = match self.states[index].value.as_ref().and_then(Value::as_bool) {
+                    Some(true) => false,
+                    _ => true,
+                };
+                self.states[index].value = Some(Value::Bool(next));
+                self.states[index].error = None;
+            }
+            // A collapsed enum/multi-select only expands on Right
+            // (`ElicitationDialog.tsx:703-707`); Space is not bound there.
+            FieldKind::Enum | FieldKind::MultiSelect { .. } => {}
+            FieldKind::Text { .. } => {}
+        }
+    }
+
+    fn typed_character(&mut self, character: char) {
+        let Some(index) = self.focused_field() else {
+            return;
+        };
+        if self.states[index].expanded {
+            // Legacy's accordion typeahead jumps to a prefix-matching label
+            // (`runTypeahead`, `:459-466`). A single-character match is the
+            // useful subset; digits are not bound in this port.
+            let lower = character.to_ascii_lowercase();
+            if let Some(position) = self.fields[index]
+                .options
+                .iter()
+                .position(|option| option.label.to_ascii_lowercase().starts_with(lower))
+            {
+                self.states[index].option = position;
+            }
+            return;
+        }
+        match self.fields[index].kind {
+            FieldKind::Boolean => match character.to_ascii_lowercase() {
+                'y' => {
+                    self.states[index].value = Some(Value::Bool(true));
+                    self.states[index].error = None;
+                }
+                'n' => {
+                    self.states[index].value = Some(Value::Bool(false));
+                    self.states[index].error = None;
+                }
+                _ => {}
+            },
+            FieldKind::Enum | FieldKind::MultiSelect { .. } => {
+                let lower = character.to_ascii_lowercase();
+                if let Some(position) = self.fields[index]
+                    .options
+                    .iter()
+                    .position(|option| option.label.to_ascii_lowercase().starts_with(lower))
+                {
+                    self.states[index].expanded = true;
+                    self.states[index].option = position;
+                }
+            }
+            FieldKind::Text { .. } => {}
+        }
+    }
+
+    fn toggle_multi_option(&mut self, index: usize, option: usize) {
+        let Some(choice) = self.fields[index].options.get(option).cloned() else {
+            return;
+        };
+        let mut selected: Vec<String> = self.states[index]
+            .value
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(position) = selected.iter().position(|value| value == &choice.value) {
+            selected.remove(position);
+        } else {
+            selected.push(choice.value);
+        }
+        self.states[index].value = if selected.is_empty() {
+            None
+        } else {
+            Some(Value::Array(
+                selected.into_iter().map(Value::String).collect(),
+            ))
+        };
+        self.validate_multi(index);
+    }
+
+    fn validate_multi(&mut self, index: usize) {
+        let FieldKind::MultiSelect {
+            min_items,
+            max_items,
+        } = self.fields[index].kind
+        else {
+            return;
+        };
+        let selected = self.states[index]
+            .value
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let required = self.fields[index].required;
+        let too_few = min_items.is_some_and(|min| selected < min && (selected > 0 || required));
+        let too_many = max_items.is_some_and(|max| selected > max);
+        let error = if too_few {
+            let min = min_items.unwrap_or_default();
+            Some(format!(
+                "Select at least {min} {}",
+                if min == 1 { "item" } else { "items" }
+            ))
+        } else if too_many {
+            let max = max_items.unwrap_or_default();
+            Some(format!(
+                "Select at most {max} {}",
+                if max == 1 { "item" } else { "items" }
+            ))
+        } else {
+            None
+        };
+        self.states[index].error = error;
+    }
+
+    fn unset_focused(&mut self) {
+        let Some(index) = self.focused_field() else {
+            return;
+        };
+        match self.fields[index].kind {
+            FieldKind::Enum => {
+                self.states[index].value = None;
+                self.states[index].error = None;
+                self.states[index].expanded = false;
+            }
+            FieldKind::MultiSelect { .. } => {
+                self.states[index].value = None;
+                self.states[index].error = None;
+                self.states[index].expanded = false;
+            }
+            FieldKind::Boolean => {
+                self.states[index].value = None;
+                self.states[index].error = None;
+            }
+            FieldKind::Text { .. } => {
+                self.states[index].text.clear();
+                self.states[index].caret = 0;
+                self.commit_text(index);
+            }
+        }
+    }
+
+    fn submit(&mut self) -> ElicitationOutcome {
+        let Some(index) = self.focused_field() else {
+            return match self.focus {
+                Focus::Accept => self.accept(),
+                Focus::Decline => ElicitationOutcome::Answered(ElicitationResult {
+                    action: ElicitationAction::Decline,
+                    content: None,
+                }),
+                Focus::Field(_) => ElicitationOutcome::Pending,
+            };
+        };
+        if self.states[index].expanded {
+            match self.fields[index].kind {
+                FieldKind::Enum => {
+                    let option = self.fields[index]
+                        .options
+                        .get(self.states[index].option)
+                        .map(|option| option.value.clone());
+                    if let Some(option) = option {
+                        self.states[index].value = Some(Value::String(option));
+                        self.states[index].error = None;
+                    }
+                    self.states[index].expanded = false;
+                    self.move_focus(1);
+                }
+                FieldKind::MultiSelect { .. } => {
+                    let option = self.states[index].option;
+                    if let Some(choice) = self.fields[index].options.get(option) {
+                        let selected = self.states[index]
+                            .value
+                            .as_ref()
+                            .and_then(Value::as_array)
+                            .is_some_and(|values| {
+                                values
+                                    .iter()
+                                    .any(|value| value.as_str() == Some(&choice.value))
+                            });
+                        if !selected {
+                            self.toggle_multi_option(index, option);
+                        }
+                    }
+                    self.states[index].expanded = false;
+                    self.move_focus(1);
+                }
+                _ => self.states[index].expanded = false,
+            }
+            return ElicitationOutcome::Pending;
+        }
+        // Text fields commit on every keystroke; Enter just advances, exactly
+        // like legacy's `handleTextInputSubmit` -> `handleNavigation('down')`.
+        self.move_focus(1);
+        ElicitationOutcome::Pending
+    }
+
+    /// Legacy's Accept branch (`:607-626`): required errors are written first,
+    /// then the dialog refuses while any field still carries an error and moves
+    /// the focus to the first bad row.
+    fn accept(&mut self) -> ElicitationOutcome {
+        for (index, field) in self.fields.iter().enumerate() {
+            if field.required && value_is_missing(&self.states[index].value) {
+                self.states[index].error = Some(REQUIRED_ERROR.to_owned());
+            }
+        }
+        for index in 0..self.fields.len() {
+            if !matches!(self.fields[index].kind, FieldKind::MultiSelect { .. }) {
+                continue;
+            }
+            // `validate_multi` mirrors `validateMultiSelect`, which clears the
+            // error when `minItems` is absent. A required field that is still
+            // empty must keep the required error written above: legacy fails
+            // `validateRequired()` before it reaches the per-field checks
+            // (`ElicitationDialog.tsx:607-626,731-743`).
+            if self.fields[index].required && value_is_missing(&self.states[index].value) {
+                continue;
+            }
+            self.validate_multi(index);
+        }
+        if let Some(index) =
+            (0..self.fields.len()).find(|index| self.states[*index].error.is_some())
+        {
+            self.focus = Focus::Field(index);
+            self.states[index].caret = self.states[index].text.chars().count();
+            return ElicitationOutcome::Pending;
+        }
+        let mut content = Map::new();
+        for (index, field) in self.fields.iter().enumerate() {
+            if let Some(value) = &self.states[index].value {
+                content.insert(field.name.clone(), value.clone());
+            }
+        }
+        ElicitationOutcome::Answered(ElicitationResult {
+            action: ElicitationAction::Accept,
+            content: Some(Value::Object(content)),
+        })
+    }
+
+    // -- rendering ---------------------------------------------------------
+
+    fn lines(&self, server: &str, message: &str, width: u16) -> Vec<Line<'static>> {
+        let theme = theme::current();
+        let inactive = theme
+            .style("inactive")
+            .unwrap_or(Style::default().fg(Color::DarkGray));
+        let permission = theme
+            .style("permission")
+            .unwrap_or(Style::default().fg(Color::Cyan));
+        let suggestion = theme
+            .style("suggestion")
+            .unwrap_or(Style::default().fg(Color::Cyan));
+        let success = theme
+            .style("success")
+            .unwrap_or(Style::default().fg(Color::Green));
+        let error_style = theme
+            .style("error")
+            .unwrap_or(Style::default().fg(Color::Red));
+
+        let mut lines = Vec::new();
+        lines.push(Line::from(Span::styled(
+            format!("MCP server \u{201c}{server}\u{201d} requests your input"),
+            permission.add_modifier(Modifier::BOLD),
+        )));
+        if !message.is_empty() {
+            lines.push(Line::from(Span::styled(
+                message.to_owned(),
+                Style::default(),
+            )));
+        }
+        lines.push(Line::default());
+
+        for (index, field) in self.fields.iter().enumerate() {
+            let state = &self.states[index];
+            let focused = self.focus == Focus::Field(index);
+            let set = state.value.is_some()
+                && !matches!(&state.value, Some(Value::String(text)) if text.is_empty())
+                && !matches!(&state.value, Some(Value::Array(values)) if values.is_empty());
+            let checkbox = if state.error.is_some() {
+                "[!]"
+            } else if set {
+                "[x]"
+            } else if field.required {
+                "[*]"
+            } else {
+                "[ ]"
+            };
+            let checkbox_style = if state.error.is_some() {
+                error_style
+            } else if set {
+                success
+            } else if field.required {
+                error_style
+            } else {
+                inactive
+            };
+            let mut spans = vec![
+                Span::styled(
+                    if focused { "> " } else { "  " }.to_owned(),
+                    if focused { suggestion } else { inactive },
+                ),
+                Span::styled(checkbox.to_owned(), checkbox_style),
+                Span::styled(" ".to_owned(), Style::default()),
+                Span::styled(
+                    field.label().to_owned(),
+                    if focused {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    },
+                ),
+                Span::styled(": ".to_owned(), Style::default()),
+            ];
+            spans.extend(self.value_spans(field, state, focused, suggestion, inactive));
+            lines.push(Line::from(spans));
+            if let Some(description) = &field.description {
+                lines.push(Line::from(Span::styled(
+                    format!("      {description}"),
+                    inactive,
+                )));
+            }
+            if let Some(error) = &state.error {
+                lines.push(Line::from(Span::styled(
+                    format!("      {error}"),
+                    error_style,
+                )));
+            }
+            if state.expanded {
+                for (option_index, option) in field.options.iter().enumerate() {
+                    let selected = match &field.kind {
+                        FieldKind::Enum => state
+                            .value
+                            .as_ref()
+                            .and_then(Value::as_str)
+                            .is_some_and(|value| value == option.value),
+                        FieldKind::MultiSelect { .. } => state
+                            .value
+                            .as_ref()
+                            .and_then(Value::as_array)
+                            .is_some_and(|values| {
+                                values
+                                    .iter()
+                                    .any(|value| value.as_str() == Some(&option.value))
+                            }),
+                        _ => false,
+                    };
+                    let option_focused = state.option == option_index;
+                    let marker = match &field.kind {
+                        FieldKind::Enum if selected => "(o)",
+                        FieldKind::Enum => "( )",
+                        FieldKind::MultiSelect { .. } if selected => "[x]",
+                        _ => "[ ]",
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            if option_focused {
+                                "      > "
+                            } else {
+                                "        "
+                            }
+                            .to_owned(),
+                            if option_focused { suggestion } else { inactive },
+                        ),
+                        Span::styled(
+                            format!("{marker} "),
+                            if selected { success } else { inactive },
+                        ),
+                        Span::styled(
+                            option.label.clone(),
+                            if option_focused {
+                                Style::default().add_modifier(Modifier::BOLD)
+                            } else {
+                                Style::default()
+                            },
+                        ),
+                    ]));
+                }
+            }
+        }
+
+        lines.push(Line::default());
+        let focused = |focus: Focus| self.focus == focus;
+        lines.push(Line::from(vec![
+            Span::styled(
+                if focused(Focus::Accept) { "> " } else { "  " }.to_owned(),
+                if focused(Focus::Accept) {
+                    success
+                } else {
+                    inactive
+                },
+            ),
+            Span::styled(
+                "Accept".to_owned(),
+                if focused(Focus::Accept) {
+                    success.add_modifier(Modifier::BOLD)
+                } else {
+                    inactive
+                },
+            ),
+            Span::styled("    ".to_owned(), Style::default()),
+            Span::styled(
+                if focused(Focus::Decline) { "> " } else { "  " }.to_owned(),
+                if focused(Focus::Decline) {
+                    error_style
+                } else {
+                    inactive
+                },
+            ),
+            Span::styled(
+                "Decline".to_owned(),
+                if focused(Focus::Decline) {
+                    error_style.add_modifier(Modifier::BOLD)
+                } else {
+                    inactive
+                },
+            ),
+        ]));
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "Enter to confirm \u{00b7} \u{2191}/\u{2193} navigate \u{00b7} Esc cancel".to_owned(),
+            inactive,
+        )));
+        let _ = width;
+        lines
+    }
+
+    fn value_spans(
+        &self,
+        field: &Field,
+        state: &FieldState,
+        focused: bool,
+        suggestion: Style,
+        inactive: Style,
+    ) -> Vec<Span<'static>> {
+        match &field.kind {
+            FieldKind::Text { .. } => {
+                if !state.text.is_empty() {
+                    let mut spans = vec![Span::styled(state.text.clone(), Style::default())];
+                    if focused {
+                        spans.push(Span::styled("\u{258f}".to_owned(), suggestion));
+                    }
+                    spans
+                } else {
+                    vec![Span::styled(
+                        NOT_SET.to_owned(),
+                        inactive.add_modifier(Modifier::ITALIC),
+                    )]
+                }
+            }
+            FieldKind::Boolean => match state.value.as_ref().and_then(Value::as_bool) {
+                Some(value) => vec![Span::styled(
+                    if value { "true" } else { "false" }.to_owned(),
+                    Style::default(),
+                )],
+                None => vec![Span::styled(
+                    NOT_SET.to_owned(),
+                    inactive.add_modifier(Modifier::ITALIC),
+                )],
+            },
+            FieldKind::Enum => match state.value.as_ref().and_then(Value::as_str) {
+                Some(value) => {
+                    let label = field
+                        .options
+                        .iter()
+                        .find(|option| option.value == value)
+                        .map(|option| option.label.clone())
+                        .unwrap_or_else(|| value.to_owned());
+                    vec![Span::styled(label, Style::default())]
+                }
+                None => vec![Span::styled(
+                    NOT_SET.to_owned(),
+                    inactive.add_modifier(Modifier::ITALIC),
+                )],
+            },
+            FieldKind::MultiSelect { .. } => {
+                let labels: Vec<String> = state
+                    .value
+                    .as_ref()
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(|value| {
+                                field
+                                    .options
+                                    .iter()
+                                    .find(|option| option.value == value)
+                                    .map(|option| option.label.clone())
+                                    .unwrap_or_else(|| value.to_owned())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if labels.is_empty() {
+                    vec![Span::styled(
+                        NOT_SET.to_owned(),
+                        inactive.add_modifier(Modifier::ITALIC),
+                    )]
+                } else {
+                    vec![Span::styled(labels.join(", "), Style::default())]
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// URL state machine
+// ---------------------------------------------------------------------------
+
+impl UrlState {
+    fn handle(&mut self, event: InputEvent) -> ElicitationOutcome {
+        match event {
+            InputEvent::Cancel | InputEvent::Interrupt | InputEvent::Eof => {
+                ElicitationOutcome::Answered(ElicitationResult {
+                    action: ElicitationAction::Cancel,
+                    content: None,
+                })
+            }
+            InputEvent::Left | InputEvent::Right | InputEvent::Tab | InputEvent::BackTab => {
+                self.accept_focused = !self.accept_focused;
+                ElicitationOutcome::Pending
+            }
+            InputEvent::Submit => ElicitationOutcome::Answered(ElicitationResult {
+                action: if self.accept_focused {
+                    ElicitationAction::Accept
+                } else {
+                    ElicitationAction::Decline
+                },
+                content: None,
+            }),
+            _ => ElicitationOutcome::Pending,
+        }
+    }
+
+    fn lines(&self, server: &str, message: &str) -> Vec<Line<'static>> {
+        let theme = theme::current();
+        let inactive = theme
+            .style("inactive")
+            .unwrap_or(Style::default().fg(Color::DarkGray));
+        let permission = theme
+            .style("permission")
+            .unwrap_or(Style::default().fg(Color::Cyan));
+        let success = theme
+            .style("success")
+            .unwrap_or(Style::default().fg(Color::Green));
+        let error_style = theme
+            .style("error")
+            .unwrap_or(Style::default().fg(Color::Red));
+
+        let mut lines = vec![
+            Line::from(Span::styled(
+                format!("MCP server \u{201c}{server}\u{201d} wants to open a URL"),
+                permission.add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(message.to_owned(), Style::default())),
+            Line::default(),
+        ];
+        let (before, domain, after) = split_url(&self.url);
+        lines.push(Line::from(vec![
+            Span::styled(before, Style::default()),
+            Span::styled(domain, Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(after, Style::default()),
+        ]));
+        lines.push(Line::default());
+        lines.push(Line::from(vec![
+            Span::styled(
+                if self.accept_focused { "> " } else { "  " }.to_owned(),
+                if self.accept_focused {
+                    success
+                } else {
+                    inactive
+                },
+            ),
+            Span::styled(
+                "Accept".to_owned(),
+                if self.accept_focused {
+                    success.add_modifier(Modifier::BOLD)
+                } else {
+                    inactive
+                },
+            ),
+            Span::styled("    ".to_owned(), Style::default()),
+            Span::styled(
+                if self.accept_focused { "  " } else { "> " }.to_owned(),
+                if self.accept_focused {
+                    inactive
+                } else {
+                    error_style
+                },
+            ),
+            Span::styled(
+                "Decline".to_owned(),
+                if self.accept_focused {
+                    inactive
+                } else {
+                    error_style.add_modifier(Modifier::BOLD)
+                },
+            ),
+        ]));
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "Enter to confirm \u{00b7} \u{2190}/\u{2192} switch \u{00b7} Esc cancel".to_owned(),
+            inactive,
+        )));
+        lines
+    }
+}
+
+/// Split a URL into the text before its host, the host, and the rest, so the
+/// host can be emphasised like legacy's `urlBeforeDomain`/`domain`/
+/// `urlAfterDomain` (`ElicitationDialog.tsx:1030-1042`).
+fn split_url(url: &str) -> (String, String, String) {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return (String::new(), url.to_owned(), String::new());
+    };
+    let Some(domain) = parsed.host_str() else {
+        return (String::new(), url.to_owned(), String::new());
+    };
+    match url.find(domain) {
+        Some(index) => (
+            url[..index].to_owned(),
+            domain.to_owned(),
+            url[index + domain.len()..].to_owned(),
+        ),
+        None => (String::new(), url.to_owned(), String::new()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// painting / terminal loop
+// ---------------------------------------------------------------------------
+
+/// Paint the dialog over `out`, drive it from `events`, and take its rows back
+/// on the way out. The event source is a parameter so a test can feed known
+/// keys to the real painter and still check the row accounting.
+///
+/// Only tests call this; [`ask`] uses [`run`], which reads the terminal.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn drive<W: Write, I: Iterator<Item = Event>>(
+    out: &mut W,
+    dialog: &mut ElicitationDialog,
+    width: u16,
+    mut events: I,
+) -> io::Result<ElicitationOutcome> {
+    let mut painted = 0usize;
+    let outcome = loop {
+        repaint(out, dialog, width, &mut painted)?;
+        let Some(event) = events.next() else {
+            break ElicitationOutcome::Answered(ElicitationResult {
+                action: ElicitationAction::Cancel,
+                content: None,
+            });
+        };
+        match event {
+            Event::Key(key) => match dialog.handle_key_event(&key) {
+                ElicitationOutcome::Pending => {}
+                outcome => break outcome,
+            },
+            Event::Paste(text) => {
+                for character in text.chars().filter(|character| !character.is_control()) {
+                    let key = KeyEvent::new(
+                        crossterm::event::KeyCode::Char(character),
+                        crossterm::event::KeyModifiers::NONE,
+                    );
+                    if let ElicitationOutcome::Answered(outcome) = dialog.handle_key_event(&key) {
+                        erase(out, painted)?;
+                        return Ok(ElicitationOutcome::Answered(outcome));
+                    }
+                }
+            }
+            Event::Resize(..) => {}
+            _ => {}
+        }
+    };
+    erase(out, painted)?;
+    Ok(outcome)
+}
+
+/// Paint the dialog and drive it from the terminal's own events. Raw mode is
+/// enabled here and restored on every exit path.
+pub fn run<W: Write>(
+    out: &mut W,
+    dialog: &mut ElicitationDialog,
+) -> io::Result<ElicitationOutcome> {
+    let mut width = terminal_size().map(|(width, _)| width).unwrap_or(80);
+    enable_raw_mode()?;
+    let _raw = RawRestore;
+    let mut painted = 0usize;
+    let outcome = loop {
+        repaint(out, dialog, width, &mut painted)?;
+        if !poll(Duration::from_millis(200))? {
+            continue;
+        }
+        match read()? {
+            Event::Key(key) => match dialog.handle_key_event(&key) {
+                ElicitationOutcome::Pending => {}
+                outcome => break outcome,
+            },
+            Event::Paste(text) => {
+                for character in text.chars().filter(|character| !character.is_control()) {
+                    let key = KeyEvent::new(
+                        crossterm::event::KeyCode::Char(character),
+                        crossterm::event::KeyModifiers::NONE,
+                    );
+                    if let ElicitationOutcome::Answered(outcome) = dialog.handle_key_event(&key) {
+                        erase(out, painted)?;
+                        return Ok(ElicitationOutcome::Answered(outcome));
+                    }
+                }
+            }
+            // Ink reflows on resize; the next repaint must use the new width.
+            Event::Resize(new_width, _) => width = new_width,
+            _ => {}
+        }
+    };
+    erase(out, painted)?;
+    Ok(outcome)
+}
+
+fn repaint<W: Write>(
+    out: &mut W,
+    dialog: &ElicitationDialog,
+    width: u16,
+    painted: &mut usize,
+) -> io::Result<()> {
+    erase(out, *painted)?;
+    *painted = 0;
+    let rendered = dialog.render(width);
+    for line in ui::lines_at(&rendered.buffer, colour::level()) {
+        queue!(out, Print(line.as_str()), Print("\r\n"))?;
+        *painted += 1;
+    }
+    out.flush()
+}
+
+fn erase<W: Write>(out: &mut W, rows: usize) -> io::Result<()> {
+    if rows == 0 {
+        return Ok(());
+    }
+    queue!(
+        out,
+        MoveToColumn(0),
+        crossterm::cursor::MoveUp(rows as u16),
+        Clear(ClearType::FromCursorDown)
+    )?;
+    out.flush()
+}
+
+struct RawRestore;
+
+impl Drop for RawRestore {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// process launch (URL mode)
+// ---------------------------------------------------------------------------
+
+/// The program and arguments used to open a URL, returned as data so a test can
+/// prove no shell is involved. `rundll32 url,OpenURL` is legacy's Windows
+/// opener (`src/utils/browser.ts:49-56`) and the one [`crate::auth`] uses.
+fn browser_command(url: &str) -> (&'static str, Vec<String>) {
+    ("rundll32", vec!["url,OpenURL".to_owned(), url.to_owned()])
+}
+
+fn open_browser(url: &str) -> bool {
+    let (program, args) = browser_command(url);
+    std::process::Command::new(program)
+        .args(&args)
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// Ask one elicitation on the terminal.
+///
+/// A missing terminal (or an I/O failure) answers `cancel`, which is the
+/// headless default the transport keeps when no responder is installed.
+pub fn ask(server: &str, request: &ElicitationRequest) -> ElicitationResult {
+    if !interactive_terminal_available() {
+        return ElicitationResult {
+            action: ElicitationAction::Cancel,
+            content: None,
+        };
+    }
+    let _pause = DialogPause::new();
+    let mut dialog = ElicitationDialog::new(server, request);
+    let mut out = io::stdout();
+    match run(&mut out, &mut dialog) {
+        Ok(ElicitationOutcome::Answered(result)) => {
+            if matches!(request, ElicitationRequest::Url { .. })
+                && result.action == ElicitationAction::Accept
+                && let ElicitationRequest::Url { url, .. } = request
+            {
+                let _ = open_browser(url);
+            }
+            result
+        }
+        _ => ElicitationResult {
+            action: ElicitationAction::Cancel,
+            content: None,
+        },
+    }
+}
+
+/// The production [`ElicitationResponder`]: a unit value because the dialog
+/// owns all of its state for the lifetime of one [`ask`] call.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TerminalElicitationResponder;
+
+impl ElicitationResponder for TerminalElicitationResponder {
+    fn answer(&self, prompt: &ElicitationPrompt<'_>) -> ElicitationResult {
+        ask(prompt.server, prompt.request)
+    }
+}
+
+/// The responder `run_tui` installs into [`crate::mcp`].
+pub fn responder() -> std::sync::Arc<dyn ElicitationResponder> {
+    std::sync::Arc::new(TerminalElicitationResponder)
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
+
+    use super::*;
+
+    fn press(dialog: &mut ElicitationDialog, code: KeyCode) -> ElicitationOutcome {
+        dialog.handle_key_event(&KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn type_text(dialog: &mut ElicitationDialog, text: &str) {
+        for character in text.chars() {
+            assert_eq!(
+                press(dialog, KeyCode::Char(character)),
+                ElicitationOutcome::Pending
+            );
+        }
+    }
+
+    fn form(requested_schema: Value) -> ElicitationRequest {
+        ElicitationRequest::Form {
+            message: "Please fill this in".to_owned(),
+            requested_schema,
+        }
+    }
+
+    fn url_dialog() -> ElicitationDialog {
+        ElicitationDialog::new(
+            "slack",
+            &ElicitationRequest::Url {
+                message: "Authorize the app".to_owned(),
+                elicitation_id: "e-1".to_owned(),
+                url: "https://example.test/authorize?state=1".to_owned(),
+            },
+        )
+    }
+
+    fn rendered(dialog: &ElicitationDialog) -> String {
+        dialog
+            .render(100)
+            .buffer
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn defaults_seed_every_field_kind_and_render_titles_and_descriptions() {
+        let dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({
+                "type":"object",
+                "required":["name"],
+                "properties":{
+                    "name":{"type":"string","title":"Full name","description":"As on the badge","default":"Ada"},
+                    "age":{"type":"integer","minimum":0,"maximum":150,"default":36},
+                    "admin":{"type":"boolean","default":false},
+                    "team":{"type":"string","enum":["a","b"],"enumNames":["Alpha","Beta"],"default":"b"},
+                    "tags":{"type":"array","items":{"type":"string","enum":["x","y"]},"default":["y"]}
+                }
+            })),
+        );
+        let text = rendered(&dialog);
+        assert!(
+            text.contains("MCP server \u{201c}slack\u{201d} requests your input"),
+            "{text}"
+        );
+        assert!(text.contains("Full name"), "title renders: {text}");
+        assert!(
+            text.contains("As on the badge"),
+            "description renders: {text}"
+        );
+        assert!(text.contains("Ada"), "string default renders: {text}");
+        assert!(text.contains("36"), "integer default renders: {text}");
+        assert!(text.contains("false"), "boolean default renders: {text}");
+        assert!(text.contains("Beta"), "enum label renders: {text}");
+        assert!(text.contains('y'), "multi default renders: {text}");
+
+        // Every default is accepted without touching the form.
+        let mut dialog = dialog;
+        let outcome = press(&mut dialog, KeyCode::Enter); // text -> age
+        assert_eq!(outcome, ElicitationOutcome::Pending);
+        let outcome = press(&mut dialog, KeyCode::Enter); // age -> admin
+        assert_eq!(outcome, ElicitationOutcome::Pending);
+        let outcome = press(&mut dialog, KeyCode::Enter); // admin -> team
+        assert_eq!(outcome, ElicitationOutcome::Pending);
+        let outcome = press(&mut dialog, KeyCode::Enter); // team -> tags
+        assert_eq!(outcome, ElicitationOutcome::Pending);
+        let outcome = press(&mut dialog, KeyCode::Enter); // tags -> Accept
+        assert_eq!(outcome, ElicitationOutcome::Pending);
+        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("accept did not answer");
+        };
+        assert_eq!(result.action, ElicitationAction::Accept);
+        assert_eq!(
+            result.content,
+            Some(json!({"name":"Ada","age":36,"admin":false,"team":"b","tags":["y"]}))
+        );
+    }
+
+    #[test]
+    fn required_fields_block_accept_and_focus_the_first_missing_row() {
+        let mut dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({
+                "type":"object",
+                "required":["name"],
+                "properties":{
+                    "age":{"type":"number"},
+                    "name":{"type":"string"}
+                }
+            })),
+        );
+        // Focus starts on `age`; Down twice reaches Accept (age, name, Accept).
+        assert_eq!(
+            press(&mut dialog, KeyCode::Down),
+            ElicitationOutcome::Pending
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Down),
+            ElicitationOutcome::Pending
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        let text = rendered(&dialog);
+        assert!(text.contains(REQUIRED_ERROR), "{text}");
+        // Accept moved the focus back to the bad row (name), so typing fills it.
+        type_text(&mut dialog, "Ada");
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        let outcome = press(&mut dialog, KeyCode::Enter);
+        let ElicitationOutcome::Answered(result) = outcome else {
+            panic!("accept did not answer: {outcome:?}");
+        };
+        assert_eq!(result.content, Some(json!({"name":"Ada"})));
+    }
+
+    #[test]
+    fn text_validation_blocks_accept_until_the_value_is_fixed() {
+        let mut dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({
+                "type":"object",
+                "properties":{"name":{"type":"string","minLength":3,"maxLength":5}}
+            })),
+        );
+        type_text(&mut dialog, "ab");
+        let text = rendered(&dialog);
+        assert!(text.contains("Must be at least 3 characters"), "{text}");
+        // Enter moves to Accept; Enter is refused while the error stands.
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        assert!(dialog.states_error_for_test("name"));
+        // Fix it.
+        type_text(&mut dialog, "c");
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        let outcome = press(&mut dialog, KeyCode::Enter);
+        let ElicitationOutcome::Answered(result) = outcome else {
+            panic!("accept did not answer: {outcome:?}");
+        };
+        assert_eq!(result.content, Some(json!({"name":"abc"})));
+    }
+
+    #[test]
+    fn number_and_integer_validation_uses_the_legacy_range_text() {
+        let mut dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({
+                "type":"object",
+                "properties":{"count":{"type":"integer","minimum":2,"maximum":4}}
+            })),
+        );
+        type_text(&mut dialog, "1");
+        let text = rendered(&dialog);
+        assert!(
+            text.contains("Must be an integer between 2 and 4"),
+            "{text}"
+        );
+        // Backspace to empty unsets (and clears the error), then type 3.
+        assert_eq!(
+            press(&mut dialog, KeyCode::Backspace),
+            ElicitationOutcome::Pending
+        );
+        assert!(!dialog.states_error_for_test("count"));
+        type_text(&mut dialog, "3");
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        let outcome = press(&mut dialog, KeyCode::Enter);
+        let ElicitationOutcome::Answered(result) = outcome else {
+            panic!("accept did not answer: {outcome:?}");
+        };
+        assert_eq!(result.content, Some(json!({"count":3})));
+    }
+
+    #[test]
+    fn boolean_space_toggles_and_y_n_answers_directly() {
+        let mut dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({"type":"object","properties":{"flag":{"type":"boolean"}}})),
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Char(' ')),
+            ElicitationOutcome::Pending
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        let outcome = press(&mut dialog, KeyCode::Enter);
+        let ElicitationOutcome::Answered(result) = outcome else {
+            panic!("accept did not answer: {outcome:?}");
+        };
+        assert_eq!(result.content, Some(json!({"flag":true})));
+
+        let mut dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({"type":"object","properties":{"flag":{"type":"boolean"}}})),
+        );
+        type_text(&mut dialog, "n");
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("accept did not answer");
+        };
+        assert_eq!(result.content, Some(json!({"flag":false})));
+    }
+
+    #[test]
+    fn enum_accordion_selects_with_space_and_advances_with_enter() {
+        let mut dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({
+                "type":"object",
+                "properties":{"team":{"type":"string","enum":["a","b"],"enumNames":["Alpha","Beta"]}}
+            })),
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Right),
+            ElicitationOutcome::Pending
+        );
+        assert!(dialog.states_expanded_for_test("team"));
+        assert_eq!(
+            press(&mut dialog, KeyCode::Down),
+            ElicitationOutcome::Pending
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Char(' ')),
+            ElicitationOutcome::Pending
+        );
+        // Space collapsed the accordion; Enter advances to Accept.
+        assert!(!dialog.states_expanded_for_test("team"));
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        let outcome = press(&mut dialog, KeyCode::Enter);
+        let ElicitationOutcome::Answered(result) = outcome else {
+            panic!("accept did not answer: {outcome:?}");
+        };
+        assert_eq!(result.content, Some(json!({"team":"b"})));
+    }
+
+    #[test]
+    fn escape_inside_an_expanded_accordion_collapses_before_it_cancels() {
+        let mut dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({
+                "type":"object",
+                "properties":{"team":{"type":"string","enum":["a","b"],"enumNames":["Alpha","Beta"]}}
+            })),
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Right),
+            ElicitationOutcome::Pending
+        );
+        assert!(dialog.states_expanded_for_test("team"));
+        assert_eq!(
+            press(&mut dialog, KeyCode::Esc),
+            ElicitationOutcome::Pending,
+            "Esc on an open accordion collapses it, it does not answer"
+        );
+        assert!(!dialog.states_expanded_for_test("team"));
+        let outcome = press(&mut dialog, KeyCode::Esc);
+        let ElicitationOutcome::Answered(result) = outcome else {
+            panic!("the second Esc cancels: {outcome:?}");
+        };
+        assert!(matches!(result.action, ElicitationAction::Cancel));
+        assert!(result.content.is_none());
+    }
+
+    #[test]
+    fn multi_select_toggles_and_reports_min_max_errors() {
+        let mut dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({
+                "type":"object",
+                "properties":{
+                    "tags":{"type":"array","minItems":2,"maxItems":2,"items":{"type":"string","enum":["x","y","z"]}}
+                }
+            })),
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Right),
+            ElicitationOutcome::Pending
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Char(' ')),
+            ElicitationOutcome::Pending
+        );
+        let text = rendered(&dialog);
+        assert!(text.contains("Select at least 2 items"), "{text}");
+        assert_eq!(
+            press(&mut dialog, KeyCode::Down),
+            ElicitationOutcome::Pending
+        );
+        // Enter checks the focused option, collapses, and advances to Accept.
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        let text = rendered(&dialog);
+        assert!(!text.contains("Select at least 2 items"), "{text}");
+        let outcome = press(&mut dialog, KeyCode::Enter);
+        let ElicitationOutcome::Answered(result) = outcome else {
+            panic!("accept did not answer: {outcome:?}");
+        };
+        assert_eq!(result.content, Some(json!({"tags":["x","y"]})));
+    }
+
+    #[test]
+    fn decline_and_cancel_serialize_without_content() {
+        let mut dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({"type":"object","properties":{"name":{"type":"string"}}})),
+        );
+        // Down from the only field reaches Accept, Down again Decline.
+        assert_eq!(
+            press(&mut dialog, KeyCode::Down),
+            ElicitationOutcome::Pending
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Down),
+            ElicitationOutcome::Pending
+        );
+        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("decline did not answer");
+        };
+        assert_eq!(result.action, ElicitationAction::Decline);
+        assert_eq!(result.to_value(), json!({"action":"decline"}));
+
+        let mut dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({"type":"object","properties":{"name":{"type":"string"}}})),
+        );
+        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Esc) else {
+            panic!("escape did not answer");
+        };
+        assert_eq!(result.action, ElicitationAction::Cancel);
+        assert_eq!(result.to_value(), json!({"action":"cancel"}));
+    }
+
+    #[test]
+    fn a_form_with_no_fields_accepts_an_empty_object() {
+        let mut dialog =
+            ElicitationDialog::new("slack", &form(json!({"type":"object","properties":{}})));
+        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("accept did not answer");
+        };
+        assert_eq!(result.action, ElicitationAction::Accept);
+        assert_eq!(result.content, Some(json!({})));
+    }
+
+    #[test]
+    fn url_mode_accept_and_decline_are_plain_actions() {
+        let mut dialog = url_dialog();
+        let text = rendered(&dialog);
+        assert!(
+            text.contains("requests your input") || text.contains("wants to open a URL"),
+            "{text}"
+        );
+        assert!(text.contains("example.test"), "the host renders: {text}");
+        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("url accept did not answer");
+        };
+        assert_eq!(result.action, ElicitationAction::Accept);
+        assert_eq!(result.to_value(), json!({"action":"accept"}));
+
+        let mut dialog = url_dialog();
+        assert_eq!(
+            press(&mut dialog, KeyCode::Right),
+            ElicitationOutcome::Pending
+        );
+        let ElicitationOutcome::Answered(result) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("url decline did not answer");
+        };
+        assert_eq!(result.action, ElicitationAction::Decline);
+        assert_eq!(result.to_value(), json!({"action":"decline"}));
+    }
+
+    #[test]
+    fn browser_command_is_data_and_never_a_shell_line() {
+        let (program, args) = browser_command("https://example.test/a?b=1&c=2");
+        assert_eq!(program, "rundll32");
+        assert_eq!(args, vec!["url,OpenURL", "https://example.test/a?b=1&c=2"]);
+    }
+
+    #[test]
+    fn drive_paints_and_erases_the_same_row_count() {
+        let mut out = Vec::new();
+        let mut dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({"type":"object","properties":{"name":{"type":"string"}}})),
+        );
+        let events = vec![Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))];
+        let outcome = drive(&mut out, &mut dialog, 80, events.into_iter()).unwrap();
+        assert_eq!(
+            outcome,
+            ElicitationOutcome::Answered(ElicitationResult {
+                action: ElicitationAction::Cancel,
+                content: None
+            })
+        );
+        let printed = String::from_utf8(out).unwrap();
+        let rows = printed.matches("\r\n").count();
+        // Esc removes exactly the rows the last repaint printed: the erase
+        // sequence moves up `rows` and clears from the cursor down.
+        assert!(
+            printed.contains(&format!("\u{1b}[{}A", rows)),
+            "{printed:?}"
+        );
+    }
+
+    /// A required multi-select with no `minItems` must still block Accept.
+    /// `validate_multi` clears the error when `minItems` is absent, so running
+    /// it after the required check used to erase `This field is required` and
+    /// let the empty form through (`ElicitationDialog.tsx:607-626,731-743`).
+    #[test]
+    fn a_required_multi_select_without_min_items_blocks_an_empty_accept() {
+        let mut dialog = ElicitationDialog::new(
+            "slack",
+            &form(json!({
+                "type":"object",
+                "required":["tags"],
+                "properties":{
+                    "tags":{"type":"array","items":{"type":"string","enum":["x","y"]}}
+                }
+            })),
+        );
+        // Field -> Accept is refused; the focus returns to the missing field.
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        assert!(dialog.states_error_for_test("tags"));
+        let text = rendered(&dialog);
+        assert!(text.contains(REQUIRED_ERROR), "{text}");
+        // Select one value and accept.
+        assert_eq!(
+            press(&mut dialog, KeyCode::Right),
+            ElicitationOutcome::Pending
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Char(' ')),
+            ElicitationOutcome::Pending
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        let outcome = press(&mut dialog, KeyCode::Enter);
+        let ElicitationOutcome::Answered(result) = outcome else {
+            panic!("accept did not answer: {outcome:?}");
+        };
+        assert_eq!(result.action, ElicitationAction::Accept);
+        assert_eq!(result.content, Some(json!({"tags":["x"]})));
+    }
+
+    /// Test-only accessors so assertions read the state machine rather than
+    /// re-parsing the rendered frame.
+    impl ElicitationDialog {
+        fn states_error_for_test(&self, name: &str) -> bool {
+            let DialogKind::Form(form) = &self.kind else {
+                return false;
+            };
+            form.fields
+                .iter()
+                .position(|field| field.name == name)
+                .is_some_and(|index| form.states[index].error.is_some())
+        }
+
+        fn states_expanded_for_test(&self, name: &str) -> bool {
+            let DialogKind::Form(form) = &self.kind else {
+                return false;
+            };
+            form.fields
+                .iter()
+                .position(|field| field.name == name)
+                .is_some_and(|index| form.states[index].expanded)
+        }
+    }
+}

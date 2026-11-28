@@ -1,0 +1,1542 @@
+//! The interactive `AskUserQuestion` prompt.
+//!
+//! Ported from `src/components/permissions/AskUserQuestionPermissionRequest/`
+//! (`AskUserQuestionPermissionRequest.tsx`, `QuestionView.tsx`,
+//! `SubmitQuestionsView.tsx`, `use-multiple-choice-state.ts`) and installed as
+//! the production [`QuestionResponder`] by `ToolRegistry::discover` for
+//! interactive sessions. A non-interactive run installs nothing and the tool
+//! keeps its "requires an interactive answer source" bail.
+//!
+//! # What the dialog reproduces
+//!
+//! * One question at a time, 1-4 questions and 2-4 options (the tool's own
+//!   [`parse_questions`](crate::tools::ask_user) enforces the counts before the
+//!   responder is called).
+//! * Up/Down move between the options; digits `1..=n` jump to (or, in a
+//!   multiSelect question, toggle) option `n`. Legacy's `Select` does both
+//!   (`src/components/CustomSelect/use-select-input.ts:241-281`).
+//! * Enter selects the focused row. A single question that is single-select
+//!   auto-submits — legacy's `handleQuestionAnswer` submits immediately when
+//!   `questions.length === 1 && !isMultiSelect`
+//!   (`AskUserQuestionPermissionRequest.tsx:442-450`).
+//! * Space toggles the focused option in a multiSelect question
+//!   (`use-multi-select-state.ts:354-381`); Enter toggles too, and the extra
+//!   `Submit`/`Next` row (legacy's `submitButtonText`,
+//!   `QuestionView.tsx:299-312`) advances when focused.
+//! * The automatic last row is "Other", an inline text field. Its text becomes
+//!   the answer for a single-select question, or the final comma-separated part
+//!   of a multiSelect answer (`handleQuestionAnswer`, `:423-452`). The same text
+//!   is returned as the question's `notes` annotation
+//!   (`submitAnswers`, `:381-397`). While Other is focused every printing key
+//!   types literally — Space included — because legacy's multi-select handler
+//!   lets every non-navigation key fall through to the focused input
+//!   (`use-multi-select-state.ts:253-265`), and editing the text also selects
+//!   or deselects the Other value (`:217-244`).
+//! * Left/Right and Tab/Shift+Tab move between questions, the `Tabs` bindings
+//!   `QuestionView` mounts (`:484-536`).
+//! * Down from the last row focuses the footer's "Chat about this" action
+//!   (`QuestionView.tsx:271-389`), rendered as the numbered row legacy draws
+//!   below the select. Enter on it rejects the call with the
+//!   legacy feedback paragraph (`handleRespondToClaude`,
+//!   `AskUserQuestionPermissionRequest.tsx:292-330`) so the model can
+//!   reformulate; Esc still cancels. Up from the first option wraps to the
+//!   last option row — Other — which is the `Select`'s own focus wrap
+//!   (`use-select-navigation.ts:128-136`); the footer is not part of it.
+//! * In a multiSelect question, plain `j`/`k` move focus like Down/Up
+//!   (`use-multi-select-state.ts:292-345`). Single-select's `Select` binds
+//!   only arrows and Ctrl+P/N, so letters stay inert there. While Other is
+//!   focused they type literally in both modes.
+//! * Esc cancels. Legacy's cancel path calls `toolUseConfirm.onReject()`
+//!   (`:267-290`), i.e. the tool call fails rather than returning an empty
+//!   answer; [`ask`] bails with the same refusal the test responder uses.
+//! * After the last answer the submit view lists the answers and warns when
+//!   some question is unanswered (`SubmitQuestionsView.tsx:56-75`); Enter on
+//!   "Submit answers" returns them, Enter on (or Esc from) "Cancel" cancels.
+//!
+//! # Preview pane
+//!
+//! Legacy renders an option's `preview` in a bordered monospace box
+//! (`PreviewBox.tsx`) whenever the focused option carries one, and only for
+//! single-select questions (`QuestionView.tsx:235`). The content is passed
+//! through `applyMarkdown` — for BOTH the `markdown` and `html` preview formats;
+//! of the two, only HTML is validated (`validateHtmlPreview`,
+//! `AskUserQuestionTool.tsx:247-265`). This port reuses
+//! [`super::markdown::styled_rows_at_width`], the same renderer the transcript
+//! uses for assistant messages, so headings, emphasis, code spans, list
+//! markers, blockquote bars and tables carry their markdown styling. HTML
+//! previews render as their source text, which is what legacy's
+//! `applyMarkdown` produces too: it does not parse HTML either. Clipping and
+//! the truncation bar follow `PreviewBox.tsx:99-152`. The validation gate in
+//! `ask_user::execute` stays unchanged.
+//!
+//! # Row accounting
+//!
+//! Same rule as [`super::approval_dialog`]: [`QuestionDialog::render`] builds one
+//! buffer and its height is both what is printed and what is erased. The live
+//! band may already hold rows above the prompt, so the dialog paints below the
+//! cursor and walks back over exactly its own rows.
+//!
+//! # Keys a test cannot prove
+//!
+//! The tests below drive constructed [`KeyEvent`]s, which proves the mapping
+//! from crossterm codes to answers, not that a real console delivers them. No
+//! PTY test was run for this dialog; the PTY harness (`crate::pty`,
+//! `tests/tui_pty_acceptance.rs`) covers the shell's turn loop, not this
+//! responder. The shipped CLI's install call is `main.rs`'s, and the plan-mode
+//! "Skip interview" footer has no analogue here because the responder receives
+//! no permission mode.
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use crossterm::{
+    cursor::MoveToColumn,
+    event::{Event, KeyEvent, KeyEventKind, poll, read},
+    queue,
+    style::Print,
+    terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size as terminal_size},
+};
+use ratatui::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Paragraph, Widget},
+};
+
+use super::{
+    InputEvent, busy_turn::DialogPause, colour, interactive_terminal_available, map_key, markdown,
+    theme, ui,
+};
+use crate::tools::{Annotation, Question, QuestionAnswers, QuestionResponder};
+
+/// The label legacy gives the free-text row (`QuestionView.tsx:205-213`). The
+/// internal value is `__other__`; the model only ever sees the typed text.
+const OTHER_LABEL: &str = "Other";
+
+/// The footer action legacy appends after the option list
+/// (`QuestionView.tsx:334-369`).
+const CHAT_ABOUT_THIS: &str = "Chat about this";
+
+/// Legacy's rejection prefix when the user supplies feedback instead of
+/// plain-cancelling (`REJECT_MESSAGE_WITH_REASON_PREFIX`, `messages.ts:214-215`;
+/// `cancelAndAbort`, `PermissionContext.ts:154-175`). `ask` puts this in the
+/// error the tool reports, which is the port's `is_error: true` result.
+const REJECT_MESSAGE_WITH_REASON_PREFIX: &str = "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\n";
+
+/// Preview rows shown before truncation. Legacy's `PreviewBox` defaults to 20
+/// but caps against the content area (`PreviewBox.tsx:99-123`); the port keeps a
+/// smaller fixed budget because the option list shares the frame.
+const MAX_PREVIEW_LINES: usize = 10;
+
+/// Widest preview box, matching `PreviewBox`'s `minWidth` default plus borders.
+const MAX_PREVIEW_WIDTH: usize = 72;
+
+/// Narrowest box interior: `PreviewBox`'s `minWidth` is 40 columns including
+/// the two borders and the space on each side.
+const MIN_PREVIEW_INNER_WIDTH: usize = 36;
+
+/// One question's editable state.
+#[derive(Clone, Debug, Default)]
+struct QuestionState {
+    /// Focused row: `0..options.len()` are options, `options.len()` is "Other",
+    /// and (multiSelect only) `options.len()+1` is the Submit/Next row.
+    focus: usize,
+    /// Committed single-select answer. `None` until Enter lands on a row with a
+    /// usable value.
+    answer: Option<String>,
+    /// Multi-select answers in toggle order. Legacy's
+    /// `use-multi-select-state` pushes on select and filters on deselect, so the
+    /// order is the user's, not the option list's.
+    selected: Vec<String>,
+    /// Whether "Other" participates in a multiSelect answer. Single-select uses
+    /// [`Self::answer`] and [`Self::other`] instead.
+    other_selected: bool,
+    /// Inline "Other" text. Typed only while the Other row is focused, exactly
+    /// like legacy's `SelectInputOption`.
+    other: String,
+}
+
+/// The dialog's outcome. `Pending` is not returned by [`drive`]/[`run`]; it is
+/// the per-keystroke "still open" value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialogOutcome {
+    Pending,
+    Answered(QuestionAnswers),
+    /// "Chat about this": legacy rejects the tool call with this feedback so
+    /// the model reformulates the question (`handleRespondToClaude`,
+    /// `AskUserQuestionPermissionRequest.tsx:292-330`).
+    Feedback(String),
+    Cancelled,
+}
+
+/// The mutable dialog: the questions, the answers so far, and which screen is
+/// showing. `index == questions.len()` is legacy's submit view.
+pub struct QuestionDialog {
+    questions: Vec<Question>,
+    states: Vec<QuestionState>,
+    index: usize,
+    /// Focus in the submit view: 0 = "Submit answers", 1 = "Cancel".
+    submit_focus: usize,
+}
+
+impl QuestionDialog {
+    pub fn new(questions: &[Question]) -> Self {
+        Self {
+            questions: questions.to_vec(),
+            states: vec![QuestionState::default(); questions.len()],
+            index: 0,
+            submit_focus: 0,
+        }
+    }
+
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    pub fn in_submit_view(&self) -> bool {
+        self.index >= self.questions.len()
+    }
+
+    /// Legacy's `hideSubmitTab`: a single, single-select question auto-submits,
+    /// so there is no review tab (`AskUserQuestionPermissionRequest.tsx:264`).
+    fn hide_submit_tab(&self) -> bool {
+        self.questions.len() == 1 && !self.questions[0].multi_select
+    }
+
+    /// Highest navigable index: the last question, or the submit view when it
+    /// exists.
+    fn max_index(&self) -> usize {
+        if self.hide_submit_tab() {
+            self.questions.len().saturating_sub(1)
+        } else {
+            self.questions.len()
+        }
+    }
+
+    fn other_row(&self) -> Option<usize> {
+        self.questions.get(self.index).map(|q| q.options.len())
+    }
+
+    /// The footer row. Legacy's footer sits below the whole `Select`, and Down
+    /// from its last item focuses it (`onDownFromLastItem`,
+    /// `QuestionView.tsx:298-312,334-389`). The submit row, when present,
+    /// precedes it.
+    fn footer_row(&self) -> Option<usize> {
+        self.questions.get(self.index).map(|q| {
+            if q.multi_select {
+                q.options.len() + 2
+            } else {
+                q.options.len() + 1
+            }
+        })
+    }
+
+    fn other_focused(&self) -> bool {
+        !self.in_submit_view() && self.other_row() == Some(self.states[self.index].focus)
+    }
+
+    fn footer_focused(&self) -> bool {
+        !self.in_submit_view() && self.footer_row() == Some(self.states[self.index].focus)
+    }
+
+    fn move_focus(&mut self, delta: isize) {
+        if self.in_submit_view() {
+            self.submit_focus = (self.submit_focus as isize + delta).clamp(0, 1) as usize;
+            return;
+        }
+        let footer = self.footer_row().unwrap_or(0);
+        // The footer is not a `Select` row, so the select's own focus wraps
+        // inside its option list (`use-select-navigation.ts:128-136`, "Wrap to
+        // last item if at the beginning"). The last option is "Other"; a
+        // multiSelect question's Submit button is a separate focus state
+        // (`use-multi-select-state.ts:292-345`), not the wrap target.
+        let last_row = footer.saturating_sub(1);
+        let wrap_target = self.other_row().unwrap_or(0).min(last_row);
+        let current = self.states[self.index].focus.min(footer);
+        let next = if current == footer {
+            if delta < 0 { last_row } else { footer }
+        } else if delta < 0 {
+            if current == 0 {
+                wrap_target
+            } else {
+                current - 1
+            }
+        } else if current >= last_row {
+            footer
+        } else {
+            current + 1
+        };
+        self.states[self.index].focus = next;
+    }
+
+    fn next_question(&mut self) {
+        if self.index < self.max_index() {
+            self.index += 1;
+            if !self.in_submit_view() {
+                self.states[self.index].focus = 0;
+            } else {
+                self.submit_focus = 0;
+            }
+        }
+    }
+
+    fn previous_question(&mut self) {
+        if self.index > 0 {
+            self.index -= 1;
+            self.states[self.index].focus = 0;
+        }
+    }
+
+    fn toggle_option(&mut self, option: usize) {
+        let question = &self.questions[self.index];
+        let Some(option) = question.options.get(option) else {
+            return;
+        };
+        let state = &mut self.states[self.index];
+        if let Some(position) = state
+            .selected
+            .iter()
+            .position(|label| label == &option.label)
+        {
+            state.selected.remove(position);
+        } else {
+            state.selected.push(option.label.clone());
+        }
+    }
+
+    /// Enter/Return in the question view.
+    fn submit_key(&mut self) -> DialogOutcome {
+        if self.in_submit_view() {
+            return match self.submit_focus {
+                0 => DialogOutcome::Answered(self.answers()),
+                _ => DialogOutcome::Cancelled,
+            };
+        }
+        let multi_select = self.questions[self.index].multi_select;
+        let option_count = self.questions[self.index].options.len();
+        let focus = self.states[self.index].focus;
+        if focus == self.footer_row().unwrap_or(usize::MAX) {
+            return DialogOutcome::Feedback(self.chat_feedback());
+        }
+        if multi_select {
+            if focus < option_count {
+                self.toggle_option(focus);
+            } else if focus == option_count {
+                let state = &mut self.states[self.index];
+                state.other_selected = !state.other_selected;
+            } else {
+                return self.advance_after_question();
+            }
+            DialogOutcome::Pending
+        } else if focus < option_count {
+            let label = self.questions[self.index].options[focus].label.clone();
+            self.states[self.index].answer = Some(label);
+            self.advance_after_question()
+        } else {
+            let text = self.states[self.index].other.trim().to_owned();
+            if text.is_empty() {
+                return DialogOutcome::Pending;
+            }
+            self.states[self.index].answer = Some(text);
+            self.advance_after_question()
+        }
+    }
+
+    /// Legacy's `handleRespondToClaude` (`AskUserQuestionPermissionRequest.tsx:292-330`).
+    fn chat_feedback(&self) -> String {
+        let answers = self.answers();
+        let questions = self
+            .questions
+            .iter()
+            .map(|question| {
+                match answers
+                    .answers
+                    .iter()
+                    .find(|(name, _)| name == &question.question)
+                {
+                    Some((_, answer)) => {
+                        format!("- \"{}\"\n  Answer: {answer}", question.question)
+                    }
+                    None => format!("- \"{}\"\n  (No answer provided)", question.question),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "The user wants to clarify these questions.\n    \
+             This means they may have additional information, context or questions for you.\n    \
+             Take their response into account and then reformulate the questions if appropriate.\n    \
+             Start by asking them what they would like to clarify.\n\n    \
+             Questions asked:\n{questions}"
+        )
+    }
+
+    /// Leave a question after an answer: auto-submit, next question, or the
+    /// review screen.
+    fn advance_after_question(&mut self) -> DialogOutcome {
+        if self.hide_submit_tab() {
+            return DialogOutcome::Answered(self.answers());
+        }
+        if self.index + 1 < self.questions.len() {
+            self.index += 1;
+            self.states[self.index].focus = 0;
+            DialogOutcome::Pending
+        } else {
+            self.index = self.questions.len();
+            self.submit_focus = 0;
+            DialogOutcome::Pending
+        }
+    }
+
+    fn space_key(&mut self) -> DialogOutcome {
+        if self.in_submit_view() || self.footer_focused() {
+            return DialogOutcome::Pending;
+        }
+        let multi_select = self.questions[self.index].multi_select;
+        let option_count = self.questions[self.index].options.len();
+        let focus = self.states[self.index].focus;
+        if focus == option_count {
+            // The Other row is an input: Space is text there in BOTH modes.
+            // Legacy only toggles options on Space outside an input and lets
+            // the key fall through to the focused text field
+            // (`use-multi-select-state.ts:253-265,354-381`).
+            let state = &mut self.states[self.index];
+            state.other.push(' ');
+            if multi_select {
+                // `updateInputValue` adds the input's value as soon as its
+                // text is non-empty (`:217-244`).
+                state.other_selected = true;
+            }
+        } else if multi_select && focus < option_count {
+            self.toggle_option(focus);
+        }
+        DialogOutcome::Pending
+    }
+
+    fn character_key(&mut self, character: char) -> DialogOutcome {
+        if self.in_submit_view() || self.footer_focused() {
+            return DialogOutcome::Pending;
+        }
+        let multi_select = self.questions[self.index].multi_select;
+        let other_row = self.questions[self.index].options.len();
+        let focus = self.states[self.index].focus;
+        if focus == other_row {
+            // A focused text field types literally, including digits and
+            // spaces (`use-select-input.ts:226-230`).
+            if !character.is_control() {
+                let state = &mut self.states[self.index];
+                state.other.push(character);
+                if multi_select {
+                    state.other_selected = true;
+                }
+            }
+            return DialogOutcome::Pending;
+        }
+        // `use-multi-select-state.ts:292-345` binds plain `j`/`k` to focus
+        // movement in a multiSelect question. Single-select's `Select` does
+        // not (`use-select-input.ts` handles arrows and Ctrl+P/N only), and the
+        // Other text field returned above.
+        if multi_select && matches!(character, 'j' | 'k') {
+            self.move_focus(if character == 'j' { 1 } else { -1 });
+            return DialogOutcome::Pending;
+        }
+        let Some(digit) = character.to_digit(10) else {
+            return DialogOutcome::Pending;
+        };
+        let option = digit as usize;
+        if option == 0 {
+            return DialogOutcome::Pending;
+        }
+        let option = option - 1;
+        if option < other_row {
+            if multi_select {
+                self.toggle_option(option);
+            } else {
+                let label = self.questions[self.index].options[option].label.clone();
+                self.states[self.index].answer = Some(label);
+                return self.advance_after_question();
+            }
+        } else if option == other_row {
+            if multi_select {
+                // `use-multi-select-state.ts:384-395` toggles the option at a
+                // typed index, and Other is an option there.
+                let state = &mut self.states[self.index];
+                state.other_selected = !state.other_selected;
+            } else {
+                // Legacy auto-submits a pre-filled input when its index is
+                // typed (`use-select-input.ts:265-278`); an empty field just
+                // takes focus.
+                let prefilled = self.states[self.index].other.trim().to_owned();
+                if !prefilled.is_empty() {
+                    self.states[self.index].answer = Some(prefilled);
+                    return self.advance_after_question();
+                }
+                self.states[self.index].focus = other_row;
+            }
+        }
+        DialogOutcome::Pending
+    }
+
+    fn backspace_key(&mut self) {
+        if !self.other_focused() {
+            return;
+        }
+        let state = &mut self.states[self.index];
+        state.other.pop();
+        if state.other.is_empty() {
+            // Clearing the field removes the input's value from the selection
+            // (`use-multi-select-state.ts:232-241`).
+            state.other_selected = false;
+        }
+    }
+
+    fn paste(&mut self, text: &str) {
+        if !self.other_focused() {
+            return;
+        }
+        let clean: String = text
+            .chars()
+            .filter(|character| !character.is_control())
+            .collect();
+        if clean.is_empty() {
+            return;
+        }
+        let state = &mut self.states[self.index];
+        state.other.push_str(&clean);
+        if self.questions[self.index].multi_select {
+            state.other_selected = true;
+        }
+    }
+
+    /// One keystroke. Mirrors [`super::approval_dialog`]: a key that is not a
+    /// press/repeat is ignored so a console's release events cannot double-apply.
+    pub fn handle_key_event(&mut self, key: &KeyEvent) -> DialogOutcome {
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return DialogOutcome::Pending;
+        }
+        // Legacy mounts the Tabs bindings with
+        // `isActive: !(isInTextInput && !isInSubmitView)`
+        // (`AskUserQuestionPermissionRequest.tsx:525-530`). While the Other
+        // input owns the keyboard, Left/Right move its caret and Tab does not
+        // switch questions; this port has no caret model, so those keys are
+        // inert instead of stranding a half-typed answer on another screen.
+        let editing_other = self.other_focused();
+        match map_key(key) {
+            InputEvent::Cancel | InputEvent::Interrupt | InputEvent::Eof => {
+                DialogOutcome::Cancelled
+            }
+            InputEvent::Up => {
+                self.move_focus(-1);
+                DialogOutcome::Pending
+            }
+            InputEvent::Down => {
+                self.move_focus(1);
+                DialogOutcome::Pending
+            }
+            InputEvent::Left if !editing_other => {
+                self.previous_question();
+                DialogOutcome::Pending
+            }
+            InputEvent::Right if !editing_other => {
+                self.next_question();
+                DialogOutcome::Pending
+            }
+            InputEvent::Tab if !editing_other => {
+                self.next_question();
+                DialogOutcome::Pending
+            }
+            // `map_key` folds Shift+Tab into `CycleMode` (`tty.rs:1994`);
+            // `QuestionView`'s `Tabs` context binds it to tabs:previous.
+            InputEvent::CycleMode if !editing_other => {
+                self.previous_question();
+                DialogOutcome::Pending
+            }
+            InputEvent::Submit => self.submit_key(),
+            InputEvent::Char(' ') => self.space_key(),
+            InputEvent::Char(character) => self.character_key(character),
+            InputEvent::Backspace | InputEvent::Delete => {
+                self.backspace_key();
+                DialogOutcome::Pending
+            }
+            InputEvent::Paste(text) => {
+                self.paste(&text);
+                DialogOutcome::Pending
+            }
+            _ => DialogOutcome::Pending,
+        }
+    }
+
+    /// The answer object legacy's `call()` returns: answered questions only,
+    /// plus annotations for any question whose answer selected a preview or
+    /// whose Other field has text.
+    pub fn answers(&self) -> QuestionAnswers {
+        let mut answers = Vec::new();
+        let mut annotations = Vec::new();
+        for (index, question) in self.questions.iter().enumerate() {
+            let state = &self.states[index];
+            let answer = if question.multi_select {
+                let mut parts = state.selected.clone();
+                let other = state.other.trim();
+                if state.other_selected && !other.is_empty() {
+                    parts.push(other.to_owned());
+                }
+                if parts.is_empty() {
+                    None
+                } else {
+                    Some(parts.join(", "))
+                }
+            } else {
+                state.answer.clone()
+            };
+            let preview = answer.as_ref().and_then(|answer| {
+                question
+                    .options
+                    .iter()
+                    .find(|option| &option.label == answer)
+                    .and_then(|option| option.preview.clone())
+            });
+            let notes = {
+                let trimmed = state.other.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            };
+            // Legacy adds an annotation whenever either half is non-empty, even
+            // for a question the user never got to (`:381-397`); mirror that so
+            // `outcome_json` carries the same object.
+            if preview.is_some() || notes.is_some() {
+                annotations.push((question.question.clone(), Annotation { preview, notes }));
+            }
+            if let Some(answer) = answer {
+                answers.push((question.question.clone(), answer));
+            }
+        }
+        QuestionAnswers {
+            answers,
+            annotations,
+        }
+    }
+
+    /// The dialog's rows. Everything the frame shows is built here once, so the
+    /// printed and erased row counts always agree.
+    fn lines(&self, width: u16) -> Vec<Line<'static>> {
+        let theme = theme::current();
+        if self.in_submit_view() {
+            self.submit_lines(&theme)
+        } else {
+            self.question_lines(&theme, width)
+        }
+    }
+
+    fn question_lines(&self, theme: &theme::Theme, width: u16) -> Vec<Line<'static>> {
+        let question = &self.questions[self.index];
+        let state = &self.states[self.index];
+        let inactive = theme
+            .style("inactive")
+            .unwrap_or(Style::default().fg(Color::DarkGray));
+        let suggestion = theme
+            .style("suggestion")
+            .unwrap_or(Style::default().fg(Color::Cyan));
+        let permission = theme
+            .style("permission")
+            .unwrap_or(Style::default().fg(Color::Cyan));
+        let mut lines = Vec::new();
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Question {}/{} \u{00b7} {}",
+                self.index + 1,
+                self.questions.len(),
+                question.header
+            ),
+            inactive,
+        )));
+        lines.push(Line::from(Span::styled(
+            question.question.clone(),
+            permission.add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::default());
+        for (index, option) in question.options.iter().enumerate() {
+            let focused = state.focus == index;
+            let mut spans = Vec::new();
+            spans.push(Span::styled(
+                if focused { "> " } else { "  " }.to_owned(),
+                if focused { suggestion } else { inactive },
+            ));
+            spans.push(Span::styled(
+                format!("{}. ", index + 1),
+                Style::default().fg(Color::DarkGray),
+            ));
+            if question.multi_select {
+                let selected = state.selected.iter().any(|label| label == &option.label);
+                spans.push(Span::styled(
+                    if selected { "[x] " } else { "[ ] " }.to_owned(),
+                    if selected {
+                        theme
+                            .style("success")
+                            .unwrap_or(Style::default().fg(Color::Green))
+                    } else {
+                        inactive
+                    },
+                ));
+            }
+            spans.push(Span::styled(
+                option.label.clone(),
+                if focused {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ));
+            lines.push(Line::from(spans));
+            if !option.description.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!("      {}", option.description),
+                    inactive,
+                )));
+            }
+            if !question.multi_select && focused {
+                if let Some(preview) = option.preview.as_deref() {
+                    for row in Self::preview_box(preview, usize::from(width)) {
+                        lines.push(Line::from(Span::styled(row, inactive)));
+                    }
+                }
+            }
+        }
+        let other_focused = state.focus == question.options.len();
+        let mut other_spans = vec![
+            Span::styled(
+                if other_focused { "> " } else { "  " }.to_owned(),
+                if other_focused { suggestion } else { inactive },
+            ),
+            Span::styled(
+                format!("{}. ", question.options.len() + 1),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                OTHER_LABEL.to_owned(),
+                if other_focused {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+        ];
+        if state.other.is_empty() {
+            other_spans.push(Span::styled(
+                if question.multi_select {
+                    ": type something"
+                } else {
+                    ": type something."
+                }
+                .to_owned(),
+                inactive,
+            ));
+        } else {
+            other_spans.push(Span::styled(format!(": {}", state.other), Style::default()));
+        }
+        lines.push(Line::from(other_spans));
+        if question.multi_select {
+            let submit_row = question.options.len() + 1;
+            let focused = state.focus == submit_row;
+            // `SelectMulti` renders its submit button unnumbered
+            // (`SelectMulti.tsx:190-194`), unlike the option rows above.
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if focused { "> " } else { "  " }.to_owned(),
+                    if focused { suggestion } else { inactive },
+                ),
+                Span::styled(
+                    if self.index + 1 == self.questions.len() {
+                        "Submit"
+                    } else {
+                        "Next"
+                    }
+                    .to_owned(),
+                    if focused {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    },
+                ),
+            ]));
+        }
+        // The "Chat about this" footer row. It is not part of the `Select`, but
+        // Down from the last row focuses it and Enter rejects the call with
+        // feedback (`QuestionView.tsx:334-389`); without this row the focus
+        // moved somewhere invisible.
+        let footer_focused = self.footer_focused();
+        lines.push(Line::from(vec![
+            Span::styled(
+                if footer_focused { "> " } else { "  " }.to_owned(),
+                if footer_focused { suggestion } else { inactive },
+            ),
+            Span::styled(
+                format!("{}. ", question.options.len() + 2),
+                Style::default().fg(Color::DarkGray),
+            ),
+            Span::styled(
+                CHAT_ABOUT_THIS.to_owned(),
+                if footer_focused {
+                    suggestion.add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+        ]));
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            if self.questions.len() == 1 {
+                "Enter to select \u{00b7} \u{2191}/\u{2193} to navigate \u{00b7} Esc to cancel"
+            } else {
+                "Enter to select \u{00b7} Tab/Arrow keys to navigate \u{00b7} Esc to cancel"
+            }
+            .to_owned(),
+            inactive,
+        )));
+        lines
+    }
+
+    fn submit_lines(&self, theme: &theme::Theme) -> Vec<Line<'static>> {
+        let inactive = theme
+            .style("inactive")
+            .unwrap_or(Style::default().fg(Color::DarkGray));
+        let suggestion = theme
+            .style("suggestion")
+            .unwrap_or(Style::default().fg(Color::Cyan));
+        let permission = theme
+            .style("permission")
+            .unwrap_or(Style::default().fg(Color::Cyan));
+        let warning = theme
+            .style("warning")
+            .unwrap_or(Style::default().fg(Color::Yellow));
+        let success = theme
+            .style("success")
+            .unwrap_or(Style::default().fg(Color::Green));
+        let answers = self.answers();
+        let mut lines = vec![Line::from(Span::styled(
+            "Review your answers".to_owned(),
+            permission.add_modifier(Modifier::BOLD),
+        ))];
+        let unanswered = self
+            .questions
+            .iter()
+            .filter(|question| {
+                !answers
+                    .answers
+                    .iter()
+                    .any(|(name, _)| name == &question.question)
+            })
+            .count();
+        if unanswered > 0 {
+            lines.push(Line::from(Span::styled(
+                "! You have not answered all questions".to_owned(),
+                warning,
+            )));
+        }
+        for (question, answer) in &answers.answers {
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled(
+                format!("\u{00b7} {question}"),
+                Style::default(),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  \u{2192} {answer}"),
+                success,
+            )));
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "Ready to submit your answers?".to_owned(),
+            inactive,
+        )));
+        for (index, label) in ["Submit answers", "Cancel"].iter().enumerate() {
+            let focused = self.submit_focus == index;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    if focused { "> " } else { "  " }.to_owned(),
+                    if focused { suggestion } else { inactive },
+                ),
+                Span::styled(
+                    (*label).to_owned(),
+                    if focused {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    },
+                ),
+            ]));
+        }
+        lines.push(Line::default());
+        lines.push(Line::from(Span::styled(
+            "Enter to select \u{00b7} \u{2191}/\u{2193} to navigate \u{00b7} Esc to cancel"
+                .to_owned(),
+            inactive,
+        )));
+        lines
+    }
+
+    /// A bordered, plain-text preview. See the module docs for exactly what is
+    /// and is not rendered.
+    fn preview_box(preview: &str, width: usize) -> Vec<String> {
+        let inner_width = width.saturating_sub(4).clamp(8, MAX_PREVIEW_WIDTH);
+        let content: Vec<&str> = preview.lines().collect();
+        let truncated = content.len() > MAX_PREVIEW_LINES;
+        let shown = content.len().min(MAX_PREVIEW_LINES);
+        let mut rows = Vec::with_capacity(shown + 4);
+        rows.push(format!(
+            "    \u{250c}{}\u{2510}",
+            "\u{2500}".repeat(inner_width)
+        ));
+        for line in content.iter().take(shown) {
+            let mut clipped: String = line.chars().take(inner_width).collect();
+            let padding = inner_width.saturating_sub(clipped.chars().count());
+            clipped.push_str(&" ".repeat(padding));
+            rows.push(format!("    \u{2502}{clipped}\u{2502}"));
+        }
+        if truncated {
+            let hidden = content.len() - shown;
+            let label = format!("... {hidden} more lines");
+            let mut text: String = label.chars().take(inner_width).collect();
+            text.push_str(&" ".repeat(inner_width.saturating_sub(text.chars().count())));
+            rows.push(format!("    \u{2502}{text}\u{2502}"));
+        }
+        rows.push(format!(
+            "    \u{2514}{}\u{2518}",
+            "\u{2500}".repeat(inner_width)
+        ));
+        rows
+    }
+
+    /// The rendered frame. Its buffer height *is* the row count the painter
+    /// prints and later erases.
+    pub fn render(&self, width: u16) -> ui::Rendered {
+        let lines = self.lines(width);
+        let area = Rect::new(0, 0, width.max(1), lines.len() as u16);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(lines).render(area, &mut buffer);
+        ui::Rendered {
+            buffer,
+            caret: None,
+        }
+    }
+}
+
+/// Paint the dialog over `out`, drive it from `events`, and take its rows back
+/// on the way out. The event source is a parameter so a test can feed known
+/// keys to the real painter and still check the row accounting.
+pub fn drive<W: Write, I: Iterator<Item = Event>>(
+    out: &mut W,
+    dialog: &mut QuestionDialog,
+    width: u16,
+    mut events: I,
+) -> io::Result<DialogOutcome> {
+    let mut painted = 0usize;
+    let outcome = loop {
+        repaint(out, dialog, width, &mut painted)?;
+        let Some(event) = events.next() else {
+            break DialogOutcome::Cancelled;
+        };
+        match event {
+            Event::Key(key) => match dialog.handle_key_event(&key) {
+                DialogOutcome::Pending => {}
+                outcome => break outcome,
+            },
+            Event::Paste(text) => dialog.paste(&text),
+            Event::Resize(..) => {}
+            _ => {}
+        }
+    };
+    erase(out, painted)?;
+    Ok(outcome)
+}
+
+/// Paint the dialog and drive it from the terminal's own events. Raw mode is
+/// enabled here and restored on every exit path, so the caller gets the
+/// terminal back exactly as handed over.
+pub fn run<W: Write>(out: &mut W, dialog: &mut QuestionDialog) -> io::Result<DialogOutcome> {
+    let mut width = terminal_size().map(|(width, _)| width).unwrap_or(80);
+    enable_raw_mode()?;
+    let _raw = RawRestore;
+    let mut painted = 0usize;
+    let outcome = loop {
+        repaint(out, dialog, width, &mut painted)?;
+        if !poll(Duration::from_millis(200))? {
+            continue;
+        }
+        match read()? {
+            Event::Key(key) => match dialog.handle_key_event(&key) {
+                DialogOutcome::Pending => {}
+                outcome => break outcome,
+            },
+            Event::Paste(text) => dialog.paste(&text),
+            // Ink reflows on resize; the next repaint must use the new width.
+            Event::Resize(new_width, _) => width = new_width,
+            _ => {}
+        }
+    };
+    erase(out, painted)?;
+    Ok(outcome)
+}
+
+fn repaint<W: Write>(
+    out: &mut W,
+    dialog: &QuestionDialog,
+    width: u16,
+    painted: &mut usize,
+) -> io::Result<()> {
+    erase(out, *painted)?;
+    *painted = 0;
+    let rendered = dialog.render(width);
+    for line in ui::lines_at(&rendered.buffer, colour::level()) {
+        queue!(out, Print(line.as_str()), Print("\r\n"))?;
+        *painted += 1;
+    }
+    out.flush()
+}
+
+fn erase<W: Write>(out: &mut W, rows: usize) -> io::Result<()> {
+    if rows == 0 {
+        return Ok(());
+    }
+    queue!(
+        out,
+        MoveToColumn(0),
+        crossterm::cursor::MoveUp(rows as u16),
+        Clear(ClearType::FromCursorDown)
+    )?;
+    out.flush()
+}
+
+struct RawRestore;
+
+impl Drop for RawRestore {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
+}
+
+/// Ask the questions on the terminal. `Err` when no prompt can be shown or the
+/// human cancelled: both are legacy rejections, and the tool reports the call as
+/// failed rather than inventing empty answers.
+pub fn ask(questions: &[Question]) -> Result<QuestionAnswers> {
+    if !interactive_terminal_available() {
+        bail!("AskUserQuestion requires an interactive terminal; no answer prompt could be shown");
+    }
+    let _pump_pause = DialogPause::new();
+    let mut dialog = QuestionDialog::new(questions);
+    let mut out = io::stdout();
+    match run(&mut out, &mut dialog)? {
+        DialogOutcome::Answered(answers) => Ok(answers),
+        // `handleRespondToClaude` (`AskUserQuestionPermissionRequest.tsx:292-330`)
+        // rejects the tool call with the feedback paragraph so the model can
+        // reformulate; the dialog's caller treats that as the tool's error text.
+        DialogOutcome::Feedback(feedback) => bail!("{feedback}"),
+        DialogOutcome::Cancelled | DialogOutcome::Pending => {
+            bail!("user declined to answer questions")
+        }
+    }
+}
+
+/// The production [`QuestionResponder`]: a unit value because the dialog owns
+/// all of its state for the lifetime of one [`ask`] call.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TerminalQuestionResponder;
+
+impl QuestionResponder for TerminalQuestionResponder {
+    fn answer(&self, questions: &[Question]) -> Result<QuestionAnswers> {
+        ask(questions)
+    }
+}
+
+/// The responder `main.rs` installs into [`crate::tools::LocalTools`].
+pub fn responder() -> Arc<dyn QuestionResponder> {
+    Arc::new(TerminalQuestionResponder)
+}
+
+#[cfg(test)]
+mod tests {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
+
+    use super::*;
+    use crate::tools::{format_answers, outcome_json};
+
+    fn option(label: &str, preview: Option<&str>) -> crate::tools::QuestionOption {
+        crate::tools::QuestionOption {
+            label: label.to_owned(),
+            description: format!("about {label}"),
+            preview: preview.map(str::to_owned),
+        }
+    }
+
+    fn question(
+        text: &str,
+        multi_select: bool,
+        options: Vec<crate::tools::QuestionOption>,
+    ) -> Question {
+        Question {
+            question: text.to_owned(),
+            header: "Header".to_owned(),
+            options,
+            multi_select,
+        }
+    }
+
+    fn press(dialog: &mut QuestionDialog, code: KeyCode) -> DialogOutcome {
+        dialog.handle_key_event(&KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn type_text(dialog: &mut QuestionDialog, text: &str) {
+        for character in text.chars() {
+            let outcome = press(dialog, KeyCode::Char(character));
+            assert_eq!(outcome, DialogOutcome::Pending);
+        }
+    }
+
+    /// The single-question, single-select path: Enter on an option auto-submits
+    /// (`AskUserQuestionPermissionRequest.tsx:442-450`).
+    #[test]
+    fn single_select_answers_on_enter_and_auto_submits() {
+        let questions = vec![question(
+            "Which library?",
+            false,
+            vec![option("date-fns", None), option("moment", None)],
+        )];
+        let mut dialog = QuestionDialog::new(&questions);
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        let outcome = press(&mut dialog, KeyCode::Enter);
+        let DialogOutcome::Answered(answers) = outcome else {
+            panic!("expected an answer, got {outcome:?}");
+        };
+        assert_eq!(
+            answers.answers,
+            vec![("Which library?".to_owned(), "moment".to_owned())]
+        );
+        assert!(answers.annotations.is_empty());
+    }
+
+    /// Digits pick by index without moving focus first
+    /// (`use-select-input.ts:255-281`).
+    #[test]
+    fn digits_select_an_option_by_its_one_based_index() {
+        let questions = vec![question(
+            "Which library?",
+            false,
+            vec![option("date-fns", None), option("moment", None)],
+        )];
+        let mut dialog = QuestionDialog::new(&questions);
+        let DialogOutcome::Answered(answers) = press(&mut dialog, KeyCode::Char('2')) else {
+            panic!("digit did not submit");
+        };
+        assert_eq!(answers.answers[0].1, "moment");
+    }
+
+    /// Space toggles in toggle order, Enter on the Submit row advances to the
+    /// review screen, and the answer is legacy's `", "` join.
+    #[test]
+    fn multi_select_space_toggles_and_submit_joins_in_toggle_order() {
+        let questions = vec![question(
+            "Which features?",
+            true,
+            vec![option("auth", None), option("billing", None)],
+        )];
+        let mut dialog = QuestionDialog::new(&questions);
+        assert_eq!(
+            press(&mut dialog, KeyCode::Char(' ')),
+            DialogOutcome::Pending
+        );
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(
+            press(&mut dialog, KeyCode::Char(' ')),
+            DialogOutcome::Pending
+        );
+        // Down twice: Other, then the Submit row.
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(press(&mut dialog, KeyCode::Enter), DialogOutcome::Pending);
+        assert!(dialog.in_submit_view());
+        let DialogOutcome::Answered(answers) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("submit view did not answer");
+        };
+        assert_eq!(answers.answers[0].1, "auth, billing");
+    }
+
+    /// The "Other" row is an inline text field; its text is both the answer and
+    /// the question's `notes` annotation (`submitAnswers`, `:381-397`).
+    #[test]
+    fn other_text_becomes_the_answer_and_the_notes_annotation() {
+        let questions = vec![question(
+            "Which library?",
+            false,
+            vec![option("date-fns", None), option("moment", None)],
+        )];
+        let mut dialog = QuestionDialog::new(&questions);
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        type_text(&mut dialog, "custom");
+        let DialogOutcome::Answered(answers) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("Other did not submit");
+        };
+        assert_eq!(
+            answers.answers,
+            vec![("Which library?".to_owned(), "custom".to_owned())]
+        );
+        assert_eq!(
+            answers.annotations,
+            vec![(
+                "Which library?".to_owned(),
+                Annotation {
+                    preview: None,
+                    notes: Some("custom".to_owned()),
+                }
+            )]
+        );
+    }
+
+    /// The Other text is added to a multiSelect answer only when the row itself
+    /// is toggled, but it is always reported as notes — legacy's exact split.
+    #[test]
+    fn multi_select_other_text_is_joined_and_annotated() {
+        let questions = vec![question(
+            "Which features?",
+            true,
+            vec![option("auth", None), option("billing", None)],
+        )];
+        let mut dialog = QuestionDialog::new(&questions);
+        // Down to Other before typing: option rows ignore letters.
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        type_text(&mut dialog, "cache");
+        assert_eq!(
+            press(&mut dialog, KeyCode::Char(' ')),
+            DialogOutcome::Pending
+        );
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(press(&mut dialog, KeyCode::Enter), DialogOutcome::Pending);
+        let DialogOutcome::Answered(answers) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("submit view did not answer");
+        };
+        assert_eq!(answers.answers[0].1, "cache");
+        assert_eq!(answers.annotations[0].1.notes.as_deref(), Some("cache"));
+    }
+
+    /// Two questions: answering each advances, and the review screen returns
+    /// both in question order.
+    #[test]
+    fn multiple_questions_advance_and_review_returns_both() {
+        let questions = vec![
+            question(
+                "Which library?",
+                false,
+                vec![option("date-fns", None), option("moment", None)],
+            ),
+            question(
+                "Which runtime?",
+                false,
+                vec![option("node", None), option("bun", None)],
+            ),
+        ];
+        let mut dialog = QuestionDialog::new(&questions);
+        assert_eq!(press(&mut dialog, KeyCode::Enter), DialogOutcome::Pending);
+        assert_eq!(dialog.index(), 1);
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(press(&mut dialog, KeyCode::Enter), DialogOutcome::Pending);
+        assert!(dialog.in_submit_view());
+        assert_eq!(
+            press(&mut dialog, KeyCode::Tab),
+            DialogOutcome::Pending,
+            "Tab at the submit view is bounded"
+        );
+        let DialogOutcome::Answered(answers) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("submit view did not answer");
+        };
+        assert_eq!(
+            answers.answers,
+            vec![
+                ("Which library?".to_owned(), "date-fns".to_owned()),
+                ("Which runtime?".to_owned(), "bun".to_owned()),
+            ]
+        );
+    }
+
+    /// Esc is a cancellation at every screen, matching legacy's `onCancel` path.
+    #[test]
+    fn escape_cancels_from_a_question_and_from_the_review_screen() {
+        let questions = vec![
+            question(
+                "Which library?",
+                false,
+                vec![option("date-fns", None), option("moment", None)],
+            ),
+            question(
+                "Which runtime?",
+                false,
+                vec![option("node", None), option("bun", None)],
+            ),
+        ];
+        let mut dialog = QuestionDialog::new(&questions);
+        assert_eq!(press(&mut dialog, KeyCode::Esc), DialogOutcome::Cancelled);
+
+        let mut dialog = QuestionDialog::new(&questions);
+        press(&mut dialog, KeyCode::Enter);
+        press(&mut dialog, KeyCode::Enter);
+        assert!(dialog.in_submit_view());
+        assert_eq!(press(&mut dialog, KeyCode::Esc), DialogOutcome::Cancelled);
+        // The Cancel row is the second one in the review list.
+        let mut dialog = QuestionDialog::new(&questions);
+        press(&mut dialog, KeyCode::Enter);
+        press(&mut dialog, KeyCode::Enter);
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(press(&mut dialog, KeyCode::Enter), DialogOutcome::Cancelled);
+    }
+
+    /// The answer JSON is legacy's `{questions, answers, annotations}` object,
+    /// and the text form is `mapToolResultToToolResultBlockParam`'s sentence.
+    #[test]
+    fn answer_json_matches_the_legacy_output_shape() {
+        let questions = vec![question(
+            "Which library?",
+            false,
+            vec![
+                option("date-fns", Some("<div>small</div>")),
+                option("moment", None),
+            ],
+        )];
+        let mut dialog = QuestionDialog::new(&questions);
+        let DialogOutcome::Answered(answers) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("expected an answer");
+        };
+
+        assert_eq!(
+            format_answers(&answers.answers, &answers.annotations),
+            "User has answered your questions: \"Which library?\"=\"date-fns\" selected preview:\n<div>small</div>. You can now continue with the user's answers in mind."
+        );
+        assert_eq!(
+            outcome_json(&questions, &answers.answers, &answers.annotations),
+            json!({
+                "questions": [{
+                    "question": "Which library?",
+                    "header": "Header",
+                    "multiSelect": false,
+                    "options": [
+                        {"label": "date-fns", "description": "about date-fns", "preview": "<div>small</div>"},
+                        {"label": "moment", "description": "about moment"}
+                    ]
+                }],
+                "answers": {"Which library?": "date-fns"},
+                "annotations": {"Which library?": {"preview": "<div>small</div>"}}
+            })
+        );
+    }
+
+    /// The preview pane renders the focused option's content verbatim — the
+    /// documented divergence from `applyMarkdown` styling.
+    #[test]
+    fn the_preview_pane_shows_the_focused_option_content_as_text() {
+        let questions = vec![question(
+            "Which mockup?",
+            false,
+            vec![
+                option("boxed", Some("<div>boxed</div>\nsecond line")),
+                option("plain", None),
+            ],
+        )];
+        let mut dialog = QuestionDialog::new(&questions);
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(press(&mut dialog, KeyCode::Up), DialogOutcome::Pending);
+        let text = dialog
+            .lines(80)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("<div>boxed</div>"), "{text}");
+        assert!(text.contains("second line"), "{text}");
+        assert!(text.contains('\u{250c}'), "a bordered box is drawn: {text}");
+    }
+
+    fn rendered_text(dialog: &QuestionDialog, width: u16) -> String {
+        dialog
+            .lines(width)
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// The "Chat about this" footer is a rendered row, not just a keyboard
+    /// destination: legacy numbers it below the select and moves the pointer
+    /// onto it (`QuestionView.tsx:334-389`). Before this the focus could reach
+    /// a row the frame never drew.
+    #[test]
+    fn the_chat_about_this_row_is_drawn_and_can_be_submitted() {
+        let questions = vec![question(
+            "Which library?",
+            false,
+            vec![option("date-fns", None), option("moment", None)],
+        )];
+        let mut dialog = QuestionDialog::new(&questions);
+        let text = rendered_text(&dialog, 80);
+        assert!(text.contains("4. Chat about this"), "{text}");
+        assert!(!text.contains("> 4. Chat about this"), "{text}");
+        // Option 1, option 2, Other, footer.
+        for _ in 0..3 {
+            assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        }
+        let text = rendered_text(&dialog, 80);
+        assert!(text.contains("> 4. Chat about this"), "{text}");
+        let DialogOutcome::Feedback(feedback) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("Enter on the footer must reject with feedback");
+        };
+        assert!(feedback.contains("clarify these questions"), "{feedback}");
+        assert!(feedback.contains("(No answer provided)"), "{feedback}");
+    }
+
+    /// `Select`'s focus wraps inside its own option rows; the footer is
+    /// outside it (`use-select-navigation.ts:128-136`). Up from the first
+    /// option goes to Other, not to the multiSelect Submit row, and Down on
+    /// the footer stays there.
+    #[test]
+    fn up_from_the_first_option_wraps_inside_the_select_not_into_the_footer() {
+        let single = vec![question(
+            "Which library?",
+            false,
+            vec![option("date-fns", None), option("moment", None)],
+        )];
+        let mut dialog = QuestionDialog::new(&single);
+        assert_eq!(press(&mut dialog, KeyCode::Up), DialogOutcome::Pending);
+        assert_eq!(dialog.states[0].focus, 2, "wraps to Other");
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(dialog.states[0].focus, 3, "then into the footer");
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(dialog.states[0].focus, 3, "Down on the footer stays");
+        assert_eq!(press(&mut dialog, KeyCode::Up), DialogOutcome::Pending);
+        assert_eq!(dialog.states[0].focus, 2, "Up returns to the last row");
+
+        let mut dialog = QuestionDialog::new(&single);
+        assert_eq!(
+            press(&mut dialog, KeyCode::Char('j')),
+            DialogOutcome::Pending
+        );
+        assert_eq!(
+            dialog.states[0].focus, 0,
+            "single-select has no j/k binding"
+        );
+
+        let multi = vec![question(
+            "Which features?",
+            true,
+            vec![option("auth", None), option("billing", None)],
+        )];
+        let mut dialog = QuestionDialog::new(&multi);
+        assert_eq!(press(&mut dialog, KeyCode::Up), DialogOutcome::Pending);
+        assert_eq!(
+            dialog.states[0].focus, 2,
+            "wraps to Other, not the Submit row"
+        );
+        // Other is a text field: j/k type there instead of navigating.
+        assert_eq!(
+            press(&mut dialog, KeyCode::Char('j')),
+            DialogOutcome::Pending
+        );
+        assert_eq!(dialog.states[0].focus, 2);
+        assert_eq!(dialog.states[0].other, "j");
+
+        // On option rows `j`/`k` are the multiSelect aliases for Down/Up.
+        let mut dialog = QuestionDialog::new(&multi);
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(dialog.states[0].focus, 1);
+        assert_eq!(
+            press(&mut dialog, KeyCode::Char('k')),
+            DialogOutcome::Pending
+        );
+        assert_eq!(dialog.states[0].focus, 0, "k moves up an option");
+        assert_eq!(
+            press(&mut dialog, KeyCode::Char('k')),
+            DialogOutcome::Pending
+        );
+        assert_eq!(
+            dialog.states[0].focus, 2,
+            "k at the first option wraps to Other"
+        );
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(dialog.states[0].focus, 3, "Down reaches the Submit row");
+        assert_eq!(
+            press(&mut dialog, KeyCode::Char('j')),
+            DialogOutcome::Pending
+        );
+        assert_eq!(
+            dialog.states[0].focus, 4,
+            "j from Submit falls through to the footer like Down"
+        );
+    }
+
+    /// Legacy mounts the Tabs bindings with
+    /// `isActive: !(isInTextInput && !isInSubmitView)`
+    /// (`AskUserQuestionPermissionRequest.tsx:525-530`). While the Other input
+    /// is focused, Left/Right belong to its caret and Tab must not change the
+    /// question; Up/Down stay live there (`use-select-input.ts:165-190`).
+    #[test]
+    fn tab_and_horizontal_arrows_do_not_leave_the_other_input() {
+        let questions = vec![
+            question("First?", false, vec![option("one", None)]),
+            question("Second?", false, vec![option("two", None)]),
+        ];
+        let mut dialog = QuestionDialog::new(&questions);
+        assert_eq!(press(&mut dialog, KeyCode::Down), DialogOutcome::Pending);
+        assert_eq!(dialog.states[0].focus, 1, "Down reaches Other");
+        type_text(&mut dialog, "half-typed");
+        for code in [
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Tab,
+            KeyCode::BackTab,
+        ] {
+            assert_eq!(press(&mut dialog, code), DialogOutcome::Pending);
+            assert_eq!(dialog.index(), 0, "{code:?} must not switch questions");
+            assert_eq!(dialog.states[0].focus, 1, "{code:?} keeps Other focused");
+            assert_eq!(dialog.states[0].other, "half-typed");
+        }
+        assert_eq!(press(&mut dialog, KeyCode::Up), DialogOutcome::Pending);
+        assert_eq!(dialog.states[0].focus, 0, "Up still leaves Other");
+        assert_eq!(
+            dialog.states[0].other, "half-typed",
+            "and the typed answer survives"
+        );
+        assert_eq!(press(&mut dialog, KeyCode::Right), DialogOutcome::Pending);
+        assert_eq!(dialog.index(), 1, "outside the input Right switches");
+    }
+
+    /// Exiting through `drive` (the painter's event seam) erases every row it
+    /// painted, and an exhausted event stream is a cancellation rather than an
+    /// empty answer.
+    #[test]
+    fn drive_cancels_on_an_exhausted_event_stream_and_erases_its_rows() {
+        let questions = vec![question(
+            "Which library?",
+            false,
+            vec![option("date-fns", None), option("moment", None)],
+        )];
+        let mut dialog = QuestionDialog::new(&questions);
+        let mut out = Vec::new();
+        let outcome = drive(&mut out, &mut dialog, 80, std::iter::empty()).unwrap();
+        assert_eq!(outcome, DialogOutcome::Cancelled);
+        let printed = String::from_utf8(out).unwrap();
+        let rows = printed.matches("\r\n").count();
+        assert!(rows > 0, "the dialog painted");
+        assert!(
+            printed.contains(&format!("\u{1b}[{}A", rows)),
+            "the erase walks back over exactly those rows: {printed:?}"
+        );
+    }
+}

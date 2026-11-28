@@ -1,0 +1,749 @@
+//! `src/utils/log.ts`'s in-memory error ring and error-log sink contract.
+//!
+//! Legacy keeps the last 100 errors in `inMemoryErrorLog` (`log.ts:63-84`),
+//! forwards every error to an attached `ErrorLogSink` (`:88-135`) and queues
+//! events that arrive before the sink is attached. The Rust CLI emits its
+//! final run error through [`log_error`]. [`ErrorLogWatermark`] is the
+//! turn-scoped reader `QueryEngine.ts:669`/`:1104-1112` uses for
+//! `error_during_execution.errors[]`, and [`BufferedWriter`] is the bounded
+//! `utils/bufferedWriter.ts` write sink the debug/error log paths share.
+
+use std::collections::VecDeque;
+use std::io;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use chrono::SecondsFormat;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// `MAX_IN_MEMORY_ERRORS` (`log.ts:63`).
+pub const MAX_IN_MEMORY_ERRORS: usize = 100;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorLogEntry {
+    pub error: String,
+    pub timestamp: String,
+    /// Monotonic identity behind [`ErrorLogWatermark`]. `QueryEngine.ts:669`
+    /// watermarks by object reference; `lastIndexOf` then finds that exact
+    /// entry. The sequence number is the Rust stand-in, and it must not leak
+    /// into the JSONL shape `errorLogSink.ts:53-55` writes.
+    #[serde(skip)]
+    seq: u64,
+}
+
+/// `ErrorLogSink` (`log.ts:88-96`).
+pub trait ErrorLogSink: Send + Sync {
+    fn log_error(&self, error: &str);
+    fn log_mcp_error(&self, server_name: &str, error: &str);
+    fn log_mcp_debug(&self, server_name: &str, message: &str);
+    fn get_errors_path(&self) -> String;
+    fn get_mcp_logs_path(&self, server_name: &str) -> String;
+}
+
+#[derive(Clone, Debug)]
+enum QueuedErrorEvent {
+    Error(String),
+    McpError(String, String),
+    McpDebug(String, String),
+}
+
+#[derive(Default)]
+struct ErrorLogState {
+    entries: VecDeque<ErrorLogEntry>,
+    next_seq: u64,
+    sink: Option<Arc<dyn ErrorLogSink>>,
+    queue: Vec<QueuedErrorEvent>,
+    last_api_request: Option<String>,
+}
+
+fn state() -> &'static Mutex<ErrorLogState> {
+    static STATE: OnceLock<Mutex<ErrorLogState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(ErrorLogState::default()))
+}
+
+fn now_iso() -> String {
+    chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn push_entry(state: &mut ErrorLogState, error: &str) {
+    if state.entries.len() >= MAX_IN_MEMORY_ERRORS {
+        state.entries.pop_front();
+    }
+    state.next_seq += 1;
+    state.entries.push_back(ErrorLogEntry {
+        error: error.to_owned(),
+        timestamp: now_iso(),
+        seq: state.next_seq,
+    });
+}
+
+/// `logError` (`log.ts:175-207`): append to the ring and forward to the sink,
+/// or queue while no sink is attached.
+pub fn log_error(error: &str) {
+    let mut state = state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    push_entry(&mut state, error);
+    if let Some(sink) = state.sink.clone() {
+        sink.log_error(error);
+    } else {
+        state.queue.push(QueuedErrorEvent::Error(error.to_owned()));
+    }
+}
+
+/// `logMCPError` (`log.ts:296-311`).
+pub fn log_mcp_error(server_name: &str, error: &str) {
+    let mut state = state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(sink) = state.sink.clone() {
+        sink.log_mcp_error(server_name, error);
+    } else {
+        state.queue.push(QueuedErrorEvent::McpError(
+            server_name.to_owned(),
+            error.to_owned(),
+        ));
+    }
+}
+
+/// `logMCPDebug` (`log.ts:313-326`).
+pub fn log_mcp_debug(server_name: &str, message: &str) {
+    let mut state = state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(sink) = state.sink.clone() {
+        sink.log_mcp_debug(server_name, message);
+    } else {
+        state.queue.push(QueuedErrorEvent::McpDebug(
+            server_name.to_owned(),
+            message.to_owned(),
+        ));
+    }
+}
+
+/// `attachErrorLogSink` (`log.ts:105-135`): idempotent; the first sink wins and
+/// every queued event is drained into it immediately.
+pub fn attach_error_log_sink(sink: Arc<dyn ErrorLogSink>) {
+    let mut state = state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.sink.is_some() {
+        return;
+    }
+    state.sink = Some(Arc::clone(&sink));
+    for event in std::mem::take(&mut state.queue) {
+        match event {
+            QueuedErrorEvent::Error(error) => sink.log_error(&error),
+            QueuedErrorEvent::McpError(server, error) => sink.log_mcp_error(&server, &error),
+            QueuedErrorEvent::McpDebug(server, message) => sink.log_mcp_debug(&server, &message),
+        }
+    }
+}
+
+/// `getInMemoryErrors` (`log.ts:160-170`): the ring in chronological order.
+pub fn in_memory_errors() -> Vec<ErrorLogEntry> {
+    state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entries
+        .iter()
+        .cloned()
+        .collect()
+}
+
+/// `captureAPIRequest` (`log.ts:147-152`): keep the last request body for the
+/// debug dump. Returns the previous value, like a small store.
+pub fn capture_api_request(request: &str) -> Option<String> {
+    state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .last_api_request
+        .replace(request.to_owned())
+}
+
+pub fn last_api_request() -> Option<String> {
+    state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .last_api_request
+        .clone()
+}
+
+/// `withDiagnosticsTiming` (`src/utils/diagLogs.ts:72-92`): log
+/// `{event}_started` before the operation and `{event}_completed` with
+/// `duration_ms` after it, or `{event}_failed` at error level when it returns
+/// an error.
+pub fn with_diagnostics_timing<T, E>(
+    event: &str,
+    run: impl FnOnce() -> Result<T, E>,
+) -> Result<T, E> {
+    with_diagnostics_timing_with(event, run, |_| Value::Object(Default::default()))
+}
+
+/// [`with_diagnostics_timing`] with legacy's `getData` callback. Its object is
+/// spread after `duration_ms`, so an extra `duration_ms` key would overwrite
+/// the measured one, exactly like the JS spread.
+pub fn with_diagnostics_timing_with<T, E>(
+    event: &str,
+    run: impl FnOnce() -> Result<T, E>,
+    get_data: impl FnOnce(&T) -> Value,
+) -> Result<T, E> {
+    let started = Instant::now();
+    crate::diagnostics::log_for_diagnostics_no_pii("info", &format!("{event}_started"), json!({}));
+    match run() {
+        Ok(result) => {
+            let mut data = json!({"duration_ms": started.elapsed().as_millis() as u64});
+            if let Value::Object(extra) = get_data(&result)
+                && let Some(object) = data.as_object_mut()
+            {
+                object.extend(extra);
+            }
+            crate::diagnostics::log_for_diagnostics_no_pii(
+                "info",
+                &format!("{event}_completed"),
+                data,
+            );
+            Ok(result)
+        }
+        Err(error) => {
+            crate::diagnostics::log_for_diagnostics_no_pii(
+                "error",
+                &format!("{event}_failed"),
+                json!({"duration_ms": started.elapsed().as_millis() as u64}),
+            );
+            Err(error)
+        }
+    }
+}
+
+/// `createBufferedWriter` options (`bufferedWriter.ts:9-22`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufferedWriterOptions {
+    /// Kept for parity with `flushIntervalMs`; Rust has no event loop to run
+    /// the `setTimeout`. [`BufferedWriter::flush_if_due`] is the caller-driven
+    /// half of `scheduleFlush` (`:59-63`).
+    pub flush_interval_ms: u64,
+    pub max_buffer_size: usize,
+    /// `Infinity` in legacy; `usize::MAX` is the same "never reached" cap.
+    pub max_buffer_bytes: usize,
+    pub immediate_mode: bool,
+}
+
+impl Default for BufferedWriterOptions {
+    fn default() -> Self {
+        Self {
+            flush_interval_ms: 1000,
+            max_buffer_size: 100,
+            max_buffer_bytes: usize::MAX,
+            immediate_mode: false,
+        }
+    }
+}
+
+#[derive(Default)]
+struct WriterState {
+    chunks: Vec<String>,
+    buffer_utf16_len: usize,
+    deadline: Option<Instant>,
+}
+
+/// `createBufferedWriter` (`bufferedWriter.ts:9-100`): chunk coalescing with a
+/// count cap and a byte cap.
+///
+/// Legacy detaches the buffer synchronously on overflow and defers only the
+/// `writeFn` call to `setImmediate`. That deferral is a Node latency device
+/// with no Rust analogue; ordering and content are the same, so overflow
+/// writes synchronously here. A failed write keeps the batch (legacy throws
+/// before `buffer = []`), which makes [`BufferedWriter::flush`] a retry.
+pub struct BufferedWriter {
+    write_fn: Box<dyn Fn(&str) -> io::Result<()> + Send + Sync>,
+    options: BufferedWriterOptions,
+    state: Mutex<WriterState>,
+}
+
+impl BufferedWriter {
+    pub fn new(write_fn: impl Fn(&str) -> io::Result<()> + Send + Sync + 'static) -> Self {
+        Self::with_options(write_fn, BufferedWriterOptions::default())
+    }
+
+    pub fn with_options(
+        write_fn: impl Fn(&str) -> io::Result<()> + Send + Sync + 'static,
+        options: BufferedWriterOptions,
+    ) -> Self {
+        Self {
+            write_fn: Box::new(write_fn),
+            options,
+            state: Mutex::new(WriterState::default()),
+        }
+    }
+
+    /// `write` (`bufferedWriter.ts:85-96`).
+    pub fn write(&self, content: &str) -> io::Result<()> {
+        if self.options.immediate_mode {
+            return (self.write_fn)(content);
+        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.chunks.push(content.to_owned());
+        // JS `content.length` counts UTF-16 code units, not chars.
+        state.buffer_utf16_len += content.encode_utf16().count();
+        if state.deadline.is_none() {
+            state.deadline =
+                Instant::now().checked_add(Duration::from_millis(self.options.flush_interval_ms));
+        }
+        let overflow = state.chunks.len() >= self.options.max_buffer_size
+            || state.buffer_utf16_len >= self.options.max_buffer_bytes;
+        if overflow {
+            return Self::flush_locked(&self.write_fn, &mut state);
+        }
+        Ok(())
+    }
+
+    /// The timer half of `scheduleFlush` (`bufferedWriter.ts:59-63`): flushes
+    /// once `flush_interval_ms` has elapsed since the first buffered chunk.
+    pub fn flush_if_due(&self) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return Self::flush_locked(&self.write_fn, &mut state);
+        }
+        Ok(())
+    }
+
+    /// `flush` (`bufferedWriter.ts:44-53`): one write for everything buffered.
+    /// An empty buffer never calls `writeFn`.
+    pub fn flush(&self) -> io::Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::flush_locked(&self.write_fn, &mut state)
+    }
+
+    /// `dispose` (`bufferedWriter.ts:97-99`).
+    pub fn dispose(&self) -> io::Result<()> {
+        self.flush()
+    }
+
+    pub fn pending_len(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .chunks
+            .len()
+    }
+
+    fn flush_locked(
+        write_fn: &(dyn Fn(&str) -> io::Result<()> + Send + Sync),
+        state: &mut WriterState,
+    ) -> io::Result<()> {
+        if state.chunks.is_empty() {
+            return Ok(());
+        }
+        write_fn(&state.chunks.join(""))?;
+        state.chunks.clear();
+        state.buffer_utf16_len = 0;
+        state.deadline = None;
+        Ok(())
+    }
+}
+
+/// `getInMemoryErrors().at(-1)` (`QueryEngine.ts:669`), collapsed to the
+/// entry's identity. `None` means the ring was empty when captured, which
+/// legacy treats like a missing entry (`start = 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ErrorLogWatermark(Option<u64>);
+
+pub fn error_log_watermark() -> ErrorLogWatermark {
+    let state = state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ErrorLogWatermark(state.entries.back().map(|entry| entry.seq))
+}
+
+/// `errors[]` slicing (`QueryEngine.ts:1104-1112`): entries logged after the
+/// watermark, or every entry when the watermark's entry has rotated out of the
+/// 100-slot ring (`lastIndexOf` returns -1, and `-1 + 1` is the fallback 0).
+pub fn errors_since(watermark: ErrorLogWatermark) -> Vec<String> {
+    let state = state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let start = match watermark.0 {
+        Some(seq) => state
+            .entries
+            .iter()
+            .position(|entry| entry.seq == seq)
+            .map_or(0, |index| index + 1),
+        None => 0,
+    };
+    state
+        .entries
+        .iter()
+        .skip(start)
+        .map(|entry| entry.error.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Serialises the ring tests and gives each one a clean global state.
+    ///
+    /// `ErrorLogState` is process-global: the ring, the pre-sink queue and the
+    /// attached sink all leak between tests. `--test-threads=1` fixes the
+    /// interleaving but not the leakage (the queued events from one test
+    /// drain into the next test's sink), so every test holds this lock and
+    /// resets the state before it runs.
+    fn fresh_state() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ErrorLogState::default();
+        guard
+    }
+
+    #[derive(Default)]
+    struct RecordingSink {
+        errors: Mutex<Vec<String>>,
+        mcp: Mutex<Vec<String>>,
+        count: AtomicUsize,
+    }
+
+    impl ErrorLogSink for RecordingSink {
+        fn log_error(&self, error: &str) {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            self.errors.lock().unwrap().push(error.to_owned());
+        }
+        fn log_mcp_error(&self, server: &str, error: &str) {
+            self.mcp.lock().unwrap().push(format!("{server}:{error}"));
+        }
+        fn log_mcp_debug(&self, server: &str, message: &str) {
+            self.mcp.lock().unwrap().push(format!("{server}:{message}"));
+        }
+        fn get_errors_path(&self) -> String {
+            "errors".into()
+        }
+        fn get_mcp_logs_path(&self, server: &str) -> String {
+            format!("mcp-{server}")
+        }
+    }
+
+    #[test]
+    fn the_ring_is_capped_and_chronological() {
+        let _guard = fresh_state();
+        for index in 0..(MAX_IN_MEMORY_ERRORS + 5) {
+            log_error(&format!("e{index}"));
+        }
+        let ring = in_memory_errors();
+        assert_eq!(ring.len(), MAX_IN_MEMORY_ERRORS);
+        assert_eq!(ring.first().unwrap().error, "e5");
+        assert_eq!(
+            ring.last().unwrap().error,
+            format!("e{}", MAX_IN_MEMORY_ERRORS + 4)
+        );
+    }
+
+    #[test]
+    fn attaching_a_sink_drains_the_queue_and_is_idempotent() {
+        let _guard = fresh_state();
+        log_error("before-sink");
+        let first = Arc::new(RecordingSink::default());
+        attach_error_log_sink(first.clone());
+        let second = Arc::new(RecordingSink::default());
+        attach_error_log_sink(second.clone());
+        assert_eq!(first.errors.lock().unwrap().as_slice(), ["before-sink"]);
+        assert!(second.errors.lock().unwrap().is_empty());
+        log_error("after-sink");
+        assert_eq!(first.errors.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn api_request_capture_returns_the_previous_value() {
+        let _guard = fresh_state();
+        let _ = capture_api_request("one");
+        assert_eq!(capture_api_request("two").as_deref(), Some("one"));
+        assert_eq!(last_api_request().as_deref(), Some("two"));
+    }
+
+    fn recording_writes() -> (
+        Arc<Mutex<Vec<String>>>,
+        impl Fn(&str) -> io::Result<()> + Send + Sync + 'static,
+    ) {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&writes);
+        (writes, move |content: &str| {
+            sink.lock().unwrap().push(content.to_owned());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn buffered_writes_coalesce_into_one_flush() {
+        let _guard = fresh_state();
+        let (writes, write_fn) = recording_writes();
+        let writer = BufferedWriter::new(write_fn);
+        writer.write("one").unwrap();
+        writer.write("two").unwrap();
+        assert!(writes.lock().unwrap().is_empty());
+        writer.flush().unwrap();
+        assert_eq!(writes.lock().unwrap().as_slice(), ["onetwo"]);
+        assert_eq!(writer.pending_len(), 0);
+
+        writer.flush().unwrap();
+        assert_eq!(writes.lock().unwrap().len(), 1, "an empty flush is a no-op");
+    }
+
+    #[test]
+    fn immediate_mode_writes_each_chunk_without_buffering() {
+        let _guard = fresh_state();
+        let (writes, write_fn) = recording_writes();
+        let writer = BufferedWriter::with_options(
+            write_fn,
+            BufferedWriterOptions {
+                immediate_mode: true,
+                ..Default::default()
+            },
+        );
+        writer.write("one").unwrap();
+        writer.write("two").unwrap();
+        assert_eq!(writes.lock().unwrap().as_slice(), ["one", "two"]);
+        writer.dispose().unwrap();
+        assert_eq!(writes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn the_count_cap_flushes_a_batch_and_preserves_order() {
+        let _guard = fresh_state();
+        let (writes, write_fn) = recording_writes();
+        let writer = BufferedWriter::with_options(
+            write_fn,
+            BufferedWriterOptions {
+                max_buffer_size: 2,
+                ..Default::default()
+            },
+        );
+        writer.write("one").unwrap();
+        assert!(writes.lock().unwrap().is_empty());
+        writer.write("two").unwrap();
+        assert_eq!(writes.lock().unwrap().as_slice(), ["onetwo"]);
+
+        writer.write("three").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(writes.lock().unwrap().as_slice(), ["onetwo", "three"]);
+    }
+
+    #[test]
+    fn the_byte_cap_counts_utf16_code_units_like_js_string_length() {
+        let _guard = fresh_state();
+        let (writes, write_fn) = recording_writes();
+        let writer = BufferedWriter::with_options(
+            write_fn,
+            BufferedWriterOptions {
+                max_buffer_bytes: 2,
+                ..Default::default()
+            },
+        );
+        // "😀" is one `char` but two UTF-16 code units, so it trips the cap.
+        writer.write("😀").unwrap();
+        assert_eq!(writes.lock().unwrap().as_slice(), ["😀"]);
+    }
+
+    #[test]
+    fn a_failed_flush_keeps_the_batch_for_a_retry() {
+        let _guard = fresh_state();
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let writer = BufferedWriter::with_options(
+            {
+                let calls = Arc::clone(&calls);
+                move |content: &str| {
+                    calls.lock().unwrap().push(content.to_owned());
+                    Err(io::Error::new(io::ErrorKind::Other, "disk full"))
+                }
+            },
+            BufferedWriterOptions {
+                max_buffer_size: 2,
+                ..Default::default()
+            },
+        );
+        writer.write("one").unwrap();
+        let error = writer
+            .write("two")
+            .expect_err("the overflow flush must surface the sink error");
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        writer
+            .flush()
+            .expect_err("the retained batch is retried and fails again");
+        assert_eq!(calls.lock().unwrap().as_slice(), ["onetwo", "onetwo"]);
+    }
+
+    #[test]
+    fn dispose_flushes_the_last_batch() {
+        let _guard = fresh_state();
+        let (writes, write_fn) = recording_writes();
+        let writer = BufferedWriter::new(write_fn);
+        writer.write("tail").unwrap();
+        writer.dispose().unwrap();
+        assert_eq!(writes.lock().unwrap().as_slice(), ["tail"]);
+    }
+
+    #[test]
+    fn flush_if_due_runs_the_legacy_timer_half() {
+        let _guard = fresh_state();
+        let (writes, write_fn) = recording_writes();
+        let writer = BufferedWriter::with_options(
+            write_fn,
+            BufferedWriterOptions {
+                flush_interval_ms: 0,
+                ..Default::default()
+            },
+        );
+        writer.write("due").unwrap();
+        writer.flush_if_due().unwrap();
+        assert_eq!(writes.lock().unwrap().as_slice(), ["due"]);
+    }
+
+    #[test]
+    fn the_watermark_scopes_errors_to_the_current_turn() {
+        let _guard = fresh_state();
+        log_error("old");
+        let watermark = error_log_watermark();
+        log_error("new-1");
+        log_error("new-2");
+        assert_eq!(errors_since(watermark), ["new-1", "new-2"]);
+
+        let second = error_log_watermark();
+        log_error("new-3");
+        assert_eq!(errors_since(second), ["new-3"]);
+    }
+
+    #[test]
+    fn an_absent_watermark_yields_every_ring_entry() {
+        let _guard = fresh_state();
+        log_error("kept");
+        let all: Vec<String> = in_memory_errors()
+            .into_iter()
+            .map(|entry| entry.error)
+            .collect();
+        assert_eq!(errors_since(ErrorLogWatermark::default()), all);
+    }
+
+    #[test]
+    fn a_rotated_watermark_falls_back_to_every_ring_entry() {
+        let _guard = fresh_state();
+        for index in 0..MAX_IN_MEMORY_ERRORS {
+            log_error(&format!("fill-{index}"));
+        }
+        let watermark = error_log_watermark();
+        log_error("next");
+        assert_eq!(
+            errors_since(watermark),
+            ["next"],
+            "a watermark whose entry is still in the ring slices after it"
+        );
+
+        for index in 0..(MAX_IN_MEMORY_ERRORS + 4) {
+            log_error(&format!("extra-{index}"));
+        }
+        let all = errors_since(watermark);
+        assert_eq!(all.len(), MAX_IN_MEMORY_ERRORS);
+        assert_eq!(all.first().unwrap(), "extra-4");
+        assert_eq!(
+            all.last().unwrap(),
+            &format!("extra-{}", MAX_IN_MEMORY_ERRORS + 3)
+        );
+    }
+
+    #[test]
+    fn the_watermark_sequence_stays_out_of_the_serialized_entry() {
+        let _guard = fresh_state();
+        log_error("shape");
+        let entry = in_memory_errors().pop().unwrap();
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            value.as_object().unwrap().keys().collect::<Vec<_>>(),
+            ["error", "timestamp"]
+        );
+    }
+
+    fn with_diagnostics_file(run: impl FnOnce(&std::path::Path)) {
+        let _serial = crate::diagnostics::diagnostics_env_lock();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("events.jsonl");
+        let previous = std::env::var_os(crate::diagnostics::DIAGNOSTICS_FILE_ENV);
+        // SAFETY: process-global mutation serialized by `diagnostics_env_lock`,
+        // restored before this helper returns.
+        unsafe { std::env::set_var(crate::diagnostics::DIAGNOSTICS_FILE_ENV, &path) };
+        run(&path);
+        match previous {
+            Some(value) => unsafe {
+                std::env::set_var(crate::diagnostics::DIAGNOSTICS_FILE_ENV, value)
+            },
+            None => unsafe { std::env::remove_var(crate::diagnostics::DIAGNOSTICS_FILE_ENV) },
+        }
+    }
+
+    fn diagnostics_entries(path: &std::path::Path) -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .expect("log file")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
+            .collect()
+    }
+
+    #[test]
+    fn diagnostics_timing_logs_started_completed_and_the_data_callback() {
+        with_diagnostics_file(|path| {
+            let result = with_diagnostics_timing_with(
+                "load_plugin_hooks",
+                || Ok::<_, &'static str>(7),
+                |value| json!({"count": value}),
+            );
+            assert_eq!(result, Ok(7));
+
+            let entries = diagnostics_entries(path);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0]["level"], "info");
+            assert_eq!(entries[0]["event"], "load_plugin_hooks_started");
+            assert_eq!(entries[0]["data"], json!({}));
+            assert_eq!(entries[1]["level"], "info");
+            assert_eq!(entries[1]["event"], "load_plugin_hooks_completed");
+            assert!(entries[1]["data"]["duration_ms"].is_u64());
+            assert_eq!(entries[1]["data"]["count"], 7);
+        });
+    }
+
+    #[test]
+    fn diagnostics_timing_logs_failed_and_rethrows_the_error() {
+        with_diagnostics_file(|path| {
+            let result: Result<(), &str> = with_diagnostics_timing("git_status", || Err("boom"));
+            assert_eq!(result, Err("boom"));
+
+            let entries = diagnostics_entries(path);
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0]["event"], "git_status_started");
+            assert_eq!(entries[1]["level"], "error");
+            assert_eq!(entries[1]["event"], "git_status_failed");
+            assert!(entries[1]["data"]["duration_ms"].is_u64());
+            assert_eq!(
+                entries[1]["data"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                ["duration_ms"],
+                "a failed run carries only the duration"
+            );
+        });
+    }
+}

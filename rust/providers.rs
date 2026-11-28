@@ -1,0 +1,8371 @@
+//! Provider-specific JSON encoding and normalization. The HTTP layer never interprets rich frames.
+use std::collections::BTreeMap;
+use std::sync::OnceLock;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use super::{
+    ContentBlock, Message, ProviderTurn, RichEvent, RichMessage, RichOptions, SseFrame,
+    SseFrameAction, TurnStatus, provider_sse_error, update_usage,
+};
+use crate::{
+    config::ApiFormat,
+    tools::{ToolCall, ToolDefinition},
+};
+
+/// Wire family the transport dispatches on. [`ApiFormat`] only exposes the three
+/// formats the CLI currently accepts, so `Gemini`, `Bedrock` and `Vertex` are
+/// reachable through [`adapter_for`] until the config layer exposes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderKind {
+    Anthropic,
+    OpenAiChat,
+    OpenAiResponses,
+    Gemini,
+    Bedrock,
+    Vertex,
+}
+
+impl ProviderKind {
+    pub fn from_format(format: ApiFormat) -> Self {
+        match format {
+            ApiFormat::Anthropic => Self::Anthropic,
+            ApiFormat::Openai => Self::OpenAiChat,
+            ApiFormat::OpenaiResponses => Self::OpenAiResponses,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAiChat => "openai",
+            Self::OpenAiResponses => "openai_responses",
+            Self::Gemini => "gemini",
+            Self::Bedrock => "bedrock",
+            Self::Vertex => "vertex",
+        }
+    }
+
+    /// Resolve a configured provider name. This lets the config layer expose
+    /// Gemini/Bedrock/Vertex without this module having to know its enum.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "anthropic" => Some(Self::Anthropic),
+            "openai" => Some(Self::OpenAiChat),
+            "openai-responses" | "openai_responses" => Some(Self::OpenAiResponses),
+            "gemini" => Some(Self::Gemini),
+            "bedrock" => Some(Self::Bedrock),
+            "vertex" => Some(Self::Vertex),
+            _ => None,
+        }
+    }
+
+    /// Anthropic Messages wire format: the direct API, Bedrock and Vertex all
+    /// encode and decode the same message/block shapes.
+    pub fn is_anthropic_messages(self) -> bool {
+        matches!(self, Self::Anthropic | Self::Bedrock | Self::Vertex)
+    }
+
+    /// Legacy injects the client-generated `x-client-request-id` only where the
+    /// endpoint is known to log it: Bedrock and Vertex reject unknown headers.
+    pub fn accepts_client_request_id(self) -> bool {
+        !matches!(self, Self::Bedrock | Self::Vertex)
+    }
+}
+
+/// How the transport authenticates one provider request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthScheme {
+    /// `x-api-key: <key>` plus `anthropic-version`.
+    AnthropicApiKey,
+    /// `authorization: Bearer <key>` plus the Anthropic OAuth beta header.
+    AnthropicBearer,
+    /// `authorization: Bearer <key>`.
+    Bearer,
+    /// `x-goog-api-key: <key>`.
+    GoogleApiKey,
+    /// Credentials come from a [`RequestSigner`], not from a static key.
+    Signed,
+}
+
+/// Everything a signer needs to authorize one provider request.
+pub struct SigningRequest<'a> {
+    pub method: &'a str,
+    pub host: &'a str,
+    pub path: &'a str,
+    pub region: Option<&'a str>,
+    pub service: Option<&'a str>,
+}
+
+/// Signing/authorization interface for providers whose credentials are not a
+/// static API key (Bedrock SigV4, Vertex OAuth). The transport owns the HTTP
+/// request; a signer supplies only the `authorization` header value.
+pub trait RequestSigner: Sync + Send {
+    /// Short name used in errors, e.g. `bearer-token`.
+    fn name(&self) -> &'static str;
+    /// `authorization` header value for one request. `payload` is the exact
+    /// serialized JSON body that will be sent.
+    fn authorization(&self, request: &SigningRequest<'_>, payload: &[u8]) -> Result<String>;
+}
+
+/// Pre-issued bearer token. Bedrock API keys and Vertex access tokens both
+/// arrive as an opaque bearer string, so one signer covers both.
+pub struct StaticTokenSigner {
+    token: String,
+}
+
+impl StaticTokenSigner {
+    pub fn new(token: impl Into<String>) -> Result<Self> {
+        let token = token.into();
+        if token.trim().is_empty() {
+            bail!("signer token cannot be empty");
+        }
+        Ok(Self { token })
+    }
+}
+
+impl RequestSigner for StaticTokenSigner {
+    fn name(&self) -> &'static str {
+        "bearer-token"
+    }
+
+    fn authorization(&self, _request: &SigningRequest<'_>, _payload: &[u8]) -> Result<String> {
+        Ok(format!("Bearer {}", self.token))
+    }
+}
+
+pub trait ProviderAdapter: Sync {
+    fn path(&self) -> &'static str;
+    fn kind(&self) -> ProviderKind;
+    fn auth_scheme(&self) -> AuthScheme;
+    /// Path appended after the API version segment. Defaults to [`Self::path`].
+    fn endpoint_path(&self, model: &str, stream: bool) -> Result<String> {
+        let _ = (model, stream);
+        Ok(self.path().to_owned())
+    }
+    /// Version segment inserted between the base path and the endpoint path.
+    /// `None` means the configured base URL already carries its version.
+    fn version_prefix(&self) -> Option<&'static str> {
+        Some("v1")
+    }
+    /// Query string for the endpoint, without the leading `?`.
+    fn endpoint_query(&self, stream: bool) -> Option<String> {
+        let _ = stream;
+        None
+    }
+    fn body(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[Message],
+        stream: bool,
+    ) -> Result<Value>;
+    fn text(&self, response: &Value) -> Result<String>;
+    /// The source-aware body builder. `query_source` is legacy's
+    /// `options.querySource` (`src/services/api/claude.ts:691`), the value both
+    /// cache-breakpoint builders consume: `addCacheBreakpoints(..., querySource)`
+    /// for the single message marker (`:3201-3240`, reaching
+    /// `userMessageToMessageParam` / `assistantMessageToMessageParam` at `:598`
+    /// / `:643`) and `buildSystemPromptBlocks(..., { querySource })` for the
+    /// system blocks (`:3351-3374`). It is an input to `cache_control.ttl`
+    /// (`getCacheControl`, `:364-380`), so a body built without it can never
+    /// carry the 1h TTL even when the user and the allowlist both qualify.
+    fn rich_body_with_source(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        stream: bool,
+        query_source: Option<&str>,
+    ) -> Result<Value>;
+    /// The source-less entry point: legacy's `querySource === undefined` exit
+    /// in `should1hCacheTTL` (`src/services/api/claude.ts:433`), which can
+    /// never match the allowlist and therefore always resolves to the 5m
+    /// marker. Provided so the transport's existing `rich_body` callers keep
+    /// compiling; every production request site should call
+    /// [`Self::rich_body_with_source`] with the source it actually has.
+    fn rich_body(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        stream: bool,
+    ) -> Result<Value> {
+        self.rich_body_with_source(
+            model,
+            max_tokens,
+            messages,
+            options,
+            stream,
+            PromptCacheGates::NO_QUERY_SOURCE,
+        )
+    }
+    fn turn(&self, response: &Value) -> Result<ProviderTurn>;
+}
+struct Anthropic;
+struct Chat;
+struct Responses;
+struct Gemini;
+struct Bedrock;
+struct Vertex;
+static ANTHROPIC: Anthropic = Anthropic;
+static CHAT: Chat = Chat;
+static RESPONSES: Responses = Responses;
+static GEMINI: Gemini = Gemini;
+static BEDROCK: Bedrock = Bedrock;
+static VERTEX: Vertex = Vertex;
+
+/// Anthropic Messages version strings pinned by the cloud provider SDKs.
+const BEDROCK_ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
+const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
+
+// The Bedrock region-prefix helpers (`bedrock_is_foundation_model` through
+// `bedrock_alias_default_model`, legacy `src/utils/model/bedrock.ts` +
+// `agent.ts:59-68`) live in `crate::agents` so the Agent/Skill model
+// resolution can reach them: this module is private to `api.rs`
+// (`#[path = "providers.rs"] mod providers;`), which this lane does not own.
+// Re-imported for the provider-domain tests below, their original home.
+#[cfg(test)]
+use crate::agents::{
+    bedrock_alias_default_model, bedrock_apply_region_prefix, bedrock_extract_model_id_from_arn,
+    bedrock_inherit_parent_region_prefix, bedrock_is_foundation_model, bedrock_region_prefix,
+};
+
+/// Gemini content-block indices are offset above every real block index so a
+/// stream that mixes text, tool calls and thoughts never collides.
+const GEMINI_TOOL_INDEX_BASE: usize = 1_000_000;
+
+pub fn adapter_for(kind: ProviderKind) -> &'static dyn ProviderAdapter {
+    match kind {
+        ProviderKind::Anthropic => &ANTHROPIC,
+        ProviderKind::OpenAiChat => &CHAT,
+        ProviderKind::OpenAiResponses => &RESPONSES,
+        ProviderKind::Gemini => &GEMINI,
+        ProviderKind::Bedrock => &BEDROCK,
+        ProviderKind::Vertex => &VERTEX,
+    }
+}
+
+pub fn adapter(format: ApiFormat) -> &'static dyn ProviderAdapter {
+    adapter_for(ProviderKind::from_format(format))
+}
+
+fn nonempty(text: String) -> Result<String> {
+    if text.is_empty() {
+        bail!("unsupported provider response: missing provider text content");
+    }
+    Ok(text)
+}
+fn schema(tool: &ToolDefinition) -> Result<(&str, &str, &Value)> {
+    if tool.name.is_empty() || !tool.input_schema.is_object() {
+        bail!("tool definition requires a name and object input_schema");
+    }
+    Ok((&tool.name, &tool.description, &tool.input_schema))
+}
+fn choice(options: &RichOptions, kind: ProviderKind) -> Result<Option<Value>> {
+    let Some(value) = options.tool_choice.as_deref() else {
+        return Ok(None);
+    };
+    if options.tools.is_empty() && value != "none" {
+        bail!("tool_choice requires tools");
+    }
+    let mapped = match (kind, value) {
+        (ProviderKind::Gemini, "auto") => json!({"functionCallingConfig":{"mode":"AUTO"}}),
+        (ProviderKind::Gemini, "none") => json!({"functionCallingConfig":{"mode":"NONE"}}),
+        (ProviderKind::Gemini, "required") => json!({"functionCallingConfig":{"mode":"ANY"}}),
+        (ProviderKind::Gemini, name) => {
+            json!({"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":[name]}})
+        }
+        (kind, "auto") if kind.is_anthropic_messages() => json!({"type":"auto"}),
+        (kind, "none") if kind.is_anthropic_messages() => {
+            bail!("Anthropic tool_choice none is unsupported; omit tools to disable tools")
+        }
+        (kind, "required") if kind.is_anthropic_messages() => json!({"type":"any"}),
+        (kind, name) if kind.is_anthropic_messages() => json!({"type":"tool","name":name}),
+        (ProviderKind::OpenAiChat, "auto" | "none" | "required") => json!(value),
+        (ProviderKind::OpenAiChat, name) => json!({"type":"function","function":{"name":name}}),
+        (ProviderKind::OpenAiResponses, "auto" | "none" | "required") => json!(value),
+        (ProviderKind::OpenAiResponses, name) => json!({"type":"function","name":name}),
+        (kind, _) => bail!("unsupported tool_choice for provider {}", kind.as_str()),
+    };
+    if !matches!(value, "auto" | "none" | "required")
+        && !options.tools.iter().any(|v| v.name == value)
+    {
+        bail!("tool_choice names an undeclared tool");
+    }
+    Ok(Some(mapped))
+}
+fn validate_role(role: &str) -> Result<()> {
+    if !matches!(role, "system" | "user" | "assistant") {
+        bail!("unsupported rich message role: {role}");
+    }
+    Ok(())
+}
+fn image_source(url: &str) -> Result<Value> {
+    if let Some((mime, data)) = url
+        .strip_prefix("data:")
+        .and_then(|s| s.split_once(";base64,"))
+    {
+        if !matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) || data.is_empty()
+        {
+            bail!("unsupported image data URL");
+        }
+        return Ok(json!({"type":"base64","media_type":mime,"data":data}));
+    }
+    if url.starts_with("https://") {
+        Ok(json!({"type":"url","url":url}))
+    } else {
+        bail!("images require an HTTPS URL or base64 image data URL")
+    }
+}
+/// Legacy `isThinkingBlock` (`src/utils/messages.ts:4776-4780`).
+fn is_thinking_block(block: &ContentBlock) -> bool {
+    matches!(
+        block,
+        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+    )
+}
+/// What the OpenAI-compat adapters put in a `tool`/`function_call_output` body
+/// when the tool result's wire content is an ARRAY of blocks.
+///
+/// Both of them `JSON.stringify` it rather than passing it through:
+/// `src/services/api/openaiCompat.ts:208`
+/// (`content: typeof content === 'string' ? content : JSON.stringify(content)`)
+/// and `src/services/api/openaiResponsesCompat.ts:189`
+/// (`output: typeof content === 'string' ? content : JSON.stringify(content)`).
+/// `contentToText` (`openaiCompat.ts:91-105`) applies the same rule, so the
+/// stringified array is what those providers ever see.
+///
+/// So a picture read by `Read` arrives at an OpenAI-compatible endpoint as JSON
+/// TEXT, not as pixels — a ChatML `role: "tool"` message has no image part to put
+/// them in, and legacy does not invent one. That is legacy's behaviour mirrored,
+/// not a shortfall of this port; the Anthropic-family arms
+/// ([`anthropic_blocks`], which Bedrock and Vertex reuse — see
+/// `bedrock_and_vertex_use_anthropic_wire_format_without_a_model_field`) are the
+/// ones that send the array, and Gemini passes it through unstringified per
+/// `gemini_parts`.
+///
+/// The serialized text is JS-insertion-ordered and uses JS number spelling,
+/// because [`crate::json::stringify_js`] is the same `JSON.stringify` legacy
+/// calls. The values are what matter to the provider; it parses this as opaque
+/// text.
+fn compat_tool_result_text(result: &crate::tools::ToolResult) -> String {
+    match &result.content_blocks {
+        Some(blocks) => crate::json::stringify_js(&Value::Array(blocks.clone())),
+        None => result.content.clone(),
+    }
+}
+
+/// The Gemini rule, which is NOT the OpenAI rule: `src/services/api/geminiCompat.ts
+/// :221-225` writes
+/// `content: typeof block.content === 'string' ? block.content : block.content ?? ''`
+/// — the array is passed through UNstringified as the `functionResponse.response
+/// .content` value. So this arm hands on whatever the wire content was, and only
+/// falls back for a missing value.
+///
+/// Consequence worth stating rather than burying: a Gemini `functionResponse` is
+/// defined as a JSON OBJECT, and legacy puts an ARRAY in `response.content`
+/// anyway. This port mirrors that exactly, so an image `Read` against a Gemini
+/// endpoint produces the same request body legacy produces — including whatever
+/// the endpoint makes of it. Diverging here would be fixing legacy, not porting it.
+fn compat_tool_result_value(result: &crate::tools::ToolResult) -> Value {
+    match &result.content_blocks {
+        Some(blocks) => Value::Array(blocks.clone()),
+        None => Value::String(result.content.clone()),
+    }
+}
+
+fn anthropic_blocks(message: &RichMessage) -> Result<Vec<Value>> {
+    let mut blocks = Vec::new();
+    for block in &message.content {
+        blocks.push(match block {
+            ContentBlock::Text(text) => json!({"type":"text","text":text}),
+            ContentBlock::Image(url) if message.role == "user" => json!({"type":"image","source":image_source(url)?}),
+            // Legacy's whole-document PDF block, delivered as its own `isMeta`
+            // user turn (`FileReadTool.ts:999-1016`). The shape is the one
+            // `readPDF` built at `:1004-1011`; it belongs to a user message.
+            ContentBlock::Document { media_type, data } if message.role == "user" => json!({"type":"document","source":{"type":"base64","media_type":media_type,"data":data}}),
+            ContentBlock::ToolUse(call) if message.role == "assistant" => json!({"type":"tool_use","id":call.id,"name":call.name,"input":call.input}),
+            // `anthropic_block` is the single place that decides whether the
+            // `is_error` key is sent at all (legacy's per-tool mapper decides;
+            // see `ToolResult::error_flag`).
+            //
+            // `sanitizeErrorToolResultContent` (messages.ts:1884-1907) and
+            // `smooshIntoToolResult` (messages.ts:2550-2553) both enforce the
+            // API constraint: `is_error` tool_results must contain only text
+            // blocks. A non-text block (image/document/search_result) under
+            // `is_error:true` triggers a 400 on every call and cannot be
+            // recovered by /fork. The port previously sent `content_blocks`
+            // verbatim under `is_error:true`, producing a live 400 for any
+            // error-result that carried a non-text block (e.g. a session
+            // persisted before smoosh learned to filter). The fix is here,
+            // at the single wire-synthesis funnel, so every path (live,
+            // replay, resumed transcript) benefits. Text blocks are merged
+            // with `\n\n` exactly as legacy does (`trContent.filter(...).map(...).join('\n\n')`).
+            ContentBlock::ToolResult(result) if message.role == "user" => {
+                let block = result.anthropic_block();
+                if block.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    if let Some(content) = block.get("content").and_then(Value::as_array) {
+                        if !content.iter().all(|c| c.get("type").and_then(Value::as_str) == Some("text")) {
+                            let texts: Vec<String> = content.iter()
+                                .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
+                                .filter_map(|c| c.get("text").and_then(Value::as_str).map(str::to_owned))
+                                .collect();
+                            let mut block = block;
+                            block["content"] = if texts.is_empty() {
+                                json!([])
+                            } else {
+                                json!([{"type":"text","text":texts.join("\n\n")}])
+                            };
+                            block
+                        } else {
+                            block
+                        }
+                    } else {
+                        block
+                    }
+                } else {
+                    block
+                }
+            },
+            ContentBlock::ToolReferences { id, names } if message.role == "user" => json!({"type":"tool_result","tool_use_id":id,"content": names.iter().map(|name| json!({"type":"tool_reference","tool_name":name})).collect::<Vec<_>>()}),
+            // Signed thinking goes back exactly as it arrived, in its original
+            // position: legacy replays the assistant content array unchanged
+            // (`src/services/api/claude.ts:676-679`).
+            ContentBlock::Thinking { thinking, signature } if message.role == "assistant" => json!({"type":"thinking","thinking":thinking,"signature":signature}),
+            ContentBlock::RedactedThinking { data } if message.role == "assistant" => json!({"type":"redacted_thinking","data":data}),
+            ContentBlock::Reasoning(_) => bail!("Anthropic reasoning requires signed thinking blocks; replay is unsupported"),
+            _ => bail!("content block is invalid for {} role", message.role),
+        });
+    }
+    Ok(blocks)
+}
+/// Legacy compatibility adapters JSON.stringify reference arrays while native
+/// Anthropic keeps blocks. Typed conversion avoids interpreting arbitrary text
+/// as protocol data; struct field order preserves the measured JS string.
+fn reference_json_text(names: &[String]) -> Result<String> {
+    #[derive(serde::Serialize)]
+    struct Reference<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        tool_name: &'a str,
+    }
+    crate::json::to_string_js(
+        &names
+            .iter()
+            .map(|name| Reference {
+                kind: "tool_reference",
+                tool_name: name,
+            })
+            .collect::<Vec<_>>(),
+    )
+    .context("could not encode tool references")
+}
+
+/// Legacy `arguments: typeof block.input === 'string' ? block.input :
+/// JSON.stringify(block.input ?? {})` (`src/services/api/openaiCompat.ts:233`,
+/// `src/services/api/openaiResponsesCompat.ts:228`). A string input is already
+/// wire text and is passed through unquoted; a missing input becomes `{}`; any
+/// other value is spelled by `JSON.stringify`.
+fn tool_arguments_text(input: &Value) -> String {
+    match input {
+        Value::String(text) => text.clone(),
+        Value::Null => "{}".to_owned(),
+        other => crate::json::stringify_js(other),
+    }
+}
+
+fn chat_messages(message: &RichMessage) -> Result<Vec<Value>> {
+    let mut content = Vec::new();
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    let mut reasoning = String::new();
+    for block in &message.content {
+        match block {
+            ContentBlock::Text(text) => content.push(json!({"type":"text","text":text})),
+            ContentBlock::Image(url) if message.role == "user" => { image_source(url)?; content.push(json!({"type":"image_url","image_url":{"url":url}})); },
+            // Legacy's Chat converter maps only text and image blocks; every
+            // other type falls out of the `flatMap` (`openaiCompat.ts:121-145`),
+            // so a PDF `document` block contributes nothing here.
+            ContentBlock::Document { .. } if message.role == "user" => {}
+            ContentBlock::ToolUse(call) if message.role == "assistant" => calls.push(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":tool_arguments_text(&call.input)}})),
+            ContentBlock::ToolResult(result) if message.role == "user" => {
+                results.push(json!({"role":"tool","tool_call_id":result.id,"content":compat_tool_result_text(result)}))
+            }
+            ContentBlock::ToolReferences { id, names } if message.role == "user" => results.push(json!({"role":"tool","tool_call_id":id,"content":reference_json_text(names)?})),
+            ContentBlock::Reasoning(text) if message.role == "assistant" => {
+                if text.is_empty() {
+                    bail!("Chat reasoning_content cannot be empty");
+                }
+                reasoning.push_str(text);
+            },
+            // Legacy builds the assistant message from its `text` and
+            // `tool_use` blocks only (`src/services/api/openaiCompat.ts:218-235`),
+            // so Anthropic-signed thinking never reaches the Chat wire.
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } if message.role == "assistant" => {}
+            _ => bail!("content block is invalid for {} role", message.role),
+        }
+    }
+    if message.role == "system" && (!calls.is_empty() || !results.is_empty()) {
+        bail!("system messages require text");
+    }
+    let mut out = Vec::new();
+    if !content.is_empty() || !calls.is_empty() || !reasoning.is_empty() {
+        // Role decides the shape, because legacy uses two different ones.
+        // A `user` message always carries the ARRAY
+        // `mapAnthropicUserBlocksToOpenAIContent` built (`openaiCompat.ts:195-198`),
+        // even when it holds a single text block. The collapsing branch is
+        // legacy's ASSISTANT shape -- `:218-239` joins its text blocks and sends
+        // `text || null` -- and applying it to both roles is what made the chat
+        // body diverge from `tests/golden/tool_search_adapter_oracle.jsonl`.
+        let simple = content.len() == 1 && content[0]["type"] == "text";
+        let value = if message.role == "user" {
+            json!(content)
+        } else if simple {
+            content[0]["text"].clone()
+        } else if content.is_empty() {
+            Value::Null
+        } else {
+            json!(content)
+        };
+        let mut msg = json!({"role":message.role,"content":value});
+        if !reasoning.is_empty() {
+            msg["reasoning_content"] = json!(reasoning);
+        }
+        if !calls.is_empty() {
+            msg["tool_calls"] = json!(calls);
+        }
+        out.push(msg);
+    }
+    out.extend(results);
+    Ok(out)
+}
+fn response_items(message: &RichMessage) -> Result<Vec<Value>> {
+    let mut content = Vec::new();
+    let mut items = Vec::new();
+    for block in &message.content {
+        match block {
+            ContentBlock::Text(text) => content.push(json!({"type":if message.role == "assistant" {"output_text"} else {"input_text"},"text":text})),
+            ContentBlock::Image(url) if message.role == "user" => { image_source(url)?; content.push(json!({"type":"input_image","image_url":url})); },
+            // Same rule as the Chat adapter: only text and image survive
+            // legacy's Responses block map (`openaiResponsesCompat.ts:112-130`),
+            // so a `document` block is dropped rather than rejected.
+            ContentBlock::Document { .. } if message.role == "user" => {}
+            ContentBlock::ToolUse(call) if message.role == "assistant" => items.push(json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":tool_arguments_text(&call.input)})),
+            ContentBlock::ToolResult(result) if message.role == "user" => items.push(json!({"type":"function_call_output","call_id":result.id,"output":compat_tool_result_text(result)})),
+            ContentBlock::ToolReferences { id, names } if message.role == "user" => items.push(json!({"type":"function_call_output","call_id":id,"output":reference_json_text(names)?})),
+            // Legacy keeps only the assistant's `text` and `tool_use` blocks
+            // (`src/services/api/openaiResponsesCompat.ts:206-229`).
+            ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } if message.role == "assistant" => {}
+            ContentBlock::Reasoning(_) => bail!("reasoning replay is unsupported by Responses"),
+            _ => bail!("content block is invalid for {} role", message.role),
+        }
+    }
+    if !content.is_empty() {
+        // `type: 'message'` is required and was missing here: legacy tags every
+        // conversation item it builds for Responses -- system
+        // (`openaiResponsesCompat.ts:170`), user (`:198`) and assistant
+        // (`:213`) -- and a real oracle run of
+        // `convertAnthropicRequestToOpenAIResponses` emits it
+        // (`tests/golden/tool_search_adapter_oracle.jsonl`, the `responses`
+        // key). Found by the golden comparison in
+        // `rust/computer_use/golden.rs:205`, not by reading.
+        items.insert(
+            0,
+            json!({"type":"message","role":message.role,"content":content}),
+        );
+    }
+    Ok(items)
+}
+fn empty_turn() -> ProviderTurn {
+    ProviderTurn {
+        content: Vec::new(),
+        tool_calls: Vec::new(),
+        usage: None,
+        stop_reason: None,
+        status: TurnStatus::Completed,
+        message_id: None,
+    }
+}
+
+/// Copy the provider's assistant-message id into the turn. The OpenAI-compatible
+/// formats use `id`, Gemini uses `responseId`, and Anthropic/Bedrock/Vertex use
+/// `id`; an adapter that has none leaves it `None` rather than inventing one.
+fn set_response_id(turn: &mut ProviderTurn, response: &Value) {
+    turn.message_id = response
+        .get("id")
+        .or_else(|| response.get("responseId"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+}
+
+/// The pre-pass legacy applies to a model-authored tool input before the tool
+/// ever sees it: `normalizeToolInput`'s `FileEditTool` and `FileWriteTool` arms
+/// (`src/utils/api.ts:622-645` and `:646-660`), called from
+/// `normalizeContentFromAPI`'s `tool_use` case (`src/utils/messages.ts:2651`,
+/// arm at `:2704`).
+///
+/// ## Why it lives here
+///
+/// This is the single funnel where a provider's `tool_use` becomes a
+/// [`ToolCall`]: [`push_call`] for the non-streaming path (Anthropic, OpenAI
+/// chat, Responses and Gemini all route through it) and the streamed assembler
+/// in [`RichStream::finish`] for the SSE path. Preprocessing anywhere lower
+/// would be re-applied per edit by the executor, and anywhere higher would miss
+/// the offsets a provider reports. `rust/session_jsonl.rs`'s replay site is
+/// deliberately NOT normalised: legacy records the normalised input in the
+/// transcript and replays it verbatim, so normalising on replay would apply the
+/// transform twice.
+///
+/// ## What the legacy pre-pass actually does, measured
+///
+/// Both arms are gated on `Tool.inputSchema.parse(input)`, a `z.strictObject`:
+/// an unknown key makes the parse throw, `normalizeContentFromAPI` catches it
+/// (`messages.ts:2709-2712`), and the original input is kept. [`has_only_keys`]
+/// reproduces that gate rather than guessing at the shape.
+///
+/// `Edit` (`api.ts:622-645`) wraps the shipped single-`old_string` schema into
+/// a one-element `edits` array *itself*, so `normalizeFileEditInput`'s
+/// `edits.length === 0` early return (`FileEditTool/utils.ts:591`) is
+/// unreachable through this wrapper: the pre-pass is **live**, and applies to
+/// the shipped schema. (Measured under bun 1.4.0: handing the raw model input
+/// to `normalizeFileEditInput` throws `TypeError: undefined is not an object
+/// (evaluating 'e.length')`, which is exactly why the wrapper builds the array
+/// first.)
+///
+/// Per edit (`FileEditTool/utils.ts:599-656`), inside one `try` whose `catch`
+/// returns the ENTIRE original input unchanged — so a file that cannot be read
+/// (a new file, a binary, a directory) gets **no** trailing-whitespace strip at
+/// all, not just no de-sanitization:
+///
+/// 1. markdown (`.md`/`.mdx`, case-insensitive, on the `file_path` STRING)
+///    keeps `new_string` verbatim, because two trailing spaces are a hard line
+///    break; everything else is passed through [`strip_trailing_whitespace`];
+/// 2. if the file contains `old_string`, it is kept as-is;
+/// 3. otherwise the sanitized tokens in `old_string` are replaced, the SAME
+///    replacements are applied to `new_string`, and the de-sanitized pair is
+///    returned — but only if the de-sanitized string is actually found, which
+///    the prose in `.loop/r80-lanes/WORKSPACE/REPORT.md` §7 got wrong (its own
+///    measured row `desanitize <fnr> miss` returns the needle unchanged, and a
+///    re-measurement under bun 1.4.0 agrees with that row, not the prose).
+///
+/// `Write` (`api.ts:646-660`) is the same markdown rule over `content`, with no
+/// file read and no de-sanitization, so it applies to a brand-new file too.
+///
+/// ## Deliberate divergence: the CRLF view
+///
+/// Legacy decides both `includes()` tests against `readFileSyncCached`, whose
+/// content has already been CRLF-normalised (`src/utils/fileRead.ts:94`). A
+/// model-authored `old_string` holding a raw `\r\n` therefore never matches, so
+/// the de-sanitize branch is silently skipped — measured: `"line one\r\nresult:
+/// <fnr>"` came back with the token intact while the identical LF needle was
+/// de-sanitized. This port decides the match in the same normalised view as the
+/// file **and** normalises the needle to LF before testing, then hands back the
+/// form that actually matched. That is the edit path's own view
+/// (`FileEditTool.ts:214` normalises before `findActualString` at `:316`), and
+/// the writer restores the file's endings on output
+/// (`src/utils/file.ts:91-95`), so no line ending is lost by it.
+///
+/// The alternative — returning a de-sanitized needle that still carries `\r\n`
+/// — would be describe-only: the tool would then answer "String to replace not
+/// found in file." for a needle whose only problem was its line endings. The
+/// `Edit` input is therefore byte-identical to what the model sent whenever no
+/// strip and no replacement applies, and for a CRLF needle it is the LF spelling
+/// the matcher works in.
+fn normalize_provider_tool_input(name: &str, input: &Value) -> Value {
+    match name {
+        EDIT_TOOL_NAME => normalize_edit_input(input),
+        WRITE_TOOL_NAME => normalize_write_input(input),
+        _ => input.clone(),
+    }
+}
+
+/// `FileEditTool.name` (`src/tools/FileEditTool/constants.ts:2`).
+const EDIT_TOOL_NAME: &str = "Edit";
+/// `FILE_WRITE_TOOL_NAME` (`src/tools/FileWriteTool/prompt.ts:3`).
+const WRITE_TOOL_NAME: &str = "Write";
+
+fn normalize_edit_input(input: &Value) -> Value {
+    let Some(map) = input.as_object() else {
+        return input.clone();
+    };
+    if !has_only_keys(
+        map,
+        &["file_path", "old_string", "new_string", "replace_all"],
+    ) {
+        return input.clone();
+    }
+    let (Some(file_path), Some(old_string), Some(new_string)) = (
+        map.get("file_path").and_then(Value::as_str),
+        map.get("old_string").and_then(Value::as_str),
+        map.get("new_string").and_then(Value::as_str),
+    ) else {
+        return input.clone();
+    };
+    // `semanticBoolean` accepts the literals `"true"`/`"false"` as well as a
+    // JSON boolean (`src/utils/semanticBoolean.ts:22-29`); anything else makes
+    // the schema parse throw, which is a passthrough here like any other.
+    if map.get("replace_all").is_some_and(|flag| {
+        !matches!(flag, Value::Bool(_)) && !matches!(flag.as_str(), Some("true" | "false"))
+    }) {
+        return input.clone();
+    }
+    // The whole map is inside legacy's `try` (`utils.ts:599-654`), so a read
+    // failure means the stripped `new_string` is NOT used either.
+    let Some(file_text) = read_for_edit_pre_pass(file_path) else {
+        return input.clone();
+    };
+
+    // `:610-612` — markdown keeps its trailing spaces, everything else loses
+    // them. `stripTrailingWhitespace` itself is applied to the unmatched case
+    // too (`:642-645`), so it is computed before the match decisions.
+    let normalized_new = if is_markdown_path(file_path) {
+        new_string.to_owned()
+    } else {
+        strip_trailing_whitespace(new_string)
+    };
+
+    // `:615` — the exact-match branch. The comparison is made in the file's own
+    // normalised view (see the divergence note on
+    // [`normalize_provider_tool_input`]) so a CRLF needle is not silently
+    // treated as absent.
+    let (chosen_old, applied) = if file_text.contains(&lf_view(old_string)) {
+        (lf_view(old_string), Vec::new())
+    } else {
+        let (desanitized, applied) = desanitize_match_string(old_string);
+        // `:627` — only a de-sanitized needle that is actually IN the file is
+        // returned; otherwise `:641-645` keeps the original needle and only the
+        // trailing-whitespace strip survives.
+        if file_text.contains(&lf_view(&desanitized)) {
+            (lf_view(&desanitized), applied)
+        } else {
+            (old_string.to_owned(), Vec::new())
+        }
+    };
+
+    // `:629-632` — the exact replacements made to `old_string` are replayed on
+    // `new_string`, in `DESANITIZATIONS` order.
+    let mut chosen_new = normalized_new;
+    for (from, to) in &applied {
+        chosen_new = chosen_new.replace(from, to);
+    }
+    if chosen_old == old_string && chosen_new == new_string {
+        return input.clone();
+    }
+    let mut out = map.clone();
+    out.insert("old_string".into(), Value::String(chosen_old));
+    out.insert("new_string".into(), Value::String(chosen_new));
+    Value::Object(out)
+}
+
+/// `FileWriteTool`'s arm (`src/utils/api.ts:646-660`).
+///
+/// No file read and no de-sanitization: only the markdown exception stands
+/// between the model's `content` and the bytes on disk, which is why a Write
+/// that creates a new file is still stripped (and why an Edit that creates one
+/// is not — see [`normalize_edit_input`]).
+fn normalize_write_input(input: &Value) -> Value {
+    let Some(map) = input.as_object() else {
+        return input.clone();
+    };
+    if !has_only_keys(map, &["file_path", "content"]) {
+        return input.clone();
+    }
+    let (Some(file_path), Some(content)) = (
+        map.get("file_path").and_then(Value::as_str),
+        map.get("content").and_then(Value::as_str),
+    ) else {
+        return input.clone();
+    };
+    if is_markdown_path(file_path) {
+        return input.clone();
+    }
+    let stripped = strip_trailing_whitespace(content);
+    if stripped == content {
+        return input.clone();
+    }
+    let mut out = map.clone();
+    out.insert("content".into(), Value::String(stripped));
+    Value::Object(out)
+}
+
+/// `z.strictObject`'s acceptance in the one respect that changes behaviour
+/// here: an unknown key makes the parse throw and the input reaches the tool
+/// untouched.
+fn has_only_keys(map: &serde_json::Map<String, Value>, allowed: &[&str]) -> bool {
+    map.keys().all(|key| allowed.contains(&key.as_str()))
+}
+
+/// `/\.(md|mdx)$/i.test(file_path)` (`FileEditTool/utils.ts:597`,
+/// `src/utils/api.ts:651`), tested on the `file_path` STRING before any
+/// expansion and without a multiline flag — `"a.md\n"` is not markdown, which
+/// `ends_with` reproduces and a `lines()`-style scan would not.
+fn is_markdown_path(file_path: &str) -> bool {
+    let lower = file_path.to_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".mdx")
+}
+
+/// Resolve a model-authored `file_path` the way legacy's `expandPath`
+/// (`src/utils/path.ts:32-70`) does for the cases that can name a readable file:
+/// a leading `~/`, otherwise absolute-or-relative-to-cwd. `expandPath` also
+/// normalises separators, which is a no-op for a path that is about to be handed
+/// to the OS unchanged.
+fn pre_pass_path(file_path: &str) -> Option<std::path::PathBuf> {
+    if file_path.contains('\0') {
+        return None;
+    }
+    let trimmed = file_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "~" {
+        return crate::config::home_dir();
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        return crate::config::home_dir().map(|home| home.join(rest));
+    }
+    let path = std::path::Path::new(trimmed);
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    std::env::current_dir().ok().map(|cwd| cwd.join(path))
+}
+
+/// The file's text in the view `readFileSyncWithMetadata` returns: encoding
+/// detected from the bytes, decoded, then CRLF-normalised
+/// (`src/utils/fileRead.ts:87-94`).
+///
+/// `Workspace::read_utf8` is the port's shared reader (encoding detection,
+/// UTF-16LE/BE decoding, no silent replacement), so this delegates rather than
+/// growing a second decoder. `u64::MAX` deliberately imposes no ceiling: legacy
+/// has none on this read either (`readFileSyncCached` reads the whole file), and
+/// the `Edit` tool's own 1 GiB guard runs after this.
+///
+/// `None` on any failure — missing file, directory, undecodable bytes — which is
+/// legacy's `catch` returning the original input.
+fn read_for_edit_pre_pass(file_path: &str) -> Option<String> {
+    let path = pre_pass_path(file_path)?;
+    let raw = crate::tools::Workspace::read_utf8(&path, u64::MAX, EDIT_TOOL_NAME).ok()?;
+    Some(lf_view(&raw))
+}
+
+/// `raw.replaceAll('\r\n','\n')` — the normalised view this pre-pass compares
+/// in (`src/utils/fileRead.ts:94`).
+fn lf_view(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// `DESANITIZATIONS` (`src/tools/FileEditTool/utils.ts:531-550`), in the object
+/// literal's order because `Object.entries` preserves insertion order and the
+/// replacements are applied sequentially.
+const DESANITIZATIONS: [(&str, &str); 18] = [
+    ("<fnr>", "<function_results>"),
+    ("<n>", "<name>"),
+    ("</n>", "</name>"),
+    ("<o>", "<output>"),
+    ("</o>", "</output>"),
+    ("<e>", "<error>"),
+    ("</e>", "</error>"),
+    ("<s>", "<system>"),
+    ("</s>", "</system>"),
+    ("<r>", "<result>"),
+    ("</r>", "</result>"),
+    ("< META_START >", "<META_START>"),
+    ("< META_END >", "<META_END>"),
+    ("< EOT >", "<EOT>"),
+    ("< META >", "<META>"),
+    ("< SOS >", "<SOS>"),
+    ("\n\nH:", "\n\nHuman:"),
+    ("\n\nA:", "\n\nAssistant:"),
+];
+
+/// `desanitizeMatchString` (`src/tools/FileEditTool/utils.ts:557-574`): the
+/// result plus the replacements that actually fired, which the caller replays on
+/// `new_string`.
+fn desanitize_match_string(text: &str) -> (String, Vec<(String, String)>) {
+    let mut result = text.to_owned();
+    let mut applied = Vec::new();
+    for (from, to) in DESANITIZATIONS {
+        if result.contains(from) {
+            result = result.replace(from, to);
+            applied.push((from.to_owned(), to.to_owned()));
+        }
+    }
+    (result, applied)
+}
+
+/// `stripTrailingWhitespace` (`src/tools/FileEditTool/utils.ts:44-64`).
+///
+/// The line splitting is `str.split(/(\r\n|\n|\r)/)` + rejoin, which only ever
+/// has to preserve whichever ending was there; the interesting half is
+/// `part.replace(/\s+$/, '')`. JavaScript's `\s` is the ECMAScript `WhiteSpace`
+/// ∪ `LineTerminator` product — it INCLUDES `\t`, `\v`, `\f`, NBSP, the
+/// `U+2000..=U+200A` run, `U+2028`/`U+2029`, `U+202F`, `U+205F`, `U+3000` and the
+/// BOM, and it EXCLUDES `U+0085` (NEL), `U+200B` (ZWSP) and `U+180E`. Rust's
+/// `char::is_whitespace` is the wrong set in both directions (it has NEL and no
+/// BOM), so the class is spelled out. Measured under bun 1.4.0 rather than
+/// inferred; see `tests/innorm_lane_r81.rs`.
+fn strip_trailing_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut line = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\r' => {
+                push_trimmed_line(&mut out, &mut line);
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                    out.push_str("\r\n");
+                } else {
+                    out.push('\r');
+                }
+            }
+            '\n' => {
+                push_trimmed_line(&mut out, &mut line);
+                out.push('\n');
+            }
+            _ => line.push(character),
+        }
+    }
+    push_trimmed_line(&mut out, &mut line);
+    out
+}
+
+fn push_trimmed_line(out: &mut String, line: &mut String) {
+    out.push_str(line.trim_end_matches(is_javascript_whitespace));
+    line.clear();
+}
+
+/// ECMAScript `\s`. See [`strip_trailing_whitespace`] for why this is not
+/// `char::is_whitespace`.
+fn is_javascript_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'
+            | '\u{000A}'
+            | '\u{000B}'
+            | '\u{000C}'
+            | '\u{000D}'
+            | '\u{0020}'
+            | '\u{00A0}'
+            | '\u{1680}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    ) || ('\u{2000}'..='\u{200A}').contains(&character)
+}
+
+fn push_call(turn: &mut ProviderTurn, id: &str, name: &str, arguments: &Value) -> Result<()> {
+    if id.is_empty()
+        || name.is_empty()
+        || !arguments.is_object()
+        || turn.tool_calls.iter().any(|c| c.id == id)
+    {
+        bail!("invalid or duplicate provider tool call");
+    }
+    let call = ToolCall {
+        id: id.into(),
+        name: name.into(),
+        input: normalize_provider_tool_input(name, arguments),
+    };
+    turn.content.push(ContentBlock::ToolUse(call.clone()));
+    turn.tool_calls.push(call);
+    Ok(())
+}
+
+const EFFORT_BETA: &str = "effort-2025-11-24";
+
+#[derive(Default)]
+struct ThinkingGates {
+    always_effort: bool,
+    disable_thinking: bool,
+    disable_adaptive: bool,
+    max_thinking_tokens: Option<i64>,
+    capabilities: Vec<(String, Vec<String>)>,
+}
+
+impl ThinkingGates {
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let truthy = |name: &str| lookup(name).is_some_and(|v| crate::config::is_env_truthy(&v));
+        let mut gates = Self {
+            always_effort: truthy("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT"),
+            disable_thinking: truthy("CLAUDE_CODE_DISABLE_THINKING"),
+            disable_adaptive: truthy("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING"),
+            max_thinking_tokens: lookup("MAX_THINKING_TOKENS")
+                .filter(|v| !v.is_empty())
+                .map(|v| thinking_token_prefix(&v).unwrap_or(0)),
+            ..Default::default()
+        };
+        for tier in ["OPUS", "SONNET", "HAIKU"] {
+            if let (Some(model), Some(capabilities)) = (
+                lookup(&format!("ANTHROPIC_DEFAULT_{tier}_MODEL")),
+                lookup(&format!(
+                    "ANTHROPIC_DEFAULT_{tier}_MODEL_SUPPORTED_CAPABILITIES"
+                )),
+            ) {
+                if !model.is_empty() {
+                    gates.capabilities.push((
+                        model.to_ascii_lowercase(),
+                        capabilities
+                            .split(',')
+                            .map(|v| v.trim().to_ascii_lowercase())
+                            .collect(),
+                    ));
+                }
+            }
+        }
+        gates
+    }
+
+    fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    fn capability(&self, model: &str, kind: ProviderKind, name: &str) -> Option<bool> {
+        if !matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex) {
+            return None;
+        }
+        self.capabilities
+            .iter()
+            .find(|(pinned, _)| pinned.eq_ignore_ascii_case(model))
+            .map(|(_, values)| values.iter().any(|v| v == name))
+    }
+}
+
+/// JavaScript `parseInt(value, 10)` accepts a decimal prefix. Saturation is
+/// sufficient here because the eventual budget is capped by `max_tokens`.
+fn thinking_token_prefix(raw: &str) -> Option<i64> {
+    let text = raw.trim();
+    let (negative, digits) = if let Some(v) = text.strip_prefix('-') {
+        (true, v)
+    } else {
+        (false, text.strip_prefix('+').unwrap_or(text))
+    };
+    let mut value = 0i64;
+    let mut found = false;
+    for byte in digits.bytes().take_while(u8::is_ascii_digit) {
+        found = true;
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(byte - b'0'));
+    }
+    found.then_some(if negative { -value } else { value })
+}
+
+fn validated_effort(options: &RichOptions) -> Result<Option<&str>> {
+    match options.reasoning_effort.as_deref() {
+        Some(effort @ ("none" | "low" | "medium" | "high" | "max")) => Ok(Some(effort)),
+        // Legacy `EffortValue = EffortLevel | number` (`src/utils/effort.ts:22`):
+        // `parseEffortValue` accepts any integer (`isValidNumericEffort` =
+        // `Number.isInteger`, `:218-220`) — no range check. A numeric effort rides
+        // the `typeof effort === 'number'` arm on every compat wire: Gemini 8192,
+        // Responses max-clamped to `high`, Chat/Anthropic passthrough gated by
+        // `USER_TYPE === 'ant'` in legacy, but the compat converters never check
+        // user type. Accept the integer here; per-wire handling follows below.
+        Some(other) if other.parse::<i64>().is_ok() => Ok(Some(other)),
+        Some(other) => bail!("unsupported reasoning_effort: {other}"),
+        None => Ok(None),
+    }
+}
+
+fn supports_effort(model: &str, kind: ProviderKind, gates: &ThinkingGates) -> bool {
+    if gates.always_effort {
+        return true;
+    }
+    if let Some(supported) = gates.capability(model, kind, "effort") {
+        return supported;
+    }
+    let m = model.to_ascii_lowercase();
+    if m.contains("opus-4-6") || m.contains("sonnet-4-6") {
+        return true;
+    }
+    if ["haiku", "sonnet", "opus"]
+        .iter()
+        .any(|family| m.contains(family))
+    {
+        return false;
+    }
+    !matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex)
+}
+
+/// Shared with the transport's beta assembly. The legacy effort beta is also
+/// enabled when effort itself is unset, so the presence of output_config is
+/// not a sufficient header gate.
+pub fn model_supports_effort_for_provider(model: &str, kind: ProviderKind) -> bool {
+    supports_effort(model, kind, &ThinkingGates::from_env())
+}
+
+fn applied_effort<'a>(
+    model: &str,
+    kind: ProviderKind,
+    effort: &'a str,
+    gates: &ThinkingGates,
+) -> &'a str {
+    let supports_max = gates
+        .capability(model, kind, "max_effort")
+        .unwrap_or_else(|| model.to_ascii_lowercase().contains("opus-4-6"));
+    if effort == "max" && !supports_max {
+        "high"
+    } else {
+        effort
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ThinkingIntent {
+    Disabled,
+    Adaptive,
+    Budget(u64),
+}
+
+/// Resolve which shape of `thinking` this request asks for.
+///
+/// The contract has two halves and they are NOT the same question, which is what
+/// made this function wrong:
+///
+/// 1. **Which config did the session resolve?** `main.tsx:2462-2494`. An explicit
+///    `--thinking adaptive|enabled` sets `{type:'adaptive'}` and **never reads the
+///    budget**; only the no-flag `else` branch consults `MAX_THINKING_TOKENS` /
+///    `--max-thinking-tokens` (`:2478-2493`). `main.rs::resolve_session_thinking`
+///    already encodes that split by carrying the budget form as mode `enabled` +
+///    a positive budget, and the adaptive form as mode `adaptive`.
+/// 2. **What goes on the wire?** `claude.ts:1610-1636`: if the model supports
+///    adaptive thinking and `CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING` is unset,
+///    legacy emits `{type:'adaptive'}` and **discards** any budget. Budget tokens
+///    are read only in the non-adaptive branch (`:1624-1629`).
+///
+/// So a budget attached to an explicit `adaptive` flag must be ignored here, and
+/// — combined with [`thinking_parameters`] not letting `Budget` escape its
+/// adaptive branch — a budget on an adaptive-capable model is discarded too.
+fn thinking_intent(options: &RichOptions, gates: &ThinkingGates) -> Result<Option<ThinkingIntent>> {
+    let intent = match options.thinking_mode.as_deref() {
+        Some("disabled") => Some(ThinkingIntent::Disabled),
+        // `main.tsx:2468-2472`: explicit adaptive wins outright; the budget is
+        // not consulted, so any `thinking_budget_tokens` riding along is dropped
+        // (legacy would discard it at `claude.ts:1617` anyway).
+        Some("adaptive") => Some(ThinkingIntent::Adaptive),
+        // `main.tsx:2468` folds explicit `enabled` into `{type:'adaptive'}`, but
+        // the budget form reaches us as mode `enabled` + a positive budget
+        // (`:2483-2486`), which is what distinguishes it.
+        Some("enabled") => Some(
+            match options.thinking_budget_tokens.filter(|tokens| *tokens > 0) {
+                Some(tokens) => ThinkingIntent::Budget(tokens),
+                None => ThinkingIntent::Adaptive,
+            },
+        ),
+        Some(other) => bail!("unsupported thinking mode: {other}"),
+        // The only place legacy reads a budget (`main.tsx:2478-2493`).
+        None => match gates.max_thinking_tokens {
+            Some(tokens) if tokens > 0 => Some(ThinkingIntent::Budget(tokens as u64)),
+            // `gates` is built from the ENV only (`ThinkingGates::from_lookup`
+            // reads `MAX_THINKING_TOKENS`, never the CLI flag), and a negative
+            // or zero env value makes `shouldEnableThinkingByDefault()` return
+            // `parseInt(...) > 0` = FALSE (`src/utils/thinking.ts:147-149`).
+            // The `else` branch at `:2481-2492` then matches neither `> 0` nor
+            // `=== 0`, so `thinkingConfig` keeps that disabled default. A
+            // negative env budget therefore disables thinking — it is NOT the
+            // "keeps the default" case, because here the default *is* disabled.
+            //
+            // The flag-sourced negative is a different answer (the default
+            // remains adaptive, since `shouldEnableThinkingByDefault` only
+            // consults the env), and that distinction belongs in
+            // `main.rs::resolve_session_thinking`, which can see which source
+            // the number came from. Providers only ever sees the env.
+            Some(_) => Some(ThinkingIntent::Disabled),
+            None => validated_effort(options)?.map(|effort| {
+                if effort == "none" {
+                    ThinkingIntent::Disabled
+                } else {
+                    ThinkingIntent::Adaptive
+                }
+            }),
+        },
+    };
+    Ok(if gates.disable_thinking {
+        intent.map(|_| ThinkingIntent::Disabled)
+    } else {
+        intent
+    })
+}
+
+/// legacy's `hasThinking` as the port models it — the CONFIG view of the
+/// thinking gate (`src/services/api/claude.ts:1601-1604`):
+/// `thinkingConfig.type !== 'disabled' && !isEnvTruthy(CLAUDE_CODE_DISABLE_THINKING)`.
+/// Deliberately NOT the emitted-thinking-block signal: that additionally
+/// consults `modelSupportsThinking` (`:1610`), and legacy's temperature gate
+/// does not.
+///
+/// Scope stated honestly: `thinkingConfig.type` is computed at
+/// `main.tsx:2462-2492` from (CLI flag, per-model
+/// `shouldEnableThinkingByDefault()`, `MAX_THINKING_TOKENS`) — this predicate
+/// covers the flag and the env term, i.e. everything the caller controls
+/// directly. The model-default term is not consulted, so a model whose legacy
+/// default is disabled would send `temperature: 1` there while this port omits
+/// it. That divergence is EQUAL across all four wires that share this gate
+/// (Anthropic, chat, responses, gemini generationConfig) — recorded, and part
+/// of the same remainder family as `temperatureOverride` and the
+/// queryHaiku/queryWithModel aux sites.
+fn config_has_thinking_enabled(options: &RichOptions, gates: &ThinkingGates) -> bool {
+    !matches!(options.thinking_mode.as_deref(), Some("disabled")) && !gates.disable_thinking
+}
+
+/// The value half of legacy's temperature rule: `Some(1)` exactly when the
+/// config view says thinking is off — the spread
+/// `...(temperature !== undefined && { temperature })` (`:1723`) with the
+/// `?? 1` fallback, since no `temperatureOverride` source exists in the port
+/// yet. The compat wires carry `params.temperature` through unchanged
+/// (`openaiCompat.ts:254`, `openaiResponsesCompat.ts:236`,
+/// `geminiCompat.ts:296`), so the same value reaches all four bodies; WHERE
+/// each puts it is the caller's business (Anthropic/chat/responses: top-level;
+/// Gemini: inside `generationConfig`, which is what its conversion does).
+/// Returning an Option instead of mutating a body keeps a caller from being
+/// able to clobber its own request object by accident.
+/// Key ABSENT while thinking is on is what the golden
+/// `tool_search_adapter_oracle.jsonl` chat capture shows
+/// (`[enable_thinking, max_tokens, messages, model, tools]`).
+fn config_temperature(options: &RichOptions, gates: &ThinkingGates) -> Option<Value> {
+    (!config_has_thinking_enabled(options, gates)).then(|| json!(1))
+}
+
+fn thinking_parameters(
+    model: &str,
+    kind: ProviderKind,
+    max_tokens: u32,
+    intent: Option<ThinkingIntent>,
+    gates: &ThinkingGates,
+) -> Result<Option<Value>> {
+    let Some(intent @ (ThinkingIntent::Adaptive | ThinkingIntent::Budget(_))) = intent else {
+        return Ok(None);
+    };
+    let canonical = super::canonical_model_name(model);
+    let third_party = matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex);
+    let supported = gates
+        .capability(model, kind, "thinking")
+        .unwrap_or_else(|| {
+            if third_party {
+                canonical.contains("sonnet-4") || canonical.contains("opus-4")
+            } else {
+                !canonical.contains("claude-3-")
+            }
+        });
+    if !supported {
+        return Ok(None);
+    }
+    let adaptive = gates
+        .capability(model, kind, "adaptive_thinking")
+        .unwrap_or_else(|| {
+            if canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6") {
+                true
+            } else if ["opus", "sonnet", "haiku"]
+                .iter()
+                .any(|v| canonical.contains(v))
+            {
+                false
+            } else {
+                !third_party
+            }
+        });
+    // `claude.ts:1611-1619`: when the model supports adaptive thinking and
+    // `CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING` is unset, legacy emits
+    // `{type:'adaptive'}` and NEVER reads `budgetTokens` — that read lives in the
+    // `else` branch at `:1624-1629`. Letting a `Budget` intent win here (the
+    // previous `&& !matches!(intent, ThinkingIntent::Budget(_))`) therefore put
+    // `{type:'enabled', budget_tokens}` on the wire where legacy puts
+    // `{type:'adaptive'}`, for every adaptive-capable model with a
+    // `MAX_THINKING_TOKENS` budget — including the no-flag case, which is the
+    // common one.
+    if adaptive && !gates.disable_adaptive {
+        return Ok(Some(json!({"type":"adaptive"})));
+    }
+    let upper_limit = if canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6") {
+        128_000u64
+    } else if canonical.contains("opus-4-1")
+        || (canonical.contains("opus-4") && !canonical.contains("opus-4-5"))
+    {
+        32_000
+    } else {
+        64_000
+    };
+    let budget = match intent {
+        ThinkingIntent::Budget(tokens) => tokens,
+        _ => upper_limit - 1,
+    };
+    let cap = max_tokens
+        .checked_sub(1)
+        .context("thinking requires positive max_tokens")?;
+    Ok(Some(
+        json!({"type":"enabled","budget_tokens":budget.min(u64::from(cap))}),
+    ))
+}
+
+/// The session latch behind the first-party 1h-TTL decision
+/// (`src/services/api/claude.ts:409-430`).
+///
+/// Legacy keeps both answers in bootstrap STATE — `getPromptCache1hEligible` /
+/// `setPromptCache1hEligible` and `getPromptCache1hAllowlist` /
+/// `setPromptCache1hAllowlist`, both starting `null`. The FIRST
+/// `should1hCacheTTL` call writes them and every later call reuses the stored
+/// value, so a mid-session overage flip or a GrowthBook refresh cannot change
+/// `cache_control.ttl` mid-conversation (~20K tokens of server-side prompt
+/// cache per flip, `:409-411`).
+///
+/// The resolvers are arguments rather than fields so the latch is observable:
+/// a second call whose resolver would answer differently must still return the
+/// first answer. `OnceLock` rather than `Cell` keeps [`PromptCacheGates`]
+/// `Sync` like the rest of the struct.
+#[derive(Default)]
+struct LongTtlLatch {
+    /// `getPromptCache1hEligible()` — `null` until the first call.
+    user_eligible: OnceLock<bool>,
+    /// `getPromptCache1hAllowlist()` — `null` until the first call.
+    allowlist: OnceLock<Vec<String>>,
+}
+
+impl LongTtlLatch {
+    /// `if (userEligible === null) { …; setPromptCache1hEligible(…) }`
+    /// (`src/services/api/claude.ts:412-419`).
+    fn user_eligible(&self, resolve: impl FnOnce() -> bool) -> bool {
+        *self.user_eligible.get_or_init(resolve)
+    }
+
+    /// The allowlist half (`src/services/api/claude.ts:421-439`): latch the
+    /// config's `allowlist`, then match `query_source` against it. A pattern
+    /// ending in `*` is a prefix match, every other pattern is an exact match.
+    fn query_source_allowed(
+        &self,
+        query_source: &str,
+        resolve: impl FnOnce() -> Vec<String>,
+    ) -> bool {
+        let allowlist = self.allowlist.get_or_init(resolve);
+        allowlist
+            .iter()
+            .any(|pattern| match pattern.strip_suffix('*') {
+                Some(prefix) => query_source.starts_with(prefix),
+                None => query_source == pattern,
+            })
+    }
+}
+
+/// `src/services/api/claude.ts:339` (`getPromptCachingEnabled`) and
+/// `src/services/api/claude.ts:364` (`getCacheControl`).
+///
+/// Legacy resolves the default small/sonnet/opus model and compares the request
+/// model against it; this port resolves only the tiers pinned through
+/// `ANTHROPIC_DEFAULT_{TIER}_MODEL`, so a build relying on the built-in
+/// defaults keeps caching on instead of turning it off by mistake.
+#[derive(Default)]
+struct PromptCacheGates {
+    disable_all: bool,
+    disable_haiku: bool,
+    disable_sonnet: bool,
+    disable_opus: bool,
+    /// `getAPIProvider() === 'bedrock' && isEnvTruthy(ENABLE_PROMPT_CACHING_1H_BEDROCK)`
+    /// (`src/services/api/claude.ts:402-407`).
+    long_ttl_bedrock: bool,
+    /// `process.env.USER_TYPE === 'ant'` — the first `userEligible` leg
+    /// (`src/services/api/claude.ts:415`). A strict equality, not truthiness.
+    long_ttl_ant: bool,
+    /// `isClaudeAISubscriber()` (`src/services/api/claude.ts:416`).
+    long_ttl_subscriber: bool,
+    /// `currentLimits.isUsingOverage` (`src/services/api/claude.ts:416`).
+    long_ttl_overage: bool,
+    /// `getFeatureValue_CACHED_MAY_BE_STALE('tengu_prompt_cache_1h_config', {})`
+    /// `.allowlist ?? []` (`src/services/api/claude.ts:425-430`).
+    ///
+    /// No GrowthBook client exists in this tree, so production resolves the
+    /// flag as ABSENT and this stays empty — legacy's `?? []`. The field is
+    /// injected so the wire decision is testable without a live GrowthBook,
+    /// the precedent set for the unreadable `tengu_tool_pear` /
+    /// `tengu_amber_json_tools` gates at `rust/api.rs:5901-5912` (injected
+    /// fields) and `rust/api.rs:5926-5930` (offline `false` in `from_env`).
+    long_ttl_allowlist: Vec<String>,
+    /// The two `should1hCacheTTL` bootstrap latches (`:409-430`).
+    long_ttl: LongTtlLatch,
+    /// `isEnvTruthy(process.env.CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS)` — the
+    /// kill switch `shouldUseGlobalCacheScope` reads (`src/utils/betas.ts:227-232`).
+    disable_experimental_betas: bool,
+    pinned: Vec<(String, String)>,
+}
+
+impl PromptCacheGates {
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let truthy = |name: &str| lookup(name).is_some_and(|v| crate::config::is_env_truthy(&v));
+        let mut gates = Self {
+            disable_all: truthy("DISABLE_PROMPT_CACHING"),
+            disable_haiku: truthy("DISABLE_PROMPT_CACHING_HAIKU"),
+            disable_sonnet: truthy("DISABLE_PROMPT_CACHING_SONNET"),
+            disable_opus: truthy("DISABLE_PROMPT_CACHING_OPUS"),
+            long_ttl_bedrock: truthy("ENABLE_PROMPT_CACHING_1H_BEDROCK"),
+            // `process.env.USER_TYPE === 'ant'` (strict equality, `:415`).
+            long_ttl_ant: lookup("USER_TYPE").is_some_and(|value| value == "ant"),
+            // Neither remaining eligibility leg is an environment read:
+            // [`Self::from_env`] fills the subscriber leg from the stored
+            // credential record, and `currentLimits.isUsingOverage` has no
+            // port, so the env-only seam leaves both `false`.
+            long_ttl_subscriber: false,
+            long_ttl_overage: false,
+            // `tengu_prompt_cache_1h_config` is unreadable here, which is
+            // legacy's `config.allowlist ?? []` with no cached value.
+            long_ttl_allowlist: Vec::new(),
+            disable_experimental_betas: truthy("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"),
+            ..Default::default()
+        };
+        for tier in ["OPUS", "SONNET", "HAIKU"] {
+            if let Some(model) = lookup(&format!("ANTHROPIC_DEFAULT_{tier}_MODEL")) {
+                if !model.is_empty() {
+                    gates.pinned.push((tier.to_owned(), model));
+                }
+            }
+        }
+        gates
+    }
+
+    /// The production seam. `isClaudeAISubscriber()` is the stored-credential
+    /// flag (`crate::auth::stored_subscriber_flags_from_process().0`, the same
+    /// leg `rust/api.rs:3080-3082` uses). `currentLimits.isUsingOverage` has no
+    /// counterpart in this tree, so the overage leg stays `false` — legacy's
+    /// value for a subscriber that never entered overage, and an overage flip
+    /// could only ever REMOVE the 1h TTL.
+    fn from_env() -> Self {
+        let mut gates = Self::from_lookup(|name| std::env::var(name).ok());
+        gates.long_ttl_subscriber = crate::auth::stored_subscriber_flags_from_process().0;
+        gates
+    }
+
+    /// `src/services/api/claude.ts:339-362`. Caching defaults to on: every gate
+    /// here can only turn it off.
+    fn enabled(&self, model: &str) -> bool {
+        if self.disable_all {
+            return false;
+        }
+        for (tier, disabled) in [
+            ("HAIKU", self.disable_haiku),
+            ("SONNET", self.disable_sonnet),
+            ("OPUS", self.disable_opus),
+        ] {
+            if !disabled {
+                continue;
+            }
+            let matches_default = self.pinned.iter().any(|(pinned_tier, pinned)| {
+                pinned_tier.as_str() == tier && pinned.eq_ignore_ascii_case(model)
+            });
+            if matches_default {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The source-less `querySource`. Legacy's `should1hCacheTTL` treats an
+    /// undefined source as "match nothing" (`src/services/api/claude.ts:433`),
+    /// so it always resolves to the 5m marker (`getCacheControl`, `:364-380`).
+    ///
+    /// The two production marker sites in this file take the real source from
+    /// the request ([`ProviderAdapter::rich_body_with_source`]): legacy threads
+    /// `options.querySource` into `buildSystemPromptBlocks({ querySource })`
+    /// (`:3351-3374`, the system-block marker) and into
+    /// `addCacheBreakpoints(..., querySource)` (`:3201-3240` → `:598`/`:643`,
+    /// the single message marker), so both breakpoints of one request carry
+    /// the SAME TTL decision. This constant is what the source-less seam —
+    /// [`ProviderAdapter::rich_body`], which the transport called before the
+    /// source was threaded — and the "no source" tests pass.
+    const NO_QUERY_SOURCE: Option<&'static str> = None;
+
+    /// `src/services/api/claude.ts:364-380`: `{ type: 'ephemeral' }`, plus
+    /// `ttl: '1h'` when [`Self::should_1h_ttl`] says so. No Rust caller asks
+    /// for `scope: 'global'`.
+    fn marker(&self, kind: ProviderKind, query_source: Option<&str>) -> Value {
+        if self.should_1h_ttl(kind, query_source) {
+            json!({"type":"ephemeral","ttl":"1h"})
+        } else {
+            json!({"type":"ephemeral"})
+        }
+    }
+
+    /// `should1hCacheTTL` (`src/services/api/claude.ts:399-440`).
+    ///
+    /// 3P Bedrock callers opt in with `ENABLE_PROMPT_CACHING_1H_BEDROCK` and
+    /// manage their own billing, so no GrowthBook gate applies to them — that
+    /// arm returns before any latch or allowlist read (`:402-407`). Everyone
+    /// else must clear two session latches: the user is `USER_TYPE === 'ant'`
+    /// or a Claude.ai subscriber that is NOT in overage (`:412-419`), and
+    /// `query_source` matches the latched allowlist (`:423-439`).
+    ///
+    /// `tengu_prompt_cache_1h_config` is a GrowthBook value this tree cannot
+    /// read (no client), so [`Self::long_ttl_allowlist`] is empty offline and
+    /// the first-party arm never fires — identical to legacy's `?? []` fallback
+    /// with no cached value.
+    fn should_1h_ttl(&self, kind: ProviderKind, query_source: Option<&str>) -> bool {
+        if kind == ProviderKind::Bedrock && self.long_ttl_bedrock {
+            return true;
+        }
+        let user_eligible = self.long_ttl.user_eligible(|| {
+            self.long_ttl_ant || (self.long_ttl_subscriber && !self.long_ttl_overage)
+        });
+        if !user_eligible {
+            return false;
+        }
+        // `querySource !== undefined` (`:433`).
+        let Some(query_source) = query_source else {
+            return false;
+        };
+        self.long_ttl
+            .query_source_allowed(query_source, || self.long_ttl_allowlist.clone())
+    }
+
+    /// `getCacheControl`'s scope term (`src/services/api/claude.ts:364-380`):
+    /// `scope` is serialized ONLY for `'global'`; an `'org'` scope is the plain
+    /// marker. `ttl` is orthogonal and already resolved by [`Self::marker`].
+    fn marker_for_scope(
+        &self,
+        kind: ProviderKind,
+        scope: Option<super::CacheScope>,
+        query_source: Option<&str>,
+    ) -> Value {
+        let mut marker = self.marker(kind, query_source);
+        if scope == Some(super::CacheScope::Global) {
+            marker["scope"] = json!("global");
+        }
+        marker
+    }
+
+    /// `shouldUseGlobalCacheScope` (`src/utils/betas.ts:227-232`): first-party
+    /// Anthropic only (Bedrock/Vertex are 3P and never matched
+    /// `getAPIProvider() === 'firstParty'`), killed by
+    /// `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS`.
+    ///
+    /// Legacy's fourth provider, `foundry` (`src/utils/model/providers.ts:11-12`),
+    /// is rejected at provider selection in this port
+    /// (`rust/config.rs:3201-3203`), so `Anthropic` here is the first-party arm.
+    fn global_scope_enabled(&self, kind: ProviderKind) -> bool {
+        kind == ProviderKind::Anthropic && !self.disable_experimental_betas
+    }
+
+    /// `needsToolBasedCacheMarker` (`src/services/api/claude.ts:1213-1220`):
+    /// with global caching on, a per-user MCP tool that will actually render
+    /// (not deferred) makes the system prompt tool-based, so the global split is
+    /// skipped and each block takes org scope.
+    fn needs_tool_based_cache_marker(&self, kind: ProviderKind, tools: &[ToolDefinition]) -> bool {
+        self.global_scope_enabled(kind)
+            && tools
+                .iter()
+                .any(|tool| crate::mcp::is_mcp_tool_name(&tool.name) && !tool.defer_loading)
+    }
+}
+
+fn anthropic_rich_body(
+    kind: ProviderKind,
+    model: &str,
+    max_tokens: u32,
+    messages: &[RichMessage],
+    options: &RichOptions,
+    stream: bool,
+    query_source: Option<&str>,
+) -> Result<Value> {
+    anthropic_rich_body_with(
+        kind,
+        model,
+        max_tokens,
+        messages,
+        options,
+        stream,
+        &PromptCacheGates::from_env(),
+        query_source,
+    )
+}
+
+fn anthropic_rich_body_with(
+    kind: ProviderKind,
+    model: &str,
+    max_tokens: u32,
+    messages: &[RichMessage],
+    options: &RichOptions,
+    stream: bool,
+    cache: &PromptCacheGates,
+    query_source: Option<&str>,
+) -> Result<Value> {
+    let gates = ThinkingGates::from_env();
+    let caching = cache.enabled(model);
+    let effort = validated_effort(options)?;
+    let intent = thinking_intent(options, &gates)?;
+    let mut system = Vec::new();
+    let mut rest = Vec::new();
+    for m in messages {
+        validate_role(&m.role)?;
+        if m.content.is_empty() {
+            bail!("rich message content cannot be empty");
+        }
+        if m.role == "system" {
+            if let [ContentBlock::Text(t)] = m.content.as_slice() {
+                // A caller may hand the adapter legacy's `SystemPrompt` array
+                // already split (one message per element), or one joined string
+                // — which is what `system_prompt::wire_text` produces today.
+                // `expand_system_prompt_text` restores the boundary marker and
+                // CLI prefix elements when the join preserved them, so the
+                // static prefix still gets its `scope:'global'` block
+                // (PROTO-002/003). `splitSysPromptPrefix` groups the elements;
+                // it never looks at message boundaries.
+                let elements = super::expand_system_prompt_text(t);
+                if cache.global_scope_enabled(kind) {
+                    system.extend(elements);
+                } else {
+                    // Defence in depth for a caller that sets
+                    // `PromptInput.global_cache` for a wire this adapter does
+                    // NOT scope globally: `splitSysPromptPrefix`'s default arm
+                    // treats the marker as ordinary text, so it would reach the
+                    // model. The marker is cache metadata only
+                    // (`src/constants/prompts.ts:114-115`).
+                    system.extend(elements.into_iter().filter(|element| {
+                        element != crate::system_prompt::SYSTEM_PROMPT_DYNAMIC_BOUNDARY
+                    }));
+                }
+            } else {
+                bail!("system message requires text");
+            }
+        } else if m.role == "assistant" && m.content.iter().all(is_thinking_block) {
+            // Legacy `filterOrphanedThinkingOnlyMessages`
+            // (`src/utils/messages.ts:4996-5063`, run by normalizeMessagesForAPI
+            // at `:2311`) drops a thinking-only assistant message unless a
+            // same-`message.id` sibling carries other content. A RichMessage is
+            // already the whole merged response, so it has no such sibling.
+            continue;
+        } else {
+            rest.push(json!({"role":m.role,"content":anthropic_blocks(m)?}));
+        }
+    }
+    // Legacy `filterTrailingThinkingFromLastAssistant`
+    // (`src/utils/messages.ts:4786-4833`, run at `:2321-2322`): the API refuses
+    // a final assistant message that ends in thinking, so trailing thinking
+    // blocks of the last message are removed. Its `[No message content]`
+    // placeholder for an all-thinking message cannot be reached here because
+    // the orphan filter above already dropped such a message.
+    if let Some(last) = rest.last_mut().filter(|last| last["role"] == "assistant") {
+        if let Some(blocks) = last["content"].as_array_mut() {
+            while blocks.last().is_some_and(|block| {
+                matches!(
+                    block["type"].as_str(),
+                    Some("thinking" | "redacted_thinking")
+                )
+            }) {
+                blocks.pop();
+            }
+        }
+    }
+    // The capability gates above resolve against the *raw* `model`, exactly as
+    // legacy computes `getPromptCachingEnabled`/`modelSupportsThinking`/
+    // `modelSupportsEffort` from `options.model` before the `[1m]` window marker
+    // is ever stripped. Only the wire field is normalized: legacy sends
+    // `model: normalizeModelStringForAPI(options.model)`
+    // (`src/services/api/claude.ts:1706`, again on the non-streaming fallback at
+    // `:873`), and `normalizeModelStringForAPI` is `stripModelContextSuffix`
+    // (`src/utils/model/model.ts:744-746` → `src/utils/context.ts:78-80`). The
+    // `[1m]` marker is a client-side context selector, not part of the id the
+    // Messages API accepts, so `claude-sonnet-4-6[1m]` still goes out as
+    // `claude-sonnet-4-6`. Bedrock and Vertex remove this field after building
+    // it, so the normalization is inert for them and only Anthropic sends it.
+    // Legacy prepends the attribution block as the FIRST system prompt element
+    // (`src/services/api/claude.ts:1364-1371`), before any CLI prefix or
+    // user-supplied prompt. The fingerprint is computed from the normalized
+    // message list, so it must be derived from `rest` (the wire messages), not
+    // the pre-normalization `messages`. `splitSysPromptPrefix` turns this
+    // element into its own cache-unmarked first block.
+    if !system
+        .iter()
+        .any(|block| block.starts_with("x-anthropic-billing-header"))
+    {
+        let fingerprint = super::compute_fingerprint_from_messages(&rest);
+        let header = super::attribution_header(&fingerprint, None);
+        if !header.is_empty() {
+            system.insert(0, header);
+        }
+    }
+    let wire_model = super::strip_model_context_suffix(model);
+    let mut body = json!({"model":wire_model,"max_tokens":max_tokens,"messages":rest});
+    if !system.is_empty() {
+        // `system` is ALWAYS a block array: legacy's `buildSystemPromptBlocks`
+        // (`src/services/api/claude.ts:3350-3374`) is
+        // `splitSysPromptPrefix(...).map(block => ({ type:'text', text,
+        //   ...(enablePromptCaching && block.cacheScope !== null && {cache_control}) }))`
+        // — `.map` on an array, with no string-returning path anywhere. The
+        // caching gate chooses whether a block CARRIES THE MARKER, never the
+        // parameter's TYPE. Audit row #8 (`gap_system_param_is_a_block_array_even_
+        // with_caching_disabled`) recorded the port degrading to a bare string
+        // when caching was off; that branch is removed rather than widened, and
+        // the green test that used to pin the string now pins the array.
+        //
+        // Segmentation is `splitSysPromptPrefix` (`src/utils/api.ts:321-435`),
+        // ported byte-faithfully in `api.rs`. Each system message is one element
+        // of legacy's `SystemPrompt` array; the helper groups the elements by
+        // content (attribution header, CLI prefix, boundary-separated
+        // static/dynamic), joins the rest with `'\n\n'`, and assigns each
+        // block's cache scope. This replaces the previous single-block join,
+        // which both used `'\n'` between elements and could not carry separate
+        // scopes.
+        //
+        // `skipGlobalCacheForSystemPrompt` is `needsToolBasedCacheMarker`
+        // (`src/services/api/claude.ts:1213-1220`, computed from the advertised
+        // MCP tools); `global_cache_enabled` is `shouldUseGlobalCacheScope()`
+        // (`src/utils/betas.ts:227-232`).
+        let skip_global_cache = cache.needs_tool_based_cache_marker(kind, &options.tools);
+        let global_cache_enabled = cache.global_scope_enabled(kind);
+        let blocks =
+            super::split_sys_prompt_prefix(&system, skip_global_cache, global_cache_enabled);
+        let blocks = blocks
+            .into_iter()
+            .map(|block| {
+                let mut value = json!({"type":"text","text":block.text});
+                // `...(enablePromptCaching && block.cacheScope !== null &&
+                // {cache_control})` (`claude.ts:3366-3372`): a null scope keeps
+                // the block unmarked even when caching is on.
+                if caching && block.cache_scope.is_some() {
+                    // `buildSystemPromptBlocks`'s marker
+                    // (`src/services/api/claude.ts:3366-3372`, whose
+                    // `getCacheControl({ scope, querySource })` sits at
+                    // `:3368-3371`) — the system prompt is the first cache
+                    // breakpoint. Legacy passes the SAME `options.querySource`
+                    // here as the message marker below, so one request cannot
+                    // carry two different TTLs.
+                    value["cache_control"] =
+                        cache.marker_for_scope(kind, block.cache_scope, query_source);
+                }
+                value
+            })
+            .collect::<Vec<_>>();
+        body["system"] = json!(blocks);
+    }
+    // Legacy always sends the `tools` key, even when the request advertises no
+    // tools: the shared parameter builder returns `tools: allTools`
+    // unconditionally (`src/services/api/claude.ts:1717`), and the tool-less
+    // helpers pass `tools: []` straight into that same builder via
+    // `queryModelWithoutStreaming` → `queryModel` (`:3412`, `:3471` → `:736`).
+    // Omitting the key for a tool-less query changes the body shape the API
+    // sees, so build the (possibly empty) array unconditionally.
+    body["tools"] = Value::Array(
+        options
+            .tools
+            .iter()
+            .map(|tool| {
+                let (name, description, input) = schema(tool)?;
+                let mut definition =
+                    json!({"name":name,"description":description,"input_schema":input});
+                if tool.defer_loading {
+                    definition["defer_loading"] = json!(true);
+                }
+                Ok(definition)
+            })
+            .collect::<Result<Vec<_>>>()?,
+    );
+    if caching {
+        // NO tool-schema marker, deliberately. An earlier version of this block
+        // put `cache_control` on the last tool, citing
+        // `src/services/api/claude.ts:1394` ("toolSchemas (which carries the
+        // cache_control marker)"). That comment is stale and the code refutes it
+        // on every path (audit gap #15, closed 2026-10-24):
+        //   * the ONE production builder is `filteredTools.map(tool =>
+        //     toolToAPISchema(tool, {...}))` at `:1243-1252` and it passes
+        //     `deferLoading` but NOT `cacheControl`;
+        //   * `schema.cache_control` is written only at `src/utils/api.ts:229`,
+        //     gated on `options.cacheControl`, and grepping `cacheControl` across
+        //     all of `src/` finds only that definition plus unrelated field/
+        //     variable names in `promptCacheBreakDetection.ts` — zero call sites;
+        //   * `allTools = [...toolSchemas, ...extraToolSchemas]` (`:1402`) is then
+        //     sent verbatim as `tools: allTools` (`:1717`).
+        // So in legacy the cached prefix for tools is the array ORDER (tools
+        // precede system-adjacent message content per the API's own prefix
+        // model), never a marker inside a tool definition, and adding one here
+        // changed bytes the API hashes for cache hits.
+        //
+        // The two marker sites that ARE real: the system block above
+        // (`claude.ts:3368`) and the single message-level marker below
+        // (`:3216`, per `user/assistantMessageToMessageParam` `:609`-`:669`).
+        // `src/services/api/claude.ts:3216` — exactly one message-level marker
+        // per request: the last block of the final message. The legacy skip for
+        // a trailing `thinking`/`redacted_thinking` block
+        // (`src/services/api/claude.ts:659-673`) is kept for placement parity;
+        // as in legacy, where the trailing-thinking filter also runs first,
+        // that filter above leaves it no input to act on.
+        if let Some(messages) = body["messages"].as_array_mut() {
+            if let Some(last) = messages.last_mut() {
+                if let Some(blocks) = last["content"].as_array_mut() {
+                    if let Some(block) = blocks.last_mut() {
+                        let block_type = block["type"].as_str().unwrap_or("");
+                        if block_type != "thinking" && block_type != "redacted_thinking" {
+                            // `addCacheBreakpoints(..., querySource)`
+                            // (`src/services/api/claude.ts:3201-3240`) hands the
+                            // request's source to
+                            // `user/assistantMessageToMessageParam`, whose
+                            // `getCacheControl({ querySource })` is this marker
+                            // (`:609`, `:621`, `:654`, `:669`).
+                            block["cache_control"] = cache.marker(kind, query_source);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(c) = choice(options, kind)? {
+        body["tool_choice"] = c;
+    }
+    if supports_effort(model, kind, &gates) {
+        if let Some(effort) = effort {
+            // Preserve configureEffortParams' raw `none` output; the caller
+            // controls which models expose that choice. No vendor acceptance
+            // is inferred from this request-shape parity.
+            body["output_config"] = json!({"effort":applied_effort(model, kind, effort, &gates)});
+        }
+        if kind == ProviderKind::Bedrock && (effort.is_some() || intent.is_some()) {
+            body["anthropic_beta"] = json!([EFFORT_BETA]);
+        }
+    }
+    // `src/services/api/claude.ts:484-507` `configureTaskBudgetParams` runs
+    // after `configureEffortParams` in the shared params builder
+    // (`:1563-1581`), so `output_config` keeps `effort` first and gains
+    // `task_budget` second. That gate is `shouldIncludeFirstPartyOnlyBetas()`
+    // plus the `'task_budget' in outputConfig` early return, which is why
+    // Bedrock/Vertex bodies never carry it. The matching beta header is added
+    // by the request layer from this serialized body, not here.
+    super::apply_task_budget(
+        &mut body,
+        options.task_budget.as_ref(),
+        kind,
+        &super::BetaGates::from_env(),
+    );
+    if let Some(thinking) = thinking_parameters(model, kind, max_tokens, intent, &gates)? {
+        body["thinking"] = thinking;
+    }
+    // Audit gap #23, closed 2026-10-24: `temperature` is sent on the config-only
+    // `!hasThinking` branch. legacy (`src/services/api/claude.ts:1601-1604`) is
+    //   hasThinking = thinkingConfig.type !== 'disabled'
+    //               && !isEnvTruthy(CLAUDE_CODE_DISABLE_THINKING)
+    // and then (:1699-1701, :1723)
+    //   temperature = !hasThinking ? (options.temperatureOverride ?? 1) : undefined
+    //   ...(temperature !== undefined && { temperature })
+    // Two things this must NOT be, both of which an obvious implementation would
+    // get wrong:
+    //   * not gated on whether a `thinking` block was actually emitted — that
+    //     depends on `modelSupportsThinking` too (`:1610`), so an
+    //     unsupported-thinking model with thinking requested has
+    //     `hasThinking === true` and NO temperature, while the emitted-block
+    //     signal would say otherwise. `intent` above is the block signal; the
+    //     predicate below is deliberately the config signal.
+    //   not "always send 1": while thinking is enabled the API requires 1
+    //     anyway and legacy OMITS the key — `temperature_is_omitted_while_
+    //     thinking_is_enabled` pins that, and sending it there is the
+    //     divergence that test exists to catch.
+    // `options.temperatureOverride` (`:698`, set from
+    // `apiQueryHookHelper.ts:102`) has no equivalent in this port yet, so the
+    // `?? 1` fallback is the only reachable branch. Recorded, not silently
+    // dropped: an override source is a separate gap. (An earlier draft also
+    // listed the compat wires — openaiCompat.ts:254,
+    // openaiResponsesCompat.ts:236, geminiCompat.ts:296 — as a second gap;
+    // that one has since CLOSED, same rule through
+    // `config_temperature`, guarded by
+    // `config_temperature_reaches_all_four_wires_in_their_own_spelling`.)
+    // A THIRD recorded remainder — CLOSED for compact, partially open elsewhere,
+    // 2026-10-25 (r55-compact-think). In legacy the gate is a per-call-site
+    // parameter, not only the CLI flag: `queryHaiku` (`claude.ts:3379`, forced at
+    // `:3411`), `queryWithModel` (`:3438`, forced at `:3470`) and the compaction
+    // summarizer (`compact.ts:1305`) each pass `{type:'disabled'}`, so legacy
+    // sends `temperature: 1` on those requests. This paragraph previously named
+    // THREE ports-side sites as leaving `thinking_mode: None`, and two of the
+    // three were wrong — which matters because a lane was briefed off that list
+    // and went to look for a call site that does not exist:
+    //   * `tool_use_summary.rs` was never one. It builds a `RichOptions` and sets
+    //     `thinking_mode: Some("disabled")` (now `:634`), so it already took the
+    //     rich path's rule.
+    //   * "the verification sender" does not exist in this port at all. Legacy's
+    //     `verifyApiKey` (`claude.ts:536`) has exactly one caller,
+    //     `src/hooks/useApiKeyVerification.ts:64`, and that hook is unported.
+    //     Verified by grep both directions (`verify*` over `rust/` -> no send
+    //     site; `verifyApiKey` over `src/` -> that one hook), not by reading this
+    //     comment. Being precise about the scope, because auth code that DOES
+    //     dial exists nearby: `auth login --authorization-code` performs a real
+    //     PKCE exchange (`auth.rs:516 manual_login_capture`, pinned by
+    //     `manual_login_exchanges_authorization_code_with_pkce_fields`). That is
+    //     a token EXCHANGE, not legacy's cheap "is this key valid" probe, so it
+    //     is not the missing site — and it is why a blanket "login issues no
+    //     request" would have been false. An earlier draft of this paragraph said
+    //     exactly that, relayed from a lane report; corrected on the grep.
+    //   * `request_compact_summary` was the real one. It now sends
+    //     `AuxThinking::Disabled` (see `api::send_cancelable_aux`), which is what
+    //     closes the remainder — and the same term also drops the
+    //     `clear_thinking` context-management strategy, because legacy derives
+    //     both from `hasThinking` (`claude.ts:1639-1643` ->
+    //     `apiMicrocompact.ts:78-87`).
+    // STILL OPEN and NOT claimed fixed: `tty/prompt_suggestion.rs:315` uses plain
+    // `send`. Legacy's `src/services/PromptSuggestion/promptSuggestion.ts` does
+    // not reference `queryHaiku`/`queryWithModel`/`thinkingConfig`, so the
+    // disabled-thinking rule probably does not apply — but that file's actual
+    // request path was not traced, so this is UNVERIFIED, not settled. Fixing a
+    // comment by guessing the next fact is how the above list got written.
+    // The gate and the value both come from `config_temperature` so all four
+    // anthropic-shape/compat bodies share one spelling (its doc records why
+    // the gate is config-only and what is NOT in it).
+    if let Some(temperature) = config_temperature(options, &gates) {
+        body["temperature"] = temperature;
+    }
+    // Audit gap #22, closed 2026-10-24: `metadata` on EVERY anthropic-family
+    // request. legacy spreads it into the shared params object
+    // (`src/services/api/claude.ts:1720`, builder at `:509-534`), and
+    // Bedrock/Vertex build their request from those SAME params (the SDK calls
+    // at `:1847`/`:1893`/`:1921` pass the object through), so it belongs in
+    // this one builder rather than at each caller. The OpenAI/Gemini compat
+    // paths rebuild the request field-by-field and never carry `metadata`
+    // (gemini/openai conversions take a named list — `temperature`, `tools`,
+    // …) — which is why Chat/Responses/Gemini bodies must NOT get it here;
+    // `anthropic_rich_body_with` already serves only the three anthropic-shape
+    // adapters, so unconditional placement matches on all and is absent on the
+    // compat family exactly as in legacy. Value shape + the recorded
+    // key-order and account_uuid divergences: `api::api_metadata_value`.
+    body["metadata"] = crate::api::api_metadata();
+    if stream {
+        body["stream"] = json!(true);
+    }
+    Ok(body)
+}
+
+impl ProviderAdapter for Anthropic {
+    fn path(&self) -> &'static str {
+        "messages"
+    }
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Anthropic
+    }
+    fn auth_scheme(&self) -> AuthScheme {
+        AuthScheme::AnthropicApiKey
+    }
+    fn endpoint_query(&self, _stream: bool) -> Option<String> {
+        // Legacy reaches the Messages API through the SDK's BETA namespace
+        // (`client.beta.messages`), whose URL carries `?beta=true` on both the
+        // streaming and the non-streaming call. The audit measured
+        // `POST /v1/messages?beta=true` from legacy and `POST /v1/messages`
+        // from this port (PROTO-005). The body is unchanged; only the path
+        // suffix differs. Bedrock/Vertex are excluded deliberately: their SDK
+        // clients use their own resource paths, and the cloud request shape is
+        // outside what the probe measured.
+        Some("beta=true".to_owned())
+    }
+    fn body(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[Message],
+        stream: bool,
+    ) -> Result<Value> {
+        let system = messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let rest = messages
+            .iter()
+            .filter(|m| m.role != "system")
+            .collect::<Vec<_>>();
+        let mut body = json!({"model":model,"max_tokens":max_tokens,"messages":rest});
+        if !system.is_empty() {
+            body["system"] = json!(system)
+        };
+        if stream {
+            body["stream"] = json!(true)
+        };
+        Ok(body)
+    }
+    fn text(&self, response: &Value) -> Result<String> {
+        let blocks = response["content"]
+            .as_array()
+            .context("missing Anthropic content blocks")?;
+        if blocks
+            .iter()
+            .any(|b| b["type"] != "text" || !b["text"].is_string())
+        {
+            bail!(
+                "unsupported provider response: non-text Anthropic content block (tool/reasoning unavailable)"
+            );
+        }
+        nonempty(
+            blocks
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    }
+    fn rich_body_with_source(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        stream: bool,
+        query_source: Option<&str>,
+    ) -> Result<Value> {
+        anthropic_rich_body(
+            self.kind(),
+            model,
+            max_tokens,
+            messages,
+            options,
+            stream,
+            query_source,
+        )
+    }
+    fn turn(&self, response: &Value) -> Result<ProviderTurn> {
+        let mut turn = empty_turn();
+        set_response_id(&mut turn, response);
+        turn.stop_reason = response["stop_reason"].as_str().map(str::to_owned);
+        turn.usage = response.get("usage").cloned();
+        for block in response["content"]
+            .as_array()
+            .context("missing Anthropic content blocks")?
+        {
+            match block["type"].as_str().unwrap_or("") {
+                "text" => turn.content.push(ContentBlock::Text(
+                    block["text"]
+                        .as_str()
+                        .context("invalid Anthropic text")?
+                        .into(),
+                )),
+                "tool_use" => push_call(
+                    &mut turn,
+                    block["id"].as_str().context("missing tool id")?,
+                    block["name"].as_str().context("missing tool name")?,
+                    &block["input"],
+                )?,
+                // Legacy keeps the response content as the API returned it
+                // (`src/services/api/claude.ts:676-679` replays it unchanged),
+                // so both blocks are carried whole for the next request.
+                //
+                // A `thinking` block may legitimately carry NO `signature` on
+                // the non-streaming path. Legacy initialises the field to `''`
+                // the moment it opens a thinking block and only overwrites it
+                // if a `signature_delta` arrives (`claude.ts:2173-2174`), and
+                // its non-streaming call carries `message.content` out without
+                // ever re-reading it (`:876-888`); the only place legacy reads
+                // `.signature` at all is the streaming delta handler
+                // (`:2269-2284`). So legacy never rejects an unsigned block --
+                // not on turn 1, and not on a follow-up, because it doesn't
+                // validate the field where it builds the next request.
+                //
+                // This port's STREAMING parser matches legacy: `thinking: ''`
+                // and `signature: ''` on open (see `PartialThinking` and
+                // `content_block_start`), and an unsigned block is replayed as
+                // `signature: ""`. The non-streaming parser used to be STRICTER
+                // -- `block["signature"].as_str()?` errored when the key was
+                // absent -- so a provider that returns `{thinking, type}` with
+                // no signature killed the turn at parse with
+                // "invalid Anthropic thinking signature" while the streaming
+                // path handled the identical bytes. That is user-visible on the
+                // default `--output-format text`/`json` path, i.e. a plain
+                // `claudex "prompt"`, against the compat proxies this fork
+                // exists for. Fixed to default `""` here, exactly as the
+                // streaming path does.
+                //
+                // The replay-safety property the old fail-close protected is
+                // NOT lost, only relocated: an Anthropic-signed thinking block
+                // with no signature still cannot be sent back as signed on a
+                // follow-up -- see the `reasoning` arm of `anthropic_wire_blocks`
+                // and the pinned
+                // `unsigned_and_opaque_reasoning_still_fails_before_follow_up`.
+                // What changed is that a *provider* returning an unsigned block
+                // is no longer refused on the turn that receives it.
+                "thinking" => turn.content.push(ContentBlock::Thinking {
+                    thinking: block["thinking"]
+                        .as_str()
+                        .context("invalid Anthropic thinking")?
+                        .into(),
+                    signature: block["signature"].as_str().unwrap_or_default().to_owned(),
+                }),
+                "redacted_thinking" => turn.content.push(ContentBlock::RedactedThinking {
+                    data: block["data"]
+                        .as_str()
+                        .context("invalid Anthropic redacted_thinking data")?
+                        .into(),
+                }),
+                other => bail!("unsupported Anthropic content block: {other}"),
+            }
+        }
+        if turn.stop_reason.as_deref() == Some("max_tokens") {
+            turn.status = TurnStatus::Incomplete("max_tokens".into());
+        }
+        Ok(turn)
+    }
+}
+impl ProviderAdapter for Chat {
+    fn path(&self) -> &'static str {
+        "chat/completions"
+    }
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenAiChat
+    }
+    fn auth_scheme(&self) -> AuthScheme {
+        AuthScheme::Bearer
+    }
+    fn body(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[Message],
+        stream: bool,
+    ) -> Result<Value> {
+        let wire_max = compat_max_tokens(max_tokens);
+        let mut body = json!({"model":model,"max_tokens":wire_max,"messages":messages});
+        if stream {
+            body["stream"] = json!(true);
+        }
+        Ok(body)
+    }
+    /// Plain-text (non-rich) Chat read.
+    ///
+    /// Tool calls are refused, and the honest reason is that this reader is
+    /// **legacy-invisible**: legacy never issues a request whose response this
+    /// code parses. `createOpenAICompatStream` hardcodes `stream: true`
+    /// (`src/services/api/openaiCompat.ts:287`), its only caller hands the
+    /// reader to the SSE adapter (`src/services/api/claude.ts:1932-1941`), and
+    /// all of `src/` touches `choices` in exactly two places — the request type
+    /// declaration (`openaiCompat.ts:62`) and that stream chunk parser
+    /// (`:358`). There is no legacy conversion of a chat `tool_calls` body into
+    /// content to port, so the bail is a Rust-side fail-closed policy choice,
+    /// not ported behavior. It is the right policy here because the two
+    /// reachable callers cannot use a call anyway, and a call *replaces* the
+    /// answer this reader can only return as a `String`:
+    /// `request_compact_summary` needs summary text (`rust/main.rs:1603-1604`,
+    /// via `send_cancelable`) and prompt suggestions need the suggestion text
+    /// (`rust/tty/prompt_suggestion.rs:307`, via `send`). `Responses::text`
+    /// refuses on the same grounds (`non-message Responses output`).
+    ///
+    /// `reasoning_content` is skipped instead of refused. That field accompanies
+    /// the answer rather than replacing it, and this reader has nowhere to put
+    /// it, so refusing would fail a reachable production call for no wire
+    /// reason: `ApiClient::send` builds its body through `Chat::body`
+    /// (`providers.rs:961`), which never declares `tools`, yet a thinking model
+    /// still sets `reasoning_content`. Both callers above would then hard-fail
+    /// on a response whose summary text is present and usable. This matches
+    /// `Gemini::text` (`providers.rs:1541-1548`), the only other adapter with a
+    /// sidecar thought field, which `continue`s past `thought` parts while still
+    /// refusing a bare `functionCall`.
+    fn text(&self, response: &Value) -> Result<String> {
+        let message = response
+            .pointer("/choices/0/message")
+            .context("missing OpenAI chat message")?;
+        if message.get("tool_calls").is_some() {
+            bail!("unsupported provider response: OpenAI tool content");
+        }
+        nonempty(message["content"].as_str().unwrap_or_default().to_owned())
+    }
+    fn rich_body_with_source(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        stream: bool,
+        query_source: Option<&str>,
+    ) -> Result<Value> {
+        // The OpenAI chat-completions wire has no `cache_control` breakpoint,
+        // so the source is unused by design.
+        let _ = query_source;
+        let mut wire = Vec::new();
+        for m in messages {
+            validate_role(&m.role)?;
+            if m.content.is_empty() {
+                bail!("rich message content cannot be empty");
+            }
+            wire.extend(chat_messages(m)?);
+        }
+        let wire_max = compat_max_tokens(max_tokens);
+        let mut body = json!({"model":model,"max_tokens":wire_max,"messages":wire});
+        if !options.tools.is_empty() {
+            body["tools"] = Value::Array(options.tools.iter().map(|tool| {let (name,description,input) = schema(tool)?; Ok(json!({"type":"function","function":{"name":name,"description":description,"parameters":input}}))}).collect::<Result<Vec<_>>>()?);
+        }
+        if let Some(c) = choice(options, ProviderKind::OpenAiChat)? {
+            body["tool_choice"] = c;
+        }
+        validated_effort(options)?;
+        let gates = ThinkingGates::from_env();
+        let intent = thinking_intent(options, &gates)?;
+        // Legacy writes this key UNCONDITIONALLY (`openaiCompat.ts:248-249`:
+        // `enable_thinking: input.thinking?.type === 'enabled' ||
+        // input.thinking?.type === 'adaptive'`), so a request with no thinking
+        // intent still carries `enable_thinking: false`. The assignment used to
+        // sit inside `if intent.is_some()`, which OMITTED the key instead --
+        // and an absent key is not the same request: a provider that defaults
+        // to thinking-on reads it as "not specified", where legacy sends an
+        // explicit `false`. `thinking_parameters` already answers `None` for
+        // both `None` and `Disabled` intent (`providers.rs:579-581`), so the
+        // guard was redundant as well as wrong. Confirmed against a real oracle
+        // run: `tests/golden/tool_search_adapter_oracle.jsonl` `chat` key.
+        let thinking = thinking_parameters(model, self.kind(), max_tokens, intent, &gates)?;
+        body["enable_thinking"] = json!(thinking.is_some());
+        if let Some(thinking) = thinking.filter(|v| v["type"] == "enabled") {
+            body["thinking_budget"] = thinking["budget_tokens"].clone();
+        }
+        // The chat conversion carries `params.temperature` through verbatim
+        // (`src/services/api/openaiCompat.ts:254`) — undefined drops the key,
+        // so thinking-on sends `[enable_thinking, max_tokens, messages, model,
+        // tools]` exactly as the golden `tool_search_adapter_oracle.jsonl`
+        // chat capture lists, and thinking-off adds `temperature: 1`.
+        if let Some(temperature) = config_temperature(options, &gates) {
+            body["temperature"] = temperature;
+        }
+        if stream {
+            body["stream"] = json!(true);
+            body["stream_options"] = json!({"include_usage":true});
+        }
+        Ok(body)
+    }
+    fn turn(&self, response: &Value) -> Result<ProviderTurn> {
+        let choices = response["choices"]
+            .as_array()
+            .context("missing Chat choices")?;
+        if choices.len() != 1 {
+            bail!("unsupported Chat response: expected exactly one choice");
+        }
+        let message = &choices[0]["message"];
+        let mut turn = empty_turn();
+        set_response_id(&mut turn, response);
+        turn.stop_reason = choices[0]["finish_reason"]
+            .as_str()
+            .map(chat_finish_reason)
+            .map(str::to_owned);
+        turn.usage = response.get("usage").cloned();
+        if let Some(text) = message["content"].as_str() {
+            turn.content.push(ContentBlock::Text(text.into()));
+        } else if let Some(parts) = message["content"].as_array() {
+            for part in parts {
+                if part["type"] != "text" {
+                    bail!("unsupported Chat content block");
+                }
+                turn.content.push(ContentBlock::Text(
+                    part["text"].as_str().context("invalid Chat text")?.into(),
+                ));
+            }
+        }
+        if let Some(text) = message["reasoning_content"].as_str() {
+            turn.content.push(ContentBlock::Reasoning(text.into()));
+        }
+        if let Some(calls) = message["tool_calls"].as_array() {
+            for call in calls {
+                if call["type"] != "function" {
+                    bail!("unsupported Chat tool type");
+                }
+                let args: Value = serde_json::from_str(
+                    call["function"]["arguments"]
+                        .as_str()
+                        .context("missing Chat tool arguments")?,
+                )
+                .context("invalid Chat tool arguments")?;
+                push_call(
+                    &mut turn,
+                    call["id"].as_str().context("missing Chat tool id")?,
+                    call["function"]["name"]
+                        .as_str()
+                        .context("missing Chat tool name")?,
+                    &args,
+                )?;
+            }
+        }
+        // Status keys off the raw wire token, not the mapped stop reason.
+        // `chat_finish_reason` folds `length` into `max_tokens` the way legacy
+        // does, and the truncation reason stays human-readable here.
+        if choices[0]["finish_reason"].as_str() == Some("length") {
+            turn.status = TurnStatus::Incomplete("length".into());
+        }
+        Ok(turn)
+    }
+}
+impl ProviderAdapter for Responses {
+    fn path(&self) -> &'static str {
+        "responses"
+    }
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenAiResponses
+    }
+    fn auth_scheme(&self) -> AuthScheme {
+        AuthScheme::Bearer
+    }
+    fn body(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[Message],
+        stream: bool,
+    ) -> Result<Value> {
+        let instructions = messages
+            .iter()
+            .filter(|m| m.role == "system")
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let input = messages
+            .iter()
+            .filter(|m| m.role != "system")
+            .map(|m| json!({"role":m.role,"content":m.content}))
+            .collect::<Vec<_>>();
+        let wire_max = compat_max_tokens(max_tokens);
+        let mut body = json!({"model":model,"max_output_tokens":wire_max,"input":input});
+        if !instructions.is_empty() {
+            body["instructions"] = json!(instructions);
+        }
+        if stream {
+            body["stream"] = json!(true);
+        }
+        Ok(body)
+    }
+    fn text(&self, response: &Value) -> Result<String> {
+        if response["status"] != "completed" {
+            bail!(
+                "provider returned incomplete or failed Responses result (missing completed status)"
+            );
+        }
+        let items = response["output"]
+            .as_array()
+            .context("missing Responses output")?;
+        let mut text = Vec::new();
+        for item in items {
+            // A reasoning item is a sidecar to the answer, not a replacement
+            // for it — exactly like Chat's `reasoning_content` skipped above
+            // and Gemini's `thought` parts. Refusing it would fail a response
+            // whose message text is present and usable.
+            if item["type"] == "reasoning" {
+                continue;
+            }
+            if item["type"] != "message" {
+                bail!(
+                    "unsupported provider response: non-message Responses output (tool unavailable)"
+                );
+            }
+            let blocks = item["content"]
+                .as_array()
+                .context("missing Responses message content")?;
+            for block in blocks {
+                if block["type"] != "output_text" || !block["text"].is_string() {
+                    bail!("unsupported provider response: non-text Responses output");
+                }
+                text.push(block["text"].as_str().unwrap_or_default());
+            }
+        }
+        nonempty(text.join("\n"))
+    }
+    fn rich_body_with_source(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        stream: bool,
+        query_source: Option<&str>,
+    ) -> Result<Value> {
+        // The Responses wire has no `cache_control` breakpoint, so the source
+        // is unused by design.
+        let _ = query_source;
+        let mut instructions = Vec::new();
+        let mut input = Vec::new();
+        for m in messages {
+            validate_role(&m.role)?;
+            if m.content.is_empty() {
+                bail!("rich message content cannot be empty");
+            }
+            if m.role == "system" {
+                if let [ContentBlock::Text(t)] = m.content.as_slice() {
+                    instructions.push(t.clone());
+                } else {
+                    bail!("system message requires text");
+                }
+            } else {
+                input.extend(response_items(m)?);
+            }
+        }
+        let wire_max = compat_max_tokens(max_tokens);
+        let mut body = json!({"model":model,"max_output_tokens":wire_max,"input":input});
+        if !instructions.is_empty() {
+            body["instructions"] = json!(instructions.join("\n"));
+        }
+        if !options.tools.is_empty() {
+            body["tools"] = Value::Array(options.tools.iter().map(|tool| {let (name,description,input) = schema(tool)?;Ok(json!({"type":"function","name":name,"description":description,"parameters":input}))}).collect::<Result<Vec<_>>>()?);
+        }
+        if let Some(c) = choice(options, ProviderKind::OpenAiResponses)? {
+            body["tool_choice"] = c;
+        }
+        let effort = validated_effort(options)?;
+        let gates = ThinkingGates::from_env();
+        let intent = thinking_intent(options, &gates)?;
+        if effort != Some("none")
+            && thinking_parameters(model, self.kind(), max_tokens, intent, &gates)?.is_some()
+        {
+            body["reasoning"] = json!({"effort":match effort {
+                // `mapEffortToResponsesReasoning` (`openaiResponsesCompat.ts:82-102`):
+                // `max` AND numeric efforts both become `high` (`:92-96`).
+                Some("max") => "high",
+                Some(level) if level.parse::<i64>().is_ok() => "high",
+                Some(level) => level,
+                None => "medium",
+            },"summary":"auto"});
+        }
+        // Responses conversion passes `temperature: input.temperature` through
+        // (`src/services/api/openaiResponsesCompat.ts:236`); same undefined-
+        // drops-key semantics as chat above.
+        if let Some(temperature) = config_temperature(options, &gates) {
+            body["temperature"] = temperature;
+        }
+        if stream {
+            body["stream"] = json!(true);
+        }
+        Ok(body)
+    }
+    fn turn(&self, response: &Value) -> Result<ProviderTurn> {
+        let mut turn = empty_turn();
+        set_response_id(&mut turn, response);
+        turn.usage = response.get("usage").cloned();
+        turn.status = match response["status"]
+            .as_str()
+            .context("missing Responses status")?
+        {
+            "completed" => TurnStatus::Completed,
+            "failed" => TurnStatus::Failed(
+                response
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("provider failed")
+                    .into(),
+            ),
+            "incomplete" => TurnStatus::Incomplete(
+                response
+                    .pointer("/incomplete_details/reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("provider incomplete")
+                    .into(),
+            ),
+            other => TurnStatus::Incomplete(format!("Responses status {other}")),
+        };
+        // Stop reason is assigned after the output scan below: legacy derives it
+        // from whether the turn carried a call, never from `status` (see
+        // `responses_stop_reason`).
+        let mut saw_tool_call = false;
+        let output: &[Value] = match response.get("output") {
+            Some(value) => value
+                .as_array()
+                .context("invalid Responses output")?
+                .as_slice(),
+            None if turn.status != TurnStatus::Completed => &[],
+            None => bail!("missing Responses output"),
+        };
+        for item in output {
+            match item["type"].as_str().unwrap_or("") {
+                "message" => {
+                    for block in item["content"]
+                        .as_array()
+                        .context("missing Responses content")?
+                    {
+                        match block["type"].as_str().unwrap_or("") {
+                            "output_text" => turn.content.push(ContentBlock::Text(
+                                block["text"]
+                                    .as_str()
+                                    .context("invalid Responses text")?
+                                    .into(),
+                            )),
+                            other => bail!("unsupported Responses content block: {other}"),
+                        }
+                    }
+                }
+                "function_call" => {
+                    let raw = item["arguments"]
+                        .as_str()
+                        .context("missing Responses arguments")?;
+                    let args: Value =
+                        serde_json::from_str(raw).context("invalid Responses arguments")?;
+                    // Legacy's stop flag flips per *arguments delta*, not per
+                    // call item (`openaiResponsesCompat.ts:500-511`), so an
+                    // item that carries no argument text at all is not a
+                    // tool_use stop. `raw.is_empty()` is that condition in the
+                    // non-stream shape.
+                    saw_tool_call |= !raw.is_empty();
+                    push_call(
+                        &mut turn,
+                        item["call_id"]
+                            .as_str()
+                            .context("missing Responses call_id")?,
+                        item["name"]
+                            .as_str()
+                            .context("missing Responses function name")?,
+                        &args,
+                    )?;
+                }
+                "reasoning" => {
+                    // Mirror the streaming path, which carries reasoning
+                    // summaries as one unsigned thinking block
+                    // (`openaiResponsesCompat.ts:301-329` via
+                    // `getEventThinkingDelta`, opened at `:412-437`): extract
+                    // the summary text the same way `responses_thinking_delta`
+                    // does for stream events. The non-streaming item is the
+                    // only place that text exists, so dropping or refusing
+                    // it loses the trace the stream would have kept. An item
+                    // with no summary text opens nothing — matching the
+                    // stream's `added`/`done` reasoning frames, which legacy
+                    // also yields no delta for — rather than failing the turn.
+                    // Replay stays safe on every wire: Responses and Chat
+                    // drop thinking blocks (`response_items`/`chat_messages`),
+                    // and Anthropic replays it unsigned with `signature: ""`
+                    // exactly as the streaming parser already produces.
+                    if let Some(text) = responses_thinking_delta(item) {
+                        turn.content.push(ContentBlock::Thinking {
+                            thinking: text,
+                            signature: String::new(),
+                        });
+                    }
+                }
+                other => bail!("unsupported Responses output item: {other}"),
+            }
+        }
+        turn.stop_reason = Some(responses_stop_reason(saw_tool_call).into());
+        Ok(turn)
+    }
+}
+
+fn gemini_model(model: &str) -> Result<&str> {
+    if model.is_empty()
+        || model.contains(['/', '?', '#', ':'])
+        || model.chars().any(char::is_whitespace)
+    {
+        bail!(
+            "Gemini model name must be nonempty and must not contain '/', ':', '?', '#' or whitespace"
+        );
+    }
+    Ok(model)
+}
+
+fn gemini_image_part(url: &str) -> Result<Value> {
+    if let Some((mime, data)) = url
+        .strip_prefix("data:")
+        .and_then(|value| value.split_once(";base64,"))
+    {
+        if !matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        ) || data.is_empty()
+        {
+            bail!("unsupported image data URL");
+        }
+        return Ok(json!({"inlineData":{"mimeType":mime,"data":data}}));
+    }
+    bail!("Gemini accepts images only as base64 data URLs; remote image URLs are unsupported")
+}
+
+fn gemini_parts(message: &RichMessage, names: &BTreeMap<String, String>) -> Result<Vec<Value>> {
+    let mut parts = Vec::new();
+    for block in &message.content {
+        match (message.role.as_str(), block) {
+            ("user", ContentBlock::Text(text)) => parts.push(json!({"text":text})),
+            ("user", ContentBlock::Image(url)) => parts.push(gemini_image_part(url)?),
+            // `geminiCompat.ts:153-176` maps only text and image parts, so a
+            // PDF `document` block drops out exactly as it does for the
+            // OpenAI-family adapters.
+            ("user", ContentBlock::Document { .. }) => {}
+            ("user", ContentBlock::ToolResult(result)) => {
+                let name = names.get(&result.id).with_context(|| {
+                    format!(
+                        "Gemini tool result {} has no matching tool_use in this conversation",
+                        result.id
+                    )
+                })?;
+                parts.push(
+                    json!({"functionResponse":{"name":name,"response":{"content":compat_tool_result_value(result)}}}),
+                );
+            }
+            (
+                "user",
+                ContentBlock::ToolReferences {
+                    id,
+                    names: references,
+                },
+            ) => {
+                let name = names.get(id).with_context(|| {
+                    format!("Gemini tool reference result {id} has no matching tool_use")
+                })?;
+                parts.push(json!({"functionResponse":{"name":name,"response":{"content":references.iter().map(|name| json!({"type":"tool_reference","tool_name":name})).collect::<Vec<_>>()}}}));
+            }
+            ("assistant", ContentBlock::Text(text)) => parts.push(json!({"text":text})),
+            ("assistant", ContentBlock::ToolUse(call)) => {
+                parts.push(json!({"functionCall":{"name":call.name,"args":call.input}}))
+            }
+            ("assistant", ContentBlock::Reasoning(_)) => bail!(
+                "Gemini thought signatures are not persisted; this session cannot safely replay an assistant turn with thinking"
+            ),
+            // Legacy keeps only non-empty `text` and `tool_use` blocks of an
+            // assistant message (`src/services/api/geminiCompat.ts:248-262`), so
+            // Anthropic-signed thinking is not sent to Gemini.
+            (
+                "assistant",
+                ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. },
+            ) => {}
+            (_, ContentBlock::Reasoning(_)) => {
+                bail!("reasoning is only valid on assistant messages")
+            }
+            _ => bail!("content block is invalid for {} role", message.role),
+        }
+    }
+    Ok(parts)
+}
+
+/// Legacy `mapEffortToGeminiThinkingBudget` (`src/services/api/geminiCompat.ts:144-151`)
+/// and `mapEffortToResponsesReasoning` (`src/services/api/openaiResponsesCompat.ts:82-102`):
+/// `EffortValue` is `EffortLevel | number` (`src/utils/effort.ts:22`), so a numeric
+/// value — any integer, e.g. `87` from `CLAUDE_CODE_EFFORT_LEVEL` via
+/// `parseEffortValue` (`:85-101`) — takes the `typeof effort === 'number'` branch on
+/// both wires: Gemini budget 8192, Responses `{"effort":"high","summary":"auto"}`.
+/// The previous `gemini_thinking_budget` only accepted the five named levels and
+/// bailed on a numeric string, so a legacy-valid numeric effort died here.
+fn gemini_thinking_budget(effort: &str) -> Result<u32> {
+    match effort {
+        "none" => Ok(0),
+        "low" => Ok(1024),
+        "medium" => Ok(4096),
+        "high" | "max" => Ok(8192),
+        // `typeof effort === 'number'` arm (`:149`): any valid integer maps to 8192.
+        number if number.parse::<i64>().is_ok() => Ok(8192),
+        other => bail!("unsupported Gemini reasoning_effort: {other}"),
+    }
+}
+
+fn gemini_usage(usage: Option<&Value>) -> Option<Value> {
+    let usage = usage?;
+    let input = usage
+        .get("promptTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let output = usage
+        .get("candidatesTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = usage
+        .get("totalTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(input.saturating_add(output));
+    Some(json!({"input_tokens":input,"output_tokens":output,"total_tokens":total}))
+}
+
+/// Legacy caps every OpenAI-family request to
+/// `Math.min(params.max_tokens ?? CAPPED_DEFAULT_MAX_TOKENS, 8192)`
+/// (`src/services/api/claude.ts:1840`, whose comment reads: "OpenAI-compatible
+/// APIs (DeepSeek, etc.) have max_tokens limits (typically 8192). Cap max_tokens
+/// to prevent "max_tokens value out of range" errors."). That one value is then
+/// handed to all three compat converters — Gemini (`:1850`), Responses (`:1896`)
+/// and Chat (`:1924`) — so the clamp is a property of the OpenAI-family wire
+/// body, never of the Anthropic one, which posts `params` untouched (`:1944`).
+/// That is also why it lives here rather than in the shared caller: `send_rich`
+/// and `send` both pass one configured budget to every adapter.
+///
+/// Applied at all six body sites of the three compat adapters — `body` and
+/// `rich_body` for Chat, Responses and Gemini — because each writes its own
+/// request field (`max_tokens`, `max_output_tokens`, `maxOutputTokens`).
+///
+/// The `?? CAPPED_DEFAULT_MAX_TOKENS` half is deliberately not modelled here:
+/// this port resolves a missing budget before the body is built —
+/// `Settings::effective_max_tokens` (`config.rs`) falls back to
+/// `compact::model_max_output_tokens`, legacy's per-model table with
+/// `CLAUDE_CODE_MAX_OUTPUT_TOKENS` bounded by the model's own upper limit
+/// (`claude.ts:3538-3558`, `context.ts:197-258`) — and an explicit `0` is
+/// rejected outright. By the time a body is built the value is a concrete
+/// `u32`, so the `??` branch is unreachable here. Only the upper bound is ours
+/// to apply.
+///
+/// Note that this is the WIRE cap only. Legacy derives the Chat thinking budget
+/// before it: `paramsFromContext` computes its own `maxOutputTokens`
+/// (`src/services/api/claude.ts:1597`), caps the budget with that pre-clamp value
+/// (`:1630` `Math.min(maxOutputTokens - 1, thinkingBudget)`), and only then
+/// publishes it as the request field (`:1721` `max_tokens: maxOutputTokens`),
+/// which `:1840` clamps for the compat wire. So the budget can exceed the clamped
+/// field and callers must keep passing the original value to
+/// `thinking_parameters`.
+fn compat_max_tokens(max_tokens: u32) -> u32 {
+    if max_tokens > 8192 { 8192 } else { max_tokens }
+}
+
+/// Legacy `mapFinishReason` (`src/services/api/openaiCompat.ts:313-317`):
+/// `tool_calls` -> `tool_use`, `length` -> `max_tokens`, anything else ->
+/// `end_turn`. Chat's raw finish token is never a stop reason in legacy — the
+/// only legacy reader of a chat completion is the SSE adapter, and it maps
+/// through this function at both emit sites (`:524` and `:542`) — so the raw
+/// token must not reach `result.stop_reason` here either.
+pub fn chat_finish_reason(reason: &str) -> &'static str {
+    if reason == "tool_calls" {
+        "tool_use"
+    } else if reason == "length" {
+        "max_tokens"
+    } else {
+        "end_turn"
+    }
+}
+
+/// The Anthropic-shaped stop reason for a Responses terminal, which is the
+/// legacy adapter's `stopReason` variable — a two-value flag, not a mapping of
+/// the provider's status. It starts at `'end_turn'`
+/// (`src/services/api/openaiResponsesCompat.ts:360`), flips to `'tool_use'`
+/// only when function-call arguments actually arrive
+/// (`:500-511`), and is then reported verbatim (`:573`, `:591`). Legacy never
+/// reads `response.status` for the stop: it takes usage off
+/// `response.completed` (`:514-517`) and throws on `response.failed`
+/// (`:519-521`), and it does not handle `response.incomplete` at all, so a
+/// truncated Responses turn stops as `end_turn`. The truncation is therefore
+/// carried by `TurnStatus::Incomplete` here, not by the stop reason; inventing
+/// an `incomplete -> max_tokens` rule would be divergence with no spec behind
+/// it (Chat's `length -> max_tokens` is different — legacy maps it explicitly
+/// at `openaiCompat.ts:315`).
+fn responses_stop_reason(saw_tool_call: bool) -> &'static str {
+    if saw_tool_call {
+        "tool_use"
+    } else {
+        "end_turn"
+    }
+}
+
+/// Legacy `getEventThinkingDelta`
+/// (`src/services/api/openaiResponsesCompat.ts:301-329`): a top-level `summary`
+/// array wins, then `part.summary`, then `part.text` or `delta` — the last two
+/// only on an event whose type contains "reasoning". The caller applies the
+/// same "reasoning" gate to the event as a whole (`:412`). Summary entries that
+/// are not strings fold in as `''`, exactly like legacy's
+/// `.map(part => typeof part?.text === 'string' ? part.text : '')`.
+fn responses_thinking_delta(value: &Value) -> Option<String> {
+    fn join_summary(summary: &Value) -> Option<String> {
+        let text: String = summary
+            .as_array()?
+            .iter()
+            .map(|part| part.get("text").and_then(Value::as_str).unwrap_or(""))
+            .collect();
+        (!text.is_empty()).then_some(text)
+    }
+    if let Some(text) = join_summary(&value["summary"]) {
+        return Some(text);
+    }
+    if let Some(text) = join_summary(&value["part"]["summary"]) {
+        return Some(text);
+    }
+    if value["type"]
+        .as_str()
+        .is_some_and(|kind| kind.contains("reasoning"))
+    {
+        if let Some(text) = value
+            .pointer("/part/text")
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+        {
+            return Some(text.to_owned());
+        }
+        if let Some(text) = value["delta"].as_str().filter(|text| !text.is_empty()) {
+            return Some(text.to_owned());
+        }
+    }
+    None
+}
+
+/// Legacy `getEventTextDelta` (`openaiResponsesCompat.ts:295-299`): any
+/// non-empty `delta`, else `part.text`. The Responses arm only consults it for
+/// reasoning event types, where legacy gates it on `type.includes('text')`
+/// (`:438`) — which is why a `response.reasoning_summary_text.delta` reaches the
+/// visible answer as well as the thinking block (probed, see
+/// `docs/rust-rewrite/ROUND34_LANE6_EVIDENCE.md`).
+fn responses_text_delta(value: &Value) -> Option<&str> {
+    value["delta"]
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .or_else(|| {
+            value
+                .pointer("/part/text")
+                .and_then(Value::as_str)
+                .filter(|text| !text.is_empty())
+        })
+}
+
+/// Legacy `mapGeminiFinishReason`: only MAX_TOKENS is distinguished, every other
+/// terminal reason (STOP, SAFETY, RECITATION, ...) reports `end_turn`.
+fn gemini_stop_reason(reason: &str) -> &'static str {
+    if reason == "MAX_TOKENS" {
+        "max_tokens"
+    } else {
+        "end_turn"
+    }
+}
+
+fn gemini_candidate<'a>(response: &'a Value) -> Result<&'a Value> {
+    if let Some(reason) = response
+        .pointer("/promptFeedback/blockReason")
+        .and_then(Value::as_str)
+    {
+        bail!("Gemini blocked the prompt: {reason}");
+    }
+    let candidates = response["candidates"]
+        .as_array()
+        .context("missing Gemini candidates")?;
+    if candidates.len() != 1 {
+        bail!("unsupported Gemini response: expected exactly one candidate");
+    }
+    Ok(&candidates[0])
+}
+
+impl ProviderAdapter for Gemini {
+    fn path(&self) -> &'static str {
+        "models"
+    }
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Gemini
+    }
+    fn auth_scheme(&self) -> AuthScheme {
+        AuthScheme::GoogleApiKey
+    }
+    fn version_prefix(&self) -> Option<&'static str> {
+        None
+    }
+    fn endpoint_path(&self, model: &str, stream: bool) -> Result<String> {
+        let model = gemini_model(model)?;
+        Ok(format!(
+            "models/{model}:{}",
+            if stream {
+                "streamGenerateContent"
+            } else {
+                "generateContent"
+            }
+        ))
+    }
+    fn endpoint_query(&self, stream: bool) -> Option<String> {
+        // Gemini selects SSE with `alt=sse`; the URL, not a body flag, picks streaming.
+        stream.then(|| "alt=sse".to_owned())
+    }
+    fn body(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[Message],
+        _stream: bool,
+    ) -> Result<Value> {
+        gemini_model(model)?;
+        let system = messages
+            .iter()
+            .filter(|message| message.role == "system")
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut contents = Vec::new();
+        for message in messages.iter().filter(|message| message.role != "system") {
+            if message.content.is_empty() {
+                continue;
+            }
+            let role = if message.role == "assistant" {
+                "model"
+            } else {
+                "user"
+            };
+            contents.push(json!({"role":role,"parts":[{"text":message.content}]}));
+        }
+        if contents.is_empty() {
+            bail!("Gemini request requires at least one non-system message");
+        }
+        let wire_max = compat_max_tokens(max_tokens);
+        let mut body = json!({"contents":contents,"generationConfig":{"maxOutputTokens":wire_max}});
+        if !system.is_empty() {
+            body["systemInstruction"] = json!({"parts":[{"text":system}]});
+        }
+        Ok(body)
+    }
+    fn text(&self, response: &Value) -> Result<String> {
+        let candidate = gemini_candidate(response)?;
+        let parts = candidate
+            .pointer("/content/parts")
+            .and_then(Value::as_array)
+            .context("missing Gemini candidate parts")?;
+        let mut text = Vec::new();
+        for part in parts {
+            if part.get("thought") == Some(&json!(true)) {
+                continue;
+            }
+            if part.get("functionCall").is_some() {
+                bail!(
+                    "unsupported provider response: non-text Gemini function call (tool/reasoning unavailable)"
+                );
+            }
+            if part.get("inlineData").is_some() {
+                bail!("unsupported provider response: non-text Gemini inline data");
+            }
+            if let Some(value) = part["text"].as_str() {
+                text.push(value);
+            }
+        }
+        nonempty(text.join(""))
+    }
+    fn rich_body_with_source(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        _stream: bool,
+        query_source: Option<&str>,
+    ) -> Result<Value> {
+        // The Gemini wire has no cache-control breakpoint (`getCacheControl`
+        // is an Anthropic Messages shape), so the source is unused by design.
+        let _ = query_source;
+        gemini_model(model)?;
+        let mut names = BTreeMap::new();
+        let mut contents = Vec::new();
+        let mut system = Vec::new();
+        for message in messages {
+            validate_role(&message.role)?;
+            if message.content.is_empty() {
+                bail!("rich message content cannot be empty");
+            }
+            if message.role == "system" {
+                if let [ContentBlock::Text(text)] = message.content.as_slice() {
+                    system.push(text.clone());
+                } else {
+                    bail!("system message requires text");
+                }
+                continue;
+            }
+            // Gemini may omit call IDs; synthesized IDs restart each response.
+            // Resolve results against preceding calls, not the last same-ID call
+            // anywhere in the complete history (which mislabels older results).
+            for block in &message.content {
+                if let ContentBlock::ToolUse(call) = block {
+                    names.insert(call.id.clone(), call.name.clone());
+                }
+            }
+            let parts = gemini_parts(message, &names)?;
+            if parts.is_empty() {
+                continue;
+            }
+            let role = if message.role == "assistant" {
+                "model"
+            } else {
+                "user"
+            };
+            contents.push(json!({"role":role,"parts":parts}));
+        }
+        if contents.is_empty() {
+            bail!("Gemini request requires at least one non-system message");
+        }
+        let mut body = json!({"contents":contents});
+        if !system.is_empty() {
+            body["systemInstruction"] = json!({"parts":[{"text":system.join("\n")}]});
+        }
+        if !options.tools.is_empty() {
+            body["tools"] = json!([{
+                "functionDeclarations": options.tools.iter().map(|tool| {
+                    let (name, description, input) = schema(tool)?;
+                    Ok(json!({"name":name,"description":description,"parameters":input}))
+                }).collect::<Result<Vec<_>>>()?
+            }]);
+        }
+        if let Some(config) = choice(options, ProviderKind::Gemini)? {
+            body["toolConfig"] = config;
+        }
+        let mut generation = json!({"maxOutputTokens":compat_max_tokens(max_tokens)});
+        let effort = validated_effort(options)?;
+        let gates = ThinkingGates::from_env();
+        let intent = thinking_intent(options, &gates)?;
+        // The gemini conversion puts temperature INSIDE generationConfig
+        // (`src/services/api/geminiCompat.ts:295-296`, reading the passed
+        // `input.temperature`), unlike chat/responses where it is top-level —
+        // same value rule, different spelling.
+        if let Some(temperature) = config_temperature(options, &gates) {
+            generation["temperature"] = temperature;
+        }
+        if effort != Some("none")
+            && thinking_parameters(model, self.kind(), max_tokens, intent, &gates)?.is_some()
+        {
+            let mut thinking = json!({"includeThoughts":true});
+            if let Some(effort) = effort {
+                thinking["thinkingBudget"] = json!(gemini_thinking_budget(effort)?);
+            }
+            generation["thinkingConfig"] = thinking;
+        }
+        body["generationConfig"] = generation;
+        Ok(body)
+    }
+    fn turn(&self, response: &Value) -> Result<ProviderTurn> {
+        let candidate = gemini_candidate(response)?;
+        let mut turn = empty_turn();
+        set_response_id(&mut turn, response);
+        turn.usage = gemini_usage(response.get("usageMetadata"));
+        if let Some(reason) = candidate["finishReason"].as_str() {
+            turn.stop_reason = Some(gemini_stop_reason(reason).to_owned());
+            if reason == "MAX_TOKENS" {
+                turn.status = TurnStatus::Incomplete("max_tokens".into());
+            }
+        }
+        if let Some(parts) = candidate
+            .pointer("/content/parts")
+            .and_then(Value::as_array)
+        {
+            let mut counter = 0usize;
+            for part in parts {
+                if part.get("thought") == Some(&json!(true)) {
+                    bail!(
+                        "Gemini thought signatures are not persisted; this session cannot safely replay an assistant turn with thinking"
+                    );
+                }
+                if let Some(text) = part["text"].as_str() {
+                    if !text.is_empty() {
+                        turn.content.push(ContentBlock::Text(text.into()));
+                    }
+                    continue;
+                }
+                if let Some(call) = part.get("functionCall") {
+                    counter += 1;
+                    let name = call["name"]
+                        .as_str()
+                        .context("missing Gemini function name")?;
+                    let args = call
+                        .get("args")
+                        .filter(|value| value.is_object())
+                        .cloned()
+                        .unwrap_or_else(|| json!({}));
+                    push_call(&mut turn, &format!("toolu_gemini_{counter}"), name, &args)?;
+                    continue;
+                }
+                if part.get("inlineData").is_some() {
+                    bail!("unsupported provider response: non-text Gemini inline data");
+                }
+            }
+        }
+        if turn.content.is_empty() && turn.status == TurnStatus::Completed {
+            bail!("completed Gemini response has no output");
+        }
+        Ok(turn)
+    }
+}
+
+impl ProviderAdapter for Bedrock {
+    fn path(&self) -> &'static str {
+        "model"
+    }
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Bedrock
+    }
+    fn auth_scheme(&self) -> AuthScheme {
+        AuthScheme::Signed
+    }
+    fn version_prefix(&self) -> Option<&'static str> {
+        None
+    }
+    fn endpoint_path(&self, model: &str, stream: bool) -> Result<String> {
+        if model.is_empty()
+            || model.contains(['/', '?', '#'])
+            || model.chars().any(char::is_whitespace)
+        {
+            bail!("Bedrock model id must be nonempty and must not contain '/', '?' or '#'");
+        }
+        Ok(format!(
+            "model/{model}/{}",
+            if stream {
+                "invoke-with-response-stream"
+            } else {
+                "invoke"
+            }
+        ))
+    }
+    fn body(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[Message],
+        stream: bool,
+    ) -> Result<Value> {
+        let mut body = ANTHROPIC.body(model, max_tokens, messages, stream)?;
+        body["anthropic_version"] = json!(BEDROCK_ANTHROPIC_VERSION);
+        if body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "ToolSearch"))
+        {
+            body["anthropic_beta"] = json!(["tool-search-tool-2025-10-19"]);
+        }
+        if let Some(map) = body.as_object_mut() {
+            // Bedrock carries the model in the URL and frames streaming itself.
+            map.remove("model");
+            map.remove("stream");
+        }
+        Ok(body)
+    }
+    fn text(&self, response: &Value) -> Result<String> {
+        ANTHROPIC.text(response)
+    }
+    fn rich_body_with_source(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        stream: bool,
+        query_source: Option<&str>,
+    ) -> Result<Value> {
+        let mut body = anthropic_rich_body(
+            self.kind(),
+            model,
+            max_tokens,
+            messages,
+            options,
+            stream,
+            query_source,
+        )?;
+        body["anthropic_version"] = json!(BEDROCK_ANTHROPIC_VERSION);
+        if body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "ToolSearch"))
+        {
+            let betas = body
+                .as_object_mut()
+                .expect("request is an object")
+                .entry("anthropic_beta")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .context("invalid Bedrock beta list")?;
+            let beta = json!("tool-search-tool-2025-10-19");
+            if !betas.contains(&beta) {
+                betas.push(beta);
+            }
+        }
+        if let Some(map) = body.as_object_mut() {
+            map.remove("model");
+            map.remove("stream");
+        }
+        Ok(body)
+    }
+    fn turn(&self, response: &Value) -> Result<ProviderTurn> {
+        ANTHROPIC.turn(response)
+    }
+}
+
+impl ProviderAdapter for Vertex {
+    fn path(&self) -> &'static str {
+        "publishers/anthropic/models"
+    }
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Vertex
+    }
+    fn auth_scheme(&self) -> AuthScheme {
+        AuthScheme::Signed
+    }
+    fn version_prefix(&self) -> Option<&'static str> {
+        None
+    }
+    fn endpoint_path(&self, model: &str, stream: bool) -> Result<String> {
+        if model.is_empty()
+            || model.contains(['/', '?', '#'])
+            || model.chars().any(char::is_whitespace)
+        {
+            bail!("Vertex model id must be nonempty and must not contain '/', '?' or '#'");
+        }
+        // The project/location prefix lives in the configured base URL.
+        Ok(format!(
+            "publishers/anthropic/models/{model}:{}",
+            if stream {
+                "streamRawPredict"
+            } else {
+                "rawPredict"
+            }
+        ))
+    }
+    fn body(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[Message],
+        stream: bool,
+    ) -> Result<Value> {
+        let mut body = ANTHROPIC.body(model, max_tokens, messages, stream)?;
+        body["anthropic_version"] = json!(VERTEX_ANTHROPIC_VERSION);
+        if let Some(map) = body.as_object_mut() {
+            map.remove("model");
+        }
+        Ok(body)
+    }
+    fn text(&self, response: &Value) -> Result<String> {
+        ANTHROPIC.text(response)
+    }
+    fn rich_body_with_source(
+        &self,
+        model: &str,
+        max_tokens: u32,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        stream: bool,
+        query_source: Option<&str>,
+    ) -> Result<Value> {
+        let mut body = anthropic_rich_body(
+            self.kind(),
+            model,
+            max_tokens,
+            messages,
+            options,
+            stream,
+            query_source,
+        )?;
+        body["anthropic_version"] = json!(VERTEX_ANTHROPIC_VERSION);
+        if let Some(map) = body.as_object_mut() {
+            map.remove("model");
+        }
+        Ok(body)
+    }
+    fn turn(&self, response: &Value) -> Result<ProviderTurn> {
+        ANTHROPIC.turn(response)
+    }
+}
+
+/// Stateful parser for one SSE response. Only a protocol completion event commits the turn.
+pub struct RichStream {
+    kind: ProviderKind,
+    pub turn: ProviderTurn,
+    finished: bool,
+    first_token: bool,
+    emitted: bool,
+    tool_parts: std::collections::BTreeMap<usize, PartialTool>,
+    text_parts: std::collections::BTreeMap<usize, String>,
+    reasoning_parts: std::collections::BTreeMap<usize, String>,
+    /// Anthropic `thinking` blocks, keyed by the provider's block index. They
+    /// are kept apart from `reasoning_parts` because the signature has to
+    /// survive into the turn for replay.
+    thinking_parts: std::collections::BTreeMap<usize, PartialThinking>,
+    /// Anthropic `redacted_thinking` blocks: index -> opaque `data`.
+    redacted_parts: std::collections::BTreeMap<usize, String>,
+    /// Anthropic `content_block_start` block type, keyed by the provider's own
+    /// block index. Legacy looks the block up by index for every delta and
+    /// throws when it was never opened (`src/services/api/claude.ts:2192-2203`)
+    /// or when it is not the type the delta requires (`:2273-2283` for
+    /// `signature_delta`, `:2287-2297` for `thinking_delta`), so the parser has
+    /// to know which type each index holds.
+    anthropic_block_types: std::collections::BTreeMap<usize, &'static str>,
+    /// Provider tool ordinal -> block key. Chat repeats one slot ordinal across
+    /// continuation frames and Responses reuses `output_index` for the call's
+    /// argument deltas, so the mapping has to survive frames.
+    tool_slots: std::collections::BTreeMap<usize, usize>,
+    /// The single text block for formats without a provider block index. Legacy
+    /// allocates it once behind a `textStarted` guard
+    /// (`src/services/api/openaiCompat.ts:388-401`), so later text deltas
+    /// append to the same block instead of opening a second one.
+    text_slot: Option<usize>,
+    /// The single non-Anthropic thinking block. Legacy's Responses adapter keeps
+    /// a `thinkingStarted`/`thinkingContentIndex` pair
+    /// (`src/services/api/openaiResponsesCompat.ts:413-426`), so every reasoning
+    /// delta after the first appends to the block opened by the first one.
+    thinking_slot: Option<usize>,
+    /// Next free content-block key. Chat and Responses have no block index of
+    /// their own that can be trusted (Chat's `tool_calls[].index` restarts at
+    /// 0, Responses reuses `output_index` for text and calls), so blocks are
+    /// numbered in arrival order from here.
+    next_block_key: usize,
+    saw_stop: bool,
+    /// Tool-use ids already emitted at `content_block_stop`. The turn is still
+    /// assembled by [`Self::finish`], and its caller skips these ids when it
+    /// emits the completed turn so each call reaches the executor exactly once.
+    streamed_tool_ids: std::collections::BTreeSet<String>,
+}
+#[derive(Default)]
+struct PartialTool {
+    id: String,
+    name: String,
+    args: String,
+}
+/// Legacy opens a thinking block with both fields empty "to ensure field
+/// exists even if signature_delta never arrives"
+/// (`src/services/api/claude.ts:2168-2176`), so an empty signature is a valid
+/// end state and is replayed as such.
+#[derive(Default)]
+struct PartialThinking {
+    thinking: String,
+    signature: String,
+}
+impl RichStream {
+    pub fn new(format: ApiFormat) -> Self {
+        Self::for_kind(ProviderKind::from_format(format))
+    }
+    pub fn for_kind(kind: ProviderKind) -> Self {
+        Self {
+            kind,
+            turn: empty_turn(),
+            finished: false,
+            first_token: false,
+            emitted: false,
+            tool_parts: Default::default(),
+            text_parts: Default::default(),
+            reasoning_parts: Default::default(),
+            thinking_parts: Default::default(),
+            redacted_parts: Default::default(),
+            anthropic_block_types: Default::default(),
+            tool_slots: Default::default(),
+            text_slot: None,
+            thinking_slot: None,
+            next_block_key: 0,
+            saw_stop: false,
+            streamed_tool_ids: Default::default(),
+        }
+    }
+    /// Block key for a provider tool ordinal, allocating the next free content
+    /// block on first sight and replaying it for every continuation frame.
+    fn tool_key(&mut self, provider_index: usize) -> usize {
+        if let Some(key) = self.tool_slots.get(&provider_index) {
+            return *key;
+        }
+        let key = self.take_block_key();
+        self.tool_slots.insert(provider_index, key);
+        key
+    }
+    /// Block key of the single text block. Chat and Responses carry no per-block
+    /// text index, so all `delta.content` belongs to one block, exactly like
+    /// legacy's memoized `textContentIndex` behind the `textStarted` guard
+    /// (`src/services/api/openaiCompat.ts:388-401`).
+    fn text_key(&mut self) -> usize {
+        if let Some(key) = self.text_slot {
+            return key;
+        }
+        let key = self.take_block_key();
+        self.text_slot = Some(key);
+        key
+    }
+    /// Block key of the single unsigned thinking block, allocated on the first
+    /// reasoning delta. Legacy's Responses adapter opens one block behind
+    /// `thinkingStarted` (`openaiResponsesCompat.ts:413-426`) and appends every
+    /// later delta to it; arrival order is the same shared counter text and
+    /// calls use.
+    fn thinking_key(&mut self) -> usize {
+        if let Some(key) = self.thinking_slot {
+            return key;
+        }
+        let key = self.take_block_key();
+        self.thinking_slot = Some(key);
+        key
+    }
+    /// Legacy's Responses adapter extracts reasoning BEFORE its per-type event
+    /// handling (`src/services/api/openaiResponsesCompat.ts:409-437`): a
+    /// thinking delta belongs to one unsigned block, and the same event's
+    /// `getEventTextDelta` also feeds the visible text block whenever its type
+    /// contains "text" (`:438`). That is why a
+    /// `response.reasoning_summary_text.delta` reaches both; the probe in
+    /// `docs/rust-rewrite/ROUND34_LANE6_EVIDENCE.md` shows the exact order.
+    fn responses_reasoning(&mut self, value: &Value, emit: &mut impl FnMut(RichEvent)) {
+        let event_type = value["type"].as_str().unwrap_or("");
+        if !event_type.contains("reasoning") {
+            return;
+        }
+        if let Some(delta) = responses_thinking_delta(value) {
+            let key = self.thinking_key();
+            self.thinking_parts
+                .entry(key)
+                .or_default()
+                .thinking
+                .push_str(&delta);
+            self.reasoning_event(&delta, emit);
+        }
+        if event_type.contains("text") || event_type.contains("content_part") {
+            if let Some(delta) = responses_text_delta(value) {
+                let key = self.text_key();
+                self.text(key, delta, emit);
+            }
+        }
+    }
+    fn take_block_key(&mut self) -> usize {
+        let key = self.next_block_key;
+        self.next_block_key += 1;
+        key
+    }
+    /// Whether any model output reached the caller. A transport may replay the
+    /// request only while this is false; once content was emitted the caller
+    /// already saw it and a retry would duplicate it.
+    pub fn emitted_any_content(&self) -> bool {
+        self.emitted
+    }
+    /// Whether the provider's own completion event was seen.
+    pub fn is_complete(&self) -> bool {
+        self.finished
+    }
+    fn text(&mut self, index: usize, text: &str, emit: &mut impl FnMut(RichEvent)) {
+        if !self.first_token {
+            self.first_token = true;
+            emit(RichEvent::FirstToken);
+        }
+        self.emitted = true;
+        self.text_parts.entry(index).or_default().push_str(text);
+        emit(RichEvent::Text(text.into()));
+    }
+    fn reasoning(&mut self, index: usize, text: &str, emit: &mut impl FnMut(RichEvent)) {
+        self.reasoning_parts
+            .entry(index)
+            .or_default()
+            .push_str(text);
+        self.reasoning_event(text, emit);
+    }
+    /// The caller-visible half of a reasoning delta, shared by unsigned
+    /// reasoning and Anthropic thinking (which is stored separately).
+    fn reasoning_event(&mut self, text: &str, emit: &mut impl FnMut(RichEvent)) {
+        if !self.first_token {
+            self.first_token = true;
+            emit(RichEvent::FirstToken);
+        }
+        self.emitted = true;
+        emit(RichEvent::Reasoning(text.into()));
+    }
+    /// Legacy resolves every delta against the block opened at its index and
+    /// throws when there is none (`src/services/api/claude.ts:2192-2203`) or
+    /// when it has another type (`:2273-2283`, `:2287-2297`).
+    fn anthropic_thinking_block(&mut self, index: usize) -> Result<&mut PartialThinking> {
+        match self.anthropic_block_types.get(&index) {
+            None => bail!("Content block not found"),
+            Some(&"thinking") => {}
+            Some(_) => bail!("Content block is not a thinking block"),
+        }
+        self.thinking_parts
+            .get_mut(&index)
+            .context("Content block not found")
+    }
+    fn tool_delta(
+        &mut self,
+        index: usize,
+        id: Option<&str>,
+        name: Option<&str>,
+        args: &str,
+        emit: &mut impl FnMut(RichEvent),
+    ) -> Result<()> {
+        let part = self.tool_parts.entry(index).or_default();
+        // Legacy overwrites identity on continuation frames rather than
+        // failing the turn: `openaiCompat.ts` does `state.id = toolCall.id`
+        // and `state.name = toolCall.function.name` unconditionally (probed:
+        // a `call-A` -> `call-B` id change and a `Read` -> `Write` name
+        // change on one index both complete with the LATER value and the
+        // fully accumulated arguments). A gateway that re-issues the id
+        // must not kill the turn.
+        if let Some(id) = id {
+            part.id = id.into();
+        }
+        if let Some(name) = name {
+            part.name = name.into();
+        }
+        if !self.first_token {
+            self.first_token = true;
+            emit(RichEvent::FirstToken);
+        }
+        self.emitted = true;
+        part.args.push_str(args);
+        emit(RichEvent::ToolUseDelta {
+            index,
+            id: id.map(str::to_owned),
+            name: name.map(str::to_owned),
+            arguments: args.into(),
+        });
+        Ok(())
+    }
+    /// Accept one committed SSE frame — name and data together.
+    ///
+    /// A bare `&str` is accepted and means an unnamed frame (`From<&str>`),
+    /// which is what [`super::FrameSource`]'s Bedrock arm produces and what
+    /// every wireframe-less caller passes. The frame's NAME decides its fate
+    /// here, via [`SseFrame::classify`]: this is the consolidation round 81
+    /// deferred, so the parser itself can tell a keep-alive from a truncation
+    /// and an `event: error` frame from ordinary data instead of relying on the
+    /// transport seam to have done it.
+    pub fn accept(
+        &mut self,
+        frame: impl Into<SseFrame>,
+        emit: &mut impl FnMut(RichEvent),
+    ) -> Result<()> {
+        let frame = frame.into();
+        // `[DONE]` is checked before the `finished` guard on purpose. Legacy
+        // treats the terminator as a no-op in every reader that does not use it
+        // as its completion marker: `geminiCompat.ts:387` and
+        // `openaiResponsesCompat.ts:377` open their data loop with
+        // `if (!data || data === '[DONE]') continue`, so on those two it must be
+        // skipped even after the provider's own completion event has already
+        // set `finished`. Only Chat makes `[DONE]` load-bearing, and there a
+        // preceding `finish_reason` is required (`openaiCompat.ts:484` emits
+        // `message_stop` off `finish_reason` first).
+        if frame.data == "[DONE]" {
+            if self.kind != ProviderKind::OpenAiChat {
+                return Ok(());
+            }
+            if self.finished {
+                bail!("provider sent an event after stream completion");
+            }
+            if !self.saw_stop {
+                bail!("unexpected [DONE]: missing Chat finish_reason");
+            }
+            self.finished = true;
+            return Ok(());
+        }
+        if self.finished {
+            bail!("provider sent an event after stream completion");
+        }
+        // The name decides, before anything is parsed: an empty body is a
+        // keep-alive on the compat wires whatever name preceded it and a
+        // truncation under a parsed Anthropic name; `event: ping` is never read
+        // (`streaming.mjs:55-57`); `event: error` fails the stream on the name
+        // alone (`:58-60`). [`SseFrame::classify`] is that whole rule and
+        // [`super::StreamState::accept`] runs the same one, so the two readers
+        // cannot disagree about a frame.
+        match frame.classify(self.kind)? {
+            SseFrameAction::Skip => return Ok(()),
+            SseFrameAction::Error => return Err(provider_sse_error(&frame.data)),
+            SseFrameAction::Parse => {}
+        }
+        let value: Value =
+            serde_json::from_str(&frame.data).context("invalid provider SSE JSON")?;
+        // Chat/Gemini/Responses reveal the assistant message id on their frame
+        // envelopes (Anthropic's arrives in `message_start`, handled below).
+        // Record it once so every tool call in this turn can be grouped.
+        if self.turn.message_id.is_none() {
+            if let Some(id) = value
+                .get("id")
+                .and_then(Value::as_str)
+                .or_else(|| value.get("responseId").and_then(Value::as_str))
+                .or_else(|| value.pointer("/response/id").and_then(Value::as_str))
+            {
+                self.turn.message_id = Some(id.to_owned());
+            }
+        }
+        if value.get("error").is_some() || value["type"] == "error" {
+            bail!(
+                "provider SSE error: {}",
+                value
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("provider error")
+            );
+        }
+        if self.kind == ProviderKind::OpenAiResponses {
+            self.responses_reasoning(&value, emit);
+        }
+        match self.kind {
+            // Bedrock's event-stream `response` payload is an Anthropic Messages
+            // event; the transport's `FrameSource::EventStream` unwraps the AWS
+            // framing before `accept` sees the JSON, so the Anthropic parse
+            // applies verbatim here.
+            ProviderKind::Anthropic | ProviderKind::Vertex | ProviderKind::Bedrock => {
+                match value["type"].as_str().unwrap_or("") {
+                    "message_start" => {
+                        if let Some(id) = value.pointer("/message/id").and_then(Value::as_str) {
+                            self.turn.message_id = Some(id.to_owned());
+                            emit(RichEvent::MessageId(id.to_owned()));
+                        }
+                        if let Some(usage) = value.pointer("/message/usage") {
+                            self.turn.usage = Some(usage.clone());
+                            emit(RichEvent::Usage(usage.clone()));
+                        }
+                    }
+                    "content_block_start" => {
+                        let i = value["index"].as_u64().context("missing block index")? as usize;
+                        let b = &value["content_block"];
+                        match b["type"].as_str().unwrap_or("") {
+                            "text" => {
+                                // Legacy overwrites the start block's `text` with
+                                // `''` (`src/services/api/claude.ts:2157-2166`):
+                                // the SDK sometimes returns text in
+                                // `content_block_start` and then repeats the same
+                                // text again in a `content_block_delta`, and there
+                                // is no way to detect the duplicate. So only deltas
+                                // accumulate. Carrying the start text instead
+                                // doubles user-visible output ("HELO" at start plus
+                                // "HELO" in the delta renders "HELOHELO"). The slot
+                                // is still opened, which is what keeps legacy's
+                                // `text: ''` key present and preserves the block's
+                                // index and order for a later delta.
+                                self.anthropic_block_types.insert(i, "text");
+                                self.text_parts.entry(i).or_default();
+                            }
+                            "tool_use" => {
+                                self.anthropic_block_types.insert(i, "tool_use");
+                                self.tool_delta(i, b["id"].as_str(), b["name"].as_str(), "", emit)?
+                            }
+                            "thinking" => {
+                                // Legacy discards the start block's own `thinking`
+                                // and `signature` and rebuilds both from deltas
+                                // (`src/services/api/claude.ts:2168-2176`).
+                                self.anthropic_block_types.insert(i, "thinking");
+                                self.thinking_parts.insert(i, PartialThinking::default());
+                            }
+                            "redacted_thinking" => {
+                                // No delta ever extends it: legacy copies the
+                                // start block verbatim (`claude.ts:2177-2181`).
+                                let data = b["data"]
+                                    .as_str()
+                                    .context("missing redacted_thinking data")?;
+                                self.anthropic_block_types.insert(i, "redacted_thinking");
+                                self.redacted_parts.insert(i, data.into());
+                            }
+                            other => bail!("unsupported Anthropic stream block: {other}"),
+                        }
+                    }
+                    "content_block_delta" => {
+                        let i = value["index"].as_u64().context("missing delta index")? as usize;
+                        let d = &value["delta"];
+                        match d["type"].as_str().unwrap_or("") {
+                            "text_delta" => self.text(
+                                i,
+                                d["text"].as_str().context("missing text delta")?,
+                                emit,
+                            ),
+                            "input_json_delta" => self.tool_delta(
+                                i,
+                                None,
+                                None,
+                                d["partial_json"].as_str().context("missing partial_json")?,
+                                emit,
+                            )?,
+                            "thinking_delta" => {
+                                let t = d["thinking"].as_str().context("missing thinking delta")?;
+                                // `claude.ts:2286-2298`: appended to the open
+                                // thinking block, and still surfaced to the
+                                // caller as a normalized reasoning event.
+                                self.anthropic_thinking_block(i)?.thinking.push_str(t);
+                                self.reasoning_event(t, emit);
+                            }
+                            "signature_delta" => {
+                                let s =
+                                    d["signature"].as_str().context("missing signature delta")?;
+                                // Assigned, not appended (`claude.ts:2284`).
+                                self.anthropic_thinking_block(i)?.signature = s.into();
+                            }
+                            other => bail!("unsupported Anthropic delta: {other}"),
+                        }
+                    }
+                    "message_delta" => {
+                        if let Some(reason) =
+                            value.pointer("/delta/stop_reason").and_then(Value::as_str)
+                        {
+                            self.saw_stop = true;
+                            self.turn.stop_reason = Some(reason.into());
+                            emit(RichEvent::StopReason(reason.into()));
+                            if reason == "max_tokens" {
+                                self.turn.status = TurnStatus::Incomplete(reason.into());
+                            }
+                        }
+                        if let Some(usage) = value.get("usage") {
+                            // Merge, do not replace: `message_delta` carries
+                            // `output_tokens` and usually reports
+                            // `input_tokens: 0` or omits it, so an overwrite
+                            // would erase the `message_start` input count and
+                            // bill the request at zero prompt tokens. Legacy
+                            // folds the same delta through `updateUsage`, whose
+                            // `> 0` guard protects the input-side fields
+                            // (`src/services/api/claude.ts:3070-3079`, called at
+                            // `:2352`).
+                            let merged = update_usage(self.turn.usage.as_ref(), Some(usage));
+                            self.turn.usage = merged.clone();
+                            if let Some(usage) = merged {
+                                emit(RichEvent::Usage(usage));
+                            }
+                        }
+                    }
+                    "message_stop" => {
+                        if !self.saw_stop {
+                            bail!("Anthropic stream missing stop_reason");
+                        }
+                        self.finished = true;
+                    }
+                    "content_block_stop" => {
+                        let i = value["index"].as_u64().context("missing block index")? as usize;
+                        // Legacy yields the assistant message at
+                        // `content_block_stop` (`claude.ts:2309-2372`), not when
+                        // the whole stream ends, which is what lets `query.ts`
+                        // hand a completed `tool_use` to the streaming executor
+                        // while the rest of the turn is still arriving. Emit the
+                        // finished call here for the same reason: a later stream
+                        // failure must have a queued call to discard.
+                        if self.anthropic_block_types.get(&i) == Some(&"tool_use") {
+                            let call = self.completed_tool_call(i)?;
+                            self.streamed_tool_ids.insert(call.id.clone());
+                            emit(RichEvent::ToolUse(call));
+                        }
+                    }
+                    "ping" => {}
+                    other => bail!("unsupported Anthropic SSE event: {other}"),
+                }
+            }
+            ProviderKind::Gemini => {
+                if let Some(reason) = value
+                    .pointer("/promptFeedback/blockReason")
+                    .and_then(Value::as_str)
+                {
+                    bail!("Gemini blocked the prompt: {reason}");
+                }
+                if let Some(usage) = gemini_usage(value.get("usageMetadata")) {
+                    self.turn.usage = Some(usage.clone());
+                    emit(RichEvent::Usage(usage));
+                }
+                let candidates = value["candidates"]
+                    .as_array()
+                    .context("missing Gemini candidates")?;
+                if candidates.len() > 1 {
+                    bail!("unsupported Gemini stream: multiple candidates");
+                }
+                if let Some(candidate) = candidates.first() {
+                    if let Some(parts) = candidate
+                        .pointer("/content/parts")
+                        .and_then(Value::as_array)
+                    {
+                        for part in parts {
+                            if part.get("thought") == Some(&json!(true)) {
+                                if let Some(text) = part["text"].as_str() {
+                                    self.reasoning(usize::MAX, text, emit);
+                                }
+                                continue;
+                            }
+                            if let Some(text) = part["text"].as_str() {
+                                self.text(0, text, emit);
+                                continue;
+                            }
+                            if let Some(call) = part.get("functionCall") {
+                                let name = call["name"]
+                                    .as_str()
+                                    .context("missing Gemini function name")?;
+                                let args = call
+                                    .get("args")
+                                    .filter(|value| value.is_object())
+                                    .cloned()
+                                    .unwrap_or_else(|| json!({}));
+                                let ordinal = self.tool_parts.len() + 1;
+                                let index = GEMINI_TOOL_INDEX_BASE + ordinal - 1;
+                                let id = format!("toolu_gemini_{ordinal}");
+                                let args = args.to_string();
+                                self.tool_delta(index, Some(&id), Some(name), &args, emit)?;
+                                continue;
+                            }
+                            if part.get("inlineData").is_some() {
+                                bail!("unsupported Gemini stream part: inline data");
+                            }
+                        }
+                    }
+                    if let Some(reason) = candidate["finishReason"].as_str() {
+                        self.saw_stop = true;
+                        // Legacy latches `tool_use` once a functionCall arrives
+                        // (`geminiCompat.ts:501`) and never overwrites it with the
+                        // mapped finish reason (`:506` ternary), so a call +
+                        // STOP turn stops as `tool_use`, not `end_turn`.
+                        let saw_call = !self.tool_parts.is_empty();
+                        let stop = if saw_call {
+                            "tool_use".to_owned()
+                        } else {
+                            gemini_stop_reason(reason).to_owned()
+                        };
+                        self.turn.stop_reason = Some(stop.clone());
+                        emit(RichEvent::StopReason(stop));
+                        if reason == "MAX_TOKENS" {
+                            self.turn.status = TurnStatus::Incomplete("max_tokens".into());
+                        }
+                        self.finished = true;
+                    }
+                }
+            }
+            ProviderKind::OpenAiChat => {
+                if let Some(usage) = value.get("usage").filter(|v| !v.is_null()) {
+                    self.turn.usage = Some(usage.clone());
+                    emit(RichEvent::Usage(usage.clone()));
+                }
+                let choices = value["choices"]
+                    .as_array()
+                    .context("missing Chat stream choices")?;
+                if choices.len() > 1 {
+                    bail!("unsupported Chat stream: multiple choices");
+                }
+                if let Some(c) = choices.first() {
+                    if let Some(t) = c.pointer("/delta/content").and_then(Value::as_str) {
+                        let key = self.text_key();
+                        self.text(key, t, emit);
+                    }
+                    if let Some(t) = c
+                        .pointer("/delta/reasoning_content")
+                        .and_then(Value::as_str)
+                    {
+                        // Chat has no provider block index, so reserve the tail of the
+                        // ordering space; this also avoids duplicating it in turn.content.
+                        self.reasoning(usize::MAX, t, emit);
+                    }
+                    if let Some(calls) = c.pointer("/delta/tool_calls").and_then(Value::as_array) {
+                        for call in calls {
+                            let i =
+                                call["index"].as_u64().context("missing Chat tool index")? as usize;
+                            // The slot ordinal restarts at 0 like the text block, so it
+                            // cannot be a block key. Legacy maps it through
+                            // `toolIndexByOpenAIIndex` onto the shared arrival-order
+                            // counter (`src/services/api/openaiCompat.ts:441-447`); the
+                            // mapping is reused by every continuation frame.
+                            let key = self.tool_key(i);
+                            self.tool_delta(
+                                key,
+                                call["id"].as_str(),
+                                call.pointer("/function/name").and_then(Value::as_str),
+                                call.pointer("/function/arguments")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                                emit,
+                            )?;
+                        }
+                    }
+                    if let Some(reason) = c["finish_reason"].as_str() {
+                        self.saw_stop = true;
+                        // Legacy emits the mapped value in `message_delta`
+                        // (`openaiCompat.ts:521-530`), so the mapped token is
+                        // what a stream-json consumer and `result.stop_reason`
+                        // both see. The raw token still drives truncation below.
+                        let stop = chat_finish_reason(reason);
+                        self.turn.stop_reason = Some(stop.into());
+                        emit(RichEvent::StopReason(stop.into()));
+                        if reason == "length" {
+                            self.turn.status = TurnStatus::Incomplete(reason.into());
+                        }
+                    }
+                }
+            }
+            ProviderKind::OpenAiResponses => match value["type"].as_str().unwrap_or("") {
+                "response.created"
+                | "response.in_progress"
+                | "response.content_part.done"
+                | "response.output_text.done"
+                | "response.function_call_arguments.done"
+                | "response.reasoning_summary_part.added"
+                | "response.reasoning_summary_part.done" => {}
+                "response.content_part.added" | "response.output_content_part.added" => {
+                    if value.pointer("/part/type").and_then(Value::as_str) != Some("output_text") {
+                        bail!("unsupported Responses stream content part");
+                    }
+                }
+                "response.output_item.done" => {
+                    let item = &value["item"];
+                    if item["type"] == "function_call" {
+                        // Same `output_index` the `added` and argument-delta
+                        // events used, mapped through the block-key allocator so
+                        // the call cannot land on the text block's key.
+                        let i = value["output_index"]
+                            .as_u64()
+                            .context("missing Responses output_index")?
+                            as usize;
+                        let index = self.tool_key(i);
+                        let part = self
+                            .tool_parts
+                            .get_mut(&index)
+                            .context("completed Responses call without added event")?;
+                        if part.id != item["call_id"] || part.name != item["name"] {
+                            bail!("Responses tool call identity changed");
+                        }
+                        if let Some(final_args) = item["arguments"].as_str() {
+                            if part.args.is_empty() {
+                                part.args = final_args.into();
+                            } else if part.args != final_args {
+                                bail!("Responses tool arguments differ from streamed deltas");
+                            }
+                        }
+                    } else if item["type"] == "reasoning" {
+                        // Legacy never reads an item's `summary` (its
+                        // `getEventThinkingDelta` looks at the event's own
+                        // `summary`/`part`/`delta`), so a completed reasoning
+                        // item carries nothing to keep and must not fail the
+                        // turn.
+                    } else if item["type"] != "message" {
+                        bail!("unsupported Responses stream output item");
+                    }
+                }
+                "response.output_text.delta" => {
+                    // Legacy ignores `output_index` for block numbering here and
+                    // memoizes one text block behind a `textStarted` guard off a
+                    // shared counter (`openaiResponsesCompat.ts:438-460`), so text
+                    // and calls get disjoint keys. Reusing the raw provider index
+                    // aliased it with a function call at the same `output_index`
+                    // (and with one at 0 whenever the field was absent, which
+                    // `.unwrap_or(0)` silently accepted).
+                    let key = self.text_key();
+                    self.text(
+                        key,
+                        value["delta"]
+                            .as_str()
+                            .context("missing Responses text delta")?,
+                        emit,
+                    );
+                }
+                "response.output_item.added" => {
+                    let i = value["output_index"]
+                        .as_u64()
+                        .context("missing Responses output_index")?
+                        as usize;
+                    let item = &value["item"];
+                    match item["type"].as_str().unwrap_or("") {
+                        "message" => {}
+                        "function_call" => {
+                            let key = self.tool_key(i);
+                            self.tool_delta(
+                                key,
+                                item["call_id"].as_str(),
+                                item["name"].as_str(),
+                                item["arguments"].as_str().unwrap_or(""),
+                                emit,
+                            )?;
+                        }
+                        "reasoning" => {
+                            // No delta to derive from an `added` item: legacy's
+                            // `getEventThinkingDelta` does not read `item` (the
+                            // summary deltas arrive as their own events), so this
+                            // frame opens nothing and must not fail.
+                        }
+                        other => bail!("unsupported Responses stream output item: {other}"),
+                    }
+                }
+                "response.function_call_arguments.delta" => {
+                    let i = value["output_index"]
+                        .as_u64()
+                        .context("missing Responses output_index")?
+                        as usize;
+                    let key = self.tool_key(i);
+                    self.tool_delta(
+                        key,
+                        None,
+                        None,
+                        value["delta"]
+                            .as_str()
+                            .context("missing function arguments delta")?,
+                        emit,
+                    )?;
+                }
+                "response.reasoning_summary_text.delta" => {
+                    // The delta itself was folded into the thinking/text blocks
+                    // above, exactly like legacy's pre-branch extraction. The
+                    // type is kept here so the event is documented as known.
+                }
+                "response.reasoning_summary_text.done" => {
+                    // Legacy reads neither this event's top-level `text` nor a
+                    // part, so it contributes nothing (probed).
+                }
+                "response.completed" | "response.failed" | "response.incomplete" => {
+                    let response = &value["response"];
+                    if let Some(usage) = response.get("usage") {
+                        self.turn.usage = Some(usage.clone());
+                        emit(RichEvent::Usage(usage.clone()));
+                    }
+                    let status = value["type"].as_str().unwrap_or("");
+                    // Legacy reports its own `stopReason` flag — true only once
+                    // function-call *arguments* arrived
+                    // (`openaiResponsesCompat.ts:360`, set at `:500-511`) — and
+                    // never the event type or `response.status` (`:570-579`).
+                    // Rust additionally accepts arguments on the `added`/`done`
+                    // frames that legacy's event-type gate ignores, so the flag
+                    // is derived from accumulated argument text rather than from
+                    // one arm.
+                    let saw_call = self.tool_parts.values().any(|part| !part.args.is_empty());
+                    let stop = responses_stop_reason(saw_call);
+                    self.turn.stop_reason = Some(stop.into());
+                    emit(RichEvent::StopReason(stop.into()));
+                    if status == "response.completed"
+                        && response.get("status").is_some_and(|s| s != "completed")
+                    {
+                        bail!("Responses completed event has non-completed status");
+                    }
+                    if status == "response.failed" {
+                        // Legacy throws (`openaiResponsesCompat.ts`:
+                        // `response.failed received from Responses API`) so
+                        // the failure reaches `claude.ts`'s non-streaming
+                        // fallback; a silent `Failed` status here would end
+                        // the turn as terminal instead of recoverable.
+                        bail!(
+                            "Responses failed: {}",
+                            response
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("provider failed")
+                        );
+                    }
+                    if status == "response.incomplete" {
+                        self.turn.status = TurnStatus::Incomplete(
+                            response
+                                .pointer("/incomplete_details/reason")
+                                .and_then(Value::as_str)
+                                .unwrap_or("provider incomplete")
+                                .into(),
+                        );
+                    }
+                    self.finished = true;
+                }
+                // Legacy ignores every event type its `includes(...)` checks
+                // do not recognise, so a reasoning event with no delta to keep
+                // (e.g. `response.reasoning_summary_text.done`, whose text sits
+                // in a field legacy never reads) is not an error.
+                other if other.contains("reasoning") => {}
+                other => bail!("unsupported Responses SSE event: {other}"),
+            },
+        }
+        Ok(())
+    }
+    /// The tool-use ids already emitted at `content_block_stop`.
+    ///
+    /// [`super::api::ApiClient::try_stream_rich`] consults this before emitting
+    /// the completed turn's calls, so each call reaches [`RichEvent::ToolUse`]
+    /// once: early when the block stopped, or at turn completion on adapters
+    /// that have no per-block stop event.
+    pub fn streamed_tool_ids(&self) -> &std::collections::BTreeSet<String> {
+        &self.streamed_tool_ids
+    }
+
+    /// Build the [`ToolCall`] for a tool block whose `content_block_stop`
+    /// arrived.
+    ///
+    /// Uses the same input parsing and [`normalize_provider_tool_input`] pre-pass
+    /// as [`Self::finish`], so the early event carries the exact call the
+    /// completed turn will carry. The block itself stays in `tool_parts`: the
+    /// turn still needs it for content and ordering.
+    fn completed_tool_call(&self, index: usize) -> Result<ToolCall> {
+        let part = self
+            .tool_parts
+            .get(&index)
+            .context("Content block not found")?;
+        let args: Value = match serde_json::from_str(if part.args.is_empty() {
+            "{}"
+        } else {
+            &part.args
+        }) {
+            Ok(parsed) => parsed,
+            Err(_) => Value::Object(serde_json::Map::new()),
+        };
+        if part.id.is_empty()
+            || part.name.is_empty()
+            || !args.is_object()
+            || self.streamed_tool_ids.contains(&part.id)
+            || self.turn.tool_calls.iter().any(|call| call.id == part.id)
+        {
+            bail!("invalid or duplicate streamed provider tool call");
+        }
+        Ok(ToolCall {
+            id: part.id.clone(),
+            input: normalize_provider_tool_input(&part.name, &args),
+            name: part.name.clone(),
+        })
+    }
+
+    pub fn finish(mut self) -> Result<ProviderTurn> {
+        if !self.finished {
+            bail!("incomplete provider stream: missing completion marker");
+        }
+        let mut blocks = std::collections::BTreeMap::new();
+        for (index, text) in self.text_parts {
+            blocks.insert(index, ContentBlock::Text(text));
+        }
+        for (index, text) in self.reasoning_parts {
+            if blocks
+                .insert(index, ContentBlock::Reasoning(text))
+                .is_some()
+            {
+                bail!("stream content index collision");
+            }
+        }
+        // Keyed by the provider's block index like text and calls, so a
+        // thinking block keeps its original position ahead of the `tool_use`
+        // it led to.
+        for (index, part) in self.thinking_parts {
+            let block = ContentBlock::Thinking {
+                thinking: part.thinking,
+                signature: part.signature,
+            };
+            if blocks.insert(index, block).is_some() {
+                bail!("stream content index collision");
+            }
+        }
+        for (index, data) in self.redacted_parts {
+            if blocks
+                .insert(index, ContentBlock::RedactedThinking { data })
+                .is_some()
+            {
+                bail!("stream content index collision");
+            }
+        }
+        for (index, part) in self.tool_parts {
+            // Legacy's fallback, not an invention: `normalizeContentFromAPI`
+            // does `normalizedInput = parsed ?? {}` when the streamed tool
+            // input fails to parse, and its own comment says "We fall back to
+            // {} which means downstream validation sees empty input"
+            // (`src/utils/messages.ts:2676-2697`). This is the case an
+            // output-token cut mid-call produces — truncated JSON — and the
+            // turn loop's recovery depends on the call surviving to be
+            // reported. A non-object that DID parse still fails the check
+            // below, as before.
+            let args: Value = match serde_json::from_str(if part.args.is_empty() {
+                "{}"
+            } else {
+                &part.args
+            }) {
+                Ok(parsed) => parsed,
+                Err(_) => Value::Object(serde_json::Map::new()),
+            };
+            if part.id.is_empty()
+                || part.name.is_empty()
+                || !args.is_object()
+                || self.turn.tool_calls.iter().any(|call| call.id == part.id)
+            {
+                bail!("invalid or duplicate streamed provider tool call");
+            }
+            let call = ToolCall {
+                id: part.id,
+                input: normalize_provider_tool_input(&part.name, &args),
+                name: part.name,
+            };
+            self.turn.tool_calls.push(call.clone());
+            if blocks.insert(index, ContentBlock::ToolUse(call)).is_some() {
+                bail!("stream content index collision");
+            }
+        }
+        self.turn.content.extend(blocks.into_values());
+        if self.turn.content.is_empty() && self.turn.status == TurnStatus::Completed {
+            // Every compat adapter in legacy synthesizes one empty text
+            // block when a turn produces no content at all
+            // (`openaiCompat.ts`, `geminiCompat.ts`,
+            // `openaiResponsesCompat.ts`: `if (!emittedAnyContent)` yields
+            // an empty `text` start/stop, so `claude.ts` never sees an
+            // empty message list). A provider that answers `stop` with no
+            // output is a legal empty turn, not a truncated stream — the
+            // truncation case is already rejected above by `!finished`.
+            self.turn.content.push(ContentBlock::Text(String::new()));
+        }
+        Ok(self.turn)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::ToolResult;
+
+    #[test]
+    fn adapters_carry_the_provider_message_id() {
+        let response = serde_json::json!({
+            "id": "msg_group_1",
+            "content": [],
+            "stop_reason": "end_turn"
+        });
+        let turn = Anthropic.turn(&response).expect("minimal Anthropic turn");
+        assert_eq!(turn.message_id.as_deref(), Some("msg_group_1"));
+
+        let gemini = serde_json::json!({
+            "responseId": "gemini_group_1",
+            "candidates": [{"content": {"parts": [{"text": "x"}]}, "finishReason": "STOP"}]
+        });
+        let turn = Gemini.turn(&gemini).expect("minimal Gemini turn");
+        assert_eq!(turn.message_id.as_deref(), Some("gemini_group_1"));
+    }
+
+    #[test]
+    fn js_json_compat_tool_text_matches_stringify() {
+        let result = ToolResult::blocks(
+            "t1",
+            "summary",
+            vec![json!({
+                "type": "text",
+                "n": 18_446_744_073_709_551_615u64,
+                "z": -0.0,
+                "u": "a\u{2028}b",
+            })],
+        );
+        let text = compat_tool_result_text(&result);
+        assert_eq!(
+            text,
+            "[{\"type\":\"text\",\"n\":18446744073709552000,\"z\":0,\"u\":\"a\u{2028}b\"}]"
+        );
+        assert!(!text.contains("\\u2028"), "U+2028 must stay raw: {text}");
+    }
+
+    #[test]
+    fn js_json_tool_arguments_match_stringify() {
+        assert_eq!(tool_arguments_text(&json!({"n": 1.0})), "{\"n\":1}");
+        assert_eq!(
+            tool_arguments_text(&json!({"n": 18_446_744_073_709_551_615u64})),
+            "{\"n\":18446744073709552000}"
+        );
+        assert_eq!(tool_arguments_text(&json!({"z": -0.0})), "{\"z\":0}");
+        assert_eq!(
+            tool_arguments_text(&json!({"u": "a\u{2028}b"})),
+            "{\"u\":\"a\u{2028}b\"}"
+        );
+        // `input ?? {}` for a missing input, and a string input passed through
+        // unquoted (`openaiCompat.ts:233`).
+        assert_eq!(tool_arguments_text(&Value::Null), "{}");
+        assert_eq!(
+            tool_arguments_text(&json!("{\"raw\":true}")),
+            "{\"raw\":true}"
+        );
+    }
+
+    #[test]
+    fn js_json_reference_text_keeps_legacy_field_order() {
+        assert_eq!(
+            reference_json_text(&["Read".to_owned(), "Bash".to_owned()]).unwrap(),
+            "[{\"type\":\"tool_reference\",\"tool_name\":\"Read\"},\
+             {\"type\":\"tool_reference\",\"tool_name\":\"Bash\"}]"
+        );
+    }
+
+    #[test]
+    fn effort_wire_chat_uses_legacy_thinking_fields() {
+        for effort in ["none", "low", "medium", "high", "max"] {
+            let options = RichOptions {
+                reasoning_effort: Some(effort.into()),
+                ..Default::default()
+            };
+            let body = CHAT
+                .rich_body(
+                    "fake-model",
+                    32_000,
+                    &[RichMessage::user("hi")],
+                    &options,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(body["enable_thinking"], effort != "none");
+            assert!(body.get("reasoning_effort").is_none());
+            assert!(body.get("thinking_budget").is_none());
+        }
+        for (mode, effort, expected) in [
+            ("disabled", "high", false),
+            ("enabled", "none", true),
+            ("adaptive", "none", true),
+        ] {
+            let options = RichOptions {
+                reasoning_effort: Some(effort.into()),
+                thinking_mode: Some(mode.into()),
+                ..Default::default()
+            };
+            let body = CHAT
+                .rich_body(
+                    "fake-model",
+                    32_000,
+                    &[RichMessage::user("hi")],
+                    &options,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(body["enable_thinking"], expected);
+            assert!(body.get("reasoning_effort").is_none());
+            assert!(body.get("thinking_budget").is_none());
+        }
+    }
+
+    #[test]
+    fn effort_wire_responses_none_max_and_summary_match_legacy() {
+        for effort in ["none", "low", "medium", "high", "max"] {
+            let body = RESPONSES
+                .rich_body(
+                    "fake-model",
+                    32_000,
+                    &[RichMessage::user("hi")],
+                    &RichOptions {
+                        reasoning_effort: Some(effort.into()),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            if effort == "none" {
+                assert!(body.get("reasoning").is_none());
+            } else {
+                assert_eq!(
+                    body["reasoning"],
+                    json!({"effort":if effort == "max" { "high" } else { effort },"summary":"auto"})
+                );
+            }
+        }
+        for mode in ["disabled", "adaptive", "enabled"] {
+            let body = RESPONSES
+                .rich_body(
+                    "fake-model",
+                    32_000,
+                    &[RichMessage::user("hi")],
+                    &RichOptions {
+                        thinking_mode: Some(mode.into()),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            if mode == "disabled" {
+                assert!(body.get("reasoning").is_none());
+            } else {
+                assert_eq!(
+                    body["reasoning"],
+                    json!({"effort":"medium","summary":"auto"})
+                );
+            }
+        }
+        let default_body = RESPONSES
+            .rich_body(
+                "fake-model",
+                32_000,
+                &[RichMessage::user("hi")],
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert!(default_body.get("reasoning").is_none());
+        let disabled = RESPONSES
+            .rich_body(
+                "fake-model",
+                32_000,
+                &[RichMessage::user("hi")],
+                &RichOptions {
+                    reasoning_effort: Some("high".into()),
+                    thinking_mode: Some("disabled".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert!(disabled.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn effort_wire_anthropic_cloud_adapters_match_model_capabilities() {
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+        ] {
+            let provider = adapter_for(kind);
+            for (model, requested, output, thinking) in [
+                (
+                    "claude-opus-4-6",
+                    "max",
+                    Some("max"),
+                    json!({"type":"adaptive"}),
+                ),
+                (
+                    "claude-sonnet-4-6",
+                    "max",
+                    Some("high"),
+                    json!({"type":"adaptive"}),
+                ),
+                (
+                    "claude-sonnet-4-5",
+                    "low",
+                    None,
+                    json!({"type":"enabled","budget_tokens":31_999}),
+                ),
+                (
+                    "claude-opus-4-1",
+                    "medium",
+                    None,
+                    json!({"type":"enabled","budget_tokens":31_999}),
+                ),
+            ] {
+                let body = provider
+                    .rich_body(
+                        model,
+                        32_000,
+                        &[RichMessage::user("hi")],
+                        &RichOptions {
+                            reasoning_effort: Some(requested.into()),
+                            ..Default::default()
+                        },
+                        true,
+                    )
+                    .unwrap();
+                assert_eq!(body["thinking"], thinking, "{kind:?} {model}");
+                assert_eq!(
+                    body.pointer("/output_config/effort")
+                        .and_then(Value::as_str),
+                    output
+                );
+                if kind == ProviderKind::Bedrock {
+                    assert!(body.get("model").is_none());
+                    assert!(body.get("stream").is_none());
+                    if output.is_some() {
+                        assert_eq!(body["anthropic_beta"], json!([EFFORT_BETA]));
+                    }
+                } else if kind == ProviderKind::Vertex {
+                    assert!(body.get("model").is_none());
+                    assert_eq!(body["stream"], true);
+                }
+            }
+            let none = provider
+                .rich_body(
+                    "claude-opus-4-6",
+                    32_000,
+                    &[RichMessage::user("hi")],
+                    &RichOptions {
+                        reasoning_effort: Some("none".into()),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(none["output_config"]["effort"], "none");
+            assert!(none.get("thinking").is_none());
+            for model in ["claude-haiku-4-5", "future-model"] {
+                let body = provider
+                    .rich_body(
+                        model,
+                        32_000,
+                        &[RichMessage::user("hi")],
+                        &RichOptions {
+                            reasoning_effort: Some("high".into()),
+                            ..Default::default()
+                        },
+                        false,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    body.get("thinking").is_some(),
+                    kind == ProviderKind::Anthropic
+                );
+                assert_eq!(
+                    body.get("output_config").is_some(),
+                    kind == ProviderKind::Anthropic && model == "future-model"
+                );
+            }
+        }
+        let large = ANTHROPIC
+            .rich_body(
+                "claude-sonnet-4-5",
+                100_000,
+                &[RichMessage::user("hi")],
+                &RichOptions {
+                    reasoning_effort: Some("high".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(large["thinking"]["budget_tokens"], 63_999);
+    }
+
+    #[test]
+    fn prompt_cache_markers_follow_legacy_breakpoints() {
+        let body = ANTHROPIC
+            .rich_body(
+                "claude-sonnet-4-5",
+                8_000,
+                &[
+                    RichMessage {
+                        is_meta: None,
+                        role: "system".into(),
+                        content: vec![ContentBlock::Text("sys".into())],
+                    },
+                    RichMessage::user("hi"),
+                ],
+                &RichOptions {
+                    tools: vec![
+                        ToolDefinition::new("Read", "read", json!({"type":"object"})),
+                        ToolDefinition::new("Grep", "grep", json!({"type":"object"})),
+                    ],
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        // `src/services/api/claude.ts:609` — the system prompt travels as a
+        // block array whose block carries the marker. The FIRST block is the
+        // attribution header (`:1364-1371`), cache-unmarked; the caller's
+        // system text is the next block.
+        assert!(
+            body["system"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("x-anthropic-billing-header")
+        );
+        assert_eq!(body["system"][0].get("cache_control"), None);
+        let user_system = body["system"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|block| block["text"] == "sys")
+            .expect("the caller's system block survives the header");
+        assert_eq!(user_system["type"], "text");
+        assert_eq!(user_system["cache_control"], json!({"type":"ephemeral"}));
+        // FIXED 2026-10-24 (audit gap #15). NO tool carries the marker. This
+        // assertion used to be `body["tools"][1]["cache_control"] ==
+        // json!({"type":"ephemeral"})`, citing `claude.ts:1394` — a comment the
+        // code contradicts: `toolToAPISchema`'s one caller (`:1243-1252`) passes
+        // `deferLoading` but never `cacheControl`, `schema.cache_control`
+        // (`src/utils/api.ts:229`) has no call site anywhere in `src/`, and
+        // `allTools` is sent verbatim at `:1717`. See the long comment at the
+        // cache block in `anthropic_rich_body_with` for the full trace.
+        for tool in body["tools"].as_array().expect("tools array") {
+            assert!(
+                tool.get("cache_control").is_none(),
+                "legacy never marks a tool schema: {tool}"
+            );
+        }
+        // `src/services/api/claude.ts:3216` — exactly one message-level marker,
+        // on the last block of the final message.
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({"type":"ephemeral"})
+        );
+        let markers = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| {
+                message["content"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|block| block.get("cache_control").is_some())
+                    .count()
+            })
+            .sum::<usize>();
+        assert_eq!(markers, 1);
+    }
+
+    /// `buildSystemPromptBlocks` (`src/services/api/claude.ts:3351-3375`):
+    /// `splitSysPromptPrefix(...).map(block => ({type:'text', text,
+    /// ...(enablePromptCaching && block.cacheScope !== null && {cache_control})}))`.
+    ///
+    /// The pre-port body joined every system message with `'\n'` into ONE
+    /// marked block. This asserts the split bytes: each system message is one
+    /// element of legacy's `SystemPrompt` array, the rest joins with `'\n\n'`,
+    /// the attribution header and CLI prefix become their own blocks, and a
+    /// null-scope block carries no marker even with caching on.
+    #[test]
+    fn system_prompt_blocks_follow_split_sys_prompt_prefix_at_the_wire() {
+        const HEADER: &str =
+            "x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli; cch=abc123;";
+        const PREFIX: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+        let system = |text: &str| RichMessage {
+            role: "system".into(),
+            content: vec![ContentBlock::Text(text.into())],
+            is_meta: None,
+        };
+        let messages = vec![
+            system(HEADER),
+            system(PREFIX),
+            system("section a"),
+            system("section b"),
+            RichMessage::user("hi"),
+        ];
+        let body = anthropic_rich_body_with(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-5",
+            8_000,
+            &messages,
+            &RichOptions::default(),
+            false,
+            &PromptCacheGates::from_lookup(|_| None),
+            PromptCacheGates::NO_QUERY_SOURCE,
+        )
+        .unwrap();
+        assert_eq!(
+            body["system"],
+            json!([
+                {"type":"text","text":HEADER},
+                {"type":"text","text":PREFIX,"cache_control":{"type":"ephemeral"}},
+                {"type":"text","text":"section a\n\nsection b","cache_control":{"type":"ephemeral"}},
+            ])
+        );
+    }
+
+    /// The global-cache arm: first-party Anthropic with the boundary present.
+    /// The static prefix takes `scope: 'global'`; the header, CLI prefix and
+    /// dynamic tail take NO marker (`cacheScope: null`), exactly
+    /// `getCacheControl` (`src/services/api/claude.ts:364-380`) plus the
+    /// `cacheScope !== null` guard.
+    #[test]
+    fn global_cache_scope_splits_static_and_dynamic_system_blocks() {
+        const BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
+        const HEADER: &str =
+            "x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli; cch=abc123;";
+        const PREFIX: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+        let system = |text: &str| RichMessage {
+            role: "system".into(),
+            content: vec![ContentBlock::Text(text.into())],
+            is_meta: None,
+        };
+        let messages = vec![
+            system(HEADER),
+            system(PREFIX),
+            system("static a"),
+            system(BOUNDARY),
+            system("dynamic c"),
+            RichMessage::user("hi"),
+        ];
+        let body = anthropic_rich_body_with(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-5",
+            8_000,
+            &messages,
+            &RichOptions::default(),
+            false,
+            &PromptCacheGates::from_lookup(|_| None),
+            PromptCacheGates::NO_QUERY_SOURCE,
+        )
+        .unwrap();
+        assert_eq!(
+            body["system"],
+            json!([
+                {"type":"text","text":HEADER},
+                {"type":"text","text":PREFIX},
+                {"type":"text","text":"static a","cache_control":{"type":"ephemeral","scope":"global"}},
+                {"type":"text","text":"dynamic c"},
+            ])
+        );
+
+        // `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS` turns
+        // `shouldUseGlobalCacheScope()` off (`src/utils/betas.ts:227-232`), so
+        // the default org arm runs instead.
+        let disabled = PromptCacheGates::from_lookup(|name| {
+            (name == "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS").then(|| "1".to_owned())
+        });
+        let org = anthropic_rich_body_with(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-5",
+            8_000,
+            &messages,
+            &RichOptions::default(),
+            false,
+            &disabled,
+            PromptCacheGates::NO_QUERY_SOURCE,
+        )
+        .unwrap();
+        // With global caching off the boundary is NOT special in
+        // `splitSysPromptPrefix`; the adapter also strips the marker before
+        // joining, because it is cache metadata and never model-facing text
+        // (`prompts.ts:114-115`). So the rest block is the plain join.
+        assert_eq!(
+            org["system"],
+            json!([
+                {"type":"text","text":HEADER},
+                {"type":"text","text":PREFIX,"cache_control":{"type":"ephemeral"}},
+                {"type":"text","text":"static a\n\ndynamic c",
+                 "cache_control":{"type":"ephemeral"}},
+            ])
+        );
+    }
+
+    /// `needsToolBasedCacheMarker` (`src/services/api/claude.ts:1213-1220`):
+    /// an advertised, non-deferred MCP tool switches the system prompt to the
+    /// tool-based cache shape (boundary skipped, every block org-scoped). A
+    /// DEFERRED MCP tool does not — it will not render in the request.
+    #[test]
+    fn mcp_tools_select_the_tool_based_cache_shape() {
+        const BOUNDARY: &str = "__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__";
+        let system = |text: &str| RichMessage {
+            role: "system".into(),
+            content: vec![ContentBlock::Text(text.into())],
+            is_meta: None,
+        };
+        let messages = vec![
+            system("a"),
+            system(BOUNDARY),
+            system("b"),
+            RichMessage::user("hi"),
+        ];
+        let body_for = |defer_loading: bool| {
+            let options = RichOptions {
+                tools: vec![crate::tools::ToolDefinition {
+                    defer_loading,
+                    ..crate::tools::ToolDefinition::new(
+                        "mcp__server__read",
+                        "read",
+                        json!({"type":"object"}),
+                    )
+                }],
+                ..RichOptions::default()
+            };
+            anthropic_rich_body_with(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-5",
+                8_000,
+                &messages,
+                &options,
+                false,
+                &PromptCacheGates::from_lookup(|_| None),
+                PromptCacheGates::NO_QUERY_SOURCE,
+            )
+            .unwrap()
+        };
+
+        let rendered = body_for(false);
+        // Block 0 is the attribution header every request carries
+        // (`claude.ts:1364-1371`); it is cache-unmarked and precedes the split.
+        let rendered_system = rendered["system"].as_array().unwrap();
+        assert!(
+            rendered_system[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("x-anthropic-billing-header")
+        );
+        assert_eq!(rendered_system[0].get("cache_control"), None);
+        assert_eq!(
+            &rendered_system[1..],
+            &[json!({"type":"text","text":"a\n\nb","cache_control":{"type":"ephemeral"}})],
+            "a rendered MCP tool must skip the global split"
+        );
+        assert!(
+            rendered["tools"][0].get("defer_loading").is_none(),
+            "sanity: the tool is advertised, not deferred"
+        );
+
+        let deferred = body_for(true);
+        let deferred_system = deferred["system"].as_array().unwrap();
+        assert!(
+            deferred_system[0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("x-anthropic-billing-header")
+        );
+        assert_eq!(
+            &deferred_system[1..],
+            &[
+                json!({"type":"text","text":"a","cache_control":{"type":"ephemeral","scope":"global"}}),
+                json!({"type":"text","text":"b"}),
+            ],
+            "a deferred MCP tool does not render, so the global split stays"
+        );
+        assert_eq!(deferred["tools"][0]["defer_loading"], json!(true));
+    }
+
+    /// The request path sends NO cache-editing field today, which is what
+    /// makes the ported transform in `compact.rs` a specification rather than a
+    /// live feature.
+    ///
+    /// `feature('CACHED_MICROCOMPACT')` measures FALSE in this restore
+    /// (`.tmp-vim-probe/feature-all-gates.json`: 0 of 87 `feature()` literals
+    /// are truthy), so legacy's baseline never sets `useCachedMC` and
+    /// `addCacheBreakpoints` returns before either edit pass
+    /// (`claude.ts:3246`). Wiring the ported pass in here without also
+    /// supplying the state machine would emit `cache_edits` blocks and
+    /// `cache_reference` markers on requests where legacy emits neither.
+    ///
+    /// This test pins the CURRENT shape so that future wiring is a visible,
+    /// deliberate change rather than an accident: if someone enables the
+    /// transform, this assertion must be updated in the same commit that
+    /// supplies the gate.
+    #[test]
+    fn request_path_emits_no_cache_editing_fields() {
+        let body = ANTHROPIC
+            .rich_body(
+                "claude-sonnet-4-5",
+                8_000,
+                &[
+                    RichMessage::user("prompt"),
+                    RichMessage {
+                        is_meta: None,
+                        role: "assistant".into(),
+                        content: vec![ContentBlock::ToolUse(crate::tools::ToolCall {
+                            id: "t1".into(),
+                            name: "Read".into(),
+                            input: json!({"file_path": "a.txt"}),
+                        })],
+                    },
+                    RichMessage::tool_results([crate::tools::ToolResult::success("t1", "AAA")]),
+                    RichMessage::user("next"),
+                ],
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        let serialized = serde_json::to_string(&body).unwrap();
+        assert!(
+            !serialized.contains("cache_edits"),
+            "no cache_edits block may be sent: {serialized}"
+        );
+        assert!(
+            !serialized.contains("cache_reference"),
+            "no cache_reference marker may be sent: {serialized}"
+        );
+        assert!(
+            !serialized.contains("cache_deleted_input_tokens"),
+            "no cache-deletion accounting is emitted"
+        );
+    }
+
+    #[test]
+    fn prompt_cache_gates_follow_legacy_env_switches() {
+        let plain = PromptCacheGates::from_lookup(|_| None);
+        assert!(plain.enabled("claude-sonnet-4-5"));
+
+        let global = PromptCacheGates::from_lookup(|name| {
+            (name == "DISABLE_PROMPT_CACHING").then(|| "1".to_owned())
+        });
+        assert!(!global.enabled("claude-sonnet-4-5"));
+
+        let sonnet = PromptCacheGates::from_lookup(|name| match name {
+            "DISABLE_PROMPT_CACHING_SONNET" => Some("true".to_owned()),
+            "ANTHROPIC_DEFAULT_SONNET_MODEL" => Some("claude-sonnet-4-5".to_owned()),
+            _ => None,
+        });
+        assert!(!sonnet.enabled("claude-sonnet-4-5"));
+        assert!(sonnet.enabled("claude-opus-4-6"));
+    }
+
+    #[test]
+    fn prompt_cache_long_ttl_requires_the_bedrock_opt_in() {
+        let plain = PromptCacheGates::from_lookup(|_| None);
+        assert_eq!(
+            plain.marker(ProviderKind::Bedrock, PromptCacheGates::NO_QUERY_SOURCE),
+            json!({"type":"ephemeral"})
+        );
+        let opted_in = PromptCacheGates::from_lookup(|name| {
+            (name == "ENABLE_PROMPT_CACHING_1H_BEDROCK").then(|| "1".to_owned())
+        });
+        assert_eq!(
+            opted_in.marker(ProviderKind::Bedrock, PromptCacheGates::NO_QUERY_SOURCE),
+            json!({"type":"ephemeral","ttl":"1h"})
+        );
+        // The opt-in is Bedrock's alone (`src/services/api/claude.ts:399-407`).
+        assert_eq!(
+            opted_in.marker(ProviderKind::Anthropic, PromptCacheGates::NO_QUERY_SOURCE),
+            json!({"type":"ephemeral"})
+        );
+    }
+    /// Both production marker sites now read the request's own `querySource`,
+    /// exactly as legacy does: `buildSystemPromptBlocks({ querySource })`
+    /// (`src/services/api/claude.ts:3351-3374`, marker at `:3368-3371`) for the
+    /// system blocks, and `addCacheBreakpoints(..., querySource)`
+    /// (`:3201-3240` -> `:609`/`:654`) for the single message-level marker.
+    /// Both breakpoints of ONE body must agree, because legacy hands the same
+    /// `options.querySource` to both. Before this threading both call sites
+    /// passed [`PromptCacheGates::NO_QUERY_SOURCE`], so no first-party request
+    /// could ever carry `ttl: '1h'`.
+    #[test]
+    fn prompt_cache_1h_ttl_reaches_both_wire_markers_from_the_request_source() {
+        const HEADER: &str =
+            "x-anthropic-billing-header: cc_version=2.1.0; cc_entrypoint=cli; cch=abc123;";
+        let system = |text: &str| RichMessage {
+            role: "system".into(),
+            content: vec![ContentBlock::Text(text.into())],
+            is_meta: None,
+        };
+        let messages = vec![
+            system(HEADER),
+            system("You are Claude Code, Anthropic's official CLI for Claude."),
+            system("section"),
+            RichMessage::user("hi"),
+        ];
+        let eligible = || PromptCacheGates {
+            long_ttl_ant: true,
+            long_ttl_allowlist: vec!["repl_main_thread*".to_owned(), "sdk".to_owned()],
+            ..PromptCacheGates::from_lookup(|_| None)
+        };
+        let body_for = |query_source: Option<&str>| {
+            anthropic_rich_body_with(
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-5",
+                8_000,
+                &messages,
+                &RichOptions::default(),
+                false,
+                &eligible(),
+                query_source,
+            )
+            .unwrap()
+        };
+        // Every marked breakpoint of one body: the system blocks first, then
+        // the single message-level marker on the last block of the final
+        // message (`:3216`).
+        let markers_of = |body: &Value| {
+            let mut found = body["system"]
+                .as_array()
+                .expect("system is a block array")
+                .iter()
+                .filter_map(|block| block.get("cache_control").cloned())
+                .collect::<Vec<Value>>();
+            let last = body["messages"]
+                .as_array()
+                .expect("messages is an array")
+                .last()
+                .expect("a final message");
+            let last_block = last["content"]
+                .as_array()
+                .expect("a cache-marked final message travels as blocks")
+                .last()
+                .expect("a final block");
+            found.push(
+                last_block
+                    .get("cache_control")
+                    .cloned()
+                    .unwrap_or_else(|| panic!("the message-level marker is missing: {last}")),
+            );
+            found
+        };
+
+        // Main thread (`repl_main_thread*` prefix) and SDK: the 1h TTL at
+        // EVERY breakpoint.
+        for source in ["repl_main_thread", "sdk"] {
+            let markers = markers_of(&body_for(Some(source)));
+            assert!(
+                markers.len() >= 2,
+                "{source}: the system block and the message block are both marked: {markers:?}"
+            );
+            for marker in &markers {
+                assert_eq!(
+                    marker,
+                    &json!({"type":"ephemeral","ttl":"1h"}),
+                    "an allowlisted `{source}` takes the 1h TTL at every breakpoint"
+                );
+            }
+        }
+
+        // A subagent (`agent:*`) and a summariser (`session_memory`) are not in
+        // this allowlist: the same eligible user still gets 5m everywhere.
+        for source in ["agent:custom", "session_memory"] {
+            let markers = markers_of(&body_for(Some(source)));
+            assert!(!markers.is_empty());
+            for marker in &markers {
+                assert_eq!(
+                    marker,
+                    &json!({"type":"ephemeral"}),
+                    "`{source}` is not allowlisted, so every breakpoint stays 5m"
+                );
+            }
+        }
+
+        // The source-less seam is 5m as well: `querySource !== undefined`
+        // (`:433`), so no source can never match the allowlist.
+        let markers = markers_of(&body_for(PromptCacheGates::NO_QUERY_SOURCE));
+        assert!(!markers.is_empty());
+        for marker in &markers {
+            assert_eq!(
+                marker,
+                &json!({"type":"ephemeral"}),
+                "a request with no query source keeps the 5m marker"
+            );
+        }
+    }
+
+    /// The adapter seam: [`ProviderAdapter::rich_body`] is the source-less
+    /// path (legacy's `querySource === undefined`, `:433`) and
+    /// [`ProviderAdapter::rich_body_with_source`] carries the request's source
+    /// through to the body. Offline the GrowthBook allowlist resolves to
+    /// legacy's `?? []` (`:425-430`), so even a main-thread source cannot earn
+    /// the 1h TTL from `from_env` — this pins that the delegation reaches the
+    /// same wire markers and that the port never invents a `ttl` the env gates
+    /// did not grant.
+    #[test]
+    fn adapter_rich_body_and_source_aware_builder_agree_without_a_growthbook_flag() {
+        let messages = [RichMessage::user("hi")];
+        let marker_of = |body: &Value| body["messages"][0]["content"][0]["cache_control"].clone();
+        let untagged = ANTHROPIC
+            .rich_body(
+                "claude-sonnet-4-5",
+                8_000,
+                &messages,
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        let tagged = ANTHROPIC
+            .rich_body_with_source(
+                "claude-sonnet-4-5",
+                8_000,
+                &messages,
+                &RichOptions::default(),
+                false,
+                Some("repl_main_thread"),
+            )
+            .unwrap();
+        assert_eq!(
+            marker_of(&untagged),
+            marker_of(&tagged),
+            "`rich_body` must delegate to `rich_body_with_source` with no source"
+        );
+        for body in [&untagged, &tagged] {
+            assert!(
+                !serde_json::to_string(body).unwrap().contains("\"ttl\""),
+                "an unreadable `tengu_prompt_cache_1h_config` allowlist keeps the 5m marker"
+            );
+        }
+    }
+
+    /// The first-party arm of `should1hCacheTTL`
+    /// (`src/services/api/claude.ts:409-439`): an eligible user AND a query
+    /// source matched by the `tengu_prompt_cache_1h_config` allowlist. Only
+    /// that pair emits `ttl: '1h'`; everything else is the plain 5m marker
+    /// (`getCacheControl`, `:364-380`, which omits `ttl` entirely).
+    #[test]
+    fn prompt_cache_1h_ttl_requires_an_eligible_user_and_an_allowlisted_source() {
+        let eligible = PromptCacheGates {
+            long_ttl_ant: true,
+            long_ttl_allowlist: vec!["repl_main_thread*".to_owned(), "sdk".to_owned()],
+            ..PromptCacheGates::from_lookup(|_| None)
+        };
+        // Trailing `*` is a prefix match (`:434-438`).
+        assert_eq!(
+            eligible.marker(ProviderKind::Anthropic, Some("repl_main_thread:agent")),
+            json!({"type":"ephemeral","ttl":"1h"}),
+            "an eligible ant user plus an allowlisted prefix takes the 1h TTL"
+        );
+        // Every other pattern is an exact match.
+        assert_eq!(
+            eligible.marker(ProviderKind::Anthropic, Some("sdk")),
+            json!({"type":"ephemeral","ttl":"1h"})
+        );
+        assert_eq!(
+            eligible.marker(ProviderKind::Anthropic, Some("sdk-ts")),
+            json!({"type":"ephemeral"}),
+            "a non-wildcard pattern does not prefix-match"
+        );
+        // Ineligible query sources keep the 5m default. `repl_main_thread*` is a
+        // prefix pattern, so `repl_main_thread_x` DOES match legacy's
+        // `querySource.startsWith(pattern.slice(0, -1))`
+        // (src/services/api/claude.ts:438-443); a source that matches nothing is
+        // what keeps the 5m default.
+        assert_eq!(
+            eligible.marker(ProviderKind::Anthropic, Some("repl_main_thread_x")),
+            json!({"type":"ephemeral","ttl":"1h"}),
+            "a trailing-star pattern is a prefix match, so this source matches"
+        );
+        assert_eq!(
+            eligible.marker(ProviderKind::Anthropic, Some("unlisted_source")),
+            json!({"type":"ephemeral"}),
+            "an unlisted query source keeps the 5m default"
+        );
+        assert_eq!(
+            eligible.marker(ProviderKind::Anthropic, None),
+            json!({"type":"ephemeral"}),
+            "`querySource !== undefined` (`:433`): no source never matches"
+        );
+        // An eligible allowlist with an INELIGIBLE user is still 5m.
+        let ineligible_user = PromptCacheGates {
+            long_ttl_allowlist: vec!["*".to_owned()],
+            ..PromptCacheGates::from_lookup(|_| None)
+        };
+        assert_eq!(
+            ineligible_user.marker(ProviderKind::Anthropic, Some("repl_main_thread")),
+            json!({"type":"ephemeral"}),
+            "the user latch gates the allowlist, not the other way round"
+        );
+    }
+
+    /// `isClaudeAISubscriber() && !currentLimits.isUsingOverage`
+    /// (`src/services/api/claude.ts:416`): the subscriber leg qualifies a
+    /// non-ant user, and an overage subscriber is disqualified again.
+    #[test]
+    fn prompt_cache_1h_ttl_subscriber_leg_excludes_overage() {
+        let subscriber = PromptCacheGates {
+            long_ttl_subscriber: true,
+            long_ttl_allowlist: vec!["*".to_owned()],
+            ..PromptCacheGates::from_lookup(|_| None)
+        };
+        assert_eq!(
+            subscriber.marker(ProviderKind::Anthropic, Some("repl_main_thread")),
+            json!({"type":"ephemeral","ttl":"1h"}),
+            "an all-sources allowlist matches every source for a subscriber under the limit"
+        );
+        let overage = PromptCacheGates {
+            long_ttl_subscriber: true,
+            long_ttl_overage: true,
+            long_ttl_allowlist: vec!["*".to_owned()],
+            ..PromptCacheGates::from_lookup(|_| None)
+        };
+        assert_eq!(
+            overage.marker(ProviderKind::Anthropic, Some("repl_main_thread")),
+            json!({"type":"ephemeral"}),
+            "`currentLimits.isUsingOverage` disqualifies the subscriber leg"
+        );
+    }
+
+    /// No GrowthBook client exists in this tree, so `tengu_prompt_cache_1h_config`
+    /// is never read: legacy's `getFeatureValue_CACHED_MAY_BE_STALE(..., {})`
+    /// yields `config.allowlist ?? []` (`:425-430`), and an empty allowlist
+    /// matches nothing. The port's documented default is therefore "no 1h TTL"
+    /// for first-party traffic, while the Bedrock env arm is unaffected because
+    /// legacy short-circuits it before any GrowthBook read (`:402-407`).
+    #[test]
+    fn prompt_cache_1h_ttl_is_off_when_the_allowlist_flag_is_absent() {
+        let ant = PromptCacheGates {
+            long_ttl_ant: true,
+            ..PromptCacheGates::from_lookup(|_| None)
+        };
+        assert!(
+            ant.long_ttl_allowlist.is_empty(),
+            "an unreadable flag resolves to legacy's `?? []`"
+        );
+        assert_eq!(
+            ant.marker(ProviderKind::Anthropic, Some("repl_main_thread")),
+            json!({"type":"ephemeral"}),
+            "an absent allowlist keeps even an eligible user at 5m"
+        );
+        let bedrock = PromptCacheGates::from_lookup(|name| {
+            (name == "ENABLE_PROMPT_CACHING_1H_BEDROCK").then(|| "1".to_owned())
+        });
+        assert_eq!(
+            bedrock.marker(ProviderKind::Bedrock, PromptCacheGates::NO_QUERY_SOURCE),
+            json!({"type":"ephemeral","ttl":"1h"}),
+            "the Bedrock arm never consults the GrowthBook flag"
+        );
+    }
+
+    /// The two bootstrap latches (`getPromptCache1hEligible` /
+    /// `getPromptCache1hAllowlist`, `:409-430`): the FIRST resolution wins and
+    /// every later call reuses it, even when the resolver would now answer
+    /// differently — that is what stops a mid-session overage flip or a
+    /// GrowthBook refresh from changing `cache_control.ttl` mid-conversation.
+    #[test]
+    fn prompt_cache_1h_latches_eligibility_and_allowlist_on_the_first_call() {
+        let latch = LongTtlLatch::default();
+        assert!(latch.user_eligible(|| true), "the first call resolves");
+        assert!(
+            latch.user_eligible(|| false),
+            "a repeat call reuses the latched `true`"
+        );
+        assert!(
+            latch.query_source_allowed("repl_main_thread", || vec!["repl_main_thread".to_owned()])
+        );
+        assert!(
+            !latch.query_source_allowed("sdk", || vec!["sdk".to_owned()]),
+            "the allowlist latch keeps the first (main-thread-only) config"
+        );
+
+        // The same latches reached through `marker`: repeat calls on one gate
+        // instance are byte-identical, so the server-side prefix stays warm.
+        let gates = PromptCacheGates {
+            long_ttl_ant: true,
+            long_ttl_allowlist: vec!["repl_main_thread*".to_owned()],
+            ..PromptCacheGates::from_lookup(|_| None)
+        };
+        for _ in 0..3 {
+            assert_eq!(
+                gates.marker(ProviderKind::Anthropic, Some("repl_main_thread")),
+                json!({"type":"ephemeral","ttl":"1h"})
+            );
+            assert_eq!(
+                gates.marker(ProviderKind::Anthropic, Some("sdk")),
+                json!({"type":"ephemeral"})
+            );
+        }
+    }
+
+    #[test]
+    fn effort_wire_bedrock_merges_effort_and_tool_search_betas() {
+        let body = BEDROCK
+            .rich_body(
+                "us.anthropic.claude-opus-4-6-v1:0",
+                32_000,
+                &[RichMessage::user("hi")],
+                &RichOptions {
+                    reasoning_effort: Some("max".into()),
+                    tools: vec![ToolDefinition::new(
+                        "ToolSearch",
+                        "search",
+                        json!({"type":"object"}),
+                    )],
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            body["anthropic_beta"],
+            json!([EFFORT_BETA, "tool-search-tool-2025-10-19"])
+        );
+        assert_eq!(body["output_config"]["effort"], "max");
+        assert_eq!(body["anthropic_version"], BEDROCK_ANTHROPIC_VERSION);
+        assert!(body.get("model").is_none());
+        let unset = BEDROCK
+            .rich_body(
+                "claude-opus-4-6",
+                32_000,
+                &[RichMessage::user("hi")],
+                &RichOptions {
+                    thinking_mode: Some("adaptive".into()),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(unset["anthropic_beta"], json!([EFFORT_BETA]));
+        assert!(unset.get("output_config").is_none());
+    }
+
+    /// `configureTaskBudgetParams` (`src/services/api/claude.ts:484-507`) is
+    /// reached through the shared Anthropic-shape body builder, so the
+    /// serialized bodies of all three adapters that use it are checked here:
+    /// Anthropic carries the key, Bedrock and Vertex (non-first-party) do not.
+    /// The beta header is asserted at the request layer in `api::tests`.
+    #[test]
+    fn task_budget_reaches_only_the_anthropic_serialized_body() {
+        let budget = super::super::TaskBudget {
+            total: 250_000,
+            remaining: Some(100_000),
+        };
+        let options = RichOptions {
+            task_budget: Some(budget),
+            ..Default::default()
+        };
+        let anthropic = ANTHROPIC
+            .rich_body(
+                "claude-sonnet-4-6",
+                32_000,
+                &[RichMessage::user("hi")],
+                &options,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            anthropic["output_config"]["task_budget"],
+            json!({"type":"tokens","total":250_000,"remaining":100_000})
+        );
+        for (name, body) in [
+            (
+                "bedrock",
+                BEDROCK
+                    .rich_body(
+                        "us.anthropic.claude-opus-4-6-v1:0",
+                        32_000,
+                        &[RichMessage::user("hi")],
+                        &options,
+                        false,
+                    )
+                    .unwrap(),
+            ),
+            (
+                "vertex",
+                VERTEX
+                    .rich_body(
+                        "claude-sonnet-4-6",
+                        32_000,
+                        &[RichMessage::user("hi")],
+                        &options,
+                        false,
+                    )
+                    .unwrap(),
+            ),
+        ] {
+            assert!(
+                body.get("output_config").is_none(),
+                "{name} must not carry output_config.task_budget: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn effort_wire_thinking_gates_match_source_env_precedence() {
+        let env = BTreeMap::from([
+            ("MAX_THINKING_TOKENS", "  +2048tail"),
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", "custom-pinned-model"),
+            (
+                "ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES",
+                "effort,max_effort,thinking,adaptive_thinking",
+            ),
+        ]);
+        let gates = ThinkingGates::from_lookup(|name| env.get(name).map(|v| v.to_string()));
+        assert_eq!(gates.max_thinking_tokens, Some(2048));
+        assert!(supports_effort(
+            "CUSTOM-PINNED-MODEL",
+            ProviderKind::Bedrock,
+            &gates
+        ));
+        assert_eq!(
+            applied_effort("custom-pinned-model", ProviderKind::Bedrock, "max", &gates),
+            "max"
+        );
+        let options = RichOptions {
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            thinking_parameters(
+                "claude-sonnet-4-5",
+                ProviderKind::Bedrock,
+                32_000,
+                thinking_intent(&options, &gates).unwrap(),
+                &gates
+            )
+            .unwrap(),
+            Some(json!({"type":"enabled","budget_tokens":2048}))
+        );
+        let explicit = RichOptions {
+            thinking_mode: Some("enabled".into()),
+            ..options.clone()
+        };
+        assert_eq!(
+            thinking_parameters(
+                "claude-sonnet-4-5",
+                ProviderKind::Bedrock,
+                32_000,
+                thinking_intent(&explicit, &gates).unwrap(),
+                &gates
+            )
+            .unwrap(),
+            Some(json!({"type":"enabled","budget_tokens":31_999}))
+        );
+        assert_eq!(
+            thinking_parameters(
+                "custom-pinned-model",
+                ProviderKind::Bedrock,
+                32_000,
+                thinking_intent(&options, &gates).unwrap(),
+                &gates
+            )
+            .unwrap(),
+            Some(json!({"type":"adaptive"}))
+        );
+        let no_adaptive = ThinkingGates {
+            disable_adaptive: true,
+            ..gates
+        };
+        assert_eq!(
+            thinking_parameters(
+                "custom-pinned-model",
+                ProviderKind::Bedrock,
+                1000,
+                thinking_intent(&options, &no_adaptive).unwrap(),
+                &no_adaptive
+            )
+            .unwrap(),
+            Some(json!({"type":"enabled","budget_tokens":999}))
+        );
+        let no_thinking = ThinkingGates {
+            disable_thinking: true,
+            ..no_adaptive
+        };
+        assert!(
+            thinking_parameters(
+                "custom-pinned-model",
+                ProviderKind::Bedrock,
+                32_000,
+                thinking_intent(&explicit, &no_thinking).unwrap(),
+                &no_thinking
+            )
+            .unwrap()
+            .is_none()
+        );
+        for (raw, expected) in [
+            ("0", Some(0)),
+            ("-1", Some(-1)),
+            ("2048tokens", Some(2048)),
+            ("+4096x", Some(4096)),
+            ("not-a-budget", None),
+        ] {
+            assert_eq!(thinking_token_prefix(raw), expected);
+        }
+        let zero =
+            ThinkingGates::from_lookup(|name| (name == "MAX_THINKING_TOKENS").then(|| "0".into()));
+        assert!(
+            thinking_parameters(
+                "claude-opus-4-6",
+                ProviderKind::Anthropic,
+                32_000,
+                thinking_intent(&options, &zero).unwrap(),
+                &zero
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(
+            thinking_parameters(
+                "claude-opus-4-6",
+                ProviderKind::Anthropic,
+                32_000,
+                thinking_intent(&explicit, &zero).unwrap(),
+                &zero
+            )
+            .unwrap(),
+            Some(json!({"type":"adaptive"}))
+        );
+    }
+
+    /// A budget is DISCARDED on an adaptive-capable model and honoured on a
+    /// non-adaptive one — both directions pinned.
+    ///
+    /// Replaces `explicit_thinking_budget_survives_an_adaptive_model`, whose
+    /// expectation was provably wrong: it asserted that `{type:'enabled',
+    /// budgetTokens:2048}` reaches the wire for `claude-opus-4-6`. Legacy does the
+    /// opposite at `src/services/api/claude.ts:1611-1619` — when
+    /// `modelSupportsAdaptiveThinking` and adaptive is not disabled it emits
+    /// `{type:'adaptive'}` and never reads `budgetTokens` (that read is in the
+    /// `else` branch, `:1624-1629`). So the old assertion encoded a divergence
+    /// rather than detecting one, and the sibling
+    /// `effort_wire_thinking_gates_match_source_env_precedence` case for
+    /// `"custom-pinned-model"` (advertised `adaptive_thinking`) was right.
+    ///
+    /// Both halves are asserted so this cannot pass by simply dropping every
+    /// budget: the non-adaptive model must still get `enabled` + its budget.
+    #[test]
+    fn a_budget_is_discarded_on_an_adaptive_model_and_kept_on_a_legacy_one() {
+        let options = RichOptions {
+            // Mode `enabled` + a positive budget is exactly the no-flag
+            // `{type:'enabled', budgetTokens}` config `main.tsx:2481-2486`
+            // produces, carried through `main.rs::resolve_session_thinking`.
+            thinking_mode: Some("enabled".into()),
+            thinking_budget_tokens: Some(2048),
+            ..Default::default()
+        };
+        let body = |model: &str| {
+            adapter_for(ProviderKind::Anthropic)
+                .rich_body(model, 32_000, &[RichMessage::user("hi")], &options, false)
+                .unwrap()
+        };
+
+        // Adaptive-capable (`claude.ts:1611-1619`): adaptive, no budget.
+        let adaptive = body("claude-opus-4-6");
+        assert_eq!(
+            adaptive["thinking"],
+            json!({"type":"adaptive"}),
+            "an adaptive model takes the adaptive branch and discards the budget"
+        );
+        assert!(adaptive.get("temperature").is_none());
+
+        // Not adaptive-capable (`:1620-1635`): the budget IS used, capped by
+        // `max_tokens - 1` (`:1630`). Here 2048 < 31_999, so it passes through.
+        let budget = body("claude-sonnet-4-5");
+        assert_eq!(
+            budget["thinking"],
+            json!({"type":"enabled","budget_tokens":2048}),
+            "a non-adaptive model keeps the requested budget"
+        );
+        assert!(budget.get("temperature").is_none());
+
+        // And the cap is real, not incidental: a budget above `max_tokens - 1`
+        // is clamped (`:1630`).
+        let clamped = adapter_for(ProviderKind::Anthropic)
+            .rich_body(
+                "claude-sonnet-4-5",
+                1000,
+                &[RichMessage::user("hi")],
+                &options,
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            clamped["thinking"],
+            json!({"type":"enabled","budget_tokens":999}),
+            "the budget is clamped to max_tokens - 1"
+        );
+    }
+
+    #[test]
+    fn effort_wire_gemini_respects_independent_thinking_mode() {
+        for effort in ["low", "medium", "high", "max"] {
+            let body = GEMINI
+                .rich_body(
+                    "gemini-fake-model",
+                    32_000,
+                    &[RichMessage::user("hi")],
+                    &RichOptions {
+                        reasoning_effort: Some(effort.into()),
+                        thinking_mode: Some("disabled".into()),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            assert!(body["generationConfig"].get("thinkingConfig").is_none());
+        }
+        for effort in [None, Some("none"), Some("max")] {
+            let body = GEMINI
+                .rich_body(
+                    "gemini-fake-model",
+                    32_000,
+                    &[RichMessage::user("hi")],
+                    &RichOptions {
+                        reasoning_effort: effort.map(str::to_owned),
+                        thinking_mode: Some("adaptive".into()),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                body["generationConfig"].get("thinkingConfig").cloned(),
+                match effort {
+                    Some("none") => None,
+                    Some("max") => Some(json!({"includeThoughts":true,"thinkingBudget":8192})),
+                    _ => Some(json!({"includeThoughts":true})),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn effort_wire_unknown_values_and_signed_history_remain_fail_closed() {
+        let reasoning = RichMessage {
+            is_meta: None,
+            role: "assistant".into(),
+            content: vec![ContentBlock::Reasoning("opaque".into())],
+        };
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+        ] {
+            let provider = adapter_for(kind);
+            for (effort, mode) in [
+                (Some("bogus"), Some("disabled")),
+                // `101` used to pin fail-closed here, but legacy accepts any
+                // integer as a numeric effort (`EffortValue = EffortLevel |
+                // number`, `isValidNumericEffort` = `Number.isInteger`) — the
+                // fail-closed pin now lives in the numeric-effort test below.
+                (None, Some("bogus")),
+            ] {
+                assert!(
+                    provider
+                        .rich_body(
+                            "fake-model",
+                            32_000,
+                            &[RichMessage::user("hi")],
+                            &RichOptions {
+                                reasoning_effort: effort.map(str::to_owned),
+                                thinking_mode: mode.map(str::to_owned),
+                                ..Default::default()
+                            },
+                            false
+                        )
+                        .is_err(),
+                    "{kind:?} {effort:?} {mode:?}"
+                );
+            }
+            if kind != ProviderKind::OpenAiChat {
+                assert!(
+                    provider
+                        .rich_body(
+                            "claude-opus-4-6",
+                            32_000,
+                            std::slice::from_ref(&reasoning),
+                            &RichOptions {
+                                reasoning_effort: Some("max".into()),
+                                thinking_mode: Some("adaptive".into()),
+                                ..Default::default()
+                            },
+                            false
+                        )
+                        .is_err(),
+                    "{kind:?}"
+                );
+            }
+            if kind.is_anthropic_messages() {
+                // A signed thinking block is no longer fatal: legacy keeps the
+                // API block in the assistant message and replays it unchanged
+                // (`src/services/api/claude.ts:676-679`).
+                let turn = provider
+                    .turn(&json!({"content":[{"type":"thinking","thinking":"secret","signature":"sig"}]}))
+                    .unwrap();
+                match &turn.content[..] {
+                    [
+                        ContentBlock::Thinking {
+                            thinking,
+                            signature,
+                        },
+                    ] => {
+                        assert_eq!((thinking.as_str(), signature.as_str()), ("secret", "sig"));
+                    }
+                    other => panic!("{kind:?} expected one signed thinking block, got {other:?}"),
+                }
+                let mut parser = RichStream::for_kind(kind);
+                assert!(
+                    parser
+                        .accept(
+                            r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque"}}"#,
+                            &mut |_| {}
+                        )
+                        .is_ok(),
+                    "{kind:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_effort_maps_like_legacy_on_compat_wires() {
+        // `EffortValue = EffortLevel | number` (`src/utils/effort.ts:22`);
+        // `parseEffortValue` accepts any integer (`isValidNumericEffort` =
+        // `Number.isInteger`, `:218-220`), and both compat converters take the
+        // `typeof effort === 'number'` arm without a user-type gate:
+        // Responses max-clamps to `high`, Gemini budgets 8192. Probes run under
+        // bun against the verbatim legacy functions (probed 2026-11-06).
+        for effort in ["0", "50", "101", "5000", "-1"] {
+            let body = RESPONSES
+                .rich_body(
+                    "fake-model",
+                    32_000,
+                    &[RichMessage::user("hi")],
+                    &RichOptions {
+                        reasoning_effort: Some(effort.into()),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                body["reasoning"],
+                json!({"effort":"high","summary":"auto"}),
+                "numeric effort {effort} must clamp to high on Responses"
+            );
+            let gemini_body = GEMINI
+                .rich_body(
+                    "gemini-fake-model",
+                    32_000,
+                    &[RichMessage::user("hi")],
+                    &RichOptions {
+                        reasoning_effort: Some(effort.into()),
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            assert_eq!(
+                gemini_body["generationConfig"]["thinkingConfig"],
+                json!({"includeThoughts":true,"thinkingBudget":8192}),
+                "numeric effort {effort} must budget 8192 on Gemini"
+            );
+        }
+        // Non-integer strings still fail closed on every wire.
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+        ] {
+            assert!(
+                adapter_for(kind)
+                    .rich_body(
+                        "fake-model",
+                        32_000,
+                        &[RichMessage::user("hi")],
+                        &RichOptions {
+                            reasoning_effort: Some("10.5".into()),
+                            ..Default::default()
+                        },
+                        false
+                    )
+                    .is_err(),
+                "{kind:?} fractional effort must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_blocks_fail_closed() {
+        let adapter = adapter(ApiFormat::OpenaiResponses);
+        let body = adapter
+            .body(
+                "m",
+                100,
+                &[Message::system("guide".into()), Message::user("hi")],
+                false,
+            )
+            .unwrap();
+        assert_eq!(body["instructions"], "guide");
+        assert_eq!(body["input"][0]["content"], "hi");
+        assert_eq!(body["max_output_tokens"], 100);
+        assert_eq!(adapter.text(&json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}]})).unwrap(),"hi");
+        assert!(
+            adapter
+                .text(&json!({"output":[{"type":"function_call","call_id":"c"}]}))
+                .is_err()
+        );
+        assert!(
+            adapter
+                .text(&json!({"output":[{"type":"reasoning","summary":[]}]}))
+                .is_err()
+        );
+    }
+
+    /// Non-streaming Responses `reasoning` items must be carried like the
+    /// streaming path carries them (unsigned thinking block), not refused:
+    /// legacy's `getEventThinkingDelta` (`openaiResponsesCompat.ts:301-329`)
+    /// extracts the same summary text from stream events, and the stream
+    /// parser keeps it (`responses_reasoning_stream_matches_legacy_thinking_
+    /// and_text_deltas`). The old arm bailed on ANY reasoning item — even a
+    /// text-only turn with no tool call to replay — so a completed response
+    /// with a summary and a usable answer failed outright. Also pins that an
+    /// empty-summary item opens nothing (the stream's `added`/`done` frames)
+    /// and that the plain-text reader skips the sidecar like Chat/Gemini do.
+    #[test]
+    fn responses_reasoning_item_is_carried_like_streaming() {
+        let adapter = adapter(ApiFormat::OpenaiResponses);
+        let wire = json!({"status":"completed","output":[
+            {"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"trace"}]},
+            {"type":"message","content":[{"type":"output_text","text":"hi"}]},
+            {"type":"function_call","call_id":"c","name":"Read","arguments":"{}"}
+        ]});
+        let turn = adapter
+            .turn(&wire)
+            .unwrap_or_else(|error| panic!("reasoning item must parse: {error}"));
+        assert_eq!(turn.status, TurnStatus::Completed);
+        assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
+        assert_eq!(turn.tool_calls.len(), 1);
+        match turn.content.as_slice() {
+            [
+                ContentBlock::Thinking {
+                    thinking,
+                    signature,
+                },
+                ContentBlock::Text(text),
+                ContentBlock::ToolUse(_),
+            ] => {
+                assert_eq!(thinking, "trace");
+                assert_eq!(signature, "", "the Responses wire never signs reasoning");
+                assert_eq!(text, "hi");
+            }
+            other => panic!("unexpected turn content: {other:?}"),
+        }
+        // Plain-text reader: reasoning is a sidecar, the message is the answer.
+        assert_eq!(
+            adapter
+                .text(&json!({"status":"completed","output":[
+                    {"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"trace"}]},
+                    {"type":"message","content":[{"type":"output_text","text":"hi"}]}
+                ]}))
+                .unwrap(),
+            "hi"
+        );
+        // Empty summary opens nothing and does not fail the turn.
+        let empty = adapter
+            .turn(&json!({"status":"completed","output":[
+                {"type":"reasoning","id":"rs-2","summary":[]},
+                {"type":"message","content":[{"type":"output_text","text":"hi"}]}
+            ]}))
+            .unwrap();
+        // `ContentBlock` (api.rs:80) deliberately has no `PartialEq`, so
+        // compare by shape instead of `assert_eq!` on the vec (E0369).
+        match empty.content.as_slice() {
+            [ContentBlock::Text(text)] => assert_eq!(text, "hi"),
+            other => panic!("expected one text block, got {other:?}"),
+        }
+        // Follow-up on the Responses wire drops the thinking block, so the
+        // carried summary cannot poison the next request.
+        let body = adapter
+            .rich_body(
+                "m",
+                100,
+                &[RichMessage::user("hi"), turn.assistant_message()],
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        let serialized = body.to_string();
+        assert!(
+            !serialized.contains("trace"),
+            "thinking must not replay: {serialized}"
+        );
+        assert!(serialized.contains("hi"));
+    }
+    #[test]
+    fn rich_tools_round_trip_all_wire_formats() {
+        let tools = RichOptions {
+            tools: vec![ToolDefinition::new(
+                "Read",
+                "read",
+                json!({"type":"object"}),
+            )],
+            ..Default::default()
+        };
+        for format in [
+            ApiFormat::Anthropic,
+            ApiFormat::Openai,
+            ApiFormat::OpenaiResponses,
+        ] {
+            let adapter = adapter(format);
+            let body = adapter
+                .rich_body("m", 100, &[RichMessage::user("hi")], &tools, false)
+                .unwrap();
+            assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+            let wire = match format {
+                ApiFormat::Anthropic => {
+                    json!({"content":[{"type":"tool_use","id":"c","name":"Read","input":{"file_path":"a"}}],"stop_reason":"tool_use"})
+                }
+                ApiFormat::Openai => {
+                    json!({"choices":[{"message":{"tool_calls":[{"type":"function","id":"c","function":{"name":"Read","arguments":"{\"file_path\":\"a\"}"}}]},"finish_reason":"tool_calls"}]})
+                }
+                ApiFormat::OpenaiResponses => {
+                    json!({"status":"completed","output":[{"type":"function_call","call_id":"c","name":"Read","arguments":"{\"file_path\":\"a\"}"}]})
+                }
+            };
+            let turn = adapter.turn(&wire).unwrap();
+            assert_eq!(turn.tool_calls[0].id, "c");
+            // All three providers must converge on the same Anthropic stop
+            // token for one tool turn. Anthropic carries it natively; Chat's
+            // `finish_reason:"tool_calls"` is mapped
+            // (`src/services/api/openaiCompat.ts:314`); Responses derives it
+            // from the presence of call arguments
+            // (`src/services/api/openaiResponsesCompat.ts:510`).
+            assert_eq!(
+                turn.stop_reason.as_deref(),
+                Some("tool_use"),
+                "{format:?} must report the Anthropic stop token, not its wire token"
+            );
+            let results = RichMessage::tool_results([ToolResult::success("c", "ok")]);
+            let follow = adapter
+                .rich_body(
+                    "m",
+                    100,
+                    &[turn.assistant_message(), results],
+                    &tools,
+                    false,
+                )
+                .unwrap();
+            assert!(follow.to_string().contains("ok"));
+        }
+    }
+    #[test]
+    fn chat_reasoning_with_tool_call_replays_on_follow_up() {
+        let provider = adapter(ApiFormat::Openai);
+        let turn = provider.turn(&json!({"choices":[{"message":{"reasoning_content":"consider tool","tool_calls":[{"type":"function","id":"call-1","function":{"name":"Read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]})).unwrap();
+        let follow = provider
+            .rich_body(
+                "m",
+                100,
+                &[
+                    RichMessage::user("read"),
+                    turn.assistant_message(),
+                    RichMessage::tool_results([ToolResult::success("call-1", "ok")]),
+                ],
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(follow["messages"][1]["reasoning_content"], "consider tool");
+        assert_eq!(follow["messages"][1]["tool_calls"][0]["id"], "call-1");
+        assert_eq!(follow["messages"][2]["tool_call_id"], "call-1");
+        let restored: RichMessage =
+            serde_json::from_str(&serde_json::to_string(&turn.assistant_message()).unwrap())
+                .unwrap();
+        assert_eq!(
+            provider
+                .rich_body("m", 100, &[restored], &RichOptions::default(), false)
+                .unwrap()["messages"][0]["reasoning_content"],
+            "consider tool"
+        );
+    }
+
+    /// Split that used to be conflated, separated on 2026-10-23 against the
+    /// legacy source:
+    /// * An Anthropic `thinking` block with NO signature now PARSES on turn 1,
+    ///   with the signature defaulted to `""` — matching this port's own
+    ///   streaming parser and legacy, which initialises `signature: ''` when it
+    ///   opens a thinking block (`claude.ts:2173-2174`) and never re-reads it on
+    ///   the non-streaming carry (`:876-888`). Requiring the key here was
+    ///   strictly *stricter than legacy* and killed the plain `claudex "prompt"`
+    ///   turn against any provider that omits the field; that was the bug.
+    /// * The port's unsigned `Reasoning` block (Chat `reasoning_content`, Gemini
+    ///   thought parts, legacy imports) STILL fails before a follow-up: it has
+    ///   no signature representation to send back to an Anthropic endpoint, so
+    ///   replay is unsupported and that property is unchanged. A NON-streaming
+    ///   Responses reasoning item, by contrast, now parses into the same
+    ///   unsigned thinking block the streaming path keeps — see
+    ///   [`responses_reasoning_item_is_carried_like_streaming`] and
+    ///   [`responses_reasoning_stream_matches_legacy_thinking_and_text_deltas`].
+    #[test]
+    fn unsigned_anthropic_thinking_parses_while_opaque_reasoning_still_fails() {
+        // Signed thinking parses and the tool call after it survives.
+        let signed = adapter(ApiFormat::Anthropic)
+            .turn(&json!({"content":[{"type":"thinking","thinking":"secret","signature":"sig"},{"type":"tool_use","id":"c","name":"Read","input":{}}]}))
+            .unwrap();
+        assert_eq!(
+            signed.tool_calls.len(),
+            1,
+            "the tool call after thinking runs"
+        );
+        // An unsigned Anthropic thinking block is now carried, not refused, and
+        // its signature defaults to the empty string exactly as the streaming
+        // parser initialises it.
+        let unsigned = adapter(ApiFormat::Anthropic)
+            .turn(&json!({"content":[{"type":"thinking","thinking":"secret"},{"type":"tool_use","id":"c","name":"Read","input":{}}]}))
+            .unwrap_or_else(|error| panic!("an unsigned thinking block must parse: {error}"));
+        match &unsigned.content[0] {
+            ContentBlock::Thinking {
+                thinking,
+                signature,
+            } => {
+                assert_eq!(thinking, "secret");
+                assert_eq!(
+                    signature, "",
+                    "absent signature defaults to empty, not an error"
+                );
+            }
+            other => panic!("expected a Thinking block, got {other:?}"),
+        }
+        assert_eq!(
+            unsigned.tool_calls.len(),
+            1,
+            "the turn completes and its tool call runs, not aborted at the thinking block"
+        );
+        // A Responses reasoning item parses like the streaming path (unsigned
+        // thinking block); only the bespoke opaque `Reasoning` block — which
+        // this port manufactures for Chat/Gemini — still fails closed where
+        // it has no signed form (see the `reasoning` arms of
+        // `anthropic_blocks`/`response_items`/`gemini_parts`). Previously this
+        // asserted the item bailed with "replay"; that unconditional bail
+        // also refused text-only turns, and is superseded by
+        // `responses_reasoning_item_is_carried_like_streaming`.
+        let responses_turn = adapter(ApiFormat::OpenaiResponses)
+            .turn(&json!({"status":"completed","output":[{"type":"reasoning","id":"rs-1","summary":[{"type":"summary_text","text":"trace"}]},{"type":"function_call","call_id":"c","name":"Read","arguments":"{}"}]}))
+            .unwrap();
+        assert_eq!(responses_turn.tool_calls.len(), 1);
+        assert!(matches!(
+            responses_turn.content[0],
+            ContentBlock::Thinking { .. }
+        ));
+        // The streaming `added` frame no longer fails: it opens no block (the
+        // summary deltas do), matching legacy's `getEventThinkingDelta`.
+        let mut responses = RichStream::new(ApiFormat::OpenaiResponses);
+        responses
+            .accept(
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs-1"}}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+    }
+
+    /// Probed legacy behaviour of `createAnthropicStreamFromOpenAIResponses`
+    /// (`src/services/api/openaiResponsesCompat.ts:344-560`) for one reasoning
+    /// summary: the summaries become one unsigned `thinking` block, and a
+    /// `_text.delta` reasoning event ALSO feeds the visible text block because
+    /// legacy's text gate is `eventType.includes('text')` (`:438`). The probe
+    /// (`ROUND34_LANE6_EVIDENCE.md`) emitted, in order: thinking_delta "step
+    /// one", text_delta "step one", thinking_delta "step one" (from
+    /// `reasoning_summary_part.done`'s `part.text`), then the answer text.
+    #[test]
+    fn responses_reasoning_stream_matches_legacy_thinking_and_text_deltas() {
+        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
+        let mut events = Vec::new();
+        for frame in [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs"}}"#,
+            r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs","output_index":0,"summary_index":0,"delta":"step one"}"#,
+            r#"{"type":"response.reasoning_summary_text.done","item_id":"rs","output_index":0,"summary_index":0,"text":"step one"}"#,
+            r#"{"type":"response.reasoning_summary_part.done","item_id":"rs","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"step one"}}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs","summary":[{"type":"summary_text","text":"step one"}]}}"#,
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"m"}}"#,
+            r#"{"type":"response.output_text.delta","item_id":"m","output_index":1,"content_index":0,"delta":"answer"}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}"#,
+        ] {
+            state
+                .accept(frame, &mut |event| events.push(event))
+                .unwrap();
+        }
+        let observed: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                RichEvent::Reasoning(text) => Some(format!("thinking:{text}")),
+                RichEvent::Text(text) => Some(format!("text:{text}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            [
+                "thinking:step one",
+                "text:step one",
+                "thinking:step one",
+                "text:answer",
+            ]
+        );
+        let turn = state.finish().unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed);
+        match turn.content.as_slice() {
+            [
+                ContentBlock::Thinking {
+                    thinking,
+                    signature,
+                },
+                ContentBlock::Text(text),
+            ] => {
+                assert_eq!(thinking, "step onestep one");
+                assert_eq!(signature, "", "the Responses wire never signs reasoning");
+                assert_eq!(text, "step oneanswer");
+            }
+            other => panic!("unexpected turn content: {other:?}"),
+        }
+        assert!(turn.tool_calls.is_empty());
+        // The unsigned thinking block is dropped on the Responses wire exactly
+        // like any other thinking block (`openaiResponsesCompat.ts:206-229`),
+        // so keeping it in history cannot poison the follow-up request. (The
+        // leaked summary text does survive — it is part of the visible text
+        // block, which legacy replays too.)
+        let body = adapter(ApiFormat::OpenaiResponses)
+            .rich_body(
+                "m",
+                100,
+                &[RichMessage::user("hi"), turn.assistant_message()],
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        let inputs = body["input"].as_array().expect("Responses input array");
+        assert!(
+            inputs
+                .iter()
+                .all(|item| !matches!(item["type"].as_str(), Some("reasoning" | "thinking"))),
+            "the thinking block must not be replayed: {inputs:?}"
+        );
+        assert!(body.to_string().contains("answer"));
+    }
+
+    #[test]
+    fn rich_stream_text_completes_for_all_wire_formats() {
+        let cases = [
+            (
+                ApiFormat::Anthropic,
+                vec![
+                    r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+                    r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+                    r#"{"type":"message_stop"}"#,
+                ],
+            ),
+            (
+                ApiFormat::Openai,
+                vec![
+                    r#"{"choices":[{"delta":{"content":"hi"}}]}"#,
+                    r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                    "[DONE]",
+                ],
+            ),
+            (
+                ApiFormat::OpenaiResponses,
+                vec![
+                    r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message"}}"#,
+                    r#"{"type":"response.output_text.delta","output_index":0,"delta":"hi"}"#,
+                    r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+                ],
+            ),
+        ];
+        for (format, frames) in cases {
+            let mut stream = RichStream::new(format);
+            for frame in frames {
+                stream.accept(frame, &mut |_| {}).unwrap();
+            }
+            let turn = stream.finish().unwrap();
+            assert_eq!(turn.text(), "hi");
+            assert_eq!(turn.status, TurnStatus::Completed);
+        }
+    }
+
+    #[test]
+    fn stream_requires_completion_and_parses_fragmented_calls() {
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        let mut events = Vec::new();
+        stream.accept(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"Read","arguments":"{\"file_path\":"}}]}}]}"#,&mut |e|events.push(e)).unwrap();
+        stream.accept(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]},"finish_reason":"tool_calls"}]}"#,&mut |e|events.push(e)).unwrap();
+        stream.accept("[DONE]", &mut |e| events.push(e)).unwrap();
+        assert_eq!(
+            stream.finish().unwrap().tool_calls[0].input["file_path"],
+            "a"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RichEvent::ToolUseDelta { .. }))
+        );
+        assert!(RichStream::new(ApiFormat::Anthropic).finish().is_err());
+    }
+
+    /// Lane D (2026-11-07), mock-fixture parity: Chat tool id changing
+    /// mid-stream for one slot index. Legacy overwrites
+    /// (`openaiCompat.ts: state.id = toolCall.id`) and succeeds; the bus
+    /// probe (bun, `createAnthropicStreamFromOpenAI` fed `call-A` then
+    /// `call-B` on index 0) yields 7 events ending `message_stop` with the
+    /// accumulated arguments. Rust `tool_delta` must do the same instead of
+    /// bailing "tool id changed mid-stream".
+    #[test]
+    fn lane_d_chat_tool_id_change_mid_stream_overwrites_like_legacy() {
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        stream
+            .accept(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-A","function":{"name":"Read","arguments":"{\"file_path\":"}}]}}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        stream
+            .accept(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-B","function":{"name":"Read","arguments":"\"a\"}"}}]}}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        stream
+            .accept(
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        stream.accept("[DONE]", &mut |_| {}).unwrap();
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "call-B");
+        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
+    }
+
+    /// Lane D, mock-fixture parity: Chat tool name changing mid-stream for
+    /// one slot. Legacy overwrites (`state.name = ...`) and succeeds
+    /// (probe: 7 events, `message_stop`); Rust must overwrite, not bail
+    /// "tool name changed mid-stream".
+    #[test]
+    fn lane_d_chat_tool_name_change_mid_stream_overwrites_like_legacy() {
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        stream
+            .accept(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-A","function":{"name":"Read","arguments":"{}"}}]}}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        stream
+            .accept(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"Write","arguments":"{}"}}]}}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        stream
+            .accept(
+                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        stream.accept("[DONE]", &mut |_| {}).unwrap();
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].name, "Write");
+    }
+
+    /// Lane D, mock-fixture parity: Responses `response.failed` must be an
+    /// error, not a silent Failed status. Legacy throws
+    /// (`openaiResponsesCompat.ts: "[openaiResponsesCompat]
+    /// response.failed received from Responses API"`, probe: THROW) so
+    /// `claude.ts` falls back to a non-streaming request. Rust setting
+    /// `TurnStatus::Failed` + `finished` yields `RichEvent::Error` and no
+    /// fallback — a failed turn looks terminal instead of recoverable.
+    #[test]
+    fn lane_d_responses_failed_is_error_like_legacy() {
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        let result = stream.accept(
+            r#"{"type":"response.failed","response":{"id":"r1","status":"failed","error":{"message":"boom"}}}"#,
+            &mut |_| {},
+        );
+        assert!(result.is_err(), "response.failed must error, got Ok");
+    }
+
+    /// Lane D, mock-fixture parity: an empty compat turn (finish with no
+    /// text, no reasoning, no calls) still succeeds as one empty text
+    /// block. Legacy synthesizes `content_block_start`/`stop` with
+    /// `text: ''` on all three compat wires (`openaiCompat.ts`,
+    /// `geminiCompat.ts`, `openaiResponsesCompat.ts` — probes: 5 events
+    /// ending `message_stop`, `stop_reason end_turn`), so `claude.ts`
+    /// never sees an empty message list. Rust `finish` bails
+    /// "completed provider stream has no output" instead.
+    #[test]
+    fn lane_d_chat_empty_turn_yields_one_empty_text_block() {
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        stream
+            .accept(
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        stream.accept("[DONE]", &mut |_| {}).unwrap();
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed);
+        assert_eq!(turn.text(), "");
+        assert_eq!(turn.content.len(), 1);
+        assert!(matches!(turn.content[0], ContentBlock::Text(_)));
+    }
+
+    /// Text and a tool call in one Chat frame. Chat's
+    /// `delta.tool_calls[].index` is an assistant-message slot ordinal that
+    /// restarts at 0, exactly like the single text block, so keying both by the
+    /// provider index made `finish` bail "stream content index collision" for
+    /// every text-then-tool turn.
+    #[test]
+    fn chat_stream_keeps_text_and_tool_calls_in_disjoint_blocks() {
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        let mut events = Vec::new();
+        for frame in [
+            r#"{"choices":[{"delta":{"content":"reading ","tool_calls":[{"index":0,"id":"call-1","function":{"name":"Read","arguments":"{\"file_path\":\"a\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ] {
+            stream
+                .accept(frame, &mut |event| events.push(event))
+                .unwrap();
+        }
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.text(), "reading ");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "call-1");
+        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
+        assert!(matches!(turn.content[0], ContentBlock::Text(_)));
+        assert!(matches!(turn.content[1], ContentBlock::ToolUse(_)));
+        // The index a stream-json consumer sees is the block index, so it stays
+        // in the small range legacy emits; an offset scheme would have leaked
+        // 1_000_000 into `content_block_delta.index`.
+        let deltas: Vec<usize> = events
+            .iter()
+            .filter_map(|event| match event {
+                RichEvent::ToolUseDelta { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, vec![1]);
+    }
+
+    /// Blocks are numbered by arrival, and later text joins the one text block
+    /// rather than opening a second one (legacy's `textStarted` guard).
+    #[test]
+    fn chat_stream_orders_blocks_by_arrival_and_appends_later_text() {
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        for frame in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"Read","arguments":"{\"file_path\":\""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"prefix "}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"a\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"content":"suffix"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ] {
+            stream.accept(frame, &mut |_| {}).unwrap();
+        }
+        let turn = stream.finish().unwrap();
+        assert_eq!(
+            turn.content
+                .iter()
+                .filter(|block| matches!(block, ContentBlock::Text(_)))
+                .count(),
+            1,
+            "text arriving on both sides of a call is one block"
+        );
+        assert_eq!(turn.text(), "prefix suffix");
+        assert!(matches!(turn.content[0], ContentBlock::ToolUse(_)));
+        assert!(matches!(turn.content[1], ContentBlock::Text(_)));
+        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
+    }
+
+    /// Two calls in one frame keep the provider's ordering between themselves.
+    #[test]
+    fn chat_stream_keeps_two_tool_calls_distinct() {
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        let mut events = Vec::new();
+        for frame in [
+            r#"{"choices":[{"delta":{"content":"both"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"Read","arguments":"{}"}},{"index":1,"id":"call-b","function":{"name":"Bash","arguments":"{}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ] {
+            stream
+                .accept(frame, &mut |event| events.push(event))
+                .unwrap();
+        }
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.tool_calls.len(), 2);
+        assert_eq!(turn.tool_calls[0].name, "Read");
+        assert_eq!(turn.tool_calls[1].name, "Bash");
+        assert_eq!(turn.content.len(), 3);
+        assert!(matches!(turn.content[0], ContentBlock::Text(_)));
+        assert!(matches!(turn.content[1], ContentBlock::ToolUse(_)));
+        assert!(matches!(turn.content[2], ContentBlock::ToolUse(_)));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, RichEvent::ToolUseDelta { .. }))
+                .count(),
+            2
+        );
+    }
+
+    /// Reasoning, text and calls in one Chat stream: reasoning is keyed at the
+    /// tail of the ordinal space, so it must still not collide with the blocks
+    /// the allocator now numbers from 0.
+    #[test]
+    fn chat_stream_combines_reasoning_text_and_a_tool_call() {
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        for frame in [
+            r#"{"choices":[{"delta":{"reasoning_content":"think"}}]}"#,
+            r#"{"choices":[{"delta":{"content":"saw ","reasoning_content":" more","tool_calls":[{"index":0,"id":"call-1","function":{"name":"Read","arguments":"{\"file_path\":\"a\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ] {
+            stream.accept(frame, &mut |_| {}).unwrap();
+        }
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.text(), "saw ");
+        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
+        assert!(
+            turn.content.iter().any(
+                |block| matches!(block, ContentBlock::Reasoning(text) if text == "think more")
+            ),
+            "reasoning is one block, not a collision"
+        );
+        assert_eq!(turn.content.len(), 3);
+    }
+
+    /// The Responses variant: a text delta that reuses the `output_index` of a
+    /// live function call used to alias it in `finish`.
+    #[test]
+    fn responses_stream_text_and_call_do_not_share_a_block_index() {
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        for frame in [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"Read","arguments":""}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"file_path\":\"a\"}"}"#,
+            r#"{"type":"response.output_text.delta","output_index":0,"delta":"hi"}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c","name":"Read","arguments":"{\"file_path\":\"a\"}"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+        ] {
+            stream.accept(frame, &mut |_| {}).unwrap();
+        }
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.text(), "hi");
+        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
+        assert_eq!(turn.content.len(), 2);
+        // Legacy's stop flag was set by the arguments delta
+        // (`openaiResponsesCompat.ts:510`), so this is `tool_use`, not the
+        // event type or `response.status` the port used to report.
+        assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
+    }
+
+    /// The realistic Responses two-item stream: an assistant message at
+    /// `output_index` 0 and a function call at `output_index` 1. The provider's
+    /// own indices happen to be disjoint here, but they are not the block order
+    /// legacy produces — legacy numbers every block off one arrival-order
+    /// counter (`openaiResponsesCompat.ts:355`, `:472`, `:441`) and ignores
+    /// `output_index` for text — so a call that streams *before* any text must
+    /// still lead the content, whichever index each item carries.
+    #[test]
+    fn responses_stream_orders_two_items_by_arrival_not_output_index() {
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        for frame in [
+            // The call is the second output item but arrives first.
+            r#"{"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c-2","name":"Bash","arguments":""}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":1,"delta":"{\"command\":\"ls\"}"}"#,
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","call_id":"c-2","name":"Bash","arguments":"{\"command\":\"ls\"}"}}"#,
+            // The message item, index 0, streams after.
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","role":"assistant"}}"#,
+            r#"{"type":"response.output_text.delta","output_index":0,"delta":"working"}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"working"}]}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+        ] {
+            stream.accept(frame, &mut |_| {}).unwrap();
+        }
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.content.len(), 2);
+        assert!(
+            matches!(&turn.content[0], ContentBlock::ToolUse(call) if call.id == "c-2"),
+            "the block that opened first is first, whatever its output_index"
+        );
+        assert!(matches!(&turn.content[1], ContentBlock::Text(_)));
+        assert_eq!(turn.text(), "working");
+        assert_eq!(turn.tool_calls[0].input["command"], "ls");
+    }
+
+    /// Non-stream Responses stop reason: legacy has no non-stream reader either,
+    /// but the same flag rule must produce the Anthropic token rather than the
+    /// provider's `status` string, or `result.stop_reason` prints `"completed"`.
+    #[test]
+    fn responses_non_stream_turn_reports_anthropic_stop_reasons() {
+        let adapter = adapter(ApiFormat::OpenaiResponses);
+        let text_only = adapter
+            .turn(&json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}]}))
+            .unwrap();
+        assert_eq!(text_only.stop_reason.as_deref(), Some("end_turn"));
+        let with_call = adapter
+            .turn(&json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]},{"type":"function_call","call_id":"c","name":"Read","arguments":"{\"file_path\":\"a\"}"}]}))
+            .unwrap();
+        assert_eq!(with_call.stop_reason.as_deref(), Some("tool_use"));
+        // A truncation is not a stop reason in legacy's vocabulary; it stays on
+        // the status and the stop remains `end_turn` (legacy never handles
+        // `response.incomplete`, so it has no token for it).
+        let truncated = adapter
+            .turn(&json!({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[]}))
+            .unwrap();
+        assert_eq!(
+            truncated.status,
+            TurnStatus::Incomplete("max_output_tokens".into())
+        );
+        assert_eq!(truncated.stop_reason.as_deref(), Some("end_turn"));
+    }
+
+    /// Every Chat finish token maps through legacy's `mapFinishReason`
+    /// (`openaiCompat.ts:313-317`), including the ones no test named before:
+    /// the plain `stop` and provider-specific tokens fall to `end_turn`.
+    #[test]
+    fn chat_maps_every_finish_reason() {
+        for (reason, expected) in [
+            ("stop", "end_turn"),
+            ("tool_calls", "tool_use"),
+            ("length", "max_tokens"),
+            ("content_filter", "end_turn"),
+            ("function_call", "end_turn"),
+        ] {
+            assert_eq!(chat_finish_reason(reason), expected, "raw {reason}");
+            let turn = adapter(ApiFormat::Openai)
+                .turn(&json!({"choices":[{"message":{"content":"x"},"finish_reason":reason}]}))
+                .unwrap();
+            assert_eq!(turn.stop_reason.as_deref(), Some(expected), "turn {reason}");
+            let mut stream = RichStream::new(ApiFormat::Openai);
+            let frames = [
+                r#"{"choices":[{"delta":{"content":"x"}}]}"#.to_owned(),
+                format!(r#"{{"choices":[{{"delta":{{}},"finish_reason":"{reason}"}}]}}"#),
+                "[DONE]".to_owned(),
+            ];
+            for frame in &frames {
+                stream.accept(frame.as_str(), &mut |_| {}).unwrap();
+            }
+            assert_eq!(
+                stream.finish().unwrap().stop_reason.as_deref(),
+                Some(expected),
+                "stream {reason}"
+            );
+        }
+        // No finish token at all leaves the stop reason absent, not "end_turn":
+        // legacy only emits `message_delta` once `finish_reason` is set
+        // (`openaiCompat.ts:484`), and a Chat stream without one is refused at
+        // `[DONE]`.
+        assert_eq!(chat_finish_reason("stop"), "end_turn");
+        let turn = adapter(ApiFormat::Openai)
+            .turn(&json!({"choices":[{"message":{"content":"x"}}]}))
+            .unwrap();
+        assert_eq!(turn.stop_reason, None);
+        assert!(
+            RichStream::new(ApiFormat::Openai)
+                .accept("[DONE]", &mut |_| {})
+                .is_err(),
+            "a Chat stream that never reported a finish_reason is incomplete"
+        );
+    }
+
+    /// `[DONE]` terminates only a Chat stream; on the other two compat readers
+    /// legacy *skips* it rather than rejecting it.
+    ///
+    /// `geminiCompat.ts:387` and `openaiResponsesCompat.ts:377` both open their
+    /// data loop with `if (!data || data === '[DONE]') continue`. A gateway that
+    /// appends the OpenAI terminator to a Gemini or Responses stream is common
+    /// (they are proxied through OpenAI-shaped front ends), and the previous
+    /// port bailed at that last frame — failing a request whose complete answer
+    /// had already arrived. That is a user-visible defect, not a strictness win.
+    #[test]
+    fn done_is_skipped_by_gemini_and_responses_but_required_for_chat() {
+        // Gemini: the terminator after a finished candidate changes nothing.
+        let mut gemini = RichStream::for_kind(ProviderKind::Gemini);
+        gemini
+            .accept(
+                r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]},"finishReason":"STOP"}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        gemini
+            .accept("[DONE]", &mut |_| {})
+            .expect("a Gemini stream may carry the OpenAI terminator");
+        assert_eq!(gemini.finish().unwrap().text(), "hi");
+
+        // Responses: same, after its own completion event.
+        let mut responses = RichStream::for_kind(ProviderKind::OpenAiResponses);
+        for frame in [
+            r#"{"type":"response.output_text.delta","output_index":0,"delta":"hi"}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            "[DONE]",
+        ] {
+            responses.accept(frame, &mut |_| {}).unwrap();
+        }
+        assert_eq!(responses.finish().unwrap().text(), "hi");
+
+        // Chat still needs `finish_reason` before the terminator, because there
+        // `[DONE]` *is* the completion marker and a stream that skipped it would
+        // otherwise report a truncated answer as complete.
+        assert!(
+            RichStream::new(ApiFormat::Openai)
+                .accept("[DONE]", &mut |_| {})
+                .is_err(),
+            "Chat's [DONE] is only valid after finish_reason"
+        );
+    }
+
+    /// Pins the Task 2 decision on the plain (non-rich) Chat reader: a thinking
+    /// model's `reasoning_content` is skipped so the answer still comes back,
+    /// while a tool call is still refused because this reader can only return a
+    /// `String` and a call replaces the answer.
+    #[test]
+    fn chat_plain_text_skips_reasoning_and_still_refuses_tool_calls() {
+        let adapter = adapter(ApiFormat::Openai);
+        assert_eq!(
+            adapter
+                .text(&json!({"choices":[{"message":{"content":"answer","reasoning_content":"hidden chain"}}]}))
+                .unwrap(),
+            "answer",
+            "compaction must not fail because a thinking model added a sidecar field"
+        );
+        let error = adapter
+            .text(&json!({"choices":[{"message":{"content":"","tool_calls":[{"type":"function","id":"c","function":{"name":"Read","arguments":"{}"}}]}}]}))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unsupported provider response") && error.contains("tool"),
+            "a tool call is still refused: {error}"
+        );
+        assert!(
+            !error.contains("reasoning"),
+            "the two refusals are separate so the message names the real cause"
+        );
+    }
+
+    /// Chat tool round trip: the `tools` / `tool_choice` request wire, the
+    /// non-streaming `tool_calls` response back into a replayable assistant
+    /// message, and the `tool` result message that follows it. Complements
+    /// `rich_tools_round_trip_all_wire_formats`, which asserts only that the
+    /// call survives, not the request-side shape.
+    #[test]
+    fn chat_request_and_response_round_trip_a_tool_call() {
+        let adapter = adapter(ApiFormat::Openai);
+        let tools = vec![ToolDefinition::new(
+            "Read",
+            "read a file",
+            json!({"type":"object"}),
+        )];
+        let options = RichOptions {
+            tools: tools.clone(),
+            tool_choice: Some("Read".into()),
+            ..Default::default()
+        };
+        let request = adapter
+            .rich_body("m", 100, &[RichMessage::user("read a")], &options, false)
+            .unwrap();
+        assert_eq!(request["tools"][0]["type"], "function");
+        assert_eq!(request["tools"][0]["function"]["name"], "Read");
+        assert_eq!(
+            request["tools"][0]["function"]["description"],
+            "read a file"
+        );
+        assert_eq!(
+            request["tools"][0]["function"]["parameters"]["type"],
+            "object"
+        );
+        // A named Chat choice is the OpenAI object form, not Anthropic's
+        // `{type:"tool",name}` (see `choice`).
+        assert_eq!(request["tool_choice"]["type"], "function");
+        assert_eq!(request["tool_choice"]["function"]["name"], "Read");
+        for mode in ["auto", "none", "required"] {
+            let options = RichOptions {
+                tools: tools.clone(),
+                tool_choice: Some(mode.into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                adapter
+                    .rich_body("m", 100, &[RichMessage::user("hi")], &options, false)
+                    .unwrap()["tool_choice"],
+                json!(mode),
+                "{mode} is a bare Chat string"
+            );
+        }
+
+        let turn = adapter
+            .turn(&json!({"choices":[{"message":{"content":"working","tool_calls":[{"type":"function","id":"call-1","function":{"name":"Read","arguments":"{\"file_path\":\"a\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3}}))
+            .unwrap();
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "call-1");
+        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
+        assert_eq!(turn.text(), "working");
+        // Legacy maps the finish token before it is reported: `tool_calls` ->
+        // `tool_use` (`src/services/api/openaiCompat.ts:314`), applied at the
+        // non-stream return `:542`. The raw token never reaches `stop_reason`.
+        assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
+        assert_eq!(turn.usage.as_ref().unwrap()["prompt_tokens"], 3);
+        let follow = adapter
+            .rich_body(
+                "m",
+                100,
+                &[
+                    RichMessage::user("read a"),
+                    turn.assistant_message(),
+                    RichMessage::tool_results([ToolResult::success("call-1", "ok")]),
+                ],
+                &options,
+                false,
+            )
+            .unwrap();
+        assert_eq!(follow["messages"][1]["tool_calls"][0]["id"], "call-1");
+        assert_eq!(
+            follow["messages"][1]["tool_calls"][0]["function"]["arguments"],
+            "{\"file_path\":\"a\"}",
+            "Chat arguments travel as a JSON string"
+        );
+        assert_eq!(follow["messages"][2]["role"], "tool");
+        assert_eq!(follow["messages"][2]["tool_call_id"], "call-1");
+        assert_eq!(follow["messages"][2]["content"], "ok");
+    }
+
+    /// A Chat `finish_reason:"length"` truncation must be reported as an
+    /// incomplete turn on both transports, the way
+    /// `responses_stream_parses_tool_call_and_reports_incomplete` covers
+    /// Responses and the Gemini test covers `MAX_TOKENS`.
+    #[test]
+    fn chat_reports_truncation_as_incomplete_on_both_transports() {
+        let turn = adapter(ApiFormat::Openai)
+            .turn(&json!({"choices":[{"message":{"content":"cut"},"finish_reason":"length"}]}))
+            .unwrap();
+        assert_eq!(turn.status, TurnStatus::Incomplete("length".into()));
+        // Legacy maps `length` to `max_tokens`
+        // (`src/services/api/openaiCompat.ts:315`), so the stop reason is the
+        // Anthropic token while `TurnStatus` keeps the human-readable reason.
+        assert_eq!(turn.stop_reason.as_deref(), Some("max_tokens"));
+
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        for frame in [
+            r#"{"choices":[{"delta":{"content":"cut"}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            "[DONE]",
+        ] {
+            stream.accept(frame, &mut |_| {}).unwrap();
+        }
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.status, TurnStatus::Incomplete("length".into()));
+        // Same mapping on the streaming transport: legacy's `message_delta`
+        // carries `mapFinishReason(...)` (`src/services/api/openaiCompat.ts:524`).
+        assert_eq!(turn.stop_reason.as_deref(), Some("max_tokens"));
+        assert_eq!(turn.text(), "cut");
+
+        // A truncation that lands after a call still parses the call and stays
+        // incomplete rather than reporting a clean finish.
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        for frame in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"Read","arguments":"{\"file_path\":\"a\"}"}}]}}]}"#,
+            r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            "[DONE]",
+        ] {
+            stream.accept(frame, &mut |_| {}).unwrap();
+        }
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.status, TurnStatus::Incomplete("length".into()));
+        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
+    }
+
+    /// An Anthropic thinking block keeps its own buffer from the `reasoning`
+    /// one, so a provider that interleaved unsigned reasoning with signed
+    /// thinking could not silently merge them.
+    #[test]
+    fn thinking_and_reasoning_buffers_do_not_merge() {
+        let mut state = RichStream::new(ApiFormat::Anthropic);
+        for frame in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step one"}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"visible"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-1"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            state.accept(frame, &mut |_| {}).unwrap();
+        }
+        let turn = state.finish().unwrap();
+        match (&turn.content[0], &turn.content[1]) {
+            (
+                ContentBlock::Thinking {
+                    thinking,
+                    signature,
+                },
+                ContentBlock::Text(text),
+            ) => {
+                assert_eq!(
+                    (thinking.as_str(), signature.as_str(), text.as_str()),
+                    ("step one", "sig-1", "visible")
+                );
+            }
+            other => panic!("expected thinking then text, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn thinking_delta_without_its_block_start_is_rejected() {
+        // Legacy resolves every delta against the block opened at its index and
+        // throws when there is none (`claude.ts:2192-2203`).
+        let mut state = RichStream::new(ApiFormat::Anthropic);
+        let error = state
+            .accept(
+                r#"{"type":"content_block_delta","index":3,"delta":{"type":"thinking_delta","thinking":"orphan"}}"#,
+                &mut |_| {},
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Content block not found"), "{error}");
+    }
+
+    /// The full loop: a streamed signed-thinking + tool_use turn is replayed on
+    /// the next Anthropic request unchanged and in order; the non-streaming
+    /// parser takes the same blocks; and a thinking-only assistant message is
+    /// dropped as an orphan (`messages.ts:4996-5063`).
+    #[test]
+    fn signed_thinking_stream_round_trips_into_the_next_request() {
+        let mut state = RichStream::new(ApiFormat::Anthropic);
+        let mut reasoning = String::new();
+        for frame in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan first"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig-A"}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"Read","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"a\"}"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            state
+                .accept(frame, &mut |event| {
+                    if let RichEvent::Reasoning(delta) = event {
+                        reasoning.push_str(&delta);
+                    }
+                })
+                .unwrap();
+        }
+        let turn = state.finish().unwrap();
+        assert_eq!(turn.tool_calls.len(), 1);
+        // The UI still gets the thinking text as reasoning deltas.
+        assert_eq!(reasoning, "plan first");
+
+        let history = vec![
+            RichMessage::user("read a"),
+            turn.assistant_message(),
+            RichMessage::tool_results(vec![crate::tools::ToolResult::success("t1", "file bytes")]),
+        ];
+        let body = adapter(ApiFormat::Anthropic)
+            .rich_body(
+                "claude-opus-4-6",
+                32_000,
+                &history,
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            body["messages"][1]["content"][0],
+            json!({"type": "thinking", "thinking": "plan first", "signature": "sig-A"})
+        );
+        assert_eq!(body["messages"][1]["content"][1]["type"], "tool_use");
+        // The signed replay must not be dropped by the orphan filter.
+        assert_eq!(body["messages"][1]["role"], "assistant");
+
+        // Non-streaming carries the same two kinds.
+        let parsed = adapter(ApiFormat::Anthropic)
+            .turn(&json!({"content":[
+                {"type":"thinking","thinking":"t","signature":"s"},
+                {"type":"redacted_thinking","data":"opaque"},
+                {"type":"text","text":"answer"}
+            ]}))
+            .unwrap();
+        assert_eq!(parsed.content.len(), 3);
+        let replayed = adapter(ApiFormat::Anthropic)
+            .rich_body(
+                "claude-opus-4-6",
+                32_000,
+                &[parsed.assistant_message()],
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(replayed["messages"][0]["content"][0]["type"], "thinking");
+        assert_eq!(
+            replayed["messages"][0]["content"][1],
+            json!({"type": "redacted_thinking", "data": "opaque"})
+        );
+
+        // A thinking-only assistant message is an orphan and is dropped.
+        let orphan = RichMessage {
+            is_meta: None,
+            role: "assistant".into(),
+            content: vec![ContentBlock::Thinking {
+                thinking: "nothing else".into(),
+                signature: "s".into(),
+            }],
+        };
+        let body = adapter(ApiFormat::Anthropic)
+            .rich_body(
+                "claude-opus-4-6",
+                32_000,
+                &[RichMessage::user("hi"), orphan],
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
+    }
+
+    /// The two compat wires keep only text and tool_use from an assistant turn
+    /// (`openaiCompat.ts:218-235`, `openaiResponsesCompat.ts:206-229`,
+    /// `geminiCompat.ts:248-262`), so a signed Anthropic block is dropped rather
+    /// than forwarded with a signature the other provider cannot verify.
+    #[test]
+    fn signed_thinking_is_dropped_on_the_compat_wires() {
+        let history = vec![RichMessage {
+            is_meta: None,
+            role: "assistant".into(),
+            content: vec![
+                ContentBlock::Thinking {
+                    thinking: "secret".into(),
+                    signature: "sig".into(),
+                },
+                ContentBlock::Text("visible".into()),
+            ],
+        }];
+        let empty = RichOptions::default();
+        for format in [ApiFormat::Openai, ApiFormat::OpenaiResponses] {
+            let body = adapter(format)
+                .rich_body("m", 100, &history, &empty, false)
+                .unwrap();
+            let text = serde_json::to_string(&body).unwrap();
+            assert!(!text.contains("secret"), "{format:?} leaked thinking text");
+            assert!(!text.contains("sig"), "{format:?} leaked the signature");
+            assert!(text.contains("visible"), "{format:?} lost the answer");
+        }
+    }
+
+    /// An output-token cut can land mid-`tool_use`, leaving truncated JSON in
+    /// the accumulated arguments. Legacy does not fail there: `parsed ?? {}`
+    /// (`src/utils/messages.ts:2694`), whose comment states "We fall back to {}
+    /// which means downstream validation sees empty input". The port used to
+    /// bail (`incomplete streamed tool arguments`), turning a recoverable cut
+    /// into a dead run — the case `is_output_limit_stop` exists to handle.
+    #[test]
+    fn truncated_streamed_tool_input_falls_back_to_an_empty_object() {
+        let mut state = RichStream::new(ApiFormat::Anthropic);
+        for frame in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"Write","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"a\""}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"max_tokens"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            state.accept(frame, &mut |_| {}).unwrap();
+        }
+        let turn = state
+            .finish()
+            .expect("a cut mid-tool-call must not fail the stream");
+        assert_eq!(turn.tool_calls.len(), 1, "the call survives");
+        assert_eq!(
+            turn.tool_calls[0].input,
+            json!({}),
+            "unparseable streamed input becomes the empty object, as legacy"
+        );
+        // The truncation is still reported, so the loop can resume it.
+        assert_eq!(turn.status, TurnStatus::Incomplete("max_tokens".into()));
+    }
+
+    /// The fallback is only for input that CANNOT parse. A value that parses to
+    /// a non-object is still refused, because every tool's schema is an object.
+    #[test]
+    fn a_parsed_non_object_tool_input_is_still_refused() {
+        let mut state = RichStream::new(ApiFormat::Anthropic);
+        for frame in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"Read","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"[1,2]"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            state.accept(frame, &mut |_| {}).unwrap();
+        }
+        assert!(
+            state
+                .finish()
+                .unwrap_err()
+                .to_string()
+                .contains("invalid or duplicate streamed provider tool call"),
+            "a well-formed non-object input must not be silently emptied"
+        );
+    }
+
+    /// The duplicate-text rule: the SDK sometimes puts text in
+    /// `content_block_start` and then repeats the same text in a
+    /// `content_block_delta` (`src/services/api/claude.ts:2157-2166`, which
+    /// overwrites the start block with `text: ''` because "there doesn't seem to
+    /// be a way to detect when a content_block_delta message duplicates the
+    /// text"). Only deltas may accumulate, so `start{text:"HELO"}` followed by
+    /// `delta{text_delta:"HELO"}` renders `HELO` — not `HELOHELO`.
+    #[test]
+    fn text_in_the_start_block_is_discarded_so_deltas_do_not_duplicate_it() {
+        let mut state = RichStream::new(ApiFormat::Anthropic);
+        let mut rendered = String::new();
+        for frame in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"HELO"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"HELO"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            state
+                .accept(frame, &mut |event| {
+                    if let RichEvent::Text(delta) = event {
+                        rendered.push_str(&delta);
+                    }
+                })
+                .unwrap();
+        }
+        let turn = state.finish().unwrap();
+        // The accumulated answer and what the UI was streamed both say HELO.
+        assert_eq!(turn.text(), "HELO world");
+        assert_eq!(rendered, "HELO world");
+        // The start text alone is never surfaced to the caller either: one block
+        // carries the whole answer, so a client that renders every
+        // `RichEvent::Text` cannot double it.
+        assert_eq!(turn.content.len(), 1);
+        assert!(
+            matches!(&turn.content[0], ContentBlock::Text(text) if text == "HELO world"),
+            "{:?}",
+            turn.content
+        );
+    }
+
+    /// The other half of the rule: discarding the start text must not discard
+    /// the text. A provider that leaves the start block empty and carries
+    /// everything in deltas — the ordinary shape — still renders in full, and
+    /// the block keeps its index so a later block cannot take its place.
+    #[test]
+    fn an_empty_start_block_still_accumulates_its_deltas() {
+        let mut state = RichStream::new(ApiFormat::Anthropic);
+        for frame in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"HELO"}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":"ignored"}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":" world"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            state.accept(frame, &mut |_| {}).unwrap();
+        }
+        let turn = state.finish().unwrap();
+        assert_eq!(turn.text(), "HELO world");
+        // Two separate blocks, in index order, each holding only its deltas.
+        assert_eq!(turn.content.len(), 2);
+        let texts: Vec<&str> = turn
+            .content
+            .iter()
+            .map(|block| match block {
+                ContentBlock::Text(text) => text.as_str(),
+                other => panic!("expected text blocks, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(texts, vec!["HELO", " world"]);
+    }
+
+    /// Discarding the start *payload* must not discard the start *fact*: the
+    /// block has to stay open so its later deltas land at the right index, which
+    /// is what keeps a text block ahead of a `tool_use` that follows it.
+    #[test]
+    fn discarding_start_text_still_opens_the_block_for_its_deltas() {
+        let mut state = RichStream::new(ApiFormat::Anthropic);
+        for frame in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"HELO"}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"Read","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"HELO"}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"a\"}"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            state.accept(frame, &mut |_| {}).unwrap();
+        }
+        let turn = state.finish().unwrap();
+        // The text block exists (its slot survived) and holds exactly the delta.
+        assert!(
+            matches!(&turn.content[0], ContentBlock::Text(text) if text == "HELO"),
+            "{:?}",
+            turn.content
+        );
+        assert!(matches!(&turn.content[1], ContentBlock::ToolUse(_)));
+    }
+
+    #[test]
+    fn anthopic_stream_preserves_mixed_block_order_and_usage() {
+        let mut state = RichStream::new(ApiFormat::Anthropic);
+        let mut events = Vec::new();
+        for frame in [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":2}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello"}}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"id1","name":"Read","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"a\"}"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            state
+                .accept(frame, &mut |event| events.push(event))
+                .unwrap();
+        }
+        let turn = state.finish().unwrap();
+        assert_eq!(turn.text(), "hello");
+        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
+        assert!(matches!(turn.content[0], ContentBlock::Text(_)));
+        assert!(matches!(turn.content[1], ContentBlock::ToolUse(_)));
+        assert_eq!(turn.usage.unwrap()["output_tokens"], 3);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RichEvent::FirstToken))
+        );
+    }
+
+    #[test]
+    fn responses_stream_parses_tool_call_and_reports_incomplete() {
+        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
+        for frame in [
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c","name":"Read","arguments":""}}"#,
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"file_path\":\"a\"}"}"#,
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c","name":"Read","arguments":"{\"file_path\":\"a\"}"}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1}}}"#,
+        ] {
+            state.accept(frame, &mut |_| {}).unwrap();
+        }
+        assert_eq!(
+            state.finish().unwrap().tool_calls[0].input["file_path"],
+            "a"
+        );
+        let mut incomplete = RichStream::new(ApiFormat::OpenaiResponses);
+        incomplete.accept(r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#, &mut |_| {}).unwrap();
+        assert_eq!(
+            incomplete.finish().unwrap().status,
+            TurnStatus::Incomplete("max_output_tokens".into())
+        );
+        let mut unsupported = RichStream::new(ApiFormat::OpenaiResponses);
+        assert!(unsupported.accept(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"unknown"}}"#, &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn provider_kinds_cover_every_format_and_round_trip() {
+        for (format, kind) in [
+            (ApiFormat::Anthropic, ProviderKind::Anthropic),
+            (ApiFormat::Openai, ProviderKind::OpenAiChat),
+            (ApiFormat::OpenaiResponses, ProviderKind::OpenAiResponses),
+        ] {
+            assert_eq!(ProviderKind::from_format(format), kind);
+            assert_eq!(adapter_for(kind).kind(), kind);
+            assert_eq!(adapter(format).kind(), kind);
+        }
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+        ] {
+            assert_eq!(adapter_for(kind).kind(), kind);
+            assert!(!kind.as_str().is_empty());
+            assert_eq!(ProviderKind::from_name(kind.as_str()), Some(kind));
+        }
+        assert_eq!(
+            ProviderKind::from_name(" Gemini "),
+            Some(ProviderKind::Gemini)
+        );
+        assert_eq!(ProviderKind::from_name("bogus"), None);
+        assert!(ProviderKind::Anthropic.is_anthropic_messages());
+        assert!(ProviderKind::Bedrock.is_anthropic_messages());
+        assert!(ProviderKind::Vertex.is_anthropic_messages());
+        assert!(!ProviderKind::Gemini.is_anthropic_messages());
+        assert!(ProviderKind::Anthropic.accepts_client_request_id());
+        assert!(ProviderKind::Gemini.accepts_client_request_id());
+        assert!(!ProviderKind::Bedrock.accepts_client_request_id());
+        assert!(!ProviderKind::Vertex.accepts_client_request_id());
+        assert_eq!(
+            adapter_for(ProviderKind::Gemini).auth_scheme(),
+            AuthScheme::GoogleApiKey
+        );
+        assert_eq!(
+            adapter_for(ProviderKind::Anthropic).auth_scheme(),
+            AuthScheme::AnthropicApiKey
+        );
+        assert_eq!(
+            adapter_for(ProviderKind::OpenAiChat).auth_scheme(),
+            AuthScheme::Bearer
+        );
+        assert_eq!(
+            adapter_for(ProviderKind::Bedrock).auth_scheme(),
+            AuthScheme::Signed
+        );
+    }
+
+    /// The `ProviderKind` set is a *wire family* list, and Microsoft Foundry is
+    /// deliberately absent from it. Foundry speaks Anthropic Messages (legacy
+    /// builds `AnthropicFoundry` from the same `defaultHeaders`/`ARGS` as the 1P
+    /// client, `src/services/api/client.ts:230-236`), so the body encoders here
+    /// would work; what cannot be derived from `src/` is the request URL and the
+    /// authorization header, both decided inside `@anthropic-ai/foundry-sdk`
+    /// (which is not a dependency of this tree). Folding the name onto
+    /// `Anthropic` is therefore the one move that must stay impossible: it would
+    /// look like support and send traffic to a guessed endpoint.
+    /// `config::env_provider_selection` is what refuses the enable variable;
+    /// this pins that no spelling of the provider name selects a family.
+    #[test]
+    fn microsoft_foundry_names_no_wire_family() {
+        for name in [
+            "foundry",
+            "microsoft-foundry",
+            "azure",
+            "azure-foundry",
+            "azure-openai",
+            "aoai",
+            "openai", // real, and NOT a Foundry alias
+        ] {
+            let resolved = ProviderKind::from_name(name);
+            if name == "openai" {
+                assert_eq!(resolved, Some(ProviderKind::OpenAiChat), "{name}");
+            } else {
+                assert_eq!(resolved, None, "{name} must not resolve a wire family");
+            }
+        }
+        // No variant's canonical name mentions Foundry either, so a settings
+        // round-trip cannot invent one.
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+        ] {
+            assert!(
+                !kind.as_str().contains("foundry"),
+                "{} leaks a Foundry name",
+                kind.as_str()
+            );
+            assert_eq!(ProviderKind::from_name(kind.as_str()), Some(kind));
+        }
+        // A *user-pointed* Anthropic-Messages endpoint is the documented way out
+        // of the error, so the plain adapter must stay reachable and must keep
+        // the Messages shape and path.
+        assert!(ProviderKind::Anthropic.is_anthropic_messages());
+        let body = adapter_for(ProviderKind::Anthropic)
+            .body("claude-opus-4-6", 1024, &[Message::user("hi")], false)
+            .unwrap();
+        assert_eq!(body["model"], "claude-opus-4-6");
+        assert_eq!(adapter_for(ProviderKind::Anthropic).path(), "messages");
+    }
+
+    /// Legacy puts the model on the wire through `normalizeModelStringForAPI`
+    /// (`src/services/api/claude.ts:1706`), which strips the client-side
+    /// `[<digits>][k|m]` context marker (`src/utils/model/model.ts:744-746` →
+    /// `src/utils/context.ts:78-80`), while the capability gates keep the raw
+    /// name. A `[1m]` model must therefore still send the bare id.
+    #[test]
+    fn anthropic_wire_model_drops_the_context_marker_the_gates_still_see() {
+        let body = adapter(ApiFormat::Anthropic)
+            .rich_body(
+                "claude-sonnet-4-6[1m]",
+                1024,
+                &[RichMessage::user("hi")],
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(body["model"], "claude-sonnet-4-6");
+        // A model with no marker is untouched, and a marker on a non-Anthropic
+        // wire is not this function's business.
+        let plain = adapter(ApiFormat::Anthropic)
+            .rich_body(
+                "claude-sonnet-4-6",
+                1024,
+                &[RichMessage::user("hi")],
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(plain["model"], "claude-sonnet-4-6");
+    }
+
+    /// Legacy always includes the `tools` key, so a tool-less request sends
+    /// `"tools": []` rather than omitting the field
+    /// (`src/services/api/claude.ts:1717` `tools: allTools`).
+    #[test]
+    fn anthropic_body_always_carries_the_tools_key_even_when_empty() {
+        let body = adapter(ApiFormat::Anthropic)
+            .rich_body(
+                "m",
+                1024,
+                &[RichMessage::user("hi")],
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        let tools = body
+            .get("tools")
+            .and_then(Value::as_array)
+            .expect("the tools key must be present");
+        assert!(tools.is_empty(), "{tools:?}");
+    }
+
+    #[test]
+    fn static_token_signer_supplies_bearer_authorization() {
+        let signer = StaticTokenSigner::new("secret-token").unwrap();
+        assert_eq!(signer.name(), "bearer-token");
+        let request = SigningRequest {
+            method: "POST",
+            host: "bedrock-runtime.us-east-1.amazonaws.com",
+            path: "/model/m/invoke",
+            region: Some("us-east-1"),
+            service: Some("bedrock"),
+        };
+        assert_eq!(
+            signer.authorization(&request, b"{}").unwrap(),
+            "Bearer secret-token"
+        );
+        assert!(StaticTokenSigner::new("  ").is_err());
+    }
+
+    #[test]
+    fn gemini_request_encodes_system_tools_choice_and_thinking() {
+        let options = RichOptions {
+            tools: vec![ToolDefinition::new(
+                "Read",
+                "read",
+                json!({"type":"object"}),
+            )],
+            tool_choice: Some("auto".into()),
+            reasoning_effort: Some("high".into()),
+            ..RichOptions::default()
+        };
+        let body = adapter_for(ProviderKind::Gemini)
+            .rich_body(
+                "gemini-2.5-pro",
+                2048,
+                &[RichMessage::user("hi"), RichMessage::user("again")],
+                &options,
+                true,
+            )
+            .unwrap();
+        assert_eq!(body["contents"][0]["role"], "user");
+        assert_eq!(body["contents"][0]["parts"][0]["text"], "hi");
+        assert_eq!(body["tools"][0]["functionDeclarations"][0]["name"], "Read");
+        assert_eq!(body["toolConfig"]["functionCallingConfig"]["mode"], "AUTO");
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], 2048);
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            8192
+        );
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["includeThoughts"],
+            true
+        );
+        // Gemini selects streaming through the URL, never a body flag.
+        assert!(body.get("stream").is_none());
+        // `none` disables thinking entirely, matching the legacy budget map.
+        let quiet = adapter_for(ProviderKind::Gemini)
+            .rich_body(
+                "gemini-2.5-pro",
+                16,
+                &[RichMessage::user("hi")],
+                &RichOptions {
+                    reasoning_effort: Some("none".into()),
+                    ..RichOptions::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert!(quiet["generationConfig"].get("thinkingConfig").is_none());
+        assert!(
+            adapter_for(ProviderKind::Gemini)
+                .rich_body(
+                    "gemini-2.5-pro",
+                    16,
+                    &[RichMessage::user("hi")],
+                    &RichOptions {
+                        reasoning_effort: Some("bogus".into()),
+                        ..RichOptions::default()
+                    },
+                    false,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("reasoning_effort")
+        );
+        // A named tool forces ANY plus the allowed name.
+        let forced = adapter_for(ProviderKind::Gemini)
+            .rich_body(
+                "gemini-2.5-pro",
+                16,
+                &[RichMessage::user("hi")],
+                &RichOptions {
+                    tools: vec![ToolDefinition::new(
+                        "Read",
+                        "read",
+                        json!({"type":"object"}),
+                    )],
+                    tool_choice: Some("Read".into()),
+                    ..RichOptions::default()
+                },
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            forced["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"][0],
+            "Read"
+        );
+    }
+
+    #[test]
+    fn gemini_plain_body_and_system_instruction() {
+        let body = adapter_for(ProviderKind::Gemini)
+            .body(
+                "gemini-2.5-pro",
+                512,
+                &[
+                    Message::system("guide".into()),
+                    Message::user("hi"),
+                    Message::assistant("answer".into()),
+                ],
+                true,
+            )
+            .unwrap();
+        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "guide");
+        assert_eq!(body["contents"][0]["role"], "user");
+        assert_eq!(body["contents"][1]["role"], "model");
+        assert_eq!(body["contents"][1]["parts"][0]["text"], "answer");
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], 512);
+        assert!(
+            adapter_for(ProviderKind::Gemini)
+                .body(
+                    "gemini-2.5-pro",
+                    16,
+                    &[Message::system("only".into())],
+                    false
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn gemini_reused_synthetic_ids_do_not_relabel_earlier_tool_results() {
+        let mut messages = vec![RichMessage::user("go")];
+        for name in ["ToolSearch", "Read"] {
+            messages.push(RichMessage {
+                is_meta: None,
+                role: "assistant".into(),
+                content: vec![ContentBlock::ToolUse(ToolCall {
+                    id: "gemini-call-1".into(),
+                    name: name.into(),
+                    input: json!({}),
+                })],
+            });
+            messages.push(RichMessage::tool_results([ToolResult::success(
+                "gemini-call-1",
+                name,
+            )]));
+        }
+        let body = adapter_for(ProviderKind::Gemini)
+            .rich_body(
+                "gemini-2.5-pro",
+                16,
+                &messages,
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "ToolSearch"
+        );
+        assert_eq!(
+            body["contents"][4]["parts"][0]["functionResponse"]["name"],
+            "Read"
+        );
+    }
+
+    #[test]
+    fn gemini_tool_results_carry_the_declared_tool_name() {
+        let messages = vec![
+            RichMessage::user("read a"),
+            RichMessage {
+                is_meta: None,
+                role: "assistant".into(),
+                content: vec![ContentBlock::ToolUse(ToolCall {
+                    id: "c1".into(),
+                    name: "Read".into(),
+                    input: json!({"file_path":"a"}),
+                })],
+            },
+            RichMessage::tool_results([ToolResult::success("c1", "contents")]),
+        ];
+        let body = adapter_for(ProviderKind::Gemini)
+            .rich_body(
+                "gemini-2.5-pro",
+                16,
+                &messages,
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            body["contents"][1]["parts"][0]["functionCall"]["name"],
+            "Read"
+        );
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["name"],
+            "Read"
+        );
+        assert_eq!(
+            body["contents"][2]["parts"][0]["functionResponse"]["response"]["content"],
+            "contents"
+        );
+        // Without the assistant turn there is no id-to-name mapping, so the
+        // request fails closed instead of sending an anonymous functionResponse.
+        assert!(
+            adapter_for(ProviderKind::Gemini)
+                .rich_body(
+                    "gemini-2.5-pro",
+                    16,
+                    &[
+                        RichMessage::user("read a"),
+                        RichMessage::tool_results([ToolResult::success("c1", "contents")]),
+                    ],
+                    &RichOptions::default(),
+                    false,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("no matching tool_use")
+        );
+        // Gemini accepts images only as inline base64 data.
+        let with_image = adapter_for(ProviderKind::Gemini)
+            .rich_body(
+                "gemini-2.5-pro",
+                16,
+                &[RichMessage {
+                    is_meta: None,
+                    role: "user".into(),
+                    content: vec![
+                        ContentBlock::Text("look".into()),
+                        ContentBlock::Image("data:image/png;base64,AAAA".into()),
+                    ],
+                }],
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(
+            with_image["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+            "image/png"
+        );
+        assert!(
+            adapter_for(ProviderKind::Gemini)
+                .rich_body(
+                    "gemini-2.5-pro",
+                    16,
+                    &[RichMessage {
+                        is_meta: None,
+                        role: "user".into(),
+                        content: vec![ContentBlock::Image("https://example.com/a.png".into())],
+                    }],
+                    &RichOptions::default(),
+                    false,
+                )
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn gemini_stream_emits_text_reasoning_and_tool_calls() {
+        let mut stream = RichStream::for_kind(ProviderKind::Gemini);
+        let mut events = Vec::new();
+        for frame in [
+            r#"{"candidates":[{"content":{"parts":[{"text":"think","thought":true}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read","args":{"file_path":"a"}}}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":4,"totalTokenCount":7}}"#,
+        ] {
+            stream
+                .accept(frame, &mut |event| events.push(event))
+                .unwrap();
+        }
+        assert!(stream.is_complete());
+        assert!(stream.emitted_any_content());
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.text(), "hidone");
+        assert_eq!(turn.status, TurnStatus::Completed);
+        // Legacy latches `tool_use` on functionCall (`geminiCompat.ts:501`) and
+        // the finishReason ternary (`:506`) never overwrites it, so this
+        // call+STOP stream stops as `tool_use`, not `end_turn`.
+        assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "toolu_gemini_1");
+        assert_eq!(turn.tool_calls[0].name, "Read");
+        assert_eq!(turn.tool_calls[0].input["file_path"], "a");
+        assert_eq!(turn.usage.unwrap()["output_tokens"], 4);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RichEvent::Reasoning(text) if text == "think"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RichEvent::ToolUseDelta { .. }))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, RichEvent::Usage(_)))
+        );
+        // A stream that never carries finishReason is not committed.
+        let mut truncated = RichStream::for_kind(ProviderKind::Gemini);
+        truncated
+            .accept(
+                r#"{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(!truncated.is_complete());
+        assert!(
+            truncated
+                .finish()
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete")
+        );
+        // MAX_TOKENS is reported as an incomplete turn.
+        let mut capped = RichStream::for_kind(ProviderKind::Gemini);
+        capped
+            .accept(
+                r#"{"candidates":[{"content":{"parts":[{"text":"cut"}]},"finishReason":"MAX_TOKENS"}]}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(
+            capped.finish().unwrap().status,
+            TurnStatus::Incomplete("max_tokens".into())
+        );
+    }
+
+    #[test]
+    fn gemini_non_streaming_turn_reads_calls_and_rejects_thoughts() {
+        let turn = adapter_for(ProviderKind::Gemini)
+            .turn(&json!({
+                "candidates":[{
+                    "content":{"parts":[
+                        {"text":"hello"},
+                        {"functionCall":{"name":"Read","args":{"file_path":"a"}}}
+                    ]},
+                    "finishReason":"STOP"
+                }],
+                "usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":3}
+            }))
+            .unwrap();
+        assert_eq!(turn.text(), "hello");
+        assert_eq!(turn.tool_calls[0].name, "Read");
+        assert_eq!(turn.tool_calls[0].id, "toolu_gemini_1");
+        assert_eq!(turn.usage.unwrap()["input_tokens"], 2);
+        // Thought parts cannot be replayed without their signature.
+        assert!(
+            adapter_for(ProviderKind::Gemini)
+                .turn(&json!({"candidates":[{"content":{"parts":[{"text":"t","thought":true}]},"finishReason":"STOP"}]}))
+                .unwrap_err()
+                .to_string()
+                .contains("signature")
+        );
+        // A candidate with no output at all is not a successful turn.
+        assert!(
+            adapter_for(ProviderKind::Gemini)
+                .turn(&json!({"candidates":[{"content":{"parts":[]},"finishReason":"SAFETY"}]}))
+                .is_err()
+        );
+        assert!(
+            adapter_for(ProviderKind::Gemini)
+                .turn(&json!({"candidates":[{"content":{"parts":[{"text":"a"}]}},{"content":{"parts":[{"text":"b"}]}}]}))
+                .is_err()
+        );
+        // Reasoning replay is refused rather than silently dropped.
+        assert!(
+            adapter_for(ProviderKind::Gemini)
+                .rich_body(
+                    "gemini-2.5-pro",
+                    16,
+                    &[RichMessage {
+                        is_meta: None,
+                        role: "assistant".into(),
+                        content: vec![ContentBlock::Reasoning("private".into())],
+                    }],
+                    &RichOptions::default(),
+                    false,
+                )
+                .unwrap_err()
+                .to_string()
+                .contains("signature")
+        );
+    }
+
+    #[test]
+    fn bedrock_and_vertex_use_anthropic_wire_format_without_a_model_field() {
+        for (kind, version) in [
+            (ProviderKind::Bedrock, BEDROCK_ANTHROPIC_VERSION),
+            (ProviderKind::Vertex, VERTEX_ANTHROPIC_VERSION),
+        ] {
+            let adapter = adapter_for(kind);
+            let body = adapter
+                .body(
+                    "claude-model",
+                    128,
+                    &[Message::system("guide".into()), Message::user("hi")],
+                    true,
+                )
+                .unwrap();
+            assert_eq!(body["anthropic_version"], version);
+            assert_eq!(body["max_tokens"], 128);
+            assert_eq!(body["system"], "guide");
+            assert_eq!(body["messages"][0]["content"], "hi");
+            assert!(body.get("model").is_none(), "model belongs in the URL");
+            if kind == ProviderKind::Bedrock {
+                // Bedrock frames streaming itself; `stream` is not a body field.
+                assert!(body.get("stream").is_none());
+            } else {
+                assert_eq!(body["stream"], true);
+            }
+            // The rich path keeps Anthropic tool encoding and the version field.
+            let options = RichOptions {
+                tools: vec![ToolDefinition::new(
+                    "Read",
+                    "read",
+                    json!({"type":"object"}),
+                )],
+                tool_choice: Some("auto".into()),
+                ..Default::default()
+            };
+            let rich = adapter
+                .rich_body(
+                    "claude-model",
+                    128,
+                    &[RichMessage::user("hi")],
+                    &options,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(rich["anthropic_version"], version);
+            assert_eq!(rich["tools"][0]["name"], "Read");
+            assert_eq!(rich["tool_choice"]["type"], "auto");
+            assert!(rich.get("model").is_none());
+            // Response decoding is shared with the direct Anthropic API.
+            let wire = json!({"content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn"});
+            assert_eq!(adapter.text(&wire).unwrap(), "hello");
+            let turn = adapter
+                .turn(&json!({"content":[{"type":"tool_use","id":"c","name":"Read","input":{}}],"stop_reason":"tool_use"}))
+                .unwrap();
+            assert_eq!(turn.tool_calls[0].id, "c");
+        }
+    }
+
+    #[test]
+    fn bedrock_streaming_reuses_the_anthropic_event_parse() {
+        // The AWS event-stream framing is unwrapped by the transport's
+        // `FrameSource::EventStream` before `RichStream::accept` sees it, so a
+        // Bedrock stream delivers the *same* Anthropic event JSON a direct
+        // call does. This is the point of the framing decoder: it changes the
+        // transport, not the model grammar.
+        let mut bedrock = RichStream::for_kind(ProviderKind::Bedrock);
+        let mut events = Vec::new();
+        for frame in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            bedrock
+                .accept(frame, &mut |event| events.push(event))
+                .unwrap();
+        }
+        let turn = bedrock.finish().unwrap();
+        assert_eq!(turn.text(), "hi");
+        assert_eq!(turn.status, TurnStatus::Completed);
+    }
+
+    #[test]
+    fn bedrock_streaming_still_fails_closed_on_an_unframable_event() {
+        // Replacing the old "Bedrock always bails" assertion: the bail now
+        // belongs one layer down (a bad event-stream frame never becomes a JSON
+        // event, see `api::event_stream` tests). At this layer a Bedrock stream
+        // that is handed a non-Anthropic-shaped event — an unframed payload that
+        // slipped through — must still be rejected, not mis-parsed into an empty
+        // answer. This is the same guard the Anthropic arm enforces.
+        let mut bedrock = RichStream::for_kind(ProviderKind::Bedrock);
+        let error = bedrock
+            .accept(r#"{"content":[{"type":"text","text":"hi"}]}"#, &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unsupported Anthropic SSE event") || error.contains("type"),
+            "{error}"
+        );
+        // Vertex streams the same Anthropic SSE format and parses normally.
+        let mut vertex = RichStream::for_kind(ProviderKind::Vertex);
+        let mut events = Vec::new();
+        for frame in [
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            r#"{"type":"message_stop"}"#,
+        ] {
+            vertex
+                .accept(frame, &mut |event| events.push(event))
+                .unwrap();
+        }
+        let turn = vertex.finish().unwrap();
+        assert_eq!(turn.text(), "hi");
+        assert_eq!(turn.status, TurnStatus::Completed);
+    }
+
+    /// Legacy clamps the OpenAI-family request budget once and feeds that single
+    /// value to all three converters:
+    /// `const maxTokensForCompat = Math.min(params.max_tokens ?? CAPPED_DEFAULT_MAX_TOKENS, 8192)`
+    /// (`src/services/api/claude.ts:1840`), consumed by Gemini at `:1850`,
+    /// Responses at `:1896` and Chat at `:1924`. The Anthropic path never sees it
+    /// — `:1944` posts `params` untouched — so a large configured budget must
+    /// still reach an Anthropic body verbatim.
+    #[test]
+    fn compat_bodies_clamp_max_tokens_to_8192() {
+        let oversized = 32_000u32;
+        // The field name differs per wire format: `max_tokens` for Chat
+        // (`openaiCompat.ts:56`), `max_output_tokens` for Responses
+        // (`openaiResponsesCompat.ts:237`), `maxOutputTokens` for Gemini
+        // (`geminiCompat.ts:297`).
+        let chat = CHAT
+            .rich_body(
+                "deepseek-v3",
+                oversized,
+                &[RichMessage::user("hi")],
+                &RichOptions::default(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(chat["max_tokens"], 8192);
+        let responses = RESPONSES
+            .rich_body(
+                "gpt-5",
+                oversized,
+                &[RichMessage::user("hi")],
+                &RichOptions::default(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(responses["max_output_tokens"], 8192);
+        let gemini = GEMINI
+            .rich_body(
+                "gemini-2.5-pro",
+                oversized,
+                &[RichMessage::user("hi")],
+                &RichOptions::default(),
+                false,
+            )
+            .unwrap();
+        assert_eq!(gemini["generationConfig"]["maxOutputTokens"], 8192);
+        // The plain (non-rich) bodies are the same wire and clamp identically.
+        assert_eq!(
+            CHAT.body("m", oversized, &[Message::user("hi")], false)
+                .unwrap()["max_tokens"],
+            8192
+        );
+        assert_eq!(
+            RESPONSES
+                .body("m", oversized, &[Message::user("hi")], false)
+                .unwrap()["max_output_tokens"],
+            8192
+        );
+        assert_eq!(
+            GEMINI
+                .body("gemini-2.5-pro", oversized, &[Message::user("hi")], false)
+                .unwrap()["generationConfig"]["maxOutputTokens"],
+            8192
+        );
+        // At or below the limit the value is forwarded untouched — the clamp is
+        // an upper bound, not a rounding of every request to 8192.
+        assert_eq!(
+            CHAT.body("m", 8192, &[Message::user("hi")], false).unwrap()["max_tokens"],
+            8192
+        );
+        assert_eq!(
+            CHAT.body("m", 4096, &[Message::user("hi")], false).unwrap()["max_tokens"],
+            4096
+        );
+        assert_eq!(
+            GEMINI
+                .body("gemini-2.5-pro", 16, &[Message::user("hi")], false)
+                .unwrap()["generationConfig"]["maxOutputTokens"],
+            16
+        );
+        // The Anthropic family is exempt: same oversized budget, unclamped.
+        let anthropic = ANTHROPIC
+            .rich_body(
+                "claude-sonnet-4-5",
+                oversized,
+                &[RichMessage::user("hi")],
+                &RichOptions::default(),
+                true,
+            )
+            .unwrap();
+        assert_eq!(anthropic["max_tokens"], oversized);
+    }
+
+    /// The `is_error` key is per-tool, not blanket. Legacy's non-shell mappers
+    /// return the block without the key (`src/tools/MCPTool/MCPTool.ts:70-76`,
+    /// `ConfigTool.ts:411-424`), its Bash/PowerShell mappers return
+    /// `is_error: interrupted` (`src/tools/BashTool/BashTool.tsx:621`,
+    /// `src/tools/PowerShellTool/PowerShellTool.tsx:434`) so a completed command
+    /// DOES send `false`, and every failure path writes `true`
+    /// (`src/services/tools/toolExecution.ts:402/481/671/724/1034`).
+    #[test]
+    fn tool_result_error_flag_is_omitted_per_tool_not_blanket() {
+        let encode = |result: ToolResult| {
+            {
+                ANTHROPIC
+                    .rich_body(
+                        "m",
+                        100,
+                        &[RichMessage::user("hi"), RichMessage::tool_results([result])],
+                        &RichOptions::default(),
+                        false,
+                    )
+                    .unwrap()
+            }
+            .pointer("/messages/1/content/0")
+            .cloned()
+            .unwrap()
+        };
+        // A tool whose mapper omits it: no key at all.
+        let omitted = encode(ToolResult::success("t1", "out"));
+        assert!(
+            omitted.get("is_error").is_none(),
+            "a non-shell success must not carry is_error: {omitted}"
+        );
+        // Bash/PowerShell, command completed: the key is present and false.
+        let shell_ok = encode(ToolResult::sent("t2", "out", false));
+        assert_eq!(
+            shell_ok.get("is_error"),
+            Some(&json!(false)),
+            "a completed shell result sends is_error:false: {shell_ok}"
+        );
+        // Any failure, however produced: true.
+        let failed = encode(ToolResult::failure("t3", "boom"));
+        assert_eq!(failed.get("is_error"), Some(&json!(true)), "{failed}");
+        // A shell command aborted while running sends is_error:true as well.
+        let interrupted = encode(ToolResult::sent("t4", "out", true));
+        assert_eq!(
+            interrupted.get("is_error"),
+            Some(&json!(true)),
+            "{interrupted}"
+        );
+        // Fail-closed derivation: a result the executor marks failed must never
+        // look like a success on the wire, even with an absent error_flag (this
+        // is what a session file written before the field exists deserialises
+        // to).
+        let stale = encode(ToolResult {
+            id: "t5".into(),
+            content: "boom".into(),
+            content_blocks: None,
+            data: None,
+            is_error: true,
+            error_flag: None,
+        });
+        assert_eq!(
+            stale.get("is_error"),
+            Some(&json!(true)),
+            "is_error:true forces the key regardless of error_flag: {stale}"
+        );
+    }
+
+    /// API constraint: `is_error` tool_results must contain only text blocks
+    /// (`sanitizeErrorToolResultContent` messages.ts:1884, `smooshIntoToolResult`
+    /// messages.ts:2550). A non-text block under `is_error:true` triggers a 400
+    /// "all content must be type text if is_error is true" on every call. The
+    /// fix in `anthropic_blocks` strips non-text blocks from error results,
+    /// merging text blocks with `\n\n` exactly as legacy does.
+    #[test]
+    fn is_error_tool_result_strips_non_text_blocks() {
+        let encode = |result: ToolResult| {
+            ANTHROPIC
+                .rich_body(
+                    "m",
+                    100,
+                    &[RichMessage::user("hi"), RichMessage::tool_results([result])],
+                    &RichOptions::default(),
+                    false,
+                )
+                .unwrap()
+                .pointer("/messages/1/content/0")
+                .cloned()
+                .unwrap()
+        };
+        // Error with image + text: image stripped, text kept.
+        let err_image = encode(ToolResult {
+            id: "t-img".into(),
+            content: "failed to read image".into(),
+            content_blocks: Some(vec![
+                json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}),
+                json!({"type":"text","text":"failed to read image"}),
+            ]),
+            data: None,
+            is_error: true,
+            error_flag: Some(true),
+        });
+        assert_eq!(err_image.get("is_error"), Some(&json!(true)), "{err_image}");
+        let content = err_image
+            .get("content")
+            .and_then(Value::as_array)
+            .expect("array content");
+        assert_eq!(content.len(), 1, "non-text stripped: {err_image}");
+        assert_eq!(content[0]["type"], "text");
+        assert_eq!(content[0]["text"], "failed to read image");
+
+        // Error with only non-text: becomes empty array (legacy: textOnly = []).
+        let err_only_image = encode(ToolResult {
+            id: "t-only".into(),
+            content: "failed".into(),
+            content_blocks: Some(vec![
+                json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}),
+            ]),
+            data: None,
+            is_error: true,
+            error_flag: Some(true),
+        });
+        assert_eq!(
+            err_only_image
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|a| a.len()),
+            Some(0),
+            "{err_only_image}"
+        );
+
+        // Success with image: untouched (no is_error key).
+        let ok_image = encode(ToolResult {
+            id: "t-ok".into(),
+            content: "read image".into(),
+            content_blocks: Some(vec![
+                json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}),
+            ]),
+            data: None,
+            is_error: false,
+            error_flag: None,
+        });
+        assert!(ok_image.get("is_error").is_none(), "{ok_image}");
+        assert_eq!(
+            ok_image
+                .get("content")
+                .and_then(Value::as_array)
+                .map(|a| a.len()),
+            Some(1),
+            "success keeps non-text: {ok_image}"
+        );
+    }
+
+    /// The compat-wire half of audit gap #23 (closed alongside #22): legacy
+    /// computes `temperature` ONCE (`claude.ts:1699-1701,1723`) and every
+    /// compat conversion passes `params.temperature` through unchanged
+    /// (`openaiCompat.ts:254`, `openaiResponsesCompat.ts:236`,
+    /// `geminiCompat.ts:295-296`), so all four bodies must carry the same
+    /// config-only rule. The Anthropic arm is covered by the wire tests in
+    /// `tests/api_protocol_verification.rs`; this pins the three compat shapes
+    /// in both thinking states, at the one place the placement differs:
+    /// Gemini nests it in `generationConfig`.
+    #[test]
+    fn config_temperature_reaches_all_four_wires_in_their_own_spelling() {
+        let messages = || vec![RichMessage::user("hi")];
+        for thinking_off in [false, true] {
+            let options = RichOptions {
+                thinking_mode: thinking_off.then(|| "disabled".to_owned()),
+                ..RichOptions::default()
+            };
+            let expected = thinking_off.then(|| json!(1));
+            let label = if thinking_off { "off" } else { "on" };
+            for (kind, path) in [
+                (ProviderKind::Anthropic, "temperature"),
+                (ProviderKind::OpenAiChat, "temperature"),
+                (ProviderKind::OpenAiResponses, "temperature"),
+                (ProviderKind::Gemini, "generationConfig.temperature"),
+            ] {
+                let body = adapter_for(kind)
+                    .rich_body("m", 1024, &messages(), &options, false)
+                    .unwrap();
+                let measured = match path {
+                    "temperature" => body.get("temperature").cloned(),
+                    _ => body["generationConfig"].get("temperature").cloned(),
+                };
+                assert_eq!(
+                    measured,
+                    expected,
+                    "{kind:?} with thinking {label}: {path} at {path:?} must be \
+                     {:?}, body keys: {:?}",
+                    expected,
+                    body.as_object().map(|m| m.keys().collect::<Vec<_>>())
+                );
+            }
+        }
+        // The env kill switch selects the SAME value rule as the flag, on every
+        // wire — this is the `!isEnvTruthy(CLAUDE_CODE_DISABLE_THINKING)` term
+        // of hasThinking (`claude.ts:1602-1604`), not a fifth behaviour.
+        let gates = ThinkingGates::from_lookup(|name| {
+            (name == "CLAUDE_CODE_DISABLE_THINKING").then(|| "1".to_owned())
+        });
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+        ] {
+            assert_eq!(
+                config_temperature(&RichOptions::default(), &gates),
+                Some(json!(1)),
+                "{kind:?} would drop the env kill switch"
+            );
+            // A per-model / per-call-site default-enabled thinking config is
+            // not what this env disables: with thinking ENABLED explicitly the
+            // key stays absent even under the env? No — the env term wins
+            // (`:1603`), so an enabled flag still yields temperature. Pinned:
+            let enabled = RichOptions {
+                thinking_mode: Some("enabled".into()),
+                ..RichOptions::default()
+            };
+            assert_eq!(
+                config_temperature(&enabled, &gates),
+                Some(json!(1)),
+                "CLAUDE_CODE_DISABLE_THINKING wins over --thinking enabled"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Named-frame boundaries. `accept` takes the whole `SseFrame` since the
+    // round-85 consolidation, so the parser itself can now be driven with the
+    // `event:` name a real wire carries; before that it saw only the data
+    // string and every name decision lived at the transport seam.
+    // -----------------------------------------------------------------------
+
+    /// `event: error` fails the stream on the NAME alone
+    /// (`@anthropic-ai/sdk/core/streaming.mjs:58-60`): the SDK's error branch
+    /// is reached without `JSON.parse`, so a body that is valid JSON but not
+    /// error-shaped is still an error. Without the rule the same frame parsed,
+    /// matched no event branch, and died as `unsupported Anthropic SSE event:
+    /// ` — an empty name, the provider's own words discarded (measured by the
+    /// round-85 discrimination revert).
+    #[test]
+    fn a_named_error_frame_fails_the_stream_even_when_its_body_is_innocuous() {
+        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
+        let error = stream
+            .accept(
+                SseFrame::named("error", r#"{"detail":"gateway hiccup"}"#),
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("provider SSE error"),
+            "the error name was not honoured: {error}"
+        );
+    }
+
+    /// The SDK's error payload is `safeJSON(sse.data) ?? sse.data`
+    /// (`streaming.mjs:59`; `safeJSON` is `JSON.parse` or `undefined`,
+    /// `values.mjs:86-93`), so a non-JSON body travels verbatim instead of
+    /// surfacing as `invalid provider SSE JSON` — the operator sees what the
+    /// provider actually said.
+    #[test]
+    fn a_named_error_frame_with_a_non_json_body_travels_verbatim() {
+        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
+        let error = stream
+            .accept(SseFrame::named("error", "upstream exploded"), &mut |_| {})
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("upstream exploded"),
+            "the raw body was not carried into the error: {error}"
+        );
+        assert!(
+            !error.to_string().contains("invalid provider SSE JSON"),
+            "an error frame must not be reported as a parse failure: {error}"
+        );
+    }
+
+    /// A JSON error body is mined for the provider's own sentence, matching the
+    /// extraction the body-shape check applies to error-shaped frames that
+    /// arrive without the name.
+    #[test]
+    fn a_named_error_frame_with_a_json_error_body_reports_the_provider_message() {
+        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
+        let error = stream
+            .accept(
+                SseFrame::named(
+                    "error",
+                    r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+                ),
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Overloaded"),
+            "the provider message was lost: {error}"
+        );
+    }
+
+    /// An error frame with NO body is an error, not a truncation. The SDK
+    /// reaches the `:58-60` branch without calling `JSON.parse`, so the empty
+    /// body never becomes `JSON.parse('')`; the error branch therefore outranks
+    /// the truncation rule for this name.
+    #[test]
+    fn an_empty_error_frame_is_an_error_not_a_truncation() {
+        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
+        let error = stream
+            .accept(SseFrame::named("error", ""), &mut |_| {})
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("provider SSE error"),
+            "the empty error frame was misclassified: {error}"
+        );
+        assert!(
+            !error.to_string().contains("truncated provider SSE event"),
+            "the truncation message fired for a name the SDK fails by name: {error}"
+        );
+    }
+
+    /// `event: ping` is `continue`d at `streaming.mjs:55-57` without `sse.data`
+    /// ever being read — a body that even LOOKS like an error must be ignored,
+    /// because the name decided before the body existed.
+    #[test]
+    fn a_ping_with_a_body_is_still_a_keepalive_on_anthropic() {
+        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
+        stream
+            .accept(
+                SseFrame::named(
+                    "ping",
+                    r#"{"type":"error","error":{"type":"api_error","message":"not real"}}"#,
+                ),
+                &mut |_| {},
+            )
+            .expect("a ping's body is never read, whatever it contains");
+    }
+
+    /// An unnamed empty frame is the SDK's no-name no-branch case and this
+    /// port's keep-alive. Inside the parser this was previously unreachable —
+    /// the transport seam classified it away.
+    #[test]
+    fn an_unnamed_empty_frame_is_a_keepalive_inside_the_parser() {
+        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
+        stream
+            .accept(SseFrame::unnamed(""), &mut |_| {})
+            .expect("an unnamed empty frame is a keep-alive");
+    }
+
+    /// A parsed Anthropic name with no body is a truncated event
+    /// (`JSON.parse('')` throws in the `:30-54` branches). Asserted at the
+    /// parser level: before the consolidation, `accept` could not see the name
+    /// and reported `invalid provider SSE JSON` for the same bytes.
+    #[test]
+    fn a_truncated_named_message_start_is_an_error_inside_the_parser() {
+        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
+        let error = stream
+            .accept(SseFrame::named("message_start", ""), &mut |_| {})
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("truncated provider SSE event")
+                && error.to_string().contains("message_start"),
+            "the truncation was not reported with its name: {error}"
+        );
+    }
+
+    /// The compat readers never read `event:` names
+    /// (`openaiCompat.ts:345-351` collects `data:` lines only), so a name
+    /// cannot make their wires strict: an empty body under a parsed Anthropic
+    /// name is still just a skip there.
+    #[test]
+    fn a_named_empty_frame_is_skipped_on_compat_wires() {
+        let mut stream = RichStream::for_kind(ProviderKind::OpenAiChat);
+        stream
+            .accept(SseFrame::named("message_start", ""), &mut |_| {})
+            .expect("compat wires skip empty bodies under any name");
+    }
+
+    /// An event arriving after the protocol's completion marker is a stream
+    /// that kept talking past its own end — the interruption guard both
+    /// readers apply. The frames are the minimal honest Anthropic turn: the
+    /// `message_stop` handler requires a preceding stop reason
+    /// (`Anthropic stream missing stop_reason`).
+    #[test]
+    fn an_event_after_the_completion_marker_is_rejected() {
+        let mut stream = RichStream::for_kind(ProviderKind::Anthropic);
+        for frame in [
+            SseFrame::named(
+                "message_start",
+                r#"{"type":"message_start","message":{"id":"m","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}"#,
+            ),
+            SseFrame::named(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            ),
+            SseFrame::named(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}"#,
+            ),
+            SseFrame::named(
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#,
+            ),
+            SseFrame::named("message_stop", r#"{"type":"message_stop"}"#),
+        ] {
+            stream.accept(frame, &mut |_| {}).unwrap();
+        }
+        let error = stream
+            .accept(
+                SseFrame::named(
+                    "content_block_delta",
+                    r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"late"}}"#,
+                ),
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("provider sent an event after stream completion"),
+            "the post-completion event was not rejected: {error}"
+        );
+    }
+
+    /// An `event: error` frame carries the name to `RichStream` end to end
+    /// through the real decoder: the wire bytes are SSE, and the failure must
+    /// surface from the parser that consumed them.
+    #[test]
+    fn a_wire_shaped_error_frame_fails_the_stream_through_the_decoder() {
+        use super::super::{FrameSource, ProviderKind as Kind};
+        let mut decoder = FrameSource::for_kind(Kind::Anthropic);
+        let frames = decoder
+            .push(b"event: error\ndata: {\"detail\":\"nope\"}\n\n")
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].event.as_deref(), Some("error"));
+        let mut stream = RichStream::for_kind(Kind::Anthropic);
+        let error = stream
+            .accept(frames.into_iter().next().unwrap(), &mut |_| {})
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("provider SSE error"),
+            "the decoder-committed error frame was not honoured: {error}"
+        );
+    }
+
+    /// Legacy `getBedrockRegionPrefix` / `applyBedrockRegionPrefix` /
+    /// `extractModelIdFromArn` / `isFoundationModel`
+    /// (`src/utils/model/bedrock.ts:181-265`) and the agent inheritance rule
+    /// (`src/utils/model/agent.ts:59-68`), byte-checked against the legacy
+    /// probe (`.tmp-r96-probe.mjs`): same inputs, same outputs.
+    #[test]
+    fn bedrock_region_prefix_helpers_match_legacy() {
+        assert_eq!(
+            bedrock_region_prefix("eu.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            Some("eu")
+        );
+        assert_eq!(
+            bedrock_region_prefix("us.anthropic.claude-3-7-sonnet-20250219-v1:0"),
+            Some("us")
+        );
+        assert_eq!(
+            bedrock_region_prefix(
+                "arn:aws:bedrock:ap-northeast-2:123:inference-profile/global.anthropic.claude-opus-4-6-v1"
+            ),
+            Some("global")
+        );
+        assert_eq!(
+            bedrock_region_prefix("anthropic.claude-3-5-sonnet-20241022-v2:0"),
+            None
+        );
+        assert_eq!(bedrock_region_prefix("claude-sonnet-4-5-20250929"), None);
+        assert_eq!(
+            bedrock_region_prefix(
+                "arn:aws:bedrock:us-east-1:123:foundation-model/anthropic.claude-sonnet-4-5-v1:0"
+            ),
+            None
+        );
+        assert_eq!(
+            bedrock_region_prefix(
+                "arn:aws:bedrock:us-east-1:123:inference-profile/apac.anthropic.claude-sonnet-4-5-v1:0"
+            ),
+            Some("apac")
+        );
+        assert_eq!(
+            bedrock_apply_region_prefix("us.anthropic.claude-sonnet-4-5-v1:0", "eu"),
+            "eu.anthropic.claude-sonnet-4-5-v1:0"
+        );
+        assert_eq!(
+            bedrock_apply_region_prefix("anthropic.claude-sonnet-4-5-v1:0", "eu"),
+            "eu.anthropic.claude-sonnet-4-5-v1:0"
+        );
+        assert_eq!(
+            bedrock_apply_region_prefix("claude-sonnet-4-5-20250929", "eu"),
+            "claude-sonnet-4-5-20250929"
+        );
+        assert_eq!(
+            bedrock_extract_model_id_from_arn(
+                "arn:aws:bedrock:us-east-1:123:inference-profile/us.anthropic.claude-sonnet-4-6-v1"
+            ),
+            "us.anthropic.claude-sonnet-4-6-v1"
+        );
+        assert_eq!(
+            bedrock_extract_model_id_from_arn("us.anthropic.claude-sonnet-4-6-v1"),
+            "us.anthropic.claude-sonnet-4-6-v1"
+        );
+        assert_eq!(
+            bedrock_extract_model_id_from_arn("arn:aws:bedrock:us-east-1:123"),
+            "arn:aws:bedrock:us-east-1:123"
+        );
+        assert!(bedrock_is_foundation_model(
+            "anthropic.claude-sonnet-4-5-v1:0"
+        ));
+        assert!(!bedrock_is_foundation_model("claude-sonnet-4-5-20250929"));
+        // Inheritance: non-Bedrock-format resolved ids pass through (legacy
+        // `applyBedrockRegionPrefix` returns first-party ids as-is); a spec
+        // that already carries its own prefix wins over the parent's.
+        assert_eq!(
+            bedrock_inherit_parent_region_prefix(
+                "claude-sonnet-4-6",
+                "sonnet",
+                Some("eu"),
+                ProviderKind::Bedrock
+            ),
+            "claude-sonnet-4-6"
+        );
+        assert_eq!(
+            bedrock_inherit_parent_region_prefix(
+                "us.anthropic.claude-sonnet-4-5-v1:0",
+                "us.anthropic.claude-sonnet-4-5-v1:0",
+                Some("eu"),
+                ProviderKind::Bedrock
+            ),
+            "us.anthropic.claude-sonnet-4-5-v1:0"
+        );
+        assert_eq!(
+            bedrock_inherit_parent_region_prefix(
+                "anthropic.claude-sonnet-4-5-v1:0",
+                "sonnet",
+                Some("eu"),
+                ProviderKind::Bedrock
+            ),
+            "eu.anthropic.claude-sonnet-4-5-v1:0"
+        );
+        assert_eq!(
+            bedrock_inherit_parent_region_prefix(
+                "anthropic.claude-sonnet-4-5-v1:0",
+                "sonnet",
+                Some("eu"),
+                ProviderKind::Vertex
+            ),
+            "anthropic.claude-sonnet-4-5-v1:0"
+        );
+    }
+
+    #[test]
+    fn bedrock_alias_defaults_are_the_configs_bedrock_column() {
+        // `ALL_MODEL_CONFIGS` bedrock column (configs.ts:30-84) with the 3P
+        // sonnet default (`model.ts:141-142` → sonnet45, not sonnet46).
+        assert_eq!(
+            bedrock_alias_default_model("haiku"),
+            Some("us.anthropic.claude-haiku-4-5-20251001-v1:0")
+        );
+        assert_eq!(
+            bedrock_alias_default_model("sonnet"),
+            Some("us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+        );
+        for alias in ["opus", "best", "opusplan"] {
+            assert_eq!(
+                bedrock_alias_default_model(alias),
+                Some("us.anthropic.claude-opus-4-6-v1")
+            );
+        }
+        assert_eq!(
+            bedrock_alias_default_model(" Sonnet "),
+            Some("us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+        );
+        assert_eq!(bedrock_alias_default_model("claude-opus-4-6"), None);
+        // Composed with inheritance: an alias spec under an eu parent lands on
+        // the eu profile (`getAgentModel`, agent.ts:59-68, over the resolved id).
+        let resolved = bedrock_alias_default_model("haiku").unwrap();
+        assert_eq!(
+            bedrock_inherit_parent_region_prefix(
+                resolved,
+                "haiku",
+                Some("eu"),
+                ProviderKind::Bedrock
+            ),
+            "eu.anthropic.claude-haiku-4-5-20251001-v1:0"
+        );
+    }
+}

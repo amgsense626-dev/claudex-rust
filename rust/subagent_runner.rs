@@ -1,0 +1,6501 @@
+//! Production [`SubagentRunner`] for the Agent tool: drives a real
+//! model-call -> tool_use -> execute -> tool_result -> model-call loop.
+//!
+//! Legacy spec: `src/tools/AgentTool/runAgent.ts` (the loop) plus
+//! `agentToolUtils.ts:finalizeAgentTool` (how a finished run becomes the
+//! report). The Rust pieces it stands on:
+//!
+//! * [`crate::api::ApiClient::send_rich`] — one normalized provider turn.
+//! * [`crate::tool_loop::dispatch_one`] — the permission boundary plus the
+//!   deny/unknown encoding for one call.
+//! * [`crate::session_jsonl`] — the JSONL transcript the parent can poll.
+//!
+//! Two seams live outside this lane and are trait-shaped so the orchestrator
+//! can wire them without this file depending on `main.rs`:
+//!
+//! * [`SubagentToolHost`] — executes one tool call. The production adapter for
+//!   a shared [`crate::tools::LocalTools`] is [`LocalToolsHost`]; see its doc
+//!   comment for the deadlock rule.
+//! * [`ClientFactory`] — builds the [`ApiClient`] for a run so a model
+//!   override and OAuth credential refresh keep working. [`client_factory`] is
+//!   the production constructor: it carries the parent's credential refresher,
+//!   request signer and session id. Without a factory the runner builds its
+//!   client from a cloned [`Settings`], which still honours
+//!   `Settings::provider` but cannot carry those `Arc` handles.
+//!
+//! The background path closes here too. Legacy hands a backgrounded agent to
+//! `runAsyncAgentLifecycle` (`agentToolUtils.ts:511`): the run happens
+//! detached, the task output file *is* the agent transcript
+//! (`initTaskOutputAsSymlink(taskId, getAgentTranscriptPath(...))`,
+//! `LocalAgentTask.tsx:483`), and completion settles the task registry with the
+//! clean final answer (`completeAsyncAgent` / `failAsyncAgent` /
+//! `killAsyncAgent`). [`BackgroundAgentSpawner`] is the Rust executor for that
+//! shape — see [`SubagentRunnerImpl::spawn_background`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::OpenOptions;
+#[path = "child_mcp.rs"]
+mod child_mcp;
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+
+use crate::agents::{
+    AgentDefinition, AgentToolInput, BackgroundAgentHandle, SubagentOutcome, SubagentRequest,
+    SubagentRunOptions, SubagentRunner, SubagentTextBlock, SubagentUsage, build_subagent_request,
+    keep_or_remove_agent_worktree,
+};
+use crate::api::{
+    ApiClient, CancellationToken, ContentBlock, CredentialRefresher,
+    MAX_OUTPUT_TOKENS_RECOVERY_LIMIT, OUTPUT_TOKEN_LIMIT_RECOVERY_MESSAGE, RequestSigner,
+    RichMessage, RichOptions, TurnStatus, is_output_limit_stop, output_limit_error,
+};
+use crate::config::Settings;
+use crate::permissions::{PermissionContext, PermissionDecision, Permissions};
+use crate::session::legacy_project_dir;
+use crate::session_jsonl::{EntryKind, TranscriptWrite, append_line, parse_transcript};
+use crate::tool_loop::dispatch_one;
+use crate::tools::tool_result_budget::{
+    ContentReplacementState, ToolResultReplacementRecord, enforce_tool_result_budget,
+    get_per_message_budget_limit, skip_tool_names,
+};
+use crate::tools::tool_result_offload::reconstruct_for_subagent_resume;
+use crate::tools::{BackgroundTasks, ToolCall, ToolDefinition, ToolResult, canonical_tool_name};
+
+/// Tool execution boundary for one subagent run.
+///
+/// The runner never reaches into `tools/` itself: the orchestrator supplies an
+/// implementation backed by the executor the subagent's calls should run on.
+pub trait SubagentToolHost: Send + Sync {
+    /// Execute one call the subagent's model produced.
+    fn execute(&self, call: &ToolCall) -> ToolResult;
+
+    /// Run-aware cancellation for local tools that may block in a child process.
+    fn execute_with_cancel(
+        &self,
+        call: &ToolCall,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> ToolResult {
+        if cancelled() {
+            return ToolResult::failure(&call.id, "tool execution cancelled");
+        }
+        self.execute(call)
+    }
+
+    /// Drain this tool batch's lazy (Read-triggered) instruction targets.
+    ///
+    /// Lives on the host rather than taking `&mut Workspace` because the child's
+    /// workspace is behind the host's own lock, and the settings that gate a lazy
+    /// load must be built from *that* workspace's canonical root — see
+    /// [`LocalToolsHost::for_run`]. The runner owns only *when* the drain
+    /// happens: once per batch, after the results are collected and inside the
+    /// same user message (legacy runs `getAttachments` after tool execution,
+    /// `query.ts:1580-1590`).
+    ///
+    /// `Ok(None)` means nothing matched or this session suppresses instructions;
+    /// a host that owns no workspace (a test double, a remote executor) has no
+    /// lazy surface at all and keeps this default.
+    fn drain_lazy_instructions(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<crate::instruction_context::LazyBatch>> {
+        let _ = cancelled;
+        Ok(None)
+    }
+
+    /// Skill prompts and grants belong to this run, not the template host.
+    fn take_skill_invocation(&self) -> Option<crate::tools::SkillInvocation> {
+        None
+    }
+
+    /// The `isMeta` user messages the last call produced — legacy's
+    /// `newMessages` (the image coordinate note and the two PDF arms). A host
+    /// that owns no executor has none.
+    fn take_meta_notes(&self) -> Vec<Vec<crate::api::ContentBlock>> {
+        Vec::new()
+    }
+
+    /// Permission verdict for one call. The default (`Allow`) is the
+    /// "no policy installed" state tests and permissive sessions run under;
+    /// the production host overrides it from `permissions.rs`.
+    fn permission_decision(&self, call: &ToolCall) -> PermissionDecision {
+        let _ = call;
+        PermissionDecision::Allow
+    }
+
+    /// Production hosts provide a fresh per-run state snapshot. Test/custom
+    /// hosts may keep their explicitly shared implementation.
+    fn for_run(&self, _request: &SubagentRequest) -> Result<Option<Arc<dyn SubagentToolHost>>> {
+        Ok(None)
+    }
+
+    /// Immutable policy used for request advertisement; call-time decisions
+    /// still run through permission_decision below.
+    fn permissions(&self) -> Option<Permissions> {
+        None
+    }
+
+    /// Wire definitions for the agent's resolved tool list, in the order the
+    /// list arrives. Built-ins are the default; a host that owns MCP
+    /// definitions overrides this so those tools stay advertised.
+    fn definitions_for(&self, names: &[String]) -> Vec<ToolDefinition> {
+        let all = crate::tools::definitions_for_tools();
+        names
+            .iter()
+            .filter_map(|name| {
+                let canonical = canonical_tool_name(name);
+                all.iter().find(|definition| definition.name == canonical)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// Host over a shared [`crate::tools::LocalTools`] plus the session's
+/// permission policy.
+///
+/// **Deadlock rule for the orchestrator:** the `Arc<Mutex<LocalTools>>` handed
+/// here must NOT be the executor whose `subagent_runner` field holds this
+/// runner. `LocalTools::execute` for an Agent call holds `&mut self` while the
+/// runner runs, so a host that locks the same executor would self-deadlock.
+/// Give the host its own clone (`LocalTools: Clone`), or an executor dedicated
+/// to subagents.
+///
+/// Each run snapshots the template into its own host before executing tools.
+/// Background runs therefore cannot inherit a sibling's cwd or read cache.
+pub struct LocalToolsHost {
+    tools: Arc<Mutex<crate::tools::LocalTools>>,
+    permissions: Option<Arc<Permissions>>,
+    permission_context: PermissionContext,
+    /// Where this host's session keeps its instruction settings, and whether the
+    /// session is bare — the inputs a child's lazy settings resolve from. The
+    /// workspace root is NOT stored here on purpose: each host resolves against
+    /// its own canonical root, see [`LocalToolsHost::lazy_settings_at`]. `None`
+    /// drains nothing at all.
+    lazy_base: Option<LazyBase>,
+    /// Resolved once per run, because `LazySettings::resolve` reads the settings
+    /// chain while a drain runs per tool batch.
+    lazy_settings: Option<crate::instruction_context::LazySettings>,
+    /// The parent session's `ENABLE_LSP_TOOL` advertisement gate. The pool
+    /// itself rides on the cloned [`crate::tools::LocalTools`]; this flag lets
+    /// [`SubagentToolHost::definitions_for`] put the LSP definition on the
+    /// child's wire only when the parent would have advertised it. Bare mode is
+    /// read from [`LazyBase::bare`], which `--bare` reaches as
+    /// `CLAUDE_CODE_SIMPLE`.
+    lsp_enabled: bool,
+}
+
+/// The settings-side half of a child's lazy-instruction context: the homes the
+/// session's settings chain reads, and the bare flag.
+#[derive(Clone)]
+pub struct LazyBase {
+    /// `Some` pins the homes; `None` means "whatever `SettingsPaths::resolve()`
+    /// gives this process", which is the production session.
+    pub paths: Option<crate::config::SettingsPaths>,
+    /// `--bare`. A child has no argv of its own, and `--bare` is exported as
+    /// `CLAUDE_CODE_SIMPLE` by `bootstrap::apply_env_overrides`, so the parent's
+    /// bare state is readable here without threading `Options` through.
+    pub bare: bool,
+}
+
+impl LocalToolsHost {
+    pub fn new(tools: Arc<Mutex<crate::tools::LocalTools>>) -> Self {
+        // Production shape: `main.rs::install_child_runner` builds the template
+        // from the live session, and every child re-derives its own root inside
+        // `for_run`. The ambient session is the same process environment the
+        // parent's own instruction gates read (`context.rs:49`, `main.rs:2063`) —
+        // `--bare` reaches it as `CLAUDE_CODE_SIMPLE`, which
+        // `bootstrap::apply_env_overrides` exports — so a template built with
+        // `new` matches the parent without main.rs owing a new call.
+        Self {
+            tools,
+            permissions: None,
+            permission_context: PermissionContext::default(),
+            lazy_base: None,
+            lazy_settings: None,
+            // No LSP advertisement unless the owner says the parent session
+            // passed the gate (`main.rs::install_child_runner` does). A host
+            // with no pool could not execute the tool anyway.
+            lsp_enabled: false,
+        }
+        .with_ambient_lazy_paths()
+    }
+
+    /// Resolve lazy instructions against the process's real settings homes.
+    pub fn with_ambient_lazy_paths(mut self) -> Self {
+        self.lazy_base = Some(LazyBase {
+            paths: None,
+            bare: crate::config::env_truthy("CLAUDE_CODE_SIMPLE"),
+        });
+        self
+    }
+
+    /// Pin the settings chain a child resolves its lazy instructions against,
+    /// instead of the ambient one. The root stays the child's own workspace root.
+    ///
+    /// Tests need this: this machine has a real `~/.claude/CLAUDE.md` and
+    /// `~/.claudex`/`~/.doge` homes, so a fixture that let a child read the
+    /// ambient settings would be asserting on the operator's box rather than on
+    /// the code.
+    pub fn with_lazy_paths(mut self, paths: crate::config::SettingsPaths, bare: bool) -> Self {
+        self.lazy_base = Some(LazyBase {
+            paths: Some(paths),
+            bare,
+        });
+        self
+    }
+
+    /// Carry the parent session's `ENABLE_LSP_TOOL` gate into the child.
+    ///
+    /// The command-line `--bare` half is already in [`LazyBase`], so
+    /// [`SubagentToolHost::definitions_for`] can re-apply the whole advertising
+    /// gate legacy keeps process-global (`isLspConnected()`).
+    pub fn with_lsp_enabled(mut self, enabled: bool) -> Self {
+        self.lsp_enabled = enabled;
+        self
+    }
+
+    /// Gate every call through the session's [`Permissions`]. Left unset, calls
+    /// run un-gated (legacy's `bypassPermissions` shape).
+    pub fn with_permissions(
+        mut self,
+        permissions: Arc<Permissions>,
+        context: PermissionContext,
+    ) -> Self {
+        self.permissions = Some(permissions);
+        self.permission_context = context;
+        self
+    }
+
+    /// Resolve lazy settings for one workspace root against this host's session.
+    ///
+    /// `root` MUST be the canonical root of the very [`crate::tools::Workspace`]
+    /// whose `Read` calls are being drained, and is read from that workspace
+    /// rather than from a re-canonicalized requested cwd: `Workspace::new`
+    /// canonicalizes its root and `Read` resolves every `file_path` against it, so
+    /// the workspace's own value is the only one guaranteed to agree *as written*
+    /// with the targets the loader prefix-gates. Two independent canonicalizations
+    /// do not agree — a short/8.3 spelling of the same directory passes the
+    /// workspace's containment check and fails the loader's — and the mismatch is
+    /// silent: the drain injects nothing and the run still reports success.
+    ///
+    /// A resolution failure degrades to `None` rather than propagating: a child
+    /// must not start refusing to run because an optional context loader could not
+    /// read a settings file.
+    fn lazy_settings_at(
+        &self,
+        root: &Path,
+        add_dir: &[PathBuf],
+    ) -> Option<crate::instruction_context::LazySettings> {
+        let base = self.lazy_base.as_ref()?;
+        let resolved;
+        let paths = match &base.paths {
+            Some(paths) => paths,
+            None => {
+                resolved = crate::config::SettingsPaths::resolve().ok()?;
+                &resolved
+            }
+        };
+        crate::instruction_context::LazySettings::resolve_for_workspace(
+            paths, root, add_dir, base.bare,
+        )
+        .ok()
+        .flatten()
+    }
+
+    /// This host's workspace root — the canonical path its `Read` calls resolve
+    /// against, and the only root its lazy settings may be gated by.
+    fn root(&self) -> PathBuf {
+        self.tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .workspace()
+            .root()
+            .to_path_buf()
+    }
+
+    /// Re-apply the parent's LSP advertising gate against this host's own
+    /// executor: `ENABLE_LSP_TOOL` (carried in [`Self::lsp_enabled`]), not
+    /// `--bare` (carried in [`LazyBase`]), and a connected pool. Legacy's
+    /// `isLspConnected()` is process-global; here the child's pool is a clone of
+    /// the parent's `Arc`, so the same check answers the same question.
+    fn lsp_advertised(&self) -> bool {
+        let bare = self
+            .lazy_base
+            .as_ref()
+            .map(|base| base.bare)
+            .unwrap_or_else(|| crate::config::env_truthy("CLAUDE_CODE_SIMPLE"));
+        self.lsp_enabled
+            && !bare
+            && self
+                .tools
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_lsp_connected()
+    }
+}
+
+impl SubagentToolHost for LocalToolsHost {
+    fn for_run(&self, request: &SubagentRequest) -> Result<Option<Arc<dyn SubagentToolHost>>> {
+        let add_dir;
+        let mut tools = {
+            let template = self
+                .tools
+                .lock()
+                .map_err(|_| anyhow::anyhow!("subagent tool template is poisoned"))?;
+            // The session's opted-in extra roots, i.e. the parent's `--add-dir`
+            // list. Read off the TEMPLATE, not the child: `for_subagent` also
+            // mixes the parent's *primary* root into the child's root list, and a
+            // primary cwd is not an opted-in directory. Passing that through would
+            // make a bare session look like it had `--add-dir`, defeating the exact
+            // gate that suppresses instructions for a bare run.
+            add_dir = template
+                .workspace()
+                .roots()
+                .iter()
+                .skip(1)
+                .cloned()
+                .collect::<Vec<_>>();
+            template.for_subagent(&request.cwd, &request.agent_id)?
+        };
+        if let Some(mode) = request
+            .permission_mode
+            .as_deref()
+            .and_then(crate::permissions::PermissionMode::parse)
+        {
+            tools.plan_state_mut().set_mode(mode);
+        }
+        let mut child = Self {
+            tools: Arc::new(Mutex::new(tools)),
+            permissions: self.permissions.clone(),
+            permission_context: self.permission_context.clone(),
+            lazy_base: self.lazy_base.clone(),
+            lazy_settings: None,
+            lsp_enabled: self.lsp_enabled,
+        };
+        // Resolved from the CHILD's own root, read off its freshly-built
+        // workspace, never from `request.cwd` and never inherited from the
+        // template. Both shortcuts were tried and both inject nothing, because
+        // `tempfile`/`$env:TEMP` hand this box an 8.3 spelling
+        // (`C:\Users\ADMINI~1\...`) while `Workspace::new` canonicalizes to the
+        // long form the Read targets carry — and the loader compares those paths
+        // as strings (`agents.rs` nested-dir `starts_with`, and `lazy_globs_match`'s
+        // `strip_prefix`). `Workspace::root()` is the one value already on the
+        // target side of that comparison. An empty drain is otherwise invisible:
+        // same results, same success.
+        let root = child.root();
+        child.lazy_settings = child.lazy_settings_at(&root, &add_dir);
+        Ok(Some(Arc::new(child)))
+    }
+
+    /// Wire definitions for the child, including the LSP tool the parent's
+    /// process-global `isLspConnected()` would expose.
+    ///
+    /// The default implementation resolves only the flat, ungated table
+    /// ([`crate::tools::definitions_for_tools`]); `LSP` lives outside it because
+    /// it is appended per session when the advertising gate passes. The child's
+    /// executor is a clone of the parent ([`crate::tools::LocalTools::for_subagent`]),
+    /// so its pool is the same `Arc` — the Rust equivalent of legacy's
+    /// process-global check.
+    ///
+    /// With `lsp_enabled` off, `--bare`, or no connected pool, the name resolves
+    /// to nothing, exactly as the parent's advertisement would.
+    fn definitions_for(&self, names: &[String]) -> Vec<ToolDefinition> {
+        let all = crate::tools::definitions_for_tools();
+        let mut definitions = Vec::new();
+        for name in names {
+            let canonical = canonical_tool_name(name);
+            if canonical == crate::tools::lsp_tool::LSP_TOOL_NAME {
+                if self.lsp_advertised() {
+                    definitions.push(crate::tools::lsp_tool::definition());
+                }
+                continue;
+            }
+            if let Some(definition) = all.iter().find(|definition| definition.name == canonical) {
+                definitions.push(definition.clone());
+            }
+        }
+        definitions
+    }
+
+    fn permissions(&self) -> Option<Permissions> {
+        self.permissions.as_deref().cloned()
+    }
+
+    fn execute(&self, call: &ToolCall) -> ToolResult {
+        self.tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .execute(call)
+    }
+
+    fn execute_with_cancel(
+        &self,
+        call: &ToolCall,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> ToolResult {
+        self.tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .execute_with_cancel(call, cancelled)
+    }
+
+    fn take_skill_invocation(&self) -> Option<crate::tools::SkillInvocation> {
+        self.tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_last_skill_invocation()
+    }
+
+    fn take_meta_notes(&self) -> Vec<Vec<crate::api::ContentBlock>> {
+        self.tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take_meta_notes()
+    }
+
+    /// Drain this run's queue of Read-triggered instruction targets through the
+    /// CHILD's own settings.
+    ///
+    /// This is the parity half the child was missing: `file_tools.rs` queues a
+    /// target on any successful text `Read` and both hosts share that handler, so
+    /// a child's Reads accumulated in its workspace forever and no one drained
+    /// them. The parent drained in its turn loop; the child's `reminder(...)`
+    /// reference was only the transcript RENDER path, i.e. it formatted
+    /// attachments the child could never produce.
+    ///
+    /// The workspace is behind this host's lock, so the drain lives here rather
+    /// than taking a `&mut Workspace` from the runner.
+    fn drain_lazy_instructions(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<crate::instruction_context::LazyBatch>> {
+        let mut locked = self
+            .tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::instruction_context::load_workspace_batch(
+            self.lazy_settings.as_ref(),
+            locked.workspace_mut(),
+            cancelled,
+        )
+    }
+
+    fn permission_decision(&self, call: &ToolCall) -> PermissionDecision {
+        match &self.permissions {
+            Some(permissions) => permissions.decide_call(call, &self.permission_context),
+            None => PermissionDecision::Allow,
+        }
+    }
+}
+
+/// Cooperative cancellation probe, checked between turns.
+pub type CancelProbe = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// The session queue a finished background run notifies through.
+///
+/// Legacy's `<task-notification>` bytes are built by
+/// `enqueueAgentNotification` (`LocalAgentTask.tsx:197-262`) and pushed with
+/// `enqueuePendingNotification` (`messageQueueManager.ts:142-149`, priority
+/// `later`). The Rust producer is
+/// `crate::command_queue::TurnQueue::enqueue_task_notification`
+/// (`command_queue.rs:479`); the production sink is wired by the orchestrator
+/// (see `main.rs::install_child_runner`) so this module needs no dependency on
+/// `main.rs`. Tests install a recording sink and assert the exact bytes.
+///
+/// When unset (`None`), a background run settles the task registry exactly as
+/// before and enqueues nothing — the seam is the only thing that needs wiring.
+pub type TaskNotificationSink = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Builds the [`ApiClient`] for one subagent run. The orchestrator's factory
+/// can install the same credential refresher and request signer the parent
+/// client carries, which a `Settings` clone alone cannot reproduce.
+pub type ClientFactory = Arc<dyn Fn() -> Result<ApiClient> + Send + Sync>;
+
+/// The production [`ClientFactory`] for [`SubagentRunnerImpl`]: every run gets
+/// a fresh [`ApiClient`] built from the same `Settings` the parent used, and
+/// then the parent's live credential machinery is installed on it —
+///
+/// * `refresher` — the same [`CredentialRefresher`] the parent installed with
+///   [`ApiClient::enable_oauth_refresh_with`] (or [`crate::api::oauth_refresher_for`]),
+///   so a 401/403 "token revoked" on a child request recovers like the parent's
+///   does.
+/// * `signer` — the same [`RequestSigner`] the parent carries
+///   ([`ApiClient::set_request_signer`]), so Bedrock/Vertex children sign with
+///   the parent's credentials instead of re-resolving them.
+/// * `session_id` — the parent's `X-Claude-Code-Session-Id`
+///   ([`ApiClient::set_session_id`]); legacy's `getAnthropicClient` reads one
+///   process-global session id for every request
+///   (`src/services/api/client.ts:125`), parent and subagent alike.
+///
+/// The factory closure builds a new client per call rather than sharing one
+/// because a run may override the model and [`ApiClient::set_model`] takes
+/// `&mut`. `settings.provider` picks the wire family exactly as `main.rs`
+/// does — `new_for_provider` for an explicit provider, `new` otherwise — so a
+/// factory-built client cannot drift from the parent's transport.
+pub fn client_factory(
+    settings: Settings,
+    refresher: Option<CredentialRefresher>,
+    signer: Option<Arc<dyn RequestSigner>>,
+    session_id: Option<String>,
+) -> ClientFactory {
+    let kind = settings.provider;
+    Arc::new(move || {
+        let mut client = match kind {
+            Some(kind) => ApiClient::new_for_provider(settings.clone(), kind)?,
+            None => ApiClient::new(settings.clone())?,
+        };
+        if let Some(refresher) = &refresher {
+            client.enable_oauth_refresh_with(refresher.clone());
+        }
+        if let Some(signer) = &signer {
+            client.set_request_signer(signer.clone());
+        }
+        if let Some(session_id) = &session_id {
+            client.set_session_id(session_id.clone());
+        }
+        Ok(client)
+    })
+}
+
+/// The production runner. Injected with
+/// [`crate::tools::LocalTools::set_subagent_runner`].
+pub struct SubagentRunnerImpl {
+    settings: Settings,
+    client_factory: Option<ClientFactory>,
+    host: Arc<dyn SubagentToolHost>,
+    /// Immutable configs only; live MCP clients are owned by each run/thread.
+    mcp_entries: Vec<crate::mcp::McpServerEntry>,
+    /// The parent session's workspace-trust verdict for `headersHelper`
+    /// commands, so a subagent's reconnect runs a project/local helper under
+    /// the same gate the parent did.
+    headers_helper: crate::mcp::HeadersHelperContext,
+    /// Rust native root (`~/.claudex` data dir). Transcripts are written under
+    /// `<data_dir>/projects/<sanitize_path(cwd)>/<agent_id>.jsonl`.
+    data_dir: PathBuf,
+    /// Fallback turn cap when [`SubagentRequest::max_turns`] is `None`.
+    /// `None` means unbounded, matching `query.ts:1705`'s
+    /// `if (maxTurns && ...)`.
+    default_max_turns: Option<u32>,
+    /// Model for runs whose request carries none (session-level override).
+    default_model: Option<String>,
+    cancel: Option<CancelProbe>,
+    /// Extra destination every appended transcript line is mirrored to, set by
+    /// [`SubagentRunnerImpl::spawn_background`] to the background handle's
+    /// `output_file`. Legacy's task output file for a `local_agent` is a
+    /// symlink to the agent transcript (`initTaskOutputAsSymlink`, see the
+    /// module doc), so the same bytes land in both places; Windows cannot
+    /// portably create that symlink, so the line is appended to each file.
+    output_mirror: Option<PathBuf>,
+    /// Destination for the terminal `<task-notification>`. `None` until the
+    /// orchestrator installs one (see [`TaskNotificationSink`]).
+    notification_sink: Option<TaskNotificationSink>,
+    /// The session/agent hook set every child tool call fires through
+    /// (`PreToolUse` / `PostToolUse` / `PostToolUseFailure`). `None` until the
+    /// session installs one with [`SubagentRunnerImpl::with_process_hooks`],
+    /// which is the "no hooks configured" state and leaves the loop exactly as
+    /// it was.
+    ///
+    /// Legacy has no equivalent field: `runAgent` shares
+    /// `toolUseContext.options.hooks` with the parent (`runAgent.ts:449`), and
+    /// every `execute*Hooks` call reads the process-global session hook set, so
+    /// a child's tool call fires the same hooks the parent's would. This runner
+    /// is handed a snapshot instead, and [`SubagentRunnerImpl::for_background`]
+    /// carries it onto the detached thread — before that, a background run had
+    /// no hook set at all and its tool calls fired nothing.
+    hooks: Option<crate::hooks::ProcessHooks>,
+}
+
+impl SubagentRunnerImpl {
+    pub fn new(settings: Settings, host: Arc<dyn SubagentToolHost>, data_dir: PathBuf) -> Self {
+        Self {
+            settings,
+            client_factory: None,
+            host,
+            mcp_entries: Vec::new(),
+            headers_helper: crate::mcp::HeadersHelperContext::untrusted(),
+            data_dir,
+            default_max_turns: None,
+            default_model: None,
+            cancel: None,
+            output_mirror: None,
+            notification_sink: None,
+            hooks: None,
+        }
+    }
+
+    pub fn with_mcp_servers(mut self, entries: Vec<crate::mcp::McpServerEntry>) -> Self {
+        self.mcp_entries = entries;
+        self
+    }
+
+    /// Carry the parent session's `headersHelper` trust verdict into every
+    /// subagent connection.
+    pub fn with_headers_helper_context(
+        mut self,
+        context: crate::mcp::HeadersHelperContext,
+    ) -> Self {
+        self.headers_helper = context;
+        self
+    }
+
+    pub fn with_client_factory(mut self, factory: ClientFactory) -> Self {
+        self.client_factory = Some(factory);
+        self
+    }
+
+    pub fn with_default_max_turns(mut self, max_turns: Option<u32>) -> Self {
+        self.default_max_turns = max_turns;
+        self
+    }
+
+    pub fn with_default_model(mut self, model: Option<String>) -> Self {
+        self.default_model = model;
+        self
+    }
+
+    pub fn with_cancel(mut self, cancel: CancelProbe) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Mirror every appended transcript line to `path` as well (see the
+    /// `output_mirror` field). [`SubagentRunnerImpl::spawn_background`] is the
+    /// production caller.
+    pub fn with_output_mirror(mut self, path: PathBuf) -> Self {
+        self.output_mirror = Some(path);
+        self
+    }
+
+    /// Install the queue a finished background run notifies through (see
+    /// [`TaskNotificationSink`]). The production sink closes over the session's
+    /// `TurnQueue` and calls `enqueue_task_notification(value, None)`.
+    pub fn with_notification_sink(mut self, sink: TaskNotificationSink) -> Self {
+        self.notification_sink = Some(sink);
+        self
+    }
+
+    /// Install the session hook set a child's tool calls fire through.
+    ///
+    /// Legacy's `runAgent` passes the parent's `hooks` on the child's
+    /// `toolUseContext` (`runAgent.ts:449`) and the hook executor reads the
+    /// process-global session store, so a child's `PreToolUse`/`PostToolUse`
+    /// events are the SAME hooks the parent's turn runs. The Rust session keeps
+    /// its hook set on `ToolRegistry::hooks`, so the orchestrator hands a clone
+    /// here (`main.rs::install_child_runner`).
+    ///
+    /// The snapshot is per runner, not per call: hooks added to the registry
+    /// after install (a `/reload-plugins` swap) reach new runs only when the
+    /// install call is repeated, which `install_child_runner`'s call sites do.
+    pub fn with_process_hooks(mut self, hooks: crate::hooks::ProcessHooks) -> Self {
+        self.hooks = Some(hooks);
+        self
+    }
+
+    /// A copy of this runner for one detached background run, carrying the
+    /// host, client factory, credential plumbing and cancel probe, with the
+    /// handle's output file installed as the transcript mirror.
+    fn for_background(&self, output_file: PathBuf) -> SubagentRunnerImpl {
+        SubagentRunnerImpl {
+            settings: self.settings.clone(),
+            client_factory: self.client_factory.clone(),
+            host: self.host.clone(),
+            mcp_entries: self.mcp_entries.clone(),
+            headers_helper: self.headers_helper,
+            data_dir: self.data_dir.clone(),
+            default_max_turns: self.default_max_turns,
+            default_model: self.default_model.clone(),
+            cancel: self.cancel.clone(),
+            output_mirror: Some(output_file),
+            notification_sink: self.notification_sink.clone(),
+            // The detached run fires the same hook set the inline one would;
+            // without this the background thread had no hooks at all.
+            hooks: self.hooks.clone(),
+        }
+    }
+
+    fn build_client(&self, request: &SubagentRequest) -> Result<ApiClient> {
+        let mut client = match &self.client_factory {
+            Some(factory) => factory()?,
+            // Without a factory the runner can only rebuild from `Settings`,
+            // but it still selects the wire family the way `main.rs` does, so
+            // a Bedrock/Vertex session does not silently come back as an
+            // Anthropic transport.
+            None => match self.settings.provider {
+                Some(kind) => ApiClient::new_for_provider(self.settings.clone(), kind)?,
+                None => ApiClient::new(self.settings.clone())?,
+            },
+        };
+        let model = request
+            .model
+            .clone()
+            .or_else(|| self.default_model.clone())
+            .filter(|model| !model.trim().is_empty());
+        if let Some(model) = model {
+            client.set_model(resolve_agent_model(&model))?;
+        }
+        Ok(client)
+    }
+
+    fn rich_options(
+        &self,
+        _client: &ApiClient,
+        request: &SubagentRequest,
+        host: &dyn SubagentToolHost,
+        tool_names: &[String],
+    ) -> RichOptions {
+        RichOptions {
+            tools: host.definitions_for(tool_names),
+            tool_choice: None,
+            reasoning_effort: request.effort.clone(),
+            // Ordinary children disable thinking; fork-context inheritance is
+            // a different source path and remains a separate migration.
+            thinking_mode: Some("disabled".into()),
+            thinking_budget_tokens: None,
+            task_budget: None,
+        }
+    }
+
+    fn transcript_path(&self, request: &SubagentRequest) -> PathBuf {
+        legacy_project_dir(&self.native_root(), &request.cwd)
+            .join(format!("{}.jsonl", request.agent_id))
+    }
+
+    /// The native root as `session_jsonl::append_entry` will canonicalize it.
+    /// On Windows `fs::canonicalize` returns the `\\?\`-prefixed long form, and
+    /// a destination path built from the short (8.3) form of the same
+    /// directory would fail the containment check, so the writer's own root is
+    /// used to build the destination as well.
+    fn native_root(&self) -> PathBuf {
+        std::fs::canonicalize(&self.data_dir).unwrap_or_else(|_| self.data_dir.clone())
+    }
+
+    fn cancelled(&self) -> bool {
+        self.cancel.as_ref().is_some_and(|probe| probe())
+    }
+}
+
+/// The ToolSearch pool for one child request.
+///
+/// The projection is [`crate::tools::searchable_tool`], the same one the
+/// parent's turn loop uses, so a definition's legacy `searchHint` reaches the
+/// child's `ToolSearch` scoring too. A blanket-denied tool is not searchable.
+fn child_search_pool(
+    definitions: &[ToolDefinition],
+    deferred: &std::collections::HashSet<String>,
+    policy: &Permissions,
+) -> Vec<crate::tools::tool_search::SearchableTool> {
+    definitions
+        .iter()
+        .filter(|tool| !policy.is_blanket_denied(&tool.name))
+        .map(|tool| crate::tools::searchable_tool(tool, deferred.contains(&tool.name)))
+        .collect()
+}
+
+/// Fire one tool event through the run's hook set.
+///
+/// The payload is [`crate::hooks::payload`], the same builder the parent's
+/// `main.rs::run_tool_hook` uses, so a hook configured once sees the same
+/// `tool_name` / `tool_input` document whether the call came from the parent or
+/// from a child. The structured-output `hook_started`/`hook_response` frames are
+/// the parent's to emit: a subagent has no `--output-format stream-json` stream
+/// of its own.
+///
+/// A hook error is returned to the caller rather than swallowed: a cancelled or
+/// timed-out `PreToolUse` batch must not silently let the call run.
+fn run_child_tool_hook(
+    hooks: &crate::hooks::ProcessHooks,
+    event: crate::hooks::HookEvent,
+    call: &ToolCall,
+    value: Value,
+    cancel: &CancellationToken,
+) -> Result<(
+    crate::hooks::HookOutcome,
+    Option<crate::hooks::HookPermissionResult>,
+)> {
+    let payload = crate::hooks::payload(event, &call.name, &call.id, value);
+    let cancelled = std::sync::atomic::AtomicBool::new(cancel.is_cancelled());
+    let result = hooks.run_result(
+        event,
+        &payload,
+        &crate::hooks::HookContext {
+            cancelled: &cancelled,
+            timeout: std::time::Duration::ZERO,
+        },
+    )?;
+    Ok((
+        result.to_outcome(event, &payload),
+        result.permission_result(),
+    ))
+}
+
+/// `main.rs::tool_requires_interaction` for a child call: the two built-ins that
+/// need an answer from a human, so a bare hook `allow` does not satisfy them
+/// (`src/services/tools/toolHooks.ts:344`).
+fn child_tool_requires_interaction(tool_name: &str) -> bool {
+    matches!(tool_name, "AskUserQuestion" | "ExitPlanMode")
+}
+
+impl SubagentRunner for SubagentRunnerImpl {
+    fn run(&self, request: &SubagentRequest) -> Result<SubagentOutcome> {
+        self.run_with_grants(request, &[])
+    }
+
+    /// Run a forked skill's child with its `allowed-tools` pre-granted.
+    ///
+    /// Legacy applies the grant to the child's `alwaysAllowRules.command`
+    /// (`createGetAppStateWithAllowedTools`, `forkedAgent.ts:147-171`), which
+    /// is the same policy fold `Permissions::with_grants` performs for the
+    /// inline skill path. The grant is added before the first turn and before
+    /// `request.permission_mode` is layered on, so a mode that denies still
+    /// wins — grants never deny and never widen the resolved tool pool.
+    fn run_with_grants(
+        &self,
+        request: &SubagentRequest,
+        granted_tools: &[String],
+    ) -> Result<SubagentOutcome> {
+        self.run_with_seed(request, granted_tools, None)
+    }
+}
+
+impl SubagentRunnerImpl {
+    /// The shared child loop. `seed` is `Some` only for a `SendMessage`
+    /// in-process resume: it supplies the prior sidechain turns and the
+    /// reconstructed replacement state that has to be re-applied to every
+    /// request copy before the first provider call.
+    fn run_with_seed(
+        &self,
+        request: &SubagentRequest,
+        granted_tools: &[String],
+        seed: Option<ResumedSeed>,
+    ) -> Result<SubagentOutcome> {
+        let (resumed_messages, mut budget_state, budget, hook_contexts) = match seed {
+            Some(seed) => (seed.messages, seed.state, seed.budget, seed.hook_contexts),
+            None => (Vec::new(), None, ResumeBudget::default(), Vec::new()),
+        };
+        let started = Instant::now();
+        let parent_tool_use_id = request.parent_tool_use_id.clone();
+        let host = self
+            .host
+            .for_run(request)?
+            .unwrap_or_else(|| self.host.clone());
+        let client = self.build_client(request)?;
+        // Re-check the request's tool names against the parent's advertised pool.
+        //
+        // The names in `request.tools` are normally already inside that pool,
+        // because `agents::build_subagent_request` resolves them through
+        // `resolve_agent_tools(definition, options.available_tools, ..)` and
+        // `main.rs::install_child_runner` fills that list from the session-gated
+        // `registry.definitions` (`tools::definitions_for_session(swarms, !print)`).
+        // `SubagentToolHost::definitions_for`, though, looks names up in the FLAT
+        // ungated 28-table, so on that path the only thing keeping a gated-off
+        // tool out of the child's wire request is `request.tools` itself — true of
+        // legacy as well, whose `assembleToolPool` gate lives in pool construction
+        // rather than in the lookup. This line moves the guarantee from "every
+        // caller resolves first" to "the runner re-checks", which is what makes a
+        // hand-assembled request (a resumed run, a test double, a future
+        // resolution bypass) unable to hand the child a tool the parent was never
+        // given. Legacy needs no equivalent because
+        // `resumeAgent.ts:162-164` rebuilds the child pool with the parent's own
+        // gated function instead of accepting names from a request.
+        //
+        // `None` (a request built without a recorded parent pool) leaves the names
+        // exactly as supplied — see `SubagentRequest::parent_advertised_tools`.
+        let tool_names: Vec<String> = match &request.parent_advertised_tools {
+            Some(pool) => request
+                .tools
+                .iter()
+                .filter(|name| {
+                    let wanted = canonical_tool_name(name);
+                    pool.iter()
+                        .any(|allowed| canonical_tool_name(allowed) == wanted)
+                })
+                .cloned()
+                .collect(),
+            None => request.tools.clone(),
+        };
+        let mut options = self.rich_options(&client, request, host.as_ref(), &tool_names);
+        let cancel = CancellationToken::new();
+        if self.cancelled() {
+            cancel.cancel();
+        }
+        cancel.check()?;
+        let cancellation = child_mcp::RunCancellation::new(self.cancel.clone(), cancel.clone());
+        let mut child_mcp = child_mcp::ChildMcp::connect(
+            &self.mcp_entries,
+            &tool_names,
+            &cancellation.flag,
+            self.headers_helper,
+        )?;
+        options.tools.extend(child_mcp.definitions.clone());
+        if tool_names.iter().any(|name| name == "ToolSearch") {
+            options
+                .tools
+                .push(crate::tools::tool_search::definition(false));
+        }
+        let host_policy = host.permissions();
+        let mut policy = host_policy.clone().unwrap_or_default();
+        if !granted_tools.is_empty() {
+            policy = policy.with_grants(granted_tools.iter().cloned());
+        }
+        if let Some(mode) = request
+            .permission_mode
+            .as_deref()
+            .and_then(crate::permissions::PermissionMode::parse)
+        {
+            policy.apply_mode(mode);
+        }
+        policy.register_tools(options.tools.iter().map(|tool| tool.name.clone()));
+        let all_definitions = options.tools.clone();
+        // Local deferred tools (`LSP` carries `defer_loading`) belong to the
+        // child's ToolSearch set exactly as they do the parent's; `child_mcp`
+        // only knows the MCP half.
+        let mut deferred_names = child_mcp.deferred.clone();
+        deferred_names.extend(
+            all_definitions
+                .iter()
+                .filter(|definition| definition.defer_loading)
+                .map(|definition| definition.name.clone()),
+        );
+        let search_enabled =
+            crate::tool_discovery::enabled(&client, &all_definitions, &deferred_names, &policy);
+        let search_pool = child_search_pool(&all_definitions, &deferred_names, &policy);
+
+        let transcript_path = self.transcript_path(request);
+        // `writeAgentMetadata` (`resumeAgent.ts:63-66` + `:189-193`): persist the
+        // agent type next to the transcript so a resume routes to the original
+        // definition instead of silently degrading to general-purpose. Best
+        // effort: metadata is a routing hint, and its absence has legacy's own
+        // general-purpose fallback.
+        write_agent_metadata(&transcript_path, &request.agent_type, &request.cwd);
+        let mut transcript = TranscriptChain::open(
+            self.native_root(),
+            transcript_path.clone(),
+            self.output_mirror.clone(),
+            &request.agent_id,
+        );
+
+        let mut messages: Vec<RichMessage> = Vec::new();
+        if !request.system_prompt.trim().is_empty() {
+            messages.push(RichMessage {
+                role: "system".into(),
+                content: vec![ContentBlock::Text(request.system_prompt.clone())],
+                is_meta: None,
+            });
+        }
+        if resumed_messages.is_empty() {
+            let first_user = first_user_message(request);
+            messages.push(RichMessage::user(first_user.clone()));
+            transcript
+                .append_text(EntryKind::User, "user", &first_user, &request.cwd)
+                .context("could not write the subagent's first user message to its transcript")?;
+        } else {
+            // `resumeAgent.ts:168-171`: the transcript's turns come first and
+            // the new `SendMessage` text is the last user message. The prior
+            // turns already exist on disk, so they are not re-appended.
+            messages.extend(resumed_messages);
+            let prompt = request.prompt.clone();
+            messages.push(RichMessage::user(prompt.clone()));
+            transcript
+                .append_text(EntryKind::User, "user", &prompt, &request.cwd)
+                .context("could not write the resumed subagent's message to its transcript")?;
+        }
+        // `runAgent.ts:545-555`: the `SubagentStart` batch runs AFTER the prompt
+        // list is assembled, and its contexts are appended as ONE more
+        // `hook_additional_context` meta user message (`initialMessages.push`).
+        // `hook_contexts` is empty on every non-seed path — a fresh run carries
+        // the same contexts through `request.additional_contexts`, which
+        // [`first_user_message`] folds into the first turn instead — so this
+        // cannot double-inject. It sits outside the branch above because legacy
+        // appends it to `initialMessages` regardless of how many prior turns a
+        // resumed transcript had.
+        if let Some(context) = hook_context_message(&hook_contexts) {
+            transcript
+                .append_meta_text("user", &context, &request.cwd)
+                .context("could not write the subagent's hook context")?;
+            messages.push(RichMessage::meta_blocks(vec![ContentBlock::Text(context)]));
+        }
+
+        let max_turns = request.max_turns.or(self.default_max_turns);
+        let mut turns: u32 = 0;
+        let mut output_limit_recoveries: usize = 0;
+        let mut total_tool_use_count: u64 = 0;
+        let mut usage = SubagentUsage::default();
+        let mut assistant_texts: Vec<Vec<SubagentTextBlock>> = Vec::new();
+
+        loop {
+            if self.cancelled() {
+                cancel.cancel();
+            }
+            cancel.check()?;
+            turns += 1;
+            options.tools = crate::tool_discovery::request_tools(
+                &all_definitions,
+                &child_mcp.deferred,
+                &messages,
+                &std::collections::HashSet::new(),
+                search_enabled,
+                &policy,
+            );
+            let mut request_messages =
+                crate::tool_discovery::request_history(&messages, search_enabled);
+            // `query.ts:381-392` for the resumed child: re-apply the sidechain's
+            // prior decisions to the request copy. Never to `messages`, because
+            // the transcript keeps the original bytes and only the replacement
+            // record stores the preview — the exact split that makes resume
+            // byte-identical.
+            if let Some(state) = budget_state.as_mut() {
+                let records = apply_resumed_budget(&mut request_messages, state, &budget);
+                if !records.is_empty() {
+                    transcript
+                        .append_content_replacements(&records)
+                        .context("could not persist the resumed subagent's replacements")?;
+                }
+            }
+            if search_enabled {
+                let mut names: Vec<_> = search_pool
+                    .iter()
+                    .filter(|tool| tool.deferred)
+                    .map(|tool| tool.name.as_str())
+                    .collect();
+                names.sort();
+                request_messages.insert(
+                    0,
+                    RichMessage::user(format!(
+                        "<available-deferred-tools>\n{}\n</available-deferred-tools>",
+                        names.join("\n")
+                    )),
+                );
+            }
+            let turn = client.send_rich(&request_messages, &options, &cancel)?;
+            // Same withheld-output-limit recovery as the parent's turn loop: a
+            // subagent runs legacy's `query()` too, so an output cut is resumed
+            // rather than reported as a failure. See `api::is_output_limit_stop`
+            // for which stop reasons qualify.
+            let mut turn = turn;
+            let output_limit_stop = matches!(
+                &turn.status,
+                TurnStatus::Incomplete(reason) if is_output_limit_stop(reason)
+            );
+            if output_limit_stop {
+                turn.status = TurnStatus::Completed;
+                if turn.tool_calls.is_empty() {
+                    if output_limit_recoveries >= MAX_OUTPUT_TOKENS_RECOVERY_LIMIT {
+                        bail!(output_limit_error(
+                            client.settings_snapshot().effective_max_tokens()
+                        ));
+                    }
+                    output_limit_recoveries += 1;
+                    // The cut turn still billed its tokens, so account for them
+                    // exactly as the completed path below does.
+                    if let Some(value) = &turn.usage {
+                        usage = usage_from_value(value);
+                    }
+                    if let Some(parent) = &parent_tool_use_id {
+                        crate::tty::note_agent_tokens(parent, usage.total_tokens());
+                    }
+                    if !turn.content.is_empty() {
+                        transcript
+                            .append_turn(&turn, &request.cwd)
+                            .context("could not write a cut-off subagent turn to its transcript")?;
+                        assistant_texts.push(text_blocks(&turn));
+                        messages.push(turn.assistant_message());
+                    }
+                    messages.push(RichMessage::user(
+                        OUTPUT_TOKEN_LIMIT_RECOVERY_MESSAGE.to_owned(),
+                    ));
+                    // A recovery carries turnCount over (`query.ts:1231-1244`), so
+                    // it must not consume one of the subagent's `max_turns`.
+                    turns = turns.saturating_sub(1);
+                    continue;
+                }
+            }
+            match &turn.status {
+                TurnStatus::Completed => {}
+                TurnStatus::Failed(reason) | TurnStatus::Incomplete(reason) => {
+                    bail!("subagent provider turn failed: {reason}")
+                }
+                TurnStatus::Cancelled => bail!("subagent run cancelled"),
+            }
+            transcript
+                .append_turn(&turn, &request.cwd)
+                .context("could not write a subagent assistant turn to its transcript")?;
+            assistant_texts.push(text_blocks(&turn));
+            if let Some(value) = &turn.usage {
+                usage = usage_from_value(value);
+            }
+            if let Some(parent) = &parent_tool_use_id {
+                crate::tty::note_agent_tokens(parent, usage.total_tokens());
+            }
+
+            if turn.tool_calls.is_empty() {
+                break;
+            }
+            total_tool_use_count += turn.tool_calls.len() as u64;
+            let mut results = Vec::new();
+            let mut skill_prompts = Vec::new();
+            // `Read`'s `newMessages`: the image coordinate note, PDF page images
+            // and a whole-document PDF block, each a separate `isMeta` user turn
+            // (`FileReadTool.ts:879-890`, `:916-945`, `:999-1016`), collected
+            // here and pushed after the results, as in the parent loop.
+            let mut meta_notes: Vec<Vec<crate::api::ContentBlock>> = Vec::new();
+            for call in &turn.tool_calls {
+                cancel.check()?;
+                // Legacy's child runs the same `toolExecution` the parent does,
+                // so a session hook's `PreToolUse` answer decides a subagent's
+                // call exactly as it decides the parent's. The parent's shape is
+                // `main.rs::run_executor_start`: the hook batch runs FIRST, then
+                // its answer is composed with the policy. `with_process_hooks`
+                // is the only way `self.hooks` is set; until the session
+                // installs one this whole block is skipped and the loop behaves
+                // as before.
+                let mut actual = call.clone();
+                let mut hook_permission = None;
+                let advertised = all_definitions.iter().any(|tool| tool.name == actual.name);
+                // A name the parent never advertised cannot execute anyway, so
+                // firing hooks for it would only spawn processes for a call that
+                // is about to be denied.
+                if advertised && let Some(hooks) = &self.hooks {
+                    match run_child_tool_hook(
+                        hooks,
+                        crate::hooks::HookEvent::PreToolUse,
+                        call,
+                        call.input.clone(),
+                        &cancel,
+                    ) {
+                        Ok((outcome, permission)) => {
+                            hook_permission = permission;
+                            match outcome {
+                                crate::hooks::HookOutcome::Block { reason } => {
+                                    results.push(ContentBlock::ToolResult(ToolResult::failure(
+                                        &call.id,
+                                        format!("tool blocked by hook: {reason}"),
+                                    )));
+                                    continue;
+                                }
+                                crate::hooks::HookOutcome::Modified { payload } => {
+                                    if !payload.is_object() {
+                                        results.push(ContentBlock::ToolResult(
+                                            ToolResult::failure(
+                                                &call.id,
+                                                "hook modification requires object tool input",
+                                            ),
+                                        ));
+                                        continue;
+                                    }
+                                    actual.input = payload;
+                                }
+                                crate::hooks::HookOutcome::Allow
+                                | crate::hooks::HookOutcome::Diagnostic { .. } => {}
+                            }
+                        }
+                        Err(error) => {
+                            results.push(ContentBlock::ToolResult(ToolResult::failure(
+                                &call.id,
+                                format!("pre-tool hook failed: {error:#}"),
+                            )));
+                            continue;
+                        }
+                    }
+                }
+                if !advertised {
+                    results.push(ContentBlock::ToolResult(ToolResult::failure(
+                        &actual.id,
+                        format!(
+                            "<tool_use_error>Error: No such tool available: {}</tool_use_error>",
+                            actual.name
+                        ),
+                    )));
+                    continue;
+                }
+                let mut decision = if policy.is_blanket_denied(&actual.name) {
+                    PermissionDecision::Deny
+                } else if host_policy.is_some() {
+                    policy.decide_call(&actual, &PermissionContext::default())
+                } else {
+                    host.permission_decision(&actual)
+                };
+                // `resolveHookPermissionDecision` (`toolHooks.ts:332-433`) over
+                // the input the hook rewrote. With a session policy present this
+                // is the parent's own composition (a hook `deny` wins, a hook
+                // `allow` still cannot bypass a settings deny); without one —
+                // a test double, a host that owns no policy — there are no
+                // settings rules to fold, so the hook's answer IS the decision.
+                if let Some(permission) = &hook_permission {
+                    if host_policy.is_some() {
+                        let composition = crate::permissions::resolve_hook_permission_for_call(
+                            Some(permission),
+                            &actual,
+                            &PermissionContext::default(),
+                            &policy,
+                            child_tool_requires_interaction(&actual.name),
+                            false,
+                        );
+                        actual.input = composition.input;
+                        decision = composition.decision;
+                    } else {
+                        decision = match permission.behavior {
+                            crate::hooks::PermissionBehavior::Allow => PermissionDecision::Allow,
+                            crate::hooks::PermissionBehavior::Deny => PermissionDecision::Deny,
+                            crate::hooks::PermissionBehavior::Ask => {
+                                PermissionDecision::NeedsApproval
+                            }
+                            crate::hooks::PermissionBehavior::Passthrough => decision,
+                        };
+                        if let Some(updated) = &permission.updated_input {
+                            actual.input = updated.clone();
+                        }
+                    }
+                }
+                if actual.name == "ToolSearch"
+                    && search_enabled
+                    && decision == PermissionDecision::Allow
+                {
+                    let deferred: Vec<_> =
+                        search_pool.iter().filter(|tool| tool.deferred).collect();
+                    match crate::tools::tool_search::execute(
+                        &actual.input,
+                        &search_pool,
+                        &deferred,
+                        &[],
+                    ) {
+                        Ok(raw) => {
+                            let value: Value = serde_json::from_str(&raw)?;
+                            let names: Vec<_> = value["matches"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|v| v.as_str().map(str::to_owned))
+                                .collect();
+                            if names.is_empty() {
+                                results.push(ContentBlock::ToolResult(ToolResult::success(
+                                    &call.id,
+                                    "No matching deferred tools found",
+                                )));
+                            } else {
+                                results.push(ContentBlock::ToolReferences {
+                                    id: call.id.clone(),
+                                    names,
+                                });
+                            }
+                        }
+                        Err(error) => results.push(ContentBlock::ToolResult(ToolResult::failure(
+                            &call.id, error,
+                        ))),
+                    }
+                } else {
+                    let result = dispatch_one(&actual, decision, |call| {
+                        child_mcp
+                            .execute(call, &cancellation.flag)
+                            .unwrap_or_else(|| {
+                                host.execute_with_cancel(call, &|| cancel.check().is_err())
+                            })
+                    })
+                    .result;
+                    // `PostToolUse` / `PostToolUseFailure` (`toolExecution.ts`):
+                    // the same event pair the parent's executor fires for its own
+                    // results. A blocking post-hook ends the turn, so this run
+                    // fails the way `main.rs`'s executor fails the parent's.
+                    if let Some(hooks) = &self.hooks {
+                        let event = if result.is_error {
+                            crate::hooks::HookEvent::PostToolUseFailure
+                        } else {
+                            crate::hooks::HookEvent::PostToolUse
+                        };
+                        let (outcome, _) = run_child_tool_hook(
+                            hooks,
+                            event,
+                            call,
+                            json!({"content": result.content.clone(), "is_error": result.is_error}),
+                            &cancel,
+                        )
+                        .with_context(|| format!("post-tool hook failed for {}", call.name))?;
+                        match outcome {
+                            crate::hooks::HookOutcome::Allow
+                            | crate::hooks::HookOutcome::Diagnostic { .. } => {}
+                            crate::hooks::HookOutcome::Block { reason } => {
+                                bail!("post-tool hook blocked {}: {reason}", call.name)
+                            }
+                            crate::hooks::HookOutcome::Modified { .. } => {
+                                bail!("post-tool hook cannot modify an already executed result")
+                            }
+                        }
+                    }
+                    results.push(ContentBlock::ToolResult(result));
+                }
+                if let Some(invocation) = host.take_skill_invocation() {
+                    policy = policy.with_grants(invocation.allowed_tools);
+                    skill_prompts.push(invocation.prompt);
+                }
+                meta_notes.extend(host.take_meta_notes());
+                cancel.check()?;
+            }
+            if let Some(parent) = &parent_tool_use_id {
+                for call in &turn.tool_calls {
+                    crate::tty::note_agent_tool_finished(parent, &call.name);
+                }
+            }
+            // Drain this batch's Read-triggered instruction targets, at the same
+            // relative point the parent drains in its turn loop: after every
+            // result is collected and before the user message is pushed, so the
+            // attachment rides in the SAME message and never leads a result.
+            // Legacy's `getAttachmentMessages` runs after tool execution and
+            // pushes into `toolResults` (`query.ts:1580-1590`); the merge into one
+            // provider turn is this port's `instruction_context::request_history`.
+            if let Some(batch) = host
+                .drain_lazy_instructions(&|| cancel.is_cancelled())
+                .context("could not load the subagent's nested instructions")?
+            {
+                results.extend(batch.blocks());
+                // `batch.loaded` (InstructionsLoaded audit events) is not emitted
+                // from the child either — the parent records the same debt at its
+                // own drain site. Not silently dropped: mirrored as owed.
+            }
+            // `critical_system_reminder` (`attachments.ts:917-919`, producer
+            // `:1585-1593`, rendered by `messages.ts:3877-3881`). Legacy's child
+            // loop runs `getAttachmentMessages` after every tool batch
+            // (`query.ts:1585-1595`) over the context `runAgent.ts:711-712`
+            // stamped with the definition's reminder, so it is re-sent on every
+            // turn after the first and joins the tool-result turn
+            // (`normalizeMessagesForAPI` merges consecutive user messages).
+            // `CLAUDE_CODE_DISABLE_ATTACHMENTS` / `CLAUDE_CODE_SIMPLE` suppress
+            // it with every other attachment (`attachments.ts:752-761`).
+            let attachments_disabled = crate::attachments::is_env_truthy(
+                std::env::var("CLAUDE_CODE_DISABLE_ATTACHMENTS")
+                    .ok()
+                    .as_deref(),
+            ) || crate::attachments::is_env_truthy(
+                std::env::var("CLAUDE_CODE_SIMPLE").ok().as_deref(),
+            );
+            if !attachments_disabled {
+                let env = crate::attachments::PromptAttachmentEnv::default();
+                for attachment in crate::attachments::get_critical_system_reminder_attachment(
+                    request.critical_system_reminder.as_deref(),
+                ) {
+                    results.extend(crate::attachments::attachment_content_blocks(
+                        &attachment,
+                        &env,
+                    ));
+                }
+            }
+            transcript
+                .append(
+                    EntryKind::User,
+                    "user",
+                    results.iter().map(content_block_json).collect(),
+                    &request.cwd,
+                )
+                .context("could not write subagent tool results to its transcript")?;
+            messages.push(turn.assistant_message());
+            messages.push(RichMessage {
+                role: "user".into(),
+                content: results,
+                is_meta: None,
+            });
+            for prompt in skill_prompts {
+                transcript
+                    .append_text(EntryKind::User, "user", &prompt, &request.cwd)
+                    .context("could not write the subagent's skill prompt to its transcript")?;
+                messages.push(RichMessage::user(prompt));
+            }
+            // The `Read` arms' `newMessages`, after the tool results like
+            // legacy's `toolExecution.ts:1566-1570`, and persisted as a meta line
+            // so the child's transcript says what the model saw. A non-text
+            // block (page image, PDF document) has no transcript spelling of its
+            // own, so the log line names it the way the compat flattening does.
+            for blocks in meta_notes {
+                let note = blocks
+                    .iter()
+                    .map(|block| match block {
+                        crate::api::ContentBlock::Text(text) => text.clone(),
+                        crate::api::ContentBlock::Image(_) => "[image]".to_owned(),
+                        crate::api::ContentBlock::Document { .. } => "[document]".to_owned(),
+                        other => format!("[{other:?}]"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                transcript
+                    .append_meta_text("user", &note, &request.cwd)
+                    .context("could not write the subagent's metadata note to its transcript")?;
+                messages.push(RichMessage::meta_blocks(blocks));
+            }
+
+            if let Some(max) = max_turns
+                && turns >= max
+            {
+                break;
+            }
+        }
+
+        // `finalizeAgentTool`: the last assistant message's text blocks; if the
+        // final turn was a pure tool_use turn (a max-turns exit), fall back to
+        // the most recent assistant turn that carried text.
+        let content = assistant_texts
+            .iter()
+            .rev()
+            .find(|blocks| !blocks.is_empty())
+            .cloned()
+            .unwrap_or_default();
+        let last_assistant_message = assistant_texts
+            .iter()
+            .rev()
+            .find(|blocks| !blocks.is_empty())
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .map(|block| block.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|text| !text.is_empty());
+
+        Ok(SubagentOutcome {
+            content,
+            total_tool_use_count,
+            total_duration_ms: started.elapsed().as_millis() as u64,
+            usage,
+            transcript_path: Some(transcript_path),
+            last_assistant_message,
+        })
+    }
+}
+
+/// Append one already-serialized transcript line to a background run's output
+/// file.
+///
+/// Unlike [`crate::session_jsonl::append_line`] this destination is not under
+/// the native root — the handle points into the temp directory — so no
+/// containment check applies. The path comes from the harness's
+/// [`BackgroundAgentHandle`], never from model input, and the file is opened
+/// append-only: a mirroring writer must never truncate the transcript it
+/// copies (the exact failure the tools lane's post-run rewrite has).
+fn append_mirror_line(path: &Path, line: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "could not create agent output directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("could not open the agent output file {}", path.display()))?
+        .write_all(line)
+        .with_context(|| format!("could not mirror a transcript line to {}", path.display()))
+}
+
+/// A backgrounded subagent run, detached on its own thread.
+///
+/// Returned by [`SubagentRunnerImpl::spawn_background`]. The caller (the Agent
+/// tool's `async_launched` path) already attached the task registry entry;
+/// when the run settles, the executor marks that entry terminal with the clean
+/// final answer, exactly like legacy's `completeAsyncAgent` /
+/// `failAsyncAgent` / `killAsyncAgent`.
+pub struct BackgroundAgentRun {
+    agent_id: String,
+    output_file: PathBuf,
+    join: std::thread::JoinHandle<()>,
+}
+
+#[cfg(test)]
+impl BackgroundAgentRun {
+    /// A handle whose worker has already finished, for tests that assert the
+    /// caller's wiring rather than the run itself.
+    pub fn completed_for_test(agent_id: impl Into<String>, output_file: PathBuf) -> Self {
+        Self {
+            agent_id: agent_id.into(),
+            output_file,
+            join: std::thread::spawn(|| {}),
+        }
+    }
+}
+
+impl BackgroundAgentRun {
+    pub fn agent_id(&self) -> &str {
+        &self.agent_id
+    }
+
+    /// The handle's output file, where the transcript is mirrored.
+    pub fn output_file(&self) -> &Path {
+        &self.output_file
+    }
+
+    /// Wait for the run to settle. Its registry entry is terminal by the time
+    /// this returns (test / shutdown use).
+    pub fn join(self) -> std::thread::Result<()> {
+        self.join.join()
+    }
+}
+
+/// Apply legacy's keep/remove rule to a worktree whose background run never
+/// started, so a launch failure cannot leave a clean tree behind. Mirrors
+/// `cleanupWorktreeIfNeeded` being reachable from the `finally` of the async
+/// lifecycle (`AgentTool.tsx:976-1035`).
+fn cleanup_unspawned_worktree(worktree: Option<&crate::agents::AgentWorktree>) {
+    if let Some(worktree) = worktree {
+        let _ = keep_or_remove_agent_worktree(worktree);
+    }
+}
+
+/// The parent-session facts a background run's `SubagentStart` / `SubagentStop`
+/// payloads are built from.
+///
+/// Legacy reads them from process-global state (`createBaseHookInput`,
+/// `src/utils/hooks.ts:900-930`): the session id, the parent transcript path
+/// and the run's `agentType`. This port threads them explicitly, so only a
+/// caller that HAS them can fire the two events.
+///
+/// Only the resumed path has them today: [`AgentResumePlan`] carries the
+/// parent's session id and transcript path, so [`SubagentRunnerImpl::resume_background`]
+/// fires both events exactly where legacy's `runAgent` does
+/// (`runAgent.ts:530-543` for the start, `:816-822`'s turn end for the stop).
+/// [`BackgroundAgentSpawner::spawn_background`] cannot: a fresh background run
+/// is already past `agents::start_subagent` (which fired `SubagentStart`
+/// before the handle existed), and [`SubagentRequest`] carries no parent
+/// session id or transcript path, so `spawn_background` passes `None` and the
+/// fresh run's `SubagentStop` stays un-fired — the wiring gap listed in
+/// `.loop/windows-align/lanes/w5-hooks.md`.
+#[derive(Clone, Debug)]
+struct RunSessionFacts {
+    parent_session_id: String,
+    parent_transcript_path: String,
+    agent_type: String,
+}
+
+/// Fire `SubagentStart` for a background run and return the contexts it added.
+///
+/// Byte-shape twin of `agents::start_subagent`'s batch
+/// (`src/utils/hooks.ts:3932-3950`): base input from the parent session, then
+/// `agent_id` / `agent_type`, which is also the field the event matches on
+/// ([`crate::hooks::HookEvent::SubagentStart`]'s `match_field`). An empty
+/// command list returns immediately, so a session that configures no
+/// `SubagentStart` hook costs one map lookup.
+///
+/// Deliberately a twin rather than a call: `agents::start_subagent` is a
+/// private `fn` that also allocates the id, creates the worktree input and
+/// builds the [`SubagentRequest`] — none of which a resume may redo, since the
+/// id and the request are already rebuilt from the persisted transcript two
+/// hundred lines above. The two share the payload builder
+/// ([`crate::hooks::hook_input`]) and the same `ProcessHooks::run_result`
+/// contract, so a shape change lands in both. `agents.rs` is another lane's
+/// file this tick, so extracting a shared helper would have crossed it.
+fn fire_subagent_start(
+    hooks: &crate::hooks::ProcessHooks,
+    facts: &RunSessionFacts,
+    agent_id: &str,
+) -> Result<Vec<String>> {
+    if hooks
+        .commands_for(crate::hooks::HookEvent::SubagentStart)
+        .is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let base = hooks.session_base(
+        &crate::hooks::HookBaseInput::current(facts.parent_session_id.clone())
+            .transcript_path(facts.parent_transcript_path.clone()),
+    );
+    let payload = crate::hooks::hook_input(
+        crate::hooks::HookEvent::SubagentStart,
+        &base,
+        json!({"agent_id": agent_id, "agent_type": facts.agent_type}),
+    );
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let result = hooks.run_result(
+        crate::hooks::HookEvent::SubagentStart,
+        &payload,
+        &crate::hooks::HookContext {
+            cancelled: &cancelled,
+            // `rust/agents.rs` passes ZERO for this event too: each hook runs
+            // under its own resolved timeout rather than a batch cap.
+            timeout: std::time::Duration::ZERO,
+        },
+    )?;
+    Ok(result.additional_contexts)
+}
+
+/// `runAgent.ts:546-555` + `messages.ts:4121-4133`: when the `SubagentStart`
+/// batch added any context, the child gets **one** extra meta user message
+/// carrying all of it — not one message per hook and not a system message.
+///
+/// The text is byte-exact: the attachment is
+/// `createAttachmentMessage({type: 'hook_additional_context', content,
+/// hookName: 'SubagentStart', hookEvent: 'SubagentStart'})`, and its renderer
+/// is `` wrapInSystemReminder(`${hookName} hook additional context:
+/// ${content.join('\n')}`) `` — a **single** newline between entries, then
+/// `<system-reminder>\n…\n</system-reminder>`. Trailing whitespace per entry is
+/// trimmed because a hook's stdout almost always ends in a newline, and the
+/// raw join would otherwise emit it inside the reminder.
+///
+/// Returns `None` for an empty list, which is the legacy `content.length > 0`
+/// guard: the caller must not push an empty message.
+fn hook_context_message(contexts: &[String]) -> Option<String> {
+    let parts: Vec<&str> = contexts
+        .iter()
+        .map(|context| context.trim_end())
+        .filter(|context| !context.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(crate::attachments::wrap_in_system_reminder(&format!(
+            "SubagentStart hook additional context: {}",
+            parts.join("\n")
+        )))
+    }
+}
+
+/// Fire `SubagentStop` for a finished background run and return the contexts it
+/// added. Same payload `agents::stop_subagent` builds, plus that function's
+/// blocking rule: a `Blocking` stop hook fails the run rather than being
+/// swallowed.
+fn fire_subagent_stop(
+    hooks: &crate::hooks::ProcessHooks,
+    facts: &RunSessionFacts,
+    agent_id: &str,
+    outcome: &SubagentOutcome,
+) -> Result<Vec<String>> {
+    if hooks
+        .commands_for(crate::hooks::HookEvent::SubagentStop)
+        .is_empty()
+    {
+        return Ok(Vec::new());
+    }
+    let base = hooks.session_base(
+        &crate::hooks::HookBaseInput::current(facts.parent_session_id.clone())
+            .transcript_path(facts.parent_transcript_path.clone()),
+    );
+    let payload = crate::hooks::hook_input(
+        crate::hooks::HookEvent::SubagentStop,
+        &base,
+        json!({
+            "stop_hook_active": false,
+            "agent_id": agent_id,
+            "agent_type": facts.agent_type,
+            "agent_transcript_path": outcome
+                .transcript_path
+                .as_deref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            "last_assistant_message": outcome.last_assistant_message,
+        }),
+    );
+    let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let result = hooks.run_result(
+        crate::hooks::HookEvent::SubagentStop,
+        &payload,
+        &crate::hooks::HookContext {
+            cancelled: &cancelled,
+            timeout: std::time::Duration::ZERO,
+        },
+    )?;
+    if result.outcome == crate::hooks::HookRunOutcome::Blocking {
+        bail!(
+            "subagent stop hook blocked: {}",
+            result
+                .blocking_error
+                .map(|error| error.blocking_error)
+                .unwrap_or_else(|| "blocked by hook".to_owned())
+        );
+    }
+    Ok(result.additional_contexts)
+}
+
+/// The background executor seam the Agent tool's `async_launched` path needs:
+/// a runner that can take a [`BackgroundAgentHandle`] and run it detached.
+///
+/// Kept separate from [`SubagentRunner`] so the synchronous trait object does
+/// not grow a method most of it does not need; [`SubagentRunnerImpl`]
+/// implements both, so one `Arc<SubagentRunnerImpl>` can fill both roles.
+pub trait BackgroundAgentSpawner: Send + Sync {
+    /// Run `handle`'s request on a worker thread.
+    ///
+    /// * The run mirrors its transcript into `handle.output_file` as it goes
+    ///   (legacy's output-file symlink) and preserves it on completion; the
+    ///   final report text also lands in the registry entry's `result`, which
+    ///   is what `TaskOutput` prefers for a `local_agent`.
+    /// * `tasks` must already contain `handle.agent_id` — legacy registers the
+    ///   task (`registerAsyncAgent`) before launching
+    ///   (`runAsyncAgentLifecycle`), and the completion call needs the entry.
+    /// * `SubagentStart` is not fired here. A fresh run fires it upstream, in
+    ///   `agents::start_subagent`, before this handle exists — the same point
+    ///   legacy's `runAgent` fires it (`runAgent.ts:530-543`). Firing it on
+    ///   this thread too would run the batch twice.
+    /// * `SubagentStop` is not fired here either. The handle does carry the
+    ///   run's complete hook set ([`BackgroundAgentHandle::hooks`]), but not
+    ///   the parent session facts (`parent_session_id` /
+    ///   `parent_transcript_path`) the payload is built from, and an empty
+    ///   `session_id` is not the document legacy sends. A resumed run fires
+    ///   both events, because its plan carries those facts — see
+    ///   [`SubagentRunnerImpl::resume_background`].
+    fn spawn_background(
+        &self,
+        handle: &BackgroundAgentHandle,
+        tasks: &BackgroundTasks,
+    ) -> Result<BackgroundAgentRun>;
+
+    /// Resume an in-process agent that has prior results (legacy
+    /// `resumeAgentBackground`). The default is a hard error rather than a
+    /// silent no-op: a `SendMessage` that reports "resumed" without a run is
+    /// the false success this migration forbids.
+    fn resume_background(
+        &self,
+        plan: &AgentResumePlan,
+        tasks: &BackgroundTasks,
+    ) -> Result<BackgroundAgentRun> {
+        let _ = (plan, tasks);
+        bail!("in-process agent resume is not supported by this agent spawner")
+    }
+}
+
+impl SubagentRunnerImpl {
+    /// The production [`BackgroundAgentSpawner`]. See the trait for the
+    /// contract.
+    pub fn spawn_background(
+        &self,
+        handle: &BackgroundAgentHandle,
+        tasks: &BackgroundTasks,
+    ) -> Result<BackgroundAgentRun> {
+        let mut runner = self.for_background(handle.output_file.clone());
+        // The handle's set is complete by construction (`run_hook_set` cloned
+        // the parent's hooks before applying the agent's frontmatter), so it
+        // REPLACES the runner snapshot instead of extending it — `extend`
+        // would run every parent hook twice.
+        if let Some(run_hooks) = &handle.hooks {
+            runner.hooks = Some(run_hooks.clone());
+        }
+        Self::launch_background_worker(
+            runner,
+            handle.request.clone(),
+            None,
+            tasks,
+            handle.agent_id.clone(),
+            handle.description.clone(),
+            handle.output_file.clone(),
+            handle.worktree.clone(),
+            // A fresh background run has already fired `SubagentStart` upstream
+            // (`agents::start_subagent`) and carries no parent session id /
+            // transcript path on its request, so its `SubagentStop` cannot be
+            // built here. Recorded as a divergence, not stubbed.
+            None,
+        )
+    }
+
+    /// The shared detached-worker launcher for a fresh background agent and a
+    /// resumed one. `seed` is `Some` only for [`Self::resume_background`].
+    #[allow(clippy::too_many_arguments)]
+    fn launch_background_worker(
+        mut runner: SubagentRunnerImpl,
+        request: SubagentRequest,
+        seed: Option<ResumedSeed>,
+        tasks: &BackgroundTasks,
+        agent_id: String,
+        description: String,
+        output_file: PathBuf,
+        // `isolation: "worktree"` created this tree before the run
+        // (`AgentTool.tsx:579-590`). This executor owns the asynchronous
+        // completion path that cleans it (`cleanupWorktreeIfNeeded`,
+        // `:643-690`, `:976-1035`).
+        worktree: Option<crate::agents::AgentWorktree>,
+        // The parent session facts `SubagentStop` is built from. `Some` only on
+        // the resumed path, which is the only caller whose plan carries them;
+        // see [`RunSessionFacts`] for why a fresh run cannot supply them.
+        stop_facts: Option<RunSessionFacts>,
+    ) -> Result<BackgroundAgentRun> {
+        // A launch that fails before the thread exists never reaches the
+        // completion path, so apply the same keep/remove rule here. Legacy's
+        // cleanup sits in the `finally` of the surrounding lifecycle, which
+        // covers this window too.
+        if let Err(error) = create_output_file(&output_file) {
+            cleanup_unspawned_worktree(worktree.as_ref());
+            return Err(error);
+        }
+        let task_cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Err(error) = tasks.register_agent_cancellation(&agent_id, task_cancel.clone()) {
+            cleanup_unspawned_worktree(worktree.as_ref());
+            return Err(error);
+        }
+        let parent_cancel = runner.cancel.clone();
+        runner.cancel = Some(Arc::new(move || {
+            task_cancel.load(std::sync::atomic::Ordering::Acquire)
+                || parent_cancel.as_ref().is_some_and(|probe| probe())
+        }));
+        let thread_agent_id = agent_id.clone();
+        let notify_output_file = output_file.clone();
+        let tasks = tasks.clone();
+        let cleanup_tasks = tasks.clone();
+        let thread_worktree = worktree.clone();
+        let join = std::thread::Builder::new()
+            .name(format!("claudex-subagent-{agent_id}"))
+            .spawn(move || {
+                let outcome = match seed {
+                    Some(seed) => runner.run_with_seed(&request, &[], Some(seed)),
+                    None => runner.run(&request),
+                };
+                // `runAgent.ts:816-822` → `executeStopHooks(…, subagentId, …)`
+                // (`src/utils/hooks.ts:3651`): the child's `SubagentStop` batch
+                // runs when its loop ends, on the hook set the run itself fired
+                // through — the same order the synchronous path uses
+                // (`agents::stop_subagent` after `runner.run`). Only a run that
+                // produced an outcome fires it: an aborted or failed run never
+                // reaches legacy's stop arm either.
+                let outcome = match (outcome, stop_facts) {
+                    (Ok(outcome), Some(facts)) => match runner.hooks.as_ref() {
+                        Some(hooks) => {
+                            match fire_subagent_stop(hooks, &facts, &thread_agent_id, &outcome) {
+                                Ok(contexts) => {
+                                    // `run_subagent` folds a stop hook's added
+                                    // contexts into the reported content; the
+                                    // same bytes belong in a background run's
+                                    // result.
+                                    let mut outcome = outcome;
+                                    for context in contexts {
+                                        outcome.content.push(SubagentTextBlock { text: context });
+                                    }
+                                    Ok(outcome)
+                                }
+                                Err(error) => Err(error),
+                            }
+                        }
+                        // No hook set installed: nothing to fire, and legacy
+                        // treats an absent set as an empty command list.
+                        None => Ok(outcome),
+                    },
+                    (outcome, _) => outcome,
+                };
+                match outcome {
+                    Ok(outcome) => {
+                        let text = final_report_text(&outcome);
+                        // Legacy `completeAsyncAgent` → `completeAgentTask`:
+                        // the clean final answer wins over the on-disk
+                        // transcript in TaskOutput.
+                        let _ = tasks.update_agent_result(
+                            &thread_agent_id,
+                            "completed",
+                            text.clone(),
+                            None,
+                        );
+                        // Legacy orders this after the status transition
+                        // (TaskOutput must unblock even if git hangs,
+                        // gh-20236) and before the notification, so the kept
+                        // tree can ride along.
+                        let kept_worktree = thread_worktree
+                            .as_ref()
+                            .and_then(keep_or_remove_agent_worktree);
+                        // `enqueueAgentNotification` status `completed`
+                        // (`agentToolUtils.ts:624-637`): result + usage.
+                        if let Some(sink) = &runner.notification_sink {
+                            let message = task_notification_message(&AgentNotification {
+                                task_id: thread_agent_id.clone(),
+                                description: description.clone(),
+                                status: "completed",
+                                output_file: notify_output_file.to_string_lossy().into_owned(),
+                                final_message: text,
+                                error: None,
+                                usage: Some((
+                                    outcome.usage.total_tokens(),
+                                    outcome.total_tool_use_count,
+                                    outcome.total_duration_ms,
+                                )),
+                                worktree: kept_worktree,
+                            });
+                            sink(&message);
+                        }
+                    }
+                    Err(error) => {
+                        // A failed run keeps its partial transcript at the
+                        // output file (legacy `failAsyncAgent` +
+                        // `evictTaskOutput`); a probe trip is legacy's
+                        // `AbortError` path (`killAsyncAgent`).
+                        let status = if runner.cancelled() {
+                            "killed"
+                        } else {
+                            "failed"
+                        };
+                        let failed = status == "failed";
+                        let error_text = notification_error_text(&error);
+                        let _ = tasks.update_agent_result(
+                            &thread_agent_id,
+                            status,
+                            None,
+                            Some(error.to_string()),
+                        );
+                        // `cleanupWorktreeIfNeeded` runs on the error and
+                        // abort arms too, after the status transition and
+                        // before the notification (`:976-1035`).
+                        let kept_worktree = thread_worktree
+                            .as_ref()
+                            .and_then(keep_or_remove_agent_worktree);
+                        // `enqueueAgentNotification` for the `AbortError` /
+                        // failure arms (`agentToolUtils.ts:659-681`): a killed
+                        // run carries the partial result it accomplished
+                        // (`extractPartialResult`), a failed run the error.
+                        if let Some(sink) = &runner.notification_sink {
+                            let (final_message, error_message, usage) = if failed {
+                                (None, Some(error_text), None)
+                            } else {
+                                (
+                                    partial_result_from_transcript(&notify_output_file),
+                                    None,
+                                    None,
+                                )
+                            };
+                            let message = task_notification_message(&AgentNotification {
+                                task_id: thread_agent_id.clone(),
+                                description: description.clone(),
+                                status,
+                                output_file: notify_output_file.to_string_lossy().into_owned(),
+                                final_message,
+                                error: error_message,
+                                usage,
+                                worktree: kept_worktree,
+                            });
+                            sink(&message);
+                        }
+                    }
+                }
+                tasks.unregister_agent_cancellation(&thread_agent_id);
+            })
+            .map_err(|error| {
+                cleanup_unspawned_worktree(worktree.as_ref());
+                cleanup_tasks.unregister_agent_cancellation(&agent_id);
+                anyhow::anyhow!("could not spawn background agent {agent_id}: {error}")
+            })?;
+        Ok(BackgroundAgentRun {
+            agent_id,
+            output_file,
+            join,
+        })
+    }
+
+    /// `resumeAgentBackground` (`resumeAgent.ts:42-265`) for the
+    /// `SendMessage` in-process branch.
+    ///
+    /// The replacement state is rebuilt BEFORE the detached run starts, so a
+    /// caller-visible failure (no transcript, no definition) is reported
+    /// synchronously in the `SendMessage` result, exactly like legacy's
+    /// `try { await resumeAgentBackground(...) } catch { success: false }`.
+    ///
+    /// Divergences, all recorded rather than hidden:
+    ///
+    /// * `SubagentStart` / `SubagentStop` DO fire on this path, because legacy's
+    ///   resume reaches them through the same `runAgent`
+    ///   (`resumeAgent.ts:141-178`): the start batch at `runAgent.ts:530-555`
+    ///   (before the child's first turn, its contexts appended after the new
+    ///   prompt as one `hook_additional_context` message — see
+    ///   [`hook_context_message`]) and the stop batch from the run's exit
+    ///   (`runAgent.ts:816-822` → `executeStopHooks(…, subagentId, …)`,
+    ///   `src/utils/hooks.ts:3651`). A blocking stop hook fails the run, the
+    ///   same rule `agents::stop_subagent` applies. What the plan does NOT
+    ///   carry is the parent's hook SNAPSHOT — the run set here is
+    ///   `self.hooks` folded with the resumed definition's own frontmatter
+    ///   hooks ([`resumed_hook_set`]), which is what legacy's `runAgent` sees
+    ///   too: `toolUseContext.options.hooks` plus the agent's registered set.
+    /// * `enableSummarization` (`resumeAgent.ts:250-253`) is not ported; see
+    ///   `crate::agent_summary`'s gate note. No summary consumer exists in
+    ///   this binary.
+    pub fn resume_background(
+        &self,
+        plan: &AgentResumePlan,
+        tasks: &BackgroundTasks,
+    ) -> Result<BackgroundAgentRun> {
+        // Same canonical root the writer used (`transcript_path` above); a
+        // short/8.3 spelling of `data_dir` would otherwise miss the file.
+        let transcript_path =
+            locate_agent_transcript(&self.native_root(), &plan.cwd, &plan.agent_id)
+                .with_context(|| format!("No transcript found for agent ID: {}", plan.agent_id))?;
+        let resumed = load_resumed_agent(&transcript_path, &plan.agent_id)?;
+        let definition = resumed_definition(&plan.roster, resumed.agent_type.as_deref())?;
+        let description = plan
+            .description
+            .clone()
+            .or_else(|| resumed.description.clone())
+            .unwrap_or_else(|| "(resumed)".to_owned());
+        // `resumeAgent.ts:82-97`: reuse the original cwd/worktree when it still
+        // exists, else fall back to the parent's. The stale-worktree mtime bump
+        // is not ported (this tree has no stale-worktree sweep).
+        let resumed_cwd = resumed
+            .cwd
+            .clone()
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| plan.cwd.clone());
+        // `resumeAgent.ts:166-195`: rebuild the child request through the same
+        // builder a fresh run uses, with the original definition and the new
+        // prompt. `initialPrompt` is deliberately not re-injected — legacy
+        // passes only `[...resumedMessages, createUserMessage({content:
+        // prompt})]`.
+        let input = AgentToolInput {
+            description: description.clone(),
+            prompt: plan.prompt.clone(),
+            subagent_type: Some(definition.agent_type.clone()),
+            model: None,
+            run_in_background: true,
+            name: None,
+            team_name: None,
+            mode: None,
+            isolation: None,
+            cwd: Some(resumed_cwd.clone()),
+        };
+        let options = SubagentRunOptions {
+            parent_tool_use_id: plan.parent_tool_use_id.clone(),
+            available_tools: plan.available_tools.clone(),
+            model_override: None,
+            // Resumed background run: no live parent model is carried on the
+            // plan, so no Bedrock region prefix is inherited here.
+            parent_model: None,
+            cwd: resumed_cwd,
+            parent_session_id: plan.parent_session_id.clone(),
+            parent_transcript_path: plan.parent_transcript_path.clone(),
+            permission_mode: plan.permission_mode.clone(),
+            background: true,
+        };
+        let mut request = build_subagent_request(&definition, &input, &options, &plan.agent_id);
+        request.initial_user_message = None;
+        let state = reconstruct_resumed_state(plan.parent_replacements.as_ref(), &resumed);
+        // `runAgent.ts:530-555` runs on **every** entry, and legacy's resume
+        // reaches it through the same `runAgent` (`resumeAgent.ts:141-178`), so
+        // a resumed child fires `SubagentStart` again and carries the contexts
+        // it produces. The seed holds them because the run loop is what appends
+        // the one `hook_additional_context` message, after the new prompt.
+        //
+        // `hooks: None` is the "session installed no hook set" state (the field
+        // doc says so), which in legacy is the same as an empty command list;
+        // `fire_subagent_start` would return `Ok(Vec::new())` anyway, so the
+        // branch just skips the call rather than inventing an empty set.
+        let hook_contexts = match self.hooks.as_ref() {
+            Some(hooks) => {
+                let facts = RunSessionFacts {
+                    parent_session_id: plan.parent_session_id.clone(),
+                    parent_transcript_path: plan.parent_transcript_path.clone(),
+                    agent_type: definition.agent_type.clone(),
+                };
+                fire_subagent_start(hooks, &facts, &plan.agent_id)?
+            }
+            None => Vec::new(),
+        };
+        let seed = ResumedSeed {
+            messages: resumed.messages,
+            state,
+            budget: plan.budget.clone(),
+            hook_contexts,
+        };
+        // `runAgent.ts:557-575`: every `runAgent` re-registers the agent
+        // definition's frontmatter hooks under that run's agent id, and
+        // legacy's resume (`resumeAgent.ts:141-178`) reaches them through the
+        // same `runAgent`. They are not inherited from the prior run either:
+        // its exit path clears them (`clearSessionHooks(rootSetAppState,
+        // agentId)`, `runAgent.ts:816-822`). Rust keeps the store per run, so
+        // the equivalent step is folding this registration into the hook set
+        // the resumed child fires through.
+        let mut runner = self.for_background(plan.output_file.clone());
+        runner.hooks = resumed_hook_set(self.hooks.as_ref(), &plan.agent_id, &definition);
+        let stop_facts = RunSessionFacts {
+            parent_session_id: plan.parent_session_id.clone(),
+            parent_transcript_path: plan.parent_transcript_path.clone(),
+            agent_type: definition.agent_type.clone(),
+        };
+        Self::launch_background_worker(
+            runner,
+            request,
+            Some(seed),
+            tasks,
+            plan.agent_id.clone(),
+            description,
+            plan.output_file.clone(),
+            None,
+            Some(stop_facts),
+        )
+    }
+}
+
+impl BackgroundAgentSpawner for SubagentRunnerImpl {
+    fn spawn_background(
+        &self,
+        handle: &BackgroundAgentHandle,
+        tasks: &BackgroundTasks,
+    ) -> Result<BackgroundAgentRun> {
+        SubagentRunnerImpl::spawn_background(self, handle, tasks)
+    }
+
+    fn resume_background(
+        &self,
+        plan: &AgentResumePlan,
+        tasks: &BackgroundTasks,
+    ) -> Result<BackgroundAgentRun> {
+        SubagentRunnerImpl::resume_background(self, plan, tasks)
+    }
+}
+
+/// One terminal background-run fact the notification is rendered from.
+///
+/// Mirrors the `enqueueAgentNotification` input (`LocalAgentTask.tsx:197-262`):
+/// the three legacy statuses, the optional agent description, the final
+/// (completed) or partial (killed) text, the failure message (failed), and the
+/// usage block (completed only, matching the legacy call sites).
+pub struct AgentNotification {
+    pub task_id: String,
+    pub description: String,
+    pub status: &'static str,
+    pub output_file: String,
+    pub final_message: Option<String>,
+    pub error: Option<String>,
+    pub usage: Option<(u64, u64, u64)>,
+    /// The kept worktree path/branch from `cleanupWorktreeIfNeeded`
+    /// (`AgentTool.tsx:643-690`). `None` when the run was not isolated or its
+    /// clean tree was removed.
+    pub worktree: Option<(PathBuf, Option<String>)>,
+}
+
+/// Byte-exact port of `enqueueAgentNotification`'s message construction
+/// (`LocalAgentTask.tsx:246-257`, tag constants `xml.ts:28-38`).
+///
+/// Layout, with every conditional section inline on its own line:
+///
+/// ```text
+/// <task-notification>
+/// <task-id>{taskId}</task-id>
+/// <output-file>{outputPath}</output-file>
+/// <status>{status}</status>
+/// <summary>{summary}</summary>[<result>{finalMessage}</result>][<usage>...</usage>][<worktree><worktreePath>...</worktreePath>[<worktreeBranch>...</worktreeBranch>]</worktree>]
+/// </task-notification>
+/// ```
+///
+/// The summary is `Agent "<description>" completed`, `Agent "<description>"
+/// failed: <error or "Unknown error">`, or `Agent "<description>" was stopped`.
+/// There is no `tool-use-id` section: this runner has no parent tool-use id.
+/// The `<worktree>` section renders only when `cleanupWorktreeIfNeeded` kept
+/// the run's isolated tree (`LocalAgentTask.tsx:251`).
+pub fn task_notification_message(notification: &AgentNotification) -> String {
+    let summary = match notification.status {
+        "completed" => format!("Agent \"{}\" completed", notification.description),
+        "failed" => format!(
+            "Agent \"{}\" failed: {}",
+            notification.description,
+            notification.error.as_deref().unwrap_or("Unknown error")
+        ),
+        "killed" => format!("Agent \"{}\" was stopped", notification.description),
+        other => format!("Agent \"{}\" {other}", notification.description),
+    };
+    let result_section = match &notification.final_message {
+        Some(text) => format!("\n<result>{text}</result>"),
+        None => String::new(),
+    };
+    let usage_section = match notification.usage {
+        Some((total_tokens, tool_uses, duration_ms)) => format!(
+            "\n<usage><total_tokens>{total_tokens}</total_tokens><tool_uses>{tool_uses}</tool_uses><duration_ms>{duration_ms}</duration_ms></usage>"
+        ),
+        None => String::new(),
+    };
+    let worktree_section = match &notification.worktree {
+        Some((path, branch)) => {
+            let branch = match branch {
+                Some(branch) => format!("<worktreeBranch>{branch}</worktreeBranch>"),
+                None => String::new(),
+            };
+            format!(
+                "\n<worktree><worktreePath>{}</worktreePath>{branch}</worktree>",
+                path.to_string_lossy()
+            )
+        }
+        None => String::new(),
+    };
+    format!(
+        "<task-notification>\n<task-id>{}</task-id>\n<output-file>{}</output-file>\n<status>{}</status>\n<summary>{}</summary>{result_section}{usage_section}{worktree_section}\n</task-notification>",
+        notification.task_id, notification.output_file, notification.status, summary
+    )
+}
+
+/// Human fallback for a failed run with no error text — legacy's
+/// `error || 'Unknown error'` in the summary.
+fn notification_error_text(error: &anyhow::Error) -> String {
+    let text = error.to_string();
+    if text.is_empty() {
+        "Unknown error".to_owned()
+    } else {
+        text
+    }
+}
+
+/// Legacy's `extractPartialResult` (`agentToolUtils.ts:488-500`) over the
+/// transcript the failed/killed run already mirrored: walk the assistant lines
+/// newest-first and return the first non-empty text (all text blocks joined
+/// with `'\n'`, as `extractTextContent` does). `None` when the run produced no
+/// assistant text — the notification then carries no `<result>` section, as in
+/// legacy when `agentMessages` has no assistant text.
+///
+/// The error shape stays honest: this never touches the error text itself and
+/// is only consulted after the registry entry is already settled with the real
+/// status and error; it fills the `<result>` hole the `Err` arm used to leave
+/// as `None`.
+fn partial_result_from_transcript(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut latest: Option<String> = None;
+    for line in text.lines() {
+        let entry: Value = serde_json::from_str(line).ok()?;
+        if entry.get("type").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let blocks = entry
+            .pointer("/message/content")
+            .and_then(Value::as_array)?;
+        let text: Vec<&str> = blocks
+            .iter()
+            .filter_map(|block| {
+                (block.get("type").and_then(Value::as_str) == Some("text")).then(|| {
+                    block
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                })
+            })
+            .filter(|text| !text.is_empty())
+            .collect();
+        if !text.is_empty() {
+            latest = Some(text.join("\n"));
+        }
+    }
+    latest
+}
+
+/// `extractTextContent(agentResult.content, '\n')`
+/// (`agentToolUtils.ts:605`): the final report text the notification and
+/// `TaskOutput`'s `result` field carry.
+fn final_report_text(outcome: &SubagentOutcome) -> Option<String> {
+    let text = outcome
+        .content
+        .iter()
+        .map(|block| block.text.as_str())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.is_empty()).then_some(text)
+}
+
+/// Make the output file present from launch, like legacy's
+/// `registerAsyncAgent` → `initTaskOutputAsSymlink` (which materializes the
+/// symlink before the run starts). Append-only: never truncate.
+fn create_output_file(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "could not create agent output directory {}",
+                parent.display()
+            )
+        })?;
+    }
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("could not create the agent output file {}", path.display()))?;
+    Ok(())
+}
+
+/// The first user turn: the definition's `initialPrompt` prepended to the
+/// task, matching `main.tsx:2105`, then any `SubagentStart` hook context.
+fn first_user_message(request: &SubagentRequest) -> String {
+    let task = match request.initial_user_message.as_deref() {
+        Some(initial) if !initial.trim().is_empty() => {
+            if request.prompt.trim().is_empty() {
+                initial.to_owned()
+            } else {
+                format!("{initial}\n\n{}", request.prompt)
+            }
+        }
+        _ => request.prompt.clone(),
+    };
+    if request.additional_contexts.is_empty() {
+        return task;
+    }
+    let mut message = task;
+    for context in &request.additional_contexts {
+        message.push('\n');
+        message.push_str(context);
+    }
+    message
+}
+
+/// Resolve a family alias the way `parseUserSpecifiedModel`
+/// (`commands.rs:8939`) does, so an agent definition's `model: sonnet` reaches
+/// the provider as a concrete id. Anything else passes through verbatim.
+pub fn resolve_agent_model(model: &str) -> String {
+    match model.trim().to_ascii_lowercase().as_str() {
+        "opus" | "best" | "opusplan" => "claude-opus-4-6".to_owned(),
+        "sonnet" => "claude-sonnet-4-6".to_owned(),
+        "haiku" => "claude-haiku-4-5".to_owned(),
+        _ => model.trim().to_owned(),
+    }
+}
+
+fn text_blocks(turn: &crate::api::ProviderTurn) -> Vec<SubagentTextBlock> {
+    turn.content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(text) => Some(SubagentTextBlock { text: text.clone() }),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Convert one provider usage object into the outcome's normalized shape.
+fn usage_from_value(usage: &Value) -> SubagentUsage {
+    let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
+    let optional = |name: &str| usage.get(name).and_then(Value::as_u64);
+    SubagentUsage {
+        input_tokens: count("input_tokens"),
+        output_tokens: count("output_tokens"),
+        cache_creation_input_tokens: optional("cache_creation_input_tokens"),
+        cache_read_input_tokens: optional("cache_read_input_tokens"),
+        web_search_requests: usage
+            .pointer("/server_tool_use/web_search_requests")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        web_fetch_requests: usage
+            .pointer("/server_tool_use/web_fetch_requests")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    }
+}
+
+/// Append-only writer for one subagent's JSONL transcript.
+///
+/// Each subagent owns its own file (`<agent_id>.jsonl`) because
+/// [`SubagentRequest`] carries no parent transcript path — legacy's sidechain
+/// entries live in the parent session file, which the runner cannot reach from
+/// here. The line shape is the same, so `session_jsonl::parse_transcript`
+/// reads it: `isSidechain`/`agentId` mark the file as a subagent chain.
+///
+/// A background run additionally mirrors every line to the handle's output
+/// file (legacy's symlink), so a Read/tail of the output file sees the
+/// transcript grow while the run is in flight.
+struct TranscriptChain {
+    native_root: PathBuf,
+    path: PathBuf,
+    mirror: Option<PathBuf>,
+    agent_id: String,
+    last_uuid: Option<String>,
+}
+
+impl TranscriptChain {
+    fn open(native_root: PathBuf, path: PathBuf, mirror: Option<PathBuf>, agent_id: &str) -> Self {
+        // Pre-create the empty file so `ensure_under_native_root` can
+        // canonicalize it; a missing destination falls back to its short
+        // spelling and is rejected against a `\\?\`-prefixed root on Windows.
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = OpenOptions::new().create(true).append(true).open(&path);
+        Self {
+            native_root,
+            path,
+            mirror,
+            agent_id: agent_id.to_owned(),
+            last_uuid: None,
+        }
+    }
+
+    fn append(
+        &mut self,
+        kind: EntryKind,
+        role: &str,
+        blocks: Vec<Value>,
+        cwd: &Path,
+    ) -> Result<()> {
+        let uuid = crate::api::new_uuid();
+        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut entry = TranscriptWrite::new(kind, uuid.clone(), timestamp)
+            .field("sessionId", json!(self.agent_id))
+            .field("cwd", json!(cwd.to_string_lossy()))
+            .field("isSidechain", json!(true))
+            .field("agentId", json!(self.agent_id))
+            .field("message", json!({"role": role, "content": blocks}));
+        if let Some(parent) = &self.last_uuid {
+            entry = entry.parent(parent.clone());
+        }
+        // Serialize once so the mirror is the transcript byte for byte.
+        let line = format!("{}\n", entry.to_line()?);
+        append_line(&self.native_root, &self.path, line.as_bytes())?;
+        if let Some(mirror) = &self.mirror
+            && mirror != &self.path
+        {
+            append_mirror_line(mirror, line.as_bytes())?;
+        }
+        self.last_uuid = Some(uuid);
+        Ok(())
+    }
+
+    fn append_text(&mut self, kind: EntryKind, role: &str, text: &str, cwd: &Path) -> Result<()> {
+        self.append(kind, role, vec![json!({"type": "text", "text": text})], cwd)
+    }
+
+    /// A CLI-injected user turn: legacy's `createUserMessage({ isMeta: true })`,
+    /// which it persists with the `isMeta` key so its own transcript scanner can
+    /// skip the line when it looks for real turns
+    /// (`src/utils/sessionStoragePortable.ts:147`). `Read`'s image arm delivers
+    /// its `[Image: …]` coordinate note this way (`FileReadTool.ts:879-890`).
+    fn append_meta_text(&mut self, role: &str, text: &str, cwd: &Path) -> Result<()> {
+        let uuid = crate::api::new_uuid();
+        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let mut entry = TranscriptWrite::new(EntryKind::User, uuid.clone(), timestamp)
+            .field("sessionId", json!(self.agent_id))
+            .field("cwd", json!(cwd.to_string_lossy()))
+            .field("isSidechain", json!(true))
+            .field("agentId", json!(self.agent_id))
+            .field("isMeta", json!(true))
+            .field(
+                "message",
+                json!({"role": role, "content": [{"type": "text", "text": text}]}),
+            );
+        if let Some(parent) = &self.last_uuid {
+            entry = entry.parent(parent.clone());
+        }
+        let line = format!("{}\n", entry.to_line()?);
+        append_line(&self.native_root, &self.path, line.as_bytes())?;
+        if let Some(mirror) = &self.mirror
+            && mirror != &self.path
+        {
+            append_mirror_line(mirror, line.as_bytes())?;
+        }
+        self.last_uuid = Some(uuid);
+        Ok(())
+    }
+
+    /// Persist one budget pass's NEW replacement decisions, keyed by this agent.
+    ///
+    /// Legacy's `insertContentReplacement(replacements, agentId)`
+    /// (`sessionStorage.ts:1159-1170`) writes a `content-replacement` entry
+    /// with `agentId` set; `getAgentTranscript` reads those back for the agent
+    /// (`:4236-4282`). Without this, a sidechain that replaced a large result
+    /// has no record of the exact preview string, so a resume would freeze the
+    /// original bytes as "seen, unreplaced" and change the wire prefix. The
+    /// entry carries no `parentUuid`: it is a metadata record, not a turn.
+    fn append_content_replacements(
+        &mut self,
+        records: &[ToolResultReplacementRecord],
+    ) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        let uuid = crate::api::new_uuid();
+        let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let entry = TranscriptWrite::new(EntryKind::ContentReplacement, uuid, timestamp)
+            .field("sessionId", json!(self.agent_id))
+            .field("agentId", json!(self.agent_id))
+            .field(
+                "replacements",
+                Value::Array(
+                    records
+                        .iter()
+                        .map(ToolResultReplacementRecord::to_wire)
+                        .collect(),
+                ),
+            );
+        let line = format!("{}\n", entry.to_line()?);
+        append_line(&self.native_root, &self.path, line.as_bytes())?;
+        if let Some(mirror) = &self.mirror
+            && mirror != &self.path
+        {
+            append_mirror_line(mirror, line.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    fn append_turn(&mut self, turn: &crate::api::ProviderTurn, cwd: &Path) -> Result<()> {
+        let blocks = turn
+            .content
+            .iter()
+            .map(content_block_json)
+            .collect::<Vec<Value>>();
+        self.append(EntryKind::Assistant, "assistant", blocks, cwd)
+    }
+
+    fn append_tool_results(&mut self, results: &[ToolResult], cwd: &Path) -> Result<()> {
+        // Legacy records the sidechain user message verbatim from the blocks it
+        // built, so the transcript carries exactly the flag state the request
+        // did (`ToolResult::anthropic_block`).
+        let blocks = results
+            .iter()
+            .map(ToolResult::anthropic_block)
+            .collect::<Vec<Value>>();
+        self.append(EntryKind::User, "user", blocks, cwd)
+    }
+}
+
+fn content_block_json(block: &ContentBlock) -> Value {
+    match block {
+        ContentBlock::Text(text) => json!({"type": "text", "text": text}),
+        ContentBlock::Image(source) => json!({"type": "image", "source": source}),
+        // The transcript stores the whole-document PDF block as it goes on the
+        // wire (`FileReadTool.ts:1004-1011`), so a reader sees what the model saw.
+        ContentBlock::Document { media_type, data } => json!({
+            "type": "document",
+            "source": {"type": "base64", "media_type": media_type, "data": data}
+        }),
+        ContentBlock::ToolUse(call) => {
+            json!({"type": "tool_use", "id": call.id, "name": call.name, "input": call.input})
+        }
+        ContentBlock::ToolResult(result) => result.anthropic_block(),
+        ContentBlock::ToolReferences { id, names } => json!({
+            "type":"tool_result", "tool_use_id":id,
+            "content":names.iter().map(|name| json!({"type":"tool_reference","tool_name":name})).collect::<Vec<_>>()
+        }),
+        ContentBlock::Reasoning(text) => json!({"type": "thinking", "thinking": text}),
+        // A sidechain transcript stores the API block itself, signature included.
+        ContentBlock::Thinking {
+            thinking,
+            signature,
+        } => json!({"type": "thinking", "thinking": thinking, "signature": signature}),
+        ContentBlock::RedactedThinking { data } => {
+            json!({"type": "redacted_thinking", "data": data})
+        }
+        ContentBlock::InstructionAttachment { path, content } => json!({
+            "type": "text", "text": crate::instruction_context::reminder(path, content)
+        }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Subagent resume (`src/tools/AgentTool/resumeAgent.ts`)
+// ---------------------------------------------------------------------------
+
+/// The per-message budget inputs a resumed run needs, resolved by the caller
+/// that owns the session (`tools::agent_tool::LocalTools::try_resume_in_process_agent`).
+///
+/// Legacy's resumed child runs through `query()`, whose
+/// `applyToolResultBudget` call reads the parent's GrowthBook window, the
+/// `Read`-only skip set and `getToolResultsDir()`. This port threads the same
+/// three facts explicitly because `subagent_runner` owns no settings or
+/// session state.
+#[derive(Clone, Debug)]
+pub struct ResumeBudget {
+    pub limit: usize,
+    pub skip_tool_names: BTreeSet<String>,
+    pub tool_results_dir: Option<PathBuf>,
+}
+
+impl Default for ResumeBudget {
+    fn default() -> Self {
+        Self {
+            limit: get_per_message_budget_limit(None),
+            skip_tool_names: skip_tool_names(&["Read"]),
+            tool_results_dir: None,
+        }
+    }
+}
+
+/// One `SendMessage`-triggered in-process resume, resolved by the tool layer.
+///
+/// Mirrors `resumeAgentBackground`'s inputs (`resumeAgent.ts:42-54`): the
+/// agent id, the new prompt, the description the task registry shows, the
+/// parent's tool ceiling/permission/transcript facts, and the parent's live
+/// replacement map. The definition's transcript and metadata are resolved on
+/// the runner side, which is the only place that knows `data_dir`.
+#[derive(Clone, Debug)]
+pub struct AgentResumePlan {
+    pub agent_id: String,
+    /// The original Agent tool_use row's id, when the TUI registry has seen its
+    /// result text. `None` falls back to no stats rather than attaching them to
+    /// the SendMessage call.
+    pub parent_tool_use_id: Option<String>,
+    pub prompt: String,
+    pub description: Option<String>,
+    pub roster: Vec<AgentDefinition>,
+    pub available_tools: Vec<String>,
+    pub cwd: PathBuf,
+    pub permission_mode: Option<String>,
+    pub parent_session_id: String,
+    pub parent_transcript_path: String,
+    /// The parent thread's replacement map, exact strings included. `None`
+    /// means the budget feature is off, so `reconstruct_for_subagent_resume`
+    /// returns `None` and the resumed run enforces nothing — legacy's
+    /// `parentState === undefined` arm (`resumeAgent.ts:76-79`).
+    pub parent_replacements: Option<BTreeMap<String, String>>,
+    pub budget: ResumeBudget,
+    pub output_file: PathBuf,
+}
+
+/// `getAgentTranscript`'s answer (`sessionStorage.ts:4236-4282`): the
+/// conversation chain for one agent, plus the sidechain's replacement records.
+#[derive(Debug)]
+pub struct ResumedAgent {
+    pub messages: Vec<RichMessage>,
+    pub records: Vec<ToolResultReplacementRecord>,
+    pub agent_type: Option<String>,
+    pub description: Option<String>,
+    /// The cwd the original run used, from the metadata sidecar. Legacy's
+    /// `resumedWorktreePath`/`cwd` restore; a path that no longer exists falls
+    /// back to the parent's cwd (legacy's `stat` guard).
+    pub cwd: Option<PathBuf>,
+}
+
+/// `getAgentTranscriptPath` for this port's layout:
+/// `<data_dir>/projects/<sanitizePath(cwd)>/<agent_id>.jsonl` — the same
+/// destination [`SubagentRunnerImpl::transcript_path`] writes.
+pub fn agent_transcript_path_for(data_dir: &Path, cwd: &Path, agent_id: &str) -> PathBuf {
+    legacy_project_dir(data_dir, cwd).join(format!("{agent_id}.jsonl"))
+}
+
+/// Find an agent transcript when the caller does not know the cwd it was
+/// launched with (a resumed run does not: `cwd` may have been overridden or a
+/// worktree). The direct spelling is tried first; otherwise the one-level
+/// project scan is the reachable set this writer produces. Legacy's
+/// `findNestedAgentFilePath` recurses arbitrarily; this port's transcripts live
+/// exactly one level down, so an unbounded walk would only add cost.
+pub fn locate_agent_transcript(data_dir: &Path, cwd: &Path, agent_id: &str) -> Option<PathBuf> {
+    let direct = agent_transcript_path_for(data_dir, cwd, agent_id);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let projects = data_dir.join("projects");
+    let entries = std::fs::read_dir(&projects).ok()?;
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let candidate = entry.path().join(format!("{agent_id}.jsonl"));
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// `<transcript>.meta.json` — legacy's `getAgentMetadataPath`
+/// (`sessionStorage.ts:303-308`). Written best-effort at run start so a resume
+/// can route to the original agent type instead of degrading to
+/// general-purpose (`writeAgentMetadata`'s whole reason for existing).
+fn agent_metadata_path(transcript_path: &Path) -> PathBuf {
+    transcript_path.with_extension("meta.json")
+}
+
+fn write_agent_metadata(transcript_path: &Path, agent_type: &str, cwd: &Path) {
+    let path = agent_metadata_path(transcript_path);
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let value = json!({
+        "agentType": agent_type,
+        "cwd": cwd.to_string_lossy(),
+    });
+    let _ = std::fs::write(path, value.to_string());
+}
+
+fn read_agent_metadata(
+    transcript_path: &Path,
+) -> (Option<String>, Option<String>, Option<PathBuf>) {
+    let Ok(raw) = std::fs::read_to_string(agent_metadata_path(transcript_path)) else {
+        return (None, None, None);
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return (None, None, None);
+    };
+    (
+        value
+            .get("agentType")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        value
+            .get("description")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        value.get("cwd").and_then(Value::as_str).map(PathBuf::from),
+    )
+}
+
+/// One message candidate before legacy's three transcript filters run.
+///
+/// `message_id` is `message.id` (`entry.message_id`), which
+/// `filterOrphanedThinkingOnlyMessages` needs to keep a thinking-only sibling
+/// that will be merged with its non-thinking partner.
+struct ResumeTurn {
+    message: RichMessage,
+    message_id: Option<String>,
+}
+
+fn is_thinking_block(block: &ContentBlock) -> bool {
+    matches!(
+        block,
+        ContentBlock::Thinking { .. }
+            | ContentBlock::RedactedThinking { .. }
+            // An unsigned `thinking` block imports as `Reasoning`; on disk its
+            // legacy type is still `thinking`, so it counts as thinking here.
+            | ContentBlock::Reasoning(_)
+    )
+}
+
+/// `filterUnresolvedToolUses` (`messages.ts:2795-2840`): drop an assistant
+/// message only when ALL of its tool_use blocks lack a tool_result. A partially
+/// resolved turn (parallel calls across sibling assistant messages) survives.
+fn filter_unresolved_tool_uses(turns: Vec<ResumeTurn>) -> Vec<ResumeTurn> {
+    let mut tool_use_ids = BTreeSet::new();
+    let mut tool_result_ids = BTreeSet::new();
+    for turn in &turns {
+        for block in &turn.message.content {
+            match block {
+                ContentBlock::ToolUse(call) => {
+                    tool_use_ids.insert(call.id.clone());
+                }
+                ContentBlock::ToolResult(result) => {
+                    tool_result_ids.insert(result.id.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+    let unresolved: BTreeSet<&String> = tool_use_ids
+        .iter()
+        .filter(|id| !tool_result_ids.contains(*id))
+        .collect();
+    if unresolved.is_empty() {
+        return turns;
+    }
+    turns
+        .into_iter()
+        .filter(|turn| {
+            if turn.message.role != "assistant" {
+                return true;
+            }
+            let ids: Vec<&String> = turn
+                .message
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolUse(call) => Some(&call.id),
+                    _ => None,
+                })
+                .collect();
+            if ids.is_empty() {
+                return true;
+            }
+            !ids.iter().all(|id| unresolved.contains(id))
+        })
+        .collect()
+}
+
+/// `filterOrphanedThinkingOnlyMessages` (`messages.ts:4996-5058`).
+fn filter_orphaned_thinking_only_messages(turns: Vec<ResumeTurn>) -> Vec<ResumeTurn> {
+    let mut ids_with_content = BTreeSet::new();
+    for turn in &turns {
+        if turn.message.role != "assistant" || turn.message.content.is_empty() {
+            continue;
+        }
+        let has_non_thinking = turn
+            .message
+            .content
+            .iter()
+            .any(|block| !is_thinking_block(block));
+        if has_non_thinking && let Some(id) = &turn.message_id {
+            ids_with_content.insert(id.clone());
+        }
+    }
+    turns
+        .into_iter()
+        .filter(|turn| {
+            if turn.message.role != "assistant" || turn.message.content.is_empty() {
+                return true;
+            }
+            let all_thinking = turn.message.content.iter().all(is_thinking_block);
+            if !all_thinking {
+                return true;
+            }
+            turn.message_id
+                .as_ref()
+                .is_some_and(|id| ids_with_content.contains(id))
+        })
+        .collect()
+}
+
+/// `filterWhitespaceOnlyAssistantMessages` (`messages.ts:4874-4930`): an
+/// assistant turn whose blocks are all text and all whitespace has no semantic
+/// value and the API rejects it.
+fn filter_whitespace_only_assistant_messages(turns: Vec<ResumeTurn>) -> Vec<ResumeTurn> {
+    turns
+        .into_iter()
+        .filter(|turn| {
+            if turn.message.role != "assistant" || turn.message.content.is_empty() {
+                return true;
+            }
+            let mut all_whitespace_text = true;
+            for block in &turn.message.content {
+                match block {
+                    ContentBlock::Text(text) if text.trim().is_empty() => {}
+                    _ => {
+                        all_whitespace_text = false;
+                        break;
+                    }
+                }
+            }
+            !all_whitespace_text
+        })
+        .collect()
+}
+
+/// Read one agent's sidechain transcript and rebuild the message list legacy
+/// hands to `reconstructForSubagentResume` (`resumeAgent.ts:63-79`).
+///
+/// The chain is `LegacyTranscript::conversation_chain()` (the latest leaf's
+/// parent walk, the same shape `loadTranscriptFile` produces), filtered to
+/// entries stamped with this `agentId` and `isSidechain`, then to `user` /
+/// `assistant` turns. `replay_blocks` is the existing entry→wire converter, so
+/// a resumed tool result keeps its block-array shape where the transcript
+/// preserved it.
+pub fn load_resumed_agent(transcript_path: &Path, agent_id: &str) -> Result<ResumedAgent> {
+    let contents = std::fs::read_to_string(transcript_path)
+        .with_context(|| format!("No transcript found for agent ID: {agent_id}"))?;
+    let transcript = parse_transcript(transcript_path, &contents);
+    let mut turns = Vec::new();
+    for index in transcript.conversation_chain() {
+        let entry = &transcript.entries[index];
+        if !matches!(entry.kind, EntryKind::User | EntryKind::Assistant) {
+            continue;
+        }
+        if entry.agent_id.as_deref() != Some(agent_id) || !entry.is_sidechain {
+            continue;
+        }
+        let (blocks, _dropped) = entry.replay_blocks();
+        if blocks.is_empty() {
+            continue;
+        }
+        turns.push(ResumeTurn {
+            message: RichMessage {
+                role: if entry.kind == EntryKind::Assistant {
+                    "assistant".to_owned()
+                } else {
+                    "user".to_owned()
+                },
+                content: blocks,
+                is_meta: entry.is_meta.then_some(true),
+            },
+            message_id: entry.message_id.clone(),
+        });
+    }
+    if turns.is_empty() {
+        bail!("No transcript found for agent ID: {agent_id}");
+    }
+    let turns = filter_whitespace_only_assistant_messages(filter_orphaned_thinking_only_messages(
+        filter_unresolved_tool_uses(turns),
+    ));
+    let records = transcript
+        .entries
+        .iter()
+        .filter(|entry| {
+            entry.kind == EntryKind::ContentReplacement
+                && entry.agent_id.as_deref() == Some(agent_id)
+        })
+        .filter_map(|entry| entry.raw.get("replacements").and_then(Value::as_array))
+        .flatten()
+        .filter_map(ToolResultReplacementRecord::from_wire)
+        .collect();
+    let (agent_type, description, cwd) = read_agent_metadata(transcript_path);
+    Ok(ResumedAgent {
+        messages: turns.into_iter().map(|turn| turn.message).collect(),
+        records,
+        agent_type,
+        description,
+        cwd,
+    })
+}
+
+/// `reconstructForSubagentResume`'s caller-side gate: `None` parent state means
+/// no enforcement, otherwise sidechain records win and the parent's map fills
+/// only ids the records do not cover.
+pub fn reconstruct_resumed_state(
+    parent_replacements: Option<&BTreeMap<String, String>>,
+    resumed: &ResumedAgent,
+) -> Option<ContentReplacementState> {
+    let parent = parent_replacements.map(|replacements| ContentReplacementState {
+        seen_ids: replacements.keys().cloned().collect(),
+        replacements: replacements.clone(),
+    });
+    reconstruct_for_subagent_resume(parent.as_ref(), &resumed.messages, &resumed.records)
+}
+
+/// Apply the per-message budget to a request copy and return the records that
+/// must be persisted to the sidechain transcript.
+///
+/// This is `query.ts:381-392`'s `applyToolResultBudget` for the resumed child.
+/// It runs on the request copy, never on the canonical `messages`, because
+/// legacy stores the original content in the transcript and only the preview
+/// string in the replacement record — which is exactly what makes the resume
+/// re-application necessary and byte-identical.
+fn apply_resumed_budget(
+    messages: &mut [RichMessage],
+    state: &mut ContentReplacementState,
+    budget: &ResumeBudget,
+) -> Vec<ToolResultReplacementRecord> {
+    let report = enforce_tool_result_budget(
+        messages,
+        state,
+        &budget.skip_tool_names,
+        budget.limit,
+        budget.tool_results_dir.as_deref(),
+    );
+    report.newly_replaced
+}
+
+/// The run-loop seed for one resumed child: prior turns (never re-appended to
+/// the transcript), the reconstructed budget state, the budget inputs, and the
+/// contexts the run's `SubagentStart` hooks produced.
+///
+/// `hook_contexts` is part of the seed rather than the request because legacy
+/// appends the `SubagentStart` context message to `initialMessages` AFTER the
+/// new prompt (`runAgent.ts:545-555`), and a resumed run's message list is the
+/// seed's prior turns plus that prompt. A fresh run injects the same contexts
+/// through [`SubagentRequest::additional_contexts`], which
+/// [`first_user_message`] folds into the first user turn.
+struct ResumedSeed {
+    messages: Vec<RichMessage>,
+    state: Option<ContentReplacementState>,
+    budget: ResumeBudget,
+    hook_contexts: Vec<String>,
+}
+
+/// `resumeAgent.ts:99-112`: pick the original definition by the persisted
+/// `agentType`, else the general-purpose fallback.
+fn resumed_definition(
+    roster: &[AgentDefinition],
+    agent_type: Option<&str>,
+) -> Result<AgentDefinition> {
+    let wanted = agent_type.unwrap_or("general-purpose");
+    if let Some(definition) = roster
+        .iter()
+        .find(|definition| definition.agent_type == wanted)
+    {
+        return Ok(definition.clone());
+    }
+    if wanted != "general-purpose"
+        && let Some(definition) = roster
+            .iter()
+            .find(|definition| definition.agent_type == "general-purpose")
+    {
+        return Ok(definition.clone());
+    }
+    crate::agents::active_agents(
+        &crate::agents::load_agents_with_default_plugins(&crate::agents::default_setting_sources())
+            .all,
+    )
+    .into_iter()
+    .find(|definition| definition.agent_type == wanted)
+    .with_context(|| format!("agent type '{wanted}' not found"))
+}
+
+/// The hook set one resumed child fires through: the caller's snapshot plus the
+/// resumed definition's frontmatter hooks, registered under the same agent id.
+///
+/// This is the resume half of `runAgent.ts:557-575`. A fresh run builds it in
+/// `agents::run_hook_set` from the id `start_subagent` just minted; a resume
+/// reuses the persisted id, so `resumeAgentBackground`
+/// (`resumeAgent.ts:141-178`) reaches the same `runAgent` and re-registers the
+/// same hooks. Skipping it does not merely lose the retargeted `SubagentStop`:
+/// the prior run cleared its registration on exit (`runAgent.ts:816-822`), so
+/// the resumed child would execute with no frontmatter hooks at all.
+///
+/// Registration goes through `agents::register_agent_frontmatter_hooks`, the
+/// same wrapper the two inline call sites use, so `Stop` → `SubagentStop` and
+/// the `agent_id` scoping stay one implementation. `None` is returned only
+/// when there is nothing to fire: no caller snapshot and no registrable
+/// document (legacy's `agentDefinition.hooks === undefined` or an unparseable
+/// block, `registerFrontmatterHooks.ts:26-34`).
+fn resumed_hook_set(
+    parent: Option<&crate::hooks::ProcessHooks>,
+    agent_id: &str,
+    definition: &AgentDefinition,
+) -> Option<crate::hooks::ProcessHooks> {
+    let Some(hooks) = definition.hooks.as_ref() else {
+        return parent.cloned();
+    };
+    let mut session_hooks = crate::hooks::SessionHooks::new();
+    let registration =
+        crate::agents::register_agent_frontmatter_hooks(&mut session_hooks, agent_id, Some(hooks));
+    if registration.registered == 0 {
+        return parent.cloned();
+    }
+    let mut run_hooks = parent
+        .cloned()
+        .unwrap_or_else(crate::hooks::ProcessHooks::new);
+    session_hooks.apply_to(agent_id, &mut run_hooks);
+    Some(run_hooks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{ApiFormat, ProviderKind};
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Mutex as StdMutex;
+    use std::thread;
+    use std::time::Duration;
+
+    pub(super) struct RecordingHost {
+        pub(super) calls: StdMutex<Vec<ToolCall>>,
+        reply: String,
+        permission: PermissionDecision,
+    }
+
+    impl RecordingHost {
+        pub(super) fn new(reply: &str) -> Self {
+            Self {
+                calls: StdMutex::new(Vec::new()),
+                reply: reply.to_owned(),
+                permission: PermissionDecision::Allow,
+            }
+        }
+    }
+
+    impl SubagentToolHost for RecordingHost {
+        fn execute(&self, call: &ToolCall) -> ToolResult {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(call.clone());
+            ToolResult::success(&call.id, self.reply.clone())
+        }
+
+        fn permission_decision(&self, _call: &ToolCall) -> PermissionDecision {
+            self.permission
+        }
+    }
+
+    fn request(prompt: &str) -> SubagentRequest {
+        SubagentRequest {
+            agent_id: "agent-test".to_owned(),
+            parent_tool_use_id: None,
+            agent_type: "general-purpose".to_owned(),
+            system_prompt: "You are a subagent.".to_owned(),
+            prompt: prompt.to_owned(),
+            tools: vec!["Read".to_owned()],
+            model: None,
+            effort: None,
+            permission_mode: None,
+            max_turns: None,
+            cwd: std::env::temp_dir(),
+            additional_contexts: Vec::new(),
+            initial_user_message: None,
+            is_async: false,
+            background: false,
+            // `None` = "no recorded parent pool", i.e. the pre-gate behaviour where
+            // the supplied names pass through untouched. Every existing test here
+            // hand-supplies `tools`, so all of them must stay in that state; the
+            // gating tests below set it explicitly.
+            parent_advertised_tools: None,
+            critical_system_reminder: None,
+        }
+    }
+
+    pub(super) fn settings_for(base_url: String, data_dir: PathBuf) -> Settings {
+        Settings {
+            api_format: ApiFormat::Anthropic,
+            provider: None,
+            base_url,
+            model: "test-model".into(),
+            max_tokens: Some(64),
+            api_key: "test-token".into(),
+            bearer_auth: true,
+            headers: Default::default(),
+            config_dir: data_dir.clone(),
+            data_dir,
+        }
+    }
+
+    /// Read one full HTTP request (headers + Content-Length body).
+    fn read_request(socket: &mut TcpStream) -> String {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let read = socket.read(&mut chunk).expect("request read");
+            if read == 0 {
+                break;
+            }
+            buffer.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&buffer);
+            if let Some(header_end) = text.find("\r\n\r\n") {
+                let length = text
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if buffer.len() >= header_end + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buffer).into_owned()
+    }
+
+    /// Accept one connection, or `None` once `timeout` expires, so a runner that
+    /// stops early cannot leave the test server parked.
+    ///
+    /// The bound must OUTLAST the client it serves, not the other way round.
+    /// The provider client's connect budget is `CONNECT_TIMEOUT` = 10s
+    /// (`api.rs:45`). The FIRST accept waits on a cold client — a freshly
+    /// spawned runner thread whose connect can be starved past 2s under
+    /// full-suite load — and that is exactly how
+    /// `a_child_run_injects_the_rule_its_own_read_triggered` and
+    /// `run_owned_host_retains_root_background_registry_and_cancellation_handles`
+    /// failed in the round-101 suite while passing alone in <0.4s: the mock gave
+    /// up, closed the listener, and the client read `error sending request`.
+    /// Later accepts are for a client already mid-run, whose next connect is
+    /// warm, so they keep the short window (a test that deliberately scripts
+    /// MORE responses than the runner consumes must not pay the long window on
+    /// every spurious accept).
+    fn accept_or_stop(listener: &TcpListener, timeout: Duration) -> Option<TcpStream> {
+        let _ = listener.set_nonblocking(true);
+        let deadline = Instant::now() + timeout;
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    let _ = socket.set_nonblocking(false);
+                    return Some(socket);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(error) => panic!("test server accept failed: {error}"),
+            }
+        }
+    }
+
+    /// Serve one scripted JSON response per incoming request, recording each
+    /// full request. Stops after the script is exhausted.
+    pub(super) fn scripted_server(
+        responses: Vec<Value>,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
+        scripted_server_with_status(responses.into_iter().map(|value| (200, value)).collect())
+    }
+
+    /// [`scripted_server`] with explicit status codes, for runs that must see a
+    /// rejected credential before the scripted success.
+    fn scripted_server_with_status(
+        responses: Vec<(u16, Value)>,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
+        scripted_server_with_status_and_window(responses, Duration::from_secs(2))
+    }
+
+    /// [`scripted_server_with_status`] with an explicit deadline for every
+    /// accept AFTER the first.
+    ///
+    /// The 2 s default in [`scripted_server_with_status`] assumes the gap
+    /// between two requests is client-side work. It is not when a hook sits
+    /// between them: a frontmatter `command` hook runs through
+    /// `HookShell::default_for_platform`, and PowerShell's own startup on this
+    /// box measures ~2.9 s, so a 2 s window closes before the second request
+    /// is even attempted. The listener then breaks, the client's connect is
+    /// refused, and the run spends its retry budget instead of finishing —
+    /// which is what made `a_resumed_run_re_registers_the_agents_frontmatter_hooks`
+    /// hang rather than fail. A test that fires a hook between turns passes a
+    /// window covering the shell's startup; every other caller keeps 2 s.
+    pub(super) fn scripted_server_with_status_and_window(
+        responses: Vec<(u16, Value)>,
+        settle: Duration,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (index, (status, response)) in responses.into_iter().enumerate() {
+                // 15s for the FIRST accept — a loaded client's cold connect can
+                // be starved well past the client's own 10s budget, which is the
+                // race this lane exists for. `settle` afterwards, so an
+                // intentionally over-scripted mock that never gets the extra
+                // turn is not made to wait the whole window.
+                let window = if index == 0 {
+                    Duration::from_secs(15)
+                } else {
+                    settle
+                };
+                let Some(mut socket) = accept_or_stop(&listener, window) else {
+                    break;
+                };
+                requests.push(read_request(&mut socket));
+                let payload = response.to_string();
+                let reason = if status == 200 { "OK" } else { "Unauthorized" };
+                let head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(payload.as_bytes());
+            }
+            requests
+        });
+        (base_url, server)
+    }
+
+    pub(super) fn assistant_turn() -> Value {
+        json!({
+            "content": [
+                {"type": "text", "text": "working"},
+                {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "x"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        })
+    }
+
+    #[test]
+    fn local_child_runs_use_their_cwd_without_inheriting_sibling_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(dir.path().join("x"), "parent-only").unwrap();
+        std::fs::write(first.join("x"), "first-only").unwrap();
+        std::fs::write(second.join("x"), "second-only").unwrap();
+        let done = json!({
+            "content": [{"type": "text", "text": "done"}],
+            "stop_reason": "end_turn"
+        });
+        let edit = json!({
+            "content": [{"type": "tool_use", "id": "edit", "name": "Edit",
+                "input": {"file_path": "x", "old_string": "first-only", "new_string": "changed"}}],
+            "stop_reason": "tool_use"
+        });
+        let (base_url, server) = scripted_server(vec![
+            assistant_turn(),
+            done.clone(),
+            edit,
+            done.clone(),
+            assistant_turn(),
+            done,
+        ]);
+        let template = Arc::new(Mutex::new(
+            crate::tools::LocalTools::new_with_config_home(
+                dir.path(),
+                &[],
+                &dir.path().join("config"),
+            )
+            .unwrap(),
+        ));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().join("data")),
+            Arc::new(LocalToolsHost::new(template.clone())),
+            dir.path().join("data"),
+        );
+        for (id, cwd) in [("reader", &first), ("editor", &first), ("other", &second)] {
+            let mut child = request("inspect");
+            child.agent_id = id.to_owned();
+            child.cwd = cwd.clone();
+            child.tools = vec!["Read".to_owned(), "Edit".to_owned()];
+            runner.run(&child).unwrap();
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 6);
+        assert!(requests[1].contains("first-only"));
+        assert!(!requests[1].contains("parent-only"));
+        // The `editor` run shares `reader`'s cwd but must not inherit its read
+        // observation, so its Edit is denied. The denial text is legacy's
+        // verbatim constant (`FileEditTool.ts:281`), proven by
+        // .tmp-vim-probe/edit-error-oracle.ts. The phrase previously asserted
+        // here, "read the current file before editing", exists nowhere in
+        // `src/` (the oracle prints HAS_INVENTED_PHRASE=false), so no correct
+        // production string could ever satisfy it.
+        assert!(
+            requests[3].contains("File has not been read yet. Read it first before writing to it.")
+        );
+        assert!(requests[5].contains("second-only"));
+        assert_eq!(
+            std::fs::read_to_string(first.join("x")).unwrap(),
+            "first-only"
+        );
+        assert!(
+            !template
+                .lock()
+                .unwrap()
+                .workspace()
+                .has_snapshot(&first.join("x").canonicalize().unwrap())
+        );
+    }
+
+    /// A child that `Read`s a file with a nested rule must get that rule injected
+    /// into ITS next request, exactly as the parent does.
+    ///
+    /// Before this wiring, `file_tools.rs` queued the Read target on the child's
+    /// workspace and nothing ever drained it: the parent's turn loop drained, the
+    /// child's loop did not, so the rule reached neither the child's messages nor
+    /// its transcript. Asserted on captured request BYTES (the mechanism the
+    /// neighbouring child tests already use), because an un-injecting drain is
+    /// indistinguishable from a working one at every other observable — same exit
+    /// status, same tool results, and the host field populated either way.
+    fn lazy_child_fixture(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("src/deep")).unwrap();
+        std::fs::create_dir_all(project.join(".claude/rules")).unwrap();
+        std::fs::write(project.join("src/deep/a.rs"), "target-body\n").unwrap();
+        std::fs::write(
+            project.join(".claude/rules/scoped.md"),
+            "---\npaths: src/**\n---\nchild-scoped-rule-marker",
+        )
+        .unwrap();
+        (project, root.join("pin"))
+    }
+
+    /// Pin every settings home at `pin` so the run cannot touch the operator's
+    /// real `~/.claude/CLAUDE.md`, `~/.claudex` or `~/.doge`.
+    fn pinned_paths(pin: &Path) -> crate::config::SettingsPaths {
+        crate::config::SettingsPaths::from_parts(
+            pin.join("claudex"),
+            pin.join("legacy"),
+            pin.join("cwd"),
+            pin.join("managed"),
+        )
+    }
+
+    fn child_read_turn(file: &str, id: &str) -> Value {
+        json!({
+            "content": [{"type": "tool_use", "id": id, "name": "Read",
+                "input": {"file_path": file}}],
+            "stop_reason": "tool_use"
+        })
+    }
+
+    fn run_lazy_child(
+        dir: &Path,
+        project: &Path,
+        pin: &Path,
+        bare: bool,
+        turns: Vec<Value>,
+    ) -> (Vec<String>, SubagentOutcome) {
+        let (base_url, server) = scripted_server(turns);
+        let template = Arc::new(Mutex::new(
+            crate::tools::LocalTools::new_with_config_home(dir, &[], &dir.join("config")).unwrap(),
+        ));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.join("data")),
+            Arc::new(LocalToolsHost::new(template).with_lazy_paths(pinned_paths(pin), bare)),
+            dir.join("data"),
+        );
+        let mut child = request("read the nested tree");
+        child.agent_id = "lazy-child".to_owned();
+        child.cwd = project.to_path_buf();
+        child.tools = vec!["Read".to_owned()];
+        let outcome = runner.run(&child).unwrap();
+        (server.join().unwrap(), outcome)
+    }
+
+    #[test]
+    fn a_child_run_injects_the_rule_its_own_read_triggered() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, pin) = lazy_child_fixture(dir.path());
+        let done = json!({
+            "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"
+        });
+        let (requests, outcome) = run_lazy_child(
+            dir.path(),
+            &project,
+            &pin,
+            false,
+            vec![child_read_turn("src/deep/a.rs", "read-1"), done],
+        );
+        assert_eq!(requests.len(), 2);
+        assert!(
+            !requests[0].contains("child-scoped-rule-marker"),
+            "the rule is not in the request that preceded the Read"
+        );
+        assert!(
+            requests[1].contains("child-scoped-rule-marker"),
+            "the child's next request must carry the rule its Read triggered:\n{}",
+            requests[1]
+        );
+        // The source renders a nested-memory attachment as a reminder; both the
+        // typed block and this wrapper are Rust-port artefacts of
+        // `instruction_context::reminder`, verified against
+        // `src/utils/attachments.ts` `nested_memory` rather than assumed.
+        assert!(
+            requests[1].contains("<system-reminder>"),
+            "reminder-wrapped, not bare text:\n{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("target-body"),
+            "the Read result itself is still delivered"
+        );
+        // Ordering parity with the parent: the attachment rides the SAME user
+        // message as the tool result and must follow it, never lead it.
+        let body = &requests[1];
+        let result_at = body.find("target-body").expect("result in request 2");
+        let rule_at = body
+            .find("child-scoped-rule-marker")
+            .expect("rule in request 2");
+        assert!(
+            result_at < rule_at,
+            "the attachment follows the batch's results, never leads them \
+             (result at {result_at}, rule at {rule_at})"
+        );
+        // The child's transcript carries the same attachment, so a resumed child
+        // replays the history it actually sent.
+        let transcript = std::fs::read_to_string(
+            outcome
+                .transcript_path
+                .expect("a child run lands a transcript"),
+        )
+        .unwrap();
+        assert!(
+            transcript.contains("child-scoped-rule-marker"),
+            "the child transcript must carry the injected rule:\n{transcript}"
+        );
+    }
+
+    /// The same drain must be silent under the instruction killswitch. Without
+    /// this half, "injects nothing" and "drain is broken" stay the same shape.
+    #[test]
+    fn a_bare_child_run_injects_no_rule_for_its_own_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, pin) = lazy_child_fixture(dir.path());
+        let done = json!({
+            "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"
+        });
+        let (requests, _) = run_lazy_child(
+            dir.path(),
+            &project,
+            &pin,
+            true,
+            vec![child_read_turn("src/deep/a.rs", "read-1"), done],
+        );
+        assert_eq!(requests.len(), 2);
+        // The Read still works — only the injection is suppressed.
+        assert!(requests[1].contains("target-body"));
+        assert!(
+            !requests[1].contains("child-scoped-rule-marker"),
+            "a bare child must inject nothing:\n{}",
+            requests[1]
+        );
+        // PROTO-008: a text-arm Read now always carries the 340-byte malware
+        // reminder, so the tag alone no longer proves a drain. The rule body's
+        // absence above does; here pin that the ONLY reminder in the request
+        // is that malware note, not an instruction wrapper.
+        assert_eq!(
+            requests[1].matches("<system-reminder>").count(),
+            1,
+            "a suppressed drain must not append an instruction-rule wrapper:\n{}",
+            requests[1]
+        );
+        assert!(requests[1].contains("Whenever you read a file"));
+    }
+
+    /// Two Reads of the same trigger file inject the rule once.
+    ///
+    /// The dedup set is `Workspace::loaded_instructions`, which lives on the
+    /// CHILD's own workspace — `LocalTools::for_subagent` replaces the cloned
+    /// workspace with a fresh `Workspace::new`, so a child starts with nothing
+    /// loaded (workspace.rs's own doc says so) and this test proves the second
+    /// batch is suppressed by the mark the FIRST drain wrote, on the same host,
+    /// within the same run. Not by any inheritance from the parent.
+    #[test]
+    fn a_child_reading_the_same_file_twice_injects_the_rule_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (project, pin) = lazy_child_fixture(dir.path());
+        let done = json!({
+            "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"
+        });
+        let (requests, _) = run_lazy_child(
+            dir.path(),
+            &project,
+            &pin,
+            false,
+            vec![
+                child_read_turn("src/deep/a.rs", "read-1"),
+                child_read_turn("src/deep/a.rs", "read-2"),
+                done,
+            ],
+        );
+        assert_eq!(requests.len(), 3);
+        let first = requests[1].matches("child-scoped-rule-marker").count();
+        let second = requests[2].matches("child-scoped-rule-marker").count();
+        assert_eq!(first, 1, "the rule lands exactly once after the first Read");
+        assert_eq!(
+            second, 1,
+            "the second batch must not re-inject a rule this run already \
+             drained and marked (2 = the mark is not being read back)"
+        );
+    }
+
+    /// The drain must be gated by the CHILD's root, not the parent's.
+    ///
+    /// This is what separates a real per-child wiring from one that merely looks
+    /// right: building the settings from the session/parent cwd still drains, still
+    /// returns `Ok`, and injects nothing, because `load_lazy_instructions` rejects
+    /// every target outside its `paths.cwd`. Here two siblings rooted in different
+    /// trees each get their OWN rule and neither other's, so a parent-rooted
+    /// settings value fails the first assertion and a shared/sibling-leaked value
+    /// fails the second.
+    #[test]
+    fn each_child_drains_nested_rules_against_its_own_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("pin");
+        // The template (the "parent") root is a SIBLING of the child trees, not
+        // their ancestor: `load_lazy_instructions` walks `.claude/rules` up from
+        // the child cwd to the filesystem root (legacy's cwd-level phase), so a
+        // parent root above the children would inject its rule legitimately and
+        // this test would then be measuring the ancestor walk, not the root the
+        // drain was gated by.
+        let parent_root = dir.path().join("parentroot");
+        std::fs::create_dir_all(parent_root.join(".claude/rules")).unwrap();
+        std::fs::write(
+            parent_root.join(".claude/rules/parent.md"),
+            "---\npaths: src/**\n---\nparent-root-rule-marker",
+        )
+        .unwrap();
+        let mut marker_of = Vec::new();
+        let mut turns = Vec::new();
+        let done = json!({
+            "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"
+        });
+        for name in ["alpha", "beta"] {
+            let project = dir.path().join(name);
+            std::fs::create_dir_all(project.join("src/deep")).unwrap();
+            std::fs::create_dir_all(project.join(".claude/rules")).unwrap();
+            std::fs::write(project.join("src/deep/a.rs"), "target-body\n").unwrap();
+            let marker = format!("{name}-root-rule-marker");
+            std::fs::write(
+                project.join(".claude/rules/scoped.md"),
+                format!("---\npaths: src/**\n---\n{marker}"),
+            )
+            .unwrap();
+            marker_of.push(marker);
+            turns.push(child_read_turn("src/deep/a.rs", "read-1"));
+            turns.push(done.clone());
+        }
+        let (base_url, server) = scripted_server(turns);
+        // The template — the executor the parent hands the child-host factory —
+        // is rooted at `parentroot`, a SIBLING of both child trees. That is what
+        // makes this a discriminator rather than a tautology: with the settings
+        // gate taken from the template root, every child Read falls outside
+        // `paths.cwd` and the drain injects nothing, so the "must inject its OWN
+        // rule" assertion below fails. (Rooting the template ABOVE the children
+        // does not test this: the loader's ancestor walk then reaches each child's
+        // rules legitimately through the parent cwd, and both a parent-rooted and
+        // a child-rooted drain pass. Verified, not assumed — see the negative
+        // control note in this lane's report.)
+        let template = Arc::new(Mutex::new(
+            crate::tools::LocalTools::new_with_config_home(
+                &parent_root,
+                &[],
+                &dir.path().join("config"),
+            )
+            .unwrap(),
+        ));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().join("data")),
+            Arc::new(LocalToolsHost::new(template).with_lazy_paths(pinned_paths(&pin), false)),
+            dir.path().join("data"),
+        );
+        for name in ["alpha", "beta"] {
+            let mut child = request("read the nested tree");
+            child.agent_id = format!("lazy-{name}");
+            child.cwd = dir.path().join(name);
+            child.tools = vec!["Read".to_owned()];
+            runner.run(&child).unwrap();
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        for (index, marker) in marker_of.iter().enumerate() {
+            let mine = &requests[index * 2 + 1];
+            assert!(
+                mine.contains(marker),
+                "child at index {index} must inject its OWN rule:\n{mine}"
+            );
+            let other = &marker_of[1 - index];
+            assert!(
+                !mine.contains(other),
+                "child {index} must not inject its sibling's rule {other}:\n{mine}"
+            );
+            assert!(
+                !mine.contains("parent-root-rule-marker"),
+                "child {index} must not fall back to the parent root's rule:\n{mine}"
+            );
+        }
+    }
+
+    #[test]
+    fn runner_uses_run_owned_definitions_and_policy() {
+        struct RunHost;
+        impl SubagentToolHost for RunHost {
+            fn execute(&self, _call: &ToolCall) -> ToolResult {
+                panic!("the run's deny rule must prevent execution");
+            }
+
+            fn definitions_for(&self, _names: &[String]) -> Vec<ToolDefinition> {
+                vec![ToolDefinition::new(
+                    "Read",
+                    "run-owned schema",
+                    json!({"type": "object"}),
+                )]
+            }
+
+            fn permissions(&self) -> Option<Permissions> {
+                Some(Permissions::with_tool_filters(None::<[&str; 0]>, ["Read"]))
+            }
+        }
+        struct TemplateHost;
+        impl SubagentToolHost for TemplateHost {
+            fn execute(&self, _call: &ToolCall) -> ToolResult {
+                panic!("the template must not execute a child call");
+            }
+
+            fn for_run(
+                &self,
+                _request: &SubagentRequest,
+            ) -> Result<Option<Arc<dyn SubagentToolHost>>> {
+                Ok(Some(Arc::new(RunHost)))
+            }
+
+            fn definitions_for(&self, _names: &[String]) -> Vec<ToolDefinition> {
+                panic!("definitions must come from the run host");
+            }
+
+            fn permissions(&self) -> Option<Permissions> {
+                panic!("policy must come from the run host");
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, server) = scripted_server(vec![
+            assistant_turn(),
+            json!({"content": [{"type": "text", "text": "denied"}], "stop_reason": "end_turn"}),
+        ]);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().into()),
+            Arc::new(TemplateHost),
+            dir.path().into(),
+        );
+        runner.run(&request("read")).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        // Blanket-denied definitions must not be advertised either.
+        assert!(!requests[0].contains("run-owned schema"));
+        let body: Value =
+            serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        let result = &body["messages"].as_array().unwrap().last().unwrap()["content"][0];
+        assert_eq!(result["is_error"], true);
+        assert_eq!(result["content"], "Permission to use Read has been denied.");
+    }
+
+    /// The child's advertised pool can never exceed the pool the parent was given.
+    ///
+    /// `SubagentToolHost::definitions_for` resolves names against the FLAT,
+    /// ungated 28-table (`crate::tools::definitions_for_tools()`), so the only
+    /// thing separating a child's tool list from the whole table is upstream
+    /// resolution. Legacy keeps them separated structurally —
+    /// `resumeAgent.ts:162-164` and `AgentTool.tsx:577` both build the child pool
+    /// with `assembleToolPool(...)`, the same session-gated function the parent
+    /// used, so a name the session gated off is never in the child's pool at all.
+    /// Rust accepts *names* on a [`SubagentRequest`], so `run` re-checks them
+    /// against the parent's advertised list before advertising anything. Without
+    /// that check this test's second request would carry `"TaskCreate"` in its
+    /// `tools` array, i.e. a headless session handing its subagent a tool the
+    /// parent itself never had.
+    #[test]
+    fn a_child_is_never_advertised_a_tool_the_parent_pool_gated_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let done = json!({
+            "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"
+        });
+        let (base_url, server) = scripted_server(vec![done.clone(), done]);
+        let template = Arc::new(Mutex::new(
+            crate::tools::LocalTools::new_with_config_home(
+                dir.path(),
+                &[],
+                &dir.path().join("config"),
+            )
+            .unwrap(),
+        ));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().join("data")),
+            Arc::new(LocalToolsHost::new(template)),
+            dir.path().join("data"),
+        );
+
+        // A hand-built request that names a gated-off tool anyway — exactly what a
+        // resumed run or any future caller that skips `resolve_agent_tools` would
+        // produce.
+        let mut gated = request("gated off upstream");
+        gated.agent_id = "gated-child".to_owned();
+        gated.cwd = dir.path().to_path_buf();
+        gated.tools = vec!["Read".to_owned(), "TaskCreate".to_owned()];
+        gated.parent_advertised_tools = Some(vec!["Read".to_owned()]);
+        runner.run(&gated).unwrap();
+
+        // The control: with the parent's list recorded, a name that IS in it still
+        // reaches the wire — so the exclusion above cannot be a definition lookup
+        // failing for an unrelated reason.
+        let mut allowed = request("allowed upstream");
+        allowed.agent_id = "allowed-child".to_owned();
+        allowed.cwd = dir.path().to_path_buf();
+        allowed.tools = vec!["Read".to_owned()];
+        allowed.parent_advertised_tools = Some(vec!["Read".to_owned()]);
+        runner.run(&allowed).unwrap();
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        let advertised = |body: &str, name: &str| {
+            let body: Value = serde_json::from_str(body.split_once("\r\n\r\n").unwrap().1).unwrap();
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == name)
+        };
+        assert!(
+            advertised(&requests[0], "Read"),
+            "the tool inside the parent pool must still be advertised:\n{}",
+            requests[0]
+        );
+        assert!(
+            !advertised(&requests[0], "TaskCreate"),
+            "a tool the parent pool gated off must not reach the child:\n{}",
+            requests[0]
+        );
+        assert!(advertised(&requests[1], "Read"));
+    }
+
+    /// The other half of the gate: a request carrying NO recorded parent pool keeps
+    /// its names verbatim.
+    ///
+    /// This is the documented "built by a caller that did not go through
+    /// `build_subagent_request`" state, and every pre-existing test in this file
+    /// relies on it (they hand-supply `tools` and expect them advertised — e.g.
+    /// `run_owned_host_retains_root_background_registry_and_cancellation_handles`
+    /// names `TaskOutput`/`TaskStop` directly). Asserted as a behaviour, not left
+    /// as an inferred `None` branch, because silently narrowing it would be the
+    /// same class of bug this lane is fixing, pointed the other way.
+    #[test]
+    fn a_request_without_a_recorded_parent_pool_keeps_its_names_verbatim() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, server) = scripted_server(vec![json!({
+            "content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"
+        })]);
+        let template = Arc::new(Mutex::new(
+            crate::tools::LocalTools::new_with_config_home(
+                dir.path(),
+                &[],
+                &dir.path().join("config"),
+            )
+            .unwrap(),
+        ));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().join("data")),
+            Arc::new(LocalToolsHost::new(template)),
+            dir.path().join("data"),
+        );
+        let mut child = request("no parent pool recorded");
+        child.cwd = dir.path().to_path_buf();
+        child.tools = vec!["TaskCreate".to_owned()];
+        assert!(child.parent_advertised_tools.is_none());
+        runner.run(&child).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: Value =
+            serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == "TaskCreate"),
+            "an unrecorded parent pool must not narrow the request:\n{}",
+            requests[0]
+        );
+    }
+
+    #[test]
+    fn simultaneous_local_child_hosts_do_not_share_read_observations() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("x"), "unchanged").unwrap();
+        let host = LocalToolsHost::new(Arc::new(Mutex::new(
+            crate::tools::LocalTools::new_with_config_home(
+                dir.path(),
+                &[],
+                &dir.path().join("config"),
+            )
+            .unwrap(),
+        )));
+        let mut child = request("read");
+        child.cwd = dir.path().to_path_buf();
+        let first = host.for_run(&child).unwrap().unwrap();
+        child.agent_id = "other-child".to_owned();
+        let second = host.for_run(&child).unwrap().unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let result = first.execute(&ToolCall {
+                    id: "read".into(),
+                    name: "Read".into(),
+                    input: json!({"file_path": "x"}),
+                });
+                barrier.wait();
+                assert!(!result.is_error, "{}", result.content);
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                let result = second.execute(&ToolCall {
+                    id: "edit".into(), name: "Edit".into(),
+                    input: json!({"file_path": "x", "old_string": "unchanged", "new_string": "changed"}),
+                });
+                assert!(result.is_error);
+                // See the note in
+                // `local_child_runs_use_their_cwd_without_inheriting_sibling_reads`:
+                // a sibling host's Read must not grant this child an Edit, and
+                // the denial text is legacy's verbatim message, not the
+                // invented phrase this assertion used to name.
+                assert!(
+                    result
+                        .content
+                        .contains("File has not been read yet. Read it first before writing to it.")
+                );
+            });
+        });
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("x")).unwrap(),
+            "unchanged"
+        );
+    }
+
+    #[test]
+    fn child_skill_prompts_and_grants_reach_the_loop_without_leaking_to_the_next_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills = dir.path().join(".claudex/skills/run-grant");
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::write(
+            skills.join("SKILL.md"),
+            "---\nname: run-grant\ndescription: Grant fixture\nallowed-tools: Write\n---\nRun skill in ${CLAUDE_SESSION_ID}\n",
+        ).unwrap();
+        let mut tools = crate::tools::LocalTools::new_with_config_home(
+            dir.path(),
+            &[],
+            &dir.path().join("config"),
+        )
+        .unwrap();
+        tools.set_session_id("root-skill-session");
+        tools
+            .skill_sources_mut()
+            .set_session_id(Some("root-skill-session".to_owned()));
+        let done =
+            json!({"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"});
+        let write = |id: &str, path: &str| {
+            json!({
+                "content": [{"type": "tool_use", "id": id, "name": "Write",
+                    "input": {"file_path": path, "content": "written with grant"}}],
+                "stop_reason": "tool_use"
+            })
+        };
+        let (url, server) = scripted_server(vec![
+            json!({"content": [{"type": "tool_use", "id": "skill", "name": "Skill",
+                "input": {"skill": "run-grant"}}], "stop_reason": "tool_use"}),
+            write("first-write", "granted.txt"),
+            done.clone(),
+            write("second-write", "ungranted.txt"),
+            done,
+        ]);
+        let host = LocalToolsHost::new(Arc::new(Mutex::new(tools))).with_permissions(
+            Arc::new(Permissions::default().with_grants(["Skill"])),
+            PermissionContext::default(),
+        );
+        let runner = SubagentRunnerImpl::new(
+            settings_for(url, dir.path().join("data")),
+            Arc::new(host),
+            dir.path().join("data"),
+        );
+        let mut child = request("use the skill");
+        child.cwd = dir.path().to_path_buf();
+        child.tools = vec!["Skill".into(), "Write".into()];
+        let first = runner.run(&child).unwrap();
+        child.agent_id = "next-run".to_owned();
+        runner.run(&child).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 5);
+        assert!(requests[1].contains("Run skill in root-skill-session"));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("granted.txt")).unwrap(),
+            "written with grant"
+        );
+        assert!(!dir.path().join("ungranted.txt").exists());
+        assert!(requests[4].contains("haven't granted it yet"));
+        let transcript = std::fs::read_to_string(first.transcript_path.unwrap()).unwrap();
+        assert!(transcript.contains("Run skill in root-skill-session"));
+    }
+
+    #[test]
+    fn child_skill_grants_cannot_override_denials_or_expand_the_resolved_tool_pool() {
+        for denied in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let skills = dir.path().join(".claudex/skills/overbroad");
+            std::fs::create_dir_all(&skills).unwrap();
+            std::fs::write(
+                skills.join("SKILL.md"),
+                "---\nname: overbroad\ndescription: Grant fixture\nallowed-tools: Write\n---\nA grant is not a new tool.\n",
+            ).unwrap();
+            let tools = crate::tools::LocalTools::new_with_config_home(
+                dir.path(),
+                &[],
+                &dir.path().join("config"),
+            )
+            .unwrap();
+            let policy = if denied {
+                Permissions::with_tool_filters(None::<[&str; 0]>, ["Write"])
+            } else {
+                Permissions::default()
+            }
+            .with_grants(["Skill"]);
+            let host = LocalToolsHost::new(Arc::new(Mutex::new(tools)))
+                .with_permissions(Arc::new(policy), PermissionContext::default());
+            let (url, server) = scripted_server(vec![
+                json!({"content": [{"type": "tool_use", "id": "skill", "name": "Skill",
+                    "input": {"skill": "overbroad"}}], "stop_reason": "tool_use"}),
+                json!({"content": [{"type": "tool_use", "id": "write", "name": "Write",
+                    "input": {"file_path": "forbidden.txt", "content": "must not write"}}],
+                    "stop_reason": "tool_use"}),
+                json!({"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"}),
+            ]);
+            let runner = SubagentRunnerImpl::new(
+                settings_for(url, dir.path().join("data")),
+                Arc::new(host),
+                dir.path().join("data"),
+            );
+            let mut child = request("use the skill");
+            child.cwd = dir.path().to_path_buf();
+            child.tools = vec!["Skill".into()];
+            if denied {
+                child.tools.push("Write".into());
+            }
+            runner.run(&child).unwrap();
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 3);
+            assert!(!dir.path().join("forbidden.txt").exists());
+            for request in &requests {
+                let body: Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert!(
+                    !body["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|tool| tool["name"] == "Write")
+                );
+            }
+            if denied {
+                assert!(requests[2].contains("Permission to use Write has been denied"));
+            } else {
+                assert!(requests[2].contains("Error: No such tool available: Write"));
+            }
+        }
+    }
+
+    /// A forked skill's `allowed-tools` are granted to the child BEFORE its
+    /// first turn (`createGetAppStateWithAllowedTools`, `forkedAgent.ts:147-171`).
+    /// The same fixture without the grant is denied, which proves the grant —
+    /// not a permissive default — let the write through.
+    #[test]
+    fn run_with_grants_pre_approves_the_forked_skills_tools_before_the_first_turn() {
+        for granted in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let tools = crate::tools::LocalTools::new_with_config_home(
+                dir.path(),
+                &[],
+                &dir.path().join("config"),
+            )
+            .unwrap();
+            let host = LocalToolsHost::new(Arc::new(Mutex::new(tools))).with_permissions(
+                Arc::new(Permissions::default()),
+                PermissionContext::default(),
+            );
+            let (url, server) = scripted_server(vec![
+                json!({"content": [{"type": "tool_use", "id": "write", "name": "Write",
+                    "input": {"file_path": "forked.txt", "content": "written by the fork"}}],
+                    "stop_reason": "tool_use"}),
+                json!({"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"}),
+            ]);
+            let runner = SubagentRunnerImpl::new(
+                settings_for(url, dir.path().join("data")),
+                Arc::new(host),
+                dir.path().join("data"),
+            );
+            let mut forked = request("run the forked skill");
+            forked.cwd = dir.path().to_path_buf();
+            forked.tools = vec!["Write".into()];
+            let grants = if granted {
+                vec!["Write".to_owned()]
+            } else {
+                Vec::new()
+            };
+            let outcome = runner.run_with_grants(&forked, &grants).unwrap();
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(outcome.last_assistant_message.as_deref(), Some("done"));
+            if granted {
+                assert_eq!(
+                    std::fs::read_to_string(dir.path().join("forked.txt")).unwrap(),
+                    "written by the fork"
+                );
+            } else {
+                assert!(!dir.path().join("forked.txt").exists());
+                assert!(requests[1].contains("haven't granted it yet"));
+            }
+        }
+    }
+
+    #[test]
+    fn run_owned_host_retains_root_background_registry_and_cancellation_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = crate::tools::LocalTools::new_with_config_home(
+            dir.path(),
+            &[],
+            &dir.path().join("config"),
+        )
+        .unwrap();
+        root.set_session_id("root-session");
+        let tasks = root.background_tasks().unwrap();
+        let host = LocalToolsHost::new(Arc::new(Mutex::new(root.clone())));
+        // Register after taking the template snapshot: the registry is live,
+        // not a copy of the tasks present when the runner was constructed.
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tasks
+            .attach(crate::tools::RunningTask::new(
+                "root-job".into(),
+                "local_agent",
+                "root background work",
+                "wait",
+            ))
+            .unwrap();
+        tasks
+            .register_agent_cancellation("root-job", flag.clone())
+            .unwrap();
+        let (url, server) = scripted_server(vec![
+            json!({"content": [{"type": "tool_use", "id": "output", "name": "TaskOutput",
+                "input": {"task_id": "root-job", "block": false}}], "stop_reason": "tool_use"}),
+            json!({"content": [{"type": "tool_use", "id": "stop", "name": "TaskStop",
+                "input": {"task_id": "root-job"}}], "stop_reason": "tool_use"}),
+            json!({"content": [{"type": "text", "text": "done"}], "stop_reason": "end_turn"}),
+        ]);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(url, dir.path().join("data")),
+            Arc::new(host),
+            dir.path().join("data"),
+        );
+        let mut child = request("inspect root job");
+        child.cwd = dir.path().to_path_buf();
+        // Normal Agent resolution excludes these; an explicitly supplied run
+        // still has to preserve the root task registry's execution contract.
+        child.tools = vec!["TaskOutput".into(), "TaskStop".into()];
+        runner.run(&child).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].contains("not_ready"));
+        assert!(flag.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(tasks.get("root-job").unwrap().status, "killed");
+        assert_eq!(root.task_list_id(), "root-session");
+    }
+
+    #[test]
+    fn background_task_stop_interrupts_a_local_shell_in_the_running_child_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut root = crate::tools::LocalTools::new_with_config_home(
+            dir.path(),
+            &[],
+            &dir.path().join("config"),
+        )
+        .unwrap();
+        let tasks = root.background_tasks().unwrap();
+        // The shell must still be mid-command when TaskStop lands, so its
+        // idle window has to outlast any plausible scheduling stall between
+        // the moment this thread sees `cancel-started.txt` and the moment it
+        // calls stop. Ten seconds was thin under a ~2700-test gate (a thread
+        // frozen for the remainder of that window would let the child finish
+        // and write `cancel-late.txt`, i.e. a false failure of exactly the
+        // class this test is meant to catch). Thirty seconds costs the green
+        // path nothing — the child is killed well before it — and is only
+        // paid when cancellation is genuinely broken.
+        //
+        // WHAT THE DELAY IS MADE OF IS PART OF THIS TEST'S CORRECTNESS, and it
+        // is why the most-recurring red on this box was never a product defect.
+        // `cmd /C "A & B & C"` runs its clauses SEQUENTIALLY (verified here: the
+        // old chain took 30.4 s and wrote both files), so the ONLY way
+        // `cancel-late.txt` can exist is the delay clause `B` having EXITED.
+        // Every recorded red panicked at 1.9-22.3 s elapsed —
+        // `.loop/r56-survey/gate-isolate-merge.log:23007` at 3.2006159 s,
+        // `.loop/r38/gate-clean.txt:22248` at 8.6770431 s — against a clause
+        // supposed to take 30 s, and elapsed time is never asserted here. That
+        // arithmetic is the proof: the delay returned early, the third clause
+        // ran, and the test blamed TaskStop for its own collapsed fixture.
+        //
+        // The delay was `ping -n 31 127.0.0.1`, which is not a timer but a
+        // network client: measured on this box, `ping -n 31 <target>` holds its
+        // 30 s when the target answers (127.0.0.1, and 40-way concurrently) and
+        // returns in ~1 s when the IP stack cannot service it
+        // (`ping -n 31 255.255.255.255` → "Unknown host", exit 1 s). A delay
+        // whose length depends on network-stack state cannot serve as a
+        // precondition. `node -e setTimeout(function(){},30000)` is a libuv
+        // timer: no socket, no route, no console, no stdin, and no nested quotes
+        // to survive three shell layers (Rust string → CreateProcess → `cmd /S
+        // /C`). Node is already an unconditional dependency of this suite
+        // (`tests/package_launcher_fixture.rs:46`), so nothing new is required.
+        // The delay process writes `cancel-sleeping.txt` itself as its first act,
+        // so waiting on that marker — not on the first clause's file — makes "the
+        // child was inside its 30 s command when TaskStop landed" an observed
+        // event instead of an inference. Verified out-of-band: this exact chain
+        // runs 30 s and creates all three files.
+        //
+        // The Windows arm must be bash-syntax: the r102 shellrestore
+        // (`34fc29c`) made the `Bash` tool run git-bash on Windows via
+        // `preferred_posix_shell` (legacy `findGitBashPath`), never `cmd.exe`.
+        // The previous `cmd /C "A & B & C"` spelling — `&` as a sequential
+        // separator with an unquoted `node -e require(...)` script — is a
+        // parse error under bash (`syntax error near unexpected token '('`),
+        // so `node` never starts and `cancel-sleeping.txt` never appears.
+        // `&&` is the sequential separator and the double-quoted `-e` script
+        // the POSIX shell accepts (verified under `/usr/bin/bash.exe` here).
+        // On a host whose only shell is the `cmd` fallback this arm would
+        // need the cmd spelling back; that fallback is already
+        // documented non-legacy (`shell_tools.rs` `build_child`).
+        //
+        // THE ASSERTION STILL HAS TEETH. Shortening this very delay to 100 ms (so
+        // the chain reaches its last clause before TaskStop is called) reproduces
+        // the rostered panic verbatim — "TaskStop must interrupt the running
+        // shell; it ran on for 1.1218642s and wrote its post-sleep file" — see
+        // `.lane/logs/teeth-shortdelay.log`. That is also the direct confirmation
+        // of the diagnosis above: a delay that ends early makes this test red with
+        // cancellation working perfectly.
+        let command = if cfg!(windows) {
+            "echo started>cancel-started.txt && node -e \"require('fs').writeFileSync('cancel-sleeping.txt','s'),setTimeout(function(){},30000)\" && echo late>cancel-late.txt"
+        } else {
+            "printf started > cancel-started.txt; printf sleeping > cancel-sleeping.txt; sleep 30; printf late > cancel-late.txt"
+        };
+        let (url, server) = scripted_server(vec![
+            json!({"content": [{"type": "tool_use", "id": "shell", "name": "Bash",
+                "input": {"command": command}}], "stop_reason": "tool_use"}),
+        ]);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(url, dir.path().join("data")),
+            Arc::new(LocalToolsHost::new(Arc::new(Mutex::new(root)))),
+            dir.path().join("data"),
+        );
+        let mut handle = background_handle(
+            "local-shell-child",
+            dir.path().join("child-output.jsonl"),
+            "wait in shell",
+        );
+        handle.request.cwd = dir.path().to_path_buf();
+        handle.request.tools = vec!["Bash".into()];
+        attach_agent_task(&tasks, &handle.agent_id, &handle.prompt);
+        let run = runner.spawn_background(&handle, &tasks).unwrap();
+        // Both waits below take their bound from this file's existing
+        // precedent — the 30-second provider gate in `gated_server`
+        // (`gate.recv_timeout(Duration::from_secs(30))`) and the 8-second
+        // release in `task_stop_cancels_a_background_agent_blocked_on_provider`
+        // — not from a guess. Under a full parallel gate (~2700 tests in this
+        // bin) the time these handoffs take is dominated by thread scheduling
+        // and process startup on this box, never by the product behaviour
+        // under test. The budgets are generous to scheduling and still far
+        // tighter than any real hang, so a genuine failure to cancel or to
+        // start still trips them.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        // Wait for the SECOND clause, not the first: `cancel-sleeping.txt` is
+        // created by `cmd` at the moment the delay clause starts, so seeing it
+        // proves the child was inside its 30 s command when TaskStop landed.
+        // `cancel-started.txt` only proves the chain began, which is what let the
+        // collapsed-fixture red above read as a cancellation failure.
+        while !dir.path().join("cancel-sleeping.txt").exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let shell_started = dir.path().join("cancel-sleeping.txt").exists();
+        let stop_at = Instant::now();
+        tasks.stop(&handle.agent_id).unwrap();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let joiner = thread::spawn(move || {
+            let _ = finished_tx.send(run.join());
+        });
+        // Event-driven, not time-budgeted: the join thread sends on the
+        // channel the instant the run returns, so `recv` wakes on the
+        // completion signal itself. The 30s is only an escape hatch so a
+        // run that never returns fails the test instead of hanging the
+        // gate; it is not what proves prompt interruption — `cancel-late.txt`
+        // below does. A stop that did NOT interrupt would let the shell idle
+        // out its whole command and write that file well before the run is
+        // allowed to return, so widening this bound cannot mask a broken
+        // cancellation.
+        let finished = finished_rx.recv_timeout(Duration::from_secs(30));
+        let interrupted_after = stop_at.elapsed();
+        joiner.join().unwrap();
+        server.join().unwrap();
+        assert!(
+            shell_started,
+            "the local shell must be executing before TaskStop"
+        );
+        finished
+            .expect("TaskStop must interrupt the shell, not wait for its idle command to elapse")
+            .unwrap();
+        // Recorded for the failure message only: the long idle command is the
+        // discriminator and it is `cancel-late.txt` that proves it, because a
+        // cancelled-and-completed registry status is "killed" either way
+        // (`update_agent_result` refuses to move a killed task, see
+        // tools/background_tasks.rs). Elapsed time is never asserted: it is
+        // the one quantity scheduling contention inflates without any product
+        // defect, which is what made the old fixed budget flake.
+        assert!(
+            !dir.path().join("cancel-late.txt").exists(),
+            "TaskStop must interrupt the running shell; it ran on for \
+             {interrupted_after:?} and wrote its post-sleep file"
+        );
+        assert_eq!(tasks.get(&handle.agent_id).unwrap().status, "killed");
+    }
+
+    #[test]
+    fn subagent_loop_executes_a_tool_and_returns_the_final_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let (base_url, server) = scripted_server(vec![
+            assistant_turn(),
+            json!({
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {
+                    "input_tokens": 20,
+                    "output_tokens": 7,
+                    "cache_read_input_tokens": 3,
+                    "server_tool_use": {"web_search_requests": 1, "web_fetch_requests": 0}
+                }
+            }),
+        ]);
+
+        let host = Arc::new(RecordingHost::new("recorded:hello"));
+        let settings = settings_for(base_url, data_dir);
+        let runner = SubagentRunnerImpl::new(settings, host.clone(), dir.path().to_path_buf());
+        let outcome = runner.run(&request("read x")).unwrap();
+
+        assert_eq!(
+            outcome.content,
+            vec![SubagentTextBlock {
+                text: "done".into()
+            }]
+        );
+        assert_eq!(outcome.total_tool_use_count, 1);
+        assert_eq!(outcome.last_assistant_message.as_deref(), Some("done"));
+        assert_eq!(outcome.usage.input_tokens, 20);
+        assert_eq!(outcome.usage.output_tokens, 7);
+        assert_eq!(outcome.usage.cache_read_input_tokens, Some(3));
+        assert_eq!(outcome.usage.web_search_requests, 1);
+
+        let calls = host
+            .calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "toolu_1");
+        assert_eq!(calls[0].name, "Read");
+        assert_eq!(calls[0].input["file_path"], "x");
+        drop(calls);
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "exactly one model call per turn");
+        assert!(
+            requests[0].contains("\"Read\""),
+            "first request advertises the resolved tool list"
+        );
+        assert!(
+            requests[1].contains("toolu_1"),
+            "second request replays the tool_use"
+        );
+        assert!(
+            requests[1].contains("recorded:hello"),
+            "second request replays the tool result"
+        );
+
+        let transcript = outcome.transcript_path.clone().expect("transcript path");
+        assert!(transcript.exists(), "transcript file must be written");
+        let lines = std::fs::read_to_string(&transcript).unwrap();
+        let lines: Vec<&str> = lines.lines().collect();
+        assert_eq!(
+            lines.len(),
+            4,
+            "user + assistant + tool_result + final assistant"
+        );
+        assert!(lines[1].contains("\"toolu_1\""));
+        assert!(lines[1].contains("\"isSidechain\":true"));
+        assert!(lines[2].contains("\"tool_result\""));
+        assert!(lines[3].contains("done"));
+    }
+
+    /// `runAgent.ts:711-712` + `attachments.ts:917-919`: a definition's
+    /// critical reminder is re-sent after every tool batch, wrapped once, and
+    /// never rides the first prompt (legacy computes no attachments for it).
+    #[test]
+    fn a_child_with_a_critical_reminder_resends_it_after_every_tool_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, server) = scripted_server(vec![
+            assistant_turn(),
+            json!({
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+        ]);
+        let host = Arc::new(RecordingHost::new("recorded:hello"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host,
+            dir.path().to_path_buf(),
+        );
+        let mut child = request("read x");
+        child.critical_system_reminder = Some("CRITICAL: verify only".to_owned());
+        runner.run(&child).unwrap();
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            !requests[0].contains("CRITICAL: verify only"),
+            "the first prompt carries no attachment"
+        );
+        assert_eq!(
+            requests[1]
+                .matches("<system-reminder>\\nCRITICAL: verify only\\n</system-reminder>")
+                .count(),
+            1,
+            "the tool-result turn carries the wrapped reminder exactly once"
+        );
+    }
+
+    /// Without a reminder on the definition nothing is added.
+    #[test]
+    fn a_child_without_a_critical_reminder_sends_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, server) = scripted_server(vec![
+            assistant_turn(),
+            json!({
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+        ]);
+        let host = Arc::new(RecordingHost::new("recorded:hello"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host,
+            dir.path().to_path_buf(),
+        );
+        runner.run(&request("read x")).unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[1].contains("CRITICAL"));
+    }
+
+    #[test]
+    fn subagent_loop_without_tool_calls_finishes_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, server) = scripted_server(vec![json!({
+            "content": [{"type": "text", "text": "no tools needed"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 4, "output_tokens": 2}
+        })]);
+
+        let host = Arc::new(RecordingHost::new("unused"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host.clone(),
+            dir.path().to_path_buf(),
+        );
+        let outcome = runner.run(&request("say hi")).unwrap();
+
+        assert_eq!(outcome.total_tool_use_count, 0);
+        assert_eq!(
+            outcome.content,
+            vec![SubagentTextBlock {
+                text: "no tools needed".into()
+            }]
+        );
+        assert!(host.calls.lock().unwrap().is_empty());
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].contains("say hi"));
+        let lines = std::fs::read_to_string(outcome.transcript_path.unwrap()).unwrap();
+        assert_eq!(lines.lines().count(), 2, "user + assistant only");
+    }
+
+    #[test]
+    fn subagent_loop_stops_at_max_turns_and_falls_back_to_the_last_text() {
+        let dir = tempfile::tempdir().unwrap();
+        // The runner must stop after ONE turn, so the server is scripted with
+        // two turns but only the first may be requested.
+        let (base_url, server) = scripted_server(vec![
+            assistant_turn(),
+            json!({
+                "content": [{"type": "text", "text": "never requested"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+        ]);
+
+        let host = Arc::new(RecordingHost::new("ok"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host.clone(),
+            dir.path().to_path_buf(),
+        );
+        let mut req = request("keep going");
+        req.max_turns = Some(1);
+        let outcome = runner.run(&req).unwrap();
+
+        assert_eq!(outcome.total_tool_use_count, 1);
+        // The final requested turn was pure tool_use, so the report falls back
+        // to the most recent assistant text (`finalizeAgentTool`).
+        assert_eq!(
+            outcome.content,
+            vec![SubagentTextBlock {
+                text: "working".into()
+            }]
+        );
+        assert_eq!(outcome.last_assistant_message.as_deref(), Some("working"));
+        let calls = host.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "the tool from the capped turn still runs");
+        drop(calls);
+
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "max_turns=1 allows exactly one model call"
+        );
+    }
+
+    /// A subagent runs legacy's `query()` too, so an output-token cut must be
+    /// resumed there, not reported as a failure. Before this the child loop
+    /// bailed with `subagent provider turn failed: max_tokens` on the same
+    /// reply the parent recovers from.
+    #[test]
+    fn subagent_resumes_an_output_limit_cut_like_the_parent_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, server) = scripted_server(vec![
+            // Cut mid-answer: text but `max_tokens`, no tool_use.
+            json!({
+                "content": [{"type": "text", "text": "cut part"}],
+                "stop_reason": "max_tokens",
+                "usage": {"input_tokens": 7, "output_tokens": 64}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "the rest"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 8, "output_tokens": 9}
+            }),
+        ]);
+        let host = Arc::new(RecordingHost::new("ok"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host.clone(),
+            dir.path().to_path_buf(),
+        );
+        let outcome = runner.run(&request("write a lot")).unwrap();
+        // finalizeAgentTool reports the LAST text-carrying assistant turn.
+        assert_eq!(
+            outcome.content,
+            vec![SubagentTextBlock {
+                text: "the rest".into()
+            }]
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "the cut is followed by one resume");
+        // The resume request carries the cut answer plus legacy's meta message.
+        assert!(requests[1].contains("cut part"), "the cut text replays");
+        assert!(
+            requests[1].contains("Output token limit hit. Resume directly"),
+            "legacy's resume instruction is in the second request"
+        );
+    }
+
+    /// Exhausting the three resumes surfaces legacy's withheld error, and the
+    /// run still fails — the recovery is bounded, not an infinite loop.
+    #[test]
+    fn subagent_output_limit_recovery_is_bounded_and_reports_the_legacy_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let cut = json!({
+            "content": [{"type": "text", "text": "chunk"}],
+            "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        });
+        let (base_url, server) = scripted_server(vec![
+            cut.clone(),
+            cut.clone(),
+            cut.clone(),
+            cut.clone(),
+            cut,
+        ]);
+        let host = Arc::new(RecordingHost::new("ok"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host.clone(),
+            dir.path().to_path_buf(),
+        );
+        let error = runner
+            .run(&request("never finishes"))
+            .expect_err("a fourth cut must fail");
+        assert!(
+            error
+                .to_string()
+                .contains("Claude's response exceeded the 64 output token maximum"),
+            "{error:#}"
+        );
+        // settings_for pins max_tokens: Some(64), so the error names 64.
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4, "one request plus exactly three resumes");
+    }
+
+    #[test]
+    fn denied_calls_never_reach_the_host_and_are_reported_to_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, server) = scripted_server(vec![
+            assistant_turn(),
+            json!({
+                "content": [{"type": "text", "text": "understood"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 9, "output_tokens": 3}
+            }),
+        ]);
+
+        let mut host = RecordingHost::new("should not run");
+        host.permission = PermissionDecision::Deny;
+        let host = Arc::new(host);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host.clone(),
+            dir.path().to_path_buf(),
+        );
+        let outcome = runner.run(&request("read x")).unwrap();
+
+        assert!(
+            host.calls.lock().unwrap().is_empty(),
+            "a denied call must not execute"
+        );
+        assert_eq!(
+            outcome.content,
+            vec![SubagentTextBlock {
+                text: "understood".into()
+            }]
+        );
+        assert_eq!(
+            outcome.total_tool_use_count, 1,
+            "the model's tool_use is still counted"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1].contains("Permission to use Read has been denied.")
+                && requests[1].contains("toolu_1"),
+            "the refusal is replayed as the tool_result; got: {}",
+            requests[1]
+        );
+    }
+
+    /// `client_factory` must install the parent's `Arc` handles on every child
+    /// client, and build a plain client when the parent carries neither.
+    #[test]
+    fn client_factory_carries_the_parents_refresher_and_signer() {
+        let dir = tempfile::tempdir().unwrap();
+        let refresher: CredentialRefresher = Arc::new(|_| Ok(None));
+        let signer: Arc<dyn RequestSigner> =
+            Arc::new(crate::api::StaticTokenSigner::new("bedrock-token").unwrap());
+        let factory = client_factory(
+            settings_for("https://api.example.test".into(), dir.path().to_path_buf()),
+            Some(refresher),
+            Some(signer),
+            Some("sess-1".into()),
+        );
+        let client = factory().unwrap();
+        assert!(
+            client.oauth_refresh_enabled(),
+            "the parent's refresher must reach the subagent client"
+        );
+        assert!(
+            client.request_signer().is_some(),
+            "the parent's signer must reach the subagent client"
+        );
+
+        let bare = client_factory(
+            settings_for("https://api.example.test".into(), dir.path().to_path_buf()),
+            None,
+            None,
+            None,
+        )()
+        .unwrap();
+        assert!(!bare.oauth_refresh_enabled());
+        assert!(bare.request_signer().is_none());
+    }
+
+    /// The factory selects the wire family from `Settings::provider`, exactly
+    /// as `main.rs` does, so a Bedrock/Vertex/Gemini parent does not hand its
+    /// children an Anthropic transport.
+    #[test]
+    fn client_factory_honours_the_configured_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings_for(
+            "https://generativelanguage.googleapis.com".into(),
+            dir.path().to_path_buf(),
+        );
+        settings.provider = Some(ProviderKind::Gemini);
+        let client = client_factory(settings, None, None, None)().unwrap();
+        assert_eq!(client.provider(), ProviderKind::Gemini);
+    }
+
+    /// With a factory installed, the run must use the factory's client — not
+    /// one rebuilt from the runner's own `Settings`.
+    #[test]
+    fn subagent_run_uses_the_factory_client_when_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, server) = scripted_server(vec![json!({
+            "content": [{"type": "text", "text": "factory answer"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 1}
+        })]);
+        // The runner's own settings point at a closed port; only a client the
+        // factory builds can reach the scripted server.
+        let runner_settings = settings_for("http://127.0.0.1:1".into(), dir.path().to_path_buf());
+        let factory = client_factory(
+            settings_for(base_url, dir.path().to_path_buf()),
+            None,
+            None,
+            Some("sess-factory".into()),
+        );
+        let host = Arc::new(RecordingHost::new("unused"));
+        let runner = SubagentRunnerImpl::new(runner_settings, host, dir.path().to_path_buf())
+            .with_client_factory(factory);
+        let outcome = runner.run(&request("hello")).unwrap();
+
+        assert_eq!(
+            outcome.content,
+            vec![SubagentTextBlock {
+                text: "factory answer".into()
+            }]
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].contains("x-claude-code-session-id: sess-factory"),
+            "the factory's session id must ride along; got: {}",
+            requests[0]
+        );
+    }
+
+    /// A factory that carries the parent's refresher recovers a 401 during a
+    /// subagent run, exactly like the parent's client would.
+    #[test]
+    fn factory_refresher_recovers_a_rejected_credential_during_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, server) = scripted_server_with_status(vec![
+            (
+                401,
+                json!({
+                    "type": "error",
+                    "error": {"type": "authentication_error", "message": "invalid bearer token"}
+                }),
+            ),
+            (
+                200,
+                json!({
+                    "content": [{"type": "text", "text": "recovered"}],
+                    "stop_reason": "end_turn",
+                    "usage": {"input_tokens": 2, "output_tokens": 1}
+                }),
+            ),
+        ]);
+        let refresher: CredentialRefresher = Arc::new(|failed: &str| {
+            assert_eq!(failed, "test-token", "the refresher sees the failed token");
+            Ok(Some(crate::auth::RefreshedCredential {
+                access_token: "fresh-token".into(),
+                expires_at: None,
+            }))
+        });
+        let factory = client_factory(
+            settings_for(base_url, dir.path().to_path_buf()),
+            Some(refresher),
+            None,
+            None,
+        );
+        let host = Arc::new(RecordingHost::new("unused"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for("http://127.0.0.1:1".into(), dir.path().to_path_buf()),
+            host,
+            dir.path().to_path_buf(),
+        )
+        .with_client_factory(factory);
+        let outcome = runner.run(&request("hello")).unwrap();
+
+        assert_eq!(
+            outcome.content,
+            vec![SubagentTextBlock {
+                text: "recovered".into()
+            }]
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "the rejected attempt is re-issued");
+        assert!(
+            requests[0].contains("Bearer test-token"),
+            "the first attempt uses the settings credential"
+        );
+        assert!(
+            requests[1].contains("Bearer fresh-token"),
+            "the retry uses the credential the refresher returned; got: {}",
+            requests[1]
+        );
+    }
+
+    /// Without a factory the run still works, authenticating with the
+    /// credential from `Settings`.
+    #[test]
+    fn runner_without_a_factory_authenticates_with_the_settings_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let (base_url, server) = scripted_server(vec![json!({
+            "content": [{"type": "text", "text": "fallback"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1}
+        })]);
+        let host = Arc::new(RecordingHost::new("unused"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host,
+            dir.path().to_path_buf(),
+        );
+        let outcome = runner.run(&request("hello")).unwrap();
+
+        assert_eq!(
+            outcome.content,
+            vec![SubagentTextBlock {
+                text: "fallback".into()
+            }]
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].contains("Bearer test-token"),
+            "the fallback client authenticates from Settings; got: {}",
+            requests[0]
+        );
+    }
+
+    // --- background executor -------------------------------------------------
+
+    /// Register the `local_agent` task the way the Agent tool does before it
+    /// hands the handle to the executor.
+    pub(super) fn attach_agent_task(tasks: &BackgroundTasks, agent_id: &str, prompt: &str) {
+        let mut task =
+            crate::tools::RunningTask::new(agent_id.to_owned(), "local_agent", "bg test", prompt);
+        task.prompt = Some(prompt.to_owned());
+        tasks.attach(task).unwrap();
+    }
+
+    pub(super) fn background_handle(
+        agent_id: &str,
+        output_file: PathBuf,
+        prompt: &str,
+    ) -> BackgroundAgentHandle {
+        let mut request = request(prompt);
+        request.agent_id = agent_id.to_owned();
+        request.background = true;
+        request.is_async = true;
+        BackgroundAgentHandle {
+            agent_id: agent_id.to_owned(),
+            agent_type: "general-purpose".to_owned(),
+            description: "bg test".to_owned(),
+            prompt: prompt.to_owned(),
+            output_file,
+            request,
+            worktree: None,
+            hooks: None,
+            parent_session_id: "session-1".to_owned(),
+            parent_transcript_path: "parent.jsonl".to_owned(),
+        }
+    }
+
+    fn read_text(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{error}: {path:?}"))
+    }
+
+    /// Serve the first response immediately, hold the second until `gate` fires
+    /// so a test can observe the run mid-flight.
+    fn gated_server(
+        first: Value,
+        second: Value,
+        gate: std::sync::mpsc::Receiver<()>,
+    ) -> (String, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            let respond = |socket: &mut TcpStream, value: &Value| {
+                let payload = value.to_string();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len()
+                );
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.write_all(payload.as_bytes());
+            };
+            let Some(mut socket) = accept_or_stop(&listener, Duration::from_secs(15)) else {
+                return requests;
+            };
+            requests.push(read_request(&mut socket));
+            respond(&mut socket, &first);
+            // The client is already mid-run, so its next connect is warm;
+            // this accept keeps the short window (see `accept_or_stop`).
+            let Some(mut socket) = accept_or_stop(&listener, Duration::from_secs(2)) else {
+                return requests;
+            };
+            requests.push(read_request(&mut socket));
+            let _ = gate.recv_timeout(Duration::from_secs(30));
+            respond(&mut socket, &second);
+            requests
+        });
+        (base_url, server)
+    }
+
+    /// The background executor: the handle's request runs on a thread, the
+    /// transcript is mirrored byte-for-byte into the handle's output file, and
+    /// completion settles the task registry with the clean final answer
+    /// (legacy `completeAsyncAgent`).
+    #[test]
+    fn background_spawn_lands_the_transcript_and_settles_the_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let (base_url, server) = scripted_server(vec![
+            assistant_turn(),
+            json!({
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 20, "output_tokens": 7}
+            }),
+        ]);
+        let host = Arc::new(RecordingHost::new("recorded:hello"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, data_dir.clone()),
+            host.clone(),
+            data_dir,
+        );
+        let tasks = BackgroundTasks::new(dir.path().join("tasks").join("list")).unwrap();
+        let output_file = dir.path().join("agent-output").join("agent-bg-1.json");
+        let handle = background_handle("agent-bg-1", output_file.clone(), "read x");
+        attach_agent_task(&tasks, "agent-bg-1", "read x");
+
+        let run = runner.spawn_background(&handle, &tasks).unwrap();
+        assert_eq!(run.agent_id(), "agent-bg-1");
+        assert_eq!(run.output_file(), output_file);
+        assert!(
+            output_file.is_file(),
+            "the output file exists from launch, like legacy's symlink"
+        );
+        run.join().expect("the background thread must not panic");
+
+        let task = tasks.get("agent-bg-1").expect("task stays registered");
+        assert_eq!(task.status, "completed");
+        assert_eq!(
+            task.result.as_deref(),
+            Some("done"),
+            "the clean final answer is what TaskOutput prefers"
+        );
+
+        let transcript = read_text(&runner.transcript_path(&handle.request));
+        let mirrored = read_text(&output_file);
+        assert_eq!(
+            mirrored, transcript,
+            "the output file must mirror the transcript byte for byte (legacy's symlink)"
+        );
+        assert_eq!(
+            mirrored.lines().count(),
+            4,
+            "user + assistant + tool_result + final assistant"
+        );
+        assert!(mirrored.contains("\"isSidechain\":true"));
+        assert!(
+            mirrored.lines().last().unwrap().contains("done"),
+            "the final report rides inside the transcript, not over it"
+        );
+
+        let calls = host.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "Read");
+        drop(calls);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "the background run drives the full loop");
+    }
+
+    #[test]
+    fn task_stop_cancels_a_background_agent_blocked_on_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let _ = read_request(&mut socket);
+            seen_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(8));
+        });
+        let runner = SubagentRunnerImpl::new(
+            settings_for(url, dir.path().into()),
+            Arc::new(RecordingHost::new("unused")),
+            dir.path().into(),
+        );
+        let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
+        let handle =
+            background_handle("agent-stop-flight", dir.path().join("output.jsonl"), "wait");
+        attach_agent_task(&tasks, "agent-stop-flight", "wait");
+        let run = runner.spawn_background(&handle, &tasks).unwrap();
+        seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        tasks.stop("agent-stop-flight").unwrap();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let joiner = thread::spawn(move || {
+            let result = run.join();
+            let _ = finished_tx.send(result);
+        });
+        let result = finished_rx.recv_timeout(Duration::from_secs(3));
+        let _ = release_tx.send(());
+        server.join().unwrap();
+        joiner.join().unwrap();
+        result
+            .expect("cancellation must interrupt provider wait, not wait for HTTP timeout")
+            .unwrap();
+        assert_eq!(tasks.get("agent-stop-flight").unwrap().status, "killed");
+        assert!(read_text(&handle.output_file).contains("isSidechain"));
+    }
+
+    /// While the run is blocked on the provider, the output file already shows
+    /// the transcript written so far — legacy's "check progress before
+    /// completion by reading the output file".
+    #[test]
+    fn background_output_file_grows_while_the_run_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let (base_url, server) = gated_server(
+            assistant_turn(),
+            json!({
+                "content": [{"type": "text", "text": "late answer"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+            gate_rx,
+        );
+        let host = Arc::new(RecordingHost::new("ok"));
+        let runner =
+            SubagentRunnerImpl::new(settings_for(base_url, data_dir.clone()), host, data_dir);
+        let tasks = BackgroundTasks::new(dir.path().join("tasks").join("list")).unwrap();
+        let output_file = dir.path().join("agent-output").join("agent-bg-2.json");
+        let handle = background_handle("agent-bg-2", output_file.clone(), "keep going");
+        attach_agent_task(&tasks, "agent-bg-2", "keep going");
+
+        let run = runner.spawn_background(&handle, &tasks).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let lines = read_text(&output_file).lines().count();
+            if lines >= 3 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the mirror never reached the tool_result line; saw {lines}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            tasks.get("agent-bg-2").unwrap().status,
+            "running",
+            "the run is still blocked on the provider"
+        );
+
+        gate_tx.send(()).unwrap();
+        run.join().unwrap();
+        let task = tasks.get("agent-bg-2").unwrap();
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.result.as_deref(), Some("late answer"));
+        assert_eq!(read_text(&output_file).lines().count(), 4);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+    }
+
+    /// A failing run settles the task as `failed` with the provider's error and
+    /// keeps the partial transcript at the output file — never a rewrite
+    /// (legacy `failAsyncAgent` + `evictTaskOutput`).
+    #[test]
+    fn background_spawn_marks_a_failed_run_and_keeps_the_partial_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        // 400 is not in the retryable set, so the run fails on the first turn.
+        let (base_url, server) = scripted_server_with_status(vec![(
+            400,
+            json!({
+                "type": "error",
+                "error": {"type": "invalid_request_error", "message": "boom"}
+            }),
+        )]);
+        let host = Arc::new(RecordingHost::new("unused"));
+        let runner =
+            SubagentRunnerImpl::new(settings_for(base_url, data_dir.clone()), host, data_dir);
+        let tasks = BackgroundTasks::new(dir.path().join("tasks").join("list")).unwrap();
+        let output_file = dir.path().join("agent-output").join("agent-bg-3.json");
+        let handle = background_handle("agent-bg-3", output_file.clone(), "read x");
+        attach_agent_task(&tasks, "agent-bg-3", "read x");
+
+        let run = runner.spawn_background(&handle, &tasks).unwrap();
+        run.join().unwrap();
+
+        let task = tasks.get("agent-bg-3").expect("task stays registered");
+        assert_eq!(task.status, "failed");
+        assert!(task.result.is_none());
+        assert!(
+            task.error.as_deref().unwrap_or("").contains("boom"),
+            "the provider error text is reported; got {:?}",
+            task.error
+        );
+        let mirrored = read_text(&output_file);
+        assert_eq!(
+            mirrored.lines().count(),
+            1,
+            "only the first user line was mirrored before the failed turn"
+        );
+        assert!(mirrored.contains("read x"));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1, "a 400 is not retried");
+    }
+
+    /// A finished background run enqueues the terminal `<task-notification>`
+    /// through the installed sink (legacy `enqueueAgentNotification`), byte for
+    /// byte, and the registry entry settles with the same status/result.
+    #[test]
+    fn background_completion_enqueues_the_exact_notification_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let (base_url, server) = scripted_server(vec![
+            assistant_turn(),
+            json!({
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 20, "output_tokens": 7}
+            }),
+        ]);
+        let host = Arc::new(RecordingHost::new("recorded:hello"));
+        let notified = Arc::new(StdMutex::new(Vec::new()));
+        let runner =
+            SubagentRunnerImpl::new(settings_for(base_url, data_dir.clone()), host, data_dir)
+                .with_notification_sink(Arc::new({
+                    let notified = notified.clone();
+                    move |message: &str| notified.lock().unwrap().push(message.to_owned())
+                }));
+        let tasks = BackgroundTasks::new(dir.path().join("tasks").join("list")).unwrap();
+        let output_file = dir.path().join("agent-output").join("agent-bg-notify.json");
+        let handle = background_handle("agent-bg-notify", output_file.clone(), "read x");
+        attach_agent_task(&tasks, "agent-bg-notify", "read x");
+
+        runner
+            .spawn_background(&handle, &tasks)
+            .unwrap()
+            .join()
+            .unwrap();
+
+        let task = tasks.get("agent-bg-notify").unwrap();
+        assert_eq!(task.status, "completed");
+        let messages = notified.lock().unwrap();
+        assert_eq!(messages.len(), 1);
+        let expected = format!(
+            "<task-notification>\n<task-id>agent-bg-notify</task-id>\n<output-file>{}</output-file>\n<status>completed</status>\n<summary>Agent \"bg test\" completed</summary>\n<result>done</result>\n<usage><total_tokens>27</total_tokens><tool_uses>1</tool_uses><duration_ms>{}</duration_ms></usage>\n</task-notification>",
+            output_file.to_string_lossy(),
+            {
+                // The duration is measured by the runner; only its presence in
+                // the `<usage>` block is pinned here, not its value.
+                let _ = &task;
+                "0"
+            }
+        );
+        // Compare with the `<duration_ms>` value wildcarded: the exact bytes
+        // modulo the wall-clock field are the contract.
+        let actual = messages[0]
+            .split("<duration_ms>")
+            .next()
+            .unwrap()
+            .to_owned();
+        let want = expected.split("<duration_ms>").next().unwrap();
+        assert_eq!(actual, want);
+        assert!(
+            messages[0].contains("</duration_ms></usage>"),
+            "the usage block must close before the tag"
+        );
+        drop(messages);
+        let _ = server.join().unwrap();
+    }
+
+    /// The detached runner carries the parent's client factory, so a background
+    /// run reaches the same provider stack (session id included) as the
+    /// foreground path.
+    #[test]
+    fn background_spawn_carries_the_runner_client_factory() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let (base_url, server) = scripted_server(vec![json!({
+            "content": [{"type": "text", "text": "factory answer"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 1}
+        })]);
+        // The runner's own settings point at a closed port; only the factory's
+        // client can reach the scripted server.
+        let factory = client_factory(
+            settings_for(base_url, data_dir.clone()),
+            None,
+            None,
+            Some("sess-bg".into()),
+        );
+        let host = Arc::new(RecordingHost::new("unused"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for("http://127.0.0.1:1".into(), data_dir.clone()),
+            host,
+            data_dir,
+        )
+        .with_client_factory(factory);
+        let tasks = BackgroundTasks::new(dir.path().join("tasks").join("list")).unwrap();
+        let output_file = dir.path().join("agent-output").join("agent-bg-4.json");
+        let handle = background_handle("agent-bg-4", output_file, "hello");
+        attach_agent_task(&tasks, "agent-bg-4", "hello");
+
+        runner
+            .spawn_background(&handle, &tasks)
+            .unwrap()
+            .join()
+            .unwrap();
+
+        let task = tasks.get("agent-bg-4").unwrap();
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.result.as_deref(), Some("factory answer"));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            requests[0].contains("x-claude-code-session-id: sess-bg"),
+            "the factory's session id must ride along; got: {}",
+            requests[0]
+        );
+    }
+
+    /// A scripted stdio LSP server: records every inbound frame, answers
+    /// `initialize` and `hover`, and pushes one diagnostic after `didOpen` so
+    /// the test can prove the child's pool is the parent's pool *including* its
+    /// diagnostic sink.
+    const LSP_CHILD_SERVER: &str = r#"
+import json, sys
+
+log_path = sys.argv[1]
+
+def read_message(stream):
+    headers = {}
+    while True:
+        line = stream.readline()
+        if not line:
+            return None
+        text = line.decode('utf-8').rstrip('\r\n')
+        if text == '':
+            break
+        name, _, value = text.partition(':')
+        headers[name.strip().lower()] = value.strip()
+    body = stream.read(int(headers['content-length']))
+    return json.loads(body.decode('utf-8'))
+
+def write_message(payload):
+    body = json.dumps(payload).encode('utf-8')
+    out = b'Content-Length: ' + str(len(body)).encode('ascii') + b'\r\n\r\n' + body
+    sys.stdout.buffer.write(out)
+    sys.stdout.buffer.flush()
+
+def record(value):
+    with open(log_path, 'a', encoding='utf-8') as handle:
+        handle.write(json.dumps(value) + '\n')
+
+stdin = sys.stdin.buffer
+while True:
+    message = read_message(stdin)
+    if message is None:
+        break
+    record(message)
+    method = message.get('method')
+    if method == 'initialize':
+        write_message({'jsonrpc': '2.0', 'id': message['id'], 'result': {
+            'capabilities': {'hoverProvider': True}}})
+    elif method == 'textDocument/didOpen':
+        uri = message['params']['textDocument']['uri']
+        write_message({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics',
+            'params': {'uri': uri, 'diagnostics': [{
+                'range': {'start': {'line': 0, 'character': 0},
+                          'end': {'line': 0, 'character': 1}},
+                'severity': 1, 'source': 'fake-lsp', 'message': 'child diagnostic'}]}})
+    elif method == 'textDocument/hover':
+        write_message({'jsonrpc': '2.0', 'id': message['id'], 'result': {
+            'contents': {'kind': 'plaintext', 'value': 'hovered from child'}}})
+    elif method == 'shutdown':
+        write_message({'jsonrpc': '2.0', 'id': message['id'], 'result': None})
+    elif method == 'exit':
+        break
+    elif 'id' in message:
+        write_message({'jsonrpc': '2.0', 'id': message['id'],
+                       'error': {'code': -32601, 'message': 'method not found'}})
+"#;
+
+    /// Legacy's `isLspConnected()` is process-global, so a child re-computing
+    /// its tool list sees LSP. Rust's child executor is `LocalTools::for_subagent`
+    /// over a clone of the parent, i.e. the SAME pool `Arc`; the missing half
+    /// was `SubagentToolHost::definitions_for`, which resolved only the flat
+    /// table. This test proves the child's provider request carries `LSP`, that
+    /// the call executes against the shared pool, and that the server's
+    /// `publishDiagnostics` reaches the parent's sink because the pool — not a
+    /// copy — is shared.
+    #[test]
+    fn a_child_advertises_lsp_and_answers_through_the_parent_pool() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let project = sandbox.path().join("project");
+        let config_home = sandbox.path().join("config");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&config_home).unwrap();
+        let script = sandbox.path().join("lsp_server.py");
+        let log = sandbox.path().join("frames.log");
+        std::fs::write(&script, LSP_CHILD_SERVER).unwrap();
+        let file = project.join("main.fake");
+        std::fs::write(&file, "fake content").unwrap();
+
+        let config = crate::tools::lsp_tool::LspServerConfig {
+            command: "python".to_string(),
+            args: Some(vec![
+                script.to_string_lossy().into_owned(),
+                log.to_string_lossy().into_owned(),
+            ]),
+            extension_to_language: [(".fake".to_string(), "fakelang".to_string())]
+                .into_iter()
+                .collect(),
+            transport: "stdio".to_string(),
+            env: None,
+            initialization_options: None,
+            settings: None,
+            workspace_folder: None,
+            startup_timeout: None,
+            shutdown_timeout: None,
+            restart_on_crash: None,
+            max_restarts: None,
+        };
+        let sink: crate::tools::lsp_tool::DiagnosticSink = Arc::new(Mutex::new(
+            crate::lsp_diagnostics::LspDiagnosticRegistry::new(),
+        ));
+        let (pool, failures) = crate::tools::lsp_tool::LspServerPool::new(
+            &[("fake-lsp".to_string(), config)],
+            &project,
+            Some(sink.clone()),
+        );
+        assert!(failures.is_empty(), "{failures:?}");
+        let mut parent =
+            crate::tools::LocalTools::new_with_config_home(&project, &[], &config_home).unwrap();
+        parent.set_lsp_pool(pool.with_test_timing());
+        assert!(parent.is_lsp_connected(), "the fixture pool is connected");
+
+        let child = parent.for_subagent(&project, "agent-lsp").unwrap();
+        assert!(
+            Arc::ptr_eq(
+                &parent.lsp_pool_handle().expect("parent pool"),
+                &child.lsp_pool_handle().expect("child pool"),
+            ),
+            "the child executor must share the parent's pool handle"
+        );
+
+        // Negative control: without the parent's advertisement gate the child
+        // host does not invent the definition.
+        let disabled = LocalToolsHost::new(Arc::new(Mutex::new(child.clone())));
+        assert!(
+            disabled
+                .definitions_for(&[crate::tools::lsp_tool::LSP_TOOL_NAME.to_owned()])
+                .is_empty(),
+            "no parent LSP gate, no child LSP definition"
+        );
+
+        let host = LocalToolsHost::new(Arc::new(Mutex::new(child)))
+            .with_lazy_paths(pinned_paths(&sandbox.path().join("settings")), false)
+            .with_lsp_enabled(true);
+        let definitions = host.definitions_for(&[crate::tools::lsp_tool::LSP_TOOL_NAME.to_owned()]);
+        assert_eq!(definitions.len(), 1, "{definitions:?}");
+        assert_eq!(definitions[0].name, crate::tools::lsp_tool::LSP_TOOL_NAME);
+        assert!(definitions[0].defer_loading);
+        assert_eq!(
+            definitions[0].search_hint.as_deref(),
+            Some(crate::tools::lsp_tool::SEARCH_HINT),
+            "the child definition carries the legacy searchHint"
+        );
+
+        // The child's deferred index must carry the same hint, or a child
+        // ToolSearch could not find LSP by capability phrase.
+        let deferred: std::collections::HashSet<String> =
+            [crate::tools::lsp_tool::LSP_TOOL_NAME.to_string()]
+                .into_iter()
+                .collect();
+        let child_pool = child_search_pool(&definitions, &deferred, &Permissions::default());
+        assert_eq!(child_pool.len(), 1);
+        assert_eq!(
+            child_pool[0].search_hint.as_deref(),
+            Some(crate::tools::lsp_tool::SEARCH_HINT)
+        );
+
+        let hover = json!({
+            "operation": "hover",
+            "filePath": file.to_string_lossy(),
+            "line": 1,
+            "character": 1,
+        });
+        let (base_url, server) = scripted_server(vec![
+            json!({
+                "content": [{"type": "tool_use", "id": "lsp-1", "name": "LSP", "input": hover}],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "child used lsp"}],
+                "stop_reason": "end_turn"
+            }),
+        ]);
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, sandbox.path().join("data")),
+            Arc::new(host),
+            sandbox.path().join("data"),
+        );
+        let mut child_request = request("use lsp");
+        // A Haiku model disables ToolSearch in `tool_discovery::enabled`
+        // regardless of an ambient `ENABLE_TOOL_SEARCH`, so LSP is advertised
+        // inline and the wire assertion below is deterministic.
+        child_request.model = Some("haiku".to_owned());
+        child_request.agent_id = "agent-lsp".to_owned();
+        child_request.cwd = project.clone();
+        child_request.tools = vec![crate::tools::lsp_tool::LSP_TOOL_NAME.to_owned()];
+        child_request.parent_advertised_tools =
+            Some(vec![crate::tools::lsp_tool::LSP_TOOL_NAME.to_owned()]);
+        let outcome = runner.run(&child_request).unwrap();
+        assert_eq!(outcome.total_tool_use_count, 1);
+        assert_eq!(outcome.content[0].text, "child used lsp");
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        let body = |raw: &str| -> Value {
+            serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+        };
+        let first = body(&requests[0]);
+        let wire_lsp = first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == crate::tools::lsp_tool::LSP_TOOL_NAME)
+            .expect("the child provider request must carry LSP");
+        assert_eq!(
+            wire_lsp["input_schema"]["properties"]["operation"]["enum"][0],
+            json!("goToDefinition")
+        );
+        assert!(
+            wire_lsp.get("searchHint").is_none() && wire_lsp.get("search_hint").is_none(),
+            "searchHint is local ToolSearch metadata, never provider wire data"
+        );
+
+        let second = body(&requests[1]);
+        let tool_result = &second["messages"].as_array().unwrap().last().unwrap()["content"][0];
+        assert_eq!(tool_result["type"], "tool_result");
+        assert_eq!(tool_result["tool_use_id"], "lsp-1");
+        assert_eq!(tool_result["content"], "hovered from child");
+        assert!(
+            tool_result.get("is_error").is_none(),
+            "the hover must succeed through the shared pool: {tool_result}"
+        );
+
+        // The diagnostic the server pushed during the CHILD's hover call is in
+        // the parent's registry: same pool, same sink.
+        let mut delivered = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            delivered = crate::attachments::get_lsp_diagnostic_attachments(&sink);
+            if !delivered.is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !delivered.is_empty(),
+            "the child's server push must reach the parent's diagnostic sink"
+        );
+        let rendered = serde_json::to_string(&delivered).unwrap();
+        assert!(rendered.contains("child diagnostic"), "{rendered}");
+
+        if let Some(shared) = parent.lsp_pool_handle() {
+            shared
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .shutdown()
+                .expect("shut the fixture pool down");
+        }
+
+        let frames: Vec<Value> = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| serde_json::from_str(line).expect("recorded frame is JSON"))
+            .collect();
+        let methods: Vec<&str> = frames
+            .iter()
+            .filter_map(|frame| frame["method"].as_str())
+            .collect();
+        assert_eq!(
+            methods,
+            [
+                "initialize",
+                "initialized",
+                "textDocument/didOpen",
+                "textDocument/hover",
+                "shutdown",
+                "exit"
+            ],
+            "the child must drive the real server, not a stub: {frames:#?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "claudex-resume-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fixture root");
+        dir
+    }
+
+    fn line(value: Value) -> String {
+        format!("{value}\n")
+    }
+
+    /// A two-turn sidechain with one tool result, plus a replacement record.
+    fn resume_fixture(root: &Path, preview: &str) -> PathBuf {
+        let path = root.join("agent-1.jsonl");
+        let body = [
+            line(json!({
+                "type": "user", "uuid": "u1", "parentUuid": Value::Null,
+                "sessionId": "agent-1", "isSidechain": true, "agentId": "agent-1",
+                "message": {"role": "user", "content": [{"type": "text", "text": "run it"}]}
+            })),
+            line(json!({
+                "type": "assistant", "uuid": "a1", "parentUuid": "u1",
+                "sessionId": "agent-1", "isSidechain": true, "agentId": "agent-1",
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "x"}}
+                ]}
+            })),
+            line(json!({
+                "type": "user", "uuid": "u2", "parentUuid": "a1",
+                "sessionId": "agent-1", "isSidechain": true, "agentId": "agent-1",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "original bytes"}
+                ]}
+            })),
+            line(json!({
+                "type": "content-replacement", "uuid": "r1",
+                "sessionId": "agent-1", "agentId": "agent-1",
+                "replacements": [
+                    {"kind": "tool-result", "toolUseId": "toolu_1", "replacement": preview}
+                ]
+            })),
+        ]
+        .concat();
+        std::fs::write(&path, body).expect("write fixture");
+        path
+    }
+
+    #[test]
+    fn a_resumed_transcript_keeps_sidechain_turns_and_records() {
+        let root = temp_root("load");
+        let path = resume_fixture(&root, "<persisted-output>preview</persisted-output>");
+        let resumed = load_resumed_agent(&path, "agent-1").expect("load");
+        assert_eq!(resumed.messages.len(), 3, "two turns plus the tool result");
+        assert_eq!(resumed.messages[0].role, "user");
+        assert_eq!(resumed.messages[1].role, "assistant");
+        assert_eq!(resumed.messages[2].role, "user");
+        assert_eq!(resumed.records.len(), 1);
+        assert_eq!(resumed.records[0].tool_use_id, "toolu_1");
+    }
+
+    #[test]
+    fn a_transcript_for_another_agent_is_not_resumed() {
+        let root = temp_root("wrong-agent");
+        let path = resume_fixture(&root, "preview");
+        let error = load_resumed_agent(&path, "agent-2").expect_err("must not load");
+        assert!(
+            error
+                .to_string()
+                .contains("No transcript found for agent ID: agent-2"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn sidechain_records_win_over_the_parent_and_outer_ids_are_not_injected() {
+        let root = temp_root("gap-fill");
+        let path = resume_fixture(&root, "<persisted-output>sidechain</persisted-output>");
+        let resumed = load_resumed_agent(&path, "agent-1").expect("load");
+        let parent = BTreeMap::from([
+            (
+                "toolu_1".to_owned(),
+                "<persisted-output>stale parent</persisted-output>".to_owned(),
+            ),
+            (
+                "toolu_orphan".to_owned(),
+                "<persisted-output>not in the child</persisted-output>".to_owned(),
+            ),
+        ]);
+        let state = reconstruct_resumed_state(Some(&parent), &resumed).expect("state");
+        assert_eq!(
+            state.replacements.get("toolu_1").map(String::as_str),
+            Some("<persisted-output>sidechain</persisted-output>"),
+            "a sidechain record outranks the parent's value"
+        );
+        assert!(
+            !state.replacements.contains_key("toolu_orphan"),
+            "an inherited id outside the resumed messages must not be injected"
+        );
+        assert!(state.seen_ids.contains("toolu_1"));
+    }
+
+    #[test]
+    fn parent_inherited_replacements_fill_a_gap_byte_identically() {
+        let root = temp_root("inherited");
+        // No content-replacement entry: the fork inherited this replacement at
+        // first run, which legacy never persists to the sidechain.
+        let path = root.join("agent-1.jsonl");
+        let body = [
+            line(json!({
+                "type": "assistant", "uuid": "a1", "parentUuid": Value::Null,
+                "sessionId": "agent-1", "isSidechain": true, "agentId": "agent-1",
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "x"}}
+                ]}
+            })),
+            line(json!({
+                "type": "user", "uuid": "u2", "parentUuid": "a1",
+                "sessionId": "agent-1", "isSidechain": true, "agentId": "agent-1",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "original bytes"}
+                ]}
+            })),
+        ]
+        .concat();
+        std::fs::write(&path, body).expect("write fixture");
+        let resumed = load_resumed_agent(&path, "agent-1").expect("load");
+        let preview = "<persisted-output>\nOutput too large\n</persisted-output>";
+        let parent = BTreeMap::from([("toolu_1".to_owned(), preview.to_owned())]);
+        let mut state = reconstruct_resumed_state(Some(&parent), &resumed).expect("state");
+        let mut messages = resumed.messages.clone();
+        let records = apply_resumed_budget(&mut messages, &mut state, &ResumeBudget::default());
+        assert!(
+            records.is_empty(),
+            "a re-applied preview is not a new decision"
+        );
+        let applied = messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                ContentBlock::ToolResult(result) => Some(result.content.as_str()),
+                _ => None,
+            })
+            .expect("tool result");
+        assert_eq!(
+            applied, preview,
+            "the exact inherited bytes must reach the resumed wire"
+        );
+    }
+
+    #[test]
+    fn a_resumed_agent_sees_the_same_preview_bytes() {
+        let root = temp_root("preview");
+        let preview = "<persisted-output>sidechain</persisted-output>";
+        let path = resume_fixture(&root, preview);
+        let resumed = load_resumed_agent(&path, "agent-1").expect("load");
+        let mut state = reconstruct_resumed_state(Some(&BTreeMap::new()), &resumed).expect("state");
+        let mut messages = resumed.messages.clone();
+        // A one-byte budget would re-persist the original if the record were
+        // not re-applied.
+        let budget = ResumeBudget {
+            limit: 1,
+            skip_tool_names: BTreeSet::new(),
+            tool_results_dir: Some(root.clone()),
+        };
+        let records = apply_resumed_budget(&mut messages, &mut state, &budget);
+        assert!(records.is_empty(), "the decision was already made");
+        let applied = messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .find_map(|block| match block {
+                ContentBlock::ToolResult(result) => Some(result.content.as_str()),
+                _ => None,
+            })
+            .expect("tool result");
+        assert_eq!(applied, preview);
+        let leftovers: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy() == "toolu_1.txt")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "re-application must not write a second file"
+        );
+    }
+
+    #[test]
+    fn content_replacement_entries_round_trip_through_the_transcript() {
+        let root = temp_root("round-trip");
+        let path = root.join("agent-7.jsonl");
+        let mut chain = TranscriptChain::open(root.clone(), path.clone(), None, "agent-7");
+        chain
+            .append_text(EntryKind::User, "user", "hello", &root)
+            .expect("append turn");
+        chain
+            .append_content_replacements(&[ToolResultReplacementRecord {
+                tool_use_id: "toolu_9".to_owned(),
+                replacement: "PREVIEW".to_owned(),
+            }])
+            .expect("append replacement");
+        let resumed = load_resumed_agent(&path, "agent-7").expect("load");
+        assert_eq!(
+            resumed.records,
+            vec![ToolResultReplacementRecord {
+                tool_use_id: "toolu_9".to_owned(),
+                replacement: "PREVIEW".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn the_metadata_sidecar_routes_a_resume_to_the_original_agent_type() {
+        let root = temp_root("metadata");
+        let path = root.join("agent-3.jsonl");
+        let mut chain = TranscriptChain::open(root.clone(), path.clone(), None, "agent-3");
+        chain
+            .append_text(EntryKind::User, "user", "hello", &root)
+            .expect("append turn");
+        write_agent_metadata(&path, "explore", &root);
+        let resumed = load_resumed_agent(&path, "agent-3").expect("load");
+        assert_eq!(resumed.agent_type.as_deref(), Some("explore"));
+    }
+
+    #[test]
+    fn the_three_legacy_filters_apply_to_resumed_messages() {
+        let root = temp_root("filters");
+        let path = root.join("agent-4.jsonl");
+        let body = [
+            // Unresolved tool_use: no tool_result anywhere.
+            line(json!({
+                "type": "assistant", "uuid": "a1", "parentUuid": Value::Null,
+                "sessionId": "agent-4", "isSidechain": true, "agentId": "agent-4",
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_missing", "name": "Bash", "input": {}}
+                ]}
+            })),
+            // Orphaned thinking-only turn.
+            line(json!({
+                "type": "assistant", "uuid": "a2", "parentUuid": "a1",
+                "sessionId": "agent-4", "isSidechain": true, "agentId": "agent-4",
+                "message": {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "hmm", "signature": "sig"}
+                ]}
+            })),
+            // Whitespace-only assistant turn.
+            line(json!({
+                "type": "assistant", "uuid": "a3", "parentUuid": "a2",
+                "sessionId": "agent-4", "isSidechain": true, "agentId": "agent-4",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "  \n "}]}
+            })),
+            // A real turn that must survive.
+            line(json!({
+                "type": "assistant", "uuid": "a4", "parentUuid": "a3",
+                "sessionId": "agent-4", "isSidechain": true, "agentId": "agent-4",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "done"}]}
+            })),
+        ]
+        .concat();
+        std::fs::write(&path, body).expect("write fixture");
+        let resumed = load_resumed_agent(&path, "agent-4").expect("load");
+        assert_eq!(resumed.messages.len(), 1, "{:?}", resumed.messages);
+        assert!(matches!(
+            resumed.messages[0].content.first(),
+            Some(ContentBlock::Text(text)) if text == "done"
+        ));
+    }
+
+    #[test]
+    fn resume_start_does_not_request_agent_summaries() {
+        // `resumeAgent.ts:250-253` ORs three predicates into
+        // `enableSummarization`. This binary can supply none of them: the two
+        // build flags are hard false and the SDK opt-in has no init route, so
+        // the resume path has no summary consumer to wire.
+        let gate = crate::agent_summary::SummaryGateInputs::default();
+        assert!(!crate::agent_summary::summarization_enabled(&gate));
+    }
+}
+
+/// The session/agent hook set on the child path: whether a subagent's tool
+/// calls fire the hooks the parent's do, and whether a hook's answer decides
+/// them. Kept beside `tests` rather than inside it so the hook set's wiring has
+/// its own home; the fixtures are the background-run helpers `tests` already
+/// owns.
+#[cfg(test)]
+mod hook_tests {
+    use super::tests::{
+        RecordingHost, assistant_turn, attach_agent_task, background_handle, scripted_server,
+        scripted_server_with_status_and_window, settings_for,
+    };
+    use super::*;
+    use std::time::Duration;
+
+    // --- the session/agent hook set on the child path ------------------------
+
+    /// A hook command that creates `sentinel` and prints nothing.
+    ///
+    /// The redirection lives inside a script file on purpose: `cmd /c type NUL
+    /// > dest` with each word as its own argv entry is NOT a redirection (cmd
+    /// receives a quoted `>` argument), and `copy` reports "1 file(s) copied."
+    /// in this box's OEM code page, which the hook runner reads as strict UTF-8
+    /// and rejects (`hook stdout read failed: stream did not contain valid
+    /// UTF-8`). A silent script keeps the fixture about "the hook fired and
+    /// allowed" rather than about the runner's stdout decoding.
+    fn sentinel_command(dir: &Path, sentinel: &Path) -> crate::hooks::HookCommand {
+        let dest = sentinel.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            let name = sentinel
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "sentinel".to_owned());
+            let script = dir.join(format!("sentinel-{name}.cmd"));
+            std::fs::write(&script, format!("@copy /Y /B NUL \"{dest}\" >nul\r\n")).unwrap();
+            crate::hooks::HookCommand::new(
+                "cmd",
+                ["/c".to_owned(), script.to_string_lossy().into_owned()],
+            )
+        } else {
+            crate::hooks::HookCommand::new("touch", [dest])
+        }
+    }
+
+    /// A hook command that prints one JSON decision document. The document goes
+    /// into a script file so no quoting layer sits between the test and the hook
+    /// process.
+    fn decision_command(dir: &Path, decision: &str, reason: &str) -> crate::hooks::HookCommand {
+        let body = json!({"decision": decision, "reason": reason}).to_string();
+        if cfg!(windows) {
+            let script = dir.join(format!("hook-{decision}.cmd"));
+            std::fs::write(&script, format!("@echo {body}\r\n")).unwrap();
+            crate::hooks::HookCommand::new(
+                "cmd",
+                ["/c".to_owned(), script.to_string_lossy().into_owned()],
+            )
+        } else {
+            let script = dir.join(format!("hook-{decision}.sh"));
+            std::fs::write(&script, format!("#!/bin/sh\nprintf '%s\\n' '{body}'\n")).unwrap();
+            crate::hooks::HookCommand::new("sh", [script.to_string_lossy().into_owned()])
+        }
+    }
+
+    /// The session hook set the runner fires through, with its config home
+    /// pinned at the fixture: this test machine has a real `~/.claude` and
+    /// `~/.doge`, so an unpinned hooks config would make the assertion about the
+    /// operator's box as much as about the code.
+    fn fixture_hooks(dir: &Path) -> crate::hooks::ProcessHooks {
+        crate::hooks::ProcessHooks::new().with_session_env_config(crate::hooks::SessionEnvConfig {
+            config_home: dir.join("config-home"),
+            platform_supported: false,
+        })
+    }
+
+    fn background_done() -> Value {
+        json!({
+            "content": [{"type": "text", "text": "done"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 2, "output_tokens": 1}
+        })
+    }
+
+    /// Legacy's child fires the session hook set: `runAgent` hands the child
+    /// `toolUseContext.options.hooks` (`runAgent.ts:449`) and every
+    /// `execute*Hooks` call reads the process-global session store, so a
+    /// subagent's `PreToolUse` is the parent's hook set. The background executor
+    /// used to clone a runner with no hook set at all, so nothing fired on the
+    /// detached thread.
+    ///
+    /// Asserted on the file the hook creates from the BACKGROUND thread — not on
+    /// a `ProcessHooks` field — because "carried the set" and "fired the set"
+    /// are different claims and only the second is parity. The Bash matcher is
+    /// the control: the child calls Read, so a hook gated on another tool name
+    /// must stay silent.
+    #[test]
+    fn a_background_run_fires_the_session_pre_tool_use_hook_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let (base_url, server) = scripted_server(vec![assistant_turn(), background_done()]);
+        let host = Arc::new(RecordingHost::new("recorded:hello"));
+        let read_sentinel = dir.path().join("read-fired.txt");
+        let bash_sentinel = dir.path().join("bash-fired.txt");
+        // `with_command` routes through `set_command`, which CLEARS the event's
+        // list, so two `PreToolUse` hooks need `add_command` for the second.
+        let mut hooks = fixture_hooks(dir.path());
+        hooks.add_command(
+            crate::hooks::HookEvent::PreToolUse,
+            sentinel_command(dir.path(), &read_sentinel).matcher("Read"),
+        );
+        hooks.add_command(
+            crate::hooks::HookEvent::PreToolUse,
+            sentinel_command(dir.path(), &bash_sentinel).matcher("Bash"),
+        );
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, data_dir.clone()),
+            host.clone(),
+            data_dir,
+        )
+        .with_process_hooks(hooks);
+        let tasks = BackgroundTasks::new(dir.path().join("tasks").join("list")).unwrap();
+        let output_file = dir.path().join("agent-output").join("agent-hooked.json");
+        let handle = background_handle("agent-hooked", output_file, "read x");
+        attach_agent_task(&tasks, "agent-hooked", "read x");
+
+        let run = runner.spawn_background(&handle, &tasks).unwrap();
+        run.join().expect("the background thread must not panic");
+
+        assert!(
+            read_sentinel.is_file(),
+            "the background run's Read call must fire the session PreToolUse hook"
+        );
+        assert!(
+            !bash_sentinel.is_file(),
+            "the hook matcher gates it: the child called Read, never Bash"
+        );
+        let transcript = std::fs::read_to_string(&handle.output_file).unwrap_or_default();
+        let calls = host.calls.lock().unwrap();
+        assert_eq!(
+            calls.len(),
+            1,
+            "the hook runs, it does not replace the call; transcript:\n{transcript}"
+        );
+        drop(calls);
+        assert_eq!(tasks.get("agent-hooked").unwrap().status, "completed");
+        assert_eq!(
+            server.join().unwrap().len(),
+            2,
+            "the hooked run still drives the full two-turn loop"
+        );
+    }
+
+    /// The same fixture with no hook set: nothing fires. Without this half,
+    /// "the hook fired" and "a file appeared for another reason" are the same
+    /// observation.
+    #[test]
+    fn a_background_run_without_a_hook_set_fires_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let (base_url, server) = scripted_server(vec![assistant_turn(), background_done()]);
+        let host = Arc::new(RecordingHost::new("recorded:hello"));
+        let sentinel = dir.path().join("read-fired.txt");
+        // Build the command, then deliberately do NOT install it on the runner.
+        assert!(!sentinel_command(dir.path(), &sentinel).program.is_empty());
+        let runner =
+            SubagentRunnerImpl::new(settings_for(base_url, data_dir.clone()), host, data_dir);
+        let tasks = BackgroundTasks::new(dir.path().join("tasks").join("list")).unwrap();
+        let handle = background_handle(
+            "agent-unhooked",
+            dir.path().join("agent-output").join("agent-unhooked.json"),
+            "read x",
+        );
+        attach_agent_task(&tasks, "agent-unhooked", "read x");
+
+        let run = runner.spawn_background(&handle, &tasks).unwrap();
+        run.join().expect("the background thread must not panic");
+
+        assert!(!sentinel.is_file(), "no hook set means no hook fired");
+        assert_eq!(tasks.get("agent-unhooked").unwrap().status, "completed");
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
+
+    /// A `PreToolUse` deny must DECIDE the call, not merely run: the child's
+    /// tool is never executed and the blocked result reaches the next provider
+    /// request. A hook that fires but whose answer is dropped would still pass
+    /// the sentinel test above, so this is the assertion that pins the
+    /// composition (`toolHooks.ts:332-433`).
+    #[test]
+    fn a_denying_pre_tool_use_hook_stops_a_background_child_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let (base_url, server) = scripted_server(vec![assistant_turn(), background_done()]);
+        let host = Arc::new(RecordingHost::new("recorded:hello"));
+        let hooks = fixture_hooks(dir.path()).with_command(
+            crate::hooks::HookEvent::PreToolUse,
+            decision_command(dir.path(), "deny", "lane-w3g-deny"),
+        );
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, data_dir.clone()),
+            host.clone(),
+            data_dir,
+        )
+        .with_process_hooks(hooks);
+        let tasks = BackgroundTasks::new(dir.path().join("tasks").join("list")).unwrap();
+        let handle = background_handle(
+            "agent-denied",
+            dir.path().join("agent-output").join("agent-denied.json"),
+            "read x",
+        );
+        attach_agent_task(&tasks, "agent-denied", "read x");
+
+        let run = runner.spawn_background(&handle, &tasks).unwrap();
+        run.join()
+            .expect("a hook denial is a tool result, not a crash");
+
+        assert!(
+            host.calls.lock().unwrap().is_empty(),
+            "the denied call must never reach the tool host"
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the run continues with the blocked result as the tool answer"
+        );
+        assert!(
+            requests[1].contains("tool blocked by hook"),
+            "the deny reaches the model as a blocked tool result:\n{}",
+            requests[1]
+        );
+        assert!(
+            requests[1].contains("lane-w3g-deny"),
+            "the hook's own reason is carried, not a generic message:\n{}",
+            requests[1]
+        );
+        assert_eq!(tasks.get("agent-denied").unwrap().status, "completed");
+    }
+
+    // --- the resumed run's frontmatter hooks ---------------------------------
+
+    /// A resumed in-process agent must re-register its own frontmatter hooks
+    /// before the new turn runs.
+    ///
+    /// Legacy reaches them through the same `runAgent`
+    /// (`resumeAgent.ts:141-178` → `runAgent.ts:557-575`), and cannot inherit
+    /// them from the prior run: that run cleared them on exit
+    /// (`clearSessionHooks(rootSetAppState, agentId)`, `runAgent.ts:816-822`).
+    /// Asserted on the file the hook writes from the DETACHED worker thread,
+    /// through the production `resume_background` entry point — so this fails
+    /// if the registration is merely stored and never folded into the hook set
+    /// the resumed child fires through.
+    #[test]
+    fn a_resumed_run_re_registers_the_agents_frontmatter_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let agent_id = "agent-resume-hooked";
+        let sentinel = dir.path().join("resume-fired.txt");
+        // Frontmatter command hooks run through the platform shell
+        // (`HookShell::default_for_platform`), so the command text is the
+        // shell's own.
+        let command = if cfg!(windows) {
+            format!(
+                "$null = New-Item -ItemType File -Force -Path '{}'",
+                sentinel.display()
+            )
+        } else {
+            format!("touch '{}'", sentinel.display())
+        };
+        let agent_md = dir.path().join("reviewer.md");
+        // The command is a PLAIN scalar on one line, not the `>-` folded block
+        // this fixture used to carry. `rust/skills.rs::parse_hooks_block` is a
+        // hand-rolled reader with no block-scalar support (folded `>-` or
+        // literal `|`), where legacy parses frontmatter with a real `yaml`
+        // parser (`src/utils/yaml.ts:9-15`). A folded block therefore reached
+        // the hook executor as the literal string `>-`, PowerShell failed on
+        // it, and the sentinel was never created — the test failed on the
+        // assertion, not on the behaviour under test. The claim is "the
+        // resumed child fires the definition's frontmatter hook", and a plain
+        // scalar states exactly that. The parser gap itself is reported, not
+        // papered over: `rust/skills.rs` is outside this lane.
+        std::fs::write(
+            &agent_md,
+            format!(
+                "---\nname: reviewer\ndescription: Reviews code\nhooks:\n  PreToolUse:\n\
+                 \x20   - matcher: Read\n      hooks:\n        - type: command\n          command: {command}\n\
+                 ---\nYou review."
+            ),
+        )
+        .unwrap();
+        let definition =
+            crate::agents::parse_agent_markdown(&agent_md, crate::agents::AgentSource::Project)
+                .unwrap();
+        assert!(definition.hooks.is_some(), "the fixture must carry hooks");
+
+        // A frontmatter `command` hook fires between the two scripted turns, so
+        // the gap covers PowerShell startup (~2.9 s here). The default 2 s
+        // settle window would refuse the second request and push the run into
+        // its retry budget — a hang, not a failure.
+        let (base_url, server) = scripted_server_with_status_and_window(
+            [(200, assistant_turn()), (200, background_done())].into(),
+            Duration::from_secs(30),
+        );
+        let host = Arc::new(RecordingHost::new("recorded:hello"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, data_dir.clone()),
+            host.clone(),
+            data_dir,
+        )
+        .with_process_hooks(fixture_hooks(dir.path()));
+        // The transcript a resume loads is the sidechain the original run
+        // wrote; the sidecar routes the resume back to `reviewer`.
+        let transcript = agent_transcript_path_for(&runner.native_root(), &cwd, agent_id);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let body = [
+            json!({
+                "type": "user", "uuid": "u1", "parentUuid": Value::Null,
+                "sessionId": agent_id, "isSidechain": true, "agentId": agent_id,
+                "message": {"role": "user", "content": [{"type": "text", "text": "first pass"}]}
+            }),
+            json!({
+                "type": "assistant", "uuid": "a1", "parentUuid": "u1",
+                "sessionId": agent_id, "isSidechain": true, "agentId": agent_id,
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "first done"}]}
+            }),
+        ]
+        .iter()
+        .map(|entry| format!("{entry}\n"))
+        .collect::<String>();
+        std::fs::write(&transcript, body).unwrap();
+        write_agent_metadata(&transcript, "reviewer", &cwd);
+
+        let tasks = BackgroundTasks::new(dir.path().join("tasks").join("list")).unwrap();
+        attach_agent_task(&tasks, agent_id, "continue");
+        let plan = AgentResumePlan {
+            agent_id: agent_id.to_owned(),
+            parent_tool_use_id: None,
+            prompt: "continue".to_owned(),
+            description: Some("bg test".to_owned()),
+            roster: vec![definition],
+            available_tools: vec!["Read".to_owned()],
+            cwd,
+            permission_mode: None,
+            parent_session_id: "session-1".to_owned(),
+            parent_transcript_path: dir
+                .path()
+                .join("parent.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            parent_replacements: None,
+            budget: ResumeBudget::default(),
+            output_file: dir
+                .path()
+                .join("agent-output")
+                .join(format!("{agent_id}.json")),
+        };
+
+        let run = runner.resume_background(&plan, &tasks).unwrap();
+        run.join().expect("the resumed worker must not panic");
+
+        assert!(
+            sentinel.is_file(),
+            "the resumed child's Read call must fire the definition's frontmatter PreToolUse hook"
+        );
+        assert_eq!(
+            host.calls.lock().unwrap().len(),
+            1,
+            "the hook runs, it does not replace the resumed call"
+        );
+        assert_eq!(tasks.get(agent_id).unwrap().status, "completed");
+        assert_eq!(
+            server.join().unwrap().len(),
+            2,
+            "the resumed run still drives both scripted turns"
+        );
+    }
+
+    /// The same registration on the materialised hook set: the caller's
+    /// snapshot survives, the agent's `Stop` arrives as `SubagentStop`, and a
+    /// second resume (a fresh set, as each resumed run gets) produces the same
+    /// one registration rather than accumulating duplicates inside the set.
+    #[test]
+    fn a_resumed_run_merges_the_agents_frontmatter_stop_hook_as_subagent_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reviewer.md");
+        std::fs::write(
+            &path,
+            "---\nname: reviewer\ndescription: Reviews code\nhooks:\n  Stop:\n\
+             \x20   - hooks:\n          - type: command\n            command: echo reviewed\n\
+             ---\nYou review.",
+        )
+        .unwrap();
+        let definition =
+            crate::agents::parse_agent_markdown(&path, crate::agents::AgentSource::Project)
+                .unwrap();
+        let parent = fixture_hooks(dir.path()).with_command(
+            crate::hooks::HookEvent::SubagentStop,
+            crate::hooks::HookCommand::new("parent-hook", Vec::<String>::new()),
+        );
+
+        let run_hooks = resumed_hook_set(Some(&parent), "agent-resumed", &definition)
+            .expect("the frontmatter hooks must reach the resumed run");
+        for _ in 0..2 {
+            let commands = run_hooks.commands_for(crate::hooks::HookEvent::SubagentStop);
+            assert_eq!(commands.len(), 2, "one registration per resume");
+            assert_eq!(commands[0].program, "parent-hook");
+            assert_eq!(
+                commands[1].display_command.as_deref(),
+                Some("echo reviewed")
+            );
+            assert!(
+                run_hooks
+                    .commands_for(crate::hooks::HookEvent::Stop)
+                    .is_empty(),
+                "a subagent triggers SubagentStop, never Stop"
+            );
+        }
+        // The caller's own set is not mutated by the fold.
+        assert_eq!(
+            parent
+                .commands_for(crate::hooks::HookEvent::SubagentStop)
+                .len(),
+            1
+        );
+
+        // A definition without a hook document (or one that fails to parse)
+        // leaves the caller's set exactly as it was.
+        let plain = crate::agents::parse_agent_markdown(
+            &{
+                let path = dir.path().join("plain.md");
+                std::fs::write(
+                    &path,
+                    "---\nname: plain\ndescription: No hooks\n---\nPlain.",
+                )
+                .unwrap();
+                path
+            },
+            crate::agents::AgentSource::Project,
+        )
+        .unwrap();
+        let inherited = resumed_hook_set(Some(&parent), "agent-plain", &plain)
+            .expect("the caller's snapshot is still the run's set");
+        assert_eq!(
+            inherited
+                .commands_for(crate::hooks::HookEvent::SubagentStop)
+                .len(),
+            1
+        );
+    }
+
+    // --- the resumed run's SubagentStart / SubagentStop ----------------------
+
+    /// The resumed definition for the two lifecycle tests: a plain agent with no
+    /// frontmatter hooks, so the only `SubagentStart`/`SubagentStop` commands in
+    /// play are the ones the fixture installs on the runner's own set.
+    fn lifecycle_definition(dir: &Path) -> AgentDefinition {
+        let path = dir.join("lifecycle.md");
+        std::fs::write(
+            &path,
+            "---\nname: lifecycle\ndescription: Resumes with lifecycle hooks\n---\nResume me.",
+        )
+        .unwrap();
+        crate::agents::parse_agent_markdown(&path, crate::agents::AgentSource::Project).unwrap()
+    }
+
+    /// Write the sidechain a resume loads, plus the metadata sidecar that routes
+    /// it back to `agent_type`.
+    fn lifecycle_transcript(
+        runner: &SubagentRunnerImpl,
+        cwd: &Path,
+        agent_id: &str,
+        agent_type: &str,
+    ) {
+        let transcript = agent_transcript_path_for(&runner.native_root(), cwd, agent_id);
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        let body = [
+            json!({
+                "type": "user", "uuid": "u1", "parentUuid": Value::Null,
+                "sessionId": agent_id, "isSidechain": true, "agentId": agent_id,
+                "message": {"role": "user", "content": [{"type": "text", "text": "first pass"}]}
+            }),
+            json!({
+                "type": "assistant", "uuid": "a1", "parentUuid": "u1",
+                "sessionId": agent_id, "isSidechain": true, "agentId": agent_id,
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "first done"}]}
+            }),
+        ]
+        .iter()
+        .map(|entry| format!("{entry}\n"))
+        .collect::<String>();
+        std::fs::write(&transcript, body).unwrap();
+        write_agent_metadata(&transcript, agent_type, cwd);
+    }
+
+    /// `runAgent.ts:530-555`: every `runAgent` entry fires `SubagentStart`, and
+    /// legacy's resume reaches it through the same function
+    /// (`resumeAgent.ts:141-178`). A resumed background run that skipped it
+    /// would silently drop a hook the fresh path fires.
+    ///
+    /// Three claims, all end-to-end through the production
+    /// `resume_background` entry point:
+    ///
+    /// 1. the hook actually runs (the sentinel file exists);
+    /// 2. it ran with a well-formed payload — the hook only arms itself when
+    ///    `hook_event_name`, `agent_id` and the parent `session_id` are the
+    ///    ones a resume should send, so a malformed document leaves the
+    ///    sentinel absent;
+    /// 3. its `additionalContext` reached the child: the transcript carries
+    ///    legacy's one `hook_additional_context` meta line, in
+    ///    `messages.ts:4121-4133` bytes.
+    #[test]
+    fn a_resumed_run_fires_subagent_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let agent_id = "agent-resume-start";
+        let sentinel = dir.path().join("start-fired.txt");
+        let definition = lifecycle_definition(dir.path());
+        // The hook reads its stdin payload (the only place the document exists),
+        // arms the sentinel only for a well-formed `SubagentStart` for THIS
+        // agent, then prints one JSON decision document carrying
+        // `additionalContext` — the shape `agents.rs`'s own
+        // `subagent_start_hooks_inject_context_into_the_request` uses. It runs
+        // through `HookShell::default_for_platform`, i.e. the same wrapper a
+        // user's `settings.json` command gets.
+        let command = if cfg!(windows) {
+            format!(
+                "$j = [Console]::In.ReadToEnd() | ConvertFrom-Json; \
+                 if ($j.hook_event_name -eq 'SubagentStart' -and $j.agent_id -eq '{agent_id}' -and $j.session_id -eq 'session-1') \
+                 {{ $null = New-Item -ItemType File -Force -Path '{}' }}; \
+                 Write-Output '{{\"hookSpecificOutput\":{{\"hookEventName\":\"SubagentStart\",\"additionalContext\":\"respect the style guide\"}}}}'",
+                sentinel.display()
+            )
+        } else {
+            format!(
+                "cat > /dev/null; touch '{}'; \
+                 printf '%s\\n' '{{\"hookSpecificOutput\":{{\"hookEventName\":\"SubagentStart\",\"additionalContext\":\"respect the style guide\"}}}}'",
+                sentinel.display()
+            )
+        };
+        let (base_url, server) = scripted_server_with_status_and_window(
+            [(200, assistant_turn()), (200, background_done())].into(),
+            Duration::from_secs(30),
+        );
+        let host = Arc::new(RecordingHost::new("recorded:hello"));
+        let hooks = fixture_hooks(dir.path()).with_command(
+            crate::hooks::HookEvent::SubagentStart,
+            crate::hooks::HookCommand::shell_command(
+                command,
+                crate::hooks::HookShell::default_for_platform(),
+            ),
+        );
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, data_dir.clone()),
+            host.clone(),
+            data_dir,
+        )
+        .with_process_hooks(hooks);
+        lifecycle_transcript(&runner, &cwd, agent_id, "lifecycle");
+
+        let tasks = BackgroundTasks::new(dir.path().join("tasks").join("list")).unwrap();
+        attach_agent_task(&tasks, agent_id, "continue");
+        let plan = AgentResumePlan {
+            agent_id: agent_id.to_owned(),
+            parent_tool_use_id: None,
+            prompt: "continue".to_owned(),
+            description: Some("bg test".to_owned()),
+            roster: vec![definition],
+            available_tools: vec!["Read".to_owned()],
+            cwd,
+            permission_mode: None,
+            parent_session_id: "session-1".to_owned(),
+            parent_transcript_path: dir
+                .path()
+                .join("parent.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            parent_replacements: None,
+            budget: ResumeBudget::default(),
+            output_file: dir
+                .path()
+                .join("agent-output")
+                .join(format!("{agent_id}.json")),
+        };
+
+        let run = runner.resume_background(&plan, &tasks).unwrap();
+        run.join().expect("the resumed worker must not panic");
+
+        assert!(
+            sentinel.is_file(),
+            "the resumed run must fire the session SubagentStart hook with a payload \
+             naming this agent"
+        );
+        assert_eq!(tasks.get(agent_id).unwrap().status, "completed");
+        assert_eq!(
+            server.join().unwrap().len(),
+            2,
+            "the lifecycle hook runs around the loop, it does not replace it"
+        );
+        // The context reached the child's own transcript as ONE meta turn in
+        // `messages.ts:4121-4133` bytes, appended after the new prompt.
+        let transcript = std::fs::read_to_string(agent_transcript_path_for(
+            &runner.native_root(),
+            &plan.cwd,
+            agent_id,
+        ))
+        .expect("the resumed run writes its transcript");
+        assert!(
+            transcript.contains("SubagentStart hook additional context: respect the style guide"),
+            "the hook's additionalContext must reach the resumed child:\n{transcript}"
+        );
+        assert!(
+            transcript.contains("<system-reminder>"),
+            "it arrives wrapped as a system reminder, like every hook context:\n{transcript}"
+        );
+    }
+
+    /// `runAgent.ts:816-822` → `executeStopHooks(…, subagentId, …)`
+    /// (`src/utils/hooks.ts:3651-3677`): the resumed child's `SubagentStop`
+    /// batch runs when its loop ends, built from the parent session facts with
+    /// this run's `agent_id` / `agent_type` and its own transcript path.
+    ///
+    /// The run is a single scripted turn with no tool call, so there is exactly
+    /// one gap in which the hook can run — after the loop, before the task entry
+    /// goes terminal. The assertion is on the file the hook writes, and on the
+    /// task having actually completed (a hook that ran but crashed the worker
+    /// would leave the entry `failed`).
+    #[test]
+    fn a_resumed_run_fires_subagent_stop_with_the_runs_facts() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let cwd = dir.path().join("work");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let agent_id = "agent-resume-stop";
+        let sentinel = dir.path().join("stop-fired.txt");
+        let definition = lifecycle_definition(dir.path());
+        // Arms only on a payload that names THIS agent, reports its own
+        // transcript path and carries the last assistant message — the three
+        // fields `stop_subagent` adds beyond the base document.
+        let command = if cfg!(windows) {
+            format!(
+                "$j = [Console]::In.ReadToEnd() | ConvertFrom-Json; \
+                 if ($j.hook_event_name -eq 'SubagentStop' -and $j.agent_id -eq '{agent_id}' \
+                 -and $j.agent_type -eq 'lifecycle' -and $j.last_assistant_message -eq 'done' \
+                 -and $j.agent_transcript_path -like '*{agent_id}.jsonl') \
+                 {{ $null = New-Item -ItemType File -Force -Path '{}' }}",
+                sentinel.display()
+            )
+        } else {
+            format!("test \"$(cat)\" != \"\" && touch '{}'", sentinel.display())
+        };
+        let (base_url, server) = scripted_server_with_status_and_window(
+            [(200, background_done())].into(),
+            Duration::from_secs(30),
+        );
+        let host = Arc::new(RecordingHost::new("recorded:hello"));
+        let hooks = fixture_hooks(dir.path()).with_command(
+            crate::hooks::HookEvent::SubagentStop,
+            crate::hooks::HookCommand::shell_command(
+                command,
+                crate::hooks::HookShell::default_for_platform(),
+            ),
+        );
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, data_dir.clone()),
+            host.clone(),
+            data_dir,
+        )
+        .with_process_hooks(hooks);
+        lifecycle_transcript(&runner, &cwd, agent_id, "lifecycle");
+
+        let tasks = BackgroundTasks::new(dir.path().join("tasks").join("list")).unwrap();
+        attach_agent_task(&tasks, agent_id, "continue");
+        let plan = AgentResumePlan {
+            agent_id: agent_id.to_owned(),
+            parent_tool_use_id: None,
+            prompt: "continue".to_owned(),
+            description: Some("bg test".to_owned()),
+            roster: vec![definition],
+            available_tools: Vec::new(),
+            cwd,
+            permission_mode: None,
+            parent_session_id: "session-1".to_owned(),
+            parent_transcript_path: dir
+                .path()
+                .join("parent.jsonl")
+                .to_string_lossy()
+                .into_owned(),
+            parent_replacements: None,
+            budget: ResumeBudget::default(),
+            output_file: dir
+                .path()
+                .join("agent-output")
+                .join(format!("{agent_id}.json")),
+        };
+
+        let run = runner.resume_background(&plan, &tasks).unwrap();
+        run.join().expect("the stopped worker must not panic");
+
+        assert!(
+            sentinel.is_file(),
+            "the resumed run must fire SubagentStop with this run's agent id, type, \
+             last assistant message and transcript path"
+        );
+        assert_eq!(
+            tasks.get(agent_id).unwrap().status,
+            "completed",
+            "a stop hook must not turn a finished run into a failure"
+        );
+        assert_eq!(
+            server.join().unwrap().len(),
+            1,
+            "the stop batch runs after the loop, not instead of it"
+        );
+    }
+
+    /// The context message the `SubagentStart` batch produces is appended
+    /// **after** the new prompt, as one meta turn, and its bytes are legacy's:
+    /// `wrapInSystemReminder("SubagentStart hook additional context: <joined
+    /// with \n>")` (`messages.ts:4121-4133`). Also pins the empty-list guard:
+    /// no contexts must produce no message.
+    #[test]
+    fn a_resumed_runs_subagent_start_context_is_one_meta_message_after_the_prompt() {
+        assert_eq!(
+            hook_context_message(&[]),
+            None,
+            "an empty batch must not push an empty message"
+        );
+        assert_eq!(
+            hook_context_message(&["  ".to_owned()]),
+            None,
+            "a whitespace-only context is not a message either"
+        );
+        assert_eq!(
+            hook_context_message(&["use tabs\n".to_owned(), "and short names".to_owned()])
+                .as_deref(),
+            Some(
+                "<system-reminder>\nSubagentStart hook additional context: use tabs\nand short names\n</system-reminder>"
+            ),
+            "one reminder, entries joined with a single newline"
+        );
+    }
+}

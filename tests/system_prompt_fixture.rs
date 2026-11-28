@@ -1,0 +1,804 @@
+//! Default system prompts must reach the actual Anthropic request, not sessions.
+//! In-process model-switch cache lifetime and clear/compact invalidation remain
+//! separate from these subprocess startup/resume fixtures.
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpListener,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    thread,
+    time::{Duration, Instant},
+};
+
+use serde_json::{Value, json};
+
+const MCP_SCRIPT: &str = r#"import json
+import sys
+
+for line in sys.stdin:
+    request = json.loads(line)
+    method = request.get("method")
+    if "id" not in request:
+        continue
+    if method == "initialize":
+        with open(sys.argv[1], encoding="utf-8") as source:
+            instructions = source.read()
+        result = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "catalog", "version": "fixture"},
+                  "instructions": instructions}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "fixture_echo", "description": "Fixture echo",
+                             "inputSchema": {"type": "object", "properties": {}}}]}
+    else:
+        result = {}
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+    if method == "shutdown":
+        break
+"#;
+
+fn fixture_dir() -> tempfile::TempDir {
+    #[cfg(windows)]
+    {
+        let drive = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .last()
+            .unwrap();
+        // Fall back through every outside-checkout candidate, in order:
+        // the drive root, E:\agent\tmp, the user temp dir. The first that
+        // actually creates wins — the fixture must land outside the checkout
+        // so no repository ancestor is in the memory walk. Only when every
+        // candidate fails do we reach tempfile::tempdir().
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("claudex-sysprompt-");
+        for candidate in [
+            drive.to_path_buf(),
+            Path::new(r"E:\agent\tmp").to_path_buf(),
+            Path::new(r"C:\Users\Administrator\AppData\Local\Temp").to_path_buf(),
+        ] {
+            if let Ok(dir) = builder.tempdir_in(&candidate) {
+                return dir;
+            }
+        }
+        return tempfile::tempdir().unwrap();
+    }
+    #[cfg(not(windows))]
+    tempfile::tempdir().unwrap()
+}
+
+fn write(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+fn initialize(root: &Path, language: Option<&str>, auto_memory: bool) {
+    for directory in ["config", "legacy", "home"] {
+        fs::create_dir_all(root.join(directory)).unwrap();
+    }
+    let mut settings = json!({
+        "autoMemoryEnabled": auto_memory,
+        "autoMemoryDirectory": root.join("auto-memory"),
+    });
+    if let Some(language) = language {
+        settings["language"] = json!(language);
+    }
+    write(&root.join("config/settings.json"), &settings.to_string());
+}
+
+fn mcp_config(root: &Path, instructions: &str) -> PathBuf {
+    let script = root.join("fixture_mcp.py");
+    let instructions_path = root.join("mcp-instructions.txt");
+    write(&script, MCP_SCRIPT);
+    write(&instructions_path, instructions);
+    let config = root.join("mcp.json");
+    write(
+        &config,
+        &json!({
+            "mcpServers": {
+                "catalog": {"command":"python", "args":[script, instructions_path]},
+            },
+        })
+        .to_string(),
+    );
+    config
+}
+
+fn provider(turns: usize) -> (String, thread::JoinHandle<Vec<(String, Value)>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for _ in 0..turns {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "system prompt provider timed out"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("provider accept: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 4096];
+            let end = loop {
+                let count = socket.read(&mut buffer).unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&buffer[..count]);
+                if let Some(index) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                    break index + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            while bytes.len() < end + length {
+                let count = socket.read(&mut buffer).unwrap();
+                assert!(count > 0);
+                bytes.extend_from_slice(&buffer[..count]);
+            }
+            let body: Value = serde_json::from_slice(&bytes[end..end + length]).unwrap();
+            let (reply, kind) = if body["stream"] == true {
+                let events = [
+                    json!({"type":"message_start","message":{"id":"fixture","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}),
+                    // Open empty and deliver the text in a delta. Text carried on
+                    // the START block is the shape legacy deliberately discards
+                    // (`src/services/api/claude.ts:2157-2166`). No test reaches
+                    // this branch today — the port's text/json output is
+                    // non-streaming, so `stream` is false and the JSON arm below
+                    // answers — which is how it stayed wrong unnoticed.
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+                    json!({"type":"message_stop"}),
+                ];
+                (
+                    events
+                        .iter()
+                        .map(|event| format!("data: {event}\n\n"))
+                        .collect::<String>(),
+                    "text/event-stream",
+                )
+            } else {
+                (
+                    json!({"content":[{"type":"text","text":"done"}],"stop_reason":"end_turn",
+                    "usage":{"input_tokens":1,"output_tokens":1}})
+                    .to_string(),
+                    "application/json",
+                )
+            };
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            requests.push((headers, body));
+        }
+        requests
+    });
+    (url, server)
+}
+
+fn cli(
+    cwd: &Path,
+    settings_root: &Path,
+    url: &str,
+    flags: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    command.env_clear();
+    for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    command
+        .current_dir(cwd)
+        .env("CLAUDEX_CONFIG_DIR", settings_root.join("config"))
+        .env("CLAUDE_CONFIG_DIR", settings_root.join("legacy"))
+        .env("HOME", settings_root.join("home"))
+        .env("USERPROFILE", settings_root.join("home"))
+        .env("LOCALAPPDATA", settings_root.join("home"))
+        .env("APPDATA", settings_root.join("home"))
+        .env("CLAUDEX_API_KEY", "fixture-only")
+        .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
+        .env("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+        .env("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS", "true")
+        .env("ENABLE_TOOL_SEARCH", "false")
+        .env("API_TIMEOUT_MS", "1500")
+        .args([
+            "--api-format",
+            "anthropic",
+            "--base-url",
+            url,
+            "--model",
+            "claude-sonnet-4-6",
+            "-p",
+        ])
+        .args(flags)
+        .args(["--", "go"]);
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
+    command.output().unwrap()
+}
+
+fn success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "CLI failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "done");
+}
+
+fn system(body: &Value) -> String {
+    if let Some(text) = body["system"].as_str() {
+        return text.to_owned();
+    }
+    body["system"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| block["text"].as_str())
+        // The attribution header is infrastructure, not user/system content:
+        // legacy prepends it to every request (`claude.ts:1364-1371`), so the
+        // tests that assert the user-visible system text skip that block.
+        .filter(|text| !text.starts_with("x-anthropic-billing-header"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn message_text(message: &Value) -> String {
+    if let Some(text) = message["content"].as_str() {
+        return text.to_owned();
+    }
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|block| block["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn context_meta(body: &Value) -> Vec<String> {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(message_text)
+        .filter(|text| text.starts_with("<system-reminder>\nAs you answer the user's questions,"))
+        .collect()
+}
+
+fn assert_current_date_context(body: &Value) {
+    let meta = context_meta(body);
+    assert_eq!(
+        meta.len(),
+        1,
+        "request must have exactly one context-only user message"
+    );
+    let prefix = "# currentDate\nToday's date is ";
+    let date = meta[0]
+        .split_once(prefix)
+        .expect("current-date meta context missing")
+        .1;
+    assert!(date.len() >= 10);
+    assert!(chrono::NaiveDate::parse_from_str(&date[..10], "%Y-%m-%d").is_ok());
+}
+
+fn stored(root: &Path, id: &str) -> Value {
+    serde_json::from_slice(&fs::read(root.join(format!("config/data/sessions/{id}.json"))).unwrap())
+        .unwrap()
+}
+
+fn assert_no_default_or_meta_snapshot(session: &Value) {
+    for field in ["messages", "rich_history"] {
+        if field == "rich_history" && session.get(field).is_none() {
+            continue;
+        }
+        let messages = session[field]
+            .as_array()
+            .expect("native session history missing");
+        assert!(
+            messages.iter().all(|message| message["role"] != "system"),
+            "generated default system prompt must not become a persisted message"
+        );
+    }
+    let serialized = session.to_string();
+    assert!(!serialized.contains("You are an interactive agent that helps users"));
+    assert!(!serialized.contains("# Environment"));
+    assert!(!serialized.contains("<system-reminder>"));
+}
+
+#[test]
+fn default_system_prompt_has_real_sections_language_and_mcp_instructions() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    initialize(root, Some("French"), false);
+    let config = mcp_config(root, "MCP-DYNAMIC-ALPHA: use the fixture catalog.");
+    let (url, server) = provider(1);
+    success(&cli(
+        root,
+        root,
+        &url,
+        &[
+            "--mcp-config",
+            config.to_str().unwrap(),
+            "--allowed-tools",
+            "mcp__catalog__fixture_echo",
+            "--no-session-persistence",
+        ],
+        &[],
+    ));
+    let requests = server.join().unwrap();
+    let (headers, body) = &requests[0];
+    assert!(headers.contains("x-api-key: fixture-only"));
+    assert!(headers.contains("anthropic-version: 2023-06-01"));
+    assert!(headers.contains("content-type: application/json"));
+    let prompt = system(body);
+    assert!(prompt.contains(
+        "You are an interactive agent that helps users with software engineering tasks."
+    ));
+    for chapter in [
+        "# System",
+        "# Doing tasks",
+        "# Tone and style",
+        "# Output efficiency",
+        "# Environment",
+    ] {
+        assert!(prompt.contains(chapter), "missing source chapter {chapter}");
+    }
+    assert!(prompt.find("# System").unwrap() < prompt.find("# Doing tasks").unwrap());
+    assert!(prompt.find("# Doing tasks").unwrap() < prompt.find("# Environment").unwrap());
+    assert!(prompt.contains(&format!("Primary working directory: {}", root.display())));
+    assert!(prompt.contains("The exact model ID is claude-sonnet-4-6."));
+    assert!(prompt.contains("Assistant knowledge cutoff is August 2025."));
+    assert!(prompt.contains("# Language\nAlways respond in French."));
+    assert!(prompt.contains("# MCP Server Instructions"));
+    assert!(prompt.contains("## catalog\nMCP-DYNAMIC-ALPHA: use the fixture catalog."));
+    assert!(!prompt.contains("__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"));
+    assert_current_date_context(body);
+}
+
+#[test]
+fn bare_system_prompt_is_only_identity_cwd_and_date() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    initialize(root, Some("French"), true);
+    let (url, server) = provider(1);
+    success(&cli(
+        root,
+        root,
+        &url,
+        &["--bare", "--no-session-persistence"],
+        &[("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")],
+    ));
+    let requests = server.join().unwrap();
+    let prompt = system(&requests[0].1);
+    let prefix = format!(
+        "You are Claude Code, Anthropic's official CLI for Claude.\n\nCWD: {}\nDate: ",
+        root.display()
+    );
+    assert!(prompt.starts_with(&prefix));
+    let date = prompt.strip_prefix(&prefix).unwrap();
+    assert_eq!(
+        date.len(),
+        10,
+        "bare prompt contains unexpected extra sections"
+    );
+    assert!(chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok());
+    assert!(!prompt.contains("# Language"));
+    assert!(!prompt.contains("# Environment"));
+    assert!(!prompt.contains("# System"));
+    assert!(!prompt.contains("persistent, file-based memory"));
+    assert!(
+        !root.join("auto-memory").exists(),
+        "bare mode must not initialize default memory"
+    );
+}
+
+#[test]
+fn empty_custom_system_prompt_replaces_default_without_initializing_memory() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    initialize(root, Some("French"), true);
+    let (url, server) = provider(1);
+    success(&cli(
+        root,
+        root,
+        &url,
+        &[
+            "--system-prompt",
+            "",
+            "--session-id",
+            "b3c4d5e6-b1c2-4a97-8cb3-c4d5e6f70819",
+        ],
+        &[("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")],
+    ));
+    let requests = server.join().unwrap();
+    assert_eq!(system(&requests[0].1), "");
+    assert!(
+        !root.join("auto-memory").exists(),
+        "empty replacement must bypass the default memory builder"
+    );
+    assert_current_date_context(&requests[0].1);
+    let session = stored(root, "b3c4d5e6-b1c2-4a97-8cb3-c4d5e6f70819");
+    let messages = session["messages"].as_array().unwrap();
+    let systems: Vec<_> = messages
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .collect();
+    assert_eq!(
+        systems.len(),
+        1,
+        "an empty custom replacement is still explicit session state"
+    );
+    assert_eq!(systems[0]["content"], "");
+    assert!(
+        session["metadata"]
+            .get("default_system_prompt_append")
+            .is_none()
+    );
+}
+
+#[test]
+fn default_auto_memory_is_prompt_guidance_and_request_only_index_context() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    initialize(root, None, true);
+    write(
+        &root.join("auto-memory/MEMORY.md"),
+        "AUTO-INDEX-FIXTURE: remember this fixture.",
+    );
+    let (url, server) = provider(1);
+    success(&cli(
+        root,
+        root,
+        &url,
+        &["--session-id", "c4d5e6f7-c2d3-4ba8-9dc4-d5e6f708192a"],
+        &[
+            ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0"),
+            ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "false"),
+        ],
+    ));
+    let requests = server.join().unwrap();
+    let prompt = system(&requests[0].1);
+    assert!(prompt.contains("You have a persistent, file-based memory system"));
+    assert!(prompt.contains(&root.join("auto-memory").to_string_lossy().to_string()));
+    assert!(
+        !prompt.contains("AUTO-INDEX-FIXTURE"),
+        "auto-memory index belongs to context, not the system section"
+    );
+    let meta = context_meta(&requests[0].1);
+    assert_eq!(meta.len(), 1);
+    assert!(meta[0].contains("AUTO-INDEX-FIXTURE"));
+    assert_current_date_context(&requests[0].1);
+    let session = stored(root, "c4d5e6f7-c2d3-4ba8-9dc4-d5e6f708192a");
+    assert_no_default_or_meta_snapshot(&session);
+    assert!(!session.to_string().contains("AUTO-INDEX-FIXTURE"));
+}
+
+#[test]
+fn default_append_is_two_newlines_and_only_suffix_metadata_survives_resume() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    initialize(root, None, false);
+    let suffix = "APPEND-ONLY-FIXTURE";
+    let (url, server) = provider(3);
+    success(&cli(
+        root,
+        root,
+        &url,
+        &[
+            "--session-id",
+            "d5e6f7a8-d3e4-4cb9-8ed5-e6f708192a3b",
+            "--append-system-prompt",
+            suffix,
+        ],
+        &[],
+    ));
+    let first = stored(root, "d5e6f7a8-d3e4-4cb9-8ed5-e6f708192a3b");
+    assert_no_default_or_meta_snapshot(&first);
+    assert_eq!(first["metadata"]["default_system_prompt_append"], suffix);
+    success(&cli(
+        root,
+        root,
+        &url,
+        &[
+            "--resume",
+            "d5e6f7a8-d3e4-4cb9-8ed5-e6f708192a3b",
+            "--append-system-prompt",
+            suffix,
+        ],
+        &[],
+    ));
+    success(&cli(
+        root,
+        root,
+        &url,
+        &["--resume", "d5e6f7a8-d3e4-4cb9-8ed5-e6f708192a3b"],
+        &[],
+    ));
+    let requests = server.join().unwrap();
+    for (_, body) in requests {
+        let prompt = system(&body);
+        assert!(prompt.contains("# System"));
+        assert!(prompt.contains("# Environment"));
+        assert!(
+            prompt.ends_with(&format!("\n\n{suffix}")),
+            "append-only must follow the full generated default"
+        );
+        assert_eq!(
+            prompt.matches(suffix).count(),
+            1,
+            "same resume suffix must not be duplicated"
+        );
+        assert_current_date_context(&body);
+    }
+    assert_no_default_or_meta_snapshot(&stored(root, "d5e6f7a8-d3e4-4cb9-8ed5-e6f708192a3b"));
+    let rejected = cli(
+        root,
+        root,
+        "http://127.0.0.1:9",
+        &[
+            "--resume",
+            "d5e6f7a8-d3e4-4cb9-8ed5-e6f708192a3b",
+            "--append-system-prompt",
+            "DIFFERENT-SUFFIX",
+        ],
+        &[],
+    );
+    assert!(!rejected.status.success());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr)
+            .contains("cannot apply a new --append-system-prompt to a resumed session")
+    );
+    assert_eq!(
+        stored(root, "d5e6f7a8-d3e4-4cb9-8ed5-e6f708192a3b")["metadata"]["default_system_prompt_append"],
+        suffix
+    );
+}
+
+#[test]
+fn default_resume_rebuilds_cwd_language_mcp_and_request_only_context() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    initialize(root, Some("French"), false);
+    let nested = root.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    let config = mcp_config(root, "MCP-FIRST-FIXTURE");
+    let (url, server) = provider(2);
+    success(&cli(
+        root,
+        root,
+        &url,
+        &[
+            "--session-id",
+            "e6f7a8b9-e4f5-4dca-9fe6-f708192a3b4c",
+            "--mcp-config",
+            config.to_str().unwrap(),
+        ],
+        &[],
+    ));
+    assert_no_default_or_meta_snapshot(&stored(root, "e6f7a8b9-e4f5-4dca-9fe6-f708192a3b4c"));
+    initialize(root, Some("German"), false);
+    write(&root.join("mcp-instructions.txt"), "MCP-RESUMED-FIXTURE");
+    success(&cli(
+        &nested,
+        root,
+        &url,
+        &[
+            "--resume",
+            "e6f7a8b9-e4f5-4dca-9fe6-f708192a3b4c",
+            "--mcp-config",
+            config.to_str().unwrap(),
+        ],
+        &[],
+    ));
+    let requests = server.join().unwrap();
+    let first = system(&requests[0].1);
+    let second = system(&requests[1].1);
+    assert!(first.contains(&format!("Primary working directory: {}", root.display())));
+    assert!(first.contains("# Language\nAlways respond in French."));
+    assert!(first.contains("MCP-FIRST-FIXTURE"));
+    assert!(second.contains(&format!("Primary working directory: {}", nested.display())));
+    assert!(second.contains("# Language\nAlways respond in German."));
+    assert!(!second.contains("# Language\nAlways respond in French."));
+    assert!(second.contains("## catalog\nMCP-RESUMED-FIXTURE"));
+    assert!(!second.contains("MCP-FIRST-FIXTURE"));
+    assert_current_date_context(&requests[0].1);
+    assert_current_date_context(&requests[1].1);
+    let session = stored(root, "e6f7a8b9-e4f5-4dca-9fe6-f708192a3b4c");
+    assert_no_default_or_meta_snapshot(&session);
+    assert!(
+        session["metadata"]
+            .get("default_system_prompt_append")
+            .is_none()
+    );
+}
+
+#[test]
+fn custom_system_prompt_is_the_only_persisted_system_message() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    initialize(root, Some("French"), false);
+    let replacement = "CUSTOM-SYSTEM-FIXTURE";
+    let (url, server) = provider(2);
+    success(&cli(
+        root,
+        root,
+        &url,
+        &[
+            "--session-id",
+            "f7a8b9c0-f5a6-4edb-8af7-08192a3b4c5d",
+            "--system-prompt",
+            replacement,
+        ],
+        &[],
+    ));
+    success(&cli(
+        root,
+        root,
+        &url,
+        &["--resume", "f7a8b9c0-f5a6-4edb-8af7-08192a3b4c5d"],
+        &[],
+    ));
+    let requests = server.join().unwrap();
+    for (_, body) in requests {
+        assert_eq!(system(&body), replacement);
+        assert_current_date_context(&body);
+    }
+    let session = stored(root, "f7a8b9c0-f5a6-4edb-8af7-08192a3b4c5d");
+    let systems: Vec<_> = session["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "system")
+        .collect();
+    assert_eq!(systems.len(), 1);
+    assert_eq!(systems[0]["content"], replacement);
+    assert!(
+        session["metadata"]
+            .get("default_system_prompt_append")
+            .is_none()
+    );
+    assert!(!session.to_string().contains("<system-reminder>"));
+}
+
+#[test]
+fn real_user_invocable_skill_enables_the_source_skill_guidance() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    initialize(root, None, false);
+    write(
+        &root.join(".claudex/skills/fixture-guide/SKILL.md"),
+        "---\nname: fixture-guide\ndescription: A user-invocable fixture skill\n---\nSKILL-GUIDE-FIXTURE.",
+    );
+    let (url, server) = provider(1);
+    success(&cli(
+        root,
+        root,
+        &url,
+        &["--allowed-tools", "Skill", "--no-session-persistence"],
+        &[],
+    ));
+    let requests = server.join().unwrap();
+    let body = &requests[0].1;
+    assert!(
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "Skill")
+    );
+    let prompt = system(body);
+    assert!(prompt.contains("# Session-specific guidance"));
+    assert!(prompt.contains(
+        "/<skill-name> (e.g., /commit) is shorthand for users to invoke a user-invocable skill."
+    ));
+    assert!(prompt.contains("Use the Skill tool to execute them. IMPORTANT: Only use Skill for skills listed in its user-invocable skills section - do not guess or use built-in CLI commands."));
+    assert!(
+        !prompt.contains("SKILL-GUIDE-FIXTURE."),
+        "available skills are not eagerly invoked"
+    );
+}
+
+#[test]
+fn model_invocable_hidden_skill_still_enables_source_skill_guidance() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    initialize(root, None, false);
+    write(
+        &root.join(".claudex/skills/hidden-fixture/SKILL.md"),
+        "---\nname: hidden-fixture\ndescription: A model-invocable hidden fixture skill\nuser-invocable: false\n---\nHIDDEN-SKILL-FIXTURE.",
+    );
+    let (url, server) = provider(1);
+    success(&cli(
+        root,
+        root,
+        &url,
+        &["--allowed-tools", "Skill", "--no-session-persistence"],
+        &[],
+    ));
+    let requests = server.join().unwrap();
+    let body = &requests[0].1;
+    assert!(
+        body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "Skill")
+    );
+    let prompt = system(body);
+    assert!(prompt.contains("# Session-specific guidance"));
+    assert!(prompt.contains(
+        "/<skill-name> (e.g., /commit) is shorthand for users to invoke a user-invocable skill."
+    ));
+    assert!(prompt.contains("Use the Skill tool to execute them. IMPORTANT: Only use Skill for skills listed in its user-invocable skills section - do not guess or use built-in CLI commands."));
+    assert!(
+        !prompt.contains("HIDDEN-SKILL-FIXTURE."),
+        "model-invocable hidden skills are available, not eagerly invoked"
+    );
+}
+
+#[test]
+fn manifest_enabled_forced_plugin_style_reaches_the_parent_request() {
+    let dir = fixture_dir();
+    let root = dir.path();
+    initialize(root, None, false);
+    let settings_path = root.join("config/settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    settings["outputStyle"] = json!("Learning");
+    write(&settings_path, &settings.to_string());
+    let plugin = root.join("style-plugin");
+    write(
+        &plugin.join(".claude-plugin/plugin.json"),
+        &json!({"name":"theme","version":"1.0.0","outputStyles":"./styles"}).to_string(),
+    );
+    let style_body = "PLUGIN-STYLE-FIXTURE: compose terse status reports.";
+    write(
+        &plugin.join("styles/forced.md"),
+        &format!(
+            "---\nname: Forced\nforce-for-plugin: true\nkeep-coding-instructions: true\n---\n{style_body}"
+        ),
+    );
+    let (url, server) = provider(1);
+    success(&cli(
+        root,
+        root,
+        &url,
+        &[
+            "--plugin-dir",
+            plugin.to_str().unwrap(),
+            "--no-session-persistence",
+        ],
+        &[],
+    ));
+    let requests = server.join().unwrap();
+    let prompt = system(&requests[0].1);
+    assert!(prompt.contains(
+        "according to your \"Output Style\" below, which describes how you should respond to user queries."
+    ));
+    assert!(prompt.contains(&format!("# Output Style: theme:Forced\n{style_body}")));
+    assert_eq!(prompt.matches(style_body).count(), 1);
+    assert!(!prompt.contains("# Output Style: Learning"));
+    // The source plugin loader ignores keep-coding-instructions, unlike a
+    // user style. This proves the real plugin path, not a generic style load.
+    assert!(!prompt.contains("# Doing tasks"));
+    assert!(prompt.contains("# System"));
+    assert!(prompt.contains("# Environment"));
+    assert_current_date_context(&requests[0].1);
+}

@@ -1,0 +1,2320 @@
+//! Remote Control status/UI surface.
+//!
+//! Port of `src/bridge/bridgeUI.ts` (530 lines) — `createBridgeLogger`, the
+//! terminal-facing logger used by `claude remote-control`. Everything it
+//! touches is re-implemented here rather than imported, because the sibling TS
+//! files it reads from are not part of this module:
+//!
+//! * `src/bridge/bridgeStatusUtil.ts` — state type, activity expiry, timestamp,
+//!   URL builders, footer strings, OSC 8 hyperlink wrapping, the
+//!   `truncatePrompt` / `formatDuration` delegates. Ported below
+//!   (`build_bridge_connect_url`, `build_bridge_session_url`,
+//!   `build_idle_footer_text`, `truncate_prompt`, `format_duration`, …).
+//! * `src/bridge/sessionIdCompat.ts` — `toCompatSessionId`, the `cse_` →
+//!   `session_` retag. Ported as [`to_compat_session_id`].
+//! * `src/constants/product.ts` — `getClaudeAiBaseUrl` / `getRemoteSessionUrl`.
+//!   Ported as [`get_claude_ai_base_url`] / [`get_remote_session_url`].
+//! * `src/constants/figures.ts` — the three bridge indicator constants.
+//! * `src/utils/format.ts` — `formatDuration`, `truncateToWidth`.
+//! * `src/ink/stringWidth.ts` — display width, approximated (see
+//!   [`string_width`]).
+//! * `chalk` — a minimal faithful subset: the exact escape sequences for the
+//!   styles bridgeUI uses (`dim`, `italic`, `green`, `cyan`, `yellow`, `red`,
+//!   `white`), including chalk's multi-line re-wrap and inner-close
+//!   replacement. Color is disabled when chalk would disable it (`FORCE_COLOR`
+//!   / `NO_COLOR` / `TERM=dumb` / non-TTY); callers may force either mode.
+//!
+//! # Not ported (deliberate, documented)
+//!
+//! * **QR generation.** Legacy calls the npm `qrcode` package's `toString`.
+//!   Encoding QR symbols is a large independent port, so [`QrGenerator`] is a
+//!   seam: the default generator produces no lines (the same visible state as a
+//!   hidden QR) and a real encoder can be plugged in later.
+//! * **Timers.** The 150 ms `setInterval` connecting spinner is a caller-driven
+//!   [`BridgeUiLogger::tick_connecting`]; the host bridge owns the timer.
+//! * **Async QR render.** Legacy's `regenerateQr().then(renderStatusLine)` is
+//!   folded into the explicit render that `updateIdleStatus` / `setAttached`
+//!   already perform. `printBanner` only populates the QR lines; it never
+//!   renders an idle frame ahead of its banner (legacy's async completion
+//!   produced a timing-dependent frame that the connecting spinner immediately
+//!   overwrote).
+//! * **`logForDebugging`.** Routed to the `debug` callback with the same
+//!   message text (`[bridge:ui] clearStatusLines count=N`,
+//!   `QR code generation failed: …`).
+//!
+//! `src/bridge/bridgePermissionCallbacks.ts` is *not* used by bridgeUI.ts — the
+//! permission request/response plumbing lives in `bridgeMain.ts` — so nothing
+//! from it is duplicated here.
+//!
+//! # Not wired
+//!
+//! Nothing declares *a caller* of this module yet. `mod bridge_ui;` is at
+//! `rust/main.rs`, next to the other bridge modules, but the whole bridge entry
+//! point it serves is gated off in a build from this tree:
+//! `src/entrypoints/cli.tsx:112` guards `remote-control|rc|remote|sync|bridge`
+//! on `feature('BRIDGE_MODE')`, and a bun run of
+//! `.tmp-vim-probe/feature-all-gates-probe.ts` measures all 87 feature literals
+//! FALSE (`BRIDGE_MODE = 'FALSE'`). Legacy's only consumer is the bridge host
+//! `src/bridge/bridgeMain.ts:31` (`import { createBridgeLogger } from './bridgeUI.js'`),
+//! which itself is only reachable through that gate. Wiring [`BridgeUiLogger`]
+//! as the host logger (`crate::bridge_main::BridgeLogger`, replacing
+//! `StderrBridgeLogger`) would make this CLI chattier than the spec it ports —
+//! the §7 dead-code failure mode `docs/rust-rewrite/FEATURE_INVENTORY.md`
+//! forbids. What would make this live: `BRIDGE_MODE` true, i.e. the
+//! remote-control fast path dispatching to the host again. The module doc's
+//! "Not wired" note is pinned against `src/` by
+//! `tests::legacy_bridge_ui_consumer_is_gated`; restoring the gate reddens it
+//! instead of quietly making this reachable.
+
+#![allow(dead_code)] // awaits the main.rs wiring through a live bridge gate
+
+use std::io::IsTerminal;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use chrono::Local;
+
+// ---------------------------------------------------------------------------
+// Constants (`src/constants/figures.ts:38-45`, `bridgeStatusUtil.ts:18`)
+// ---------------------------------------------------------------------------
+
+/// `BRIDGE_SPINNER_FRAMES` (`figures.ts:38-43`).
+pub const BRIDGE_SPINNER_FRAMES: [&str; 4] = [
+    "\u{00b7}|\u{00b7}",
+    "\u{00b7}/\u{00b7}",
+    "\u{00b7}\u{2014}\u{00b7}",
+    "\u{00b7}\\\u{00b7}",
+];
+
+/// `BRIDGE_READY_INDICATOR` (`figures.ts:44`).
+pub const BRIDGE_READY_INDICATOR: &str = "\u{00b7}\u{2714}\u{fe0e}\u{00b7}";
+
+/// `BRIDGE_FAILED_INDICATOR` (`figures.ts:45`).
+pub const BRIDGE_FAILED_INDICATOR: &str = "\u{00d7}";
+
+/// `TOOL_DISPLAY_EXPIRY_MS` (`bridgeStatusUtil.ts:18`).
+pub const TOOL_DISPLAY_EXPIRY_MS: i64 = 30_000;
+
+/// `SHIMMER_INTERVAL_MS` (`bridgeStatusUtil.ts:21`) — also the connecting
+/// spinner interval (`bridgeUI.ts:176`).
+pub const SHIMMER_INTERVAL_MS: u64 = 150;
+
+/// The `chalk.dim(' · ')` separator used between status fragments.
+const DOT_SEP: &str = " \u{00b7} ";
+
+/// `claude.ai` bases (`src/constants/product.ts:4-6`).
+pub const CLAUDE_AI_BASE_URL: &str = "https://claude.ai";
+pub const CLAUDE_AI_STAGING_BASE_URL: &str = "https://claude-ai.staging.ant.dev";
+pub const CLAUDE_AI_LOCAL_BASE_URL: &str = "http://localhost:4000";
+
+/// `FAILED_FOOTER_TEXT` (`bridgeStatusUtil.ts:154`).
+pub const FAILED_FOOTER_TEXT: &str = "Something went wrong, please try again";
+
+// ---------------------------------------------------------------------------
+// Types (local copies; see the module docs for the wiring plan)
+// ---------------------------------------------------------------------------
+
+/// `StatusState` (`bridgeStatusUtil.ts:10-15`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusState {
+    Idle,
+    Attached,
+    Titled,
+    Reconnecting,
+    Failed,
+}
+
+/// `SpawnMode` (`types.ts`). Wire/CLI spellings are the TS string values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnMode {
+    SingleSession,
+    Worktree,
+    SameDir,
+}
+
+impl SpawnMode {
+    /// The exact string legacy interpolates (`${config.spawnMode}`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SpawnMode::SingleSession => "single-session",
+            SpawnMode::Worktree => "worktree",
+            SpawnMode::SameDir => "same-dir",
+        }
+    }
+}
+
+impl std::fmt::Display for SpawnMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `SessionActivityType` (`types.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionActivityType {
+    ToolStart,
+    Text,
+    Result,
+    Error,
+}
+
+/// `SessionActivity` (`types.ts:SessionActivity`). Field names mirror the Rust
+/// `bridge_main` copy (`kind`, `summary`, `timestamp`) so wiring stays a field
+/// copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionActivity {
+    pub kind: SessionActivityType,
+    /// e.g. `"Editing src/foo.ts"`, `"Reading package.json"`.
+    pub summary: String,
+    pub timestamp: i64,
+}
+
+/// The fields of `BridgeConfig` (`types.ts`) that `printBanner` reads
+/// (`bridgeUI.ts:295-320`). Deliberately minimal: other modules own the rest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BridgeConfig {
+    pub session_ingress_url: String,
+    pub spawn_mode: SpawnMode,
+    pub max_sessions: f64,
+    pub sandbox: bool,
+}
+
+/// Per-session display info (`bridgeUI.ts:81-84`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionDisplayInfo {
+    pub title: Option<String>,
+    pub url: String,
+    pub activity: Option<SessionActivity>,
+}
+
+// ---------------------------------------------------------------------------
+// URL builders (`bridgeStatusUtil.ts:39-58`, `product.ts:39-76`,
+// `sessionIdCompat.ts:toCompatSessionId`)
+// ---------------------------------------------------------------------------
+
+/// `isRemoteSessionLocal` (`product.ts:27-32`).
+pub fn is_remote_session_local(session_id: Option<&str>, ingress_url: Option<&str>) -> bool {
+    session_id.map(|s| s.contains("_local_")).unwrap_or(false)
+        || ingress_url
+            .map(|s| s.contains("localhost"))
+            .unwrap_or(false)
+}
+
+/// `isRemoteSessionStaging` (`product.ts:17-22`).
+pub fn is_remote_session_staging(session_id: Option<&str>, ingress_url: Option<&str>) -> bool {
+    session_id.map(|s| s.contains("_staging_")).unwrap_or(false)
+        || ingress_url.map(|s| s.contains("staging")).unwrap_or(false)
+}
+
+/// `getClaudeAiBaseUrl` (`product.ts:39-50`). Order matters: local wins over
+/// staging.
+pub fn get_claude_ai_base_url(session_id: Option<&str>, ingress_url: Option<&str>) -> String {
+    if is_remote_session_local(session_id, ingress_url) {
+        return CLAUDE_AI_LOCAL_BASE_URL.to_string();
+    }
+    if is_remote_session_staging(session_id, ingress_url) {
+        return CLAUDE_AI_STAGING_BASE_URL.to_string();
+    }
+    CLAUDE_AI_BASE_URL.to_string()
+}
+
+/// `toCompatSessionId` (`sessionIdCompat.ts:31-35`). The GrowthBook shim
+/// gate (`tengu_bridge_repl_v2_cse_shim_enabled`) defaults to *active*, and
+/// when the gate is unregistered it stays active too; no Rust caller can
+/// observe the gate going off in this build, so the shim always retags.
+pub fn to_compat_session_id(id: &str) -> String {
+    if !id.starts_with("cse_") {
+        return id.to_string();
+    }
+    format!("session_{}", &id["cse_".len()..])
+}
+
+/// `getRemoteSessionUrl` (`product.ts:65-76`).
+pub fn get_remote_session_url(session_id: &str, ingress_url: Option<&str>) -> String {
+    let compat_id = to_compat_session_id(session_id);
+    let base = get_claude_ai_base_url(Some(&compat_id), ingress_url);
+    format!("{base}/code/{compat_id}")
+}
+
+/// `buildBridgeConnectUrl` (`bridgeStatusUtil.ts:39-45`).
+pub fn build_bridge_connect_url(environment_id: &str, ingress_url: Option<&str>) -> String {
+    let base = get_claude_ai_base_url(None, ingress_url);
+    format!("{base}/code?bridge={environment_id}")
+}
+
+/// `buildBridgeSessionUrl` (`bridgeStatusUtil.ts:52-58`).
+pub fn build_bridge_session_url(
+    session_id: &str,
+    environment_id: &str,
+    ingress_url: Option<&str>,
+) -> String {
+    format!(
+        "{}?bridge={environment_id}",
+        get_remote_session_url(session_id, ingress_url)
+    )
+}
+
+/// `wrapWithOsc8Link` (`bridgeStatusUtil.ts:161-163`).
+pub fn wrap_with_osc8_link(text: &str, url: &str) -> String {
+    format!("\x1b]8;;{url}\x07{text}\x1b]8;;\x07")
+}
+
+/// `buildIdleFooterText` (`bridgeStatusUtil.ts:144-146`).
+pub fn build_idle_footer_text(url: &str) -> String {
+    format!("Code everywhere with the Claude app or {url}")
+}
+
+/// `buildActiveFooterText` (`bridgeStatusUtil.ts:149-151`).
+pub fn build_active_footer_text(url: &str) -> String {
+    format!("Continue coding in the Claude app or {url}")
+}
+
+// ---------------------------------------------------------------------------
+// JavaScript number / duration / width helpers
+// ---------------------------------------------------------------------------
+
+/// `Number.prototype.toString` shape for the values legacy interpolates
+/// (`js_number` in `rust/bridge_main.rs:673`, same contract).
+pub fn js_number(value: f64) -> String {
+    if value.is_finite() && value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0 {
+        format!("{}", value as i64)
+    } else {
+        format!("{value}")
+    }
+}
+
+/// `formatDuration` (`src/utils/format.ts:34-105`) with legacy's default
+/// options (`hideTrailingZeros` / `mostSignificantOnly` unset).
+pub fn format_duration(ms: f64) -> String {
+    if ms < 60_000.0 {
+        if ms == 0.0 {
+            return "0s".to_string();
+        }
+        if ms < 1.0 {
+            // `(ms / 1000).toFixed(1)`
+            return format!("{:.1}s", ms / 1000.0);
+        }
+        return format!("{}s", (ms / 1000.0).floor() as i64);
+    }
+
+    let mut days = (ms / 86_400_000.0).floor() as i64;
+    let mut hours = ((ms % 86_400_000.0) / 3_600_000.0).floor() as i64;
+    let mut minutes = ((ms % 3_600_000.0) / 60_000.0).floor() as i64;
+    let mut seconds = ((ms % 60_000.0) / 1000.0).round() as i64;
+
+    // Rounding carry-over (`format.ts:57-69`).
+    if seconds == 60 {
+        seconds = 0;
+        minutes += 1;
+    }
+    if minutes == 60 {
+        minutes = 0;
+        hours += 1;
+    }
+    if hours == 24 {
+        hours = 0;
+        days += 1;
+    }
+
+    if days > 0 {
+        format!("{days}d {hours}h {minutes}m")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m {seconds}s")
+    } else if minutes > 0 {
+        format!("{minutes}m {seconds}s")
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// Remove ANSI CSI and OSC sequences, mirroring `strip-ansi` for the shapes
+/// this module produces (SGR colors and OSC 8 hyperlinks). Used by
+/// [`string_width`] / [`count_visual_lines`] (`bridgeUI.ts:96-113`).
+pub fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                // CSI: consume through the first final byte 0x40..=0x7E.
+                while let Some(n) = chars.next() {
+                    if ('@'..='~').contains(&n) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                // OSC: consume through BEL or ST (`ESC \`).
+                while let Some(n) = chars.next() {
+                    if n == '\x07' {
+                        break;
+                    }
+                    if n == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Zero-width codepoints: controls, combining marks, variation selectors,
+/// joiners, BOM. Matches the families `stringWidth.ts:isZeroWidth` handles.
+fn is_zero_width(cp: u32) -> bool {
+    if cp <= 0x1f || (0x7f..=0x9f).contains(&cp) {
+        return true;
+    }
+    matches!(cp,
+        0x00ad
+        | 0x200b..=0x200d
+        | 0x2060..=0x2064
+        | 0xfeff
+        | 0xfe00..=0xfe0f
+        | 0xe0100..=0xe01ef
+        | 0x0300..=0x036f
+        | 0x1ab0..=0x1aff
+        | 0x1dc0..=0x1dff
+        | 0x20d0..=0x20ff
+        | 0xfe20..=0xfe2f
+        | 0x0900..=0x0d4f
+        | 0x0e31
+        | 0x0e34..=0x0e3a
+        | 0x0e47..=0x0e4e
+        | 0x0eb1
+        | 0x0eb4..=0x0ebc
+        | 0x0ec8..=0x0ecd
+        | 0x0600..=0x0605
+        | 0x06dd
+        | 0x070f
+        | 0x08e2
+        | 0xd800..=0xdfff
+        | 0xe0000..=0xe007f
+    )
+}
+
+/// East Asian Wide / Fullwidth ranges (the subset that appears in titles and
+/// paths). `eastAsianWidth(..., { ambiguousAsWide: false })` treats ambiguous
+/// characters as narrow, so `·`, `×`, `—`, `…` are *not* in this table.
+fn is_wide(cp: u32) -> bool {
+    matches!(cp,
+        0x1100..=0x115f
+        | 0x2e80..=0x303e
+        | 0x3041..=0x33ff
+        | 0x3400..=0x4dbf
+        | 0x4e00..=0x9fff
+        | 0xa000..=0xa4cf
+        | 0xa960..=0xa97f
+        | 0xac00..=0xd7a3
+        | 0xf900..=0xfaff
+        | 0xfe30..=0xfe4f
+        | 0xff00..=0xff60
+        | 0xffe0..=0xffe6
+        | 0x1f300..=0x1faff
+        | 0x20000..=0x3fffd
+    )
+}
+
+/// Emoji-presentation bases that `stringWidth.ts` measures as two columns
+/// (`getEmojiWidth`). `U+2714` (`✔`, used in the ready indicator) lives in the
+/// 0x2600 block and is matched by `emoji-regex`.
+fn is_emoji(cp: u32) -> bool {
+    matches!(cp, 0x2600..=0x27bf | 0x1f1e6..=0x1f1ff)
+}
+
+fn char_width(c: char) -> usize {
+    let cp = c as u32;
+    if is_zero_width(cp) {
+        0
+    } else if is_wide(cp) || is_emoji(cp) {
+        2
+    } else {
+        1
+    }
+}
+
+/// Terminal display width, ported from `src/ink/stringWidth.ts`.
+///
+/// The pure-ASCII fast path is exact (`code > 0x1f` counts one column, ESC is
+/// excluded). For non-ASCII input ANSI is stripped and codepoints are summed
+/// with [`char_width`]. This is a per-codepoint approximation of the grapheme
+/// walk legacy performs through `Bun.stringWidth`: single emoji and CJK match,
+/// while ZWJ sequences (e.g. 👩‍💻) may over-count. The only strings this module
+/// measures are status text, titles, and tool summaries.
+pub fn string_width(input: &str) -> usize {
+    if input.is_empty() {
+        return 0;
+    }
+    let pure_ascii = input.chars().all(|c| (c as u32) < 127 && c != '\x1b');
+    if pure_ascii {
+        return input.chars().filter(|c| (*c as u32) > 0x1f).count();
+    }
+
+    let stripped = strip_ansi(input);
+    if stripped.is_empty() {
+        return 0;
+    }
+    stripped.chars().map(char_width).sum()
+}
+
+/// Split into grapheme-ish clusters: a base character plus any following
+/// zero-width / extending codepoints. Enough for width-accurate truncation of
+/// paths, titles, and CJK text.
+fn grapheme_slices(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        let cp = ch as u32;
+        let extends = is_zero_width(cp)
+            || (0x1f3fb..=0x1f3ff).contains(&cp) // emoji skin-tone modifiers
+            || cp == 0x200d;
+        match start {
+            None => start = Some(idx),
+            Some(_) if extends => {}
+            Some(_) => {
+                out.push(&text[start.unwrap()..idx]);
+                start = Some(idx);
+            }
+        }
+    }
+    if let Some(start) = start {
+        out.push(&text[start..]);
+    }
+    out
+}
+
+/// `truncateToWidth` (`src/utils/truncate.ts:70-83`) / `truncatePrompt`
+/// (`bridgeStatusUtil.ts:31`). Appends `…` when the text is cut.
+pub fn truncate_to_width(text: &str, max_width: usize) -> String {
+    if string_width(text) <= max_width {
+        return text.to_string();
+    }
+    if max_width <= 1 {
+        return "\u{2026}".to_string();
+    }
+    let mut width = 0;
+    let mut result = String::new();
+    for segment in grapheme_slices(text) {
+        let seg_width = string_width(segment);
+        if width + seg_width > max_width - 1 {
+            break;
+        }
+        result.push_str(segment);
+        width += seg_width;
+    }
+    result.push('\u{2026}');
+    result
+}
+
+/// `truncatePrompt` alias (`bridgeStatusUtil.ts:31`).
+pub fn truncate_prompt(text: &str, max_width: usize) -> String {
+    truncate_to_width(text, max_width)
+}
+
+/// `countVisualLines` (`bridgeUI.ts:95-115`).
+pub fn count_visual_lines(text: &str, columns: usize) -> i64 {
+    let cols = if columns == 0 { 80 } else { columns };
+    let mut count: i64 = 0;
+    for logical in text.split('\n') {
+        if logical.is_empty() {
+            // Empty segment between consecutive \n — counts as 1 row.
+            count += 1;
+            continue;
+        }
+        let width = string_width(logical);
+        count += std::cmp::max(1, (width as f64 / cols as f64).ceil() as i64);
+    }
+    if text.ends_with('\n') {
+        count -= 1;
+    }
+    count
+}
+
+/// `timestamp()` (`bridgeStatusUtil.ts:23-29`), local time `HH:MM:SS`.
+pub fn timestamp() -> String {
+    Local::now().format("%H:%M:%S").to_string()
+}
+
+// ---------------------------------------------------------------------------
+// chalk subset
+// ---------------------------------------------------------------------------
+
+/// Whether SGR escapes are emitted. `Plain` matches chalk's level 0 (the state
+/// in a non-TTY or under `NO_COLOR`); `Ansi` matches level ≥ 1 for the basic
+/// colors used here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMode {
+    Plain,
+    Ansi,
+}
+
+impl ColorMode {
+    /// `supports-color`'s decision order for the flags this module honours.
+    pub fn detect() -> ColorMode {
+        if let Some(v) = std::env::var_os("FORCE_COLOR") {
+            let s = v.to_string_lossy();
+            if s == "0" || s.eq_ignore_ascii_case("false") {
+                return ColorMode::Plain;
+            }
+            return ColorMode::Ansi;
+        }
+        if std::env::var_os("NO_COLOR").is_some() {
+            return ColorMode::Plain;
+        }
+        if std::env::var_os("TERM")
+            .map(|t| t.to_string_lossy() == "dumb")
+            .unwrap_or(false)
+        {
+            return ColorMode::Plain;
+        }
+        if std::env::var_os("CI")
+            .map(|v| !v.to_string_lossy().eq_ignore_ascii_case("false"))
+            .unwrap_or(false)
+        {
+            return ColorMode::Ansi;
+        }
+        if std::io::stdout().is_terminal() {
+            ColorMode::Ansi
+        } else {
+            ColorMode::Plain
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StyleOp {
+    Dim,
+    Italic,
+    Green,
+    Cyan,
+    Yellow,
+    Red,
+    White,
+}
+
+impl StyleOp {
+    fn open(self) -> &'static str {
+        match self {
+            StyleOp::Dim => "\x1b[2m",
+            StyleOp::Italic => "\x1b[3m",
+            StyleOp::Green => "\x1b[32m",
+            StyleOp::Cyan => "\x1b[36m",
+            StyleOp::Yellow => "\x1b[33m",
+            StyleOp::Red => "\x1b[31m",
+            StyleOp::White => "\x1b[37m",
+        }
+    }
+
+    fn close(self) -> &'static str {
+        match self {
+            StyleOp::Dim => "\x1b[22m",
+            StyleOp::Italic => "\x1b[23m",
+            // ansi-styles uses 39 as the closer for every basic color.
+            StyleOp::Green | StyleOp::Cyan | StyleOp::Yellow | StyleOp::Red | StyleOp::White => {
+                "\x1b[39m"
+            }
+        }
+    }
+}
+
+/// A chainable chalk-style builder. `style.dim().italic().paint(text)` is
+/// `chalk.dim.italic(text)`.
+#[derive(Debug, Clone)]
+pub struct Style {
+    mode: ColorMode,
+    ops: Vec<StyleOp>,
+}
+
+impl Style {
+    pub fn new(mode: ColorMode) -> Self {
+        Self {
+            mode,
+            ops: Vec::new(),
+        }
+    }
+
+    fn with(&self, op: StyleOp) -> Self {
+        let mut next = self.clone();
+        next.ops.push(op);
+        next
+    }
+
+    pub fn dim(&self) -> Self {
+        self.with(StyleOp::Dim)
+    }
+    pub fn italic(&self) -> Self {
+        self.with(StyleOp::Italic)
+    }
+    pub fn green(&self) -> Self {
+        self.with(StyleOp::Green)
+    }
+    pub fn cyan(&self) -> Self {
+        self.with(StyleOp::Cyan)
+    }
+    pub fn yellow(&self) -> Self {
+        self.with(StyleOp::Yellow)
+    }
+    pub fn red(&self) -> Self {
+        self.with(StyleOp::Red)
+    }
+    pub fn white(&self) -> Self {
+        self.with(StyleOp::White)
+    }
+
+    /// Apply the chain to `text`, reproducing chalk's `applyStyle`:
+    /// inner closers are replaced by openers when the payload already contains
+    /// ESC, and multi-line payloads are closed/re-opened around each newline.
+    pub fn paint(&self, text: &str) -> String {
+        if self.mode == ColorMode::Plain || self.ops.is_empty() {
+            return text.to_string();
+        }
+        if text.is_empty() {
+            return String::new();
+        }
+
+        let open_all: String = self.ops.iter().map(|op| op.open()).collect();
+        let close_all: String = self.ops.iter().rev().map(|op| op.close()).collect();
+
+        let mut body = text.to_string();
+        if body.contains('\x1b') {
+            // Walk innermost → outermost, like chalk's styler parent chain.
+            for op in self.ops.iter().rev() {
+                body = body.replace(op.close(), op.open());
+            }
+        }
+
+        if body.contains('\n') {
+            return beg_lines(&body, &open_all, &close_all);
+        }
+        format!("{open_all}{body}{close_all}")
+    }
+}
+
+/// Chalk's `stringEncaseCRLFWithFirstIndex`: each logical line is individually
+/// wrapped, and `\r\n` is kept together (the `\r` belongs to the break).
+fn beg_lines(body: &str, open_all: &str, close_all: &str) -> String {
+    let bytes = body.as_bytes();
+    let mut out = String::with_capacity(body.len() + 8);
+    let mut line_start = 0usize;
+    let mut first = true;
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'\n' {
+            let crlf = idx > line_start && bytes[idx - 1] == b'\r';
+            let line_end = if crlf { idx - 1 } else { idx };
+            out.push_str(open_all);
+            out.push_str(&body[line_start..line_end]);
+            out.push_str(close_all);
+            if crlf {
+                out.push_str("\r\n");
+            } else {
+                out.push('\n');
+            }
+            line_start = idx + 1;
+            first = false;
+        }
+        idx += 1;
+    }
+    if first {
+        return body.to_string();
+    }
+    out.push_str(open_all);
+    out.push_str(&body[line_start..]);
+    out.push_str(close_all);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// QR seam
+// ---------------------------------------------------------------------------
+
+/// Async `qrcode.toString(url)` seam (`bridgeUI.ts:37-40`). Implementations
+/// return the non-empty lines in order.
+pub trait QrGenerator: Send + Sync {
+    fn generate(&self, url: &str) -> Result<Vec<String>, String>;
+}
+
+/// Default: no encoder available, so no lines. This is the same visible output
+/// as legacy when generation fails (the failure path also skips rendering).
+pub struct NoQrGenerator;
+
+impl QrGenerator for NoQrGenerator {
+    fn generate(&self, _url: &str) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+}
+
+/// Test/diagnostic generator returning fixed lines.
+pub struct StaticQr {
+    pub lines: Vec<String>,
+}
+
+impl QrGenerator for StaticQr {
+    fn generate(&self, _url: &str) -> Result<Vec<String>, String> {
+        Ok(self.lines.clone())
+    }
+}
+
+/// Generator that always fails, to exercise the legacy `catch` path.
+pub struct FailingQr {
+    pub error: String,
+}
+
+impl QrGenerator for FailingQr {
+    fn generate(&self, _url: &str) -> Result<Vec<String>, String> {
+        Err(self.error.clone())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Logger state and options
+// ---------------------------------------------------------------------------
+
+/// Constructor options. Legacy is `{ verbose, write? }` (`bridgeUI.ts:42-46`);
+/// the remaining fields are seams that replace process globals
+/// (`process.stdout.columns`, `Date.now`, `process.env.USER_TYPE`,
+/// `MACRO.VERSION`) and the async QR/timer machinery.
+pub struct BridgeUiOptions {
+    pub verbose: bool,
+    /// Sink for every `write(...)` call. Defaults to stdout.
+    pub write: Arc<dyn Fn(&str) + Send + Sync>,
+    /// Sink for `logForDebugging`. Defaults to a no-op.
+    pub debug: Arc<dyn Fn(&str) + Send + Sync>,
+    pub color_mode: ColorMode,
+    /// Replaces `process.stdout.columns || 80`.
+    pub columns: usize,
+    /// Replaces `process.env.USER_TYPE` (the `[ANT-ONLY]` log line gate).
+    pub user_type: Option<String>,
+    /// Replaces `MACRO.VERSION`.
+    pub version: String,
+    /// Replaces `Date.now()` (tool-activity expiry).
+    pub now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    /// Replaces `new Date()` local `HH:MM:SS` in the log lines.
+    pub timestamp: Arc<dyn Fn() -> String + Send + Sync>,
+    pub qr_generator: Arc<dyn QrGenerator>,
+}
+
+fn default_write(text: &str) {
+    use std::io::Write;
+    let mut stdout = std::io::stdout();
+    if let Err(err) = stdout.write_all(text.as_bytes()) {
+        // Report rather than silently drop the UI output.
+        eprintln!("[bridge:ui] stdout write failed: {err}");
+    }
+}
+
+fn default_now_ms() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => duration.as_millis() as i64,
+        Err(err) => {
+            // Pre-epoch clock: keep the logger usable but make it observable.
+            eprintln!("[bridge:ui] system clock before UNIX_EPOCH: {err}");
+            0
+        }
+    }
+}
+
+impl Default for BridgeUiOptions {
+    fn default() -> Self {
+        Self {
+            verbose: false,
+            write: Arc::new(default_write),
+            debug: Arc::new(|_| {}),
+            color_mode: ColorMode::detect(),
+            columns: 80,
+            user_type: std::env::var("USER_TYPE").ok(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            now_ms: Arc::new(default_now_ms),
+            timestamp: Arc::new(timestamp),
+            qr_generator: Arc::new(NoQrGenerator),
+        }
+    }
+}
+
+impl BridgeUiOptions {
+    pub fn new(verbose: bool) -> Self {
+        Self {
+            verbose,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug)]
+struct State {
+    status_line_count: i64,
+    current_state: StatusState,
+    current_state_text: String,
+    repo_name: String,
+    branch: String,
+    debug_log_path: String,
+    connect_url: String,
+    cached_ingress_url: String,
+    cached_environment_id: String,
+    active_session_url: Option<String>,
+    qr_lines: Vec<String>,
+    qr_visible: bool,
+    last_tool_summary: Option<String>,
+    last_tool_time: i64,
+    session_active: usize,
+    session_max: f64,
+    spawn_mode_display: Option<SpawnMode>,
+    spawn_mode: SpawnMode,
+    /// Insertion-ordered; JS `Map` semantics (updating an existing key keeps its
+    /// position).
+    session_display_info: Vec<(String, SessionDisplayInfo)>,
+    connecting_timer_active: bool,
+    connecting_tick: usize,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            status_line_count: 0,
+            current_state: StatusState::Idle,
+            // `bridgeUI.ts:54`
+            current_state_text: "Ready".to_string(),
+            repo_name: String::new(),
+            branch: String::new(),
+            debug_log_path: String::new(),
+            connect_url: String::new(),
+            cached_ingress_url: String::new(),
+            cached_environment_id: String::new(),
+            active_session_url: None,
+            qr_lines: Vec::new(),
+            qr_visible: false,
+            last_tool_summary: None,
+            last_tool_time: 0,
+            session_active: 0,
+            // `bridgeUI.ts:75`
+            session_max: 1.0,
+            spawn_mode_display: None,
+            spawn_mode: SpawnMode::SingleSession,
+            session_display_info: Vec::new(),
+            connecting_timer_active: false,
+            connecting_tick: 0,
+        }
+    }
+}
+
+/// Terminal status/UI logger — the Rust equivalent of the object returned by
+/// `createBridgeLogger` (`bridgeUI.ts:42-530`).
+///
+/// Methods take `&self` and guard their state with a `Mutex`, matching the
+/// `bridge_main::BridgeLogger` trait shape (`&self + Send + Sync`) so wiring is
+/// a delegation impl. Callbacks (`write`, `debug`, `qr_generator`) must not
+/// re-enter this logger.
+pub struct BridgeUiLogger {
+    verbose: bool,
+    write: Arc<dyn Fn(&str) + Send + Sync>,
+    debug: Arc<dyn Fn(&str) + Send + Sync>,
+    style: Style,
+    columns: usize,
+    user_type: Option<String>,
+    version: String,
+    now_ms: Arc<dyn Fn() -> i64 + Send + Sync>,
+    timestamp: Arc<dyn Fn() -> String + Send + Sync>,
+    qr_generator: Arc<dyn QrGenerator>,
+    state: Mutex<State>,
+}
+
+/// `createBridgeLogger` (`bridgeUI.ts:42`).
+pub fn create_bridge_logger(options: BridgeUiOptions) -> BridgeUiLogger {
+    BridgeUiLogger::new(options)
+}
+
+impl BridgeUiLogger {
+    pub fn new(options: BridgeUiOptions) -> Self {
+        Self {
+            verbose: options.verbose,
+            write: options.write,
+            debug: options.debug,
+            style: Style::new(options.color_mode),
+            columns: options.columns,
+            user_type: options.user_type,
+            version: options.version,
+            now_ms: options.now_ms,
+            timestamp: options.timestamp,
+            qr_generator: options.qr_generator,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .expect("bridge_ui: state mutex poisoned by a panicking callback")
+    }
+
+    // -- internal helpers (`bridgeUI.ts:90-292`) ---------------------------
+
+    /// `countVisualLines` with the configured terminal width.
+    fn count_visual_lines(&self, text: &str) -> i64 {
+        count_visual_lines(text, self.columns)
+    }
+
+    /// `writeStatus` (`bridgeUI.ts:118-121`).
+    fn write_status(&self, state: &mut State, text: &str) {
+        (self.write)(text);
+        state.status_line_count += self.count_visual_lines(text);
+    }
+
+    /// `clearStatusLines` (`bridgeUI.ts:124-131`).
+    fn clear_status_lines(&self, state: &mut State) {
+        if state.status_line_count <= 0 {
+            return;
+        }
+        (self.debug)(&format!(
+            "[bridge:ui] clearStatusLines count={}",
+            state.status_line_count
+        ));
+        (self.write)(&format!("\x1b[{}A", state.status_line_count));
+        (self.write)("\x1b[J");
+        state.status_line_count = 0;
+    }
+
+    /// `printLog` (`bridgeUI.ts:134-137`).
+    fn print_log(&self, state: &mut State, line: &str) {
+        self.clear_status_lines(state);
+        (self.write)(line);
+    }
+
+    /// `regenerateQr` (`bridgeUI.ts:140-149`). No render here; see the module
+    /// docs for why the async `.then(renderStatusLine)` is folded into the
+    /// explicit renders.
+    fn regenerate_qr(&self, state: &mut State, url: &str) {
+        match self.qr_generator.generate(url) {
+            Ok(lines) => state.qr_lines = lines,
+            Err(err) => (self.debug)(&format!("QR code generation failed: {err}")),
+        }
+    }
+
+    /// `renderConnectingLine` (`bridgeUI.ts:152-167`).
+    fn render_connecting_line(&self, state: &mut State) {
+        self.clear_status_lines(state);
+
+        let frame = BRIDGE_SPINNER_FRAMES[state.connecting_tick % BRIDGE_SPINNER_FRAMES.len()];
+        let mut suffix = String::new();
+        if !state.repo_name.is_empty() {
+            suffix.push_str(&self.style.dim().paint(DOT_SEP));
+            suffix.push_str(&self.style.dim().paint(&state.repo_name));
+        }
+        if !state.branch.is_empty() {
+            suffix.push_str(&self.style.dim().paint(DOT_SEP));
+            suffix.push_str(&self.style.dim().paint(&state.branch));
+        }
+        let line = format!(
+            "{} {}{suffix}\n",
+            self.style.yellow().paint(frame),
+            self.style.yellow().paint("Connecting")
+        );
+        self.write_status(state, &line);
+    }
+
+    /// `renderStatusLine` (`bridgeUI.ts:188-292`).
+    fn render_status_line(&self, state: &mut State) {
+        if matches!(
+            state.current_state,
+            StatusState::Reconnecting | StatusState::Failed
+        ) {
+            // Handled by updateReconnectingStatus / updateFailedStatus. Return
+            // before clearing so toggleQr / setSpawnModeDisplay don't blank
+            // these states.
+            return;
+        }
+
+        self.clear_status_lines(state);
+
+        let is_idle = state.current_state == StatusState::Idle;
+
+        if state.qr_visible {
+            let qr_lines = state.qr_lines.clone();
+            for line in &qr_lines {
+                let rendered = format!("{}\n", self.style.dim().paint(line));
+                self.write_status(state, &rendered);
+            }
+        }
+
+        let indicator = BRIDGE_READY_INDICATOR;
+        let state_text = if is_idle {
+            self.style.green().paint(&state.current_state_text)
+        } else {
+            self.style.cyan().paint(&state.current_state_text)
+        };
+        let indicator_text = if is_idle {
+            self.style.green().paint(indicator)
+        } else {
+            self.style.cyan().paint(indicator)
+        };
+
+        let mut suffix = String::new();
+        if !state.repo_name.is_empty() {
+            suffix.push_str(&self.style.dim().paint(DOT_SEP));
+            suffix.push_str(&self.style.dim().paint(&state.repo_name));
+        }
+        // In worktree mode each session gets its own branch, so showing the
+        // bridge's branch would be misleading (`bridgeUI.ts:218-222`).
+        if !state.branch.is_empty() && state.spawn_mode != SpawnMode::Worktree {
+            suffix.push_str(&self.style.dim().paint(DOT_SEP));
+            suffix.push_str(&self.style.dim().paint(&state.branch));
+        }
+
+        if self.user_type.as_deref() == Some("ant") && !state.debug_log_path.is_empty() {
+            let line = format!(
+                "{} {}\n",
+                self.style.yellow().paint("[ANT-ONLY] Logs:"),
+                self.style.dim().paint(&state.debug_log_path)
+            );
+            self.write_status(state, &line);
+        }
+
+        let line = format!("{indicator_text} {state_text}{suffix}\n");
+        self.write_status(state, &line);
+
+        // Session count and per-session list (multi-session mode only).
+        if state.session_max > 1.0 {
+            let mode_hint = if state.spawn_mode == SpawnMode::Worktree {
+                "New sessions will be created in an isolated worktree"
+            } else {
+                "New sessions will be created in the current directory"
+            };
+            let capacity = format!(
+                "Capacity: {}/{} \u{00b7} {mode_hint}",
+                state.session_active,
+                js_number(state.session_max)
+            );
+            let line = format!("    {}\n", self.style.dim().paint(&capacity));
+            self.write_status(state, &line);
+
+            let sessions = state.session_display_info.clone();
+            for (_, info) in &sessions {
+                let title_text = match &info.title {
+                    Some(title) => truncate_prompt(title, 35),
+                    None => self.style.dim().paint("Attached"),
+                };
+                let title_linked = wrap_with_osc8_link(&title_text, &info.url);
+                let show_act = match &info.activity {
+                    Some(act) => !matches!(
+                        act.kind,
+                        SessionActivityType::Result | SessionActivityType::Error
+                    ),
+                    None => false,
+                };
+                let act_text = if show_act {
+                    let summary = truncate_prompt(&info.activity.as_ref().unwrap().summary, 40);
+                    self.style.dim().paint(&format!(" {summary}"))
+                } else {
+                    String::new()
+                };
+                let line = format!("    {title_linked}{act_text}\n");
+                self.write_status(state, &line);
+            }
+        }
+
+        // Mode line for spawn modes with a single slot (or true single-session
+        // mode) (`bridgeUI.ts:256-264`).
+        if state.session_max == 1.0 {
+            let mode_text = match state.spawn_mode {
+                SpawnMode::SingleSession => {
+                    "Single session \u{00b7} exits when complete".to_string()
+                }
+                SpawnMode::Worktree => format!(
+                    "Capacity: {}/1 \u{00b7} New sessions will be created in an isolated worktree",
+                    state.session_active
+                ),
+                SpawnMode::SameDir => format!(
+                    "Capacity: {}/1 \u{00b7} New sessions will be created in the current directory",
+                    state.session_active
+                ),
+            };
+            let line = format!("    {}\n", self.style.dim().paint(&mode_text));
+            self.write_status(state, &line);
+        }
+
+        // Tool activity line for single-session mode (`bridgeUI.ts:266-274`).
+        if state.session_max == 1.0 && !is_idle {
+            if let Some(summary) = &state.last_tool_summary {
+                let now = (self.now_ms)();
+                if now - state.last_tool_time < TOOL_DISPLAY_EXPIRY_MS {
+                    let line = format!(
+                        "  {}\n",
+                        self.style.dim().paint(&truncate_prompt(summary, 60))
+                    );
+                    self.write_status(state, &line);
+                }
+            }
+        }
+
+        let url = state
+            .active_session_url
+            .clone()
+            .unwrap_or_else(|| state.connect_url.clone());
+        if !url.is_empty() {
+            self.write_status(state, "\n");
+            let footer_text = if is_idle {
+                build_idle_footer_text(&url)
+            } else {
+                build_active_footer_text(&url)
+            };
+            let qr_hint = if state.qr_visible {
+                self.style
+                    .dim()
+                    .italic()
+                    .paint("space to hide QR code")
+                    .to_string()
+            } else {
+                self.style
+                    .dim()
+                    .italic()
+                    .paint("space to show QR code")
+                    .to_string()
+            };
+            let toggle_hint = if state.spawn_mode_display.is_some() {
+                self.style
+                    .dim()
+                    .italic()
+                    .paint(" \u{00b7} w to toggle spawn mode")
+            } else {
+                String::new()
+            };
+            let line = format!("{}\n", self.style.dim().paint(&footer_text));
+            self.write_status(state, &line);
+            let line = format!("{qr_hint}{toggle_hint}\n");
+            self.write_status(state, &line);
+        }
+    }
+
+    /// `startConnecting` (`bridgeUI.ts:170-177`), minus the interval. The host
+    /// drives frames through [`Self::tick_connecting`].
+    pub fn start_connecting(&self) {
+        let mut state = self.lock();
+        self.stop_connecting_locked(&mut state);
+        self.render_connecting_line(&mut state);
+        state.connecting_timer_active = true;
+    }
+
+    /// One interval tick: increments the frame counter, then renders
+    /// (`bridgeUI.ts:173-176`).
+    pub fn tick_connecting(&self) {
+        let mut state = self.lock();
+        state.connecting_tick += 1;
+        self.render_connecting_line(&mut state);
+    }
+
+    /// `stopConnecting` (`bridgeUI.ts:180-185`).
+    pub fn stop_connecting(&self) {
+        let mut state = self.lock();
+        self.stop_connecting_locked(&mut state);
+    }
+
+    fn stop_connecting_locked(&self, state: &mut State) {
+        state.connecting_timer_active = false;
+    }
+
+    // -- public BridgeLogger surface ---------------------------------------
+
+    /// `printBanner` (`bridgeUI.ts:295-320`).
+    pub fn print_banner(&self, config: &BridgeConfig, environment_id: &str) {
+        let connect_url =
+            build_bridge_connect_url(environment_id, Some(&config.session_ingress_url));
+        {
+            let mut state = self.lock();
+            state.cached_ingress_url = config.session_ingress_url.clone();
+            state.cached_environment_id = environment_id.to_string();
+            state.connect_url = connect_url.clone();
+            self.regenerate_qr(&mut state, &connect_url);
+        }
+
+        if self.verbose {
+            (self.write)(&format!(
+                "{} v{}\n",
+                self.style.dim().paint("Remote Control"),
+                self.version
+            ));
+        }
+        if self.verbose {
+            if config.spawn_mode != SpawnMode::SingleSession {
+                (self.write)(&format!(
+                    "{}{}\n",
+                    self.style.dim().paint("Spawn mode: "),
+                    config.spawn_mode
+                ));
+                (self.write)(&format!(
+                    "{}{}\n",
+                    self.style.dim().paint("Max concurrent sessions: "),
+                    js_number(config.max_sessions)
+                ));
+            }
+            (self.write)(&format!(
+                "{}{environment_id}\n",
+                self.style.dim().paint("Environment ID: ")
+            ));
+        }
+        if config.sandbox {
+            (self.write)(&format!(
+                "{}{}\n",
+                self.style.dim().paint("Sandbox: "),
+                self.style.green().paint("Enabled")
+            ));
+        }
+        (self.write)("\n");
+
+        self.start_connecting();
+    }
+
+    /// `logSessionStart` (`bridgeUI.ts:322-330`).
+    pub fn log_session_start(&self, session_id: &str, prompt: &str) {
+        if !self.verbose {
+            return;
+        }
+        let short = truncate_prompt(prompt, 80);
+        let line = format!(
+            "{} Session started: {} ({})\n",
+            self.style.dim().paint(&format!("[{}]", (self.timestamp)())),
+            self.style.white().paint(&format!("\"{short}\"")),
+            self.style.dim().paint(session_id)
+        );
+        let mut state = self.lock();
+        self.print_log(&mut state, &line);
+    }
+
+    /// `logSessionComplete` (`bridgeUI.ts:332-337`).
+    pub fn log_session_complete(&self, session_id: &str, duration_ms: f64) {
+        let line = format!(
+            "{} Session {} ({}) {}\n",
+            self.style.dim().paint(&format!("[{}]", (self.timestamp)())),
+            self.style.green().paint("completed"),
+            format_duration(duration_ms),
+            self.style.dim().paint(session_id)
+        );
+        let mut state = self.lock();
+        self.print_log(&mut state, &line);
+    }
+
+    /// `logSessionFailed` (`bridgeUI.ts:339-344`).
+    pub fn log_session_failed(&self, session_id: &str, error: &str) {
+        let line = format!(
+            "{} Session {}: {error} {}\n",
+            self.style.dim().paint(&format!("[{}]", (self.timestamp)())),
+            self.style.red().paint("failed"),
+            self.style.dim().paint(session_id)
+        );
+        let mut state = self.lock();
+        self.print_log(&mut state, &line);
+    }
+
+    /// `logStatus` (`bridgeUI.ts:346-348`).
+    pub fn log_status(&self, message: &str) {
+        let line = format!(
+            "{} {message}\n",
+            self.style.dim().paint(&format!("[{}]", (self.timestamp)()))
+        );
+        let mut state = self.lock();
+        self.print_log(&mut state, &line);
+    }
+
+    /// `logVerbose` (`bridgeUI.ts:350-354`).
+    pub fn log_verbose(&self, message: &str) {
+        if !self.verbose {
+            return;
+        }
+        let line = format!(
+            "{}\n",
+            self.style
+                .dim()
+                .paint(&format!("[{}] {message}", (self.timestamp)()))
+        );
+        let mut state = self.lock();
+        self.print_log(&mut state, &line);
+    }
+
+    /// `logError` (`bridgeUI.ts:356-358`).
+    pub fn log_error(&self, message: &str) {
+        let line = format!(
+            "{}\n",
+            self.style
+                .red()
+                .paint(&format!("[{}] Error: {message}", (self.timestamp)()))
+        );
+        let mut state = self.lock();
+        self.print_log(&mut state, &line);
+    }
+
+    /// `logReconnected` (`bridgeUI.ts:360-365`).
+    pub fn log_reconnected(&self, disconnected_ms: f64) {
+        let line = format!(
+            "{} {} after {}\n",
+            self.style.dim().paint(&format!("[{}]", (self.timestamp)())),
+            self.style.green().paint("Reconnected"),
+            format_duration(disconnected_ms)
+        );
+        let mut state = self.lock();
+        self.print_log(&mut state, &line);
+    }
+
+    /// `setRepoInfo` (`bridgeUI.ts:367-370`).
+    pub fn set_repo_info(&self, repo: &str, branch_name: &str) {
+        let mut state = self.lock();
+        state.repo_name = repo.to_string();
+        state.branch = branch_name.to_string();
+    }
+
+    /// `setDebugLogPath` (`bridgeUI.ts:372-374`).
+    pub fn set_debug_log_path(&self, path: &str) {
+        let mut state = self.lock();
+        state.debug_log_path = path.to_string();
+    }
+
+    /// `updateIdleStatus` (`bridgeUI.ts:376-386`).
+    pub fn update_idle_status(&self) {
+        let mut state = self.lock();
+        self.stop_connecting_locked(&mut state);
+        state.current_state = StatusState::Idle;
+        state.current_state_text = "Ready".to_string();
+        state.last_tool_summary = None;
+        state.last_tool_time = 0;
+        state.active_session_url = None;
+        let connect_url = state.connect_url.clone();
+        self.regenerate_qr(&mut state, &connect_url);
+        self.render_status_line(&mut state);
+    }
+
+    /// `setAttached` (`bridgeUI.ts:388-405`).
+    pub fn set_attached(&self, session_id: &str) {
+        let mut state = self.lock();
+        self.stop_connecting_locked(&mut state);
+        state.current_state = StatusState::Attached;
+        state.current_state_text = "Connected".to_string();
+        state.last_tool_summary = None;
+        state.last_tool_time = 0;
+        // Multi-session keeps the footer/QR on the environment connect URL so
+        // users can spawn more sessions; per-session links live in the list.
+        if state.session_max <= 1.0 {
+            let url = build_bridge_session_url(
+                session_id,
+                &state.cached_environment_id,
+                Some(&state.cached_ingress_url),
+            );
+            state.active_session_url = Some(url.clone());
+            self.regenerate_qr(&mut state, &url);
+        }
+        self.render_status_line(&mut state);
+    }
+
+    /// `updateReconnectingStatus` (`bridgeUI.ts:407-425`).
+    pub fn update_reconnecting_status(&self, delay_str: &str, elapsed_str: &str) {
+        let mut state = self.lock();
+        self.stop_connecting_locked(&mut state);
+        self.clear_status_lines(&mut state);
+        state.current_state = StatusState::Reconnecting;
+
+        if state.qr_visible {
+            let qr_lines = state.qr_lines.clone();
+            for line in &qr_lines {
+                let rendered = format!("{}\n", self.style.dim().paint(line));
+                self.write_status(&mut state, &rendered);
+            }
+        }
+
+        let frame = BRIDGE_SPINNER_FRAMES[state.connecting_tick % BRIDGE_SPINNER_FRAMES.len()];
+        state.connecting_tick += 1;
+        let line = format!(
+            "{} {} {} {} {} {}\n",
+            self.style.yellow().paint(frame),
+            self.style.yellow().paint("Reconnecting"),
+            self.style.dim().paint("\u{00b7}"),
+            self.style.dim().paint(&format!("retrying in {delay_str}")),
+            self.style.dim().paint("\u{00b7}"),
+            self.style
+                .dim()
+                .paint(&format!("disconnected {elapsed_str}"))
+        );
+        self.write_status(&mut state, &line);
+    }
+
+    /// `updateFailedStatus` (`bridgeUI.ts:427-448`).
+    pub fn update_failed_status(&self, error: &str) {
+        let mut state = self.lock();
+        self.stop_connecting_locked(&mut state);
+        self.clear_status_lines(&mut state);
+        state.current_state = StatusState::Failed;
+
+        let mut suffix = String::new();
+        if !state.repo_name.is_empty() {
+            suffix.push_str(&self.style.dim().paint(DOT_SEP));
+            suffix.push_str(&self.style.dim().paint(&state.repo_name));
+        }
+        if !state.branch.is_empty() {
+            suffix.push_str(&self.style.dim().paint(DOT_SEP));
+            suffix.push_str(&self.style.dim().paint(&state.branch));
+        }
+
+        let line = format!(
+            "{} {}{suffix}\n",
+            self.style.red().paint(BRIDGE_FAILED_INDICATOR),
+            self.style.red().paint("Remote Control Failed")
+        );
+        self.write_status(&mut state, &line);
+        let line = format!("{}\n", self.style.dim().paint(FAILED_FOOTER_TEXT));
+        self.write_status(&mut state, &line);
+
+        if !error.is_empty() {
+            let line = format!("{}\n", self.style.red().paint(error));
+            self.write_status(&mut state, &line);
+        }
+    }
+
+    /// `updateSessionStatus` (`bridgeUI.ts:450-462`). `_session_id`, `_elapsed`
+    /// and `_trail` are unused in legacy too.
+    pub fn update_session_status(
+        &self,
+        _session_id: &str,
+        _elapsed: &str,
+        activity: &SessionActivity,
+        _trail: &[String],
+    ) {
+        let mut state = self.lock();
+        if activity.kind == SessionActivityType::ToolStart {
+            state.last_tool_summary = Some(activity.summary.clone());
+            state.last_tool_time = (self.now_ms)();
+        }
+        self.render_status_line(&mut state);
+    }
+
+    /// `clearStatus` (`bridgeUI.ts:464-467`).
+    pub fn clear_status(&self) {
+        let mut state = self.lock();
+        self.stop_connecting_locked(&mut state);
+        self.clear_status_lines(&mut state);
+    }
+
+    /// `toggleQr` (`bridgeUI.ts:469-472`).
+    pub fn toggle_qr(&self) {
+        let mut state = self.lock();
+        state.qr_visible = !state.qr_visible;
+        self.render_status_line(&mut state);
+    }
+
+    /// `updateSessionCount` (`bridgeUI.ts:474-482`). Deliberately does not
+    /// render; the status ticker picks the values up.
+    pub fn update_session_count(&self, active: usize, max: f64, mode: SpawnMode) {
+        let mut state = self.lock();
+        if state.session_active == active && state.session_max == max && state.spawn_mode == mode {
+            return;
+        }
+        state.session_active = active;
+        state.session_max = max;
+        state.spawn_mode = mode;
+    }
+
+    /// `setSpawnModeDisplay` (`bridgeUI.ts:484-492`). Legacy's `null` is
+    /// `None`; `SpawnMode::SingleSession` is never passed by the host.
+    pub fn set_spawn_mode_display(&self, mode: Option<SpawnMode>) {
+        let mut state = self.lock();
+        if state.spawn_mode_display == mode {
+            return;
+        }
+        state.spawn_mode_display = mode;
+        // Also sync the #21118-added spawnMode so the next render shows the
+        // correct mode hint + branch visibility.
+        if let Some(mode) = mode {
+            state.spawn_mode = mode;
+        }
+    }
+
+    /// `addSession` (`bridgeUI.ts:494-496`).
+    pub fn add_session(&self, session_id: &str, url: &str) {
+        let mut state = self.lock();
+        let info = SessionDisplayInfo {
+            title: None,
+            url: url.to_string(),
+            activity: None,
+        };
+        if let Some(entry) = state
+            .session_display_info
+            .iter_mut()
+            .find(|(id, _)| id == session_id)
+        {
+            entry.1 = info;
+        } else {
+            state
+                .session_display_info
+                .push((session_id.to_string(), info));
+        }
+    }
+
+    /// `updateSessionActivity` (`bridgeUI.ts:498-502`).
+    pub fn update_session_activity(&self, session_id: &str, activity: &SessionActivity) {
+        let mut state = self.lock();
+        if let Some(entry) = state
+            .session_display_info
+            .iter_mut()
+            .find(|(id, _)| id == session_id)
+        {
+            entry.1.activity = Some(activity.clone());
+        }
+    }
+
+    /// `setSessionTitle` (`bridgeUI.ts:504-517`).
+    pub fn set_session_title(&self, session_id: &str, title: &str) {
+        let mut state = self.lock();
+        let session_max = state.session_max;
+        let Some(entry) = state
+            .session_display_info
+            .iter_mut()
+            .find(|(id, _)| id == session_id)
+        else {
+            return;
+        };
+        entry.1.title = Some(title.to_string());
+        // Guard against reconnecting/failed: renderStatusLine clears then
+        // returns early for those states, which would erase the spinner/error.
+        if matches!(
+            state.current_state,
+            StatusState::Reconnecting | StatusState::Failed
+        ) {
+            return;
+        }
+        if session_max == 1.0 {
+            state.current_state = StatusState::Titled;
+            state.current_state_text = truncate_prompt(title, 40);
+        }
+        self.render_status_line(&mut state);
+    }
+
+    /// `removeSession` (`bridgeUI.ts:519-521`).
+    pub fn remove_session(&self, session_id: &str) {
+        let mut state = self.lock();
+        state
+            .session_display_info
+            .retain(|(id, _)| id != session_id);
+    }
+
+    /// `refreshDisplay` (`bridgeUI.ts:523-528`).
+    pub fn refresh_display(&self) {
+        let mut state = self.lock();
+        if matches!(
+            state.current_state,
+            StatusState::Reconnecting | StatusState::Failed
+        ) {
+            return;
+        }
+        self.render_status_line(&mut state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Recorder = Arc<Mutex<Vec<String>>>;
+
+    struct Harness {
+        logger: BridgeUiLogger,
+        out: Recorder,
+        debug: Recorder,
+    }
+
+    impl Harness {
+        fn output(&self) -> String {
+            self.out.lock().unwrap().join("")
+        }
+        fn clear(&self) {
+            self.out.lock().unwrap().clear();
+            self.debug.lock().unwrap().clear();
+        }
+        fn writes(&self) -> Vec<String> {
+            self.out.lock().unwrap().clone()
+        }
+        fn debug_lines(&self) -> Vec<String> {
+            self.debug.lock().unwrap().clone()
+        }
+    }
+
+    fn harness_with(configure: impl FnOnce(&mut BridgeUiOptions)) -> Harness {
+        let out: Recorder = Arc::new(Mutex::new(Vec::new()));
+        let debug: Recorder = Arc::new(Mutex::new(Vec::new()));
+        let mut options = BridgeUiOptions::new(false);
+        options.color_mode = ColorMode::Plain;
+        options.columns = 80;
+        options.user_type = None;
+        options.version = "9.9.9".to_string();
+        options.now_ms = Arc::new(|| 1_700_000_000_000);
+        options.timestamp = Arc::new(|| "12:34:56".to_string());
+        options.qr_generator = Arc::new(NoQrGenerator);
+        {
+            let out = out.clone();
+            options.write = Arc::new(move |s| out.lock().unwrap().push(s.to_string()));
+        }
+        {
+            let debug = debug.clone();
+            options.debug = Arc::new(move |s| debug.lock().unwrap().push(s.to_string()));
+        }
+        configure(&mut options);
+        Harness {
+            logger: create_bridge_logger(options),
+            out,
+            debug,
+        }
+    }
+
+    fn harness() -> Harness {
+        harness_with(|_| {})
+    }
+
+    fn quiet_config() -> BridgeConfig {
+        BridgeConfig {
+            session_ingress_url: "https://ingress.example".to_string(),
+            spawn_mode: SpawnMode::SingleSession,
+            max_sessions: 1.0,
+            sandbox: false,
+        }
+    }
+
+    fn activity(kind: SessionActivityType, summary: &str) -> SessionActivity {
+        SessionActivity {
+            kind,
+            summary: summary.to_string(),
+            timestamp: 0,
+        }
+    }
+
+    // ── Banner ───────────────────────────────────────────────────────────
+
+    #[test]
+    fn quiet_banner_writes_blank_line_then_connecting() {
+        let h = harness();
+        h.logger.print_banner(&quiet_config(), "env_123");
+        assert_eq!(h.output(), "\n\u{00b7}|\u{00b7} Connecting\n");
+    }
+
+    #[test]
+    fn verbose_banner_matches_legacy_lines() {
+        let h = harness_with(|o| o.verbose = true);
+        let config = BridgeConfig {
+            session_ingress_url: "https://ingress.example".to_string(),
+            spawn_mode: SpawnMode::Worktree,
+            max_sessions: 3.0,
+            sandbox: true,
+        };
+        h.logger.print_banner(&config, "env_123");
+        assert_eq!(
+            h.output(),
+            "Remote Control v9.9.9\n\
+             Spawn mode: worktree\n\
+             Max concurrent sessions: 3\n\
+             Environment ID: env_123\n\
+             Sandbox: Enabled\n\
+             \n\
+             \u{00b7}|\u{00b7} Connecting\n"
+        );
+    }
+
+    #[test]
+    fn verbose_banner_ansi_styles() {
+        let h = harness_with(|o| {
+            o.verbose = true;
+            o.color_mode = ColorMode::Ansi;
+        });
+        let config = BridgeConfig {
+            session_ingress_url: "https://ingress.example".to_string(),
+            spawn_mode: SpawnMode::Worktree,
+            max_sessions: 3.0,
+            sandbox: true,
+        };
+        h.logger.print_banner(&config, "env_123");
+        assert_eq!(
+            h.output(),
+            "\x1b[2mRemote Control\x1b[22m v9.9.9\n\
+             \x1b[2mSpawn mode: \x1b[22mworktree\n\
+             \x1b[2mMax concurrent sessions: \x1b[22m3\n\
+             \x1b[2mEnvironment ID: \x1b[22menv_123\n\
+             \x1b[2mSandbox: \x1b[22m\x1b[32mEnabled\x1b[39m\n\
+             \n\
+             \x1b[33m\u{00b7}|\u{00b7}\x1b[39m \x1b[33mConnecting\x1b[39m\n"
+        );
+    }
+
+    // ── Idle / attached status blocks ────────────────────────────────────
+
+    #[test]
+    fn idle_status_full_block() {
+        let h = harness();
+        h.logger.print_banner(&quiet_config(), "env_123");
+        h.logger.set_repo_info("repo", "main");
+        h.logger.update_idle_status();
+        assert_eq!(
+            h.output(),
+            "\n\u{00b7}|\u{00b7} Connecting\n\
+             \x1b[1A\x1b[J\
+             \u{00b7}\u{2714}\u{fe0e}\u{00b7} Ready \u{00b7} repo \u{00b7} main\n\
+             \x20\x20\x20\x20Single session \u{00b7} exits when complete\n\
+             \n\
+             Code everywhere with the Claude app or https://claude.ai/code?bridge=env_123\n\
+             space to show QR code\n"
+        );
+        assert_eq!(
+            h.debug_lines(),
+            vec!["[bridge:ui] clearStatusLines count=1".to_string()]
+        );
+    }
+
+    #[test]
+    fn idle_status_ansi_styles() {
+        let h = harness_with(|o| o.color_mode = ColorMode::Ansi);
+        h.logger.print_banner(&quiet_config(), "env_123");
+        let h2 = &h;
+        h2.logger.set_repo_info("repo", "main");
+        h2.logger.update_idle_status();
+        let out = h2.output();
+        assert!(
+            out.ends_with(
+                "\x1b[32m\u{00b7}\u{2714}\u{fe0e}\u{00b7}\x1b[39m \x1b[32mReady\x1b[39m\
+                 \x1b[2m \u{00b7} \x1b[22m\x1b[2mrepo\x1b[22m\
+                 \x1b[2m \u{00b7} \x1b[22m\x1b[2mmain\x1b[22m\n\
+                 \x20\x20\x20\x20\x1b[2mSingle session \u{00b7} exits when complete\x1b[22m\n\
+                 \n\
+                 \x1b[2mCode everywhere with the Claude app or \
+                 https://claude.ai/code?bridge=env_123\x1b[22m\n\
+                 \x1b[2m\x1b[3mspace to show QR code\x1b[23m\x1b[22m\n"
+            ),
+            "actual: {out:?}"
+        );
+    }
+
+    #[test]
+    fn attached_uses_session_url_and_active_footer() {
+        let h = harness();
+        h.logger.print_banner(&quiet_config(), "env_123");
+        h.logger.set_repo_info("repo", "main");
+        h.logger.set_attached("cse_abc");
+        assert_eq!(
+            h.output(),
+            "\n\u{00b7}|\u{00b7} Connecting\n\
+             \x1b[1A\x1b[J\
+             \u{00b7}\u{2714}\u{fe0e}\u{00b7} Connected \u{00b7} repo \u{00b7} main\n\
+             \x20\x20\x20\x20Single session \u{00b7} exits when complete\n\
+             \n\
+             Continue coding in the Claude app or \
+             https://claude.ai/code/session_abc?bridge=env_123\n\
+             space to show QR code\n"
+        );
+    }
+
+    #[test]
+    fn attached_defaults_to_cse_shim_active() {
+        let h = harness();
+        h.logger.print_banner(&quiet_config(), "env_123");
+        h.logger.set_attached("cse_abc");
+        let out = h.output();
+        assert!(
+            out.contains("https://claude.ai/code/session_abc?bridge=env_123"),
+            "actual: {out:?}"
+        );
+        assert!(!out.contains("cse_abc"), "actual: {out:?}");
+    }
+
+    #[test]
+    fn qr_visible_renders_lines_and_hide_hint() {
+        let h = harness_with(|o| {
+            o.qr_generator = Arc::new(StaticQr {
+                lines: vec!["QR1".to_string(), "QR2".to_string()],
+            });
+        });
+        h.logger.print_banner(&quiet_config(), "env_123");
+        h.logger.set_repo_info("repo", "main");
+        h.logger.update_idle_status();
+        h.clear();
+        h.logger.toggle_qr();
+        assert_eq!(
+            h.output(),
+            "\x1b[5A\x1b[J\
+             QR1\nQR2\n\
+             \u{00b7}\u{2714}\u{fe0e}\u{00b7} Ready \u{00b7} repo \u{00b7} main\n\
+             \x20\x20\x20\x20Single session \u{00b7} exits when complete\n\
+             \n\
+             Code everywhere with the Claude app or https://claude.ai/code?bridge=env_123\n\
+             space to hide QR code\n"
+        );
+    }
+
+    #[test]
+    fn qr_failure_logs_debug_and_skips_render() {
+        let h = harness_with(|o| {
+            o.qr_generator = Arc::new(FailingQr {
+                error: "boom".to_string(),
+            });
+        });
+        h.logger.print_banner(&quiet_config(), "env_123");
+        assert_eq!(h.output(), "\n\u{00b7}|\u{00b7} Connecting\n");
+        assert_eq!(
+            h.debug_lines(),
+            vec!["QR code generation failed: boom".to_string()]
+        );
+    }
+
+    // ── Multi-session list ───────────────────────────────────────────────
+
+    #[test]
+    fn multi_session_renders_capacity_titles_activity_and_osc8() {
+        let h = harness();
+        h.logger.set_repo_info("repo", "main");
+        h.logger.update_session_count(2, 3.0, SpawnMode::Worktree);
+        h.logger.add_session("s1", "https://a/1");
+        h.logger.set_session_title("s1", "Fix the bug");
+        h.logger.update_session_activity(
+            "s1",
+            &activity(SessionActivityType::Text, "Editing src/foo.ts"),
+        );
+        h.logger.add_session("s2", "https://a/2");
+        h.logger
+            .update_session_activity("s2", &activity(SessionActivityType::Result, "done"));
+        // Drop the intermediate renders (set_session_title renders) so the
+        // assertion covers exactly one frame.
+        h.logger.clear_status();
+        h.clear();
+        h.logger.refresh_display();
+        assert_eq!(
+            h.output(),
+            "\u{00b7}\u{2714}\u{fe0e}\u{00b7} Ready \u{00b7} repo\n\
+             \x20\x20\x20\x20Capacity: 2/3 \u{00b7} New sessions will be created in an isolated worktree\n\
+             \x20\x20\x20\x20\x1b]8;;https://a/1\x07Fix the bug\x1b]8;;\x07 Editing src/foo.ts\n\
+             \x20\x20\x20\x20\x1b]8;;https://a/2\x07Attached\x1b]8;;\x07\n"
+        );
+    }
+
+    #[test]
+    fn add_session_replaces_entry_and_preserves_order() {
+        let h = harness();
+        h.logger.update_session_count(0, 2.0, SpawnMode::SameDir);
+        h.logger.add_session("s1", "https://a/1");
+        h.logger.add_session("s2", "https://a/2");
+        h.logger.add_session("s1", "https://a/1b");
+        h.clear();
+        h.logger.refresh_display();
+        let out = h.output();
+        let first = out.find("https://a/1b").expect("replacement url");
+        let second = out.find("https://a/2").expect("second session");
+        assert!(first < second, "actual: {out:?}");
+        assert!(!out.contains("https://a/1\x07"), "actual: {out:?}");
+    }
+
+    #[test]
+    fn single_session_title_moves_into_main_status_line() {
+        let h = harness();
+        h.logger.add_session("s1", "https://a/1");
+        h.logger.set_session_title("s1", "Hello world");
+        assert_eq!(
+            h.output(),
+            "\u{00b7}\u{2714}\u{fe0e}\u{00b7} Hello world\n\
+             \x20\x20\x20\x20Single session \u{00b7} exits when complete\n"
+        );
+    }
+
+    // ── Tool activity ────────────────────────────────────────────────────
+
+    #[test]
+    fn tool_activity_line_shows_while_attached_and_expires() {
+        let clock = Arc::new(Mutex::new(1_700_000_000_000i64));
+        let clock_for_option = clock.clone();
+        let h = harness_with(move |o| {
+            o.now_ms = Arc::new(move || *clock_for_option.lock().unwrap());
+        });
+        h.logger.print_banner(&quiet_config(), "env_123");
+        h.logger.set_attached("sess");
+        h.clear();
+        h.logger.update_session_status(
+            "sess",
+            "0s",
+            &activity(SessionActivityType::ToolStart, "Editing src/foo.ts"),
+            &[],
+        );
+        let out = h.output();
+        assert!(out.contains("  Editing src/foo.ts\n"), "actual: {out:?}");
+
+        // Advance past TOOL_DISPLAY_EXPIRY_MS; a non-tool activity leaves the
+        // cached summary in place but the expiry hides the line.
+        *clock.lock().unwrap() += TOOL_DISPLAY_EXPIRY_MS;
+        h.clear();
+        h.logger.update_session_status(
+            "sess",
+            "1s",
+            &activity(SessionActivityType::Text, "thinking"),
+            &[],
+        );
+        let out = h.output();
+        assert!(!out.contains("Editing src/foo.ts"), "actual: {out:?}");
+        assert!(out.contains("Connected"), "actual: {out:?}");
+    }
+
+    // ── Reconnecting / failed ────────────────────────────────────────────
+
+    #[test]
+    fn reconnecting_then_failed_status() {
+        let h = harness();
+        h.logger.set_repo_info("repo", "main");
+        h.logger.update_reconnecting_status("5s", "12s");
+        h.logger.update_failed_status("boom");
+        assert_eq!(
+            h.output(),
+            "\u{00b7}|\u{00b7} Reconnecting \u{00b7} retrying in 5s \u{00b7} disconnected 12s\n\
+             \x1b[1A\x1b[J\
+             \u{00d7} Remote Control Failed \u{00b7} repo \u{00b7} main\n\
+             Something went wrong, please try again\n\
+             boom\n"
+        );
+    }
+
+    #[test]
+    fn failed_status_with_empty_error_omits_error_line() {
+        let h = harness();
+        h.logger.update_failed_status("");
+        assert_eq!(
+            h.output(),
+            "\u{00d7} Remote Control Failed\n\
+             Something went wrong, please try again\n"
+        );
+    }
+
+    #[test]
+    fn refresh_and_toggle_are_noops_during_failed_and_reconnecting() {
+        let h = harness();
+        h.logger.update_failed_status("x");
+        h.clear();
+        h.logger.refresh_display();
+        h.logger.toggle_qr();
+        h.logger.set_session_title("missing", "title");
+        assert!(h.writes().is_empty(), "actual: {:?}", h.writes());
+
+        h.logger.update_reconnecting_status("1s", "2s");
+        h.clear();
+        h.logger.refresh_display();
+        assert!(h.writes().is_empty(), "actual: {:?}", h.writes());
+    }
+
+    // ── Logs ─────────────────────────────────────────────────────────────
+
+    #[test]
+    fn logs_match_legacy_lines() {
+        let h = harness_with(|o| o.verbose = true);
+        h.logger.log_session_start("sess", "hello");
+        h.logger.log_session_complete("sess", 1500.0);
+        h.logger.log_session_failed("sess", "oops");
+        h.logger.log_status("hello");
+        h.logger.log_verbose("v");
+        h.logger.log_error("bad");
+        h.logger.log_reconnected(65_000.0);
+        assert_eq!(
+            h.output(),
+            "[12:34:56] Session started: \"hello\" (sess)\n\
+             [12:34:56] Session completed (1s) sess\n\
+             [12:34:56] Session failed: oops sess\n\
+             [12:34:56] hello\n\
+             [12:34:56] v\n\
+             [12:34:56] Error: bad\n\
+             [12:34:56] Reconnected after 1m 5s\n"
+        );
+    }
+
+    #[test]
+    fn non_verbose_suppresses_start_and_verbose_only() {
+        let h = harness();
+        h.logger.log_session_start("sess", "hello");
+        h.logger.log_verbose("v");
+        assert!(h.output().is_empty(), "actual: {:?}", h.output());
+        h.logger.log_session_complete("sess", 1000.0);
+        assert_eq!(h.output(), "[12:34:56] Session completed (1s) sess\n");
+    }
+
+    #[test]
+    fn session_start_truncates_prompt_to_80() {
+        let h = harness_with(|o| o.verbose = true);
+        let prompt = "x".repeat(100);
+        h.logger.log_session_start("sess", &prompt);
+        let expected_short = format!("{}…", "x".repeat(79));
+        assert_eq!(
+            h.output(),
+            format!("[12:34:56] Session started: \"{expected_short}\" (sess)\n")
+        );
+    }
+
+    #[test]
+    fn ant_only_logs_line_is_gated_on_user_type() {
+        let h = harness_with(|o| o.user_type = Some("ant".to_string()));
+        h.logger.set_debug_log_path("/tmp/bridge.log");
+        h.clear();
+        h.logger.refresh_display();
+        assert!(
+            h.output().starts_with("[ANT-ONLY] Logs: /tmp/bridge.log\n"),
+            "actual: {:?}",
+            h.output()
+        );
+
+        let other = harness_with(|o| o.user_type = Some("external".to_string()));
+        other.logger.set_debug_log_path("/tmp/bridge.log");
+        other.clear();
+        other.logger.refresh_display();
+        assert!(
+            !other.output().contains("[ANT-ONLY]"),
+            "actual: {:?}",
+            other.output()
+        );
+    }
+
+    // ── Status bookkeeping ───────────────────────────────────────────────
+
+    #[test]
+    fn clear_status_writes_cursor_escapes_and_debug_count() {
+        let h = harness();
+        h.logger.refresh_display();
+        assert_eq!(
+            h.output(),
+            "\u{00b7}\u{2714}\u{fe0e}\u{00b7} Ready\n\
+             \x20\x20\x20\x20Single session \u{00b7} exits when complete\n"
+        );
+        h.clear();
+        h.logger.clear_status();
+        assert_eq!(
+            h.writes(),
+            vec!["\x1b[2A".to_string(), "\x1b[J".to_string()]
+        );
+        assert_eq!(
+            h.debug_lines(),
+            vec!["[bridge:ui] clearStatusLines count=2".to_string()]
+        );
+    }
+
+    #[test]
+    fn update_session_count_and_spawn_display_do_not_render() {
+        let h = harness();
+        // A connect URL is needed for the footer hints to render.
+        h.logger.print_banner(&quiet_config(), "env_123");
+        h.logger.set_repo_info("repo", "main");
+        h.logger.clear_status();
+        h.clear();
+        h.logger.update_session_count(2, 3.0, SpawnMode::Worktree);
+        h.logger.set_spawn_mode_display(Some(SpawnMode::Worktree));
+        assert!(h.writes().is_empty(), "actual: {:?}", h.writes());
+
+        h.logger.refresh_display();
+        let out = h.output();
+        assert!(
+            out.contains(
+                "Capacity: 2/3 \u{00b7} New sessions will be created in an isolated worktree"
+            ),
+            "actual: {out:?}"
+        );
+        assert!(
+            out.contains("\u{00b7} repo\n"),
+            "worktree mode hides the branch; actual: {out:?}"
+        );
+        assert!(!out.contains("main"), "actual: {out:?}");
+        assert!(
+            out.contains("\u{00b7} w to toggle spawn mode"),
+            "actual: {out:?}"
+        );
+
+        // `null` clears the hint but does not reset the synced spawn mode.
+        h.clear();
+        h.logger.set_spawn_mode_display(None);
+        assert!(h.writes().is_empty());
+        h.logger.refresh_display();
+        assert!(!h.output().contains("w to toggle spawn mode"));
+    }
+
+    #[test]
+    fn update_session_count_is_idempotent() {
+        let h = harness();
+        h.logger.update_session_count(1, 2.0, SpawnMode::SameDir);
+        h.logger.update_session_count(1, 2.0, SpawnMode::SameDir);
+        h.clear();
+        h.logger.refresh_display();
+        assert!(
+            h.output().contains(
+                "Capacity: 1/2 \u{00b7} New sessions will be created in the current directory"
+            ),
+            "actual: {:?}",
+            h.output()
+        );
+    }
+
+    // ── Pure helpers ─────────────────────────────────────────────────────
+
+    #[test]
+    fn format_duration_matches_legacy_cases() {
+        let cases: &[(f64, &str)] = &[
+            (0.0, "0s"),
+            (0.5, "0.0s"),
+            (1.0, "0s"),
+            (999.0, "0s"),
+            (1000.0, "1s"),
+            (59_500.0, "59s"),
+            (59_999.0, "59s"),
+            (60_000.0, "1m 0s"),
+            (65_000.0, "1m 5s"),
+            (119_500.0, "2m 0s"),
+            (3_600_000.0, "1h 0m 0s"),
+            (3_661_000.0, "1h 1m 1s"),
+            (86_400_000.0, "1d 0h 0m"),
+            (90_061_000.0, "1d 1h 1m"),
+            (86_399_999.0, "1d 0h 0m"),
+        ];
+        for (ms, expected) in cases {
+            assert_eq!(format_duration(*ms), *expected, "ms={ms}");
+        }
+    }
+
+    #[test]
+    fn url_builders_cover_base_staging_local_and_session() {
+        assert_eq!(
+            build_bridge_connect_url("env_123", None),
+            "https://claude.ai/code?bridge=env_123"
+        );
+        assert_eq!(
+            build_bridge_connect_url("env_123", Some("https://staging.example")),
+            "https://claude-ai.staging.ant.dev/code?bridge=env_123"
+        );
+        assert_eq!(
+            build_bridge_connect_url("env_123", Some("http://localhost:4000")),
+            "http://localhost:4000/code?bridge=env_123"
+        );
+        assert_eq!(
+            build_bridge_session_url("cse_abc", "env_123", None),
+            "https://claude.ai/code/session_abc?bridge=env_123"
+        );
+        assert_eq!(to_compat_session_id("cse_abc"), "session_abc");
+        assert_eq!(to_compat_session_id("session_abc"), "session_abc");
+        assert_eq!(to_compat_session_id("opaque_id"), "opaque_id");
+        assert_eq!(
+            get_remote_session_url("session_x", Some("https://staging.example")),
+            "https://claude-ai.staging.ant.dev/code/session_x"
+        );
+    }
+
+    #[test]
+    fn truncate_prompt_matches_width_semantics() {
+        assert_eq!(truncate_prompt("abcd", 4), "abcd");
+        assert_eq!(truncate_prompt("abcdef", 4), "abc\u{2026}");
+        assert_eq!(truncate_prompt("abcdef", 1), "\u{2026}");
+        assert_eq!(truncate_prompt("abcdef", 0), "\u{2026}");
+        // CJK glyphs are two columns wide.
+        assert_eq!(
+            truncate_prompt("\u{65e5}\u{672c}\u{8a9e}", 4),
+            "\u{65e5}\u{2026}"
+        );
+    }
+
+    #[test]
+    fn count_visual_lines_accounts_for_wrapping_and_trailing_newline() {
+        assert_eq!(count_visual_lines("", 80), 1);
+        assert_eq!(count_visual_lines("\n", 80), 1);
+        assert_eq!(count_visual_lines("abc", 80), 1);
+        assert_eq!(count_visual_lines("abc\n", 80), 1);
+        assert_eq!(count_visual_lines("a\nb", 80), 2);
+        assert_eq!(count_visual_lines(&"x".repeat(100), 40), 3);
+        assert_eq!(count_visual_lines("\x1b[32mabc\x1b[39m", 80), 1);
+    }
+
+    #[test]
+    fn string_width_handles_ansi_and_wide_characters() {
+        assert_eq!(string_width("abc"), 3);
+        assert_eq!(string_width("\x1b[2mabc\x1b[22m"), 3);
+        assert_eq!(string_width("\u{00b7}\u{2714}\u{fe0e}\u{00b7}"), 4);
+        assert_eq!(string_width("\u{65e5}\u{672c}\u{8a9e}"), 6);
+        assert_eq!(string_width(""), 0);
+    }
+
+    #[test]
+    fn style_paint_matches_chalk_semantics() {
+        let plain = Style::new(ColorMode::Plain);
+        assert_eq!(plain.dim().paint("x"), "x");
+
+        let ansi = Style::new(ColorMode::Ansi);
+        assert_eq!(ansi.dim().paint("x"), "\x1b[2mx\x1b[22m");
+        assert_eq!(
+            ansi.dim().italic().paint("x"),
+            "\x1b[2m\x1b[3mx\x1b[23m\x1b[22m"
+        );
+        // Multi-line payloads are closed and re-opened around each newline.
+        assert_eq!(
+            ansi.dim().paint("a\nb"),
+            "\x1b[2ma\x1b[22m\n\x1b[2mb\x1b[22m"
+        );
+        // Inner closers are replaced by openers when the payload has ESC.
+        assert_eq!(ansi.dim().paint("a\x1b[22mb"), "\x1b[2ma\x1b[2mb\x1b[22m");
+        assert_eq!(ansi.yellow().paint(""), "");
+    }
+
+    #[test]
+    fn timestamp_shape_is_hh_mm_ss() {
+        let ts = timestamp();
+        assert_eq!(ts.len(), 8, "{ts}");
+        let parts: Vec<&str> = ts.split(':').collect();
+        assert_eq!(parts.len(), 3, "{ts}");
+        assert!(parts.iter().all(|p| p.len() == 2), "{ts}");
+    }
+
+    #[test]
+    fn js_number_matches_integer_spelling() {
+        assert_eq!(js_number(1.0), "1");
+        assert_eq!(js_number(3.0), "3");
+        assert_eq!(js_number(2.5), "2.5");
+    }
+
+    // --- the "not wired" park, pinned against the SPEC --------------------
+
+    /// The module doc's "Not wired" section is a claim about legacy, not about
+    /// Rust, so the tests above (which assert this module against itself)
+    /// cannot notice the TypeScript changing underneath. This re-reads the two
+    /// facts the park rests on — bridgeUI's only consumer is the bridge host,
+    /// and that host is gated off — on every `cargo test`, so restoring the
+    /// gate reddens this test instead of quietly making the logger reachable.
+    ///
+    /// Skipped when `src/` is not reachable from the cwd (install dir, or a
+    /// tree without the restored fork); same policy as `telemetry::tests`.
+    #[test]
+    fn legacy_bridge_ui_consumer_is_gated() {
+        let mut dir = Some(std::env::current_dir().expect("cwd is readable"));
+        let root = loop {
+            let Some(cwd) = dir else {
+                eprintln!("legacy src/ not reachable from cwd — fork-pin skipped");
+                return;
+            };
+            if cwd.join("src").join("bridge").is_dir() {
+                break cwd;
+            }
+            dir = cwd.parent().map(|p| p.to_path_buf());
+        };
+        let read = |rel: &str| {
+            let p = root.join(rel);
+            std::fs::read_to_string(&p)
+                .unwrap_or_else(|e| panic!("{} is readable: {e}", p.display()))
+                .replace("\r\n", "\n")
+        };
+
+        // (1) bridgeMain.ts is legacy's bridgeUI consumer.
+        let main = read("src/bridge/bridgeMain.ts");
+        assert!(
+            main.contains("import { createBridgeLogger } from './bridgeUI.js'"),
+            "bridgeMain.ts no longer imports bridgeUI's `createBridgeLogger`. The only \
+             known consumer is gone — a new caller may exist, so re-run the reachability \
+             probe before trusting the `mod bridge_ui;` park."
+        );
+
+        // (2) that host is only dispatched through the BRIDGE_MODE gate.
+        let cli = read("src/entrypoints/cli.tsx");
+        assert!(
+            cli.contains("if (feature('BRIDGE_MODE') && (args[0] === 'remote-control' || args[0] === 'rc' || args[0] === 'remote' || args[0] === 'sync' || args[0] === 'bridge')) {"),
+            "cli.tsx:112 no longer gates the bridge fast path on `feature('BRIDGE_MODE')`. \
+             If the bridge now dispatches ungated, bridgeUI may be reachable — re-measure \
+             BRIDGE_MODE (.tmp-vim-probe/feature-all-gates-probe.ts) before trusting the park."
+        );
+    }
+}

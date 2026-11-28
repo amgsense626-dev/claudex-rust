@@ -1,0 +1,1164 @@
+//! Legacy's theme palettes (`src/utils/theme.ts`) as data, plus the read path that turns
+//! the persisted `theme` setting into a colour.
+//!
+//! Two axes meet in this directory and must not be confused:
+//!
+//! * [`crate::tty::colour`] is the support **level** ladder — whether a terminal gets SGR
+//!   at all and how deep (chalk's ladder, deliberately *not* `NO_COLOR`). Its
+//!   `named_code` is the *encoder's own* colour→SGR table; it must never become a theme
+//!   lookup, because it answers "what bytes does this colour print as", not "what colour is
+//!   this role".
+//! * This module is the **theme** axis — which colour a semantic role like `diffAdded` or
+//!   `error` *is*, before the level is applied to it.
+//!
+//! # Where the bytes come from
+//!
+//! The token strings in [`theme_corpus`] are not transcribed by reading TypeScript. They
+//! are the bytes a real `bun` process printed while iterating
+//! `Object.keys(getTheme(name)).sort()` over legacy's own `THEME_NAMES`, with the SGR
+//! numbers taken from chalk — a differential capture rather than an inference. The capture
+//! is the golden file `tests/golden/theme_legacy_palettes_oracle.tsv`, and
+//! [`test_palette_table_matches_legacy_capture`] re-reads it on every run and fails if the
+//! table and the oracle disagree by a single byte, so the correspondence is machine-checked
+//! and not merely claimed at generation time.
+//!
+//! # Six palettes, seven settings — and `'auto'` is not a seventh row
+//!
+//! `THEME_NAMES` (`src/utils/theme.ts:91-98`) lists **six** names; that is the number of
+//! palettes. The picker offers **seven** because `THEME_SETTINGS` (`:103`) prepends
+//! `'auto'`, and `getTheme`'s parameter is typed `ThemeName`, so `'auto'` is outside its
+//! input contract: `ThemeProvider.tsx:81` resolves
+//! `activeSetting === 'auto' ? systemTheme : activeSetting` **before** `getTheme` is
+//! called. Turning `'auto'` into a row of the colour table would freeze a resolution rule
+//! into pixels and give a light-terminal user a dark palette with nothing to debug.
+//!
+//! So the two steps stay separate here: [`resolve_setting`] ports the resolution
+//! (`src/utils/systemTheme.ts:42-47`), and [`theme_for_name`] ports `getTheme`'s switch
+//! including its `default:` arm (`theme.ts:610-611`), which is a *safety* arm, not the
+//! live `'auto'` path — the oracle pins it (`DEFAULT_ARM auto text rgb(255,255,255)`).
+//!
+//! # What `'auto'` resolves to on this port, and the gap
+//!
+//! [`system_theme_name`] ports `getSystemThemeName`'s seed path only: `$COLORFGBG`, and
+//! legacy's own `'dark'` fallback when that is absent or unparseable
+//! (`systemTheme.ts:24-29`, `:104-118`). Legacy then *updates* the cached value over OSC 11
+//! via a watcher; this port has no OSC 11 round-trip. A light-terminal user who has
+//! `auto` and no `COLORFGBG` therefore sees the dark palette permanently, where legacy
+//! would switch once the query answers. See `## Handoff` in
+//! `.loop/r62-lanes/THEME-NOTES.md` — that is a named parity gap, not a silent alias.
+
+use ratatui::style::{Color, Style};
+
+include!("theme_corpus.rs");
+
+/// The name legacy's `getTheme` `default:` arm renders (`theme.ts:610-611`).
+pub const DEFAULT_THEME: &str = "dark";
+
+/// `THEME_SETTINGS` (`src/utils/theme.ts:103`): `'auto'` prepended to
+/// [`THEME_NAMES`]. This is the setting vocabulary — what a persisted `theme`
+/// value is allowed to spell — while [`THEME_NAMES`] is the renderable subset.
+/// `/theme`'s own picker list is `commands::THEME_OPTIONS`, which carries the
+/// same seven names with labels; `test_theme_settings_is_auto_plus_the_names`
+/// pins the two lists to one vocabulary so they cannot drift apart.
+pub const THEME_SETTINGS: [&str; 7] = [
+    "auto",
+    "dark",
+    "light",
+    "light-daltonized",
+    "dark-daltonized",
+    "light-ansi",
+    "dark-ansi",
+];
+
+/// A terminal's own dark/light answer — the value `'auto'` follows. Both arms are renderable
+/// [`THEME_NAMES`], which is why the resolution step can return a name directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemTheme {
+    Dark,
+    Light,
+}
+
+impl SystemTheme {
+    /// The renderable theme name this answer selects.
+    pub fn theme_name(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
+/// Port of `getSystemThemeName` (`src/utils/systemTheme.ts:24-29`) **seed path only**:
+/// `detectFromColorFgBg() ?? 'dark'`.
+///
+/// `$COLORFGBG` is `fg;bg` (or `fg;other;bg`) with ANSI indices; the rxvt convention
+/// legacy documents is bg `0-6` or `8` dark, bg `7` and `9-15` light. The OSC 11 watcher
+/// that later refines this value is NOT ported — see this module's header and `## Handoff`.
+/// Cached like legacy's module-level `cachedSystemTheme`, because the environment does not
+/// change mid-session and a per-render read would make `'auto'` flicker.
+pub fn system_theme_name() -> SystemTheme {
+    static SYSTEM: std::sync::OnceLock<SystemTheme> = std::sync::OnceLock::new();
+    *SYSTEM.get_or_init(|| {
+        detect_system_theme(
+            std::env::var("COLORFGBG")
+                .ok()
+                .as_deref()
+                .unwrap_or_default(),
+        )
+    })
+}
+
+/// The pure half of [`system_theme_name`], so the rule is testable without mutating
+/// process environment: `detectFromColorFgBg` (`systemTheme.ts:104-118`) plus its `'dark'`
+/// fallback.
+pub fn detect_system_theme(colorfgbg: &str) -> SystemTheme {
+    let Some(bg) = parse_colorfgbg_bg(colorfgbg) else {
+        return SystemTheme::Dark;
+    };
+    if bg <= 6 || bg == 8 {
+        SystemTheme::Dark
+    } else {
+        SystemTheme::Light
+    }
+}
+
+/// The trailing field of `$COLORFGBG` as an ANSI index, or `None` where legacy bails:
+/// unset, empty, non-integer, negative, or above 15.
+fn parse_colorfgbg_bg(value: &str) -> Option<u8> {
+    let last = value.split(';').next_back()?.trim();
+    if last.is_empty() {
+        return None;
+    }
+    // legacy's `Number(bg)` accepts a decimal with an optional sign and rejects anything
+    // else, then `Number.isInteger` plus the 0..15 range. `-0` parses to 0 → dark.
+    let number: f64 = last.parse().ok()?;
+    if number.fract() != 0.0 || !(0.0..=15.0).contains(&number) {
+        return None;
+    }
+    Some(number as u8)
+}
+
+/// Resolve a persisted `theme` **setting** to a renderable theme **name**, porting
+/// `resolveThemeSetting` (`src/utils/systemTheme.ts:42-47`) and `ThemeProvider.tsx:81`:
+/// `'auto'` follows the terminal, every other value is itself a name.
+///
+/// A value outside the seven settings — hand-edited, or written by a future legacy version
+/// — falls back to legacy's safety arm ([`DEFAULT_THEME`]) rather than resolving to nothing,
+/// so a corrupt setting cannot leave the renderer colourless.
+pub fn resolve_setting(setting: &str) -> &'static str {
+    match setting {
+        "auto" => system_theme_name().theme_name(),
+        other => theme_for_name(other),
+    }
+}
+
+/// `getTheme`'s switch (`src/utils/theme.ts:598-613`): the five non-default cases map
+/// one-to-one, and everything else — including `'dark'`, which is why `darkTheme` is the
+/// `default:` arm and not a case — resolves to [`DEFAULT_THEME`]. Total by construction; the
+/// result is always one of [`THEME_NAMES`].
+pub fn theme_for_name(name: &str) -> &'static str {
+    match name {
+        "light" => "light",
+        "light-ansi" => "light-ansi",
+        "dark-ansi" => "dark-ansi",
+        "light-daltonized" => "light-daltonized",
+        "dark-daltonized" => "dark-daltonized",
+        _ => DEFAULT_THEME,
+    }
+}
+
+/// The palette for a renderable theme name, or `None` if `name` is not one of
+/// [`THEME_NAMES`].
+pub fn palette(name: &str) -> Option<Palette> {
+    PALETTES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, table)| *table)
+}
+
+/// Index of a colour-token key within a palette. [`TOKEN_KEYS`] is the capture's own sorted
+/// order, so a binary search is valid and a `Palette` row indexes against it.
+fn locate(token: &str) -> Option<usize> {
+    TOKEN_KEYS.binary_search(&token).ok()
+}
+
+/// A resolved theme: a renderable palette, the setting that selected it, and how.
+///
+/// This is the read-once object. Legacy holds the setting in React context for the life of
+/// the session; this port builds its renderer once per session, so resolving here is what
+/// turns the setter's promise — *takes effect on the next session* — into behaviour instead
+/// of prose.
+#[derive(Clone, Debug)]
+pub struct Theme {
+    /// The raw persisted setting, `"auto"` when nothing was ever configured.
+    pub setting: String,
+    /// The renderable name [`Self::setting`] resolved to.
+    pub name: &'static str,
+}
+
+impl Default for Theme {
+    /// No config file, no `theme` key, or an unreadable one: the setting is absent, which
+    /// is `'auto'`, which resolves normally — see [`Self::from_settings`].
+    fn default() -> Self {
+        Self::new("auto")
+    }
+}
+
+impl Theme {
+    /// Run one setting value through the full live chain: [`resolve_setting`] then the
+    /// palette. `'auto'` here means "follow the terminal", NOT "dark".
+    pub fn new(setting: &str) -> Self {
+        Self {
+            setting: setting.to_owned(),
+            name: resolve_setting(setting),
+        }
+    }
+
+    /// Build directly from a renderable name, skipping resolution — the form
+    /// [`test_palette_table_matches_legacy_capture`] uses to walk the oracle, and the arm a
+    /// caller uses when it already holds a `ThemeName`.
+    pub fn from_name(name: &str) -> Self {
+        Self {
+            setting: name.to_owned(),
+            name: theme_for_name(name),
+        }
+    }
+
+    /// Read the persisted `theme` setting **once** and resolve it.
+    ///
+    /// The same document the `/theme` setter writes: `config.json` under
+    /// [`crate::config::claudex_home`] — `$CLAUDEX_CONFIG_DIR`, else `~/.claudex`, never the
+    /// legacy `~/.doge`. The key is read exactly as `commands.rs`'s private
+    /// `config_string("theme")` reads it: a JSON string member named `theme`, anything else
+    /// treated as unset (which is `'auto'`). So a theme set with `/theme` is what the next
+    /// session resolves, and a hand-edited `"theme": 5` cannot wedge the renderer.
+    pub fn from_settings() -> Self {
+        Self::new(&persisted_theme_setting().unwrap_or_else(|| "auto".to_owned()))
+    }
+
+    /// Legacy's raw string spelling for a colour token (`'rgb(0,204,204)'`,
+    /// `'ansi:magenta'`), or `None` for a key the palettes do not carry.
+    pub fn token(&self, token: &str) -> Option<&'static str> {
+        let table = palette(self.name)?;
+        locate(token).map(|index| table[index].1)
+    }
+
+    /// The token as a ratatui colour in its deepest spelling. The support **level** is
+    /// applied later by [`crate::tty::colour::encode`], exactly as for every other style in
+    /// the viewport, so a truecolor token still downgrades to 256-colour or basic on a
+    /// terminal that asks for it — this module never decides that for itself.
+    pub fn color(&self, token: &str) -> Option<Color> {
+        self.token(token).and_then(parse_color)
+    }
+
+    /// A [`Style`] carrying only this token's foreground, so render sites do not each
+    /// re-derive `Style::default().fg(..)`. `None` when the token is unknown, which lets a
+    /// call site keep its current behaviour instead of inventing a colour.
+    pub fn style(&self, token: &str) -> Option<Style> {
+        self.color(token).map(|color| Style::default().fg(color))
+    }
+}
+
+/// Read the `theme` member out of the Rust-native config document.
+///
+/// Deliberately a local read rather than a call into `commands::config_string`: that helper
+/// is `fn`-private to a module this lane may not edit (`## Handoff` carries the one-line
+/// change that would let both callers share it). Same path, same key, same shape, so the two
+/// cannot disagree about what a theme setting looks like.
+fn persisted_theme_setting() -> Option<String> {
+    let dir = crate::config::claudex_home()?;
+    let contents = std::fs::read_to_string(dir.join("config.json")).ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(&contents).ok()?;
+    value
+        .get("theme")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// # The paint decision, in one call
+///
+/// Everything above answers "what colour *is* this role" as data. This is where the
+/// renderer actually asks — and it is deliberately the only place the two concerns meet.
+///
+/// There is intentionally **no** `style_of(token)` convenience that reaches for the
+/// process theme itself. The first version of this seam had one, and the dialog used it
+/// row by row, which meant (a) a render resolved the setting repeatedly for an answer
+/// that cannot change mid-session and (b) the palette a row painted was invisible in the
+/// function's own signature. Every non-state caller now resolves [`current`] ONCE into a
+/// local and threads a `&Theme`, exactly as `InteractiveState::open` threads it into the
+/// state — so the palette in force is always an argument, never a global a reader has to
+/// go and find.
+
+/// The resolved theme for the process, built once.
+///
+/// A `OnceLock` because that is what "takes effect on the next session" means: legacy holds
+/// its setting in React context for the life of the render, and this port builds its renderer
+/// once per process, so a `/theme` change mid-session must NOT repaint the live frame — the
+/// promise it carries is about the next one. Reading per cell would also re-resolve `'auto'`
+/// per frame, and a terminal whose `$COLORFGBG` answer arrived late would flicker.
+pub fn current() -> Theme {
+    PROCESS.get_or_init(Theme::from_settings).clone()
+}
+
+/// The one slot [`current`] reads, so the read-once policy has exactly one definition.
+static PROCESS: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
+
+/// Parse legacy's colour spelling into a ratatui [`Color`].
+///
+/// * `rgb(r,g,b)` → [`Color::Rgb`]. Surrounding whitespace is accepted because legacy
+///   spells it **both** ways: `rgb(175,135,255)` for most tokens, `rgb(55, 55, 55)` for the
+///   background-ish ones (`theme.ts:488-492`). Both spellings are preserved verbatim in the
+///   corpus (they are what the oracle pins) and normalised only here.
+/// * `ansi:<name>` → the named colour matching chalk's SGR for that name, pinned by
+///   [`ANSI_SGR`] and checked end-to-end by [`test_ansi_names_encode_to_captured_sgr`].
+/// * Anything else → `None`: no colour, rather than a guessed one.
+pub fn parse_color(value: &str) -> Option<Color> {
+    if let Some(rest) = value.strip_prefix("ansi:") {
+        return ansi_color(rest);
+    }
+    let inner = value.strip_prefix("rgb(")?.strip_suffix(')')?;
+    let mut parts = inner.split(',').map(str::trim);
+    Some(Color::Rgb(
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+        parts.next()?.parse().ok()?,
+    ))
+}
+
+/// The `ansi:<name>` → [`Color`] mapping. Ratatui's names are offset from chalk's by a row
+/// of the palette: chalk's `white` is SGR **37**, which ratatui calls `Gray`, and chalk's
+/// `whiteBright` is **97**, which ratatui calls `White`. Mapping by English similarity would
+/// print the wrong number, so each arm below is the colour whose SGR — as
+/// [`crate::tty::colour`] will actually encode it — equals the number the oracle captured
+/// from chalk for that name. [`test_ansi_names_encode_to_captured_sgr`] asserts that, rather
+/// than asserting about it.
+fn ansi_color(name: &str) -> Option<Color> {
+    Some(match name {
+        "black" => Color::Black,
+        "red" => Color::Red,
+        "green" => Color::Green,
+        "yellow" => Color::Yellow,
+        "blue" => Color::Blue,
+        "magenta" => Color::Magenta,
+        "cyan" => Color::Cyan,
+        "white" => Color::Gray,
+        "blackBright" | "gray" | "grey" => Color::DarkGray,
+        "redBright" => Color::LightRed,
+        "greenBright" => Color::LightGreen,
+        "yellowBright" => Color::LightYellow,
+        "blueBright" => Color::LightBlue,
+        "magentaBright" => Color::LightMagenta,
+        "cyanBright" => Color::LightCyan,
+        "whiteBright" => Color::White,
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `themeColorToAnsi` (`src/utils/theme.ts:615-639`)
+//
+// Legacy's one consumer is the `/stats` cost chart (`components/Stats.tsx:969`
+// feeds `themeColorToAnsi(theme.…)` to `asciichart.plot`), which needs the
+// colour as a raw SGR *prefix* to paint plot characters with. The chart half
+// is not ported, but the conversion is a pure string function of the theme
+// corpus, so it ports and pins here rather than with the chart.
+// ---------------------------------------------------------------------------
+
+/// `themeColorToAnsi` (`src/utils/theme.ts:626-639`): the SGR prefix that paints
+/// text in this theme colour, or legacy's magenta fallback for anything that is
+/// not an `rgb(...)` spelling.
+///
+/// Two legacy decisions are reproduced exactly:
+///
+/// * **Apple Terminal is forced to 256 colours** (`theme.ts:617-620`) — the
+///   chart chalk instance is built with `level: 2` regardless of what
+///   `supports-color` detected, so a piped Apple Terminal run still emits
+///   escapes. Every other terminal uses the ambient chalk level, which is
+///   [`crate::tty::colour::level`]'s own detector.
+/// * **`ansi:` tokens fall back to magenta** — legacy's regex only matches
+///   `rgb(...)`, so a palette token like `dark-ansi.text` (`ansi:whiteBright`)
+///   converts to the same byte string the fallback produces, not to its named colour. That lossiness is
+///   legacy's, and [`test_theme_color_to_ansi_falls_back_to_magenta_like_legacy`]
+///   pins it.
+///
+/// Correctly absent from production callers by design: legacy's only consumer
+/// is the unported `/stats` asciichart (`src/components/Stats.tsx:969`), so
+/// this stays as the pinned port of `src/utils/theme.ts:626-639` until the
+/// chart lands — not dead code to remove.
+pub fn theme_color_to_ansi(theme_color: &str) -> String {
+    let level = if env_terminal_is_apple_terminal() {
+        crate::tty::colour::LEVEL_256
+    } else {
+        crate::tty::colour::level()
+    };
+    theme_color_to_ansi_at(level, theme_color)
+}
+
+/// [`theme_color_to_ansi`] with the chalk level supplied, so the level ladder
+/// itself is testable without mutating the process environment: legacy's
+/// `chalkForChart.rgb(r, g, b)('X').slice(0, indexOf('X'))` is exactly the
+/// opening sequence [`crate::tty::colour::encode`] emits for a foreground
+/// [`Color::Rgb`] at that level, and an empty string at level 0 (chalk emits no
+/// escapes there, so legacy's slice is empty too).
+fn theme_color_to_ansi_at(level: i8, theme_color: &str) -> String {
+    match parse_rgb_token(theme_color) {
+        Some((red, green, blue)) => crate::tty::colour::encode(
+            level,
+            ratatui::style::Style::default().fg(ratatui::style::Color::Rgb(red, green, blue)),
+        )
+        .unwrap_or_default(),
+        // `theme.ts:638`: "Fallback to magenta if parsing fails".
+        None => "\u{1b}[35m".to_owned(),
+    }
+}
+
+/// The `rgb` half of legacy's regex, spelled out: `/rgb\(\s?(\d+),\s?(\d+),
+/// \s?(\d+)\s?\)/` searched anywhere in the input, first match wins.
+///
+/// The optional `\s?` is JS `\s`, not ASCII space — both palette spellings
+/// legacy uses (`rgb(175,135,255)` and `rgb(55, 55, 55)`, `theme.ts:441` and
+/// `:488`) match, while a space *before* a comma does not, because the regex
+/// puts `\s?` only after `(`, after each `,`, and before `)`.
+///
+/// Divergence, pinned by [`test_rgb_components_beyond_a_byte_clamp_to_255`]:
+/// legacy's `parseInt` passes channels above 255 straight into the escape
+/// (`\x1b[38;2;300;…`), which ratatui's `u8` channels cannot express; this port
+/// clamps. Unreachable from the palettes themselves — every corpus value is
+/// 0-255 — and the clamp only changes bytes for inputs legacy itself would
+/// render as terminal garbage.
+fn parse_rgb_token(value: &str) -> Option<(u8, u8, u8)> {
+    let chars: Vec<char> = value.chars().collect();
+    // Search candidates in char space: the marker is ASCII, so a char-window
+    // compare is the regex's "first match anywhere" without a byte↔char
+    // conversion.
+    'candidate: for start in 0..chars.len().saturating_sub(3) {
+        if chars[start..start + 4] != ['r', 'g', 'b', '('] {
+            continue;
+        }
+        let mut i = start + 4;
+        let mut channels = [0u64; 3];
+        for (channel, slot) in channels.iter_mut().enumerate() {
+            if channel > 0 {
+                match chars.get(i) {
+                    Some(',') => i += 1,
+                    _ => continue 'candidate,
+                }
+            }
+            if chars.get(i).is_some_and(|c| is_js_whitespace(*c)) {
+                i += 1;
+            }
+            let first_digit = i;
+            while chars.get(i).is_some_and(char::is_ascii_digit) {
+                i += 1;
+            }
+            if i == first_digit {
+                continue 'candidate;
+            }
+            let mut number: u64 = 0;
+            for digit in &chars[first_digit..i] {
+                number = number
+                    .saturating_mul(10)
+                    .saturating_add(digit.to_digit(10).unwrap() as u64);
+            }
+            *slot = number;
+        }
+        if chars.get(i).is_some_and(|c| is_js_whitespace(*c)) {
+            i += 1;
+        }
+        if chars.get(i) == Some(&')') {
+            let [red, green, blue] = channels;
+            return Some((
+                red.min(255) as u8,
+                green.min(255) as u8,
+                blue.min(255) as u8,
+            ));
+        }
+    }
+    None
+}
+
+/// JS `\s` (`ECMAScript WhiteSpace ∪ LineTerminator`), the class legacy's
+/// `\s?` matches. `stripTrailingWhitespace`'s round-81 enumeration of the same
+/// class is the precedent (`ROUND81_EVIDENCE.md`, "spelled out as ECMAScript
+/// `\s`").
+fn is_js_whitespace(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
+/// `env.terminal === 'Apple_Terminal'` (`theme.ts:618`), where `env.terminal`
+/// is `detectTerminal()` (`src/utils/env.ts:143-191`).
+///
+/// The answer only depends on the chain **up to `TERM_PROGRAM`**: every branch
+/// before it returns a name that is not `Apple_Terminal`, and every branch
+/// after it (`TMUX`, `STY`, the Linux terminal variables) only runs when
+/// `TERM_PROGRAM` is unset, which also answers "not Apple Terminal". So this
+/// ports the prefix chain and stops there.
+///
+/// No production caller beyond [`theme_color_to_ansi`] above, which is itself
+/// kept for the unported `/stats` chart (`src/components/Stats.tsx:969`);
+/// legacy anchor `src/utils/theme.ts:618` (`env.terminal === 'Apple_Terminal'`).
+fn env_terminal_is_apple_terminal() -> bool {
+    terminal_name_is_apple(&|key| std::env::var(key).ok())
+}
+
+/// The pure half of [`env_terminal_is_apple_terminal`], over an env lookup, so
+/// the branch order is testable without touching the process environment (the
+/// `OnceLock` in [`crate::tty::colour::level`] samples `TERM_PROGRAM` too, and
+/// a test that mutated it could race that init).
+fn terminal_name_is_apple(env_get: &dyn Fn(&str) -> Option<String>) -> bool {
+    // env.ts:144 — `if (process.env.CURSOR_TRACE_ID) return 'cursor'`.
+    if env_get("CURSOR_TRACE_ID").is_some() {
+        return false;
+    }
+    // env.ts:146-154 — Cursor/Windsurf/Antigravity under WSL via the askpass path.
+    if let Some(askpass) = env_get("VSCODE_GIT_ASKPASS_MAIN") {
+        if askpass.contains("cursor")
+            || askpass.contains("windsurf")
+            || askpass.contains("antigravity")
+        {
+            return false;
+        }
+    }
+    // env.ts:155-164 — bundle-id detection: vscodium, windsurf, Android Studio,
+    // then the JetBrains list.
+    if let Some(bundle) = env_get("__CFBundleIdentifier") {
+        let bundle = bundle.to_lowercase();
+        if bundle.contains("vscodium")
+            || bundle.contains("windsurf")
+            || bundle.contains("com.google.android.studio")
+            || JETBRAINS_IDES.iter().any(|ide| bundle.contains(ide))
+        {
+            return false;
+        }
+    }
+    // env.ts:166-169 — desktop Visual Studio, not VS Code.
+    if env_get("VisualStudioVersion").is_some() {
+        return false;
+    }
+    // env.ts:172-178 — JetBrains-JediTerm.
+    if env_get("TERMINAL_EMULATOR").as_deref() == Some("JetBrains-JediTerm") {
+        return false;
+    }
+    // env.ts:182-187 — TERM checks that outrank TERM_PROGRAM.
+    if let Some(term) = env_get("TERM") {
+        if term == "xterm-ghostty" || term.contains("kitty") {
+            return false;
+        }
+    }
+    // env.ts:189-191 — `return process.env.TERM_PROGRAM`.
+    env_get("TERM_PROGRAM").as_deref() == Some("Apple_Terminal")
+}
+
+/// `JETBRAINS_IDES` (`src/utils/env.ts:123-140`), in file order.
+const JETBRAINS_IDES: [&str; 16] = [
+    "pycharm",
+    "intellij",
+    "webstorm",
+    "phpstorm",
+    "rubymine",
+    "clion",
+    "goland",
+    "rider",
+    "datagrip",
+    "appcode",
+    "dataspell",
+    "aqua",
+    "gateway",
+    "fleet",
+    "jetbrains",
+    "androidstudio",
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tty::colour::{LEVEL_256, LEVEL_BASIC, LEVEL_NONE, LEVEL_TRUECOLOR, encode};
+
+    /// The generated table, re-checked against the golden `bun` capture on every run:
+    /// 414 palette rows + 18 chalk SGR rows + the `default:`-arm row. A failure means either
+    /// the table was hand-edited away from legacy or the oracle was swapped; both are worth
+    /// a red.
+    #[test]
+    fn test_palette_table_matches_legacy_capture() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("golden")
+            .join("theme_legacy_palettes_oracle.tsv");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("cannot read oracle {}: {e}", path.display()));
+        let mut rows = 0;
+        let mut sgr_rows = 0;
+        let mut arm: Option<Vec<String>> = None;
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split('\t').collect();
+            match f[0] {
+                "PALETTES" => {
+                    assert_eq!(f.len(), 4, "malformed oracle row {line:?}");
+                    let got = Theme::from_name(f[1]).token(f[2]);
+                    assert_eq!(
+                        got,
+                        Some(f[3]),
+                        "{}/{}: table says {:?}, oracle says {:?}",
+                        f[1],
+                        f[2],
+                        got,
+                        f[3]
+                    );
+                    rows += 1;
+                }
+                "ANSIGRADE" => {
+                    assert_eq!(f.len(), 3);
+                    let sgr: u8 = f[2].parse().expect("oracle SGR is a number");
+                    // The oracle is the authority, so the table's own number must equal it.
+                    // Without this line `ANSI_SGR` is never compared against the capture and
+                    // a mutated entry stays green: measured, `magentaBright` 95 -> 94 passed
+                    // this test and only failed the mapping test that reads the table.
+                    let table = ANSI_SGR
+                        .iter()
+                        .find(|(n, _)| *n == f[1])
+                        .unwrap_or_else(|| panic!("ANSI_SGR has no entry for {}", f[1]));
+                    assert_eq!(table.1, sgr, "ANSI_SGR table vs oracle: {}", f[1]);
+                    let color = ansi_color(f[1])
+                        .unwrap_or_else(|| panic!("no ratatui mapping for ansi:{}", f[1]));
+                    assert_eq!(
+                        encode(LEVEL_BASIC, Style::default().fg(color)),
+                        Some(format!("\u{1b}[{sgr}m")),
+                        "ansi:{}",
+                        f[1]
+                    );
+                    sgr_rows += 1;
+                }
+                "DEFAULT_ARM" => {
+                    assert_eq!(f.len(), 4);
+                    arm = Some(f[1..].iter().map(ToString::to_string).collect());
+                    // The `default:` ARM of getTheme, reached directly — this row pins the
+                    // switch, not `resolve_setting`, which is the live 'auto' path.
+                    let via_switch = Theme::from_name(f[1]);
+                    assert_eq!(
+                        via_switch.token(f[2]),
+                        Some(f[3]),
+                        "getTheme('{}').{} diverges from the capture",
+                        f[1],
+                        f[2]
+                    );
+                }
+                other => panic!("unknown oracle section {other:?} — capture format changed?"),
+            }
+        }
+        // Totals counted from the oracle's own lines, not remembered.
+        assert_eq!(rows, 414, "PALETTES rows");
+        assert_eq!(sgr_rows, 18, "ANSIGRADE rows");
+        assert_eq!(
+            arm,
+            Some(vec![
+                "auto".into(),
+                "text".into(),
+                "rgb(255,255,255)".into()
+            ])
+        );
+        // Exactly the oracle's coverage: no Rust palette unpinned, no pinned token absent.
+        assert_eq!(PALETTES.len() * TOKEN_COUNT, rows);
+    }
+
+    #[test]
+    fn test_get_theme_switch_ports_the_default_arm() {
+        for name in [
+            "light",
+            "light-ansi",
+            "dark-ansi",
+            "light-daltonized",
+            "dark-daltonized",
+        ] {
+            assert_eq!(theme_for_name(name), name);
+        }
+        // 'dark' reaches the palette through `default:`, which is *why* darkTheme is the
+        // arm and not a case. Garbage must still render.
+        assert_eq!(theme_for_name("dark"), "dark");
+        assert_eq!(theme_for_name("auto"), "dark");
+        assert_eq!(theme_for_name("solarized"), "dark");
+        assert_eq!(theme_for_name(""), "dark");
+    }
+
+    #[test]
+    fn test_auto_is_a_resolution_step_not_a_seventh_palette() {
+        // The premise defect this lane was sent to check: 'auto' must never become a row.
+        assert_eq!(THEME_NAMES.len(), 6);
+        assert_eq!(PALETTES.len(), 6);
+        assert!(!THEME_NAMES.contains(&"auto"));
+        assert!(!PALETTES.iter().any(|(n, _)| *n == "auto"));
+        // Every row of every palette is a colour legacy itself printed.
+        for (name, _) in PALETTES {
+            assert_ne!(*name, "auto");
+            assert!(theme_for_name(name) == *name);
+        }
+    }
+
+    #[test]
+    fn test_colorfgbg_detection_matches_legacy_rule() {
+        use SystemTheme::{Dark, Light};
+        // rxvt convention (`systemTheme.ts:104-118`): bg 0-6 and 8 dark; 7 and 9-15 light.
+        for bg in 0u8..=6 {
+            assert_eq!(detect_system_theme(&format!("15;{bg}")), Dark, "bg {bg}");
+        }
+        assert_eq!(detect_system_theme("15;7"), Light);
+        assert_eq!(detect_system_theme("0;8"), Dark);
+        for bg in 9u8..=15 {
+            assert_eq!(detect_system_theme(&format!("0;{bg}")), Light, "bg {bg}");
+        }
+        // `fg;other;bg`: the LAST field wins.
+        assert_eq!(detect_system_theme("15;4;7"), Light);
+        // legacy's bail-outs: unset, empty field, non-integer, out of range, fractional.
+        for raw in ["", "15;", ";", "abc", "15;16", "15;-1", "15;7.5"] {
+            assert_eq!(
+                detect_system_theme(raw),
+                Dark,
+                "{raw:?} must fall back to dark"
+            );
+        }
+        // Whitespace tolerated by Number() — and `-0` is 0, so dark.
+        assert_eq!(detect_system_theme("15; 7"), Light);
+        assert_eq!(detect_system_theme("15;-0"), Dark);
+    }
+
+    #[test]
+    fn test_auto_resolves_to_the_terminal_not_to_a_hardcoded_dark() {
+        // The load-bearing difference from the version of this file that had 'auto' as a
+        // table row: with a light terminal hint, 'auto' must give light pixels.
+        assert_eq!(resolve_setting("auto"), system_theme_name().theme_name());
+        // The pure half, so this assertion cannot depend on this box's env.
+        assert_eq!(detect_system_theme("15;7").theme_name(), "light");
+        assert_eq!(detect_system_theme("15;0").theme_name(), "dark");
+        // A light terminal: 'auto' is light, and the light palette really differs.
+        let light = Theme::from_name("light");
+        let dark = Theme::from_name("dark");
+        assert_ne!(light.token("text"), dark.token("text"));
+        assert_eq!(dark.token("text"), Some("rgb(255,255,255)"));
+        assert_eq!(light.token("text"), Some("rgb(0,0,0)"));
+        // An explicit setting is NOT overridden by the terminal.
+        assert_eq!(resolve_setting("light-daltonized"), "light-daltonized");
+        assert_eq!(resolve_setting("dark-ansi"), "dark-ansi");
+    }
+
+    #[test]
+    fn test_every_palette_carries_every_token_in_legacy_form() {
+        for (name, table) in PALETTES {
+            assert_eq!(table.len(), TOKEN_COUNT, "{name}");
+            for (i, (key, value)) in table.iter().enumerate() {
+                assert_eq!(*key, TOKEN_KEYS[i], "{name}");
+                assert!(
+                    value.starts_with("rgb(") || value.starts_with("ansi:"),
+                    "{name}/{key} = {value:?} is neither spelling legacy uses"
+                );
+                assert!(
+                    parse_color(value).is_some(),
+                    "{name}/{key} = {value:?} does not parse"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_token_lookup_follows_the_resolved_name_and_legacy_spelling() {
+        // The two rgb spellings legacy uses, both preserved verbatim.
+        assert_eq!(
+            Theme::from_name("dark").token("autoAccept"),
+            Some("rgb(175,135,255)")
+        );
+        assert_eq!(
+            Theme::from_name("dark").token("userMessageBackground"),
+            Some("rgb(55, 55, 55)")
+        );
+        assert_eq!(Theme::from_name("dark").token("noSuchToken"), None);
+        // legacy's one deliberate non-ANSI token inside an ANSI palette (`theme.ts:320`).
+        assert_eq!(
+            Theme::from_name("dark-ansi").token("professionalBlue"),
+            Some("rgb(106,155,204)")
+        );
+        // Daltonized really does swap the semantic colours: success becomes blue.
+        assert_eq!(
+            Theme::from_name("light-daltonized").token("success"),
+            Some("rgb(0,102,153)")
+        );
+        assert_eq!(
+            Theme::from_name("light").token("success"),
+            Some("rgb(44,122,57)")
+        );
+        // The `error` token, whose four arms the transcript marker sites use.
+        assert_eq!(
+            Theme::from_name("dark").token("error"),
+            Some("rgb(255,107,128)")
+        );
+        assert_eq!(
+            Theme::from_name("light-ansi").token("error"),
+            Some("ansi:red")
+        );
+    }
+
+    #[test]
+    fn test_ansi_names_encode_to_captured_sgr() {
+        // Every name the corpus carries, run through the PRODUCTION encoder at basic level,
+        // must print the SGR number chalk printed for it. This is the test that catches the
+        // ratatui `Gray`/`White` off-by-one-row trap.
+        for (name, sgr) in ANSI_SGR {
+            let color = ansi_color(name).unwrap_or_else(|| panic!("no mapping for {name}"));
+            let code = encode(LEVEL_BASIC, Style::default().fg(color))
+                .unwrap_or_else(|| panic!("encoder dropped {name}"));
+            assert_eq!(code, format!("\u{1b}[{sgr}m"), "{name}");
+        }
+        // legacy's palettes never spell gray/grey; they are pinned aliases only.
+        assert!(!PALETTES.iter().any(|(_, table)| {
+            table
+                .iter()
+                .any(|(_, v)| v.ends_with(":gray") || v.ends_with(":grey"))
+        }));
+    }
+
+    #[test]
+    fn test_theme_colours_still_downgrade_with_the_support_level() {
+        // The two axes stay independent: the theme hands the encoder a truecolor token and
+        // the ladder alone decides how deep it prints. dark.autoAccept = rgb(175,135,255).
+        let style = Theme::from_name("dark")
+            .style("autoAccept")
+            .expect("token exists");
+        assert_eq!(
+            encode(LEVEL_TRUECOLOR, style),
+            Some("\u{1b}[38;2;175;135;255m".to_owned())
+        );
+        assert_ne!(
+            encode(LEVEL_256, style),
+            encode(LEVEL_TRUECOLOR, style),
+            "256 must not print a truecolor sequence"
+        );
+        assert!(encode(LEVEL_BASIC, style).is_some());
+        assert_eq!(
+            encode(LEVEL_NONE, style),
+            None,
+            "level 0 emits no attributes whatever the theme says"
+        );
+        // An ansi: token is basic at every level >= 1 (colour.rs: it never changes).
+        let ansi = Theme::from_name("dark-ansi").style("text").expect("token");
+        assert_eq!(
+            encode(LEVEL_TRUECOLOR, ansi),
+            encode(LEVEL_BASIC, ansi),
+            "dark-ansi text is ansi:whiteBright"
+        );
+        assert_eq!(encode(LEVEL_TRUECOLOR, ansi), Some("\u{1b}[97m".to_owned()));
+    }
+
+    #[test]
+    fn test_read_path_resolves_the_persisted_setting() {
+        // A file-backed round trip of exactly what `from_settings` reads. The env var is
+        // process-global, hence the lock and the restore-before-assert discipline that
+        // `tty.rs:19092` already uses for USER_TYPE.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let dir = std::env::temp_dir().join("r62-theme-config");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp config dir");
+        let previous = std::env::var_os("CLAUDEX_CONFIG_DIR");
+
+        write_theme_config(&dir, r#"{"theme": "light-daltonized"}"#);
+        let theme = with_config_dir(&dir, &previous, Theme::from_settings);
+        assert_eq!(theme.setting, "light-daltonized");
+        assert_eq!(theme.name, "light-daltonized");
+        assert_eq!(theme.token("bashBorder"), Some("rgb(0,102,204)"));
+
+        // A non-string value is the shape `config_string` treats as unset → 'auto' → the
+        // terminal, which on a box with no COLORFGBG is legacy's documented dark.
+        write_theme_config(&dir, r#"{"theme": 5}"#);
+        let theme = with_config_dir(&dir, &previous, Theme::from_settings);
+        assert_eq!(theme.setting, "auto", "a corrupt value must read as unset");
+        assert_eq!(theme.name, system_theme_name().theme_name());
+
+        // An explicit 'auto' behaves the same way, and is not a special case anywhere.
+        write_theme_config(&dir, r#"{"theme": "auto"}"#);
+        let theme = with_config_dir(&dir, &previous, Theme::from_settings);
+        assert_eq!(theme.name, system_theme_name().theme_name());
+
+        // No file at all: the absent-setting default.
+        let theme = with_config_dir(&dir.join("nowhere"), &previous, Theme::from_settings);
+        assert_eq!((theme.setting.as_str(), theme.name), ("auto", "dark"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_theme_config(dir: &std::path::Path, body: &str) {
+        std::fs::write(dir.join("config.json"), body).expect("write config");
+    }
+
+    /// Point `CLAUDEX_CONFIG_DIR` at `dir` for one call, then restore it. `unsafe` for the
+    /// same reason `tty.rs:19092` is: edition 2024 makes env mutation unsafe, and this holds
+    /// a lock across the write so no sibling test observes the swap.
+    fn with_config_dir<T>(
+        dir: &std::path::Path,
+        previous: &Option<std::ffi::OsString>,
+        run: impl FnOnce() -> T,
+    ) -> T {
+        unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", dir) };
+        let value = run();
+        match previous {
+            Some(value) => unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", value) },
+            None => unsafe { std::env::remove_var("CLAUDEX_CONFIG_DIR") },
+        }
+        value
+    }
+
+    #[test]
+    fn test_no_color_is_not_honoured_on_this_axis() {
+        // colour.rs documents that legacy's ladder is chalk's and that honouring NO_COLOR
+        // would be a Rust-side enhancement legacy lacks. Pinning that the theme path does
+        // not smuggle it in: a token resolves identically whatever the env says, and
+        // suppression belongs to the ladder.
+        let error = Theme::from_name("light-daltonized").color("error");
+        assert_eq!(error, Some(Color::Rgb(204, 0, 0)));
+        assert_eq!(
+            encode(LEVEL_NONE, Style::default().fg(error.unwrap())),
+            None,
+            "the ladder, not the theme, is where colour is dropped"
+        );
+    }
+
+    #[test]
+    fn test_theme_settings_is_auto_plus_the_names() {
+        // theme.ts:103 — `['auto', ...THEME_NAMES]`, same order.
+        assert_eq!(THEME_SETTINGS[0], "auto");
+        assert_eq!(&THEME_SETTINGS[1..], THEME_NAMES.as_slice());
+        // The other vocabulary list in the binary, /theme's picker
+        // (commands::THEME_OPTIONS), must spell the same seven settings so the
+        // setter can never write a value resolve_setting cannot read. The
+        // picker's ORDER is its own (display order), so this is a set check.
+        let mut picker: Vec<&str> = crate::commands::THEME_OPTIONS
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        picker.sort_unstable();
+        let mut settings = THEME_SETTINGS.to_vec();
+        settings.sort_unstable();
+        assert_eq!(
+            picker, settings,
+            "/theme's vocabulary drifted from THEME_SETTINGS"
+        );
+    }
+
+    #[test]
+    fn test_theme_color_to_ansi_at_truecolor_is_chalks_open_sequence() {
+        // theme.ts:634-635 — `chalkForChart.rgb(r, g, b)('X').slice(0, indexOf('X'))`
+        // at level 3 is exactly `ESC[38;2;r;g;bm`. Two literals plus a
+        // corpus-wide cross-check against the token's own parse.
+        assert_eq!(
+            theme_color_to_ansi_at(LEVEL_TRUECOLOR, "rgb(177,185,249)"),
+            "\u{1b}[38;2;177;185;249m"
+        );
+        // The spaced spelling the dark background tokens use (theme.ts:488).
+        assert_eq!(
+            theme_color_to_ansi_at(LEVEL_TRUECOLOR, "rgb(55, 55, 55)"),
+            "\u{1b}[38;2;55;55;55m"
+        );
+        for (name, table) in PALETTES {
+            for (key, value) in table.iter() {
+                // Only an `rgb(` spelling reaches the conversion; everything
+                // else — every `ansi:` token of the two ANSI palettes — is
+                // legacy's magenta fallback.
+                let expected = if value.starts_with("rgb(") {
+                    match parse_color(value) {
+                        Some(Color::Rgb(red, green, blue)) => {
+                            format!("\u{1b}[38;2;{red};{green};{blue}m")
+                        }
+                        other => panic!(
+                            "{name}/{key}: an rgb( value the theme parser rejects: {other:?}"
+                        ),
+                    }
+                } else {
+                    "\u{1b}[35m".to_owned()
+                };
+                assert_eq!(
+                    theme_color_to_ansi_at(LEVEL_TRUECOLOR, value),
+                    expected,
+                    "{name}/{key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_theme_color_to_ansi_at_256_matches_chalk_quantization() {
+        // Hand-computed from chalk's rgbToAnsi256, the same function
+        // colour.rs:667 ports: 16 + 36*round(r/255*5) + 6*round(g/255*5) +
+        // round(b/255*5), greyscale pulled out.
+        // dark.claude rgb(215,119,87): round(4.216)=4, round(2.333)=2,
+        // round(1.706)=2 → 16+144+12+2 = 174.
+        assert_eq!(
+            theme_color_to_ansi_at(LEVEL_256, "rgb(215,119,87)"),
+            "\u{1b}[38;5;174m"
+        );
+        // dark.text rgb(255,255,255) is greyscale > 248 → 231.
+        assert_eq!(
+            theme_color_to_ansi_at(LEVEL_256, "rgb(255,255,255)"),
+            "\u{1b}[38;5;231m"
+        );
+        // dark.autoAccept rgb(175,135,255): 3,3,5 → 16+108+18+5 = 147.
+        assert_eq!(
+            theme_color_to_ansi_at(LEVEL_256, "rgb(175,135,255)"),
+            "\u{1b}[38;5;147m"
+        );
+        // The 256 answer is what the ladder itself produces for the colour, so
+        // the theme converter adds no arithmetic of its own.
+        let style = Style::default().fg(Color::Rgb(215, 119, 87));
+        assert_eq!(
+            theme_color_to_ansi_at(LEVEL_256, "rgb(215,119,87)"),
+            encode(LEVEL_256, style).unwrap()
+        );
+    }
+
+    #[test]
+    fn test_theme_color_to_ansi_at_basic_downgrades_through_the_ladder() {
+        // Level 1: chalk falls back through ansi256 → ansi16, a bare code. The
+        // exact number is the ladder's decision; the converter must not print a
+        // 256 or truecolor sequence there.
+        let code = theme_color_to_ansi_at(LEVEL_BASIC, "rgb(215,119,87)");
+        assert_eq!(
+            code,
+            encode(LEVEL_BASIC, Style::default().fg(Color::Rgb(215, 119, 87))).unwrap()
+        );
+        assert!(code.starts_with("\u{1b}["));
+        assert!(code.ends_with('m'));
+        assert!(!code.contains(";5;"), "no 256 sequence at level 1: {code}");
+        assert!(
+            !code.contains(";2;"),
+            "no truecolor sequence at level 1: {code}"
+        );
+        // Level 0: chalk emits no escapes, so legacy's slice is the empty string.
+        assert_eq!(theme_color_to_ansi_at(LEVEL_NONE, "rgb(1,2,3)"), "");
+        assert_eq!(
+            theme_color_to_ansi_at(LEVEL_NONE, "rgb(1 ,2,3)"),
+            "\u{1b}[35m",
+            "the fallback is not level-gated: a non-rgb token stays magenta"
+        );
+    }
+
+    #[test]
+    fn test_theme_color_to_ansi_falls_back_to_magenta_like_legacy() {
+        // theme.ts:637-638 — anything the regex does not match, including the
+        // ansi: spellings the ANSI palettes are full of.
+        for token in [
+            "ansi:red",
+            "ansi:whiteBright",
+            "",
+            "rgb(1 ,2,3)", // space BEFORE the comma: no `\s?` there
+            "rgb(1,2",     // unterminated
+            "rgb(1,2,3",   // missing )
+            "rgba(1,2,3)", // wrong prefix
+            "rgb(a,b,c)",  // non-digits
+            "rgb(1,2,3)x", // trailing junk inside... no: junk after ) still matches
+        ] {
+            let expected = if token == "rgb(1,2,3)x" {
+                // The regex is unanchored: `rgb(1,2,3)x` matches the rgb token
+                // and the x is irrelevant, like `String.match` semantics.
+                "\u{1b}[38;2;1;2;3m".to_owned()
+            } else {
+                "\u{1b}[35m".to_owned()
+            };
+            assert_eq!(
+                theme_color_to_ansi_at(LEVEL_TRUECOLOR, token),
+                expected,
+                "{token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_rgb_space_tolerance_matches_the_legacy_regex() {
+        // `\s?` sits after `rgb(`, after each `,`, and before `)`.
+        assert_eq!(parse_rgb_token("rgb( 12,34,56 )"), Some((12, 34, 56)));
+        assert_eq!(parse_rgb_token("rgb(12, 34, 56)"), Some((12, 34, 56)));
+        assert_eq!(
+            parse_rgb_token("rgb(12  ,  34  ,  56  )"),
+            None,
+            "two spaces: the regex quantifier is `?`, not `*`"
+        );
+        assert_eq!(
+            parse_rgb_token("rgb(12 ,34,56)"),
+            None,
+            "space before a comma does not match"
+        );
+        assert_eq!(
+            parse_rgb_token("x rgb(1,2,3) y"),
+            Some((1, 2, 3)),
+            "unanchored search, like String.match"
+        );
+        assert_eq!(parse_rgb_token("junk"), None);
+        // JS `\s` is not ASCII-only: NBSP matches too.
+        assert_eq!(parse_rgb_token("rgb(\u{a0}12,34,56)"), Some((12, 34, 56)));
+    }
+
+    #[test]
+    fn test_rgb_components_beyond_a_byte_clamp_to_255() {
+        // The pinned divergence (see parse_rgb_token's doc): legacy's parseInt
+        // would pass 300 through to the escape; ratatui's u8 cannot. The
+        // palettes never produce this — the clamp is for arbitrary input only.
+        assert_eq!(parse_rgb_token("rgb(300,0,0)"), Some((255, 0, 0)));
+        assert_eq!(
+            parse_rgb_token("rgb(00,07,012)"),
+            Some((0, 7, 12)),
+            "decimal parseInt, leading zeros included"
+        );
+    }
+
+    #[test]
+    fn test_terminal_name_is_apple_follows_detect_terminal_order() {
+        // env.ts:143-191, only the prefix that can answer the Apple question.
+        let get = |pairs: &[(&str, &str)]| {
+            let owned: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |key: &str| owned.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        };
+        let apple = [("TERM_PROGRAM", "Apple_Terminal")];
+        assert!(terminal_name_is_apple(&get(&apple)));
+        // An earlier branch outranks TERM_PROGRAM.
+        assert!(!terminal_name_is_apple(&get(&[
+            ("CURSOR_TRACE_ID", "1"),
+            ("TERM_PROGRAM", "Apple_Terminal"),
+        ])));
+        assert!(!terminal_name_is_apple(&get(&[
+            ("VSCODE_GIT_ASKPASS_MAIN", "/x/cursor/askpass"),
+            ("TERM_PROGRAM", "Apple_Terminal"),
+        ])));
+        assert!(!terminal_name_is_apple(&get(&[
+            ("__CFBundleIdentifier", "com.jetbrains.intellij"),
+            ("TERM_PROGRAM", "Apple_Terminal"),
+        ])));
+        assert!(!terminal_name_is_apple(&get(&[
+            ("VisualStudioVersion", "17.0"),
+            ("TERM_PROGRAM", "Apple_Terminal"),
+        ])));
+        assert!(!terminal_name_is_apple(&get(&[
+            ("TERMINAL_EMULATOR", "JetBrains-JediTerm"),
+            ("TERM_PROGRAM", "Apple_Terminal"),
+        ])));
+        assert!(!terminal_name_is_apple(&get(&[
+            ("TERM", "xterm-ghostty"),
+            ("TERM_PROGRAM", "Apple_Terminal"),
+        ])));
+        assert!(!terminal_name_is_apple(&get(&[
+            ("TERM", "xterm-kitty"),
+            ("TERM_PROGRAM", "Apple_Terminal"),
+        ])));
+        // Not Apple by spelling.
+        assert!(!terminal_name_is_apple(&get(&[(
+            "TERM_PROGRAM",
+            "iTerm.app"
+        )])));
+        assert!(!terminal_name_is_apple(&get(&[])));
+    }
+}

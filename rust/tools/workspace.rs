@@ -1,0 +1,1659 @@
+//! Workspace roots, path resolution and read-snapshot bookkeeping.
+//!
+//! Every file-touching tool resolves its path through [`Workspace`] so that
+//! symlinks cannot escape the configured roots, and every mutating tool
+//! compares the on-disk content against the last snapshot recorded by `Read`
+//! before writing.
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+// A single tool executor is already serial, but this process-wide lock also
+// prevents two executors from read-check-write racing on the same path.
+// Cross-process locking remains an integration concern.
+static PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+static READ_REVISION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn path_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
+    let locks = PATH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = locks
+        .lock()
+        .map_err(|_| anyhow::anyhow!("tool path lock registry is poisoned"))?;
+    Ok(locks
+        .entry(path.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone())
+}
+
+/// `semanticNumber`'s coercion test (`src/utils/semanticNumber.ts`):
+/// `/^-?\d+(\.\d+)?$/`. Quoted numbers are the model's common formatting
+/// slip; anything else must stay a string and fail the field's own check.
+fn is_semantic_number_literal(text: &str) -> bool {
+    let body = text.strip_prefix('-').unwrap_or(text);
+    let mut parts = body.split('.');
+    let (Some(whole), fraction, None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if whole.is_empty() || !whole.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    match fraction {
+        None => true,
+        Some(fraction) => {
+            !fraction.is_empty() && fraction.bytes().all(|byte| byte.is_ascii_digit())
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ReadState {
+    content: String,
+    partial_view: bool,
+    revision: u64,
+    /// Legacy's `FileState.timestamp` (`src/utils/fileStateCache.ts:6`): the
+    /// file's mtime in ms, `Math.floor`ed (`src/utils/file.ts:67`). `None` when
+    /// the seeder recorded no mtime, which only means the entry can never match
+    /// the dedup branch's `mtimeMs === existingState.timestamp` test.
+    mtime_ms: Option<u64>,
+    /// Legacy's `FileState.offset`. **`None` is load-bearing**: `Edit`/`Write`/
+    /// `Bash`/`NotebookEdit` all store `offset: undefined`
+    /// (`FileEditTool.ts:520-525`, `FileWriteTool.ts:332-337`,
+    /// `BashTool.tsx:404-409`, `NotebookEditTool.ts:437-441`), and Read's dedup
+    /// branch requires `existingState.offset !== undefined`
+    /// (`FileReadTool.ts:547-556`) — their entry reflects the POST-write mtime,
+    /// so deduping would point the model at pre-edit content.
+    offset: Option<usize>,
+    /// Legacy's `FileState.limit`, compared exactly alongside `offset`.
+    limit: Option<usize>,
+}
+
+impl ReadState {
+    /// A state recorded without a served range — the shape every
+    /// `Edit`/`Write`/`Bash`/`NotebookEdit` seed has in legacy, and so never a
+    /// dedup candidate.
+    fn unrounded(content: String, partial_view: bool, revision: u64) -> Self {
+        ReadState {
+            content,
+            partial_view,
+            revision,
+            mtime_ms: None,
+            offset: None,
+            limit: None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Workspace {
+    root: PathBuf,
+    roots: Vec<PathBuf>,
+    /// `getOriginalCwd()` (`src/bootstrap/state.ts:500`): the session's project
+    /// root. A shell `cd` moves `root`/`roots[0]` through
+    /// [`Workspace::update_shell_cwd`], but this stays put so the executor can
+    /// return to it and can test a reported directory against the allowed
+    /// working directories. [`Workspace::switch_root`] moves it because
+    /// legacy's worktree tools call `setOriginalCwd` (`:515`) as they switch.
+    original_root: PathBuf,
+    /// Whether successful foreground shell calls may move this workspace's
+    /// primary root. Main sessions keep this enabled; agent and worker forks
+    /// disable it so their private shell state cannot leak back into the
+    /// parent executor.
+    cwd_updates_enabled: bool,
+    /// Original content, not just timestamp: all writes compare the last read snapshot.
+    reads: HashMap<PathBuf, ReadState>,
+    instruction_read_targets: Vec<PathBuf>,
+    /// Legacy's `loadedNestedMemoryPaths` (`Tool.ts:217`): instruction files
+    /// already injected as attachments this session.
+    loaded_instructions: Vec<PathBuf>,
+}
+
+impl Clone for Workspace {
+    fn clone(&self) -> Self {
+        Self {
+            root: self.root.clone(),
+            roots: self.roots.clone(),
+            original_root: self.original_root.clone(),
+            cwd_updates_enabled: self.cwd_updates_enabled,
+            reads: self.reads.clone(),
+            // A worker inherits read knowledge, not the parent's pending
+            // post-tool notifications. Only its own successful Reads enqueue.
+            instruction_read_targets: Vec::new(),
+            // What the session has already injected IS durable knowledge, like
+            // `reads`: a clone that forgot it would re-inject a rule the parent
+            // already put in the conversation.
+            loaded_instructions: self.loaded_instructions.clone(),
+        }
+    }
+}
+
+impl Workspace {
+    pub fn new(root: &Path, additional: &[PathBuf]) -> Result<Self> {
+        let primary = root
+            .canonicalize()
+            .with_context(|| format!("workspace does not exist: {}", root.display()))?;
+        if !primary.is_dir() {
+            bail!("workspace is not a directory: {}", primary.display());
+        }
+        let mut roots = vec![primary.clone()];
+        for directory in additional {
+            let canonical = directory.canonicalize().with_context(|| {
+                format!(
+                    "additional workspace does not exist: {}",
+                    directory.display()
+                )
+            })?;
+            if !canonical.is_dir() {
+                bail!(
+                    "additional workspace is not a directory: {}",
+                    canonical.display()
+                );
+            }
+            if !roots.iter().any(|existing| existing == &canonical) {
+                roots.push(canonical);
+            }
+        }
+        Ok(Self {
+            root: primary.clone(),
+            roots,
+            original_root: primary,
+            cwd_updates_enabled: true,
+            reads: HashMap::new(),
+            instruction_read_targets: Vec::new(),
+            loaded_instructions: Vec::new(),
+        })
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Enable or disable shell-driven cwd updates for this executor. Agent
+    /// hosts and parallel worker forks call this with `false`; the owning
+    /// session leaves it enabled so `cd` persists across Bash calls.
+    pub(crate) fn set_cwd_updates_enabled(&mut self, enabled: bool) {
+        self.cwd_updates_enabled = enabled;
+    }
+
+    /// Adopt the physical directory reported by a successful foreground shell
+    /// command. This mirrors `setCwd` in the legacy shell provider while
+    /// preserving read snapshots: changing directories does not invalidate
+    /// content already read from absolute paths.
+    pub(crate) fn update_shell_cwd(&mut self, path: &Path) -> Result<bool> {
+        if !self.cwd_updates_enabled {
+            return Ok(false);
+        }
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("shell cwd does not exist: {}", path.display()))?;
+        if !canonical.is_dir() {
+            bail!("shell cwd is not a directory: {}", canonical.display());
+        }
+        if canonical == self.root {
+            return Ok(false);
+        }
+        self.root = canonical.clone();
+        if self.roots.is_empty() {
+            self.roots.push(canonical);
+        } else {
+            self.roots[0] = canonical;
+        }
+        Ok(true)
+    }
+
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// `getOriginalCwd()`: where a shell directory outside the project is
+    /// reset to, and the first of legacy's `allWorkingDirectories`.
+    pub(crate) fn original_root(&self) -> &Path {
+        &self.original_root
+    }
+
+    /// `allWorkingDirectories(toolPermissionContext)`
+    /// (`src/utils/permissions/filesystem.ts:668-674`): the original cwd plus
+    /// every `--add-dir` root. Unlike [`Workspace::roots`], this is not moved
+    /// by a shell `cd`; only a worktree switch rewrites the original.
+    pub(crate) fn allowed_roots(&self) -> Vec<PathBuf> {
+        let mut allowed = Vec::new();
+        if !self.original_root.as_os_str().is_empty() {
+            allowed.push(self.original_root.clone());
+        }
+        allowed.extend(self.roots.iter().skip(1).cloned());
+        allowed
+    }
+
+    /// `setCwd(originalCwd)` (`src/utils/Shell.ts:447`): move the primary root
+    /// back without touching additional roots or read snapshots. Returns
+    /// whether the root actually moved.
+    pub(crate) fn reset_shell_cwd(&mut self) -> bool {
+        if !self.cwd_updates_enabled || self.original_root.as_os_str().is_empty() {
+            return false;
+        }
+        if self.root == self.original_root {
+            return false;
+        }
+        self.root = self.original_root.clone();
+        if self.roots.is_empty() {
+            self.roots.push(self.original_root.clone());
+        } else {
+            self.roots[0] = self.original_root.clone();
+        }
+        true
+    }
+
+    /// Move the primary workspace root, the `EnterWorktree`/`ExitWorktree`
+    /// equivalent of legacy's `process.chdir` + `setCwd`.
+    ///
+    /// Read snapshots are dropped, because they belong to the tree being left
+    /// behind: keeping them would let an `Edit` inside a fresh worktree be
+    /// validated against content read from the old directory. Additional roots
+    /// stay, so `--add-dir` survives a worktree switch the way the legacy
+    /// permission context does. The original root moves too, because the
+    /// worktree tools call `setOriginalCwd` as they switch
+    /// (`src/tools/EnterWorktreeTool/EnterWorktreeTool.ts:96`).
+    pub fn switch_root(&mut self, path: &Path) -> Result<()> {
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("workspace does not exist: {}", path.display()))?;
+        if !canonical.is_dir() {
+            bail!("workspace is not a directory: {}", canonical.display());
+        }
+        self.root = canonical.clone();
+        self.original_root = canonical.clone();
+        if self.roots.is_empty() {
+            self.roots.push(canonical);
+        } else {
+            self.roots[0] = canonical;
+        }
+        self.reads.clear();
+        self.instruction_read_targets.clear();
+        // `loaded_instructions` deliberately survives: it records what this
+        // session already put into the conversation, which is not a property of
+        // the directory being left behind. Paths are absolute, so the new tree
+        // cannot collide with them.
+        Ok(())
+    }
+
+    pub fn add_root(&mut self, path: &Path) -> Result<()> {
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("workspace does not exist: {}", path.display()))?;
+        if !canonical.is_dir() {
+            bail!("workspace is not a directory: {}", canonical.display());
+        }
+        if !self.roots.contains(&canonical) {
+            self.roots.push(canonical);
+        }
+        Ok(())
+    }
+
+    pub fn contains_path(&self, path: &Path) -> bool {
+        self.roots.iter().any(|root| path.starts_with(root))
+    }
+
+    /// Resolve a `path` input (search roots) or the workspace root by default.
+    pub fn resolve_search(&self, input: &Value) -> Result<PathBuf> {
+        let requested = input
+            .get("path")
+            .map(|value| {
+                value
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .context("path must be a nonempty string")
+            })
+            .transpose()?
+            .unwrap_or(".");
+        let path = Path::new(requested);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root.join(path)
+        };
+        let canonical = path
+            .canonicalize()
+            .with_context(|| format!("search path does not exist: {requested}"))?;
+        if !self.contains_path(&canonical) {
+            bail!("search path is outside the workspace");
+        }
+        Ok(canonical)
+    }
+
+    /// Resolve a `file_path` input, allowing paths that do not exist yet as
+    /// long as their parent is inside a workspace root.
+    pub fn resolve_file(&self, input: &Value) -> Result<PathBuf> {
+        let requested = input
+            .get("file_path")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .context("tool requires file_path")?;
+        let path = Path::new(requested);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root.join(path)
+        };
+        // Resolve the parent even for a new file, so symlinks cannot escape the workspace.
+        let parent = path
+            .parent()
+            .context("file_path must have a parent")?
+            .canonicalize()
+            .with_context(|| format!("parent does not exist: {requested}"))?;
+        if !self.contains_path(&parent) {
+            bail!("file path is outside the workspace");
+        }
+        let name = path.file_name().context("file_path must name a file")?;
+        let path = parent.join(name);
+        if path.exists() {
+            let resolved = path.canonicalize()?;
+            if !self.contains_path(&resolved) {
+                bail!("file path is outside the workspace");
+            }
+            return Ok(resolved);
+        }
+        Ok(path)
+    }
+
+    /// Resolve an absolute-or-relative path outside the `file_path` convention
+    /// (used by NotebookEdit's `notebook_path`, which legacy treats as absolute).
+    pub fn resolve_notebook(&self, requested: &str) -> Result<PathBuf> {
+        if requested.is_empty() {
+            bail!("tool requires notebook_path");
+        }
+        let path = Path::new(requested);
+        let path = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root.join(path)
+        };
+        let parent = path
+            .parent()
+            .context("notebook_path must have a parent")?
+            .canonicalize()
+            .with_context(|| format!("parent does not exist: {requested}"))?;
+        if !self.contains_path(&parent) {
+            bail!("notebook path is outside the workspace");
+        }
+        let name = path.file_name().context("notebook_path must name a file")?;
+        let path = parent.join(name);
+        if path.exists() {
+            let resolved = path.canonicalize()?;
+            if !self.contains_path(&resolved) {
+                bail!("notebook path is outside the workspace");
+            }
+            return Ok(resolved);
+        }
+        Ok(path)
+    }
+
+    /// Normalize a path into the read-snapshot key space.
+    ///
+    /// Callers reach this module with paths built in different ways (the `Read`
+    /// tool resolves through [`Workspace::resolve_file`], while a caller may
+    /// hand over a path it constructed itself). Canonicalizing the key keeps
+    /// both views of the same file in one bucket, so a read recorded by one
+    /// tool is visible to the next.
+    fn read_key(path: &Path) -> PathBuf {
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    pub fn record_read(&mut self, path: PathBuf, content: String) {
+        self.record_read_state(path, content, false);
+    }
+
+    /// Instruction attachments cache the bytes read from disk, not the
+    /// rendered/stripped view. They do not themselves trigger another load.
+    pub fn record_instruction_attachment(
+        &mut self,
+        path: PathBuf,
+        raw_content: String,
+        partial_view: bool,
+    ) {
+        self.record_read_state(path, raw_content, partial_view);
+    }
+
+    fn record_read_state(&mut self, path: PathBuf, content: String, partial_view: bool) {
+        let revision = READ_REVISION.fetch_add(1, Ordering::Relaxed);
+        self.reads.insert(
+            Self::read_key(&path),
+            ReadState::unrounded(content, partial_view, revision),
+        );
+    }
+
+    /// Record a text `Read` that served the range `(offset, limit)` from
+    /// `content`, with the file's mtime at read time.
+    ///
+    /// Legacy's text arm (`FileReadTool.ts:1032-1037`) is the ONLY seeder that
+    /// stores a range, and the dedup branch (`:547-556`) requires it, so this is
+    /// the only method whose entry can ever dedup. `offset` is the RAW parameter
+    /// (legacy's `offset` after `= 1` defaulting), not the slice index, and
+    /// `limit` is `None` when the caller gave none — both are compared exactly.
+    pub fn record_read_range(
+        &mut self,
+        path: PathBuf,
+        content: String,
+        offset: usize,
+        limit: Option<usize>,
+        mtime_ms: Option<u64>,
+    ) {
+        let revision = READ_REVISION.fetch_add(1, Ordering::Relaxed);
+        self.reads.insert(
+            Self::read_key(&path),
+            ReadState {
+                content,
+                partial_view: false,
+                revision,
+                mtime_ms,
+                offset: Some(offset),
+                limit,
+            },
+        );
+    }
+
+    /// Whether a `Read` of `(offset, limit)` may answer with
+    /// [`FILE_UNCHANGED_STUB`](super::file_tools::FILE_UNCHANGED_STUB).
+    ///
+    /// The whole of `FileReadTool.ts:547-573`, in its own order:
+    ///
+    /// 1. no entry → no dedup;
+    /// 2. `existingState.isPartialView` → no dedup (`:549`);
+    /// 3. `existingState.offset === undefined` → no dedup (`:550`), which is how
+    ///    an `Edit`/`Write` seed is excluded;
+    /// 4. `offset` AND `limit` both equal the recorded ones (`:552-553`);
+    /// 5. the CURRENT mtime, floored, equals the recorded `timestamp` (`:556-557`).
+    ///
+    /// A failed `stat` returns `false` and the caller falls through to a full
+    /// read — legacy's `catch {}` around the stat (`:569-571`) swallows it rather
+    /// than erroring.
+    ///
+    /// `killswitched` is legacy's `tengu_read_dedup_killswitch` (`:536-543`).
+    /// GrowthBook is not wired in this build, so production passes `false`
+    /// (killswitch off ⇒ dedup enabled, which is legacy's 3P default at `:533-535`)
+    /// and there is deliberately no config key standing in for it.
+    pub fn read_is_unchanged(
+        &self,
+        path: &Path,
+        offset: usize,
+        limit: Option<usize>,
+        killswitched: bool,
+    ) -> bool {
+        if killswitched {
+            return false;
+        }
+        let Some(existing) = self.reads.get(&Self::read_key(path)) else {
+            return false;
+        };
+        if existing.partial_view {
+            return false;
+        }
+        let Some(recorded_offset) = existing.offset else {
+            return false;
+        };
+        if recorded_offset != offset || existing.limit != limit {
+            return false;
+        }
+        match (existing.mtime_ms, file_mtime_ms(path)) {
+            (Some(recorded), Some(current)) => recorded == current,
+            // A stat failure is not an error; it is a reason to read.
+            _ => false,
+        }
+    }
+
+    pub fn snapshot(&self, path: &Path) -> Option<&str> {
+        self.reads
+            .get(&Self::read_key(path))
+            .map(|read| read.content.as_str())
+    }
+
+    pub fn is_partial_view(&self, path: &Path) -> bool {
+        self.reads
+            .get(&Self::read_key(path))
+            .is_some_and(|read| read.partial_view)
+    }
+
+    pub fn has_snapshot(&self, path: &Path) -> bool {
+        self.reads.contains_key(&Self::read_key(path))
+    }
+
+    /// Every read snapshot, as `(canonical path, content, partial view)` pairs
+    /// sorted by path.
+    ///
+    /// A read-only projection for
+    /// [`crate::attachments::file_state_cache_from_read_snapshots`], which has to
+    /// seed legacy's `readFileState` from this store without owning it. Sorted,
+    /// because `HashMap` order would make the cache's LRU eviction order — and so
+    /// which entries survive its 100-entry cap — differ between two runs of the
+    /// same session.
+    ///
+    /// `revision` is deliberately not part of the projection: it is a
+    /// process-global *write* counter, while the cache's `timestamp` is a
+    /// filesystem mtime. Exposing the two side by side would invite a comparison
+    /// that means nothing; the bridge documents the mismatch it has to work
+    /// around instead.
+    ///
+    /// `partial_view` is carried rather than filtered here so this method stays
+    /// a faithful view of `reads`; the policy of what may enter the attachment
+    /// cache belongs to the bridge.
+    pub(crate) fn read_snapshots(&self) -> Vec<(&Path, &str, bool)> {
+        let mut snapshots: Vec<(&PathBuf, &String, bool)> = self
+            .reads
+            .iter()
+            .map(|(path, read)| (path, &read.content, read.partial_view))
+            .collect();
+        snapshots.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        snapshots
+            .into_iter()
+            .map(|(path, content, partial_view)| (path.as_path(), content.as_str(), partial_view))
+            .collect()
+    }
+
+    /// Adopt the read snapshots another workspace instance recorded. Used to
+    /// fold parallel read-only tool execution back into the owning executor.
+    pub fn merge_reads(&mut self, other: &Workspace) {
+        for (path, incoming) in &other.reads {
+            if self
+                .reads
+                .get(path)
+                .is_none_or(|read| incoming.revision > read.revision)
+            {
+                self.reads.insert(path.clone(), incoming.clone());
+            }
+        }
+        for path in &other.instruction_read_targets {
+            self.enqueue_instruction_read_target(path.clone());
+        }
+        for path in &other.loaded_instructions {
+            self.mark_instruction_loaded(path.clone());
+        }
+    }
+
+    /// Call only at the success boundary of a Read handler, never from generic
+    /// snapshot recording, searching, mutation, or attachment injection.
+    pub(crate) fn enqueue_instruction_read_target(&mut self, path: PathBuf) {
+        let key = Self::read_key(&path);
+        if !self.instruction_read_targets.contains(&key) {
+            self.instruction_read_targets.push(key);
+        }
+    }
+
+    /// Source Set insertion order, drained once after the tool-result batch.
+    /// Windows realpaths are returned in Node's non-verbatim spelling.
+    pub fn drain_instruction_read_targets(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.instruction_read_targets)
+            .into_iter()
+            .map(|path| {
+                let text = path.to_string_lossy();
+                if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+                    PathBuf::from(format!(r"\\{rest}"))
+                } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+                    PathBuf::from(rest)
+                } else {
+                    path
+                }
+            })
+            .collect()
+    }
+
+    /// Use when abandoning an entire tool-result batch. Failed individual
+    /// Reads never enqueue and must not discard earlier successful targets.
+    pub fn discard_instruction_read_targets(&mut self) {
+        self.instruction_read_targets.clear();
+    }
+
+    /// Legacy's `loadedNestedMemoryPaths` (`Tool.ts:217`): instruction files
+    /// this session has already injected as attachments.
+    ///
+    /// Separate from `reads` on purpose, mirroring the two structures legacy
+    /// keeps. `readFileState` is an evicting LRU, so relying on it alone
+    /// re-injects the same `CLAUDE.md` every time an entry is dropped
+    /// (`attachments.ts:1717-1722`); this set never evicts. A child host gets
+    /// an empty one, because `for_subagent` builds a fresh workspace: a child
+    /// has not injected anything yet.
+    pub fn instruction_already_loaded(&self, path: &Path) -> bool {
+        let key = Self::read_key(path);
+        self.loaded_instructions
+            .iter()
+            .any(|seen| crate::instruction_context::same_file(seen, &key))
+    }
+
+    pub fn mark_instruction_loaded(&mut self, path: PathBuf) {
+        let key = Self::read_key(&path);
+        if !self
+            .loaded_instructions
+            .iter()
+            .any(|seen| crate::instruction_context::same_file(seen, &key))
+        {
+            self.loaded_instructions.push(key);
+        }
+    }
+
+    pub fn forget_read(&mut self, path: &Path) {
+        self.reads.remove(&Self::read_key(path));
+    }
+
+    pub fn input_str<'a>(input: &'a Value, name: &str) -> Result<&'a str> {
+        input
+            .get(name)
+            .and_then(Value::as_str)
+            .with_context(|| format!("tool requires string {name}"))
+    }
+
+    /// Validate a strict input object: required keys present, no unknown keys.
+    pub fn validate_input<'a>(
+        input: &'a Value,
+        required: &[&str],
+        optional: &[&str],
+    ) -> Result<&'a serde_json::Map<String, Value>> {
+        let map = Self::validate_input_allow_extra(input, required)?;
+        if map
+            .keys()
+            .any(|key| !required.contains(&key.as_str()) && !optional.contains(&key.as_str()))
+        {
+            let allowed = required
+                .iter()
+                .chain(optional.iter())
+                .copied()
+                .collect::<Vec<_>>();
+            bail!("tool input must contain only {}", allowed.join(", "));
+        }
+        Ok(map)
+    }
+
+    /// Validate a passthrough input object: required keys present, extra keys kept.
+    pub fn validate_input_allow_extra<'a>(
+        input: &'a Value,
+        required: &[&str],
+    ) -> Result<&'a serde_json::Map<String, Value>> {
+        let map = input.as_object().context("tool input must be an object")?;
+        for name in required {
+            if !map.contains_key(*name) {
+                bail!("tool requires {name}");
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn positive_usize(input: &Value, name: &str) -> Result<Option<usize>> {
+        let Some(value) = input.get(name) else {
+            return Ok(None);
+        };
+        let number = value
+            .as_u64()
+            .with_context(|| format!("{name} must be a positive integer"))?;
+        let number = usize::try_from(number).with_context(|| format!("{name} is too large"))?;
+        if number == 0 {
+            bail!("{name} must be a positive integer");
+        }
+        Ok(Some(number))
+    }
+
+    /// The `semanticNumber` half of legacy's tool schemas for a non-negative
+    /// integer: a JSON number or a decimal numeric string literal
+    /// (`src/utils/semanticNumber.ts`). Fractions and negatives are rejected
+    /// here because every field using this helper maps to an `rg` count or a
+    /// millisecond timeout, where a fraction has no meaning.
+    pub fn non_negative_usize(input: &Value, name: &str) -> Result<Option<usize>> {
+        let Some(value) = input.get(name) else {
+            return Ok(None);
+        };
+        let number = match value {
+            Value::Number(number) => number.as_f64(),
+            // `^-?\d+(\.\d+)?$`, the exact literal shape semanticNumber coerces.
+            Value::String(text) if is_semantic_number_literal(text) => text.parse::<f64>().ok(),
+            _ => None,
+        };
+        let number = number.with_context(|| format!("{name} must be a non-negative integer"))?;
+        if !number.is_finite() || number < 0.0 || number.fract() != 0.0 {
+            bail!("{name} must be a non-negative integer");
+        }
+        if number > usize::MAX as f64 {
+            bail!("{name} is too large");
+        }
+        Ok(Some(number as usize))
+    }
+
+    /// The JSON type name in legacy's own vocabulary: `null`, `boolean`,
+    /// `number`, `string`, `array`, `object`. Lives here because the argument
+    /// validators below name the offending type in their errors; `cron.rs` had
+    /// the only other copy and now calls this one.
+    pub(crate) fn kind_of(value: &Value) -> &'static str {
+        match value {
+            Value::Null => "null",
+            Value::Bool(_) => "boolean",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        }
+    }
+
+    /// The `semanticBoolean` half of legacy's tool schemas: a JSON boolean or
+    /// the string literals `"true"`/`"false"`
+    /// (`src/utils/semanticBoolean.ts`). Anything else is a type error rather
+    /// than a truthiness coercion (`z.coerce` would have turned `"false"` into
+    /// `true`, which is precisely why legacy writes this helper).
+    ///
+    /// This is now the only copy. `cron.rs` carried a second `optional_bool`
+    /// over a `&Map` receiver that decided accept/reject identically and differed
+    /// only in naming the offending type; its more informative message won, and
+    /// its call sites moved here. The move is behaviour-preserving because those
+    /// sites pass an input `validate_input` has already required to be an object,
+    /// so `input.get(name)` and `map.get(name)` return the same `Option<&Value>`.
+    /// The five pre-existing `Workspace::optional_bool` callers keep their
+    /// accept/reject decision and gain the `(got <kind>)` suffix; no assertion
+    /// anywhere pins `"must be a boolean"`.
+    pub fn optional_bool(input: &Value, name: &str) -> Result<Option<bool>> {
+        match input.get(name) {
+            None => Ok(None),
+            Some(Value::Bool(value)) => Ok(Some(*value)),
+            Some(Value::String(value)) if value == "true" => Ok(Some(true)),
+            Some(Value::String(value)) if value == "false" => Ok(Some(false)),
+            Some(other) => bail!("{name} must be a boolean (got {})", Self::kind_of(other)),
+        }
+    }
+
+    /// The one decision behind both spellings of the optional-string validator:
+    /// an absent field is `None`, a present one must be a JSON string. A JSON
+    /// `null` is a type error rather than a clear, the way zod's
+    /// `z.string().optional()` treats it.
+    ///
+    /// `task_store.rs` reads its fields off a `Map` it already holds and wants an
+    /// owned `String`; every other caller holds a `Value` and wants a borrow. The
+    /// two shapes are kept as one-line adapters over this single rule so neither
+    /// can drift from the other.
+    pub(crate) fn optional_str_in<'a>(
+        found: Option<&'a Value>,
+        name: &str,
+    ) -> Result<Option<&'a str>> {
+        match found {
+            None => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.as_str())),
+            Some(_) => bail!("{name} must be a string"),
+        }
+    }
+
+    /// A present optional string field, rejecting non-string values the way a
+    /// `z.string().optional()` schema does.
+    pub fn optional_str<'a>(input: &'a Value, name: &str) -> Result<Option<&'a str>> {
+        Self::optional_str_in(input.get(name), name)
+    }
+
+    /// Read a text file, enforcing the shared size ceiling.
+    ///
+    /// The ceiling and the refusal wording are unchanged — `… requires UTF-8
+    /// text` is what a caller has always seen for a file that is not text, and
+    /// `rust/tools/file_tools.rs`'s
+    /// `read_utf8_rejects_the_image_bytes_the_dispatch_now_accepts` pins that
+    /// exact sentence. What changed is which files ARE text.
+    ///
+    /// `fs::read_to_string` accepted UTF-8 only, so a UTF-16 file could never be
+    /// READ here, and therefore could never be edited end to end even after the
+    /// edit path learned to decode UTF-16: the read gate in front of it refused
+    /// first. [`decode_text`] is the same layered decoder
+    /// [`Workspace::verify_unchanged`] uses, so "is this file text" has one
+    /// answer in this crate instead of three.
+    ///
+    /// **Divergence, deliberate.** Legacy's *edit* decoder understands UTF-16
+    /// (`FileEditTool.ts:207-214` picks `utf16le` on `FF FE`), but legacy's
+    /// *Read* does not: `readFileInRange` hard-codes `{ encoding: 'utf8' }`
+    /// (`readFileInRange.ts:104`, `:355`), so a `FF FE` file reaches the model as
+    /// two replacement characters followed by NUL-interleaved ASCII — measured
+    /// under bun 1.4.0, not inferred. Decoding here is therefore NOT parity: it
+    /// is the coherent half of a flow legacy leaves incoherent (Edit can write a
+    /// UTF-16 file the model was never able to read). Matching legacy byte for
+    /// byte would mean shipping the mojibake, so the port decodes and the
+    /// divergence is recorded rather than hidden.
+    ///
+    /// The returned text is the decoded code units, NOT line-ending normalised
+    /// and NOT BOM-stripped. `Read` both renders its numbered view and records
+    /// its snapshot from this value, so keeping one raw form means the snapshot
+    /// and the render can never disagree; the CRLF/LF distinction is reconciled
+    /// at the only place it is compared — [`normalize_newlines`], used by
+    /// [`Workspace::verify_unchanged`] on both sides. Two consequences are
+    /// inherited from this port's Read arm rather than introduced here, and are
+    /// left alone deliberately:
+    ///
+    /// * legacy's `readFileInRange` records LF-joined content
+    ///   (`readFileInRange.ts:151-155,168-172`) while this snapshot keeps the
+    ///   file's own endings, so a comparison has to normalise (it now does);
+    /// * legacy's Read strips a leading BOM (`readFileInRange.ts:138`) while
+    ///   this one keeps it as U+FEFF, so a BOM'd file renders with one extra
+    ///   character. Fixing that belongs in the Read arm, which reads this value,
+    ///   and dropping it here would make every UTF-16 file compare stale against
+    ///   its own snapshot.
+    pub fn read_utf8(path: &Path, limit_bytes: u64, what: &str) -> Result<String> {
+        let metadata = path.metadata()?;
+        if !metadata.is_file() || metadata.len() > limit_bytes {
+            bail!(
+                "{what} requires a file of at most {} MiB",
+                limit_bytes / (1024 * 1024)
+            );
+        }
+        let bytes = fs::read(path).with_context(|| format!("{what} requires UTF-8 text"))?;
+        let encoding = TextEncoding::detect(&bytes);
+        encoding
+            .decode(&bytes)
+            .with_context(|| encoding.decode_failure_context(what))
+    }
+
+    /// Compare the on-disk content of `path` against the last recorded read
+    /// snapshot. Returns `Ok(())` when there is no snapshot and the caller
+    /// decided a missing snapshot is acceptable.
+    ///
+    /// The text is legacy's per-tool constant, not one shared string: legacy
+    /// keeps a separate message per writer (`FileEditTool/constants.ts`
+    /// `FILE_UNEXPECTEDLY_MODIFIED_ERROR` versus the inline literal in
+    /// `FileWriteTool.ts`/`NotebookEditTool.ts`), and this check serves both.
+    /// Verified by `.tmp-vim-probe/edit-error-oracle.ts`:
+    /// Edit -> "File has been unexpectedly modified. Read it again before
+    /// attempting to write it."; Write/NotebookEdit -> "File has been modified
+    /// since read, either by the user or by a linter. Read it again before
+    /// attempting to write it."
+    ///
+    /// ## The comparison happens in the edit path's own view
+    ///
+    /// Both sides are decoded the way the writers decode and then CRLF-normalised
+    /// the way `readFileSyncWithMetadata` normalises (`src/utils/fileRead.ts:94`).
+    /// Getting that wrong in either direction is a real bug with a very
+    /// confusing symptom:
+    ///
+    /// * comparing RAW file bytes against a NORMALISED snapshot made every CRLF
+    ///   file look stale, so an Edit of a checked-out-with-CRLF file could never
+    ///   be applied (legacy applies it: `readFileSyncWithMetadata` normalises
+    ///   before `validateInput` compares, `FileEditTool.ts:442-468`);
+    /// * decoding with `fs::read_to_string` (UTF-8 only) meant a UTF-16 file
+    ///   could never be verified at all, so the pre-write re-check errored on
+    ///   exactly the files the edit path had just learned to write.
+    ///
+    /// A file whose bytes no longer decode as text cannot equal a text snapshot,
+    /// so that case reports the staleness sentence rather than a decoding error
+    /// the model has no action for. A file that no longer exists reports
+    /// `Ok(())`: there is no content to compare, the writer's own existence
+    /// check has already run, and a `Write` that creates a file has no snapshot
+    /// to begin with.
+    pub fn verify_unchanged(&self, path: &Path, tool: &str) -> Result<()> {
+        let Some(expected) = self.reads.get(&Self::read_key(path)) else {
+            return Ok(());
+        };
+        if !path.exists() {
+            return Ok(());
+        }
+        let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
+        let encoding = TextEncoding::detect(&bytes);
+        // Fast path: the bytes are exactly what the snapshot encodes to, so
+        // nothing — not even a line ending — can differ. This is the common
+        // "nobody touched the file between Read and Edit" case, and it is safe
+        // in the `Ok` direction by construction: re-encoding the snapshot text
+        // reproducing the file proves the file holds that text in its own
+        // encoding.
+        if bytes == encoding.encode(&expected.content) {
+            return Ok(());
+        }
+        let Ok(current) = encoding.decode(&bytes) else {
+            return Err(stale_error(tool));
+        };
+        if normalize_newlines(&current) != normalize_newlines(&expected.content) {
+            return Err(stale_error(tool));
+        }
+        Ok(())
+    }
+}
+
+/// `getFileModificationTime` / `getFileModificationTimeAsync`
+/// (`src/utils/file.ts:66-80`): the file's mtime in whole milliseconds.
+///
+/// `Math.floor(mtimeMs)` is what legacy stores as `FileState.timestamp` and
+/// what the dedup branch compares against, so the floor is reproduced here
+/// rather than left to a millisecond-versus-nanosecond conversion. A `stat`
+/// failure is `None` — legacy's dedup branch catches the throwing variant and
+/// falls through to a full read (`FileReadTool.ts:569-571`), it does not error.
+pub(crate) fn file_mtime_ms(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let since_epoch = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(since_epoch.as_millis() as u64)
+}
+
+/// The two staleness sentences, in legacy's own per-tool spelling. See
+/// [`Workspace::verify_unchanged`] for the source of each.
+fn stale_error(tool: &str) -> anyhow::Error {
+    anyhow::anyhow!(if tool == "Edit" {
+        "File has been unexpectedly modified. Read it again before attempting to write it."
+    } else {
+        "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it."
+    })
+}
+
+/// `.replaceAll('\r\n','\n')`, the LF-only view `readFileSyncWithMetadata`
+/// returns (`src/utils/fileRead.ts:94`) and the view every edit match is made
+/// in.
+///
+/// This is the comparison half of that rule, kept next to the decoder because
+/// both sides of [`Workspace::verify_unchanged`] need it. `file_tools.rs`'s
+/// `normalize_line_endings` is the same one-line transform expressed for the
+/// EDIT path; it is not delegated here only because that module is outside this
+/// lane's write set (see `.loop/r80-lanes/WORKSPACE/REPORT.md`), and this one is
+/// not delegated to it because `workspace` is the lower of the two layers and
+/// must not depend upward on a tool executor.
+pub fn normalize_newlines(text: &str) -> String {
+    text.replace("\r\n", "\n")
+}
+
+/// How a text file's bytes map to a Rust `String`.
+///
+/// `detectEncodingForResolvedPath` (`src/utils/fileRead.ts:20-49`) is the legacy
+/// oracle for the two encodings legacy itself handles: UTF-16LE only when the
+/// file opens with `FF FE`, `utf8` for everything else — the empty file, a
+/// UTF-8 BOM (`EF BB BF`), and every BOM-less file.
+///
+/// **UTF-16BE is an addition, not a port.** Legacy never detects `FE FF`, so it
+/// hands those bytes to `buffer.toString('utf8')`, which cannot represent `FF`
+/// or `FE` and yields replacement characters: the model sees mojibake, and an
+/// Edit would then write that mojibake back. `FF`/`FE` cannot begin a valid
+/// UTF-8 sequence, so recognising BE can only change files legacy already
+/// renders as garbage — it cannot disagree with legacy about a UTF-8 file.
+///
+/// The decoder keeps the BOM as a leading U+FEFF rather than stripping it, which
+/// is what Node's `buffer.toString('utf16le')` does (`fileRead.ts:88`) and what
+/// makes the round trip lossless: `FF FE` *is* the little-endian encoding of
+/// U+FEFF, so re-encoding the decoded text reproduces the marker without a
+/// special case. It also keeps `NotebookEdit` honest — a UTF-16 notebook decodes
+/// to JSON that still starts with U+FEFF, which `serde_json` refuses, so the
+/// notebook path reports "Notebook is not valid JSON." instead of rewriting a
+/// UTF-16 file as UTF-8. That refusal is what stands between this decoder and a
+/// new corruption path, precisely because `rust/tools/notebook.rs` writes
+/// UTF-8 unconditionally.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl TextEncoding {
+    /// `detectEncodingForResolvedPath` (`src/utils/fileRead.ts:20-49`), plus the
+    /// big-endian BOM this port recognises and legacy does not.
+    pub fn detect(bytes: &[u8]) -> Self {
+        match bytes {
+            [0xff, 0xfe, ..] => Self::Utf16Le,
+            [0xfe, 0xff, ..] => Self::Utf16Be,
+            _ => Self::Utf8,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Utf16Le => "UTF-16LE",
+            Self::Utf16Be => "UTF-16BE",
+        }
+    }
+
+    /// Decode `bytes` as this encoding, validating rather than repairing.
+    ///
+    /// UTF-16 is decoded through `String::from_utf16`, which is Node's semantics
+    /// for `toString('utf16le')` in everything that matters here: a surrogate
+    /// PAIR becomes one `char` (so a 4-byte emoji is one scalar value and edits
+    /// around it index correctly), and a lone surrogate is an error instead of
+    /// the replacement character. An odd byte count cannot be a UTF-16 document
+    /// at all, so it is refused rather than silently truncated by a byte.
+    pub fn decode(self, bytes: &[u8]) -> Result<String> {
+        match self {
+            Self::Utf8 => {
+                String::from_utf8(bytes.to_vec()).map_err(|error| anyhow::anyhow!("{error}"))
+            }
+            Self::Utf16Le | Self::Utf16Be => {
+                if bytes.len() % 2 != 0 {
+                    bail!(
+                        "{} text has an odd byte length ({} bytes)",
+                        self.label(),
+                        bytes.len()
+                    );
+                }
+                let units: Vec<u16> = bytes
+                    .chunks_exact(2)
+                    .map(|pair| match self {
+                        Self::Utf16Be => u16::from_be_bytes([pair[0], pair[1]]),
+                        _ => u16::from_le_bytes([pair[0], pair[1]]),
+                    })
+                    .collect();
+                String::from_utf16(&units)
+                    .map_err(|error| anyhow::anyhow!("not valid {} text: {error}", self.label()))
+            }
+        }
+    }
+
+    /// Encode `text` in this encoding — the inverse of [`Self::decode`], and the
+    /// write half of the round trip a UTF-16 file needs.
+    ///
+    /// `rust/tools/file_tools.rs`'s `write_editable_file` owns the write side of
+    /// the EDIT path and spells UTF-8/UTF-16LE itself; this copy exists so
+    /// [`Workspace::verify_unchanged`] can prove "the bytes are exactly the
+    /// snapshot" without decoding, and so the decoder has a tested inverse for
+    /// both byte orders.
+    pub fn encode(self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Utf8 => text.as_bytes().to_vec(),
+            Self::Utf16Le => text
+                .encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<u8>>(),
+            Self::Utf16Be => text
+                .encode_utf16()
+                .flat_map(u16::to_be_bytes)
+                .collect::<Vec<u8>>(),
+        }
+    }
+
+    /// The `with_context` half of [`Workspace::read_utf8`]'s failure text.
+    ///
+    /// A UTF-8 decode failure must keep saying "requires UTF-8 text": that exact
+    /// sentence is pinned by
+    /// `rust/tools/file_tools.rs::read_utf8_rejects_the_image_bytes_the_dispatch_now_accepts`
+    /// and is what a caller has always seen for binary input. A UTF-16 failure
+    /// has no business claiming the file was supposed to be UTF-8, so it names
+    /// the encoding it actually tried.
+    fn decode_failure_context(self, what: &str) -> String {
+        match self {
+            Self::Utf8 => format!("{what} requires UTF-8 text"),
+            Self::Utf16Le | Self::Utf16Be => {
+                format!("{what} requires valid {} text", self.label())
+            }
+        }
+    }
+}
+
+/// Decode a byte slice as text using the BOM to pick the encoding
+/// (`detectEncodingForResolvedPath`, `src/utils/fileRead.ts:20-49`).
+///
+/// The one decoder every reader-side call site in this crate goes through; see
+/// [`TextEncoding`] for what it does and does not accept.
+pub fn decode_text(bytes: &[u8]) -> Result<String> {
+    TextEncoding::detect(bytes).decode(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A scratch directory for the tests in this module that need real files.
+    ///
+    /// NOT `tempfile::tempdir()`. On this host `%TEMP%` (and `E:\`) is refused
+    /// with `Os { code: 5, kind: PermissionDenied }` for every test in this
+    /// crate — including the pre-existing suites below, which is why this module
+    /// reports failures on a clean checkout. `tempdir_in(<manifest>/target)`
+    /// works, so the tests written or extended for the r80 encoding work use
+    /// that shape and are actually executed rather than merely compiled.
+    ///
+    /// Returns a `TempDir` whose `Drop` removes the tree; it is `tempfile`'s own
+    /// guard, so a panicking test still cleans up.
+    fn scratch() -> tempfile::TempDir {
+        let root = crate::test_support::root().join("lane-r80-ws");
+        std::fs::create_dir_all(&root).expect("fixture root under target/");
+        tempfile::Builder::new()
+            .prefix("ws-unit-")
+            .tempdir_in(&root)
+            .expect("a temp dir under target/lane-r80-ws")
+    }
+
+    /// Legacy's dedup predicate, at the level the Read arm calls it.
+    ///
+    /// Every independent disqualifier is probed separately so a future
+    /// simplification cannot pass by accident: an `Edit` seed with no range, a
+    /// partial view, a `limit` mismatch, a changed mtime, a failed stat, and the
+    /// killswitch.
+    #[test]
+    fn read_is_unchanged_requires_a_read_seeded_range_and_the_same_mtime() {
+        let root = scratch();
+        let path = root.path().join("dedup.txt");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+        let mtime = file_mtime_ms(&path).expect("a real file has an mtime");
+
+        // Nothing recorded at all.
+        assert!(!workspace.read_is_unchanged(&path, 1, None, false));
+
+        // An `Edit`/`Write`/`Bash` seed has no range, so it never dedups even
+        // when the mtime matches: `FileReadTool.ts:547-556`.
+        workspace.record_read(path.clone(), "one\ntwo\n".into());
+        assert!(!workspace.read_is_unchanged(&path, 1, None, false));
+
+        // A partial view never dedups (`:549`), and the flag is checked BEFORE
+        // the range so an entry that somehow has both is still disqualified.
+        // Legacy cannot produce that state (Read never sets `isPartialView`),
+        // so it is constructed directly here: this is the only way to prove the
+        // flag itself is load-bearing rather than shadowed by the range test.
+        workspace.reads.insert(
+            Workspace::read_key(&path),
+            ReadState {
+                content: "one\ntwo\n".to_string(),
+                partial_view: true,
+                revision: READ_REVISION.fetch_add(1, Ordering::Relaxed),
+                mtime_ms: Some(mtime),
+                offset: Some(1),
+                limit: None,
+            },
+        );
+        assert!(workspace.is_partial_view(&path));
+        assert!(!workspace.read_is_unchanged(&path, 1, None, false));
+
+        // A real Read range matches.
+        workspace.record_read_range(path.clone(), "one\ntwo\n".into(), 1, None, Some(mtime));
+        assert!(workspace.read_is_unchanged(&path, 1, None, false));
+
+        // ... but `limit` must match EXACTLY, in both directions (`:552-553`).
+        assert!(!workspace.read_is_unchanged(&path, 1, Some(1), false));
+        assert!(!workspace.read_is_unchanged(&path, 2, None, false));
+        workspace.record_read_range(path.clone(), "one\ntwo\n".into(), 1, Some(1), Some(mtime));
+        assert!(workspace.read_is_unchanged(&path, 1, Some(1), false));
+        assert!(!workspace.read_is_unchanged(&path, 1, None, false));
+
+        // A stat failure falls through rather than erroring (`:569-571`).
+        let missing = root.path().join("gone.txt");
+        workspace.record_read_range(missing.clone(), "x".into(), 1, None, Some(mtime));
+        assert!(!workspace.read_is_unchanged(&missing, 1, None, false));
+
+        // The killswitch (`:536-543`) disables the whole branch.
+        assert!(!workspace.read_is_unchanged(&path, 1, Some(1), true));
+    }
+
+    #[test]
+    fn read_snapshots_expose_every_read_ordered_by_path() {
+        let root = scratch();
+        let first = root.path().join("a.txt");
+        let second = root.path().join("b.txt");
+        std::fs::write(&first, "one").unwrap();
+        std::fs::write(&second, "two").unwrap();
+
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+        // Record in the opposite order to the sorted expectation, so a
+        // projection that leaked `HashMap` (or insertion) order fails.
+        workspace.record_read(second.clone(), "two".into());
+        workspace.record_read(first.clone(), "one".into());
+        workspace.record_instruction_attachment(root.path().join("c.md"), "raw bytes".into(), true);
+
+        let snapshots = workspace.read_snapshots();
+        assert_eq!(snapshots.len(), 3);
+        let paths: Vec<&Path> = snapshots.iter().map(|(path, _, _)| *path).collect();
+        assert!(paths.windows(2).all(|pair| pair[0] <= pair[1]), "{paths:?}");
+        for (path, content, partial_view) in &snapshots {
+            assert_eq!(workspace.snapshot(path), Some(*content));
+            assert_eq!(workspace.is_partial_view(path), *partial_view);
+            assert!(workspace.has_snapshot(path));
+        }
+        // The keys are the canonicalized spelling `snapshot()` already answers
+        // to, so the bridge and the write check cannot disagree about identity.
+        assert!(
+            snapshots
+                .iter()
+                .all(|(path, _, _)| path == &Workspace::read_key(path))
+        );
+
+        // Read-only: projecting must not disturb the store.
+        assert_eq!(workspace.read_snapshots().len(), snapshots.len());
+        workspace.forget_read(&first);
+        assert_eq!(workspace.read_snapshots().len(), 2);
+    }
+
+    #[test]
+    fn resolves_relative_and_rejects_escapes() {
+        let root = scratch();
+        std::fs::create_dir(root.path().join("child")).unwrap();
+        std::fs::write(root.path().join("child").join("inside.txt"), "x").unwrap();
+        std::fs::write(root.path().join("outside.txt"), "y").unwrap();
+        let workspace = Workspace::new(&root.path().join("child"), &[]).unwrap();
+        assert!(
+            workspace
+                .resolve_file(&json!({"file_path": "inside.txt"}))
+                .is_ok()
+        );
+        let escaped = workspace.resolve_file(&json!({"file_path": "../outside.txt"}));
+        assert!(escaped.is_err(), "{escaped:?}");
+        assert!(workspace.resolve_search(&json!({"path": ".."})).is_err());
+        let resolved = workspace
+            .resolve_file(&json!({"file_path": root.path().join("child").join("inside.txt").to_string_lossy()}))
+            .unwrap();
+        assert!(workspace.contains_path(&resolved));
+        // A new file inside the workspace resolves even though it does not exist.
+        assert!(
+            workspace
+                .resolve_file(&json!({"file_path": "new.txt"}))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn shell_cwd_update_moves_primary_root_and_can_be_disabled() {
+        let root = scratch();
+        let nested = root.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+        assert!(workspace.update_shell_cwd(&nested).unwrap());
+        assert_eq!(workspace.root(), nested.canonicalize().unwrap());
+        assert!(!workspace.update_shell_cwd(&nested).unwrap());
+
+        workspace.set_cwd_updates_enabled(false);
+        assert!(!workspace.update_shell_cwd(root.path()).unwrap());
+        assert_eq!(workspace.root(), nested.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn additional_roots_are_searchable_but_not_escapable() {
+        let root = scratch();
+        let extra = scratch();
+        std::fs::write(extra.path().join("e.txt"), "e").unwrap();
+        let workspace = Workspace::new(root.path(), &[extra.path().to_path_buf()]).unwrap();
+        let resolved = workspace
+            .resolve_file(&json!({"file_path": extra.path().join("e.txt").to_string_lossy()}))
+            .unwrap();
+        assert!(workspace.contains_path(&resolved));
+        // `..` segments collapse during resolution and can never leave a root.
+        let via_parent = workspace
+            .resolve_file(&json!({
+                "file_path": extra.path().join("nested").join("..").join("e.txt").to_string_lossy()
+            }))
+            .unwrap();
+        assert!(workspace.contains_path(&via_parent));
+        assert_eq!(via_parent, resolved);
+        // An unrelated directory is still rejected.
+        let other = scratch();
+        std::fs::write(other.path().join("secret.txt"), "s").unwrap();
+        let denied = workspace.resolve_file(&json!({
+            "file_path": other.path().join("secret.txt").to_string_lossy()
+        }));
+        assert!(denied.is_err(), "{denied:?}");
+    }
+
+    #[test]
+    fn snapshot_comparison_detects_external_change() {
+        let root = scratch();
+        let path = root.path().join("a.txt");
+        std::fs::write(&path, "one").unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+        workspace.record_read(path.clone(), "one".into());
+        assert!(workspace.verify_unchanged(&path, "Edit").is_ok());
+        std::fs::write(&path, "two").unwrap();
+        // The two writers report legacy's two distinct constants.
+        assert_eq!(
+            workspace
+                .verify_unchanged(&path, "Edit")
+                .unwrap_err()
+                .to_string(),
+            "File has been unexpectedly modified. Read it again before attempting to write it."
+        );
+        assert_eq!(
+            workspace
+                .verify_unchanged(&path, "Write")
+                .unwrap_err()
+                .to_string(),
+            "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it."
+        );
+    }
+
+    #[test]
+    fn instruction_attachment_preserves_raw_partial_metadata_without_enqueuing() {
+        let root = scratch();
+        let path = root.path().join("CLAUDE.md");
+        let raw = "---\npaths: src/**\n---\nbody\n";
+        fs::write(&path, raw).unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+        workspace.record_instruction_attachment(path.clone(), raw.into(), true);
+        assert_eq!(workspace.snapshot(&path), Some(raw));
+        assert!(workspace.has_snapshot(&path));
+        assert!(workspace.is_partial_view(&path));
+        assert!(workspace.drain_instruction_read_targets().is_empty());
+        let cloned = workspace.clone();
+        assert_eq!(cloned.snapshot(&path), Some(raw));
+        assert!(cloned.is_partial_view(&path));
+        workspace.record_read(path.clone(), raw.into());
+        assert!(!workspace.is_partial_view(&path));
+        assert!(workspace.drain_instruction_read_targets().is_empty());
+        workspace.record_instruction_attachment(path.clone(), raw.into(), false);
+        assert!(!workspace.is_partial_view(&path));
+        workspace.forget_read(&path);
+        assert!(!workspace.has_snapshot(&path));
+        assert!(!workspace.is_partial_view(&path));
+    }
+
+    #[test]
+    fn read_merge_keeps_partial_metadata_and_rejects_stale_fork_promotions() {
+        let root = scratch();
+        let path = root.path().join("CLAUDE.md");
+        fs::write(&path, "old").unwrap();
+        let mut parent = Workspace::new(root.path(), &[]).unwrap();
+        parent.record_read(path.clone(), "old".into());
+        let stale_full = parent.clone();
+        fs::write(&path, "new").unwrap();
+        parent.record_instruction_attachment(path.clone(), "new".into(), true);
+        parent.merge_reads(&stale_full);
+        assert_eq!(parent.snapshot(&path), Some("new"));
+        assert!(parent.is_partial_view(&path));
+        let stale_partial = parent.clone();
+        let mut real_read = parent.clone();
+        real_read.record_read(path.clone(), "new".into());
+        parent.merge_reads(&real_read);
+        assert_eq!(parent.snapshot(&path), Some("new"));
+        assert!(!parent.is_partial_view(&path));
+        parent.merge_reads(&stale_partial);
+        assert!(!parent.is_partial_view(&path));
+        let mut empty = Workspace::new(root.path(), &[]).unwrap();
+        empty.merge_reads(&stale_partial);
+        assert_eq!(empty.snapshot(&path), Some("new"));
+        assert!(empty.is_partial_view(&path));
+    }
+
+    #[test]
+    fn instruction_read_targets_are_ordered_deduplicated_and_drained_once() {
+        let root = scratch();
+        let first = root.path().join("a.txt");
+        let second = root.path().join("b.txt");
+        fs::write(&first, "a").unwrap();
+        fs::write(&second, "b").unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+        workspace.enqueue_instruction_read_target(first.clone());
+        workspace.enqueue_instruction_read_target(second.clone());
+        workspace.enqueue_instruction_read_target(first.clone());
+        let targets = workspace.drain_instruction_read_targets();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(
+            targets[0].canonicalize().unwrap(),
+            first.canonicalize().unwrap()
+        );
+        assert_eq!(
+            targets[1].canonicalize().unwrap(),
+            second.canonicalize().unwrap()
+        );
+        #[cfg(windows)]
+        assert!(!targets[0].to_string_lossy().starts_with(r"\\?\"));
+        assert!(workspace.drain_instruction_read_targets().is_empty());
+        workspace.enqueue_instruction_read_target(first);
+        workspace.discard_instruction_read_targets();
+        assert!(workspace.drain_instruction_read_targets().is_empty());
+    }
+
+    #[test]
+    fn worker_clone_inherits_read_state_not_pending_parent_notifications() {
+        let root = scratch();
+        let first = root.path().join("a.txt");
+        let second = root.path().join("b.txt");
+        fs::write(&first, "a").unwrap();
+        fs::write(&second, "b").unwrap();
+        let mut parent = Workspace::new(root.path(), &[]).unwrap();
+        parent.record_instruction_attachment(first.clone(), "a".into(), true);
+        parent.enqueue_instruction_read_target(first.clone());
+        let mut worker = parent.clone();
+        assert!(worker.is_partial_view(&first));
+        assert!(worker.drain_instruction_read_targets().is_empty());
+        assert_eq!(parent.drain_instruction_read_targets().len(), 1);
+        parent.merge_reads(&worker);
+        assert!(parent.drain_instruction_read_targets().is_empty());
+        worker.record_read(second.clone(), "b".into());
+        worker.enqueue_instruction_read_target(second.clone());
+        parent.merge_reads(&worker);
+        let targets = parent.drain_instruction_read_targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].canonicalize().unwrap(),
+            second.canonicalize().unwrap()
+        );
+        assert!(parent.is_partial_view(&first));
+        assert_eq!(parent.snapshot(&second), Some("b"));
+        parent.enqueue_instruction_read_target(first);
+        parent.switch_root(root.path()).unwrap();
+        assert!(parent.drain_instruction_read_targets().is_empty());
+        assert!(!parent.has_snapshot(&second));
+    }
+
+    #[test]
+    fn switch_root_moves_the_primary_root_and_forgets_reads() {
+        let root = scratch();
+        let other = scratch();
+        std::fs::write(root.path().join("inside.txt"), "one").unwrap();
+        std::fs::create_dir_all(other.path().join("nested")).unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+        workspace.record_read(root.path().join("inside.txt"), "one".into());
+        workspace.switch_root(&other.path().join("nested")).unwrap();
+        assert!(
+            workspace
+                .root()
+                .starts_with(other.path().canonicalize().unwrap())
+        );
+        // The old tree is no longer readable through the roots, and its snapshots
+        // are gone so a stale Edit cannot pass validation.
+        assert!(!workspace.contains_path(&root.path().join("inside.txt")));
+        assert!(!workspace.has_snapshot(&root.path().join("inside.txt")));
+        // Additional roots survive the switch.
+        std::fs::write(other.path().join("extra.txt"), "e").unwrap();
+        let mut with_extra = Workspace::new(root.path(), &[other.path().to_path_buf()]).unwrap();
+        with_extra.switch_root(root.path()).unwrap();
+        assert!(with_extra.contains_path(&other.path().canonicalize().unwrap()));
+        assert_eq!(with_extra.roots().len(), 2);
+        // A missing target is refused and leaves the workspace untouched.
+        let before = with_extra.root().to_path_buf();
+        assert!(with_extra.switch_root(&root.path().join("nope")).is_err());
+        assert_eq!(with_extra.root(), before.as_path());
+    }
+
+    /// `detectEncodingForResolvedPath` (`src/utils/fileRead.ts:20-49`): `FF FE`
+    /// is UTF-16LE, everything else is UTF-8 — including the empty file and a
+    /// UTF-8 BOM, which is why `EF BB BF` must NOT be mistaken for something
+    /// else. `FE FF` is this port's addition (see [`TextEncoding`]).
+    #[test]
+    fn encoding_detection_follows_the_byte_order_mark_and_defaults_to_utf8() {
+        assert_eq!(TextEncoding::detect(b""), TextEncoding::Utf8);
+        assert_eq!(TextEncoding::detect(b"plain"), TextEncoding::Utf8);
+        assert_eq!(
+            TextEncoding::detect(b"\xef\xbb\xbfhi"),
+            TextEncoding::Utf8,
+            "a UTF-8 BOM is still UTF-8 (`fileRead.ts:37-44`)"
+        );
+        assert_eq!(
+            TextEncoding::detect(&[0xff, 0xfe, 0x61, 0x00]),
+            TextEncoding::Utf16Le
+        );
+        assert_eq!(
+            TextEncoding::detect(&[0xfe, 0xff, 0x00, 0x61]),
+            TextEncoding::Utf16Be
+        );
+        // Documented in the decoder's own test below: `FF` alone is a bare
+        // continuation byte, i.e. invalid UTF-8. Both of these are 2-byte
+        // prefixes, so a 1-byte file can never be detected as UTF-16.
+        assert_eq!(TextEncoding::detect(&[0xff]), TextEncoding::Utf8);
+        assert_eq!(TextEncoding::detect(&[0xfe]), TextEncoding::Utf8);
+    }
+
+    /// `buffer.toString('utf16le')` keeps U+FEFF and turns a surrogate PAIR into
+    /// one scalar. Both matter: keeping the BOM is what makes re-encoding
+    /// lossless, and pairing is what stops an emoji from splitting.
+    #[test]
+    fn utf16_decoding_keeps_the_bom_and_joins_surrogate_pairs() {
+        let le: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain("a😀b".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        assert_eq!(decode_text(&le).unwrap(), "\u{feff}a😀b");
+        // Exactly one `char` for the emoji, not two lone surrogates.
+        assert_eq!(decode_text(&le).unwrap().chars().count(), 4);
+
+        let be: Vec<u8> = [0xfe, 0xff]
+            .into_iter()
+            .chain("a😀b".encode_utf16().flat_map(u16::to_be_bytes))
+            .collect();
+        assert_eq!(decode_text(&be).unwrap(), "\u{feff}a😀b");
+    }
+
+    /// The decoder validates rather than repairs, and the encoder is its exact
+    /// inverse for all three encodings. A byte-preserving round trip is the
+    /// property `verify_unchanged`'s fast path relies on.
+    #[test]
+    fn the_encoding_round_trip_is_lossless_and_errors_are_typed() {
+        for encoding in [
+            TextEncoding::Utf8,
+            TextEncoding::Utf16Le,
+            TextEncoding::Utf16Be,
+        ] {
+            let text = "\u{feff}one\r\ntwo 😀\n";
+            let bytes = encoding.encode(text);
+            assert_eq!(encoding.decode(&bytes).unwrap(), text, "{encoding:?}");
+        }
+
+        // An odd byte count cannot be a UTF-16 document at all: refusing beats
+        // truncating a byte, which would silently drop a character.
+        assert!(
+            TextEncoding::Utf16Le.decode(&[0xff, 0xfe, 0x61]).is_err(),
+            "odd length must be refused, not truncated"
+        );
+        // A lone surrogate is an error, not U+FFFD. This is the one place this
+        // port is stricter than Node, and strictness is the safe direction: the
+        // alternative is writing a replacement character over the original.
+        assert!(
+            TextEncoding::Utf16Le
+                .decode(&[0xff, 0xfe, 0x3d, 0xd8])
+                .is_err()
+        );
+        // Invalid UTF-8 stays invalid.
+        assert!(TextEncoding::Utf8.decode(&[0xff, 0xff]).is_err());
+        // ... and the `read_utf8` context keeps the pinned legacy sentence for
+        // that UTF-8 case only.
+        assert_eq!(
+            TextEncoding::Utf8.decode_failure_context("Read"),
+            "Read requires UTF-8 text"
+        );
+        assert_eq!(
+            TextEncoding::Utf16Le.decode_failure_context("Read"),
+            "Read requires valid UTF-16LE text",
+            "a UTF-16 failure must not claim the file was supposed to be UTF-8"
+        );
+    }
+
+    /// The CRLF false-positive, at the function that had it. A snapshot of the
+    /// LF view against a CRLF file is NOT staleness (`fileRead.ts:94`);
+    /// a different word IS. Both halves matter — normalising only the first
+    /// would turn the guard off.
+    #[test]
+    fn crlf_files_compare_in_the_normalised_view_without_disabling_the_guard() {
+        let root = scratch();
+        let path = root.path().join("crlf.txt");
+        std::fs::write(&path, "one\r\ntwo\r\n").unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+
+        // The Read arm records the raw CRLF text; the edit path compares the LF
+        // view of both sides.
+        workspace.record_read(path.clone(), "one\r\ntwo\r\n".into());
+        assert!(workspace.verify_unchanged(&path, "Edit").is_ok());
+        assert!(workspace.verify_unchanged(&path, "Write").is_ok());
+
+        // A snapshot that is already normalised must ALSO pass: legacy's
+        // `readFileState` holds normalised content (`fileRead.ts:94`), so both
+        // storage conventions are accepted rather than one being "the" answer.
+        workspace.record_read(path.clone(), "one\ntwo\n".into());
+        assert!(workspace.verify_unchanged(&path, "Edit").is_ok());
+
+        // A line-ending-only on-disk change is not staleness either.
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        assert!(workspace.verify_unchanged(&path, "Edit").is_ok());
+
+        // A real content change still is, with the per-tool sentence.
+        std::fs::write(&path, "one\r\nTWO\r\n").unwrap();
+        assert_eq!(
+            workspace
+                .verify_unchanged(&path, "Edit")
+                .unwrap_err()
+                .to_string(),
+            "File has been unexpectedly modified. Read it again before attempting to write it."
+        );
+        assert_eq!(
+            workspace
+                .verify_unchanged(&path, "Write")
+                .unwrap_err()
+                .to_string(),
+            "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it."
+        );
+    }
+
+    /// The pre-fix second half: `fs::read_to_string` could not read the files
+    /// the edit path now writes. A UTF-16 file verifies in its own encoding, and
+    /// a genuine change to it is still caught.
+    #[test]
+    fn verify_unchanged_reads_utf16_and_still_catches_changes() {
+        let root = scratch();
+        let path = root.path().join("wide.txt");
+        let encode = |text: &str| {
+            [0xff, 0xfe]
+                .into_iter()
+                .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+                .collect::<Vec<u8>>()
+        };
+        std::fs::write(&path, encode("one\r\ntwo\r\n")).unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+        // The snapshot is what `read_utf8` returns: BOM retained, CRLF retained.
+        let snapshot = Workspace::read_utf8(&path, 1024 * 1024, "Read").unwrap();
+        assert_eq!(snapshot, "\u{feff}one\r\ntwo\r\n");
+        workspace.record_read(path.clone(), snapshot);
+        assert!(workspace.verify_unchanged(&path, "Edit").is_ok());
+
+        // Changed content in the SAME encoding is staleness...
+        std::fs::write(&path, encode("one\r\nTWO\r\n")).unwrap();
+        assert!(workspace.verify_unchanged(&path, "Edit").is_err());
+
+        // ... and so is a file that no longer decodes as text at all: there is
+        // nothing to compare, and a decoding error is not an action the model
+        // can take. The staleness sentence is the useful answer.
+        std::fs::write(&path, [0xff, 0xfe, 0x3d, 0xd8]).unwrap();
+        assert_eq!(
+            workspace
+                .verify_unchanged(&path, "Edit")
+                .unwrap_err()
+                .to_string(),
+            "File has been unexpectedly modified. Read it again before attempting to write it."
+        );
+
+        // A vanished file is not "modified": the writer's own existence check
+        // owns that case, and a Write that creates a file has no bytes to
+        // compare against.
+        std::fs::remove_file(&path).unwrap();
+        assert!(workspace.verify_unchanged(&path, "Edit").is_ok());
+    }
+
+    /// `read_utf8`'s contract with its three callers: it now decodes UTF-16, and
+    /// it still refuses binary input with the sentence
+    /// `rust/tools/file_tools.rs` pins.
+    #[test]
+    fn read_utf8_decodes_utf16_and_keeps_the_binary_refusal_sentence() {
+        let root = scratch();
+        let wide = root.path().join("wide.txt");
+        std::fs::write(
+            &wide,
+            [0xff, 0xfe]
+                .into_iter()
+                .chain("hello".encode_utf16().flat_map(u16::to_le_bytes))
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        assert_eq!(
+            Workspace::read_utf8(&wide, 1024 * 1024, "Read").unwrap(),
+            "\u{feff}hello"
+        );
+
+        // Binary stays binary, with the wording the image-dispatch test pins.
+        let binary = root.path().join("probe.bin");
+        std::fs::write(&binary, [0x89, 0x50, 0x4e, 0x47, 0xff, 0xff]).unwrap();
+        let error = Workspace::read_utf8(&binary, 1024 * 1024, "Read")
+            .expect_err("a PNG header is not text");
+        assert_eq!(error.to_string(), "Read requires UTF-8 text");
+
+        // The size ceiling is unchanged, and still reported as MiB.
+        let big = root.path().join("big.txt");
+        std::fs::write(&big, vec![b'a'; 2048]).unwrap();
+        let error = Workspace::read_utf8(&big, 1024, "Read").expect_err("over the cap");
+        assert_eq!(error.to_string(), "Read requires a file of at most 0 MiB");
+    }
+}

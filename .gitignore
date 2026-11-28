@@ -1,0 +1,49 @@
+.DS_Store
+
+node_modules/
+
+dist/
+build/
+coverage/
+.cache/
+.turbo/
+
+*.log
+*.tmp
+*.swp
+*.swo
+
+.doge/
+.claudex/
+target/
+.idea/
+.vscode/
+
+# Off-tree verification scaffolding (see docs/MIGRATION-LOOP.md). Scratch crates
+# are throwaway; never commit them, and never make them workspace members.
+.scratch-*/
+scratch-*/
+.seagull-harness/
+
+tmp-seagull-*.ts
+
+# Another lane's scratch. `.tmp-vim-probe/` is the exception: it is the maintained
+# legacy-truth harness and stays tracked (docs/MIGRATION-LOOP.md).
+.tmp-lc-probe/
+.tmp-*
+!.tmp-vim-probe/
+
+# A probe wrote LSP framing here via a stray > normal redirect (wave 4). Never source.
+ormal
+.claude/settings.local.json
+
+# lane scratch (PLAN.md, probe logs, private CARGO_TARGET_DIR) — stays in the
+# lane worktree and must never reach a merge.
+.lane/
+.lane-target/
+
+# Python bytecode from the survey/inventory probes under .loop/. Three .pyc files
+# were tracked before this rule, so they are ignored-but-present until someone
+# removes them; every `python -I .loop/.../tally.py` run dirtied the tree until then.
+__pycache__/
+*.py[cod]
