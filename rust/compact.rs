@@ -1503,17 +1503,9 @@ pub fn get_partial_compact_prompt(
 // compact.ts — pure shapes: error texts, post-compact assembly, PTL retry
 // ===========================================================================
 
-/// `ERROR_MESSAGE_NOT_ENOUGH_MESSAGES` (compact.ts:225). Re-exported from the
-/// live session-domain twin (`rust/session.rs:50`), the sole producer of this
-/// bail text, so the two spellings cannot drift.
-pub use crate::session::ERROR_MESSAGE_NOT_ENOUGH_MESSAGES;
 /// `ERROR_MESSAGE_PROMPT_TOO_LONG` (compact.ts:293).
 pub const ERROR_MESSAGE_PROMPT_TOO_LONG: &str =
     "Conversation too long. Press esc twice to go up a few messages and try again.";
-/// `ERROR_MESSAGE_USER_ABORT` (compact.ts:295). Re-exported from the live
-/// swarm twin (`rust/swarm/mod.rs:140`), the sole producer of the abort text,
-/// so the two spellings cannot drift.
-pub use crate::swarm::ERROR_MESSAGE_USER_ABORT;
 /// `ERROR_MESSAGE_INCOMPLETE_RESPONSE` (compact.ts:296).
 pub const ERROR_MESSAGE_INCOMPLETE_RESPONSE: &str =
     "Compaction interrupted · This may be due to network issues — please try again.";
@@ -3239,6 +3231,7 @@ pub fn strip_images_from_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::swarm::ERROR_MESSAGE_USER_ABORT;
 
     const OPUS5_WINDOW: i64 = 200_000;
     const OPUS5_MAX_OUTPUT: i64 = 32_000;

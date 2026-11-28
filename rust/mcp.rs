@@ -6811,7 +6811,7 @@ pub fn expand_server_config_env_vars(config: &Value) -> (Value, Vec<String>) {
         return (config.clone(), Vec::new());
     };
     let mut missing = Vec::new();
-    let mut expand_string = |value: &str, missing: &mut Vec<String>| -> String {
+    let expand_string = |value: &str, missing: &mut Vec<String>| -> String {
         let ExpandedEnvVars {
             expanded,
             missing_vars,
@@ -13842,7 +13842,7 @@ impl McpRegistry {
         }
         let mut scheduled = Vec::new();
         for (server, entry, transport) in jobs {
-            let mut connect = move |_attempt: u32| entry.connect(headers);
+            let connect = move |_attempt: u32| entry.connect(headers);
             if Self::spawn_background_reconnect(
                 registry,
                 &server,

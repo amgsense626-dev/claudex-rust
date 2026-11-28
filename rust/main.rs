@@ -19571,11 +19571,11 @@ fn run_executor_start<W: io::Write>(
     let sdk_url = registry.sdk_url;
     let sdk_permission = sdk_permission.cloned();
     let prompt_mcp = registry.mcp.clone();
-    let mut resolved_prompt_tool: Option<String> = None;
+    let resolved_prompt_tool: Option<String> = None;
     let resolved_prompt_tool = std::cell::RefCell::new(resolved_prompt_tool);
     let pending_denial = std::cell::RefCell::new(None);
     let pending_denial_ref = &pending_denial;
-    let mut scoped = move |call: &tools::ToolCall,
+    let scoped = move |call: &tools::ToolCall,
                            registry: &mut ToolRegistry,
                            progress: &mut dyn FnMut()| {
         let snapshot = approvals

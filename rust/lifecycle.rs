@@ -392,7 +392,7 @@ impl ShutdownController {
         }
         let _ = WINDOWS_CTRL_STATE.set(Arc::clone(&state));
         unsafe {
-            let installed = SetConsoleCtrlHandler(windows_ctrl_handler_entry as HandlerRoutine, 1);
+            let installed = SetConsoleCtrlHandler(windows_ctrl_handler_entry as *const () as HandlerRoutine, 1);
             if installed == 0 {
                 anyhow::bail!("failed to install Windows ctrl handler");
             }

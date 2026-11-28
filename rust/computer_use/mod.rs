@@ -80,21 +80,12 @@ pub mod wrapper;
 
 pub use common::COMPUTER_USE_MCP_SERVER_NAME;
 pub use executor::create_cli_executor;
-pub use platforms::load_platform;
-pub use setup::{ComputerUseSetup, setup_computer_use_mcp};
+pub use setup::setup_computer_use_mcp;
 // The two callers r98 left unported. `mcp_server` is legacy's `mcpServer.ts`
 // (the in-process MCP server whose ListTools handler is where `app_names` is
 // reached); `cleanup` is legacy's `cleanup.ts` (the turn-end unhide + lock
 // release, where `lock` is reached). Re-exported so the crate root reaches them
 // and, transitively, `lock` and `app_names`.
-pub use cleanup::{
-    CleanupContext, OsNotification, UNHIDE_TIMEOUT_MS, cleanup_computer_use_after_turn,
-    should_run_cleanup,
-};
-pub use mcp_server::{
-    ComputerUseMcpHost, ComputerUseMcpServer, ComputerUseMcpSubprocessHandoff,
-    production_app_enumeration, try_get_installed_app_names,
-};
 
 // ---------------------------------------------------------------------------
 // Small process-level helpers the seams need

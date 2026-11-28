@@ -66,7 +66,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::attachments::{PatchHunk, is_env_defined_falsy};
+use crate::attachments::is_env_defined_falsy;
 use crate::config::{SettingSource, SettingsPaths, update_settings_for_source};
 use crate::tty::keybindings;
 use crate::tty::theme;

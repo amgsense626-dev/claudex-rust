@@ -90,7 +90,7 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, anyhow};
 
 use crate::native_installer::{
-    BaseDirectories, CommandRunner, DetectionEnv, LockEnv, Platform, ProcessLifetimeLocks,
+    BaseDirectories, DetectionEnv, LockEnv, Platform, ProcessLifetimeLocks,
     RealCommandRunner, get_package_manager,
 };
 

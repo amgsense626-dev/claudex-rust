@@ -1051,7 +1051,7 @@ struct ExtractedPaths {
 
 fn extract_paths_from_command(
     command: &Value,
-    deps: &PowerShellPathValidationDeps<'_>,
+    _deps: &PowerShellPathValidationDeps<'_>,
 ) -> ExtractedPaths {
     let canonical = resolve_to_canonical(text(command, "name"));
     let Some(config) = cmdlet_path_config(&canonical) else {
@@ -1732,7 +1732,7 @@ pub(crate) fn has_cd_sub_command(parsed: &Value, platform_windows: bool) -> bool
 /// there; the parser mirrors them onto the statement, and this port relies on
 /// that same shape.
 pub(crate) fn has_file_redirections(parsed: &Value) -> bool {
-    let mut check = |redirections: &[Value]| -> bool {
+    let check = |redirections: &[Value]| -> bool {
         redirections.iter().any(|redirection| {
             !flag(redirection, "isMerging") && {
                 let target = text(redirection, "target");

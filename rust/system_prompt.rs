@@ -157,7 +157,7 @@ pub fn agent_tool_section(fork: bool) -> String {
 /// `getSessionSpecificGuidanceSection`; returns `None` when no bullet applies.
 pub fn session_specific_guidance_section(input: &PromptInput) -> Option<String> {
     let has_agent_tool = input.tools.contains("Agent");
-    let search_tools = if input.embedded_search {
+    let _search_tools = if input.embedded_search {
         "`find` or `grep` via the Bash tool"
     } else {
         "the Glob or Grep"

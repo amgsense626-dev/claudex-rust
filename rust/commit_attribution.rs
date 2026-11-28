@@ -1879,7 +1879,7 @@ pub fn aggregate_commit_attribution(
         // :631-632 — legacy initialises both to 0 and only ever assigns
         // `humanChars` in the baseline arm, so the declaration mirrors it.
         let mut claude_chars = 0i64;
-        let mut human_chars;
+        let human_chars;
 
         // :635
         if (facts.is_deleted)(file) {

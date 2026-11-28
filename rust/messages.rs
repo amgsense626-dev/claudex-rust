@@ -24,9 +24,7 @@
 //! `native_installer::is_pid_based_locking_enabled`). Passing `false` yields
 //! byte-identical output to the legacy offline/dead-code-eliminated build.
 
-pub use crate::permissions::{
-    DENIAL_WORKAROUND_GUIDANCE, auto_reject_message, dont_ask_reject_message,
-};
+pub use crate::permissions::DENIAL_WORKAROUND_GUIDANCE;
 
 use std::sync::OnceLock;
 

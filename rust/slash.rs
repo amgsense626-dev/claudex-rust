@@ -883,7 +883,7 @@ fn dispatch_dynamic(
     // rather than on disk, so `discover(roots)` never sees them. They are
     // prompt commands with the same breadcrumb and hook registration as the
     // disk-skill arm below.
-    if let Some(skill) = crate::skills::bundled_skill(parsed.name).filter(|skill| {
+    if let Some(_skill) = crate::skills::bundled_skill(parsed.name).filter(|skill| {
         skill.user_invocable
     }) {
         let mut invocation = crate::skills::invoke_bundled(parsed.name, parsed.arguments)?;

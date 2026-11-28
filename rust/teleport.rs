@@ -66,11 +66,6 @@ use crate::api::{ContentBlock, Message, RichMessage};
 use crate::session;
 use crate::tools::{ToolCall, ToolResult};
 
-/// Credential reader for teleport: the single `remote_trigger` seam.
-/// `teleport.rs` does not re-read the credential store; callers fill
-/// `CallContext` via [`resolve_access_token`] / [`resolve_organization_uuid`]
-/// over the parsed JSON documents `SlashState` already owns.
-pub use crate::tools::remote_trigger::{resolve_access_token, resolve_organization_uuid};
 
 /// `environments.ts:53-56,89-117` and `api.ts` GET call sites — the axios
 /// timeout on every teleport request is 15s. `remote_trigger`'s 20s is its
@@ -3167,7 +3162,7 @@ fn create_session_request_body(
     session_branch: &str,
     seed_bundle_file_id: Option<&str>,
 ) -> Value {
-    let mut session_context =
+    let session_context =
         build_session_context(ctx, options, session_branch, seed_bundle_file_id);
     let mut events = Vec::new();
     if let Some(mode) = &options.permission_mode {

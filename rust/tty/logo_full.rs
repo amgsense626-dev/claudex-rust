@@ -223,7 +223,7 @@ fn horizontal_rows(data: &FullLogoData, columns: u16, theme: &Theme) -> Vec<Line
     // `Feed`/`FeedColumn` leave one padding column after the widest line.
     let mut right_width = feed_width.saturating_add(1).min(right_max).max(1);
     let natural_width = left_width + right_width + 5;
-    let mut box_width = natural_width.min(max_box_width).max(40);
+    let box_width = natural_width.min(max_box_width).max(40);
     if box_width < natural_width {
         right_width = box_width.saturating_sub(left_width + 5).max(1);
     }

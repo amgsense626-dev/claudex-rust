@@ -211,11 +211,9 @@
 //! * `close` stops timers and uploaders and is idempotent.
 #![allow(dead_code)] // No production caller yet: declared so the crate type-checks it; see the LANE-NOTE.
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};

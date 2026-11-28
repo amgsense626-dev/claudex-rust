@@ -236,7 +236,7 @@ fn walk(
         children.push((name, entry.path(), is_dir));
     }
     children.sort_by(|left, right| left.0.cmp(&right.0));
-    for (name, path, is_dir) in children {
+    for (name, _path, is_dir) in children {
         let relative = if prefix.is_empty() {
             name
         } else {

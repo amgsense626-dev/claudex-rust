@@ -2492,7 +2492,7 @@ pub fn definitions_advertised_for_with_tool_search(
     swarms_enabled: bool,
     interactive: bool,
     enable_tasks_env: Option<String>,
-    tool_search_enabled: bool,
+    _tool_search_enabled: bool,
 ) -> Vec<ToolDefinition> {
     let (config_enabled, powershell_enabled) = optional_tool_gates_from_process();
     definitions_advertised_for_gated(
@@ -2614,7 +2614,7 @@ pub fn definitions_candidate_for_with_tool_search(
     swarms_enabled: bool,
     interactive: bool,
     enable_tasks_env: Option<String>,
-    tool_search_enabled: bool,
+    _tool_search_enabled: bool,
 ) -> Vec<ToolDefinition> {
     let (config_enabled, powershell_enabled) = optional_tool_gates_from_process();
     definitions_candidate_for_gated(

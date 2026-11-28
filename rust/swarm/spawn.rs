@@ -1361,7 +1361,7 @@ pub fn handle_spawn(
         }
     };
 
-    let detection = if detection.needs_it2_setup {
+    let _detection = if detection.needs_it2_setup {
         if let Some(choice) = it2_choice {
             match choice {
                 It2Choice::Cancelled => {

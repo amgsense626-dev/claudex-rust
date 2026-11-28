@@ -2640,7 +2640,7 @@ fn format_token_table_lines(token: &TableToken) -> Vec<Vec<Span<'static>>> {
     // exactly one space on each side of every cell — so an interior pipe carries
     // a space before AND after it, and the closing pipe keeps its leading space
     // while losing the trailing one to the trim.
-    let mut row_line = |cells: &[Vec<Span<'static>>]| -> Vec<Span<'static>> {
+    let row_line = |cells: &[Vec<Span<'static>>]| -> Vec<Span<'static>> {
         let mut line: Vec<Span<'static>> = vec![Span::raw("| ".to_owned())];
         let last = cells.len() - 1;
         for (column, cell) in cells.iter().enumerate() {

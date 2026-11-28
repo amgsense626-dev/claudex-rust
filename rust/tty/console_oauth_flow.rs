@@ -1414,7 +1414,7 @@ pub fn compatible_field_label(
 /// The `TextInput` placeholder for one step (`:586`).
 pub fn compatible_field_placeholder(
     provider: CompatibleApiProvider,
-    openai_compat_mode: Option<OpenAICompatMode>,
+    _openai_compat_mode: Option<OpenAICompatMode>,
     step: CustomConfigStep,
 ) -> &'static str {
     match step {

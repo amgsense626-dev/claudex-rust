@@ -34,7 +34,6 @@ use self::shell_config::shell_config_paths;
 use super::background_tasks::{BackgroundTasks, MAX_TASK_OUTPUT_BYTES};
 use super::bash_semantics::ShellToken;
 use super::workspace::Workspace;
-use crate::sandbox::Platform;
 use crate::sandbox::SettingsView;
 use anyhow::{Context, Result, bail};
 use std::{

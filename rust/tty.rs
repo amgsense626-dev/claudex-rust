@@ -5958,7 +5958,7 @@ impl SettingsDialogState {
             .filter_map(|(key, label, value)| {
                 let lower = label.to_lowercase();
                 match *key {
-                    key if value == "true" || value == "false" => Some(format!(
+                    _key if value == "true" || value == "false" => Some(format!(
                         "{} {lower}",
                         if value == "true" { "Enabled" } else { "Disabled" }
                     )),
@@ -6978,10 +6978,10 @@ impl ThemeEditorState {
         theme: &crate::tty::theme::Theme,
         bindings: &[keybindings::Binding],
     ) -> ui::Rendered {
-        use ratatui::style::{Modifier, Style};
-        use ratatui::text::{Line, Span};
+        
+        
 
-        let (subtle, highlight, selected_style) = picker_styles(theme);
+        let (_subtle, _highlight, _selected_style) = picker_styles(theme);
         let width_usize = usize::from(width.max(1));
         let shortcut = theme_picker::toggle_shortcut_display(bindings);
         let env_value = std::env::var("CLAUDE_CODE_SYNTAX_HIGHLIGHT").ok();

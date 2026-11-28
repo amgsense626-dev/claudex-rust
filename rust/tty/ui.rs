@@ -2066,7 +2066,7 @@ fn chrome_row(
         .collect::<Vec<_>>()
         .join(" ");
     let segment_width = Span::raw(segment_text.as_str()).width();
-    let mut used = left.width();
+    let used = left.width();
     let mut spans = left.spans;
     if used > content {
         return Line::from(spans);

@@ -42,7 +42,6 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
 use serde_json::{Map, Value};
 
 use super::{AggregatedData, SessionSummary};

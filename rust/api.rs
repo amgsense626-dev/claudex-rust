@@ -7272,7 +7272,7 @@ pub fn new_uuid() -> String {
 /// (`new Date().toISOString()`, e.g. `2026-11-07T09:32:32.123Z`). Used for the
 /// system/informational envelope's `timestamp` (`createSystemMessage`).
 pub fn new_uuid_iso() -> String {
-    use std::fmt::Write as _;
+    
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())

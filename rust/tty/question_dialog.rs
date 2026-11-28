@@ -106,7 +106,7 @@ use ratatui::{
 };
 
 use super::{
-    InputEvent, busy_turn::DialogPause, colour, interactive_terminal_available, map_key, markdown,
+    InputEvent, busy_turn::DialogPause, colour, interactive_terminal_available, map_key,
     theme, ui,
 };
 use crate::tools::{Annotation, Question, QuestionAnswers, QuestionResponder};

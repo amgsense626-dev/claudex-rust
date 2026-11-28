@@ -87,7 +87,7 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::sync::Arc;
 
 use crate::bridge_repl::PollIntervalConfig;
-use crate::cli_args::{InputFormat, Options, OutputFormat};
+use crate::cli_args::{InputFormat, OutputFormat};
 use crate::structured_io::{
     IoTransport, RemoteIo, RemoteIoEnvironment, RemoteIoError, RemoteTransport,
     RemoteTransportFactory, StructuredIo, TransportKind, TransportSelection,

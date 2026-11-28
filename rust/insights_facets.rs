@@ -29,7 +29,6 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::session_jsonl::{EntryKind, LegacyTranscript, TranscriptBlock};
