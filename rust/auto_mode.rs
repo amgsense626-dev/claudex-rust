@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Auto-mode rule inspection and gate reporting.
 //!
 //! Ports the legacy `claude auto-mode` command group (`src/cli/handlers/autoMode.ts`)

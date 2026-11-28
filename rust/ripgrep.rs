@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! `rg` resolution: legacy's chain, ported (`src/utils/ripgrep.ts:31-65`).
 //!
 //! ## Legacy's real order (measured, not inferred)

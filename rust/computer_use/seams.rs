@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! The desktop-safety contract for this subsystem.
 //!
 //! Legacy reaches the machine through two native NAPI modules

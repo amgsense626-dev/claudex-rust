@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Port of `src/utils/computerUse/platforms/` — the cross-platform back-end
 //! contract (`types.ts`, `index.ts`) and the two adapter objects
 //! `executor.ts:317-379` builds on top of it.

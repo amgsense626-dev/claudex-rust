@@ -1175,6 +1175,7 @@ pub(crate) fn render(
     current_style_id = transition_style(&mut screen.diff, styles, current_style_id, styles.none());
     current_hyperlink = transition_hyperlink(&mut screen.diff, &current_hyperlink, None);
     let _ = &current_style_id;
+    let _ = &current_hyperlink;
 
     if growing {
         render_frame_slice(
@@ -1242,6 +1243,7 @@ fn render_frame_slice(
 ) {
     let mut current_style_id = styles.none();
     let mut current_hyperlink: Option<String> = None;
+    #[allow(unused_assignments)]
     let mut last_rendered_style_id: i64 = -1;
 
     for y in start_y..end_y {

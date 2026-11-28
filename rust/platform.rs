@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Host platform, system-directory and cwd-override tables from
 //! `src/utils/platform.ts`, `src/utils/systemDirectories.ts` and
 //! `src/utils/cwd.ts`.

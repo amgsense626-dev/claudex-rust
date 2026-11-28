@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Teammate identity, model resolution, spawn-inheritance builders and the
 //! initialization addendum: `src/utils/swarm/teammateModel.ts` (9),
 //! `teammateLayoutManager.ts` (96), `teammateInit.ts` (116), `spawnUtils.ts`

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Permission policy primitives for tool calls.
 //!
 //! CLI parsing and interactive prompting stay outside this module.  Callers get
@@ -251,19 +253,34 @@ impl PartialEq for PermissionDecision {
 impl Eq for PermissionDecision {}
 
 impl PermissionDecision {
+    #[allow(non_upper_case_globals)]
     pub const Allow: Self = Self {
         outcome: PermissionOutcome::Allow,
         reason: None,
     };
+    #[allow(non_upper_case_globals)]
     pub const Deny: Self = Self {
         outcome: PermissionOutcome::Deny,
         reason: None,
     };
+    #[allow(non_upper_case_globals)]
     pub const NeedsApproval: Self = Self {
         outcome: PermissionOutcome::NeedsApproval,
         reason: None,
     };
+    #[allow(non_upper_case_globals)]
     pub const Unknown: Self = Self {
+        outcome: PermissionOutcome::Unknown,
+        reason: None,
+    };
+    // Aliases for updated call sites
+    #[allow(non_upper_case_globals)]
+    pub const NEEDS_APPROVAL: Self = Self {
+        outcome: PermissionOutcome::NeedsApproval,
+        reason: None,
+    };
+    #[allow(non_upper_case_globals)]
+    pub const UNKNOWN: Self = Self {
         outcome: PermissionOutcome::Unknown,
         reason: None,
     };

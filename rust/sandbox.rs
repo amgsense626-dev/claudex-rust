@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Port of `src/utils/sandbox/sandbox-adapter.ts` (890 non-empty legacy lines)
 //! and `src/utils/sandbox/sandbox-ui-utils.ts` (11) -- the offline-testable
 //! core of the `sandbox` subsystem.

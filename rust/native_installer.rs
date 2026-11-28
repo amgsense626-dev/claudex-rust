@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! `nativeInstaller` subsystem -- offline-testable core, ported from
 //! `src/utils/nativeInstaller/pidLock.ts` (434 legacy lines) and
 //! `packageManagers.ts` (336 legacy lines), plus `getBinaryName` /

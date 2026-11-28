@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! MCP JSON-RPC transport, tool registry, and resource access.
 //!
 //! The module keeps protocol details here: callers receive normalized tool

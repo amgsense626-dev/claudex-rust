@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Port of `src/utils/computerUse/escHotkey.ts`.
 //!
 //! A global Escape-to-abort. While registered, Escape is consumed system-wide,

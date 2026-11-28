@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Token accounting over the internal message stream — port of
 //! `src/utils/tokens.ts` (261 physical lines, 9 exports).
 //!

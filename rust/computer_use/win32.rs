@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Port of `src/utils/computerUse/win32/` and the pure parts of
 //! `src/utils/computerUse/platforms/win32.ts`.
 //!

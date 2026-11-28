@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 #[cfg(not(target_os = "windows"))]
 compile_error!("Claudex is Windows-only; macOS/Linux builds are unsupported.");
 

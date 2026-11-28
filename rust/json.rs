@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! `src/utils/json.ts` + `src/utils/jsonRead.ts`: JSONC parsing, JSONL
 //! scanning and comment-preserving array insertion.
 //!

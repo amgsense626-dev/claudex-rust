@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Rejection-message builders and request-turn normalization — port of the
 //! pure helpers in `src/utils/messages.ts`.
 //!
@@ -792,6 +794,7 @@ pub fn to_sdk_rate_limit_info(limits: Option<&Value>) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::permissions::{auto_reject_message, dont_ask_reject_message};
 
     #[test]
     fn auto_reject_message_matches_legacy() {

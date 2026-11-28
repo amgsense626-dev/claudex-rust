@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Rust port of `src/utils/collapseReadSearch.ts`.
 //!
 //! ## Step 0 reachability verdict (measured, not read)

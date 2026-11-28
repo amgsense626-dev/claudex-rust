@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Read, Edit and Write: the UTF-8 file tools.
 use super::shell_tools::run_bounded;
 use super::workspace::{Workspace, file_mtime_ms, path_lock};

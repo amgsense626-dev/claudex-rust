@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
 

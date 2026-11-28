@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Direct-connect session layer (`src/server/`).
 //!
 //! This is the client half of legacy's direct-connect protocol:

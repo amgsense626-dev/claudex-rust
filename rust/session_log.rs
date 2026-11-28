@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Session ingress ingestion assembly.
 //!
 //! The four network entry points — `appendSessionLog`, `getSessionLogs`,

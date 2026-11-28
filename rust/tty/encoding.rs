@@ -40,6 +40,7 @@ mod windows {
     use super::take_utf16_chunk;
 
     #[link(name = "kernel32")]
+    #[allow(clashing_extern_declarations)]
     unsafe extern "system" {
         fn CreateFileW(
             name: *const u16,

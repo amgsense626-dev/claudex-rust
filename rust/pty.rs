@@ -12,6 +12,8 @@
 //! in production, so every cfg-gated unreachable arm is a compile error on
 //! this crate's Windows-only target rather than a silent fallback.
 
+#![allow(unused_imports)]
+
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -145,6 +147,7 @@ unsafe extern "system" {
     fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> i32;
     fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
     fn CloseHandle(handle: *mut c_void) -> i32;
+    #[allow(clashing_extern_declarations)]
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -208,6 +211,7 @@ unsafe extern "system" {
         left: *mut u32,
     ) -> i32;
     fn GetLastError() -> u32;
+    #[allow(clashing_extern_declarations)]
     fn GetStdHandle(which: i32) -> *mut c_void;
 }
 
@@ -373,6 +377,7 @@ impl PtySession {
         }
         // Parent keeps `input_write` (to send keystrokes) and
         // `output_read` (to receive child output), both closed in `Drop`.
+        #[allow(unused_assignments)]
         let mut attribute_list: *mut c_void = std::ptr::null_mut();
         let mut attribute_size: usize = 0;
         unsafe {

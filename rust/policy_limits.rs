@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Policy limits service — the `src/services/policyLimits/` port.
 //!
 //! Legacy: `index.ts` (663 L) + `types.ts` (27 L). The service fetches

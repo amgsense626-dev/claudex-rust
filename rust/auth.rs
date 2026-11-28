@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Local authentication for the Rust-native Claudex CLI.
 //!
 //! Three credential paths live here. The verb-surface port made the COMMAND LINE

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Pure git-operation detection, ported from
 //! `src/tools/shared/gitOperationTracking.ts`.
 //!

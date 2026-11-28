@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Process, daemon, background-session, and shutdown lifecycle primitives.
 //!
 //! The module deliberately keeps orchestration out of signal handlers and out of

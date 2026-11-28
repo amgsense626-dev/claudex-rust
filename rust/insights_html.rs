@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! The provider-free HTML half of `/insights`.
 //!
 //! Legacy's `generateHtmlReport` (`src/commands/insights.ts:1947-2646`) renders

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 // Pure context-window / compaction decision math + the byte-exact summary
 // prompt, ported from `src/services/compact/`.
 //
@@ -3232,6 +3234,7 @@ pub fn strip_images_from_messages(
 mod tests {
     use super::*;
     use crate::swarm::ERROR_MESSAGE_USER_ABORT;
+    use crate::session::ERROR_MESSAGE_NOT_ENOUGH_MESSAGES;
 
     const OPUS5_WINDOW: i64 = 200_000;
     const OPUS5_MAX_OUTPUT: i64 = 32_000;

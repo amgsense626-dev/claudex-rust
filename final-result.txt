@@ -1,0 +1,12 @@
+    Blocking waiting for file lock on build directory
+    Checking claudex v0.2.0 (E:\claudex\claudex rust)
+warning: associated constant `Allow` should have an upper case name
+   --> rust\permissions.rs:256:15
+    |
+256 |     pub const Allow: Self = Self {
+    |               ^^^^^ help: convert the identifier to upper case: `ALLOW`
+    |
+    = note: `#[warn(non_upper_case_globals)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: `claudex` (bin "claudex") generated 1 warning
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 4m 52s

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Legacy JSONL transcript model, read-only discovery, and loss-aware import.
 //!
 //! Three entry points share one parser:

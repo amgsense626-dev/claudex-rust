@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Port of `src/utils/diagLogs.ts` plus the uncaught-exception handler in
 //! `src/utils/gracefulShutdown.ts:301-309`.
 //!

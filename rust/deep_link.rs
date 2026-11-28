@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! `claude-cli://open` parser/builder (`src/utils/deepLink/parseDeepLink.ts`)
 //! and the `--handle-uri` trampoline half of
 //! `src/utils/deepLink/protocolHandler.ts:36-75,117-136`.

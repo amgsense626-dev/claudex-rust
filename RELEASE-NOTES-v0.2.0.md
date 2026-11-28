@@ -41,7 +41,7 @@
 
 ### Binary Size
 - **Debug**: 34MB (bin/claudex.exe)
-- **Release**: TBD (E:\cargo-target/release/claudex.exe)
+- **Release**: 36MB (E:\cargo-target/release/claudex.exe)
 
 ### Runtime Benchmarks (averages)
 - **JSON Serialization**: 2.58 µs (large requests)

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::{
     collections::{BTreeMap, HashSet},
     env, fs,
@@ -1658,6 +1660,7 @@ fn default_backup_dir() -> PathBuf {
 ///
 /// `pub(crate)` rather than `pub`: it returns the crate-private [`SettingsFile`],
 /// and every consumer is inside this binary.
+#[allow(private_interfaces)]
 pub(crate) fn read_native_settings_file(file: &Path, backup_dir: &Path) -> SettingsFile {
     let contents = match fs::read_to_string(file) {
         Ok(contents) => contents,

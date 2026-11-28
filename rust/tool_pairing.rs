@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Repair tool_use / tool_result pairing before a request goes to the provider.
 //!
 //! Port of `ensureToolResultPairing` (`src/utils/messages.ts:5138-5400`), which

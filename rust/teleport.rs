@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! `teleport` subsystem -- offline-testable core, ported from
 //! `src/utils/teleport/` (api.ts, environments.ts, environmentSelection.ts,
 //! gitBundle.ts; 851 legacy lines, zero prior Rust owner).

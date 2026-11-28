@@ -1,0 +1,419 @@
+    Blocking waiting for file lock on build directory
+   Compiling claudex v0.2.0 (E:\claudex\claudex rust)
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+   --> rust\subagent_runner.rs:128:29
+    |
+128 |         PermissionDecision::Allow
+    |                             ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+    |
+   ::: rust\permissions.rs:242:1
+    |
+242 | pub struct PermissionDecision {
+    | ----------------------------- associated function or constant `Allow` not found for this struct
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+   --> rust\subagent_runner.rs:492:41
+    |
+492 |             None => PermissionDecision::Allow,
+    |                                         ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+    |
+   ::: rust\permissions.rs:242:1
+    |
+242 | pub struct PermissionDecision {
+    | ----------------------------- associated function or constant `Allow` not found for this struct
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\subagent_runner.rs:1217:41
+     |
+1217 |                     PermissionDecision::Deny
+     |                                         ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+     |
+    ::: rust\permissions.rs:242:1
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\subagent_runner.rs:1243:92
+     |
+1243 | ...                   crate::hooks::PermissionBehavior::Allow => PermissionDecision::Allow,
+     |                                                                                      ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+     |
+    ::: rust\permissions.rs:242:1
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Allow` not found for this struct
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\subagent_runner.rs:1244:91
+     |
+1244 | ...                   crate::hooks::PermissionBehavior::Deny => PermissionDecision::Deny,
+     |                                                                                     ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+     |
+    ::: rust\permissions.rs:242:1
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+
+error[E0599]: no associated function or constant named `NeedsApproval` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\subagent_runner.rs:1246:53
+     |
+1246 | ...                   PermissionDecision::NeedsApproval
+     |                                           ^^^^^^^^^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+     |
+    ::: rust\permissions.rs:242:1
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `NeedsApproval` not found for this struct
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\subagent_runner.rs:1257:56
+     |
+1257 |                     && decision == PermissionDecision::Allow
+     |                                                        ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+     |
+    ::: rust\permissions.rs:242:1
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Allow` not found for this struct
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+   --> rust\permission_prompt.rs:685:55
+    |
+685 |             Self::Allow { .. } => PermissionDecision::Allow,
+    |                                                       ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+    |
+   ::: rust\permissions.rs:242:1
+    |
+242 | pub struct PermissionDecision {
+    | ----------------------------- associated function or constant `Allow` not found for this struct
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+   --> rust\permission_prompt.rs:686:77
+    |
+686 |             Self::Deny { .. } | Self::Aborted { .. } => PermissionDecision::Deny,
+    |                                                                             ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+    |
+   ::: rust\permissions.rs:242:1
+    |
+242 | pub struct PermissionDecision {
+    | ----------------------------- associated function or constant `Deny` not found for this struct
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+   --> rust\permissions.rs:314:84
+    |
+242 | pub struct PermissionDecision {
+    | ----------------------------- associated function or constant `Allow` not found for this struct
+...
+314 |             (PermissionOutcome::NeedsApproval, ApprovalOutcome::Approved) => Self::Allow,
+    |                                                                                    ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+   --> rust\permissions.rs:316:23
+    |
+242 | pub struct PermissionDecision {
+    | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+316 |                 Self::Deny.with_reason(DecisionReason::UserRejected)
+    |                       ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:1316:69
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+1316 |                     PermissionBehavior::Deny => PermissionDecision::Deny,
+     |                                                                     ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:1317:46
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Allow` not found for this struct
+...
+1317 |                     _ => PermissionDecision::Allow,
+     |                                              ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `NeedsApproval` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:1331:37
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `NeedsApproval` not found for this struct
+...
+1331 |                 PermissionDecision::NeedsApproval
+     |                                     ^^^^^^^^^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `NeedsApproval` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:1339:52
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `NeedsApproval` not found for this struct
+...
+1339 |                     .unwrap_or(PermissionDecision::NeedsApproval)
+     |                                                    ^^^^^^^^^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `NeedsApproval` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4199:44
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `NeedsApproval` not found for this struct
+...
+4199 |         if decision == PermissionDecision::NeedsApproval {
+     |                                            ^^^^^^^^^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4214:33
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+4214 |             PermissionDecision::Deny.with_reason(DecisionReason::DontAsk)
+     |                                 ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `NeedsApproval` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4216:33
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `NeedsApproval` not found for this struct
+...
+4216 |             PermissionDecision::NeedsApproval.with_reason(reason)
+     |                                 ^^^^^^^^^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Unknown` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4272:40
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Unknown` not found for this struct
+...
+4272 |             return PermissionDecision::Unknown;
+     |                                        ^^^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4275:40
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+4275 |             return PermissionDecision::Deny.with_reason(DecisionReason::PlanMode);
+     |                                        ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4285:40
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+4285 |             return PermissionDecision::Deny.with_reason(DecisionReason::DenyRule);
+     |                                        ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4297:40
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+4297 |             return PermissionDecision::Deny.with_reason(DecisionReason::Restricted);
+     |                                        ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4342:40
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+4342 |             return PermissionDecision::Deny.with_reason(DecisionReason::DenyRule);
+     |                                        ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4406:40
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Allow` not found for this struct
+...
+4406 |             return PermissionDecision::Allow;
+     |                                        ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4415:40
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Allow` not found for this struct
+...
+4415 |             return PermissionDecision::Allow;
+     |                                        ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4425:56
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Allow` not found for this struct
+...
+4425 |                 Decision::Allow => PermissionDecision::Allow,
+     |                                                        ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4426:55
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+4426 |                 Decision::Deny => PermissionDecision::Deny.with_reason(DecisionReason::DenyRule),
+     |                                                       ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Unknown` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4499:44
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Unknown` not found for this struct
+...
+4499 |                 return PermissionDecision::Unknown;
+     |                                            ^^^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4505:44
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Allow` not found for this struct
+...
+4505 |                 return PermissionDecision::Allow;
+     |                                            ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4516:87
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Allow` not found for this struct
+...
+4516 |                     crate::mcp::McpFamilyToolPermission::Allow => PermissionDecision::Allow,
+     |                                                                                       ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4530:52
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Allow` not found for this struct
+...
+4530 |             Decision::Allow => PermissionDecision::Allow,
+     |                                                    ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4531:51
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+4531 |             Decision::Deny => PermissionDecision::Deny.with_reason(self.base_deny_reason()),
+     |                                                   ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4580:67
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Allow` not found for this struct
+...
+4580 |             PermissionBehavior::Allow => Some(PermissionDecision::Allow),
+     |                                                                   ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4667:67
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Allow` not found for this struct
+...
+4667 |             PermissionBehavior::Allow => Some(PermissionDecision::Allow),
+     |                                                                   ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4669:42
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+4669 |                 Some(PermissionDecision::Deny.with_reason(DecisionReason::ProcessCheck))
+     |                                          ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4934:48
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+4934 |                     return PermissionDecision::Deny
+     |                                                ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4938:48
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+4938 |                     return PermissionDecision::Deny
+     |                                                ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+    --> rust\permissions.rs:4947:29
+     |
+ 242 | pub struct PermissionDecision {
+     | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+4947 |         PermissionDecision::Deny.with_reason(DecisionReason::ProcessCheck)
+     |                             ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+   --> rust\tool_loop.rs:715:56
+    |
+715 |         let parallel = decision == PermissionDecision::Allow
+    |                                                        ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+    |
+   ::: rust\permissions.rs:242:1
+    |
+242 | pub struct PermissionDecision {
+    | ----------------------------- associated function or constant `Allow` not found for this struct
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+   --> rust\tool_loop.rs:732:87
+    |
+732 |                 || permissions.decide_call(candidate, context) != PermissionDecision::Allow
+    |                                                                                       ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+    |
+   ::: rust\permissions.rs:242:1
+    |
+242 | pub struct PermissionDecision {
+    | ----------------------------- associated function or constant `Allow` not found for this struct
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+   --> rust\tool_loop.rs:740:68
+    |
+740 |             results.push(dispatch_one(&run[0], PermissionDecision::Allow, |call| {
+    |                                                                    ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+    |
+   ::: rust\permissions.rs:242:1
+    |
+242 | pub struct PermissionDecision {
+    | ----------------------------- associated function or constant `Allow` not found for this struct
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+     --> rust\main.rs:19818:79
+      |
+19818 |     if start.concurrency_safe && decision == permissions::PermissionDecision::Allow {
+      |                                                                               ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+      |
+     ::: rust\permissions.rs:242:1
+      |
+  242 | pub struct PermissionDecision {
+      | ----------------------------- associated function or constant `Allow` not found for this struct
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+     --> rust\main.rs:21189:61
+      |
+21189 |                         != permissions::PermissionDecision::Allow
+      |                                                             ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+      |
+     ::: rust\permissions.rs:242:1
+      |
+  242 | pub struct PermissionDecision {
+      | ----------------------------- associated function or constant `Allow` not found for this struct
+
+For more information about this error, try `rustc --explain E0599`.
+error: could not compile `claudex` (bin "claudex") due to 43 previous errors

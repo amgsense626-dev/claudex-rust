@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Analytics service — event metadata types, sink routing and gating.
 //!
 //! Port of the dependency-free parts of `src/services/analytics/`:

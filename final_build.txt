@@ -1,0 +1,2 @@
+   Compiling claudex v0.2.0 (E:\claudex\claudex rust)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 35.41s

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! `Sleep` tool executor (`src/tools/SleepTool/prompt.ts`).
 //!
 //! Legacy registers it only behind `feature('PROACTIVE') || feature('KAIROS')`

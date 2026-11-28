@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Port of the PURE core of `src/utils/commitAttribution.ts`.
 //!
 //! This is the file-modification *accounting* module — it counts characters

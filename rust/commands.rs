@@ -1,5 +1,6 @@
+#![allow(dead_code)]
+
 use anyhow::{Context, Result, bail};
-use base64::Engine;
 use std::path::Path;
 
 use crate::{
@@ -9385,7 +9386,7 @@ pub fn doctor_command(args: &GenericArgs) -> Result<()> {
             if !std::io::stdin().is_terminal() {
                 let root = Path::new(env!("CARGO_MANIFEST_DIR"));
                 print!("{}", doctor_non_tty_error(root, 80));
-                doctor_persist_startup_config();
+                let _ = doctor_persist_startup_config();
                 Ok(())
             } else {
                 doctor_report()

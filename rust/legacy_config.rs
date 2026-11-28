@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Reversible compatibility mapping between the legacy Doge provider store
 //! and the Rust-native settings profile - audit step 3 of
 //! `docs/rust-rewrite/DOGE_CONFIG_AUDIT.md` ("explicit compatibility source

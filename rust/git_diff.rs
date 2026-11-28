@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Git diff parsers — port of the pure half of `src/utils/gitDiff.ts`.
 //!
 //! Legacy's module has three parsers plus three async fetchers:

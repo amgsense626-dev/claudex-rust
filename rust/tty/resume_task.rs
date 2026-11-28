@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Session-list model and formatters, ported from `src/components/ResumeTask.tsx`
 //! (and the `LogSelector` helpers it overlaps).
 //!

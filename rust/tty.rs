@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Line-oriented interactive terminal. No raw mode or terminal escape sequences:
 //! this also works in a basic Windows console without PTY support.
 //! Never hold a stdout lock across the prompt handler: answers and slash
@@ -16774,6 +16776,7 @@ impl InteractiveState {
             // Push-to-talk is consumed by the early arms in `apply` (the ones
             // that own the `VoiceStart`/`VoiceStop` outcome); this arm exists
             // only so the enum stays exhaustively matched here.
+            #[allow(unreachable_patterns)]
             InputEvent::PushToTalkPress | InputEvent::PushToTalkRelease => Outcome::Ignore,
             InputEvent::Newline => {
                 self.snapshot_buffer(now);

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Workspace roots, path resolution and read-snapshot bookkeeping.
 //!
 //! Every file-touching tool resolves its path through [`Workspace`] so that

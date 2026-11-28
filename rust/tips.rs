@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Spinner tips: the corpus and the selection rules.
 //!
 //! Port of `src/services/tips/` (740 lines over four files):

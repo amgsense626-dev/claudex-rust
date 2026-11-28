@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Port of `src/utils/computerUse/computerUseLock.ts`.
 //!
 //! A file-based, cross-session mutex so two Claude sessions never drive the

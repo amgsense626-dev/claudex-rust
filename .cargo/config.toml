@@ -1,9 +1,0 @@
-# Shared build directory to avoid 28GB×N duplication
-[build]
-target-dir = "E:/claudex/.cargo-cache/target"
-
-[profile.dev]
-incremental = true
-
-[profile.release]
-incremental = true

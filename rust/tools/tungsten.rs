@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! `tungsten`: internal terminal-session bridge (unavailable backend).
 //!
 //! Ported from `src/tools/TungstenTool/TungstenTool.ts` (`name: 'tungsten'`,

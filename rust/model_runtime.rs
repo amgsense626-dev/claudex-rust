@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Model-picker host effects. UI rows contain metadata; credentials stay here.
 
 use std::{collections::BTreeMap, env, fs, io::Write, path::Path};

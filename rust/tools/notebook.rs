@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! NotebookEdit: replace, insert and delete cells in a `.ipynb` file.
 //!
 //! Ported from `src/tools/NotebookEditTool/NotebookEditTool.ts`. Validation

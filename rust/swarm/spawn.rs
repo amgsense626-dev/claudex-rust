@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Multi-agent teammate spawning: `src/tools/shared/spawnMultiAgent.ts` (982).
 //!
 //! Three spawn handlers and the mode decision that picks between them:

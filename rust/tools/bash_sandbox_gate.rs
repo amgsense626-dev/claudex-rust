@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! `src/tools/BashTool/shouldUseSandbox.ts` — the per-command decision of
 //! whether a Bash / PowerShell invocation runs inside the sandbox.
 //!

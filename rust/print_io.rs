@@ -1035,6 +1035,7 @@ mod tests {
     use crate::structured_io::{
         RemoteTransportFactory, StructuredIoError, TransportKind, TransportSelection,
     };
+    use crate::Options;
 
     fn print_options() -> PrintIoOptions<'static> {
         PrintIoOptions {

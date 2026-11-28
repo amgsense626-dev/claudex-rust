@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Port of `src/utils/computerUse/gates.ts`.
 //!
 //! The runtime switchboard for the computer-use surface: one GrowthBook JSON

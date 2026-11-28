@@ -14,6 +14,10 @@ keywords = ["cli", "anthropic", "openai", "terminal"]
 categories = ["command-line-utilities"]
 default-run = "claudex"
 
+[lints.rust]
+dead_code = "allow"
+deprecated = "allow"
+
 [[bin]]
 name = "claudex"
 path = "rust/main.rs"

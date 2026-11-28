@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Port of `src/utils/computerUse/wrapper.tsx` — the computer-use call
 //! dispatcher.
 //!

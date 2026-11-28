@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! `CronCreate` / `CronList` / `CronDelete`: scheduled prompts.
 //!
 //! Ported from `src/tools/ScheduleCronTool/` (5 files, 501 lines) plus the two

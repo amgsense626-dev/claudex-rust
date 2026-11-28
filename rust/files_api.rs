@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 // Port of `src/services/api/filesApi.ts` (download + upload halves) plus the
 // `--file` startup consumer from `src/main.tsx:1311-1335`.
 //

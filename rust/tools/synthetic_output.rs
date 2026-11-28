@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! StructuredOutput: return the final response in a requested JSON Schema shape.
 //!
 //! Ported from `src/tools/SyntheticOutputTool/SyntheticOutputTool.ts` (163

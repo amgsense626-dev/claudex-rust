@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Telemetry — local capture, enablement gates, and the OTLP export seam.
 //!
 //! Port of the dependency-free parts of `src/utils/telemetry/`:

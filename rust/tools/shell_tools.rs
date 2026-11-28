@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Shell execution tools (Bash, PowerShell) and the bounded process runner they
 //! share with the search tools.
 
@@ -3732,6 +3734,7 @@ pub fn shell_completions(input: &str, cursor_offset: usize) -> Vec<ShellCompleti
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sandbox::Platform;
     use crate::tools::background_tasks::{is_terminal, stop};
     use serde_json::json;
 

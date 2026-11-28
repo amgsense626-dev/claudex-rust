@@ -250,7 +250,8 @@ fn panel_lines(data: &ContextData, width: u16, theme: &Theme) -> Vec<Line<'stati
             if first_detail && leading_blank {
                 lines.push(Line::default());
             }
-            first_detail = false;
+            #[allow(unused_assignments)]
+            { first_detail = false; }
             lines.push(Line::from(vec![
                 Span::styled("Skills".to_owned(), bold),
                 Span::styled(" · /skills".to_owned(), dim),

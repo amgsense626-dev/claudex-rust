@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Port of `src/utils/computerUse/cleanup.ts`.
 //!
 //! Turn-end cleanup for the computer-use MCP surface: auto-unhide the apps

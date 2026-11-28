@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! The `Agent` tool — the entry point the model uses to delegate work to a
 //! subagent. Mirrors `src/tools/AgentTool/AgentTool.tsx`.
 //!

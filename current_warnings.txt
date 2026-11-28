@@ -1,0 +1,91 @@
+    Blocking waiting for file lock on build directory
+   Compiling claudex v0.2.0 (E:\claudex\claudex rust)
+warning: unused import: `OsStringExt`
+  --> rust\pty.rs:17:39
+   |
+17 | use std::os::windows::ffi::{OsStrExt, OsStringExt};
+   |                                       ^^^^^^^^^^^
+   |
+   = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+error[E0599]: no associated function or constant named `Allow` found for struct `permissions::PermissionDecision` in the current scope
+   --> rust\permissions.rs:314:84
+    |
+242 | pub struct PermissionDecision {
+    | ----------------------------- associated function or constant `Allow` not found for this struct
+...
+314 |             (PermissionOutcome::NeedsApproval, ApprovalOutcome::Approved) => Self::Allow,
+    |                                                                                    ^^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no associated function or constant named `Deny` found for struct `permissions::PermissionDecision` in the current scope
+   --> rust\permissions.rs:316:23
+    |
+242 | pub struct PermissionDecision {
+    | ----------------------------- associated function or constant `Deny` not found for this struct
+...
+316 |                 Self::Deny.with_reason(DecisionReason::UserRejected)
+    |                       ^^^^ associated function or constant not found in `permissions::PermissionDecision`
+
+error[E0599]: no variant, associated function, or constant named `ALLOW` found for enum `prompt_shell::PermissionDecision` in the current scope
+   --> rust\prompt_shell.rs:303:33
+    |
+ 54 | pub(crate) enum PermissionDecision {
+    | ---------------------------------- variant, associated function, or constant `ALLOW` not found for this enum
+...
+303 |             PermissionDecision::ALLOW => {}
+    |                                 ^^^^^ variant, associated function, or constant not found in `prompt_shell::PermissionDecision`
+    |
+help: there is a variant with a similar name
+    |
+303 -             PermissionDecision::ALLOW => {}
+303 +             PermissionDecision::Allow => {}
+    |
+
+error[E0599]: no variant, associated function, or constant named `DENY` found for enum `prompt_shell::PermissionDecision` in the current scope
+   --> rust\prompt_shell.rs:304:33
+    |
+ 54 | pub(crate) enum PermissionDecision {
+    | ---------------------------------- variant, associated function, or constant `DENY` not found for this enum
+...
+304 |             PermissionDecision::DENY(message) => {
+    |                                 ^^^^ variant, associated function, or constant not found in `prompt_shell::PermissionDecision`
+    |
+help: there is a variant with a similar name
+    |
+304 -             PermissionDecision::DENY(message) => {
+304 +             PermissionDecision::Deny(message) => {
+    |
+
+error[E0599]: no variant, associated function, or constant named `ALLOW` found for enum `prompt_shell::PermissionDecision` in the current scope
+   --> rust\prompt_shell.rs:375:33
+    |
+ 54 | pub(crate) enum PermissionDecision {
+    | ---------------------------------- variant, associated function, or constant `ALLOW` not found for this enum
+...
+375 |             PermissionDecision::ALLOW
+    |                                 ^^^^^ variant, associated function, or constant not found in `prompt_shell::PermissionDecision`
+    |
+help: there is a variant with a similar name
+    |
+375 -             PermissionDecision::ALLOW
+375 +             PermissionDecision::Allow
+    |
+
+error[E0599]: no variant, associated function, or constant named `DENY` found for enum `prompt_shell::PermissionDecision` in the current scope
+   --> rust\prompt_shell.rs:377:33
+    |
+ 54 | pub(crate) enum PermissionDecision {
+    | ---------------------------------- variant, associated function, or constant `DENY` not found for this enum
+...
+377 |             PermissionDecision::DENY(format!(
+    |                                 ^^^^ variant, associated function, or constant not found in `prompt_shell::PermissionDecision`
+    |
+help: there is a variant with a similar name
+    |
+377 -             PermissionDecision::DENY(format!(
+377 +             PermissionDecision::Deny(format!(
+    |
+
+For more information about this error, try `rustc --explain E0599`.
+warning: `claudex` (bin "claudex") generated 1 warning
+error: could not compile `claudex` (bin "claudex") due to 6 previous errors; 1 warning emitted
