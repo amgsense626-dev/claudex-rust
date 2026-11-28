@@ -928,8 +928,7 @@ mod tests {
         assert_eq!(block[block.len() - 2], 0);
         // `PATH=C:\Windows\0\0`
         let text: Vec<u16> = block[..block.len() - 2].to_vec();
-        let os_str = OsStr::from_wide(&text);
-        assert_eq!(os_str.to_string_lossy().as_ref(), "PATH=C:\\Windows");
+        assert_eq!(OsString::from_wide(&text), "PATH=C:\\Windows");
         assert!(build_env_block(&[]).is_none());
         assert!(build_env_block(&[("BAD=KEY".into(), "v".into())]).is_none());
         assert!(build_env_block(&[("K".into(), "a\0b".into())]).is_none());
