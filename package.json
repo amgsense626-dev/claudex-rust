@@ -52,7 +52,7 @@
     "dev:restore-check": "bun run ./src/dev-entry.ts"
   },
   "bin": {
-    "claudex": "./bin/claudex.cjs",
+    "claudex启动": "./bin/claudex.cjs",
     "claudex-legacy": "./src/bootstrap-entry.ts"
   },
   "dependencies": {
