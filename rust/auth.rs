@@ -3844,12 +3844,12 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
         // this thread and reading them never contends with the watchdog.
         let mut stdout_pipe = child
             .lock()
-            .expect("apiKeyHelper child lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .stdout
             .take();
         let stderr_pipe = child
             .lock()
-            .expect("apiKeyHelper child lock poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .stderr
             .take();
 
@@ -3867,7 +3867,7 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
                     let pid = {
                         let mut child = watchdog_child
                             .lock()
-                            .expect("apiKeyHelper child lock poisoned");
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         // Only meaningful while the child is still ours to kill.
                         if child.try_wait().ok().flatten().is_some() {
                             None
@@ -3911,7 +3911,7 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
                     if pid.is_some() && !treed {
                         let mut child = watchdog_child
                             .lock()
-                            .expect("apiKeyHelper child lock poisoned");
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
                         let _ = child.kill();
                     }
                     return;
@@ -3919,7 +3919,7 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
                 {
                     let mut child = watchdog_child
                         .lock()
-                        .expect("apiKeyHelper child lock poisoned");
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
                     if child.try_wait().ok().flatten().is_some() {
                         return;
                     }
@@ -3954,7 +3954,7 @@ impl ApiKeyHelperRunner for RealApiKeyHelperRunner {
         let status = loop {
             let polled = child
                 .lock()
-                .expect("apiKeyHelper child lock poisoned")
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .try_wait();
             match polled {
                 Ok(Some(status)) => break Ok(status),
@@ -4036,7 +4036,7 @@ fn helper_epoch() -> u64 {
 fn helper_cache() -> std::sync::MutexGuard<'static, Option<ApiKeyHelperCache>> {
     API_KEY_HELPER_CACHE
         .lock()
-        .expect("apiKeyHelper cache lock poisoned")
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// `clearApiKeyHelperCache()` (`auth.ts:589-593`) — drops the cached key and
@@ -4187,7 +4187,7 @@ fn execute_and_cache(
     let epoch = helper_epoch();
     let _run = API_KEY_HELPER_RUN
         .lock()
-        .expect("apiKeyHelper run lock poisoned");
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     // Whoever waited behind that lock may be re-running a read the thread that
     // won it has since resolved; legacy's dedup returns the same promise. The
