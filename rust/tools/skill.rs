@@ -1279,15 +1279,7 @@ mod tests {
     /// prefix; with no parent model the alias passes through unchanged.
     #[test]
     fn forked_skill_inherits_the_parents_bedrock_region_prefix() {
-        static REGION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = REGION_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let old = std::env::var_os("CLAUDE_CODE_USE_BEDROCK");
-        // SAFETY: REGION_ENV_LOCK serialises this module's env-touching tests
-        // and the lane wrapper runs the suite with --test-threads=1; the prior
-        // value is restored below before the guard drops.
-        unsafe { std::env::set_var("CLAUDE_CODE_USE_BEDROCK", "1") };
+        let _guard = crate::env_guard::EnvGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");
         let dir = tempfile::tempdir().unwrap();
         write_skill(
             dir.path(),
@@ -1313,14 +1305,6 @@ mod tests {
         let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
         execute_with_fork(&mut sources, &json!({"skill": "forked"}), &context).unwrap();
         assert_eq!(runner.requests()[0].0.model.as_deref(), Some("haiku"));
-
-        // SAFETY: same lock; restore the pre-test environment.
-        unsafe {
-            match old {
-                Some(value) => std::env::set_var("CLAUDE_CODE_USE_BEDROCK", value),
-                None => std::env::remove_var("CLAUDE_CODE_USE_BEDROCK"),
-            }
-        };
     }
 
     #[test]

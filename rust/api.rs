@@ -1226,9 +1226,11 @@ impl ProviderAccounting {
 
     /// Legacy `getTotalCostUSD()` (`src/bootstrap/state.ts:566`).
     pub fn total_cost_usd() -> f64 {
-        Self::models_snapshot()
-            .values()
-            .fold(0.0_f64, |total, usage| total + usage.cost_usd)
+        let global = Self::global();
+        match global.models.lock() {
+            Ok(models) => models.values().fold(0.0_f64, |total, usage| total + usage.cost_usd),
+            Err(poisoned) => poisoned.into_inner().values().fold(0.0_f64, |total, usage| total + usage.cost_usd),
+        }
     }
 
     /// Legacy `getModelUsage()`: every model's accumulated usage, keyed by the
@@ -1256,38 +1258,44 @@ impl ProviderAccounting {
     /// four are derived from that snapshot plus the two duration atomics.
     pub fn current() -> ProviderAccountingSnapshot {
         let global = Self::global();
-        let models = match global.models.lock() {
-            Ok(models) => models.clone(),
+        let (models, cumulative, total_cost_usd) = match global.models.lock() {
+            Ok(ref models_guard) => {
+                let mut cumulative = empty_usage();
+                let (mut input, mut output, mut cache_read, mut cache_creation, mut web_search) =
+                    (0u64, 0u64, 0u64, 0u64, 0u64);
+                let mut total_cost_usd = 0.0_f64;
+                for usage in models_guard.values() {
+                    input += usage.input_tokens;
+                    output += usage.output_tokens;
+                    cache_read += usage.cache_read_input_tokens;
+                    cache_creation += usage.cache_creation_input_tokens;
+                    web_search += usage.web_search_requests;
+                    total_cost_usd += usage.cost_usd;
+                }
+                if let Some(object) = cumulative.as_object_mut() {
+                    object.insert("input_tokens".into(), json!(input));
+                    object.insert("output_tokens".into(), json!(output));
+                    object.insert("cache_read_input_tokens".into(), json!(cache_read));
+                    object.insert("cache_creation_input_tokens".into(), json!(cache_creation));
+                    if let Some(server_tool_use) = object
+                        .get_mut("server_tool_use")
+                        .and_then(Value::as_object_mut)
+                    {
+                        server_tool_use.insert("web_search_requests".into(), json!(web_search));
+                    }
+                }
+                (models_guard.clone(), cumulative, total_cost_usd)
+            },
             // A panic elsewhere while adding usage must not take the run down;
             // an empty map reports "no accounting", which the envelope renders
             // as `modelUsage: {}` — the same shape legacy emits before any
             // request has completed.
-            Err(poisoned) => poisoned.into_inner().clone(),
+            Err(poisoned) => {
+                let models = poisoned.into_inner();
+                let cumulative = empty_usage();
+                (models.clone(), cumulative, 0.0)
+            },
         };
-        let mut cumulative = empty_usage();
-        let (mut input, mut output, mut cache_read, mut cache_creation, mut web_search) =
-            (0u64, 0u64, 0u64, 0u64, 0u64);
-        let mut total_cost_usd = 0.0_f64;
-        for usage in models.values() {
-            input += usage.input_tokens;
-            output += usage.output_tokens;
-            cache_read += usage.cache_read_input_tokens;
-            cache_creation += usage.cache_creation_input_tokens;
-            web_search += usage.web_search_requests;
-            total_cost_usd += usage.cost_usd;
-        }
-        if let Some(object) = cumulative.as_object_mut() {
-            object.insert("input_tokens".into(), json!(input));
-            object.insert("output_tokens".into(), json!(output));
-            object.insert("cache_read_input_tokens".into(), json!(cache_read));
-            object.insert("cache_creation_input_tokens".into(), json!(cache_creation));
-            if let Some(server_tool_use) = object
-                .get_mut("server_tool_use")
-                .and_then(Value::as_object_mut)
-            {
-                server_tool_use.insert("web_search_requests".into(), json!(web_search));
-            }
-        }
         ProviderAccountingSnapshot {
             duration_ms: global.api_duration_ms.load(Ordering::Relaxed),
             duration_without_retries_ms: global
@@ -3623,11 +3631,11 @@ fn apply_extra_body_params(wire_body: &mut Value, beta_headers: &[String]) {
     let Some(body) = wire_body.as_object_mut() else {
         return;
     };
-    for (key, value) in &extra {
+    for (key, value) in extra.iter() {
         if key == "output_config" || key == "speed" {
             continue;
         }
-        body.insert(key.clone(), value.clone());
+        body.insert(key.to_owned(), value.clone());
     }
     match built_output_config {
         Some(Value::Object(fields)) => {
@@ -4957,8 +4965,7 @@ impl ApiClient {
             if was_fast_mode_active
                 && (response.status().as_u16() == 429 || response.status().as_u16() == 529)
             {
-                let headers = response.headers().clone();
-                let overage_reason = headers
+                let overage_reason = response.headers()
                     .get("anthropic-ratelimit-unified-overage-disabled-reason")
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
@@ -4967,7 +4974,7 @@ impl ApiClient {
                     self.set_fast_mode_intent(false);
                     continue;
                 }
-                let retry_after = get_retry_after_ms(&headers);
+                let retry_after = get_retry_after_ms(response.headers());
                 if let Some(delay) = retry_after {
                     if delay < FAST_MODE_SHORT_RETRY_THRESHOLD {
                         drop(response);
@@ -4983,8 +4990,7 @@ impl ApiClient {
                 continue;
             }
             if was_fast_mode_active && response.status().as_u16() == 400 {
-                let headers = response.headers().clone();
-                let rejected = headers
+                let rejected = response.headers()
                     .get("x-fast-mode-error")
                     .and_then(|value| value.to_str().ok())
                     .is_some_and(|value| value == "not-enabled");
@@ -7310,7 +7316,11 @@ static PROCESS_SESSION_ID: Mutex<Option<String>> = Mutex::new(None);
 pub fn process_session_id() -> String {
     let mut slot = PROCESS_SESSION_ID
         .lock()
-        .expect("process session id lock poisoned");
+        .unwrap_or_else(|poisoned| {
+            // Lock poisoned means another thread panicked while holding it.
+            // Recover by clearing the poison and using the value anyway.
+            poisoned.into_inner()
+        });
     slot.get_or_insert_with(new_uuid).clone()
 }
 
@@ -7318,7 +7328,7 @@ pub fn process_session_id() -> String {
 pub fn set_process_session_id(id: &str) {
     *PROCESS_SESSION_ID
         .lock()
-        .expect("process session id lock poisoned") = Some(id.to_owned());
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(id.to_owned());
 }
 
 /// `getAPIMetadata` (`src/services/api/claude.ts:509-534`) as a pure function:
@@ -11985,44 +11995,19 @@ mod tests {
     }
 
     /// Serialises the two process-global env gates `toolToAPISchema` reads, so a
-    /// concurrent test cannot observe a flipped value. One lock covers the pair;
-    /// the guard restores every value it changed on drop.
-    static TOOL_SCHEMA_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+    /// concurrent test cannot observe a flipped value. The guard restores every
+    /// value it changed on drop.
     struct ToolSchemaEnvGuard {
-        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _guards: Vec<crate::env_guard::EnvGuard>,
     }
 
     impl ToolSchemaEnvGuard {
         fn set(names: &[&'static str]) -> Self {
-            let lock = TOOL_SCHEMA_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let previous = names
+            let guards = names
                 .iter()
-                .map(|name| (*name, std::env::var_os(name)))
+                .map(|name| crate::env_guard::EnvGuard::set(name, "1"))
                 .collect();
-            for name in names {
-                // SAFETY: `TOOL_SCHEMA_ENV_LOCK` serialises every flip of these
-                // two variables in this module; the guard restores them on drop.
-                unsafe { std::env::set_var(name, "1") };
-            }
-            Self {
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for ToolSchemaEnvGuard {
-        fn drop(&mut self) {
-            for (name, value) in &self.previous {
-                match value {
-                    Some(value) => unsafe { std::env::set_var(name, value) },
-                    None => unsafe { std::env::remove_var(name) },
-                }
-            }
+            Self { _guards: guards }
         }
     }
 
@@ -12671,11 +12656,7 @@ mod tests {
     #[test]
     fn a_non_counted_model_spends_the_whole_retry_budget() {
         // This test's expected request count depends on the model being
-        // NON-counted, so it must not run while the env-setting test holds the
-        // gate open.
-        let _lock = FALLBACK_GATE_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // NON-counted, so it must not run while another test modifies the gate.
         let (base_url, server) = canned_provider(
             (0..20)
                 .map(|_| (529, "application/json", overloaded_body()))
@@ -12823,42 +12804,16 @@ mod tests {
     ///
     /// The gate is read by `counted_529_gate` on every 529, so the env-setting
     /// test and the one test whose expected request count depends on the model
-    /// being NON-counted both take [`FALLBACK_GATE_LOCK`]; the canonical-Opus
+    /// being NON-counted both need synchronization; the canonical-Opus
     /// tests count with or without the env and so do not need it.
     struct FallbackForAllGuard {
-        previous: Option<std::ffi::OsString>,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _guard: crate::env_guard::EnvGuard,
     }
-
-    static FALLBACK_GATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     impl FallbackForAllGuard {
         fn set() -> Self {
-            let lock = FALLBACK_GATE_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let previous = std::env::var_os("FALLBACK_FOR_ALL_PRIMARY_MODELS");
-            // SAFETY: `FALLBACK_GATE_LOCK` serialises this write against the one
-            // sibling test that reads the gate's expected value; the guard
-            // restores the prior value on drop, so no test observes the override
-            // afterwards.
-            unsafe { std::env::set_var("FALLBACK_FOR_ALL_PRIMARY_MODELS", "1") };
             Self {
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for FallbackForAllGuard {
-        fn drop(&mut self) {
-            // SAFETY: see [`Self::set`]; the lock is still held here (it drops
-            // after this body).
-            match &self.previous {
-                Some(value) => unsafe {
-                    std::env::set_var("FALLBACK_FOR_ALL_PRIMARY_MODELS", value)
-                },
-                None => unsafe { std::env::remove_var("FALLBACK_FOR_ALL_PRIMARY_MODELS") },
+                _guard: crate::env_guard::EnvGuard::set("FALLBACK_FOR_ALL_PRIMARY_MODELS", "1"),
             }
         }
     }
@@ -13365,32 +13320,13 @@ mod tests {
     /// Clears one env var under the module's env lock and restores it on drop,
     /// for tests that need a gate ABSENT rather than `"1"`.
     struct EnvUnsetGuard {
-        name: &'static str,
-        previous: Option<std::ffi::OsString>,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _guard: crate::env_guard::EnvGuard,
     }
 
     impl EnvUnsetGuard {
         fn new(name: &'static str) -> Self {
-            let lock = TOOL_SCHEMA_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let previous = std::env::var_os(name);
-            // SAFETY: the module lock serialises every flip of these vars.
-            unsafe { std::env::remove_var(name) };
             Self {
-                name,
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for EnvUnsetGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                Some(value) => unsafe { std::env::set_var(self.name, value) },
-                None => unsafe { std::env::remove_var(self.name) },
+                _guard: crate::env_guard::EnvGuard::remove(name),
             }
         }
     }
@@ -18504,39 +18440,14 @@ mod proxy_tests {
     /// Pins `CLAUDE_CODE_EXTRA_BODY` for one test, with the same discipline
     /// [`ToolSchemaEnvGuard`] uses for the tool-schema gates above: one lock
     /// serialises the flips, and the guard restores the previous value on drop.
-    static EXTRA_BODY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct ExtraBodyEnvGuard {
-        previous: Option<std::ffi::OsString>,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _guard: crate::env_guard::EnvGuard,
     }
 
     impl ExtraBodyEnvGuard {
         fn set(value: Option<&str>) -> Self {
-            let lock = EXTRA_BODY_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let previous = std::env::var_os("CLAUDE_CODE_EXTRA_BODY");
-            match value {
-                // SAFETY: `EXTRA_BODY_ENV_LOCK` serialises every flip of this
-                // variable in this module, and the guard restores it on drop.
-                Some(value) => unsafe { std::env::set_var("CLAUDE_CODE_EXTRA_BODY", value) },
-                None => unsafe { std::env::remove_var("CLAUDE_CODE_EXTRA_BODY") },
-            }
             Self {
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for ExtraBodyEnvGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                // SAFETY: the lock the flip took is still held by `self`, so no
-                // other test in this module can observe the restore.
-                Some(value) => unsafe { std::env::set_var("CLAUDE_CODE_EXTRA_BODY", value) },
-                None => unsafe { std::env::remove_var("CLAUDE_CODE_EXTRA_BODY") },
+                _guard: crate::env_guard::EnvGuard::set_optional("CLAUDE_CODE_EXTRA_BODY", value),
             }
         }
     }
@@ -18617,39 +18528,14 @@ mod advisor_tests {
     /// the previous value on drop. `None` pins the gate CLOSED, which is the
     /// only way a test can assert an absence on a machine that has the variable
     /// set.
-    static ADVISOR_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct AdvisorEnvGuard {
-        previous: Option<std::ffi::OsString>,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        _guard: crate::env_guard::EnvGuard,
     }
 
     impl AdvisorEnvGuard {
         fn set(value: Option<&str>) -> Self {
-            let lock = ADVISOR_ENV_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let previous = std::env::var_os("CLAUDEX_ADVISOR_ALLOWED");
-            match value {
-                // SAFETY: `ADVISOR_ENV_LOCK` serialises every flip of this
-                // variable in this module, and the guard restores it on drop.
-                Some(value) => unsafe { std::env::set_var("CLAUDEX_ADVISOR_ALLOWED", value) },
-                None => unsafe { std::env::remove_var("CLAUDEX_ADVISOR_ALLOWED") },
-            }
             Self {
-                previous,
-                _lock: lock,
-            }
-        }
-    }
-
-    impl Drop for AdvisorEnvGuard {
-        fn drop(&mut self) {
-            match &self.previous {
-                // SAFETY: the lock the flip took is still held by `self`, so no
-                // other test in this module can observe the restore.
-                Some(value) => unsafe { std::env::set_var("CLAUDEX_ADVISOR_ALLOWED", value) },
-                None => unsafe { std::env::remove_var("CLAUDEX_ADVISOR_ALLOWED") },
+                _guard: crate::env_guard::EnvGuard::set_optional("CLAUDEX_ADVISOR_ALLOWED", value),
             }
         }
     }

@@ -11,6 +11,8 @@ mod api;
 mod attachments;
 mod attribution;
 mod auth;
+mod env_guard;
+mod security;
 mod auto_dream;
 mod auto_mode;
 mod bootstrap;
@@ -61,6 +63,7 @@ mod commands;
 mod commit_attribution;
 mod compact;
 mod computer_use;
+mod concurrency_utils;
 mod config;
 mod context;
 mod context_analysis;
@@ -94,7 +97,10 @@ mod image_resizer;
 mod github_oauth;
 mod install_github_app;
 mod instruction_context;
+mod i18n;
 mod json;
+mod logging;
+mod logging_ui;
 // PARKED (B5, undecided contract), per lane r98-smallmods. The legacy
 // read-through is already live via `config.rs::doge_config`; the unwired half is
 // reversible provider import/export. Legacy's only provider surface is
@@ -118,6 +124,8 @@ mod output;
 mod output_styles;
 mod permission_prompt;
 mod permissions;
+// Performance monitoring system: metrics collection, storage, dashboard, alerting, diagnostics
+mod perf;
 // The plan-file store (`src/utils/plans.ts`): plans directory resolution,
 // path/format, resume restore and fork copy. `PlanModeState` keeps the live
 // mode; this module owns where its file lives and how a resumed/forked
@@ -262,6 +270,7 @@ mod tool_pairing;
 mod tool_use_summary;
 mod tools;
 mod trusted_device;
+mod themes;
 mod tty;
 // `claudex update` — the real self-update path (`src/cli/update.ts`,
 // `src/main.tsx:4368`). Reached from `commands.rs::service_notice`'s `"update"`
@@ -272,6 +281,7 @@ mod validation;
 mod voice;
 mod web_setup;
 mod words;
+mod workspaces;
 
 // Shared test-support: the writable, non-repository, run-stable scratch root
 // (`rust/test_support.rs`) that the bin's unit tests and the `tests/`
@@ -11542,7 +11552,7 @@ fn record_local_command(
     let mut history = previous_history.clone();
     history.push(RichMessage::meta_user(LOCAL_COMMAND_CAVEAT));
     history.push(RichMessage::user(input_message));
-    if let Some(output_message) = output_message {
+    if let Some(output_message) = &output_message {
         history.push(RichMessage::user(output_message));
     }
 
@@ -11553,6 +11563,24 @@ fn record_local_command(
         return Err(error);
     }
     registry.history = history;
+
+    // Record command to enhanced history database
+    if let Some(cmd_history) = &registry.command_history {
+        let session_id = state.session.as_ref().map(|s| s.id.clone());
+        let cwd = std::env::current_dir().ok().and_then(|p| p.to_str().map(String::from));
+        let output_preview = output.map(|s| s.chars().take(500).collect());
+
+        // Record with basic metadata - no timing/exit code for local commands
+        let _ = cmd_history.record(
+            command.to_string(),
+            None,  // duration_ms
+            None,  // exit_code (local commands don't have exit codes)
+            output_preview,
+            cwd,
+            session_id,
+        );
+    }
+
     Ok(())
 }
 
@@ -12135,6 +12163,9 @@ struct ToolRegistry {
     /// These are *added* to the session policy (legacy `alwaysAllowRules`); they
     /// never restrict which tools are advertised or callable.
     skill_grants: Option<Vec<String>>,
+    /// Enhanced command history with database storage, fuzzy search, and statistics.
+    /// Initialized once per session and shared across turns.
+    command_history: Option<Arc<command_history::CommandHistory>>,
     /// Legacy's `readFileState` for this session: the cache that records what
     /// file bytes the model has already been shown.
     ///
@@ -13872,6 +13903,17 @@ impl ToolRegistry {
         } else {
             None
         };
+
+        // Initialize command history database
+        let command_history = if let Ok(paths) = config::SettingsPaths::resolve_with_settings(options.settings.as_deref()) {
+            let db_path = paths.claudex_home.join("command_history.db");
+            command_history::CommandHistory::open(&db_path)
+                .map(Arc::new)
+                .ok()
+        } else {
+            None
+        };
+
         Ok(Self {
             definitions,
             base_tools_denied,
@@ -13912,6 +13954,7 @@ impl ToolRegistry {
             plugin_reload_generation: commands::plugin_reload_generation(),
             plugin_dirs: plugin_dirs.to_vec(),
             file_history: None,
+            command_history,
             approvals: Arc::new(std::sync::Mutex::new(SessionApprovals::default())),
             history: Vec::new(),
             schema: options.json_schema.clone(),
@@ -22436,6 +22479,7 @@ mod command_queue_turn_tests {
             plugin_reload_generation: commands::plugin_reload_generation(),
             plugin_dirs: Vec::new(),
             file_history: None,
+            command_history: None,
             approvals: Arc::new(std::sync::Mutex::new(SessionApprovals::default())),
             history: Vec::new(),
             schema: None,

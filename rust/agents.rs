@@ -60,26 +60,67 @@ pub const LEGACY_AGENT_TOOL_NAME: &str = "Task";
 /// continues them, so the `agentId`/usage trailer is omitted.
 pub const ONE_SHOT_BUILTIN_AGENT_TYPES: [&str; 2] = ["Explore", "Plan"];
 
+/// Tool name for reading files from the filesystem.
 pub const FILE_READ_TOOL_NAME: &str = "Read";
+
+/// Tool name for editing existing files using string replacement.
 pub const FILE_EDIT_TOOL_NAME: &str = "Edit";
+
+/// Tool name for writing new files or overwriting existing ones.
 pub const FILE_WRITE_TOOL_NAME: &str = "Write";
+
+/// Tool name for executing Bash commands.
 pub const BASH_TOOL_NAME: &str = "Bash";
+
+/// Tool name for executing PowerShell commands on Windows.
 pub const POWERSHELL_TOOL_NAME: &str = "PowerShell";
+
+/// Tool name for finding files matching glob patterns.
 pub const GLOB_TOOL_NAME: &str = "Glob";
+
+/// Tool name for searching file contents using regex patterns.
 pub const GREP_TOOL_NAME: &str = "Grep";
+
+/// Tool name for editing Jupyter notebook files.
 pub const NOTEBOOK_EDIT_TOOL_NAME: &str = "NotebookEdit";
+
+/// Tool name for searching the web via search engines.
 pub const WEB_SEARCH_TOOL_NAME: &str = "WebSearch";
+
+/// Tool name for fetching content from URLs.
 pub const WEB_FETCH_TOOL_NAME: &str = "WebFetch";
+
+/// Tool name for writing TODO items to task storage.
 pub const TODO_WRITE_TOOL_NAME: &str = "TodoWrite";
+
+/// Tool name for invoking packaged skill instructions.
 pub const SKILL_TOOL_NAME: &str = "Skill";
+
+/// Tool name for loading deferred tool schemas at runtime.
 pub const TOOL_SEARCH_TOOL_NAME: &str = "ToolSearch";
+
+/// Tool name for structured output with JSON schema validation.
 pub const SYNTHETIC_OUTPUT_TOOL_NAME: &str = "StructuredOutput";
+
+/// Tool name for returning task results to the parent agent.
 pub const TASK_OUTPUT_TOOL_NAME: &str = "TaskOutput";
+
+/// Tool name for stopping background tasks.
 pub const TASK_STOP_TOOL_NAME: &str = "TaskStop";
+
+/// Tool name for exiting plan mode and returning to execution.
 pub const EXIT_PLAN_MODE_TOOL_NAME: &str = "ExitPlanMode";
+
+/// Tool name for entering plan mode to design implementation strategies.
 pub const ENTER_PLAN_MODE_TOOL_NAME: &str = "EnterPlanMode";
+
+/// Tool name for prompting the user with interactive questions.
 pub const ASK_USER_QUESTION_TOOL_NAME: &str = "AskUserQuestion";
+
+/// Tool name for entering an isolated git worktree.
 pub const ENTER_WORKTREE_TOOL_NAME: &str = "EnterWorktree";
+
+/// Tool name for exiting a git worktree and returning to the main checkout.
 pub const EXIT_WORKTREE_TOOL_NAME: &str = "ExitWorktree";
 /// Legacy's `WorkflowTool` name. Kept in this list because the list mirrors
 /// `src/constants/tools.ts` one-for-one, but nothing in this build constructs a
@@ -129,14 +170,25 @@ pub const ASYNC_AGENT_ALLOWED_TOOLS: &[&str] = &[
 // definitions
 // ---------------------------------------------------------------------------
 
+/// Source location of an agent definition.
+///
+/// Determines precedence when multiple agents share the same name.
+/// Later sources override earlier ones (BuiltIn < Plugin < User < Project < Local < Flag < Managed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AgentSource {
+    /// Built-in agent shipped with the CLI.
     BuiltIn,
+    /// Agent from a plugin directory.
     Plugin,
+    /// Agent from user config directory (~/.claude/agents).
     User,
+    /// Agent from project .claude/agents directory.
     Project,
+    /// Agent from local session-specific directory.
     Local,
+    /// Agent from command-line flag (--agent-def).
     Flag,
+    /// Agent from managed/remote configuration.
     Managed,
 }
 
@@ -168,10 +220,16 @@ impl AgentSource {
     }
 }
 
+/// Memory scope for agent memory files.
+///
+/// Determines where agent memory is stored and shared across sessions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentMemoryScope {
+    /// Memory stored in user config directory, shared across all projects.
     User,
+    /// Memory stored in project directory, shared across local sessions.
     Project,
+    /// Memory stored in local session directory, isolated to the session.
     Local,
 }
 
@@ -194,9 +252,12 @@ impl AgentMemoryScope {
     }
 }
 
+/// Isolation mode for subagent execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IsolationMode {
+    /// Execute subagent in an isolated git worktree.
     Worktree,
+    /// Execute subagent in a remote environment.
     Remote,
 }
 
@@ -209,32 +270,55 @@ impl IsolationMode {
     }
 }
 
-/// An MCP server an agent needs: either a reference to a configured server, or
-/// an inline definition.
+/// Reference or inline definition of an MCP server for an agent.
+///
+/// # Variants
+///
+/// * `Reference(String)` - Name of a configured MCP server in the user's config
+/// * `Inline(BTreeMap<String, Value>)` - Direct MCP server configuration as inline JSON
 #[derive(Clone, Debug, PartialEq)]
 pub enum AgentMcpServerSpec {
     Reference(String),
     Inline(BTreeMap<String, Value>),
 }
 
+/// Complete definition of an agent.
+///
+/// Specifies the agent's type, behavior, tools, system prompt, and execution environment.
+/// Loaded from markdown/JSON files in agent directories or created programmatically.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgentDefinition {
+    /// Unique identifier for the agent (e.g., "Explore", "my-custom-agent").
     pub agent_type: String,
+    /// One-line description of when and why to use this agent.
     pub when_to_use: String,
+    /// System prompt that guides the agent's behavior and reasoning.
     pub system_prompt: String,
-    /// `None` (or `["*"]`) means every tool the parent exposes.
+    /// Tools available to this agent. `None` or `["*"]` means all available tools.
     pub tools: Option<Vec<String>>,
+    /// Tools explicitly disallowed for this agent, overriding default permissions.
     pub disallowed_tools: Option<Vec<String>>,
+    /// Skills the agent can invoke during execution.
     pub skills: Vec<String>,
+    /// MCP servers available to this agent for tool bridging.
     pub mcp_servers: Vec<AgentMcpServerSpec>,
+    /// Model override for this agent (e.g., "claude-opus-5-5").
     pub model: Option<String>,
+    /// Effort level for reasoning (low, medium, high, xhigh, max).
     pub effort: Option<String>,
+    /// Permission mode override (e.g., "bypass", "strict").
     pub permission_mode: Option<String>,
+    /// Maximum number of turns the agent can take before stopping.
     pub max_turns: Option<u32>,
+    /// Whether this agent runs in the background asynchronously.
     pub background: bool,
+    /// Memory scope for persistent state across sessions.
     pub memory: Option<AgentMemoryScope>,
+    /// Isolation mode for execution environment.
     pub isolation: Option<IsolationMode>,
+    /// Initial prompt to send to the agent when first started.
     pub initial_prompt: Option<String>,
+    /// UI color for this agent (hex or CSS color name).
     pub color: Option<String>,
     /// `criticalSystemReminder_EXPERIMENTAL` (`loadAgentsDir.ts:121`): a short
     /// message re-injected at every user turn. Legacy carries it on
@@ -567,8 +651,10 @@ Guidelines:
 const CLAUDE_CODE_DOCS_MAP_URL: &str = "https://code.claude.com/docs/en/claude_code_docs_map.md";
 const CDP_DOCS_MAP_URL: &str = "https://platform.claude.com/llms.txt";
 
-/// Configuration the guide agent folds into its system prompt, mirroring the
-/// legacy `getSystemPrompt({ toolUseContext })` closure.
+/// Context for the claude-code-guide agent's system prompt.
+///
+/// Contains configuration details dynamically injected into the guide agent's
+/// system prompt, including available skills, custom agents, MCP servers, and settings.
 #[derive(Clone, Debug, Default)]
 pub struct GuideAgentContext {
     /// `/name: description` for every user-invocable skill.
@@ -682,18 +768,17 @@ pub fn claude_code_guide_system_prompt(context: &GuideAgentContext) -> String {
     )
 }
 
-/// Memberships of `getBuiltInAgents()` (`src/tools/AgentTool/builtInAgents.ts:22-70`).
+/// Feature gates controlling which built-in agents are available.
 ///
-/// `explore_plan` is legacy's `feature('BUILTIN_EXPLORE_PLAN_AGENTS')`; the
-/// source-run build of this tree has it FALSE (`.tmp-vim-probe/feature-all-gates.json`),
-/// so the source-parity cell never advertises `Explore`/`Plan`.
-/// `include_guide` is `:54-62`'s non-SDK entrypoint check. `sdk_builtins_disabled`
-/// is `:22-30`: the SDK blank-slate env only applies to a non-interactive
-/// session, which after `initializeEntrypoint` is exactly entrypoint `sdk-cli`.
+/// Different execution contexts (CLI, SDK, etc.) enable different subsets
+/// of built-in agents. These gates determine the roster for the current session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuiltinAgentGates {
+    /// Whether Explore and Plan agents are available (feature flag).
     pub explore_plan: bool,
+    /// Whether the claude-code-guide agent is available (disabled in SDK contexts).
     pub include_guide: bool,
+    /// Whether built-in agents are disabled entirely (SDK CLI mode).
     pub sdk_builtins_disabled: bool,
 }
 
@@ -726,18 +811,43 @@ impl BuiltinAgentGates {
     }
 }
 
-/// `feature('BUILTIN_EXPLORE_PLAN_AGENTS')` in the source-run build.
+/// Feature flag for Explore and Plan agents in this build.
 pub const BUILTIN_EXPLORE_PLAN_AGENTS_ENABLED: bool = false;
 
-/// The full built-in set: every definition text, regardless of session gates.
-/// Production rosters use [`built_in_agents_for`]; this form keeps the
-/// per-agent behaviour tests independent of the process environment.
+/// Returns all built-in agent definitions regardless of session gates.
+///
+/// This function returns the complete set of built-in agents for testing purposes.
+/// Production code should use [`built_in_agents_for`] with appropriate gates.
+///
+/// # Returns
+///
+/// Vector of all built-in agent definitions with full tool access.
 pub fn built_in_agents() -> Vec<AgentDefinition> {
     built_in_agents_for(BuiltinAgentGates::all())
 }
 
-/// The built-in agents a session with `gates` advertises, matching
-/// `getBuiltInAgents()`.
+/// Returns built-in agents filtered by feature gates.
+///
+/// Determines which built-in agents are available based on the execution context
+/// (CLI vs SDK, feature flags, environment variables).
+///
+/// # Arguments
+///
+/// * `gates` - Feature gates controlling agent availability
+///
+/// # Returns
+///
+/// Vector of agent definitions available in the current context.
+///
+/// # Examples
+///
+/// ```
+/// use claudex::agents::{BuiltinAgentGates, built_in_agents_for};
+///
+/// let gates = BuiltinAgentGates::from_environment();
+/// let agents = built_in_agents_for(gates);
+/// println!("Available agents: {}", agents.len());
+/// ```
 pub fn built_in_agents_for(gates: BuiltinAgentGates) -> Vec<AgentDefinition> {
     if gates.sdk_builtins_disabled {
         return Vec::new();
@@ -913,8 +1023,42 @@ fn parse_mcp_servers(value: Option<&String>) -> Vec<AgentMcpServerSpec> {
         .collect()
 }
 
-/// Parse an agent definition from a `SKILL.md`-style markdown file, matching
-/// `parseAgentFromMarkdown`.
+/// Parse an agent definition from a SKILL.md-style markdown file.
+///
+/// Reads frontmatter metadata and body content from a markdown file and constructs
+/// an AgentDefinition. File size is limited to 64 KiB for safety.
+///
+/// # Arguments
+///
+/// * `path` - Path to the agent markdown file
+/// * `source` - Source location (determines privilege level for parsing certain fields)
+///
+/// # Returns
+///
+/// `Ok(AgentDefinition)` with parsed agent configuration, or `Err` if:
+/// * File cannot be read
+/// * File exceeds 64 KiB
+/// * Frontmatter is missing or malformed
+/// * Required fields (name, description) are missing
+/// * Agent name is invalid
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, is too large, or has invalid/missing frontmatter.
+/// Plugin agents (AgentSource::Plugin) ignore privileged fields like permissionMode, mcpServers, and hooks.
+///
+/// # Examples
+///
+/// ```
+/// use claudex::agents::{parse_agent_markdown, AgentSource};
+/// use std::path::Path;
+///
+/// let path = Path::new(".claude/agents/my-agent.md");
+/// match parse_agent_markdown(path, AgentSource::User) {
+///     Ok(agent) => println!("Loaded agent: {}", agent.agent_type),
+///     Err(e) => eprintln!("Failed to parse: {}", e),
+/// }
+/// ```
 pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDefinition> {
     let size = fs::metadata(path)
         .with_context(|| format!("could not stat {}", path.display()))?
@@ -1064,8 +1208,44 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
     Ok(agent)
 }
 
-/// Parse one agent from the JSON form (`{"agents": {"name": {...}}}` entries),
-/// matching `parseAgentFromJson`.
+/// Parse an agent definition from JSON format.
+///
+/// Extracts agent configuration from a JSON object with `description`, `prompt`,
+/// and optional fields like `tools`, `model`, `effort`, etc.
+///
+/// # Arguments
+///
+/// * `name` - Agent identifier (must be valid: alphanumeric, hyphens, underscores)
+/// * `definition` - JSON object containing agent configuration
+/// * `source` - Source location determining privilege level
+///
+/// # Returns
+///
+/// `Ok(AgentDefinition)` with parsed configuration, or `Err` if:
+/// * Definition is not a JSON object
+/// * Required fields (description, prompt) are missing or empty
+/// * Agent name is invalid
+///
+/// # Errors
+///
+/// Returns an error if the JSON structure is invalid or required fields are missing.
+///
+/// # Examples
+///
+/// ```
+/// use claudex::agents::{parse_agent_json, AgentSource};
+/// use serde_json::json;
+///
+/// let definition = json!({
+///     "description": "My custom agent",
+///     "prompt": "You are a helpful assistant.",
+///     "tools": ["Read", "Write"],
+///     "model": "claude-opus-5-5"
+/// });
+///
+/// let agent = parse_agent_json("my-agent", &definition, AgentSource::User)?;
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 pub fn parse_agent_json(
     name: &str,
     definition: &Value,
@@ -1165,7 +1345,30 @@ pub fn parse_agent_json(
     Ok(agent)
 }
 
-/// Parse every agent in a `{"agents": {...}}` document.
+/// Parse all agents from a JSON document with an `agents` object.
+///
+/// Extracts multiple agent definitions from a JSON structure like:
+/// ```json
+/// {
+///   "agents": {
+///     "agent-name": { "description": "...", "prompt": "..." },
+///     "another-agent": { "description": "...", "prompt": "..." }
+///   }
+/// }
+/// ```
+///
+/// # Arguments
+///
+/// * `value` - Root JSON value containing an `agents` object
+/// * `source` - Source location for all parsed agents
+///
+/// # Returns
+///
+/// Vector of successfully parsed agents. Invalid agents are skipped silently.
+///
+/// # Errors
+///
+/// Returns an error if the JSON lacks an `agents` object at the top level.
 pub fn parse_agents_json(value: &Value, source: AgentSource) -> Result<Vec<AgentDefinition>> {
     let agents = value
         .get("agents")
@@ -1180,15 +1383,20 @@ pub fn parse_agents_json(value: &Value, source: AgentSource) -> Result<Vec<Agent
     Ok(parsed)
 }
 
-/// Discover every `*.md` agent definition under `root`, recursively to
-/// `MAX_AGENT_DEPTH`. Files that are not agent definitions are skipped, and
-/// files that look like an agent attempt but fail to parse are reported.
+/// Discover agent definitions by scanning a directory recursively.
 ///
-/// `root` may be a single `.md` FILE as well as a directory: legacy's plugin
-/// path is `stat -> isDirectory ? loadAgentsFromDirectory : isFile && .md ->
-/// loadAgentFromFile` (`loadPluginAgents.ts:283-300`), and a manifest may name
-/// one file (`{"agents":"agents/reviewer.md"}`). Directory callers are
-/// unaffected: the file branch only fires when `root` itself is the file.
+/// Walks the directory tree up to MAX_AGENT_DEPTH (2 levels) and parses all `*.md` files
+/// as potential agent definitions. Files that fail to parse are silently skipped.
+/// Can also accept a single `.md` file path instead of a directory.
+///
+/// # Arguments
+///
+/// * `root` - Directory to scan, or a single `.md` file
+/// * `source` - Source location for discovered agents
+///
+/// # Returns
+///
+/// Vector of successfully parsed agent definitions.
 pub fn discover(root: &Path, source: AgentSource) -> Vec<AgentDefinition> {
     let mut agents = Vec::new();
     let mut seen_files = HashSet::new();
@@ -1196,7 +1404,19 @@ pub fn discover(root: &Path, source: AgentSource) -> Vec<AgentDefinition> {
     agents
 }
 
-/// Like [`discover`], but keeps the parse failures so callers can report them.
+/// Discover agent definitions and report parse failures.
+///
+/// Like [`discover`], but returns both successfully parsed agents and
+/// a list of files that failed to parse with their error messages.
+///
+/// # Arguments
+///
+/// * `root` - Directory to scan, or a single `.md` file
+/// * `source` - Source location for discovered agents
+///
+/// # Returns
+///
+/// Tuple of (successful agents, failed files with error messages).
 pub fn discover_with_failures(
     root: &Path,
     source: AgentSource,
@@ -1327,10 +1547,10 @@ pub fn default_setting_sources() -> BTreeSet<String> {
     agent_sources_for(&crate::config::enabled_setting_sources())
 }
 
-/// Map the enabled settings sources onto the agent-directory vocabulary.
-/// `policySettings` gates the managed root (always present in the enabled
-/// list), `flagSettings` gates nothing. Pure, so tests never touch the
-/// process-wide store.
+/// Map enabled settings sources to agent directory names.
+///
+/// Converts configuration setting sources (User, Project, Local, Policy) to
+/// the corresponding agent directory names ("user", "project", "local", "managed").
 fn agent_sources_for(enabled: &[crate::config::SettingSource]) -> BTreeSet<String> {
     let mut selected = BTreeSet::new();
     for source in enabled {
@@ -1345,8 +1565,36 @@ fn agent_sources_for(enabled: &[crate::config::SettingSource]) -> BTreeSet<Strin
     selected
 }
 
-/// Resolve the last definition for each agent type, matching
-/// `getActiveAgentsFromList`: later sources win.
+/// Resolve agent precedence when multiple definitions share the same name.
+///
+/// Returns the active agent for each type, applying source precedence rules:
+/// later sources override earlier ones (BuiltIn < Plugin < User < Project < Local < Flag < Managed).
+/// Only the highest-precedence definition for each agent type is kept.
+///
+/// # Arguments
+///
+/// * `all` - All agent definitions from all sources
+///
+/// # Returns
+///
+/// Vector of active agents, sorted alphabetically by agent type, with duplicates resolved by precedence.
+///
+/// # Examples
+///
+/// ```
+/// use claudex::agents::{active_agents, AgentDefinition, AgentSource};
+///
+/// let mut all = vec![
+///     AgentDefinition::new("my-agent", "Built-in version", "...".to_string()),
+///     AgentDefinition::new("my-agent", "User override", "...".to_string()),
+/// ];
+/// all[0].source = AgentSource::BuiltIn;
+/// all[1].source = AgentSource::User;
+///
+/// let active = active_agents(&all);
+/// assert_eq!(active.len(), 1);
+/// assert_eq!(active[0].when_to_use, "User override");
+/// ```
 pub fn active_agents(all: &[AgentDefinition]) -> Vec<AgentDefinition> {
     let mut map: BTreeMap<&str, &AgentDefinition> = BTreeMap::new();
     for agent in all {
@@ -1405,7 +1653,29 @@ fn plugin_agent_roots(plugin: &crate::plugins::PluginDescriptor) -> Vec<PathBuf>
     }
 }
 
-/// Load built-in agents plus every definition under the selected sources.
+/// Load agents from default directories based on enabled setting sources.
+///
+/// Discovers and loads agent definitions from built-in agents plus user/project/local
+/// directories based on the `--setting-sources` process flag. Uses default paths:
+/// current working directory, home directory, and `~/.claudex` config directory.
+///
+/// # Arguments
+///
+/// * `sources` - Set of enabled source names ("user", "project", "local", "managed")
+///
+/// # Returns
+///
+/// [`AgentLoadResult`] containing successfully loaded agents and any parse failures.
+///
+/// # Examples
+///
+/// ```
+/// use claudex::agents::{load_agents, default_setting_sources};
+///
+/// let sources = default_setting_sources();
+/// let result = load_agents(&sources);
+/// println!("Loaded {} agents", result.agents.len());
+/// ```
 pub fn load_agents(sources: &BTreeSet<String>) -> AgentLoadResult {
     let (cwd, home, config_dir) = default_agent_roots();
     let legacy_home = crate::session::legacy_config_home().ok();
@@ -1420,10 +1690,7 @@ pub fn load_agents(sources: &BTreeSet<String>) -> AgentLoadResult {
     )
 }
 
-/// The directories [`load_agents`] searches when the caller does not name them:
-/// the process cwd, the home directory and the `~/.claudex` config root. Kept
-/// separate so the plugin-aware entry points below resolve exactly the same
-/// roots rather than a second copy of the rule.
+/// Get default agent directory roots for the current process.
 fn default_agent_roots() -> (PathBuf, Option<PathBuf>, Option<PathBuf>) {
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let config_dir = env::var_os("CLAUDEX_CONFIG_DIR")
@@ -1432,10 +1699,22 @@ fn default_agent_roots() -> (PathBuf, Option<PathBuf>, Option<PathBuf>) {
     (cwd, crate::config::home_dir(), config_dir)
 }
 
-/// Hermetic form of [`load_agents`] used by tests and by
-/// `commands.rs::reload_plugins_agent_count`: only the roots the caller names.
-/// The legacy config home and the managed settings directory are not consulted,
-/// so a test never depends on the operator's environment.
+/// Load agents from explicitly specified directories (hermetic, for testing).
+///
+/// Like [`load_agents`] but only searches the specified directories, ignoring
+/// legacy config home and managed settings. Used by tests and internal tools
+/// to avoid environment dependencies.
+///
+/// # Arguments
+///
+/// * `sources` - Set of enabled source names
+/// * `cwd` - Current working directory for project/local agents
+/// * `home` - Home directory for user agents (optional)
+/// * `config_dir` - Config directory (e.g., `~/.claudex`) for user agents (optional)
+///
+/// # Returns
+///
+/// [`AgentLoadResult`] with loaded agents and failures.
 pub fn load_agents_from(
     sources: &BTreeSet<String>,
     cwd: &Path,
@@ -1445,11 +1724,23 @@ pub fn load_agents_from(
     load_agents_from_roots(sources, cwd, home, config_dir, None, None)
 }
 
-/// [`load_agents_from`] with every root named.
+/// Load agents with all directory roots explicitly specified.
 ///
-/// `legacy_home` is `getClaudeConfigHomeDir()` (`$CLAUDE_CONFIG_DIR`, else
-/// `~/.doge`) and `managed_dir` is `getManagedFilePath()`, so the managed root
-/// is `<managed_dir>/.claude/agents`, exactly `markdownConfigLoader.ts:303-304`.
+/// Most flexible agent loading function, allowing complete control over all
+/// directory locations including legacy config home and managed settings.
+///
+/// # Arguments
+///
+/// * `sources` - Set of enabled source names
+/// * `cwd` - Current working directory
+/// * `home` - Home directory (optional)
+/// * `config_dir` - Config directory like `~/.claudex` (optional)
+/// * `legacy_home` - Legacy Claude config home (`$CLAUDE_CONFIG_DIR` or `~/.doge`, optional)
+/// * `managed_dir` - Managed/policy settings directory (optional)
+///
+/// # Returns
+///
+/// [`AgentLoadResult`] with built-in agents, discovered agents, and parse failures.
 pub fn load_agents_from_roots(
     sources: &BTreeSet<String>,
     cwd: &Path,
@@ -1469,9 +1760,25 @@ pub fn load_agents_from_roots(
     )
 }
 
-/// [`load_agents_from_roots`] with the built-in membership gates stated by the
-/// caller. Production passes [`BuiltinAgentGates::from_environment`]; the
-/// hermetic wrapper above keeps the full set for the per-agent tests.
+/// Load agents with explicit built-in agent gates.
+///
+/// Like [`load_agents_from_roots`] but allows overriding which built-in agents
+/// are included via feature gates. Production code uses
+/// [`BuiltinAgentGates::from_environment`], while tests use [`BuiltinAgentGates::all`].
+///
+/// # Arguments
+///
+/// * `gates` - Feature gates controlling built-in agent availability
+/// * `sources` - Set of enabled source names
+/// * `cwd` - Current working directory
+/// * `home` - Home directory (optional)
+/// * `config_dir` - Config directory (optional)
+/// * `legacy_home` - Legacy Claude config home (optional)
+/// * `managed_dir` - Managed/policy settings directory (optional)
+///
+/// # Returns
+///
+/// [`AgentLoadResult`] with filtered built-in agents plus discovered agents.
 pub fn load_agents_from_roots_for(
     gates: BuiltinAgentGates,
     sources: &BTreeSet<String>,
@@ -1560,28 +1867,36 @@ pub fn load_agents_from_roots_for(
 // plugin agents
 // ---------------------------------------------------------------------------
 
-/// Load the agents contributed by every discoverable plugin under
-/// `directories`.
+/// Load agent definitions from discovered plugins.
 ///
-/// This is the roster-side twin of what `/reload-plugins` counts
-/// (`commands.rs::reload_plugins_agent_count`) — same `plugins::discover`, same
-/// [`AgentSource::Plugin`] tag — with the agent-root rule legacy actually uses
-/// ([`plugin_agent_roots`]), which the count in `commands.rs` does not.
+/// Discovers all plugins in the specified directories and loads their agent definitions.
+/// Plugin agents that fail to parse are silently skipped (unlike user/project agents).
+/// Each successfully loaded agent is tagged with [`AgentSource::Plugin`].
 ///
-/// A plugin agent file that fails to parse is **skipped silently**, because
-/// legacy's `loadAgentFromFile` catches per file and returns `null`
-/// (`loadPluginAgents.ts:223-228`); only the custom (user/project/local) agents
-/// feed `failedFiles` (`loadAgentsDir.ts:320-338`). Nothing here is reported in
-/// [`AgentLoadResult::failed`] for that reason.
+/// # Arguments
 ///
-/// Naming divergence, deliberate: legacy prefixes a plugin agent's type with the
-/// plugin name and its subdirectories, `[pluginName, ...namespace, name].join(':')`
-/// (`loadPluginAgents.ts:89-90`), while the Rust plugin path — and this
-/// function — use the frontmatter `name` verbatim, because that is what
-/// `discover` does and what `claudex agents` already prints. Keeping the bare
-/// name is what makes `subagent_type: "<name>"` resolve to a plugin agent at
-/// all; switching to the legacy spelling later is one change, here, and would
-/// need [`AgentDefinition::filename`] to stay the bare name for the listing.
+/// * `directories` - Directories to search for plugins
+///
+/// # Returns
+///
+/// Vector of agent definitions contributed by plugins, with names taken from
+/// agent frontmatter (not namespaced with plugin names).
+///
+/// # Safety
+///
+/// Agent paths must stay within their plugin root directory; paths outside
+/// the plugin are silently skipped to prevent directory traversal attacks.
+///
+/// # Examples
+///
+/// ```
+/// use claudex::agents::load_plugin_agents;
+/// use std::path::PathBuf;
+///
+/// let plugin_dirs = vec![PathBuf::from("~/.claudex/plugins")];
+/// let agents = load_plugin_agents(&plugin_dirs);
+/// println!("Loaded {} plugin agents", agents.len());
+/// ```
 pub fn load_plugin_agents(directories: &[PathBuf]) -> Vec<AgentDefinition> {
     let report = crate::plugins::discover(directories);
     let mut agents = Vec::new();
@@ -6214,15 +6529,7 @@ mod tests {
 
     #[test]
     fn build_subagent_request_inherits_the_parents_bedrock_region() {
-        static REGION_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = REGION_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let old = std::env::var_os("CLAUDE_CODE_USE_BEDROCK");
-        // SAFETY: REGION_ENV_LOCK serialises this module's env-touching tests
-        // and the lane wrapper runs the suite with --test-threads=1; the prior
-        // value is restored below before the guard drops.
-        unsafe { std::env::set_var("CLAUDE_CODE_USE_BEDROCK", "1") };
+        let _guard = crate::env_guard::EnvGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");
         let general = built_in_agents()
             .into_iter()
             .find(|agent| agent.agent_type == "general-purpose")
@@ -6248,13 +6555,6 @@ mod tests {
         let options = SubagentRunOptions::default();
         let request = build_subagent_request(&general, &input, &options, "agent-region-default");
         assert_eq!(request.model.as_deref(), Some("haiku"));
-        // SAFETY: same lock; restore the pre-test environment.
-        unsafe {
-            match old {
-                Some(value) => std::env::set_var("CLAUDE_CODE_USE_BEDROCK", value),
-                None => std::env::remove_var("CLAUDE_CODE_USE_BEDROCK"),
-            }
-        };
     }
 
     struct EchoRunner;

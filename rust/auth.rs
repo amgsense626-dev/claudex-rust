@@ -1526,7 +1526,9 @@ fn validate_manual_code_parts(code: &str, state: &str, expected_state: &str) -> 
     if code.is_empty() || state.is_empty() {
         bail!(MANUAL_CODE_FORM_ERROR);
     }
-    if state != expected_state {
+    // SECURITY: Use constant-time comparison for OAuth state validation
+    // to prevent timing side-channel attacks.
+    if !crate::security::constant_time_string_eq(state, expected_state) {
         bail!(MANUAL_CODE_STATE_ERROR);
     }
     Ok(())
@@ -2189,7 +2191,10 @@ fn receive_oauth_callback(
         .find(|(name, _)| name == "state")
         .map(|(_, value)| value.into_owned())
         .context("OAuth callback is missing state")?;
-    if state != expected_state {
+    // SECURITY: Use constant-time comparison to prevent timing side-channel attacks
+    // that could allow state forgery. Standard == operator returns early on first
+    // mismatch, leaking information through timing analysis.
+    if !crate::security::constant_time_string_eq(&state, expected_state) {
         bail!("OAuth callback state did not match");
     }
     let body = "Authorization received. You can close this window.";
