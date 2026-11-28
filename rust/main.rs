@@ -270,6 +270,8 @@ mod tool_pairing;
 mod tool_use_summary;
 mod tools;
 mod trusted_device;
+mod theme_commands;
+mod theme_ui;
 mod themes;
 mod tty;
 // `claudex update` — the real self-update path (`src/cli/update.ts`,

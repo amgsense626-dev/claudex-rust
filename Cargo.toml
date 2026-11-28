@@ -15,8 +15,20 @@ categories = ["command-line-utilities"]
 default-run = "claudex"
 
 [lints.rust]
-dead_code = "allow"
-deprecated = "allow"
+# Enforce code quality
+unused_must_use = "warn"
+unused_variables = "warn"
+unused_imports = "warn"
+
+[lints.clippy]
+# Correctness lints
+all = "warn"
+# Pedantic lints for code quality
+pedantic = "warn"
+# Allow some pedantic lints that are too noisy
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
 
 [[bin]]
 name = "claudex"
@@ -45,6 +57,9 @@ serde = { version = "1", features = ["derive"] }
 # stringify_js also reuses the V8-verified number/string spelling.
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+# Constant-time comparison library for secure credential comparison (timing attacks).
+# Used for OAuth state validation and token comparisons to prevent side-channel attacks.
+subtle = "2.6"
 # Raw DEFLATE decode for the `.mcpb` / `.dxt` plugin-bundle reader in
 # `rust/plugins.rs`. The ZIP container (EOCD, central directory, local
 # headers, path-traversal and zip-bomb limits) is parsed in-tree;
@@ -91,6 +106,23 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 # provider feature.
 icu_normalizer = "2"
 
+# --- Concurrency optimization: high-performance synchronization primitives ---
+# parking_lot provides faster Mutex/RwLock implementations (2-3x faster than std)
+# with smaller memory footprint and better fairness. Used to replace std::sync
+# primitives in hot paths. parking_lot::Mutex is not poisonable, eliminating
+# the .lock().unwrap() panic risk present throughout the codebase.
+parking_lot = "0.12"
+
+# once_cell provides lazy static initialization for global state
+once_cell = "1"
+
+# --- Command history: SQLite for persistent command storage and statistics ---
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# --- Performance monitoring: metrics collection and diagnostics ---
+# num_cpus: Get CPU count for performance metrics
+num_cpus = "1.16"
+
 [dev-dependencies]
 tempfile = "3"
 filetime = "0.2"
@@ -114,4 +146,12 @@ harness = false
 
 [[bench]]
 name = "session_ops"
+harness = false
+
+[[bench]]
+name = "concurrency"
+harness = false
+
+[[bench]]
+name = "perf_monitoring"
 harness = false

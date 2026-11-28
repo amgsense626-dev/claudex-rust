@@ -528,6 +528,11 @@ pub const BUILTIN_COMMANDS: &[CommandSpec] = &[
         aliases: &[],
         kind: CommandType::LocalJsx,
     },
+    CommandSpec {
+        name: "workspace",
+        aliases: &["ws"],
+        kind: CommandType::Local,
+    },
 ];
 
 pub fn find_command<'a>(name: &str, commands: &'a [CommandSpec]) -> Option<&'a CommandSpec> {
@@ -607,6 +612,7 @@ pub fn dispatch_command(
         "config" => config_command(args),
         "session" => session_command(args),
         "worktree" => worktree_command(args),
+        "workspace" => workspace_command(args),
         "server" => server_command(args),
         "completion" => completion_command(args),
         _ => service_notice(name, args),
@@ -1196,10 +1202,10 @@ fn run_plugin_verb(invocation: crate::plugin_grammar::plugin_verb::Invocation) -
             // `marketplace`, so rebuild that shape. An alias (`rm`) arrives
             // already mapped to the verb NAME by the parser's gate, which is
             // what makes one arm cover both spellings.
-            let verb = key
-                .rsplit_once('/')
-                .expect("marketplace keys carry the sub-verb")
-                .1;
+            let verb = match key.rsplit_once('/') {
+                Some((_, verb)) => verb,
+                None => bail!("marketplace command key missing '/' separator: {}", key),
+            };
             let mut argv = Vec::with_capacity(tail.len() + 1);
             argv.push(verb.to_owned());
             argv.extend(tail.iter().cloned());
@@ -7404,6 +7410,249 @@ fn worktree_command(args: &GenericArgs) -> Result<()> {
     }
 }
 
+fn workspace_command(args: &GenericArgs) -> Result<()> {
+    if args.args.is_empty() {
+        return workspace_list();
+    }
+
+    let verb = args.args[0].as_str();
+    let rest = &args.args[1..];
+
+    match verb {
+        "list" | "ls" => workspace_list(),
+        "create" | "new" => workspace_create(rest),
+        "delete" | "rm" => workspace_delete(rest),
+        "switch" | "sw" => workspace_switch(rest),
+        "current" => workspace_current(),
+        "info" => workspace_info(rest),
+        "help" => {
+            print!("{}", WORKSPACE_HELP);
+            Ok(())
+        }
+        _ => bail!("unknown workspace command: {verb}\nRun '/workspace help' for usage"),
+    }
+}
+
+fn workspace_list() -> Result<()> {
+    let config_home = crate::config::claudex_home()
+        .ok_or_else(|| anyhow::anyhow!("could not determine config directory"))?;
+
+    let manager = match crate::workspaces::get_workspace_manager() {
+        Ok(mgr) => mgr,
+        Err(_) => {
+            crate::workspaces::init_workspace_manager(config_home)?;
+            crate::workspaces::get_workspace_manager()?
+        }
+    };
+
+    let workspaces = manager.list_workspaces()?;
+    let current = manager.current_workspace()?;
+
+    if workspaces.is_empty() {
+        println!("No workspaces configured.");
+        println!("\nCreate a workspace with: /workspace create <name> <path>");
+        return Ok(());
+    }
+
+    println!("Workspaces:");
+    for ws in &workspaces {
+        let marker = if current.as_ref() == Some(&ws.id) { " *" } else { "  " };
+        println!(
+            "{} {} - {} ({})",
+            marker,
+            ws.name,
+            ws.path.display(),
+            format_timestamp(ws.last_accessed)
+        );
+    }
+
+    if let Some(current_id) = current {
+        if let Some(ws) = workspaces.iter().find(|w| w.id == current_id) {
+            println!("\nCurrent: {}", ws.name);
+        }
+    }
+
+    Ok(())
+}
+
+fn workspace_create(args: &[String]) -> Result<()> {
+    if args.len() < 2 {
+        bail!("usage: /workspace create <name> <path> [template]");
+    }
+
+    let name = args[0].clone();
+    let path = std::path::PathBuf::from(&args[1]);
+    let template = args.get(2).cloned();
+
+    let config_home = crate::config::claudex_home()
+        .ok_or_else(|| anyhow::anyhow!("could not determine config directory"))?;
+
+    let manager = match crate::workspaces::get_workspace_manager() {
+        Ok(mgr) => mgr,
+        Err(_) => {
+            crate::workspaces::init_workspace_manager(config_home)?;
+            crate::workspaces::get_workspace_manager()?
+        }
+    };
+
+    let id = manager.create_workspace(name.clone(), path.clone(), template)?;
+    println!("Created workspace '{}' (id: {})", name, id);
+    println!("Path: {}", path.display());
+    println!("\nSwitch to it with: /workspace switch {}", name);
+
+    Ok(())
+}
+
+fn workspace_delete(args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        bail!("usage: /workspace delete <name>");
+    }
+
+    let name = &args[0];
+    let manager = crate::workspaces::get_workspace_manager()?;
+    let workspaces = manager.list_workspaces()?;
+
+    let ws = workspaces
+        .iter()
+        .find(|w| w.name == name || w.id == name)
+        .ok_or_else(|| anyhow::anyhow!("workspace not found: {}", name))?;
+
+    manager.delete_workspace(&ws.id)?;
+    println!("Deleted workspace '{}'", ws.name);
+
+    Ok(())
+}
+
+fn workspace_switch(args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        bail!("usage: /workspace switch <name>");
+    }
+
+    let name = &args[0];
+    let manager = crate::workspaces::get_workspace_manager()?;
+    let workspaces = manager.list_workspaces()?;
+
+    let ws = workspaces
+        .iter()
+        .find(|w| w.name == name || w.id == name)
+        .ok_or_else(|| anyhow::anyhow!("workspace not found: {}", name))?;
+
+    manager.switch_workspace(&ws.id)?;
+    println!("Switched to workspace '{}'", ws.name);
+    println!("Path: {}", ws.path.display());
+
+    Ok(())
+}
+
+fn workspace_current() -> Result<()> {
+    let manager = crate::workspaces::get_workspace_manager()?;
+
+    match manager.current_workspace()? {
+        Some(id) => {
+            if let Some(ws) = manager.get_workspace(&id)? {
+                println!("Current workspace: {}", ws.name);
+                println!("Path: {}", ws.path.display());
+                println!("ID: {}", ws.id);
+                println!("Last accessed: {}", format_timestamp(ws.last_accessed));
+            } else {
+                println!("No current workspace (workspace no longer exists)");
+            }
+        }
+        None => {
+            println!("No current workspace");
+        }
+    }
+
+    Ok(())
+}
+
+fn workspace_info(args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        bail!("usage: /workspace info <name>");
+    }
+
+    let name = &args[0];
+    let manager = crate::workspaces::get_workspace_manager()?;
+    let workspaces = manager.list_workspaces()?;
+
+    let ws = workspaces
+        .iter()
+        .find(|w| w.name == name || w.id == name)
+        .ok_or_else(|| anyhow::anyhow!("workspace not found: {}", name))?;
+
+    println!("Workspace: {}", ws.name);
+    println!("ID: {}", ws.id);
+    println!("Path: {}", ws.path.display());
+    println!("Created: {}", format_timestamp(ws.created_at));
+    println!("Last accessed: {}", format_timestamp(ws.last_accessed));
+
+    if let Some(template) = &ws.template {
+        println!("Template: {}", template);
+    }
+
+    if !ws.settings.is_empty() {
+        println!("\nSettings:");
+        for (key, value) in &ws.settings {
+            println!("  {}: {}", key, value);
+        }
+    }
+
+    let state = manager.get_session_state(&ws.id)?;
+    if !state.session_ids.is_empty() {
+        println!("\nSessions: {}", state.session_ids.len());
+        if let Some(last) = &state.last_session_id {
+            println!("Last session: {}", last);
+        }
+    }
+
+    Ok(())
+}
+
+fn format_timestamp(ts: u64) -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let diff = now.saturating_sub(ts);
+
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86400 {
+        format!("{}h ago", diff / 3600)
+    } else if diff < 604800 {
+        format!("{}d ago", diff / 86400)
+    } else {
+        format!("{}w ago", diff / 604800)
+    }
+}
+
+const WORKSPACE_HELP: &str = r#"Usage: /workspace <command> [args...]
+
+Manage multiple project workspaces.
+
+Commands:
+  list, ls              List all workspaces
+  create <name> <path>  Create a new workspace
+  delete <name>         Delete a workspace
+  switch <name>         Switch to a workspace
+  current               Show current workspace
+  info <name>           Show workspace details
+  help                  Show this help
+
+Aliases: /ws
+
+Examples:
+  /workspace list
+  /workspace create myproject /path/to/project
+  /workspace switch myproject
+  /workspace delete oldproject
+"#;
+
 fn server_command(args: &GenericArgs) -> Result<()> {
     match args.args.first().map(String::as_str) {
         Some("list") if args.args.len() == 1 => {
@@ -7815,14 +8064,20 @@ fn completion_entries() -> Vec<CompletionEntry> {
 
     let mut entries: Vec<CompletionEntry> = crate::command_registry::shown_names_and_aliases()
         .into_iter()
-        .map(|name| {
+        .filter_map(|name| {
             // `lookup` resolves an alias to its canonical spec. The label is
             // taken only for the canonical name: an alias like `remote` shares
             // its spelling with a CLI subcommand, and printing `/session`'s
             // description against it would tell the user that `claudex remote`
             // does something the CLI subcommand does not do.
-            let (spec, availability) = crate::command_registry::lookup(name)
-                .expect("advertised names must resolve through the registry");
+            let (spec, availability) = match crate::command_registry::lookup(name) {
+                Some(result) => result,
+                None => {
+                    // Registry inconsistency: advertised name not resolvable.
+                    // Skip this entry rather than crashing completions.
+                    return None;
+                }
+            };
             let description = if spec.name == name {
                 Some(match availability {
                     crate::command_registry::Availability::Ready => {

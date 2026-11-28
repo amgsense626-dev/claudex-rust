@@ -71,6 +71,9 @@ pub mod kill_ring;
 // than taking a watcher dependency.
 pub(crate) mod clipboard;
 pub(crate) mod keybindings_watch;
+pub(crate) mod keybindings_presets;
+pub(crate) mod keybindings_help;
+pub(crate) mod keybindings_commands;
 pub(crate) mod log_selector;
 // Stable text/width half of CondensedLogo, measured from a fresh-profile
 // Windows ConPTY frame. Kept apart from the full viewport so its UTF-8 rows
@@ -114,12 +117,17 @@ mod submit;
 // records where the palette bytes came from and what is still unmapped.
 pub mod spinner_tips;
 pub(crate) mod theme;
+pub(crate) mod theme_extended;
 pub(crate) mod context_panel;
 pub(crate) mod stats_panel;
 pub(crate) mod logo_full;
 pub mod trust_dialog;
 pub(crate) mod usage;
 pub(crate) mod wheel;
+mod identity;
+mod constants;
+mod input_mode;
+mod word_breaks;
 // LANE-TUI r80 keyboard/editing parity tests. A separate `#[cfg(test)]` file
 // because `tty.rs` is already over 24k lines; it drives the real
 // `InteractiveState` and is declared here so `cargo test` picks it up.
@@ -144,6 +152,15 @@ use prompt_editor::PastedContents;
 // (`request_cost_threshold_ack`) and the acknowledgement
 // (`acknowledge_cost_threshold`) are the whole contract.
 pub use cost_threshold_dialog::{CostAck, CostThresholdGate, PostTurnCost};
+
+// Re-exports from extracted modules
+pub use identity::{Identity, KIRAKIRA_MAX_SHOW_COUNT};
+pub use identity::{full_logo_visible, record_kirakira_shown};
+pub use constants::{
+    EXIT_HINT_CTRL_C, EXIT_HINT_CTRL_D, ESC_AGAIN_TO_CLEAR, TRANSCRIPT_FOOTER,
+    KILL_AGENTS_CONFIRM, KILL_AGENTS_NONE, CHORD_TIMEOUT_MS, editor_mode_is_vim,
+};
+pub use input_mode::{InputMode, input_mode, input_value, trailing_backslashes};
 
 pub fn run(
     mut handle: impl FnMut(Action) -> Result<()>,
@@ -567,16 +584,7 @@ pub const CONTINUATION_PREFIX: &str = "......> ";
 /// fixtures; a real TUI paints this one, which is what the legacy frames show.
 pub const TUI_PROMPT_PREFIX: &str = "\u{276f}\u{a0}";
 
-
-/// The startup footer's model/login identity.
-///
-/// Legacy reads these from live state (`getInitialSettings`, `readCurrentCustomApiProvider`,
-/// the OAuth store and the effort setting); the port therefore resolves them
-/// once at [`InteractiveState::open`] instead of printing literals. The
-/// hermetic [`Default`] is what a test fixture gets: this fork's default model
-/// (`api.rs:1754`), logged out, legacy's default effort.
-#[derive(Clone, Debug)]
-pub struct Identity {
+/// Word segmentation for readline word motions.
     /// Public display name, already through [`crate::api::render_model_name`].
     pub model: String,
     pub logged_in: bool,
@@ -11847,6 +11855,14 @@ pub struct TranscriptEntry {
     /// the predicate is equivalent to legacy's check wherever the denied text
     /// reaches this row.
     pub classifier_denial: bool,
+    /// Message timestamp (epoch milliseconds) for assistant messages in transcript mode.
+    /// Legacy's `MessageTimestamp.tsx` shows this formatted as a time
+    /// (e.g., "02:15 PM") above assistant text messages in ctrl+O view.
+    pub timestamp: Option<i64>,
+    /// Model name for assistant messages in transcript mode.
+    /// Legacy's `MessageModel.tsx` shows this (e.g., "claude-opus-5-5")
+    /// above assistant text messages in ctrl+O view.
+    pub model: Option<String>,
 }
 
 impl TranscriptEntry {
@@ -11860,6 +11876,8 @@ impl TranscriptEntry {
             input: None,
             tool_name: None,
             classifier_denial: false,
+            timestamp: None,
+            model: None,
         }
     }
 
@@ -11869,6 +11887,18 @@ impl TranscriptEntry {
 
     pub fn assistant(text: impl Into<String>) -> Self {
         Self::new(TranscriptKind::Assistant, text)
+    }
+
+    /// Attach timestamp (epoch milliseconds) for transcript display.
+    pub fn with_timestamp(mut self, timestamp: i64) -> Self {
+        self.timestamp = Some(timestamp);
+        self
+    }
+
+    /// Attach model name for transcript display.
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = Some(model.into());
+        self
     }
 
     pub fn tool_result(text: impl Into<String>) -> Self {
@@ -11895,6 +11925,8 @@ impl TranscriptEntry {
             input: None,
             tool_name: None,
             classifier_denial: false,
+            timestamp: None,
+            model: None,
         }
     }
 
@@ -22302,6 +22334,8 @@ fn run_tui(
                 && current != state.size
             {
                 state.apply(InputEvent::Resize(current.0, current.1), Instant::now());
+                // Reset viewport when polling detects size change, not just when Event::Resize fires
+                renderer.reset_viewport()?;
             }
             let mut rendered = ui::render(&state, state.size.0, now);
             // Selection highlight, the port of `applySelectionOverlay`

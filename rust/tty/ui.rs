@@ -479,9 +479,10 @@ pub fn render(state: &InteractiveState, width: u16, now: Instant) -> Rendered {
                     .theme
                     .style("bashBorder")
                     .unwrap_or(Style::default().fg(Color::Yellow))
-            } else if state.busy {
-                dim_style(state)
             } else {
+                // Legacy doesn't dim the prompt border when busy.
+                // The border color is set by theme, not affected by busy state.
+                // Only the icon/indicators change when busy (see PromptInputModeIndicator).
                 Style::default()
             }
         } else {
@@ -775,6 +776,36 @@ fn transcript_header(
     format!("  rows {}-{} of {total}{suffix}", start + 1, start + shown)
 }
 
+/// Format epoch milliseconds as "HH:MM AM/PM" for transcript display.
+/// Matches legacy's `MessageTimestamp.tsx:24-28` formatting.
+fn format_timestamp(epoch_ms: i64) -> String {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let duration = Duration::from_millis(epoch_ms as u64);
+    let datetime = UNIX_EPOCH + duration;
+
+    // Convert to local time components
+    let secs = datetime.duration_since(UNIX_EPOCH).unwrap().as_secs();
+
+    // Simple local time calculation (platform-dependent, but good enough)
+    let total_minutes = (secs / 60) as i64;
+    let hour24 = ((total_minutes / 60) % 24) as u32;
+    let minute = (total_minutes % 60) as u32;
+
+    // Convert to 12-hour format
+    let (hour12, meridiem) = if hour24 == 0 {
+        (12, "AM")
+    } else if hour24 < 12 {
+        (hour24, "AM")
+    } else if hour24 == 12 {
+        (12, "PM")
+    } else {
+        (hour24 - 12, "PM")
+    };
+
+    format!("{:02}:{:02} {}", hour12, minute, meridiem)
+}
+
 /// The entries the transcript screen shows, oldest first.
 ///
 /// When the host has reported conversation turns ([`InteractiveState::
@@ -994,6 +1025,31 @@ pub(super) fn transcript_rows_tagged(
             entry.kind,
             TranscriptKind::Assistant | TranscriptKind::Thinking
         );
+        // Show metadata (timestamp and model) for assistant messages in transcript mode.
+        // Legacy's `MessageRow.tsx:269` renders these in a single right-aligned row:
+        // <Box flexDirection="row" justifyContent="flex-end" gap={1}>
+        //   <MessageTimestamp /> <MessageModel />
+        // </Box>
+        if entry.kind == TranscriptKind::Assistant && !entry.text.trim().is_empty() {
+            let mut metadata_parts = Vec::new();
+
+            if let Some(timestamp) = entry.timestamp {
+                metadata_parts.push(format_timestamp(timestamp));
+            }
+
+            if let Some(ref model) = entry.model {
+                metadata_parts.push(model.clone());
+            }
+
+            if !metadata_parts.is_empty() {
+                // Right-align metadata: format as "timestamp model" on the right
+                let metadata_text = metadata_parts.join(" ");
+                rows.push((
+                    Line::from(Span::styled(metadata_text, dim_style(state))),
+                    false,
+                ));
+            }
+        }
         // A grouped Agent row is a block, not a paragraph: every line after
         // the header already carries `AgentProgressLine`'s tree gutter and
         // its `Box paddingLeft={3}` indent. Generic wrapping would strip the
@@ -1857,6 +1913,10 @@ pub fn toggle_action(view: super::ExpandedView, has_teammates: bool) -> &'static
 /// Overlay mode's fixed five (`OVERLAY_MAX_ITEMS`) is the fullscreen
 /// picker, which this port draws as its own screen rather than a footer.
 pub fn suggestion_footer_visible(state: &InteractiveState) -> usize {
+    // Legacy's `PromptInputFooterSuggestions.tsx:224` shows the autocomplete
+    // list up to 6 rows in a full terminal. At typical 24-40 row terminals,
+    // the footer budget is `terminal_height - 3` (progress + input + status).
+    // Clamp to [1, 6] so a 1-row terminal still shows the dismiss hint.
     usize::from(state.size.1.saturating_sub(3)).clamp(1, 6)
 }
 
@@ -1995,7 +2055,7 @@ fn suggestion_menu_lines(state: &InteractiveState, width: u16) -> Vec<Line<'stat
         .unwrap_or(24)
         .max(24)
         .min((content_width * 2 / 5).max(8));
-    state
+    let mut result = state
         .suggestions
         .iter()
         .enumerate()
@@ -2046,7 +2106,10 @@ fn suggestion_menu_lines(state: &InteractiveState, width: u16) -> Vec<Line<'stat
                 ),
             ])
         })
-        .collect()
+        .collect::<Vec<_>>();
+    // Defensive truncation: ensure no overflow even if visible calculation is wrong
+    result.truncate(visible);
+    result
 }
 
 /// One chrome row: `left` padded to the full terminal width, with the

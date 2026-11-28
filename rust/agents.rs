@@ -1932,22 +1932,31 @@ fn project_plugin_directories(cwd: &Path) -> Vec<PathBuf> {
     vec![cwd.join(".claudex/plugins"), cwd.join(".claude/plugins")]
 }
 
-/// The plugin roots the read-only agent load searches: the two project-local
-/// scopes, plus the content directories of the *enabled* installed plugins.
+/// Determine default plugin directories to search for agent definitions.
 ///
-/// The user scope deliberately does **not** pass `config_dir/plugins` to
-/// [`crate::plugins::discover`]: that walks every cached version of every
-/// installed plugin, while legacy `loadPluginAgents` consumes
-/// `loadAllPluginsCacheOnly()` (`loadPluginAgents.ts:234`), whose marketplace
-/// loader reads the recorded `installPath` for just the ids `enabledPlugins`
-/// turns on (`pluginLoader.ts:2051-2059`, `:2098-2140`). A disabled plugin
-/// therefore contributes no agents, and a recorded path that is gone is a cache
-/// miss rather than something to go looking for.
-/// [`crate::plugins::active_plugin_dirs`] is the faithful resolver but takes a
-/// parsed `Options`, which the `claudex agents` listing and the Agent tool's
-/// lazy fallback have none of, so the same three public pieces are composed
-/// here. A session passes its already-resolved set to
-/// [`load_agents_with_plugins`] instead.
+/// Returns project-local plugin directories (`.claudex/plugins`, `.claude/plugins`)
+/// plus the install paths of enabled plugins from the config directory.
+/// Disabled plugins are excluded.
+///
+/// # Arguments
+///
+/// * `cwd` - Current working directory for project-local plugins
+/// * `config_dir` - Config directory (e.g., `~/.claudex`) for installed plugins
+///
+/// # Returns
+///
+/// Vector of plugin directories to search, with duplicates removed.
+///
+/// # Examples
+///
+/// ```
+/// use claudex::agents::default_plugin_directories;
+/// use std::path::Path;
+///
+/// let cwd = Path::new(".");
+/// let config_dir = Some(Path::new("/home/user/.claudex"));
+/// let dirs = default_plugin_directories(cwd, config_dir);
+/// ```
 pub fn default_plugin_directories(cwd: &Path, config_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut directories = project_plugin_directories(cwd);
     if let Some(config_dir) = config_dir {
@@ -1960,10 +1969,11 @@ pub fn default_plugin_directories(cwd: &Path, config_dir: Option<&Path>) -> Vec<
     directories
 }
 
-/// The content directories of the enabled installed plugins under `config_root`.
-/// Unreadable state means no plugins, never an error: both the `claudex agents`
-/// listing and the roster have to keep working when `installed_plugins.json` is
-/// absent.
+/// Get content directories of enabled installed plugins.
+///
+/// Loads the installed plugins list and returns paths for enabled plugins only.
+/// Built-in plugins and disabled plugins are excluded. Missing or unreadable
+/// state returns an empty vector rather than an error.
 fn enabled_installed_plugin_dirs(config_root: &Path) -> Vec<PathBuf> {
     let Ok(installed) = crate::plugins::load_installed_plugins(config_root) else {
         return Vec::new();
@@ -1983,26 +1993,33 @@ fn enabled_installed_plugin_dirs(config_root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The Agent-tool roster: [`active_agents`] over every definition the default
-/// sources and `plugin_dirs` contribute.
+/// Load agents from default sources and plugins, returning active agents.
 ///
-/// Plugin agents sit at precedence 1, so they beat a built-in of the same type
-/// and lose to a user/project/flag/managed definition: `getActiveAgentsFromList`
-/// applies six groups in that order — built-in, plugin, userSettings,
-/// projectSettings, flagSettings, policySettings — and a later `map.set`
-/// overwrites an earlier one (`loadAgentsDir.ts:196-218`). Note legacy has no
-/// *local* agent source at all: `loadMarkdownFilesForSubdir` tags every agent
-/// file `policySettings`, `userSettings` or `projectSettings` and nothing else
-/// (`markdownConfigLoader.ts:337-372`), so `AgentSource::Local` and the
-/// `agents.local` roots are this port's own model, ranked 4 by
-/// [`AgentSource::precedence`] (above project, below flag). That ranking is
-/// pre-existing and unchanged here.
+/// Combines agents from default directories, specified plugin directories,
+/// and built-in agents, then applies precedence rules to determine the
+/// active roster. Plugin agents have precedence 1, so they override built-in
+/// agents but lose to user/project/flag/managed agents.
 ///
-/// The two project-local plugin roots are always searched, on top of whatever
-/// the caller names, so a session passes only the set it resolved elsewhere
-/// ([`crate::plugins::active_plugin_dirs`: `--bare` aware, includes
-/// `--plugin-dir` and the enabled installed plugins) and still matches the
-/// `claudex agents` listing. Duplicates are dropped.
+/// # Arguments
+///
+/// * `sources` - Set of enabled source names ("user", "project", "local", "managed")
+/// * `plugin_dirs` - Plugin directories to search
+///
+/// # Returns
+///
+/// [`AgentLoadResult`] with all discovered agents and the filtered active roster.
+///
+/// # Examples
+///
+/// ```
+/// use claudex::agents::{load_agents_with_plugins, default_setting_sources};
+/// use std::path::PathBuf;
+///
+/// let sources = default_setting_sources();
+/// let plugin_dirs = vec![PathBuf::from("./.claude/plugins")];
+/// let result = load_agents_with_plugins(&sources, &plugin_dirs);
+/// println!("Active agents: {}", result.active.len());
+/// ```
 pub fn load_agents_with_plugins(
     sources: &BTreeSet<String>,
     plugin_dirs: &[PathBuf],
@@ -2029,11 +2046,29 @@ pub fn load_agents_with_plugins(
     result
 }
 
-/// The roster [`load_agents_with_plugins`] builds from the plugin roots the
-/// process can resolve on its own, for `claudex agents` and for the Agent
-/// tool's own lazy fallback — the two callers with no session, and therefore no
-/// parsed [`crate::cli_args::Options`] to consult. Listing and resolution agree
-/// by construction: both go through here.
+/// Load agents with automatically detected plugin directories.
+///
+/// Convenience function that auto-detects plugin directories from the environment
+/// (project-local directories and enabled installed plugins). Used by `claudex agents`
+/// command and the Agent tool when no session context is available.
+///
+/// # Arguments
+///
+/// * `sources` - Set of enabled source names
+///
+/// # Returns
+///
+/// [`AgentLoadResult`] with built-in, discovered, and plugin agents.
+///
+/// # Examples
+///
+/// ```
+/// use claudex::agents::{load_agents_with_default_plugins, default_setting_sources};
+///
+/// let sources = default_setting_sources();
+/// let result = load_agents_with_default_plugins(&sources);
+/// println!("Loaded {} active agents", result.active.len());
+/// ```
 pub fn load_agents_with_default_plugins(sources: &BTreeSet<String>) -> AgentLoadResult {
     let (cwd, _home, config_dir) = default_agent_roots();
     let directories = default_plugin_directories(&cwd, config_dir.as_deref());
@@ -2042,9 +2077,22 @@ pub fn load_agents_with_default_plugins(sources: &BTreeSet<String>) -> AgentLoad
     load_agents_with_plugins(sources, &directories)
 }
 
-/// Hermetic form of [`load_agents_with_plugins`]: the plugin roots are named,
-/// but the legacy config home and managed directory are withheld. The
-/// environment-aware production path above uses [`load_agents_from_roots`].
+/// Load agents with explicit plugin directories (hermetic, for testing).
+///
+/// Like [`load_agents_with_plugins`] but doesn't load from legacy config home
+/// or managed settings directory. Used by tests to avoid environment dependencies.
+///
+/// # Arguments
+///
+/// * `sources` - Set of enabled source names
+/// * `cwd` - Current working directory
+/// * `home` - Home directory (optional)
+/// * `config_dir` - Config directory (optional)
+/// * `plugin_directories` - Plugin directories to search
+///
+/// # Returns
+///
+/// [`AgentLoadResult`] with agents from specified directories only.
 pub fn load_agents_from_with_plugins(
     sources: &BTreeSet<String>,
     cwd: &Path,
@@ -2057,9 +2105,15 @@ pub fn load_agents_from_with_plugins(
     result
 }
 
-/// Merge already-loaded plugin agents into a result and recompute precedence.
-/// The caller loaded them through [`load_plugin_agents`] so the source tags are
-/// [`AgentSource::Plugin`].
+/// Merge plugin agents into an existing load result and recompute active roster.
+///
+/// Inserts plugin agents after built-in agents but before user/project agents,
+/// then recalculates the active roster applying precedence rules.
+///
+/// # Arguments
+///
+/// * `result` - Existing agent load result to modify
+/// * `plugin_agents` - Plugin agents to merge (must have [`AgentSource::Plugin`])
 pub fn append_plugin_agents(result: &mut AgentLoadResult, plugin_agents: &[AgentDefinition]) {
     if plugin_agents.is_empty() {
         return;
@@ -2079,7 +2133,19 @@ pub fn append_plugin_agents(result: &mut AgentLoadResult, plugin_agents: &[Agent
     result.active = active_agents(&result.all);
 }
 
-/// Whether every `requiredMcpServers` pattern matches a configured server.
+/// Check whether an agent's required MCP servers are available.
+///
+/// Verifies that every pattern in an agent's `requiredMcpServers` list
+/// has a matching configured MCP server (case-insensitive substring match).
+///
+/// # Arguments
+///
+/// * `definition` - Agent definition with optional required servers list
+/// * `available` - List of configured MCP server names
+///
+/// # Returns
+///
+/// `true` if all required servers are available or the agent has no requirements.
 pub fn has_required_mcp_servers(definition: &AgentDefinition, available: &[String]) -> bool {
     if definition.required_mcp_servers.is_empty() {
         return true;

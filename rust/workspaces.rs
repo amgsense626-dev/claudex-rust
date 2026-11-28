@@ -1,0 +1,691 @@
+#![allow(dead_code)]
+
+//! Workspace management system for handling multiple projects and contexts.
+//!
+//! This module provides:
+//! - Multiple workspace creation, deletion, and switching
+//! - Session state persistence per workspace
+//! - Workspace configuration and templates
+//! - Quick-switch functionality
+//! - Workspace selector UI
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use crate::config;
+
+/// Maximum number of workspaces to maintain (prevents unbounded growth)
+const MAX_WORKSPACES: usize = 50;
+
+/// Maximum length for workspace name
+const MAX_WORKSPACE_NAME_LEN: usize = 100;
+
+/// Workspace filename in config directory
+const WORKSPACES_FILE: &str = "workspaces.json";
+
+/// Session state filename in config directory
+const SESSION_STATE_FILE: &str = "workspace_sessions.json";
+
+/// Workspace configuration structure
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceConfig {
+    /// Unique identifier for the workspace
+    pub id: String,
+    /// Human-readable workspace name
+    pub name: String,
+    /// Root directory path for the workspace
+    pub path: PathBuf,
+    /// Creation timestamp (seconds since UNIX_EPOCH)
+    pub created_at: u64,
+    /// Last accessed timestamp
+    pub last_accessed: u64,
+    /// Custom workspace settings (key-value pairs)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, String>,
+    /// Associated template name (if created from template)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+}
+
+impl WorkspaceConfig {
+    /// Create a new workspace configuration
+    pub fn new(id: String, name: String, path: PathBuf) -> Result<Self> {
+        if name.is_empty() || name.len() > MAX_WORKSPACE_NAME_LEN {
+            bail!(
+                "workspace name must be 1-{} characters",
+                MAX_WORKSPACE_NAME_LEN
+            );
+        }
+
+        // Validate that the path exists and is a directory
+        let canonical_path = path
+            .canonicalize()
+            .with_context(|| format!("workspace path does not exist: {}", path.display()))?;
+
+        if !canonical_path.is_dir() {
+            bail!("workspace path is not a directory: {}", canonical_path.display());
+        }
+
+        let now = current_timestamp();
+        Ok(Self {
+            id,
+            name,
+            path: canonical_path,
+            created_at: now,
+            last_accessed: now,
+            settings: BTreeMap::new(),
+            template: None,
+        })
+    }
+
+    /// Update the last-accessed timestamp
+    pub fn touch(&mut self) {
+        self.last_accessed = current_timestamp();
+    }
+
+    /// Set a workspace setting
+    pub fn set_setting(&mut self, key: String, value: String) {
+        self.settings.insert(key, value);
+    }
+
+    /// Get a workspace setting
+    pub fn get_setting(&self, key: &str) -> Option<String> {
+        self.settings.get(key).cloned()
+    }
+
+    /// Remove a workspace setting
+    pub fn remove_setting(&mut self, key: &str) {
+        self.settings.remove(key);
+    }
+}
+
+/// Workspace session state - persists session context per workspace
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSessionState {
+    /// Last active session ID in this workspace
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_session_id: Option<String>,
+    /// Open sessions in this workspace
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub session_ids: Vec<String>,
+    /// Branch name when in this workspace (for git contexts)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// Custom workspace context (can store arbitrary data)
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context: BTreeMap<String, serde_json::Value>,
+}
+
+impl WorkspaceSessionState {
+    /// Add a session ID to the workspace
+    pub fn add_session(&mut self, session_id: String) {
+        if !self.session_ids.contains(&session_id) {
+            self.session_ids.push(session_id.clone());
+        }
+        self.last_session_id = Some(session_id);
+    }
+
+    /// Remove a session ID from the workspace
+    pub fn remove_session(&mut self, session_id: &str) {
+        self.session_ids.retain(|id| id != session_id);
+        if self
+            .last_session_id
+            .as_ref()
+            .map(|id| id == session_id)
+            .unwrap_or(false)
+        {
+            self.last_session_id = self.session_ids.last().cloned();
+        }
+    }
+
+    /// Get the last active session in this workspace
+    pub fn get_last_session(&self) -> Option<String> {
+        self.last_session_id.clone()
+    }
+
+    /// Set custom context value
+    pub fn set_context(&mut self, key: String, value: serde_json::Value) {
+        self.context.insert(key, value);
+    }
+
+    /// Get custom context value
+    pub fn get_context(&self, key: &str) -> Option<serde_json::Value> {
+        self.context.get(key).cloned()
+    }
+}
+
+/// Workspace template for quick creation
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceTemplate {
+    /// Template identifier
+    pub id: String,
+    /// Template display name
+    pub name: String,
+    /// Template description
+    pub description: String,
+    /// Default settings to apply
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub settings: BTreeMap<String, String>,
+    /// Environment variables to set
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env_vars: BTreeMap<String, String>,
+}
+
+impl WorkspaceTemplate {
+    /// Create a new workspace template
+    pub fn new(id: String, name: String, description: String) -> Self {
+        Self {
+            id,
+            name,
+            description,
+            settings: BTreeMap::new(),
+            env_vars: BTreeMap::new(),
+        }
+    }
+
+    /// Add a setting to the template
+    pub fn with_setting(mut self, key: String, value: String) -> Self {
+        self.settings.insert(key, value);
+        self
+    }
+
+    /// Add an environment variable to the template
+    pub fn with_env(mut self, key: String, value: String) -> Self {
+        self.env_vars.insert(key, value);
+        self
+    }
+}
+
+/// Workspace manager - handles CRUD operations and persistence
+#[derive(Clone)]
+pub struct WorkspaceManager {
+    workspaces: Arc<Mutex<BTreeMap<String, WorkspaceConfig>>>,
+    sessions: Arc<Mutex<BTreeMap<String, WorkspaceSessionState>>>,
+    templates: Arc<Mutex<BTreeMap<String, WorkspaceTemplate>>>,
+    config_dir: PathBuf,
+    current_workspace: Arc<Mutex<Option<String>>>,
+}
+
+impl WorkspaceManager {
+    /// Create a new workspace manager
+    pub fn new(config_dir: PathBuf) -> Result<Self> {
+        // Ensure config directory exists
+        fs::create_dir_all(&config_dir)
+            .with_context(|| format!("failed to create config directory: {}", config_dir.display()))?;
+
+        let manager = Self {
+            workspaces: Arc::new(Mutex::new(BTreeMap::new())),
+            sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            templates: Arc::new(Mutex::new(BTreeMap::new())),
+            config_dir,
+            current_workspace: Arc::new(Mutex::new(None)),
+        };
+
+        manager.load_workspaces()?;
+        manager.load_session_states()?;
+        manager.initialize_default_templates()?;
+
+        Ok(manager)
+    }
+
+    /// Create a new workspace
+    pub fn create_workspace(
+        &self,
+        name: String,
+        path: PathBuf,
+        template_id: Option<String>,
+    ) -> Result<String> {
+        let workspaces = self.workspaces.lock().map_err(|_| {
+            anyhow::anyhow!("workspace lock poisoned")
+        })?;
+
+        if workspaces.len() >= MAX_WORKSPACES {
+            bail!("maximum number of workspaces ({}) reached", MAX_WORKSPACES);
+        }
+
+        // Generate unique workspace ID
+        let id = uuid_short();
+
+        // Create workspace config
+        let mut config = WorkspaceConfig::new(id.clone(), name, path)?;
+
+        // Apply template if specified
+        if let Some(template_id) = template_id {
+            let templates = self.templates.lock().map_err(|_| {
+                anyhow::anyhow!("template lock poisoned")
+            })?;
+            if let Some(template) = templates.get(&template_id) {
+                config.template = Some(template_id.clone());
+                // Apply template settings
+                for (key, value) in &template.settings {
+                    config.set_setting(key.clone(), value.clone());
+                }
+            }
+        }
+
+        drop(workspaces);
+
+        // Store and persist
+        let mut workspaces = self.workspaces.lock().map_err(|_| {
+            anyhow::anyhow!("workspace lock poisoned")
+        })?;
+        workspaces.insert(id.clone(), config);
+        drop(workspaces);
+
+        self.save_workspaces()?;
+
+        Ok(id)
+    }
+
+    /// Delete a workspace
+    pub fn delete_workspace(&self, workspace_id: &str) -> Result<()> {
+        let mut workspaces = self.workspaces.lock().map_err(|_| {
+            anyhow::anyhow!("workspace lock poisoned")
+        })?;
+
+        if !workspaces.contains_key(workspace_id) {
+            bail!("workspace not found: {}", workspace_id);
+        }
+
+        workspaces.remove(workspace_id);
+        drop(workspaces);
+
+        // Also remove session state
+        let mut sessions = self.sessions.lock().map_err(|_| {
+            anyhow::anyhow!("session lock poisoned")
+        })?;
+        sessions.remove(workspace_id);
+        drop(sessions);
+
+        // Check if this is the current workspace
+        let mut current = self.current_workspace.lock().map_err(|_| {
+            anyhow::anyhow!("current workspace lock poisoned")
+        })?;
+        if current.as_ref() == Some(&workspace_id.to_string()) {
+            *current = None;
+        }
+
+        self.save_workspaces()?;
+        self.save_session_states()?;
+
+        Ok(())
+    }
+
+    /// Switch to a workspace
+    pub fn switch_workspace(&self, workspace_id: &str) -> Result<()> {
+        let workspaces = self.workspaces.lock().map_err(|_| {
+            anyhow::anyhow!("workspace lock poisoned")
+        })?;
+
+        if !workspaces.contains_key(workspace_id) {
+            bail!("workspace not found: {}", workspace_id);
+        }
+
+        let mut config = workspaces.get(workspace_id).unwrap().clone();
+        drop(workspaces);
+
+        // Update last accessed time
+        config.touch();
+        let mut workspaces = self.workspaces.lock().map_err(|_| {
+            anyhow::anyhow!("workspace lock poisoned")
+        })?;
+        workspaces.insert(workspace_id.to_string(), config);
+        drop(workspaces);
+
+        // Set as current workspace
+        let mut current = self.current_workspace.lock().map_err(|_| {
+            anyhow::anyhow!("current workspace lock poisoned")
+        })?;
+        *current = Some(workspace_id.to_string());
+
+        self.save_workspaces()?;
+
+        Ok(())
+    }
+
+    /// Get the current workspace ID
+    pub fn current_workspace(&self) -> Result<Option<String>> {
+        self.current_workspace
+            .lock()
+            .map(|current| current.clone())
+            .map_err(|_| anyhow::anyhow!("current workspace lock poisoned"))
+    }
+
+    /// Get a workspace configuration
+    pub fn get_workspace(&self, workspace_id: &str) -> Result<Option<WorkspaceConfig>> {
+        self.workspaces
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))
+            .map(|workspaces| workspaces.get(workspace_id).cloned())
+    }
+
+    /// List all workspaces
+    pub fn list_workspaces(&self) -> Result<Vec<WorkspaceConfig>> {
+        self.workspaces
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))
+            .map(|workspaces| {
+                let mut list: Vec<_> = workspaces.values().cloned().collect();
+                // Sort by last accessed (most recent first)
+                list.sort_by(|a, b| b.last_accessed.cmp(&a.last_accessed));
+                list
+            })
+    }
+
+    /// Get session state for a workspace
+    pub fn get_session_state(&self, workspace_id: &str) -> Result<WorkspaceSessionState> {
+        self.sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session lock poisoned"))
+            .map(|sessions| {
+                sessions
+                    .get(workspace_id)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+    }
+
+    /// Update session state for a workspace
+    pub fn update_session_state(
+        &self,
+        workspace_id: &str,
+        state: WorkspaceSessionState,
+    ) -> Result<()> {
+        let mut sessions = self.sessions.lock().map_err(|_| {
+            anyhow::anyhow!("session lock poisoned")
+        })?;
+        sessions.insert(workspace_id.to_string(), state);
+        drop(sessions);
+
+        self.save_session_states()?;
+
+        Ok(())
+    }
+
+    /// Save workspace to a session's metadata
+    pub fn save_workspace_to_session(&self, workspace_id: &str, session_id: &str) -> Result<()> {
+        let mut sessions = self.sessions.lock().map_err(|_| {
+            anyhow::anyhow!("session lock poisoned")
+        })?;
+
+        let mut state = sessions
+            .entry(workspace_id.to_string())
+            .or_insert_with(WorkspaceSessionState::default);
+
+        state.add_session(session_id.to_string());
+        drop(sessions);
+
+        self.save_session_states()?;
+
+        Ok(())
+    }
+
+    /// Load workspaces from disk
+    fn load_workspaces(&self) -> Result<()> {
+        let path = self.config_dir.join(WORKSPACES_FILE);
+
+        if !path.exists() {
+            return Ok(());
+        }
+
+        let data = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read workspaces file: {}", path.display()))?;
+
+        let workspaces: BTreeMap<String, WorkspaceConfig> = serde_json::from_str(&data)
+            .context("failed to parse workspaces.json")?;
+
+        let mut ws = self.workspaces.lock().map_err(|_| {
+            anyhow::anyhow!("workspace lock poisoned")
+        })?;
+        *ws = workspaces;
+
+        Ok(())
+    }
+
+    /// Save workspaces to disk
+    fn save_workspaces(&self) -> Result<()> {
+        let workspaces = self.workspaces.lock().map_err(|_| {
+            anyhow::anyhow!("workspace lock poisoned")
+        })?;
+
+        let path = self.config_dir.join(WORKSPACES_FILE);
+        let value = serde_json::to_value(&*workspaces)
+            .context("failed to serialize workspaces")?;
+
+        write_json_atomic(&path, &value)?;
+
+        Ok(())
+    }
+
+    /// Load session states from disk
+    fn load_session_states(&self) -> Result<()> {
+        let path = self.config_dir.join(SESSION_STATE_FILE);
+
+        if !path.exists() {
+            return Ok(());
+        }
+
+        let data = fs::read_to_string(&path).with_context(|| {
+            format!("failed to read workspace sessions file: {}", path.display())
+        })?;
+
+        let sessions: BTreeMap<String, WorkspaceSessionState> = serde_json::from_str(&data)
+            .context("failed to parse workspace_sessions.json")?;
+
+        let mut ss = self.sessions.lock().map_err(|_| {
+            anyhow::anyhow!("session lock poisoned")
+        })?;
+        *ss = sessions;
+
+        Ok(())
+    }
+
+    /// Save session states to disk
+    fn save_session_states(&self) -> Result<()> {
+        let sessions = self.sessions.lock().map_err(|_| {
+            anyhow::anyhow!("session lock poisoned")
+        })?;
+
+        let path = self.config_dir.join(SESSION_STATE_FILE);
+        let value = serde_json::to_value(&*sessions)
+            .context("failed to serialize workspace sessions")?;
+
+        write_json_atomic(&path, &value)?;
+
+        Ok(())
+    }
+
+    /// Initialize default templates
+    fn initialize_default_templates(&self) -> Result<()> {
+        let mut templates = self.templates.lock().map_err(|_| {
+            anyhow::anyhow!("template lock poisoned")
+        })?;
+
+        // Only initialize if empty
+        if !templates.is_empty() {
+            return Ok(());
+        }
+
+        // Default workspace template
+        let default = WorkspaceTemplate::new(
+            "default".to_string(),
+            "Default Workspace".to_string(),
+            "Standard workspace with default settings".to_string(),
+        );
+        templates.insert("default".to_string(), default);
+
+        // Python project template
+        let python = WorkspaceTemplate::new(
+            "python".to_string(),
+            "Python Project".to_string(),
+            "Workspace optimized for Python development".to_string(),
+        )
+        .with_setting("language".to_string(), "python".to_string())
+        .with_setting("venv_enabled".to_string(), "true".to_string());
+        templates.insert("python".to_string(), python);
+
+        // Rust project template
+        let rust = WorkspaceTemplate::new(
+            "rust".to_string(),
+            "Rust Project".to_string(),
+            "Workspace optimized for Rust development".to_string(),
+        )
+        .with_setting("language".to_string(), "rust".to_string())
+        .with_setting("cargo_enabled".to_string(), "true".to_string());
+        templates.insert("rust".to_string(), rust);
+
+        Ok(())
+    }
+
+    /// Get all available templates
+    pub fn list_templates(&self) -> Result<Vec<WorkspaceTemplate>> {
+        self.templates
+            .lock()
+            .map_err(|_| anyhow::anyhow!("template lock poisoned"))
+            .map(|templates| templates.values().cloned().collect())
+    }
+}
+
+/// Get the global workspace manager instance
+static WORKSPACE_MANAGER: OnceLock<Mutex<Option<Arc<WorkspaceManager>>>> = OnceLock::new();
+
+/// Initialize the global workspace manager
+pub fn init_workspace_manager(config_dir: PathBuf) -> Result<()> {
+    let manager = WorkspaceManager::new(config_dir)?;
+    let lock = WORKSPACE_MANAGER.get_or_init(|| Mutex::new(None));
+    let mut guard = lock.lock().map_err(|_| {
+        anyhow::anyhow!("workspace manager lock poisoned during init")
+    })?;
+    *guard = Some(Arc::new(manager));
+    Ok(())
+}
+
+/// Get the global workspace manager
+pub fn get_workspace_manager() -> Result<Arc<WorkspaceManager>> {
+    let lock = WORKSPACE_MANAGER
+        .get()
+        .ok_or_else(|| anyhow::anyhow!("workspace manager not initialized"))?;
+
+    let guard = lock.lock().map_err(|_| {
+        anyhow::anyhow!("workspace manager lock poisoned")
+    })?;
+
+    guard
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("workspace manager not initialized"))
+}
+
+// --- Utility functions ---
+
+/// Atomically write JSON to a file (using tempfile + rename pattern)
+fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("workspace file has no parent directory")?;
+    fs::create_dir_all(parent)?;
+
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .context("failed to create temporary file")?;
+
+    // Preserve permissions if file exists
+    if let Ok(metadata) = fs::metadata(path) {
+        temporary
+            .as_file()
+            .set_permissions(metadata.permissions())?;
+    }
+
+    let data = serde_json::to_vec_pretty(value)
+        .context("failed to serialize JSON")?;
+
+    use std::io::Write;
+    temporary.write_all(&data)?;
+    temporary.as_file().sync_all()?;
+
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("could not replace workspace file {}", path.display()))?;
+
+    Ok(())
+}
+
+/// Generate a short unique ID
+fn uuid_short() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hash, Hasher};
+
+    let mut hasher = RandomState::new().build_hasher();
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .hash(&mut hasher);
+    std::thread::current().id().hash(&mut hasher);
+
+    let hash = hasher.finish();
+    format!("ws_{:x}", hash)
+}
+
+/// Get current timestamp in seconds
+fn current_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_workspace_config_creation() {
+        let path = std::env::temp_dir();
+        let config = WorkspaceConfig::new("ws_test".to_string(), "test".to_string(), path);
+        assert!(config.is_ok());
+
+        let config = config.unwrap();
+        assert_eq!(config.name, "test");
+        assert_eq!(config.id, "ws_test");
+        assert_eq!(config.settings.len(), 0);
+    }
+
+    #[test]
+    fn test_workspace_session_state() {
+        let mut state = WorkspaceSessionState::default();
+        state.add_session("session_1".to_string());
+        state.add_session("session_2".to_string());
+
+        assert_eq!(state.session_ids.len(), 2);
+        assert_eq!(state.get_last_session(), Some("session_2".to_string()));
+
+        state.remove_session("session_2");
+        assert_eq!(state.session_ids.len(), 1);
+        assert_eq!(state.get_last_session(), Some("session_1".to_string()));
+    }
+
+    #[test]
+    fn test_workspace_template() {
+        let template = WorkspaceTemplate::new(
+            "test".to_string(),
+            "Test Template".to_string(),
+            "A test template".to_string(),
+        )
+        .with_setting("key".to_string(), "value".to_string())
+        .with_env("ENV_VAR".to_string(), "test_value".to_string());
+
+        assert_eq!(template.settings.get("key"), Some(&"value".to_string()));
+        assert_eq!(
+            template.env_vars.get("ENV_VAR"),
+            Some(&"test_value".to_string())
+        );
+    }
+}

@@ -329,6 +329,7 @@ impl<'a> SettingsResolver<'a> {
     }
 
     pub fn resolve_for_interactive(&self) -> Result<Settings> {
+        // Allow missing credentials for interactive mode - user can configure later
         self.resolve_selection(None, None, true)
     }
 
@@ -4611,6 +4612,7 @@ pub const SETTINGS_FIELD_KINDS: &[(&str, FieldKind)] = &[
     ("otelHeadersHelper", FieldKind::String),
     ("outputStyle", FieldKind::String),
     ("language", FieldKind::String),
+    ("uiLanguage", FieldKind::String),
     ("skipWebFetchPreflight", FieldKind::Bool),
     ("sandbox", FieldKind::Object),
     ("feedbackSurveyRate", FieldKind::Number),
