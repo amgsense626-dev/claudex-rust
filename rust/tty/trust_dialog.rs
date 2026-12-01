@@ -28,12 +28,8 @@
 use std::io::{self, IsTerminal, Write};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, poll, read};
-use crossterm::queue;
-use crossterm::style::Print;
-use crossterm::terminal::{
-    Clear, ClearType, disable_raw_mode, enable_raw_mode, size as terminal_size,
-};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::text::{Line, Span};
 
 /// The dialog's title (`TrustDialog.tsx:257`, `title="Accessing workspace:"`).
 pub const TRUST_TITLE: &str = "Accessing workspace:";
@@ -182,6 +178,10 @@ impl TrustDialog {
     /// paddingTop={1}` (`:257`), so the gaps between groups are real rows; they
     /// are reproduced rather than collapsed.
     pub fn lines(&self, width: usize) -> Vec<String> {
+        self.layout(width).0
+    }
+
+    fn layout(&self, width: usize) -> (Vec<String>, usize) {
         let mut rows: Vec<String> = Vec::new();
         rows.push(TRUST_TITLE.to_owned());
         rows.push(String::new());
@@ -199,9 +199,22 @@ impl TrustDialog {
         rows.push(TRUST_LINK_TEXT.to_owned());
         rows.push(TRUST_LINK_URL.to_owned());
         rows.push(String::new());
+        let mut focus = rows.len();
         for (index, option) in TRUST_OPTIONS.iter().enumerate() {
-            let marker = if index == self.selected { POINTER } else { " " };
-            rows.push(format!("{marker} {option}"));
+            let selected = index == self.selected;
+            if selected {
+                focus = rows.len();
+            }
+            let marker = if selected { "❯ " } else { "  " };
+            let room = width.saturating_sub(Span::raw(marker).width());
+            let option_rows = wrap(option, room);
+            for (row_index, text) in option_rows.into_iter().enumerate() {
+                rows.push(format!(
+                    "{}{}",
+                    if row_index == 0 { marker } else { "  " },
+                    text
+                ));
+            }
         }
         rows.push(String::new());
         rows.push(if self.interrupt_pending() {
@@ -209,7 +222,19 @@ impl TrustDialog {
         } else {
             TRUST_HINT.to_owned()
         });
-        rows
+        (rows, focus)
+    }
+
+    fn render_in(&self, width: u16, height: u16) -> super::ui::Rendered {
+        let (lines, focus_row) = self.layout(usize::from(width));
+        let lines = lines.into_iter().map(Line::from).collect();
+        let frame = super::ui::dialog_frame_with_focus(lines, width, Some(focus_row));
+        super::ui::fit_to_viewport(
+            frame,
+            super::ui::inline_row_limit(height),
+            None,
+            "PgUp/PgDn",
+        )
     }
 }
 
@@ -222,15 +247,20 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     }
     let mut rows: Vec<String> = Vec::new();
     let mut current = String::new();
+    let mut current_width = 0;
     for word in text.split(' ') {
+        let word_width = Span::raw(word).width();
         if current.is_empty() {
             current.push_str(word);
-        } else if current.chars().count() + 1 + word.chars().count() <= width {
+            current_width = word_width;
+        } else if current_width + 1 + word_width <= width {
             current.push(' ');
             current.push_str(word);
+            current_width += 1 + word_width;
         } else {
             rows.push(std::mem::take(&mut current));
             current.push_str(word);
+            current_width = word_width;
         }
     }
     if !current.is_empty() {
@@ -308,75 +338,45 @@ fn run_with_terminal<W: Write>(
     if let Some(refusal) = refusal_for(stdin_is_terminal) {
         return Err(refusal);
     }
-    let mut width = terminal_size()
-        .map(|(width, _)| width as usize)
-        .unwrap_or(80);
-    enable_raw_mode()?;
-    let _raw = RawRestore;
-    let mut painted = 0usize;
-    let answer = loop {
-        repaint(out, dialog, width, &mut painted)?;
-        if !poll(std::time::Duration::from_millis(200))? {
-            continue;
-        }
-        match read()? {
-            Event::Key(key) => {
-                if let Some(answer) = dialog.handle_key_event(&key) {
-                    break answer;
-                }
-            }
-            // Ink reflows on resize; the next repaint must use the new width.
-            Event::Resize(new_width, _) => width = new_width as usize,
-            _ => {}
-        }
-    };
-    erase(out, painted)?;
-    Ok(answer)
-}
-
-fn repaint<W: Write>(
-    out: &mut W,
-    dialog: &TrustDialog,
-    width: usize,
-    painted: &mut usize,
-) -> io::Result<()> {
-    erase(out, *painted)?;
-    *painted = 0;
-    for row in dialog.lines(width) {
-        queue!(out, Print(row.as_str()), Print("\r\n"))?;
-        *painted += 1;
-    }
-    out.flush()
-}
-
-/// Walk back over the rows the last repaint printed and clear down from there.
-/// Independent of the approval dialog's copy because the live band may be
-/// holding rows above this one.
-fn erase<W: Write>(out: &mut W, rows: usize) -> io::Result<()> {
-    if rows == 0 {
-        return Ok(());
-    }
-    queue!(
+    super::question_dialog::run_modal(
         out,
-        crossterm::cursor::MoveToColumn(0),
-        crossterm::cursor::MoveUp(rows as u16),
-        Clear(ClearType::FromCursorDown)
-    )?;
-    out.flush()
-}
-
-/// Restores cooked mode when the loop ends, including on an early return.
-struct RawRestore;
-
-impl Drop for RawRestore {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
-    }
+        dialog,
+        TrustDialog::render_in,
+        |dialog, event| match event {
+            Event::Key(key) => dialog.handle_key_event(&key),
+            _ => None,
+        },
+        TrustAnswer::Cancel,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_confirmed_trust_choice_stays_visible_when_the_terminal_is_short() {
+        let mut dialog = TrustDialog::new("E:/project");
+        for height in [4, 5, 8] {
+            let selected = dialog.render_in(22, height);
+            let selected = crate::tty::ui::plain_rows(&selected.buffer);
+            assert!(
+                selected
+                    .windows(2)
+                    .any(|rows| rows[0] == "❯ Yes, I trust this" && rows[1].trim() == "folder"),
+                "{height}: {selected:?}"
+            );
+
+            dialog.handle_key_event(&KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            let rejected = dialog.render_in(22, height);
+            let rejected = crate::tty::ui::plain_rows(&rejected.buffer);
+            assert!(
+                rejected.iter().any(|row| row.contains("❯ No, exit")),
+                "{height}: {rejected:?}"
+            );
+            dialog.handle_key_event(&KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        }
+    }
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)

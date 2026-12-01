@@ -1,5 +1,47 @@
+use super::model_picker::{ModelPickerCatalog, ModelPickerOption, ModelTier};
 use super::{OverlayKey, picker_frame, picker_styles, ui};
-use crate::tty::model_picker::ModelTier;
+
+pub(crate) fn picker_catalog(
+    mut catalog: ModelPickerCatalog,
+    mapping: Option<&serde_json::Value>,
+) -> super::InteractiveReply {
+    let model = mapping.and_then(|v| v.as_str().or_else(|| v.get("model")?.as_str()));
+    let provider = mapping.and_then(|v| v.get("providerId")?.as_str());
+    let default = ModelPickerOption {
+        model: None,
+        provider_id: None,
+        label: "Default".into(),
+        description: "Clear this tier mapping (inherits the main model unless mapped elsewhere).".into(),
+        effort: Default::default(),
+    };
+    catalog.options.retain(|row| row.model.is_some());
+    catalog.options.insert(0, default);
+    catalog.initial = model.map(str::to_owned);
+    catalog.current_label = catalog.initial.clone();
+    let selected = match catalog.options.iter().find(|row| {
+        row.model.as_deref() == model && row.provider_id.as_deref() == provider
+    }) {
+        Some(row) => row.key(),
+        None => {
+            let row = ModelPickerOption {
+                model: catalog.initial.clone(),
+                provider_id: provider.map(str::to_owned),
+                label: model.unwrap_or("Default").to_owned(),
+                description: "Current tier mapping".into(),
+                effort: Default::default(),
+            };
+            let key = row.key();
+            catalog.options.push(row);
+            key
+        }
+    };
+    // Selecting a tier does not change the main session's effort or fast mode.
+    for row in &mut catalog.options {
+        row.effort.supported = false;
+    }
+    catalog.fast_mode_notice = None;
+    super::InteractiveReply::TierModelCatalog { catalog, selected }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelTierOutcome {
@@ -29,16 +71,10 @@ impl ModelTierState {
                 self.focus = (self.focus + 1) % 4;
                 None
             }
-            OverlayKey::Submit => match self.focus {
-                0 => Some(ModelTierOutcome::Choose(ModelTier::Fast)),
-                1 => Some(ModelTierOutcome::Choose(ModelTier::Balance)),
-                2 => Some(ModelTierOutcome::Choose(ModelTier::Quality)),
-                3 => Some(ModelTierOutcome::Done(format!(
-                    "Updated model mappings: {}",
-                    self.display_summary()
-                ))),
-                _ => None,
-            },
+            OverlayKey::Submit => Some(match ModelTier::ALL.get(self.focus) {
+                Some(&tier) => ModelTierOutcome::Choose(tier),
+                None => ModelTierOutcome::Done(format!("Updated model mappings: {}", self.summary)),
+            }),
             OverlayKey::Cancel => Some(ModelTierOutcome::Cancel),
             _ => None,
         }
@@ -50,26 +86,6 @@ impl ModelTierState {
             .find_map(|part| part.strip_prefix(tier))
             .unwrap_or("Default")
             .trim()
-    }
-
-    /// `renderActiveModelSetting` prints the current default model's marketing
-    /// name. The host currently supplies the short alias (`Sonnet`) for the
-    /// implicit default, while legacy's table renders `Sonnet 4.6`; expand
-    /// only that display segment so explicit user aliases stay untouched.
-    fn display_summary(&self) -> String {
-        let Some((active, rest)) = self.summary.split_once(" · ") else {
-            return self.summary.clone();
-        };
-        let Some(model) = active.strip_prefix("Active ") else {
-            return self.summary.clone();
-        };
-        let model = match model {
-            "Sonnet (default)" => "Sonnet 4.6 (default)",
-            "Opus (default)" => "Opus 4.6 (default)",
-            "Haiku (default)" => "Haiku 4.5 (default)",
-            other => other,
-        };
-        format!("Active {model} · {rest}")
     }
 
     pub fn render(&self, width: u16, theme: &crate::tty::theme::Theme) -> ui::Rendered {
@@ -91,7 +107,7 @@ impl ModelTierState {
                 highlight.add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                "  Configure global Fast / Balance / Quality model redirection.".to_owned(),
+                "  Configure global Fast / Balance / Quality model mappings for Agent tasks.".to_owned(),
                 subtle,
             )),
             Line::default(),
@@ -100,24 +116,15 @@ impl ModelTierState {
                 highlight,
             )),
             Line::from(Span::styled(
-                format!("  {}", self.display_summary()),
+                format!("  {}", self.summary),
                 subtle,
             )),
             Line::default(),
         ];
         let rows = [
-            (
-                "Fast Model",
-                format!("Haiku alias → {}", self.mapping("Fast")),
-            ),
-            (
-                "Balance Model",
-                format!("Sonnet alias → {}", self.mapping("Balance")),
-            ),
-            (
-                "Quality Model",
-                format!("Opus alias → {}", self.mapping("Quality")),
-            ),
+            ("Fast Model", format!("Fast tier → {}", self.mapping("Fast"))),
+            ("Balance Model", format!("Balance tier → {}", self.mapping("Balance"))),
+            ("Quality Model", format!("Quality tier → {}", self.mapping("Quality"))),
             ("Done", "Close model selection.".to_owned()),
         ];
         let index_width = rows.len().to_string().len() + 2;
@@ -166,7 +173,7 @@ mod tests {
     #[test]
     fn tier_menu_selects_each_model_family_and_done() {
         let mut state = ModelTierState::new(
-            "Active Sonnet (default) · Fast Haiku · Balance Default · Quality Opus".to_owned(),
+            "Active Lab/Parent · Fast Lab/Mini · Balance Default · Quality Lab/Large".to_owned(),
         );
         assert_eq!(
             state.apply(OverlayKey::Submit),
@@ -186,10 +193,10 @@ mod tests {
         assert_eq!(
             state.apply(OverlayKey::Submit),
             Some(ModelTierOutcome::Done(
-                "Updated model mappings: Active Sonnet 4.6 (default) · Fast Haiku · Balance Default · Quality Opus".to_owned()
+                "Updated model mappings: Active Lab/Parent · Fast Lab/Mini · Balance Default · Quality Lab/Large".to_owned()
             ))
         );
-        assert_eq!(state.mapping("Fast"), "Haiku");
+        assert_eq!(state.mapping("Fast"), "Lab/Mini");
         assert_eq!(state.mapping("Balance"), "Default");
         assert_eq!(
             state.apply(OverlayKey::Cancel),
@@ -198,9 +205,9 @@ mod tests {
     }
 
     #[test]
-    fn menu_has_doge_pane_numbering_and_active_model_version() {
+    fn tier_menu_shows_neutral_roles_and_the_actual_active_model() {
         let state = ModelTierState::new(
-            "Active Sonnet (default) · Fast Default · Balance Default · Quality Default".to_owned(),
+            "Active Lab/Main (default) · Fast Default · Balance Default · Quality Default".to_owned(),
         );
         let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
         let rows = plain_rows(&rendered);
@@ -209,10 +216,11 @@ mod tests {
         assert_eq!(rows[2], "  Model Selection");
         assert_eq!(
             rows[6],
-            "  Active Sonnet 4.6 (default) · Fast Default · Balance Default · Quality Default"
+            "  Active Lab/Main (default) · Fast Default · Balance Default · Quality Default"
         );
-        assert_eq!(rows[8], "  ❯ 1. Fast Model     Haiku alias → Default");
-        assert_eq!(rows[9], "    2. Balance Model  Sonnet alias → Default");
+        assert_eq!(rows[8], "  ❯ 1. Fast Model     Fast tier → Default");
+        assert_eq!(rows[9], "    2. Balance Model  Balance tier → Default");
+        assert_eq!(rows[10], "    3. Quality Model  Quality tier → Default");
         assert_eq!(rows[11], "    4. Done           Close model selection.");
         assert_eq!(rows[12], "  Enter to select · Esc to cancel");
     }

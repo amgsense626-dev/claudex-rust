@@ -5101,10 +5101,7 @@ fn provider_set_command(args: &[String]) -> Result<()> {
         match value {
             Some(model) => {
                 let model = model.trim().to_owned();
-                provider.insert(
-                    "model".into(),
-                    serde_json::Value::String(model.clone()),
-                );
+                provider.insert("model".into(), serde_json::Value::String(model.clone()));
                 remember_saved_model(provider, &model)?;
             }
             None => {
@@ -5154,10 +5151,7 @@ fn remember_saved_model(
         .or_insert_with(|| serde_json::Value::Array(Vec::new()))
         .as_array_mut()
         .context("saved_models must be an array")?;
-    if !models
-        .iter()
-        .any(|entry| entry.as_str() == Some(model))
-    {
+    if !models.iter().any(|entry| entry.as_str() == Some(model)) {
         models.push(serde_json::Value::String(model.to_owned()));
     }
     Ok(())
@@ -6009,35 +6003,15 @@ treated as a prompt) and the interactive menu is `/skills`.
     Ok(())
 }
 
-/// The runnable legacy build's top-level `--help` page, with its program token
-/// normalized from `claudex-legacy` to `claudex`.
-///
-/// The bytes are `tests/golden/fast100/legacy_help.txt` exactly (8,491 B), the
-/// 67-line page legacy prints for `--help`, `-h`, and every unknown-word
-/// fallback (`claudex-legacy zzz --help`). The only edit is the one 7-byte
-/// difference between the two program names, so the file here is 8,484 B.
-/// `main.rs` prints it for a top-level help request; the larger clap page that
-/// advertises all 33 declared subcommands remains reachable as `--help-all`.
-///
-/// `core.autocrlf=true` is set in this repository, so a fresh checkout may
-/// deliver the embedded file with CRLF endings. Legacy emits LF only, and the
-/// byte-for-byte contract is line-ending sensitive, so normalize at this one
-/// seam rather than depending on checkout attributes.
+/// Compact help keeps the legacy command list. Native model and effort wording
+/// is pinned in `tests/golden/differential/known_divergences.tsv`.
 pub fn top_level_help() -> String {
     include_str!("prompts/top_level_help.txt").replace("\r\n", "\n")
 }
 
-/// Legacy's print-mode `--help` page: the top-level page minus the 957-byte
-/// `Commands:` block, with `[options] [prompt]` in the usage line
-/// (`src/main.tsx:3889-3895` never registers a subcommand in print mode).
-/// Captured from `bun src/bootstrap-entry.ts -p --help` (7,523 B with the
-/// legacy program token; 7,516 B with `claudex`).
+/// Print mode has the same options but no commands section or command operand.
 pub fn top_level_print_help() -> String {
-    include_str!("prompts/top_level_print_help.txt").replace(
-        "
-", "
-",
-    )
+    include_str!("prompts/top_level_print_help.txt").replace("\r\n", "\n")
 }
 
 /// Legacy's `--help`/`-h` bytes for the five clap-stub verbs, the M4 item in
@@ -7456,7 +7430,11 @@ fn workspace_list() -> Result<()> {
 
     println!("Workspaces:");
     for ws in &workspaces {
-        let marker = if current.as_ref() == Some(&ws.id) { " *" } else { "  " };
+        let marker = if current.as_ref() == Some(&ws.id) {
+            " *"
+        } else {
+            "  "
+        };
         println!(
             "{} {} - {} ({})",
             marker,
@@ -7514,7 +7492,7 @@ fn workspace_delete(args: &[String]) -> Result<()> {
 
     let ws = workspaces
         .iter()
-        .find(|w| w.name == name || w.id == name)
+        .find(|w| w.name.as_str() == name.as_str() || w.id.as_str() == name.as_str())
         .ok_or_else(|| anyhow::anyhow!("workspace not found: {}", name))?;
 
     manager.delete_workspace(&ws.id)?;
@@ -7534,7 +7512,7 @@ fn workspace_switch(args: &[String]) -> Result<()> {
 
     let ws = workspaces
         .iter()
-        .find(|w| w.name == name || w.id == name)
+        .find(|w| w.name.as_str() == name.as_str() || w.id.as_str() == name.as_str())
         .ok_or_else(|| anyhow::anyhow!("workspace not found: {}", name))?;
 
     manager.switch_workspace(&ws.id)?;
@@ -7577,7 +7555,7 @@ fn workspace_info(args: &[String]) -> Result<()> {
 
     let ws = workspaces
         .iter()
-        .find(|w| w.name == name || w.id == name)
+        .find(|w| w.name.as_str() == name.as_str() || w.id.as_str() == name.as_str())
         .ok_or_else(|| anyhow::anyhow!("workspace not found: {}", name))?;
 
     println!("Workspace: {}", ws.name);
@@ -8097,10 +8075,10 @@ fn completion_entries() -> Vec<CompletionEntry> {
             } else {
                 None
             };
-            CompletionEntry {
+            Some(CompletionEntry {
                 name: name.to_owned(),
                 description,
-            }
+            })
         })
         .collect();
 
@@ -8884,9 +8862,57 @@ fn export_session_content_in(
         Some(filename) => join_export_path(cwd, &export_filename_with_txt(filename)?),
         None => cwd.join(default_export_filename(session)),
     };
-    std::fs::write(&path, content)
+    write_export_atomically(&path, content.as_bytes())
         .with_context(|| format!("could not write export file {}", path.display()))?;
     Ok(path)
+}
+
+/// Write an export through a sibling temporary file, so an interrupted or
+/// failed replacement never truncates an existing export. This preserves the
+/// ordinary-file permission bits where the platform exposes them. A symlink is
+/// deliberately not replaced: on Windows `NamedTempFile::persist` can replace
+/// an existing file but symlink replacement has different privilege and target
+/// semantics. As with the old `fs::write`, failures leave the export path and
+/// any symlink target untouched.
+fn write_export_atomically(path: &std::path::Path, contents: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let existing = std::fs::symlink_metadata(path).ok();
+    if existing
+        .as_ref()
+        .is_some_and(|metadata| metadata.file_type().is_symlink())
+    {
+        // `fs::write` follows a symlink. Replacing its directory entry would
+        // silently change that behavior and could destroy a user-managed link.
+        // Keep this exceptional case on the original write path; regular files
+        // use the atomic replacement below.
+        return std::fs::write(path, contents).map_err(Into::into);
+    }
+
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("could not create a temporary file in {}", parent.display()))?;
+    if let Some(metadata) = &existing {
+        temporary
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .with_context(|| format!("could not preserve permissions for {}", path.display()))?;
+    }
+    temporary
+        .write_all(contents)
+        .with_context(|| format!("could not write {}", temporary.path().display()))?;
+    temporary
+        .as_file()
+        .sync_all()
+        .with_context(|| format!("could not flush {}", temporary.path().display()))?;
+    temporary
+        .persist(path)
+        .map_err(|error| error.error)
+        .with_context(|| format!("could not commit export file {}", path.display()))?;
+    Ok(())
 }
 
 /// Legacy's extension rule (`export.tsx:60`): `filename.endsWith('.txt')`
@@ -9884,7 +9910,7 @@ fn doctor_persist_startup_config() -> Result<()> {
     let defaults = crate::config::default_global_config();
     let mut config = crate::config::load_global_config(&file, &defaults, &backup, 0).config;
     crate::config::get_or_create_user_id(&mut config, &[]);
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let now = time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap();
     crate::config::record_first_start_time(&mut config, &now);
     let startups = config
         .get("numStartups")
@@ -11107,9 +11133,7 @@ pub fn doctor_dialog_lines() -> Vec<String> {
     let paths = crate::config::SettingsPaths::resolve();
     let resolved_paths = paths.as_ref().ok();
     let (rg_working, rg_label) = ripgrep_status();
-    let auto_updates = if crate::config::env_truthy(
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
-    ) {
+    let auto_updates = if crate::config::env_truthy("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") {
         "disabled (CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC set)".to_owned()
     } else {
         "enabled".to_owned()
@@ -11896,19 +11920,20 @@ pub fn config_value(key: &str) -> Option<serde_json::Value> {
         .ok()?;
         let enabled = crate::config::enabled_setting_sources();
         let policy = crate::config::local_policy_sources(&paths);
-        Some(
-            crate::config::load_settings_with_errors(&paths, &enabled, &policy, None)
-                .settings,
-        )
+        Some(crate::config::load_settings_with_errors(&paths, &enabled, &policy, None).settings)
     };
     // The runtime resolves the settings chain above the native config.json
     // shim. Showing the config.json copy here made `/config` disagree with
     // the value the session was actually using.
     match key {
-        "outputStyle" | "language" | "spinnerTipsEnabled" | "prefersReducedMotion"
-        | "fastMode" | "autoUpdatesChannel" => {
-            if let Some(value) = effective_settings()
-                .and_then(|settings| settings.get(key).cloned())
+        "outputStyle"
+        | "language"
+        | "spinnerTipsEnabled"
+        | "prefersReducedMotion"
+        | "fastMode"
+        | "autoUpdatesChannel" => {
+            if let Some(value) =
+                effective_settings().and_then(|settings| settings.get(key).cloned())
             {
                 return Some(value);
             }
@@ -11969,22 +11994,6 @@ pub fn settings_override_argument() -> Option<String> {
     None
 }
 
-/// The data home the session store lives in, honouring `--settings`.
-///
-/// Mirrors `config::SettingsSource::data_dir`: an explicit settings file or
-/// inline JSON uses the platform local data directory, while the default
-/// source uses the resolved config home's `data` child.
-pub fn session_data_dir_with_settings_flag() -> Option<std::path::PathBuf> {
-    match settings_override_argument() {
-        Some(value) if !value.trim().is_empty() => dirs::data_local_dir()
-            .or_else(crate::config::home_dir)
-            .map(|dir| dir.join(".claudex")),
-        _ => crate::bootstrap::LifecyclePaths::resolve()
-            .ok()
-            .map(|paths| paths.data_dir),
-    }
-}
-
 /// One editable row of the `/config` dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigEditorEntry {
@@ -12041,8 +12050,7 @@ pub fn set_config_editor_value(key: &str, value: &str) -> Result<String> {
             .unwrap_or_else(|| serde_json::Value::String(normalized.clone())),
     };
     if key == "customApiProvider" {
-        let id = config_string("current_provider_id")
-            .context("no current provider to edit")?;
+        let id = config_string("current_provider_id").context("no current provider to edit")?;
         provider_set_command(&[id, "--format".to_owned(), normalized.clone()])?;
         return Ok(normalized);
     }
@@ -12060,9 +12068,7 @@ pub fn set_config_editor_value(key: &str, value: &str) -> Result<String> {
         "spinnerTipsEnabled" | "prefersReducedMotion" | "outputStyle" => {
             Some(crate::config::SettingSource::Local)
         }
-        "language" | "fastMode" | "autoUpdatesChannel" => {
-            Some(crate::config::SettingSource::User)
-        }
+        "language" | "fastMode" | "autoUpdatesChannel" => Some(crate::config::SettingSource::User),
         _ => None,
     };
     if let Some(source) = settings_source {
@@ -12282,10 +12288,7 @@ pub fn hook_menu_entries(project: &std::path::Path) -> Result<Vec<HookMenuEntry>
 pub fn hook_menu_details(project: &std::path::Path) -> Result<Vec<HookMenuDetail>> {
     let mut candidates = Vec::new();
     if let Some(path) = std::env::var_os("CLAUDEX_HOOKS_CONFIG") {
-        candidates.push((
-            std::path::PathBuf::from(path),
-            HookMenuSource::Custom,
-        ));
+        candidates.push((std::path::PathBuf::from(path), HookMenuSource::Custom));
     }
     candidates.push((
         project.join(".claudex/hooks.json"),
@@ -12360,13 +12363,7 @@ fn collect_hook_menu_details(
                         .get("matcher")
                         .and_then(serde_json::Value::as_str)
                         .map(str::to_owned);
-                    out.push(hook_detail_from_value(
-                        event,
-                        entry,
-                        matcher,
-                        source,
-                        path,
-                    ));
+                    out.push(hook_detail_from_value(event, entry, matcher, source, path));
                 }
             }
         }
@@ -12464,10 +12461,7 @@ fn unsupported_hook_detail(
     HookMenuDetail {
         event: event.to_owned(),
         hook_type: "command".to_owned(),
-        content: value
-            .as_str()
-            .unwrap_or("<unsupported>")
-            .to_owned(),
+        content: value.as_str().unwrap_or("<unsupported>").to_owned(),
         args: 0,
         matcher,
         source,
@@ -15884,10 +15878,7 @@ pub fn stats_text(project: &std::path::Path) -> Result<String> {
     ];
     match (earliest, latest) {
         (Some(earliest), Some(latest)) => {
-            lines.push(format!(
-                "first session: {}",
-                format_unix_millis(earliest)
-            ));
+            lines.push(format!("first session: {}", format_unix_millis(earliest)));
             lines.push(format!("last activity: {}", format_unix_millis(latest)));
         }
         _ => lines.push("activity window: no sessions recorded".to_owned()),
@@ -16837,8 +16828,7 @@ impl SlashGates {
             login_disabled: truthy("DISABLE_LOGIN_COMMAND"),
             logout_disabled: truthy("DISABLE_LOGOUT_COMMAND"),
             upgrade_disabled: truthy("DISABLE_UPGRADE_COMMAND"),
-            feedback_disabled: truthy("DISABLE_FEEDBACK_COMMAND")
-                || truthy("DISABLE_BUG_COMMAND"),
+            feedback_disabled: truthy("DISABLE_FEEDBACK_COMMAND") || truthy("DISABLE_BUG_COMMAND"),
             // `isKeybindingCustomizationEnabled()` reads GrowthBook's
             // `tengu_keybinding_customization_release`, default false. The
             // Rust stand-in is the same `CLAUDEX_KEYBINDING_CUSTOMIZATION`
@@ -19437,13 +19427,14 @@ fn calculate_should_show_grove(
 /// sends. An unparseable value is legacy's `NaN`, which makes the day count
 /// comparison false rather than treating the notice as never viewed.
 fn grove_timestamp_ms(value: &str) -> Option<i64> {
-    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(value) {
-        return Some(parsed.timestamp_millis());
+    if let Ok(parsed) =
+        time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+    {
+        return i64::try_from(parsed.unix_timestamp_nanos().div_euclid(1_000_000)).ok();
     }
-    chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
-        .ok()
-        .and_then(|date| date.and_hms_opt(0, 0, 0))
-        .map(|date| date.and_utc().timestamp_millis())
+    let date = time::Date::parse(value, &time::macros::format_description!("[year]-[month]-[day]")).ok()?;
+    let midnight = date.midnight().assume_utc();
+    midnight.unix_timestamp().checked_mul(1_000)
 }
 
 fn grove_notice_viewed_url(state: &SlashState) -> String {
@@ -19757,7 +19748,14 @@ pub fn install_github_app_text(state: &SlashState, argument: &str) -> Result<Str
     let use_oauth = words.iter().any(|word| *word == "--oauth");
     if let Some(unknown) = words.iter().find(|word| {
         word.starts_with("--")
-            && !["--repo", "--secret", "--skip-workflow", "--dry-run", "--oauth"].contains(word)
+            && ![
+                "--repo",
+                "--secret",
+                "--skip-workflow",
+                "--dry-run",
+                "--oauth",
+            ]
+            .contains(word)
     }) {
         bail!(
             "usage: /install-github-app [--repo OWNER/NAME] [--secret NAME] [--skip-workflow] [--dry-run] [--oauth] (unknown option {unknown})"
@@ -19824,7 +19822,7 @@ pub fn install_github_app_text(state: &SlashState, argument: &str) -> Result<Str
             "--secret" => secret = words.next().context("--secret requires NAME")?.to_owned(),
             "--skip-workflow" => skip_workflow = true,
             "--dry-run" => dry_run = true,
-            "--oauth" => {}, // Already handled above
+            "--oauth" => {} // Already handled above
             other => bail!(
                 "usage: /install-github-app [--repo OWNER/NAME] [--secret NAME] [--skip-workflow] [--dry-run] [--oauth] (unknown option {other})"
             ),
@@ -19854,9 +19852,8 @@ pub fn install_github_app_text(state: &SlashState, argument: &str) -> Result<Str
     // Run OAuth device flow if --oauth was specified
     if use_oauth && token.is_none() {
         let runtime = tokio::runtime::Runtime::new()?;
-        let access_token = runtime.block_on(async {
-            crate::github_oauth::DeviceFlow::authorize().await
-        })?;
+        let access_token =
+            runtime.block_on(async { crate::github_oauth::DeviceFlow::authorize().await })?;
 
         // Store the token for future use
         crate::github_oauth::store_token(&access_token)?;
@@ -21849,33 +21846,20 @@ pub fn model_selection_text_with_provider(
     argument: &str,
     provider_id: Option<&str>,
 ) -> Result<String> {
-    const TIERS: &[(&str, &str)] = &[
-        (
-            "fast",
-            "Choose the default model used when code requests haiku.",
-        ),
-        (
-            "balance",
-            "Choose the default model used when code requests sonnet.",
-        ),
-        (
-            "quality",
-            "Choose the default model used when code requests opus.",
-        ),
-    ];
+    use crate::model_tiers::ModelTier;
     let tokens: Vec<&str> = argument.split_whitespace().collect();
     if tokens.is_empty() {
         let mut lines = vec![
             "Model Selection".to_owned(),
-            "Configure global Fast / Balance / Quality model redirection.".to_owned(),
+            "Configure global Fast / Balance / Quality model mappings for Agent tasks.".to_owned(),
             String::new(),
             "Current model and mappings".to_owned(),
             model_tier_summary(state),
             String::new(),
             "Usage: /model-selection tier <fast|balance|quality> [<model>|default]".to_owned(),
         ];
-        for (tier, header) in TIERS {
-            lines.push(format!("  {tier} — {header}"));
+        for tier in ModelTier::ALL {
+            lines.push(format!("  {} — {}", tier.as_str(), tier.header()));
         }
         return Ok(lines.join("\n"));
     }
@@ -21888,68 +21872,90 @@ pub fn model_selection_text_with_provider(
     if tokens.len() > 3 {
         bail!("usage: /model-selection tier <fast|balance|quality> [<model>|default]");
     }
-    let tier = tokens
-        .get(1)
-        .map(|value| value.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !TIERS.iter().any(|(name, _)| *name == tier.as_str()) {
-        bail!(
-            "unknown tier '{tier}'; choose one of {}",
-            TIERS
-                .iter()
-                .map(|(name, _)| *name)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    }
-    let model = tokens.get(2).map(|value| value.trim().to_owned());
-    let stored = state.tier_map();
-    let mut selection = stored.clone();
-    match model.as_deref() {
-        None => {
-            return Ok(format!(
-                "Fast {} · Balance {} · Quality {}",
-                state.tier_display("fast"),
-                state.tier_display("balance"),
-                state.tier_display("quality"),
-            ));
-        }
-        // Legacy writes `{ model, providerId }`; a bare `default` clears the
-        // tier entirely.
-        Some("default") => {
-            selection.remove(tier.as_str());
-        }
-        Some(value) => {
-            let mut mapped = serde_json::Map::new();
-            mapped.insert(
-                "model".to_owned(),
-                serde_json::Value::String(value.to_owned()),
-            );
-            if let Some(provider_id) = provider_id {
-                mapped.insert(
-                    "providerId".to_owned(),
-                    serde_json::Value::String(provider_id.to_owned()),
-                );
-            }
-            selection.insert(tier, serde_json::Value::Object(mapped));
-        }
-    }
-    let update = if selection.is_empty() {
-        serde_json::json!({ "modelSelection": null })
-    } else {
-        // `updateSettingsForSource` deep-merges objects, so a tier that was
-        // removed has to be written as an explicit null or the stale entry
-        // survives the merge. Legacy gets deletion from lodash's
-        // `undefined`-means-delete customizer (settings.ts:482-486).
-        let mut written = selection.clone();
-        for key in stored.keys() {
-            if !selection.contains_key(key) {
-                written.insert(key.clone(), serde_json::Value::Null);
-            }
-        }
-        serde_json::json!({ "modelSelection": written })
+    let name = tokens.get(1).copied().unwrap_or_default();
+    let tier = ModelTier::parse(name).ok_or_else(|| anyhow::anyhow!(
+        "unknown tier '{name}'; choose one of {}", ModelTier::ALL.map(ModelTier::as_str).join(", ")
+    ))?;
+    let Some(&model) = tokens.get(2) else {
+        return Ok(format!(
+            "Fast {} · Balance {} · Quality {}",
+            state.tier_display("fast"), state.tier_display("balance"), state.tier_display("quality"),
+        ));
     };
-    state.update_user_settings(&update)?;
+    save_model_tier(state, tier, (model != "default").then_some(model), provider_id)
+}
+
+thread_local! {
+    // Slash dispatch writes settings before returning Action::Message to the host on this thread.
+    static MODEL_SELECTION_CHANGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn refresh_model_selection(refresh: impl FnOnce() -> Result<()>) -> Result<()> {
+    if MODEL_SELECTION_CHANGED.get() {
+        refresh().context("Model mappings were saved, but the Agent runner could not reload them")?;
+        MODEL_SELECTION_CHANGED.set(false);
+    }
+    Ok(())
+}
+
+pub(crate) fn save_model_tier(
+    state: &SlashState,
+    tier: crate::model_tiers::ModelTier,
+    model: Option<&str>,
+    provider_id: Option<&str>,
+) -> Result<String> {
+    let name = tier.as_str();
+    let paths = state.settings();
+    let file = paths.user_settings_file();
+    let parsed = paths.parse_settings_at(&file);
+    if parsed.settings.is_none() && let Some(error) = parsed.errors.first() {
+        bail!("Cannot update model mappings in {}: {}", file.display(), error.message);
+    }
+    let writable = parsed.settings.unwrap_or_default();
+    let existing = &writable["modelSelection"];
+    let patch = match model {
+        Some(id) => {
+            if id.is_empty() || id.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+                bail!("Invalid model ID for the {name} tier");
+            }
+            let mut value = serde_json::json!({"model": id});
+            if let Some(provider) = provider_id {
+                if provider.trim().is_empty() || provider.chars().any(char::is_control) {
+                    bail!("Invalid provider ID for the {name} tier");
+                }
+                value["providerId"] = serde_json::json!(provider);
+            } else {
+                let mut inherited = serde_json::Value::Null;
+                for layer in paths.files_for_source(crate::config::SettingSource::User) {
+                    if layer != file && let Some(settings) = paths.parse_settings_at(&layer).settings {
+                        crate::config::merge_settings(&mut inherited, &settings);
+                    }
+                }
+                if inherited["modelSelection"][name].get("providerId").is_some() {
+                    // A scalar mapping replaces an inherited object instead of merging its providerId.
+                    value = serde_json::json!(id);
+                } else if existing[name].get("providerId").is_some() {
+                    value["providerId"] = serde_json::Value::Null;
+                }
+            }
+            serde_json::json!({(name): value})
+        }
+        None if existing.as_object().is_some_and(|map| map.keys().any(|key| key != name)) => {
+            serde_json::json!({(name): null})
+        }
+        None => serde_json::Value::Null,
+    };
+    state.update_user_settings(&serde_json::json!({"modelSelection": patch}))?;
+    MODEL_SELECTION_CHANGED.set(true);
+    if let Some(model) = model {
+        let current = state.tier_map();
+        let entry = current.get(name);
+        let saved = entry.and_then(|entry| entry.as_str().or_else(|| entry.get("model")?.as_str()));
+        let bound = entry.and_then(|entry| entry.get("providerId")?.as_str());
+        if saved != Some(model) || bound != provider_id {
+            bail!("The {name} tier was written, but the requested model/provider mapping is not active in user settings");
+        }
+    }
     Ok(format!(
         "Updated model mappings: {}",
         model_tier_summary(state)
@@ -21958,10 +21964,9 @@ pub fn model_selection_text_with_provider(
 
 impl SlashState {
     fn tier_display(&self, tier: &str) -> String {
-        match self.tier_value(tier) {
-            Some(model) if !model.trim().is_empty() => render_model_setting(&model),
-            _ => "Default".to_owned(),
-        }
+        self.tier_value(tier)
+            .filter(|model| !model.trim().is_empty())
+            .unwrap_or_else(|| "Default".to_owned())
     }
 }
 
@@ -22267,12 +22272,9 @@ fn side_question_outcome(turn: &crate::api::ProviderTurn) -> SideQuestionOutcome
     {
         return SideQuestionOutcome::ToolUse(Some(call.name.clone()));
     }
-    match &turn.status {
-        crate::api::TurnStatus::Failed(reason) | crate::api::TurnStatus::Incomplete(reason) => {
-            SideQuestionOutcome::ApiError(reason.clone())
-        }
-        _ => SideQuestionOutcome::Empty,
-    }
+    turn.status.failure_reason().map_or(SideQuestionOutcome::Empty, |reason| {
+        SideQuestionOutcome::ApiError(reason.to_owned())
+    })
 }
 
 /// Install the production `/btw` runner from the session's provider client.
@@ -24133,6 +24135,9 @@ mod wave_tests {
             "{shown}"
         );
         assert!(shown.contains("Current model and mappings"), "{shown}");
+        for tier in crate::model_tiers::ModelTier::ALL {
+            assert!(shown.contains(&format!("{} — {}", tier.as_str(), tier.header())), "{shown}");
+        }
         let set = model_selection_text(&state, "tier quality claude-opus-4-6").unwrap();
         assert!(set.starts_with("Updated model mappings: "), "{set}");
         assert!(set.contains("Quality claude-opus-4-6"), "{set}");
@@ -24140,7 +24145,7 @@ mod wave_tests {
         assert!(settings.contains("\"quality\""), "{settings}");
         assert!(settings.contains("claude-opus-4-6"), "{settings}");
         // One tier's write preserves the others, as legacy's merge does.
-        model_selection_text_with_provider(&state, "tier fast haiku", Some("demo-provider"))
+        save_model_tier(&state, crate::model_tiers::ModelTier::Fast, Some("Lab/Mini.v2"), Some("demo-provider"))
             .unwrap();
         let settings: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(state.settings().user_settings_file()).unwrap(),
@@ -24148,15 +24153,17 @@ mod wave_tests {
         .unwrap();
         assert_eq!(
             settings["modelSelection"]["fast"],
-            serde_json::json!({"model": "haiku", "providerId": "demo-provider"})
+            serde_json::json!({"model": "Lab/Mini.v2", "providerId": "demo-provider"})
         );
         let both = model_selection_text(&state, "").unwrap();
-        assert!(both.contains("Fast Haiku"), "{both}");
+        assert!(both.contains("Fast Lab/Mini.v2"), "{both}");
         assert!(both.contains("Quality claude-opus-4-6"), "{both}");
+        model_selection_text(&state, "tier FAST DEPLOY[v2]").unwrap();
+        assert_eq!(state.tier_map()["fast"], serde_json::json!({"model":"DEPLOY[v2]"}));
         model_selection_text(&state, "tier quality default").unwrap();
         let cleared = model_selection_text(&state, "").unwrap();
         assert!(cleared.contains("Quality Default"), "{cleared}");
-        assert!(cleared.contains("Fast Haiku"), "{cleared}");
+        assert!(cleared.contains("Fast DEPLOY[v2]"), "{cleared}");
         // Removing the last tier deletes the whole key, like `saveTierModel`.
         model_selection_text(&state, "tier fast default").unwrap();
         let settings = std::fs::read_to_string(state.settings().user_settings_file()).unwrap();
@@ -24180,9 +24187,9 @@ mod wave_tests {
         );
         // The active model renders bare when chosen, with (default) otherwise.
         let mut chosen = state.clone();
-        chosen.model_override = Some("opus[1m]".to_owned());
+        chosen.model_override = Some("Lab/Main-R2".to_owned());
         assert!(
-            model_tier_summary(&chosen).starts_with("Active Opus · "),
+            model_tier_summary(&chosen).starts_with("Active Lab/Main-R2 · "),
             "{}",
             model_tier_summary(&chosen)
         );
@@ -24190,6 +24197,45 @@ mod wave_tests {
             model_selection_text(&state, "tier balance").unwrap(),
             "Fast Default · Balance Default · Quality Default"
         );
+    }
+
+    #[test]
+    fn model_selection_can_override_and_restore_an_inherited_provider_binding() {
+        let (_root, state) = sandbox();
+        let native = state.settings().native_config_file();
+        let inherited = r#"{"modelSelection":{"fast":{"model":"Legacy/Fast","providerId":"other"}}}"#;
+        std::fs::write(&native, inherited).unwrap();
+        model_selection_text(&state, "tier fast DEPLOY").unwrap();
+        assert_eq!(state.tier_map()["fast"], serde_json::json!("DEPLOY"));
+        let notice = model_selection_text(&state, "tier fast default").unwrap();
+        assert!(notice.contains("Fast Legacy/Fast"), "{notice}");
+        assert_eq!(std::fs::read_to_string(native).unwrap(), inherited);
+    }
+
+    #[test]
+    fn model_selection_reloads_after_each_saved_change_and_retries_refresh_errors() {
+        use crate::model_tiers::ModelTier;
+        let (_root, state) = sandbox();
+        let check = |expected| {
+            let mut observed = false;
+            refresh_model_selection(|| { observed = true; Ok(()) }).unwrap();
+            assert_eq!(observed, expected);
+        };
+        model_selection_text(&state, "tier fast").unwrap();
+        check(false);
+        model_selection_text(&state, "tier fast Lab/Fast-v2").unwrap();
+        let error = refresh_model_selection(|| bail!("runner refresh failed")).unwrap_err();
+        assert!(format!("{error:#}").contains("runner refresh failed"));
+        check(true);
+        check(false);
+        save_model_tier(&state, ModelTier::Fast, None, None).unwrap();
+        check(true);
+        assert!(save_model_tier(&state, ModelTier::Fast, Some("invalid id"), None).is_err());
+        check(false);
+        std::fs::write(state.settings().user_settings_file(), "not valid JSON").unwrap();
+        assert!(model_selection_text(&state, "tier fast DEPLOY").is_err());
+        check(false);
+        assert_eq!(std::fs::read_to_string(state.settings().user_settings_file()).unwrap(), "not valid JSON");
     }
 
     #[test]
@@ -25011,8 +25057,15 @@ mod wave_tests {
                 .contains("DISABLE_INSTALL_GITHUB_APP_COMMAND"),
             "{error}"
         );
+        // `--oauth` is a valid option, so the probe decides the outcome: with
+        // `gh` installed the device flow runs, and a host without it reports
+        // the CLI warning instead. Both are deterministic diagnostics.
         let error = install_github_app_text(&state, "--oauth").unwrap_err();
-        assert!(error.to_string().contains("OAuth device flow"), "{error}");
+        assert!(
+            error.to_string().contains("OAuth device flow")
+                || error.to_string().contains("GitHub CLI"),
+            "{error}"
+        );
         let error = install_github_app_text(&state, "--nope").unwrap_err();
         assert!(error.to_string().contains("unknown option"), "{error}");
     }
@@ -27072,7 +27125,13 @@ mod tests {
             out.starts_with("## Context Usage\n\n**Model:** fixture  \n"),
             "{out}"
         );
-        assert!(out.contains("**Tokens:** 0 / 200k (0%)\n"), "{out}");
+        // The API-backed rows are absent, so nothing of theirs is counted. The
+        // total can still carry locally estimated categories (a project skill,
+        // for example), which is why only the decimal figure is pinned here.
+        assert!(
+            out.contains("**Tokens:** ") && out.contains(" / 200k (0%)\n"),
+            "{out}"
+        );
         for hidden in ["| Messages |", "| System prompt |", "| Memory files |"] {
             assert!(!out.contains(hidden), "{hidden} leaked into:\n{out}");
         }
@@ -27572,10 +27631,9 @@ mod tests {
         ])
         .unwrap();
 
-        let saved: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.path().join("config.json")).unwrap(),
-        )
-        .unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.path().join("config.json")).unwrap())
+                .unwrap();
         assert_eq!(saved["providers"][0]["model"], "new-model");
         assert_eq!(
             saved["providers"][0]["saved_models"],
@@ -28545,6 +28603,11 @@ mod tests {
         )
         .unwrap();
 
+        let expected_path = crate::commit_attribution::strip_verbatim(
+            &crate::test_support::canonical_fixture_dir(&marketplace)
+                .unwrap()
+                .to_string_lossy(),
+        );
         for (scope, file, already_materialized) in [
             ("project", "settings.json", false),
             ("local", "settings.local.json", true),
@@ -28575,7 +28638,7 @@ mod tests {
             );
             assert_eq!(
                 settings["extraKnownMarketplaces"]["tools"]["source"]["path"],
-                marketplace.to_string_lossy().as_ref()
+                expected_path
             );
         }
         assert!(
@@ -29494,10 +29557,7 @@ mod tests {
         assert_eq!(format_unix_timestamp(2_000_000_000), "2033-05-18 03:33:20");
         // Session metadata stores milliseconds; `/stats` must not feed them to
         // the seconds formatter (that rendered `58876-04-16`).
-        assert_eq!(
-            format_unix_millis(1_795_789_096_359),
-            "2026-11-27 14:18:16"
-        );
+        assert_eq!(format_unix_millis(1_795_789_096_359), "2026-11-27 14:18:16");
         assert_eq!(format_duration_seconds(0), "0s");
         assert_eq!(format_duration_seconds(45), "45s");
         assert_eq!(format_duration_seconds(90), "1m 30s");
@@ -31880,13 +31940,7 @@ mod stats_usage_tests {
         let project = home.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
         let store = crate::session::SessionStore::new(home.path().join("data")).unwrap();
-        seeded_session(
-            &store,
-            &project,
-            &[],
-            1_795_789_096_359,
-            1_795_789_097_359,
-        );
+        seeded_session(&store, &project, &[], 1_795_789_096_359, 1_795_789_097_359);
 
         let text = stats_text(&project).unwrap();
         assert!(

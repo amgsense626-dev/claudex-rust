@@ -191,8 +191,8 @@ pub struct QueuedCommand {
     pub skip_slash_commands: Option<bool>,
     /// `agentId?` — `None` means the main thread.
     pub agent_id: Option<String>,
-    /// `origin?` (`MessageOrigin`) as raw JSON; only `origin.kind === 'channel'`
-    /// is ever read.
+    /// `origin?` (`MessageOrigin`) as raw JSON. Its kind identifies channel
+    /// notifications and the TUI's immediate `/plan` follow-up.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<Value>,
     /// `pastedContents?` — the `PastedContent` records (`src/utils/config.ts`)
@@ -495,6 +495,26 @@ impl TurnQueue {
             queue.push_op(op);
             stored
         }))
+    }
+
+    const PLAN_DESCRIPTION: &str = "plan-description";
+
+    pub(crate) fn enqueue_plan_description(&self, description: &str) {
+        let mut command = QueuedCommand::prompt(description);
+        command.origin = Some(serde_json::json!({"kind": Self::PLAN_DESCRIPTION}));
+        self.enqueue_command(command);
+    }
+
+    pub(crate) fn take_plan_description(&self, description: &str) -> Option<QueuedCommand> {
+        self.with(|queue| {
+            queue.dequeue(Some(&|cmd| {
+                cmd.is_main_thread()
+                    && cmd.mode == PromptInputMode::Prompt
+                    && cmd.origin.as_ref().and_then(|o| o["kind"].as_str())
+                        == Some(Self::PLAN_DESCRIPTION)
+                    && matches!(&cmd.value, PromptValue::Text(text) if text == description)
+            }))
+        })
     }
 
     /// Enqueue an already-shaped command. The priority field keeps its explicit

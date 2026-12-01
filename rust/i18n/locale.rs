@@ -1,5 +1,5 @@
-use std::str::FromStr;
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 
 /// Supported locales in claudex
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,9 +73,7 @@ impl FromStr for Locale {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
             "en" | "en-us" | "en_us" | "english" => Ok(Locale::English),
-            "zh" | "zh-cn" | "zh_cn" | "chinese" | "simplified" => {
-                Ok(Locale::ChineseSimplified)
-            }
+            "zh" | "zh-cn" | "zh_cn" | "chinese" | "simplified" => Ok(Locale::ChineseSimplified),
             "ja" | "jp" | "japanese" => Ok(Locale::Japanese),
             "es" | "spanish" => Ok(Locale::Spanish),
             _ => Err(anyhow::anyhow!("Unknown locale: {}", s)),
@@ -177,7 +175,10 @@ mod tests {
     #[test]
     fn test_locale_parsing() {
         assert_eq!("en".parse::<Locale>().unwrap(), Locale::English);
-        assert_eq!("zh-CN".parse::<Locale>().unwrap(), Locale::ChineseSimplified);
+        assert_eq!(
+            "zh-CN".parse::<Locale>().unwrap(),
+            Locale::ChineseSimplified
+        );
         assert_eq!("ja".parse::<Locale>().unwrap(), Locale::Japanese);
         assert_eq!("es".parse::<Locale>().unwrap(), Locale::Spanish);
     }
@@ -193,12 +194,14 @@ mod tests {
         let detector = LocaleDetector::new();
         let locale = detector.detect();
         // Should always return a valid locale
-        assert!([
-            Locale::English,
-            Locale::ChineseSimplified,
-            Locale::Japanese,
-            Locale::Spanish,
-        ]
-        .contains(&locale));
+        assert!(
+            [
+                Locale::English,
+                Locale::ChineseSimplified,
+                Locale::Japanese,
+                Locale::Spanish,
+            ]
+            .contains(&locale)
+        );
     }
 }

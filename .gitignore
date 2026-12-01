@@ -54,3 +54,18 @@ target/criterion/
 *.json
 massif.out.*
 heaptrack.*
+
+# Local audit / profiling artifacts (generated, not source).
+/build_check_new.txt
+/final_check_result.txt
+/verification_final.txt
+/profiling_analysis.txt
+/benchmark_*.txt
+/rust_exposure_analysis.csv
+/rust_exposure_report.txt
+/profile_script.sh
+/comprehensive_profiling.sh
+/analyze_rust_exposure.py
+/.work/doc_analyzer.py
+/.work/mcp_refactor_plan.md
+/rust/tty.rs.backup

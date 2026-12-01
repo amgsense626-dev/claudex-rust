@@ -32,7 +32,14 @@
 //! The lesson worth keeping: `AllocConsole()==ERROR_ACCESS_DENIED` means a
 //! console is ALREADY attached, not that none is.
 
-use std::io::{Read, Write};
+#[path = "support/chat_effort_cases.rs"]
+mod chat_effort_cases;
+#[path = "support/live_permission_cases.rs"]
+mod live_permission_cases;
+#[path = "support/hanging_provider.rs"]
+mod hanging_provider;
+use hanging_provider::{HangingProvider, read_http_request};
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -117,183 +124,48 @@ fn screen_text(bytes: impl AsRef<[u8]>) -> String {
     out
 }
 
-/// Replay a PTY stream onto a 120x30 screen and return its visible rows.
-///
-/// The other assertions read the raw stream, which is enough when the phrase
-/// they wait for is newly painted. The picker tests need the *current* screen:
-/// Ink's diff leaves unchanged rows (the title, the hint) out of later frames,
-/// so a stream fragment after a keystroke no longer describes the whole frame.
-fn screen_view(bytes: impl AsRef<[u8]>) -> String {
-    const COLS: usize = 120;
-    const ROWS: usize = 30;
-    let raw = String::from_utf8_lossy(bytes.as_ref());
-    let mut cells = vec![vec![' '; COLS]; ROWS];
-    let mut row = 0usize;
-    let mut col = 0usize;
-    let mut chars = raw.chars().peekable();
-    let mut scroll_up = |cells: &mut Vec<Vec<char>>| {
-        cells.remove(0);
-        cells.push(vec![' '; COLS]);
-    };
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\u{1b}' => match chars.peek().copied() {
-                Some('[') => {
-                    chars.next();
-                    let mut body = String::new();
-                    let mut final_byte = None;
-                    for next in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&next) {
-                            final_byte = Some(next);
-                            break;
-                        }
-                        body.push(next);
-                    }
-                    let params: Vec<usize> = body
-                        .trim_start_matches('?')
-                        .split(';')
-                        .map(|part| part.parse::<usize>().unwrap_or(0))
-                        .collect();
-                    let first = |index: usize, default: usize| {
-                        params
-                            .get(index)
-                            .copied()
-                            .filter(|value| *value > 0)
-                            .unwrap_or(default)
-                    };
-                    match final_byte {
-                        Some('H') | Some('f') => {
-                            row = first(0, 1) - 1;
-                            col = first(1, 1) - 1;
-                        }
-                        Some('A') => row = row.saturating_sub(first(0, 1)),
-                        Some('B') => row = (row + first(0, 1)).min(ROWS - 1),
-                        Some('C') => col = (col + first(0, 1)).min(COLS - 1),
-                        Some('D') => col = col.saturating_sub(first(0, 1)),
-                        Some('G') => col = first(0, 1) - 1,
-                        Some('K') => {
-                            let mode = params.first().copied().unwrap_or(0);
-                            match mode {
-                                1 => cells[row][..=col.min(COLS - 1)].fill(' '),
-                                2 => cells[row].fill(' '),
-                                _ => cells[row][col.min(COLS - 1)..].fill(' '),
-                            }
-                        }
-                        Some('J') => {
-                            let mode = params.first().copied().unwrap_or(0);
-                            match mode {
-                                2 => {
-                                    for line in &mut cells {
-                                        line.fill(' ');
-                                    }
-                                }
-                                _ => {
-                                    cells[row][col.min(COLS - 1)..].fill(' ');
-                                    for line in cells.iter_mut().skip(row + 1) {
-                                        line.fill(' ');
-                                    }
-                                }
-                            }
-                        }
-                        Some('X') => {
-                            let count = first(0, 1);
-                            let end = (col + count).min(COLS);
-                            cells[row][col.min(COLS - 1)..end].fill(' ');
-                        }
-                        Some('S') => {
-                            for _ in 0..first(0, 1) {
-                                scroll_up(&mut cells);
-                            }
-                        }
-                        Some('T') => {
-                            for _ in 0..first(0, 1) {
-                                cells.pop();
-                                cells.insert(0, vec![' '; COLS]);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                Some(']') => {
-                    chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\u{7}' {
-                            break;
-                        }
-                        if next == '\u{1b}' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            },
-            '\r' => col = 0,
-            '\n' => {
-                if row + 1 >= ROWS {
-                    scroll_up(&mut cells);
-                } else {
-                    row += 1;
-                }
-            }
-            '\u{8}' => col = col.saturating_sub(1),
-            control if (control as u32) < 0x20 || control as u32 == 0x7f => {}
-            printable => {
-                let width = char_width(printable);
-                if width == 0 {
-                    continue;
-                }
-                if col + width > COLS {
-                    col = 0;
-                    if row + 1 >= ROWS {
-                        scroll_up(&mut cells);
-                    } else {
-                        row += 1;
-                    }
-                }
-                if row < ROWS && col < COLS {
-                    cells[row][col] = printable;
-                    if width == 2 && col + 1 < COLS {
-                        cells[row][col + 1] = ' ';
-                    }
-                }
-                col += width;
-            }
-        }
-    }
-    let mut lines: Vec<String> = cells
-        .into_iter()
-        .map(|line| line.into_iter().collect::<String>().trim_end().to_owned())
-        .collect();
-    while lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
-    }
-    lines.join("\n")
+#[path = "support/terminal_view.rs"]
+mod terminal_view;
+use terminal_view::{char_width, screen_view, screen_view_at, screen_view_with_sizes};
+
+#[test]
+fn screen_view_keeps_wide_glyphs_contiguous_and_preserves_cursor_columns() {
+    let size = PtySize::new(12, 3).unwrap();
+    let bytes = "首批\x1b[1;7H正文\x1b[2;1H流式";
+    assert_eq!(screen_view_at(bytes.as_bytes(), size), "首批  正文\n流式");
 }
 
-fn char_width(ch: char) -> usize {
-    let code = ch as u32;
-    if (0x0300..=0x036f).contains(&code) {
-        return 0;
-    }
-    if (0x1100..=0x115f).contains(&code)
-        || (0x2e80..=0xa4cf).contains(&code)
-        || (0xac00..=0xd7a3).contains(&code)
-        || (0xf900..=0xfaff).contains(&code)
-        || (0xfe30..=0xfe4f).contains(&code)
-        || (0xff00..=0xff60).contains(&code)
-        || (0xffe0..=0xffe6).contains(&code)
-        || (0x1f300..=0x1faff).contains(&code)
-        || (0x20000..=0x3fffd).contains(&code)
-    {
-        return 2;
-    }
-    1
+#[test]
+fn replay_treats_dcs_as_control_data_but_never_hides_a_bare_tmux_prefix() {
+    let dcs = "\x1bPtmux;\x1b\x1b]52;c;Zm9v\x07";
+    let frame = |s: &str| screen_view_at(s.as_bytes(), PtySize::new(40, 4).unwrap());
+    assert_eq!(frame(&format!("a{dcs}\x1b\\b")), "ab");
+    assert_eq!(frame("a\x1bPtmux;\x1b\x1b]52;c;Zm9v\x1b\x1b\\xx\x1b\\b"), "ab");
+    assert_eq!(frame(&format!("a{dcs}")), "a");
+    assert_eq!(frame(&format!("a{dcs}\x1b[2;1HFind:")), "a\nFind:");
+    assert_eq!(frame("tmux;]52;c;Zm9v"), "tmux;]52;c;Zm9v");
+}
+
+#[test]
+fn resize_replay_keeps_the_old_wrap_and_applies_the_new_clear() {
+    let narrow = PtySize::new(8, 4).unwrap();
+    let wide = PtySize::new(12, 4).unwrap();
+    let mut bytes = b"123456789\r\n".to_vec();
+    let wide_at = bytes.len();
+    bytes.extend_from_slice("首批".as_bytes());
+    let mut sizes = vec![(0, narrow), (wide_at, wide)];
+    assert_eq!(screen_view_with_sizes(&bytes, &sizes), "12345678\n9\n首批");
+    assert_eq!(screen_view_at(&bytes, wide), "123456789\n首批");
+
+    bytes.extend_from_slice(b"\x1b[2");
+    sizes.push((bytes.len(), narrow));
+    bytes.extend_from_slice("J\x1b[H新草稿".as_bytes());
+    assert_eq!(screen_view_with_sizes(&bytes, &sizes), "新草稿");
+
+    let split_glyph = "1234567宽".as_bytes();
+    let sizes = [(0, narrow), (8, wide)];
+    assert_eq!(screen_view_with_sizes(&split_glyph[..8], &sizes), "1234567");
+    assert_eq!(screen_view_with_sizes(split_glyph, &sizes), "1234567宽");
 }
 
 fn sample(bytes: &[u8]) -> String {
@@ -308,19 +180,38 @@ fn sample(bytes: &[u8]) -> String {
 }
 
 fn binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_claudex"))
+    match std::env::var_os("CLAUDEX_PTY_TEST_BINARY") {
+        Some(path) => std::fs::canonicalize(path).expect("CLAUDEX_PTY_TEST_BINARY must be an existing binary"),
+        None => PathBuf::from(env!("CARGO_BIN_EXE_claudex")),
+    }
 }
 
-/// Scratch under the crate's own `target/`, never `%TEMP%` (this host denies
-/// `tempfile::tempdir()` there — see `tests/cli_lane_r80.rs`'s `run` doc).
 fn scratch(tag: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("lane-r120-tuipty")
-        .join(tag);
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("scratch under target/");
-    path
+    thread_local! {
+        static RUN: tempfile::TempDir = {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("lane-r120-tuipty");
+            std::fs::create_dir_all(&root).expect("fixture root under target/");
+            tempfile::Builder::new().prefix("run-").tempdir_in(root).expect("unique fixture directory")
+        };
+    }
+    RUN.with(|run| {
+        let path = run.path().join(tag);
+        std::fs::create_dir(&path).expect("each fixture name belongs to one test");
+        path
+    })
+}
+
+#[test]
+fn scratch_directories_are_isolated_and_removed_with_their_owner() {
+    let make = || std::thread::spawn(|| {
+        let path = scratch("same-name");
+        std::fs::write(path.join("marker"), b"private").unwrap();
+        path
+    });
+    let (first, second) = (make(), make());
+    let (first, second) = (first.join().unwrap(), second.join().unwrap());
+    assert_ne!(first, second);
+    assert!(!first.exists() && !second.exists());
 }
 
 /// MSVCRT command-line quoting, so one argv element survives `CreateProcessW`.
@@ -376,7 +267,7 @@ fn isolated_env(config_home: &Path, home: &Path) -> Option<Vec<u16>> {
 fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) -> Option<Vec<u16>> {
     let mut pairs: Vec<(String, String)> = std::env::vars()
         .filter(|(key, _)| {
-            !matches!(
+            !key.eq_ignore_ascii_case("TMUX") && !key.eq_ignore_ascii_case("STY") && !matches!(
                 key.as_str(),
                 "CLAUDEX_API_KEY"
                     | "ANTHROPIC_API_KEY"
@@ -407,7 +298,7 @@ fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) ->
         "1".into(),
     ));
     for (name, value) in extra {
-        pairs.retain(|(existing, _)| existing != name);
+        pairs.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
         pairs.push(((*name).to_owned(), (*value).to_owned()));
     }
     pty::build_env_block(&pairs)
@@ -443,14 +334,13 @@ fn run_to_exit(
 #[test]
 fn pty_attaches_a_real_console_to_the_child() {
     let dir = scratch("attach");
+    // Keep the report path relative to the child cwd so `cmd.exe` doesn't have
+    // to parse a temporary absolute path containing spaces as a redirect target.
     let report = dir.join("console-report.txt");
     // `mode con` prints the console's line/column count to CONOUT$, which is
     // the console itself, not the relay. Redirecting it to a FILE is what makes
     // the observation independent of the output pipe.
-    let command = format!(
-        "cmd.exe /D /S /C \"mode con > {}\"",
-        report.to_string_lossy()
-    );
+    let command = "cmd.exe /D /S /C \"mode con > console-report.txt\"";
     let mut session = PtySession::spawn(&command, &dir, PtySize::new(120, 30).unwrap())
         .expect("pseudo-console spawn");
     let pid = session.process_id();
@@ -632,143 +522,38 @@ fn the_credential_gate_fires_before_the_trust_dialog() {
 /// can tell a foreground turn from any incidental request.
 const TURN_MARKER: &str = "LANE_R126_SLOW_TURN";
 
-/// A loopback provider that accepts one request, keeps the socket open, and
-/// reports the request body. The open socket is the long turn: nothing may
-/// answer it until the CLI's cancellation token drops the wait.
-struct HangingProvider {
-    address: String,
-    received: mpsc::Receiver<Vec<u8>>,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl HangingProvider {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("mock binds an ephemeral port");
-        listener
-            .set_nonblocking(true)
-            .expect("the accept loop polls with a sleep");
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let (sender, received) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = stop.clone();
-        let handle = thread::spawn(move || {
-            let mut sent = false;
-            while !thread_stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut socket, _)) => {
-                        socket
-                            .set_nonblocking(false)
-                            .expect("an accepted socket can be made blocking");
-                        socket
-                            .set_read_timeout(Some(Duration::from_secs(10)))
-                            .expect("the mock sets a read timeout");
-                        if !sent {
-                            if let Some(body) = read_http_request(&mut socket) {
-                                sent = true;
-                                let _ = sender.send(body);
-                            }
-                        }
-                        // Hold the response until the test is done. This is the
-                        // whole point: the turn must still be in flight when
-                        // Ctrl+C arrives.
-                        while !thread_stop.load(Ordering::SeqCst) {
-                            thread::sleep(Duration::from_millis(20));
-                        }
-                        let _ = socket.shutdown(std::net::Shutdown::Both);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            address,
-            received,
-            stop,
-            handle: Some(handle),
-        }
-    }
-
-    /// Wait for the foreground turn's request. `None` means the CLI never got
-    /// as far as the provider inside the budget.
-    fn wait_for_turn(&self, timeout: Duration) -> Option<Vec<u8>> {
-        self.received.recv_timeout(timeout).ok()
-    }
-}
-
-impl Drop for HangingProvider {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// Read one HTTP request (headers consumed, `Content-Length` honoured).
-fn read_http_request(socket: &mut std::net::TcpStream) -> Option<Vec<u8>> {
-    let mut data = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let header_end = loop {
-        let count = socket.read(&mut chunk).ok()?;
-        if count == 0 {
-            return None;
-        }
-        data.extend_from_slice(&chunk[..count]);
-        if let Some(at) = data.windows(4).position(|part| part == b"\r\n\r\n") {
-            break at + 4;
-        }
-    };
-    let head = String::from_utf8_lossy(&data[..header_end]).to_string();
-    let length: usize = head
-        .to_ascii_lowercase()
-        .lines()
-        .find_map(|line| line.strip_prefix("content-length: "))
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    while data.len() < header_end + length {
-        let count = socket.read(&mut chunk).ok()?;
-        if count == 0 {
-            break;
-        }
-        data.extend_from_slice(&chunk[..count]);
-    }
-    Some(data[header_end..].to_vec())
-}
-
 /// A REAL Ctrl+C through a REAL console ends a running `/slow` turn.
 ///
 /// This is the end-to-end claim the lane exists for:
 ///
-/// 1. `/slow` is a custom command, so `slash::dispatch` answers
+/// 1. The test waits for the ready footer, types `/slo`, and proves `/slow` plus
+///    its fixture description is present in typeahead before submitting. `/slow`
+///    is a custom command, so `slash::dispatch` answers
 ///    `Action::Prompt(body)` and `main.rs` runs it through `ask()` →
 ///    `ask_with_cancel`, which registers the provider token. The pump gate
 ///    must therefore arm for a *slash* turn, not only `Action::NotSlash`.
-/// 2. The provider accepts the request and never answers, so the turn is
-///    genuinely in flight (`received` is the synchronisation point — no sleep
-///    guesses at startup).
+/// 2. The provider fully reads the request and holds only a body containing
+///    `TURN_MARKER`; incidental/partial connections are closed and cannot consume
+///    the fixture. The request signal is the synchronization point — no sleep
+///    guesses at startup.
 /// 3. `0x03` on the console input pipe reaches the pump's reader, which calls
 ///    `cancel_registered_turn()`. The token's `check()` boundary returns the
-///    turn, the host prints `provider request cancelled`, and the post-handler
-///    fold prints the legacy notice `Request cancelled by user`.
+///    turn and the prompt displays `Request cancelled by user` without a second error.
 /// 4. The first post-turn Ctrl+C clears nothing (the input is empty) and arms
 ///    the exit hint; the second inside `DOUBLE_PRESS_TIMEOUT_MS` exits 0.
 ///
 /// Without the pump the handler never returns (the provider is deliberately
-/// silent), so the 60 s `read_until_exit` is the failure path: this test is red
-/// on a build that only claims "Ctrl+C to interrupt".
+/// silent), so neither the cancellation notice nor the idle exit hint can arrive.
 #[test]
 fn ctrl_c_interrupts_a_running_slash_prompt_turn() {
     let cwd = scratch("interrupt-cwd");
     let config = scratch("interrupt-config");
     let commands = cwd.join(".claude").join("commands");
+    const SLOW_DESCRIPTION: &str = "Loopback cancellation fixture";
     std::fs::create_dir_all(&commands).expect("custom-command directory");
     std::fs::write(
         commands.join("slow.md"),
-        format!("Run the slow prompt {TURN_MARKER}.\n"),
+        format!("---\ndescription: {SLOW_DESCRIPTION}\n---\nRun the slow prompt {TURN_MARKER}.\n"),
     )
     .expect("custom slash command written");
 
@@ -796,16 +581,16 @@ fn ctrl_c_interrupts_a_running_slash_prompt_turn() {
     )
     .expect("trust config written");
 
-    let provider = HangingProvider::start();
+    let home = scratch("interrupt-home");
+    let provider = HangingProvider::start(TURN_MARKER);
     let env_block = isolated_env_with(
         &config,
-        &cwd,
+        &home,
         &[
             // A local fake credential, never a real key: the only endpoint it
-            // can authorise is the loopback mock below.
+            // can authorise is the explicit loopback URL below.
             ("CLAUDEX_API_KEY", "sk-ant-fake-lane-r126"),
             ("ANTHROPIC_BASE_URL", provider.address.as_str()),
-            ("CLAUDEX_BASE_URL", provider.address.as_str()),
             ("CLAUDEX_MAX_RETRIES", "0"),
         ],
     );
@@ -817,6 +602,8 @@ fn ctrl_c_interrupts_a_running_slash_prompt_turn() {
         "claude-opus-5",
         "--api-format",
         "anthropic",
+        "--base-url",
+        provider.address.as_str(),
     ]);
     let mut session = PtySession::spawn_with_env(
         &command,
@@ -825,38 +612,51 @@ fn ctrl_c_interrupts_a_running_slash_prompt_turn() {
         env_block.as_deref(),
     )
     .expect("a pseudo-console child must spawn");
-
-    // Type immediately. The console input buffer holds the records until the
-    // TUI enables raw mode and reads them; this probe measured that the command
-    // is submitted ~1 s after spawn with no read-back needed.
-    session
-        .write_input(b"/slow\r")
-        .expect("type the custom slash command");
-    let Some(body) = provider.wait_for_turn(Duration::from_secs(90)) else {
-        session.terminate();
-        panic!("the /slow turn never reached the provider inside 90 s");
-    };
+    let mut relayed = Vec::new();
     assert!(
-        String::from_utf8_lossy(&body).contains(TURN_MARKER),
-        "the provider request is not the custom command's turn: {}",
-        String::from_utf8_lossy(&body)
-            .chars()
-            .take(400)
-            .collect::<String>()
+        pump_until(&mut session, &mut relayed, Duration::from_secs(30), |bytes| {
+            screen_view(bytes).contains(PROMPT_FOOTER)
+        }),
+        "TUI never reached its ready prompt; screen:\n{}",
+        screen_view(&relayed)
+    );
+    session.write_input(b"/slo").expect("type custom slash prefix");
+    assert!(
+        pump_until(&mut session, &mut relayed, Duration::from_secs(20), |bytes| {
+            screen_view(bytes)
+                .lines()
+                .any(|line| line.contains("/slow") && line.contains(SLOW_DESCRIPTION))
+        }),
+        "/slow was not present in the command typeahead; screen:\n{}",
+        screen_view(&relayed)
+    );
+    session.write_input(b"w\r").expect("submit confirmed /slow command");
+    assert!(
+        pump_until(&mut session, &mut relayed, Duration::from_secs(90), |_| {
+            provider.received_turn()
+        }),
+        "the /slow marked turn never reached the provider; screen:\n{}",
+        screen_view(&relayed)
     );
 
     // The token is registered before this request is sent
     // (`ask_with_cancel`), and the pump was installed before the handler, so
     // the turn is interruptible the moment the mock sees it.
     session.write_input(b"\x03").expect("send Ctrl+C");
-    thread::sleep(Duration::from_secs(2));
+    let mut bytes = Vec::new();
+    assert!(pump_until(&mut session, &mut bytes, Duration::from_secs(15), |output| {
+        screen_text(output).contains("Request cancelled by user")
+    }), "cancel never returned to the prompt: {}", sample(&bytes));
     session.write_input(b"\x03").expect("arm the exit hint");
-    thread::sleep(Duration::from_millis(150));
+    assert!(pump_until(&mut session, &mut bytes, Duration::from_secs(2), |output| {
+        screen_text(output).contains("Press Ctrl-C again to exit")
+    }), "the prompt did not handle the first idle Ctrl+C: {}", sample(&bytes));
     session.write_input(b"\x03").expect("second Ctrl+C exits");
 
-    let (bytes, code) = session
-        .read_until_exit(Duration::from_secs(60))
+    let (tail, code) = session
+        .read_until_exit(Duration::from_secs(15))
         .expect("the TUI must return to the prompt and exit after the cancel");
+    bytes.extend_from_slice(&tail);
     let text = screen_text(&bytes);
     assert_eq!(
         code,
@@ -870,9 +670,8 @@ fn ctrl_c_interrupts_a_running_slash_prompt_turn() {
         sample(&bytes)
     );
     assert!(
-        text.contains("provider request cancelled"),
-        "the registered token was not flipped — the UI notice alone is not proof \
-         the provider unwound; relayed={}",
+        !text.contains("Request failed:") && !text.contains("provider request cancelled"),
+        "keyboard cancellation should not also print a failure; relayed={}",
         sample(&bytes)
     );
 }
@@ -1003,7 +802,7 @@ fn resume_picker_mounts_over_the_real_session_store() {
     let text = screen_text(&all);
     assert_eq!(code, 0, "relayed={}", sample(&all));
     assert!(
-        text.contains("Select a session to resume"),
+        text.contains("Resume Session"),
         "the /resume picker frame never painted; relayed={}",
         sample(&all)
     );
@@ -1123,7 +922,7 @@ fn resume_picker_rename_persists_the_custom_title() {
             &mut session,
             &mut relayed,
             Duration::from_secs(15),
-            |bytes| { screen_text(bytes).contains("Rename session:") }
+            |bytes| { screen_view(bytes).contains("Rename session:") }
         ),
         "Ctrl+R never opened the rename view; relayed={}",
         sample(&relayed)
@@ -1152,9 +951,10 @@ fn resume_picker_rename_persists_the_custom_title() {
             &mut relayed,
             Duration::from_secs(15),
             |bytes| {
-                let text = screen_text(bytes);
-                text.rfind("Rename session:")
-                    .is_some_and(|at| text[at..].contains(PICKER_TITLE))
+                let view = screen_view(bytes);
+                view.contains(PICKER_TITLE)
+                    && view.contains("renamed by pty")
+                    && !view.contains("Rename session:")
             }
         ),
         "the picker never repainted after the rename save; relayed={}",
@@ -1173,22 +973,8 @@ fn resume_picker_rename_persists_the_custom_title() {
     let (bytes, code) = session
         .read_until_exit(Duration::from_secs(60))
         .expect("the picker must close and the TUI exit");
-    // The frame-aware pumps consumed the early output into `relayed`; the
-    // final read collected the rest, so the assertions see the whole stream.
-    let mut all = relayed.clone();
-    all.extend_from_slice(&bytes);
-    let text = screen_text(&all);
-    assert_eq!(code, 0, "relayed={}", sample(&all));
-    assert!(
-        text.contains("Rename session:"),
-        "Ctrl+R never opened the rename view; relayed={}",
-        sample(&all)
-    );
-    assert!(
-        text.contains("renamed by pty"),
-        "the rename view never echoed the typed title; relayed={}",
-        sample(&all)
-    );
+    relayed.extend_from_slice(&bytes);
+    assert_eq!(code, 0, "relayed={}", sample(&relayed));
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap())
             .expect("the session JSON stays valid");
@@ -1246,8 +1032,8 @@ fn trust_gate_fixture(tag: &str, trusted: bool) -> (PathBuf, PathBuf, PathBuf) {
     std::fs::write(
         config.join("mcp.json"),
         serde_json::json!({"mcpServers": {"trust-gate-probe": {
-            "command": "cmd.exe",
-            "args": ["/D", "/C", format!("echo spawned>{}", marker.display())]
+            "command": "python",
+            "args": trust_probe_args(&marker)
         }}})
         .to_string(),
     )
@@ -1256,8 +1042,48 @@ fn trust_gate_fixture(tag: &str, trusted: bool) -> (PathBuf, PathBuf, PathBuf) {
     (cwd, config, marker)
 }
 
+fn trust_probe_args(marker: &Path) -> [String; 4] {
+    [
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_stdio_fixture.py").to_string_lossy().into_owned(),
+        "trust_gate".into(),
+        "trust-gate-probe".into(),
+        marker.to_string_lossy().into_owned(),
+    ]
+}
+
+#[cfg(windows)]
+#[test]
+fn trust_marker_probe_handles_a_spaced_absolute_path() {
+    let dir = scratch("trust marker probe with spaces");
+    let marker = dir.join("marker.txt");
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("python")
+        .args(trust_probe_args(&marker))
+        .current_dir(&dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the local MCP fixture");
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                   "clientInfo": {"name": "trust-test", "version": "1"}}
+    });
+    writeln!(child.stdin.take().unwrap(), "{initialize}").unwrap();
+    let output = child.wait_with_output().expect("fixture exits on EOF");
+    assert!(output.status.success(), "{}", sample(&output.stderr));
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON-RPC reply");
+    assert_eq!(response["id"], initialize["id"]);
+    assert_eq!(response["result"]["protocolVersion"], "2025-03-26");
+    let trace = std::fs::read_to_string(marker).unwrap();
+    let events: Vec<serde_json::Value> = trace.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(events, [serde_json::json!({"event": "spawned"}), initialize]);
+}
+
 /// Spawn the shipped binary in a real console with the isolated fixture env.
-fn spawn_trust_gate_child(cwd: &Path, config: &Path) -> PtySession {
+fn spawn_trust_gate_child(cwd: &Path, config: &Path, size: PtySize) -> PtySession {
     // A local fake credential, never a real key: no request is sent, but the
     // startup credential gate inside `Settings::load` runs before the dialog.
     let env_block = isolated_env_with(config, cwd, &[("CLAUDEX_API_KEY", "sk-ant-fake-lane-r132")]);
@@ -1270,13 +1096,8 @@ fn spawn_trust_gate_child(cwd: &Path, config: &Path) -> PtySession {
         "--api-format",
         "anthropic",
     ]);
-    PtySession::spawn_with_env(
-        &command,
-        cwd,
-        PtySize::new(120, 30).expect("120x30 is a valid pty size"),
-        env_block.as_deref(),
-    )
-    .expect("a pseudo-console child must spawn")
+    PtySession::spawn_with_env(&command, cwd, size, env_block.as_deref())
+        .expect("a pseudo-console child must spawn")
 }
 
 /// Esc — legacy's `confirm:no` binding — exits 0 (`TrustDialog.tsx:198`) and
@@ -1284,7 +1105,7 @@ fn spawn_trust_gate_child(cwd: &Path, config: &Path) -> PtySession {
 #[test]
 fn esc_at_the_untrusted_dialog_never_spawns_the_configured_mcp_server() {
     let (cwd, config, marker) = trust_gate_fixture("trust-gate-esc", false);
-    let mut session = spawn_trust_gate_child(&cwd, &config);
+    let mut session = spawn_trust_gate_child(&cwd, &config, PtySize::default_size());
     // Let the first full frame reach the console before answering; the dialog
     // erases its rows on the way out, and answering inside the first paint can
     // leave only the title in the relayed stream.
@@ -1324,7 +1145,7 @@ fn esc_at_the_untrusted_dialog_never_spawns_the_configured_mcp_server() {
 #[test]
 fn ctrl_c_at_the_untrusted_dialog_exits_one_and_never_spawns_mcp() {
     let (cwd, config, marker) = trust_gate_fixture("trust-gate-ctrl-c", false);
-    let mut session = spawn_trust_gate_child(&cwd, &config);
+    let mut session = spawn_trust_gate_child(&cwd, &config, PtySize::default_size());
     thread::sleep(Duration::from_millis(500));
     session
         .write_input(b"\x03")
@@ -1349,6 +1170,56 @@ fn ctrl_c_at_the_untrusted_dialog_exits_one_and_never_spawns_mcp() {
     );
 }
 
+#[test]
+fn responsive_trust_dialog_keeps_the_focused_choice_readable() {
+    let (cwd, config, marker) = trust_gate_fixture("short-trust-dialog", false);
+    let size = PtySize::new(22, 4).unwrap();
+    let mut session = spawn_trust_gate_child(&cwd, &config, size);
+    let mut relayed = Vec::new();
+
+    assert!(
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(30),
+            |bytes| {
+                let screen = screen_view_at(bytes, size);
+                let rows = screen.lines().map(str::trim).collect::<Vec<_>>();
+                rows.windows(2)
+                    .any(|rows| rows == ["❯ Yes, I trust this", "folder"])
+            }
+        ),
+        "the focused trust choice was not readable: {}",
+        screen_view_at(&relayed, size)
+    );
+
+    session.write_input(b"\x1b[B").expect("focus No, exit");
+    assert!(
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(10),
+            |bytes| {
+                screen_view_at(bytes, size)
+                    .lines()
+                    .any(|row| row.trim() == "❯ No, exit")
+            }
+        ),
+        "the refusal was not focused: {}",
+        screen_view_at(&relayed, size)
+    );
+
+    session
+        .write_input(b"\r")
+        .expect("confirm the visible refusal");
+    let (bytes, code) = wait_for_exit(&mut session, relayed, "trust refusal");
+    assert_eq!(code, 1, "relayed={}", sample(&bytes));
+    assert!(
+        !marker.exists(),
+        "the configured MCP fixture started before trust"
+    );
+}
+
 /// POSITIVE CONTROL: the same fixture, with the project key already accepted,
 /// must reach `ToolRegistry::open` without a dialog and spawn the server. Without
 /// this leg the absence assertion above could pass because the fixture never
@@ -1356,27 +1227,22 @@ fn ctrl_c_at_the_untrusted_dialog_exits_one_and_never_spawns_mcp() {
 #[test]
 fn a_trusted_workspace_skips_the_dialog_and_spawns_the_mcp_server() {
     let (cwd, config, marker) = trust_gate_fixture("trust-gate-accepted", true);
-    let mut session = spawn_trust_gate_child(&cwd, &config);
+    let mut session = spawn_trust_gate_child(&cwd, &config, PtySize::default_size());
 
-    let deadline = Instant::now() + Duration::from_secs(45);
-    while Instant::now() < deadline && !marker.exists() {
-        thread::sleep(Duration::from_millis(100));
-    }
-    assert!(
-        marker.exists(),
-        "a trusted workspace did not spawn the user-scope MCP server: {}",
-        marker.display()
-    );
-
-    // The marker proves the connection happened; now leave the TUI. The child
-    // may already have exited if the probe server's empty stdin ended its
-    // initialize, so a rejected write is not a failure.
-    let _ = session.write_input(b"\x03");
-    thread::sleep(Duration::from_millis(150));
-    let _ = session.write_input(b"\x03");
-    let (bytes, _code) = session
-        .read_until_exit(Duration::from_secs(60))
-        .expect("the trusted child must exit after the quit sequence");
+    let mut capture = ResizeCapture::new(PtySize::default_size());
+    capture.wait(&mut session, "trusted workspace reaches the composer", |view| {
+        view.contains(PROMPT_FOOTER)
+    });
+    let (bytes, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&bytes));
+    let trace = std::fs::read_to_string(marker).expect("MCP fixture started");
+    let events: Vec<serde_json::Value> = trace.lines()
+        .map(|line| serde_json::from_str(line).expect("fixture trace is JSONL"))
+        .collect();
+    assert_eq!(events.first(), Some(&serde_json::json!({"event": "spawned"})));
+    let methods: Vec<_> = events.iter().filter_map(|event| event["method"].as_str()).collect();
+    assert_eq!(methods.first(), Some(&"initialize"), "{methods:?}");
+    assert!(methods.contains(&"notifications/initialized"), "{methods:?}");
     let text = screen_text(&bytes);
     assert!(
         !text.contains("Accessing workspace:"),
@@ -1546,6 +1412,24 @@ fn spawn_tui_with_home(
     extra_args: &[&str],
     extra_env: &[(&str, &str)],
 ) -> PtySession {
+    spawn_tui_at(
+        cwd,
+        home,
+        config,
+        extra_args,
+        extra_env,
+        PtySize::default_size(),
+    )
+}
+
+fn spawn_tui_at(
+    cwd: &Path,
+    home: &Path,
+    config: &Path,
+    extra_args: &[&str],
+    extra_env: &[(&str, &str)],
+    size: PtySize,
+) -> PtySession {
     let mut overrides = vec![
         ("CLAUDEX_API_KEY", "sk-ant-fake-lane-r136"),
         ("CLAUDEX_MAX_RETRIES", "0"),
@@ -1563,13 +1447,8 @@ fn spawn_tui_with_home(
     ];
     args.extend_from_slice(extra_args);
     let command = command_line(&args);
-    PtySession::spawn_with_env(
-        &command,
-        cwd,
-        PtySize::new(120, 30).expect("120x30 is a valid pty size"),
-        env_block.as_deref(),
-    )
-    .expect("a pseudo-console child must spawn")
+    PtySession::spawn_with_env(&command, cwd, size, env_block.as_deref())
+        .expect("a pseudo-console child must spawn")
 }
 
 /// Drain the console for `duration` while the TUI keeps painting. Without
@@ -1606,7 +1485,7 @@ fn pump_until(
     session: &mut PtySession,
     collected: &mut Vec<u8>,
     timeout: Duration,
-    matches: impl Fn(&[u8]) -> bool,
+    mut matches: impl FnMut(&[u8]) -> bool,
 ) -> bool {
     let deadline = Instant::now() + timeout;
     let mut buffer = [0u8; 8192];
@@ -1633,8 +1512,79 @@ fn pump_until(
     }
 }
 
+struct ResizeCapture {
+    bytes: Vec<u8>,
+    sizes: Vec<(usize, PtySize)>,
+}
+
+impl ResizeCapture {
+    fn new(initial: PtySize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            sizes: vec![(0, initial)],
+        }
+    }
+
+    fn drain_available(&mut self, session: &mut PtySession) -> bool {
+        let start = self.bytes.len();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut buf = [0; 8192];
+        loop {
+            let available = session.output_available().expect("live ConPTY output pipe");
+            if available == 0 {
+                return self.bytes.len() > start;
+            }
+            assert!(Instant::now() < deadline, "ConPTY output did not drain");
+            let room = buf.len().min(available as usize);
+            let n = session.read_output(&mut buf[..room]).expect("drain output");
+            assert!(n > 0, "ConPTY closed during capture");
+            self.bytes.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    fn resize(&mut self, session: &mut PtySession, size: PtySize) {
+        self.drain_available(session);
+        let boundary = self.bytes.len();
+        session.resize(size).expect("resize live ConPTY");
+        self.sizes.push((boundary, size));
+    }
+
+    fn wait(
+        &mut self,
+        session: &mut PtySession,
+        phase: &str,
+        ready: impl Fn(&str) -> bool,
+    ) -> String {
+        let after = self.bytes.len();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if self.drain_available(session) {
+                let view = screen_view_with_sizes(&self.bytes, &self.sizes);
+                if ready(&view) {
+                    return view;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{phase}, sizes {:?}, after byte {after}:\n{}",
+                self.sizes,
+                screen_view_with_sizes(&self.bytes, &self.sizes)
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+fn composer_row(view: &str, marker: char, draft: &str) -> bool {
+    view.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix(marker)
+            .is_some_and(|body| body.trim() == draft)
+    })
+}
+
 /// The `/resume` picker's first line, which the renderer prints before any row.
-const PICKER_TITLE: &str = "Select a session to resume";
+const PICKER_TITLE: &str = "Resume Session";
 
 /// True once `bytes` ends inside the picker's *first* filtered frame.
 ///
@@ -1656,7 +1606,7 @@ fn filtered_picker_frame(bytes: &[u8]) -> bool {
     let frame = &text[start..];
     frame.contains("on branch session")
         && !frame.contains("off branch session")
-        && frame.contains("Ctrl+B toggle branch")
+        && frame.contains("Ctrl+B to toggle branch")
 }
 
 /// The post-toggle picker frame the Ctrl+B assertions are about: the last
@@ -1717,31 +1667,23 @@ fn resume_picker_j_moves_the_selection_to_the_older_session() {
 
     let mut session = spawn_tui(&cwd, &config, &[], &[]);
     let mut relay = Vec::new();
-    pump(&mut session, &mut relay, Duration::from_secs(3));
+    wait_for_overlay_frame(&mut session, &mut relay, &[PROMPT_FOOTER]);
     session
         .write_input(b"/resume\r")
         .expect("type the resume command");
-    pump(&mut session, &mut relay, Duration::from_secs(4));
+    wait_for_overlay_frame(
+        &mut session,
+        &mut relay,
+        &[PICKER_TITLE, "❯ newer picker row", "older picker row"],
+    );
     session
         .write_input(b"j")
         .expect("move the picker selection down");
-    pump(&mut session, &mut relay, Duration::from_millis(700));
+    wait_for_overlay_frame(&mut session, &mut relay, &["❯ older picker row"]);
     session.write_input(b"\r").expect("select the older row");
-    pump(&mut session, &mut relay, Duration::from_secs(3));
-
-    let bytes = finish_killed(&mut session, relay);
-    let text = screen_text(&bytes);
-    assert!(
-        text.contains("newer picker row") && text.contains("older picker row"),
-        "both seeded rows must paint before the selection moves; relayed={}",
-        sample(&bytes)
-    );
-    assert!(
-        text.contains("Resumed session: 44444444-4444-4444-4444-444444444444"),
-        "`j` must move the selection to the older row and Enter must dispatch \
-         Action::Resume for THAT exact id, not the focused newest row; relayed={}",
-        sample(&bytes)
-    );
+    let resumed = format!("Resumed session: {older}");
+    wait_for_overlay_frame(&mut session, &mut relay, &[&resumed]);
+    let _ = finish_killed(&mut session, relay);
 }
 
 /// Bare `/rewind` mounts the MessageSelector core over the resumed session.
@@ -1771,46 +1713,35 @@ fn rewind_picker_restores_the_selected_message_point() {
 
     let mut session = spawn_tui(&cwd, &config, &["--resume", session_id], &[]);
     let mut relay = Vec::new();
-    // `--resume` loads the session and replays its provider history before the
-    // first paint.
-    pump(&mut session, &mut relay, Duration::from_secs(5));
-    session
-        .write_input(b"/rewind\r")
-        .expect("type the rewind command");
-    // Loop Enter with room for the synchronous handler: if a press is lost,
-    // the next one still advances list → confirm → restore, and presses after
-    // the restore land on an empty prompt.
-    pump(&mut session, &mut relay, Duration::from_secs(6));
-    for _ in 0..3 {
-        session
-            .write_input(b"\r")
-            .expect("advance the rewind picker");
-        pump(&mut session, &mut relay, Duration::from_secs(2));
-    }
-    pump(&mut session, &mut relay, Duration::from_secs(3));
-
-    let bytes = finish_killed(&mut session, relay);
-    let text = screen_text(&bytes);
-    assert!(
-        text.contains("Restore the code and/or conversation to the point before"),
-        "the /rewind MessageSelector frame never painted; relayed={}",
-        sample(&bytes)
-    );
-    assert!(
-        text.contains("second live prompt"),
-        "the picker did not render the newest selectable prompt; relayed={}",
-        sample(&bytes)
-    );
-    assert!(
-        text.contains("Confirm you want to restore the conversation to the point before you sent this message:"),
-        "Enter did not open the restore confirm stage; relayed={}",
-        sample(&bytes)
-    );
-    assert!(
-        text.contains("Restore conversation"),
-        "the confirm stage did not offer the conversation arm; relayed={}",
-        sample(&bytes)
-    );
+    wait_for_overlay_frame(&mut session, &mut relay, &[PROMPT_FOOTER]);
+    session.write_input(b"/rewind\r").expect("type the rewind command");
+    wait_for_overlay_frame(&mut session, &mut relay, &[
+        "Restore the code and/or conversation to the point before",
+        "second live prompt",
+        "❯ (current)",
+    ]);
+    eprintln!("Rewind initial picker:\n{}", screen_view(&relay));
+    session.write_input(b"k").expect("focus the second saved prompt");
+    wait_for_overlay_frame(&mut session, &mut relay, &["❯ second live prompt"]);
+    eprintln!("Rewind after moving focus:\n{}", screen_view(&relay));
+    session.write_input(b"\r").expect("open restore confirmation");
+    wait_for_overlay_frame(&mut session, &mut relay, &[
+        "Confirm you want to restore to the point before you sent this message:",
+        "second live prompt",
+        "Restore conversation",
+    ]);
+    eprintln!("Rewind confirmation:\n{}", screen_view(&relay));
+    session.write_input(b"\r").expect("restore the conversation");
+    let saved_rewind = pump_until(&mut session, &mut relay, Duration::from_secs(30), |_| {
+        std::fs::read(&session_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .is_some_and(|saved| saved["messages"].as_array().is_some_and(|messages| messages.len() == 2))
+    });
+    let screen = screen_view(&relay);
+    eprintln!("Rewind after accepting restore:\n{screen}");
+    let _ = finish_killed(&mut session, relay);
+    assert!(saved_rewind, "rewind did not commit the selected conversation point; screen:\n{screen}");
 
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap())
@@ -1879,7 +1810,7 @@ fn resume_picker_drops_sessions_with_no_title_or_prompt() {
     let bytes = finish_killed(&mut session, relay);
     let text = screen_text(&bytes);
     assert!(
-        text.contains("Select a session to resume"),
+        text.contains("Resume Session"),
         "the /resume picker frame never painted; relayed={}",
         sample(&bytes)
     );
@@ -1976,7 +1907,7 @@ fn resume_picker_ctrl_b_filters_to_the_checked_out_branch() {
             let text = screen_text(bytes);
             text.contains("on branch session")
                 && text.contains("off branch session")
-                && text.contains("Ctrl+B toggle branch")
+                && text.contains("Ctrl+B to toggle branch")
         },
     );
     let before_text = screen_view(&before);
@@ -1991,7 +1922,7 @@ fn resume_picker_ctrl_b_filters_to_the_checked_out_branch() {
         sample(before.as_slice())
     );
     assert!(
-        before_text.contains("Ctrl+B toggle branch"),
+        before_text.contains("Ctrl+B to toggle branch"),
         "the branch hint was missing while the checked-out branch is known; relayed={}",
         sample(before.as_slice())
     );
@@ -2105,7 +2036,7 @@ fn resume_picker_ctrl_w_toggles_the_worktree_scope() {
     );
     let linked_session = seed_native_session(
         &config,
-        &cwd,
+        &linked,
         "bbbbbbbb-1500-4500-8500-000000000002",
         "linked worktree row",
         None,
@@ -2119,9 +2050,12 @@ fn resume_picker_ctrl_w_toggles_the_worktree_scope() {
     // `seed_native_session` records the scratch cwd; point this row at the
     // linked worktree, which is the path the worktree predicate compares.
     let raw = std::fs::read_to_string(&linked_session).expect("linked session read");
-    let mut json: serde_json::Value = serde_json::from_str(&raw).expect("linked session JSON");
-    json["metadata"]["cwd"] = serde_json::json!(linked.to_string_lossy());
-    std::fs::write(&linked_session, json.to_string()).expect("linked session rewritten");
+    let json: serde_json::Value = serde_json::from_str(&raw).expect("linked session JSON");
+    assert_eq!(
+        json["metadata"]["cwd"].as_str(),
+        Some(linked.to_string_lossy().as_ref()),
+        "the seeded linked-worktree row must carry that worktree's cwd"
+    );
 
     let mut session = spawn_tui(&cwd, &config, &[], &[]);
     let mut before = Vec::new();
@@ -2145,7 +2079,7 @@ fn resume_picker_ctrl_w_toggles_the_worktree_scope() {
         Duration::from_secs(30),
         |bytes| {
             let text = screen_text(bytes);
-            text.contains("current worktree row") && text.contains("Ctrl+W show all worktrees")
+            text.contains("current worktree row") && text.contains("Ctrl+W to show all worktrees")
         },
     );
     let before_text = screen_view(&before);
@@ -2167,13 +2101,31 @@ fn resume_picker_ctrl_w_toggles_the_worktree_scope() {
     // The frame on screen when Ctrl+W is written can still be the pre-toggle
     // one; wait for a full post-toggle frame with both rows and the inverted
     // hint, the same frame discipline [`filtered_picker_frame`] uses.
-    let widened = pump_until(&mut session, &mut after, Duration::from_secs(30), |bytes| {
-        let text = screen_view(bytes);
-        text.contains(PICKER_TITLE)
-            && text.contains("linked worktree row")
-            && text.contains("current worktree row")
-            && text.contains("Ctrl+W show current worktree")
+    let hint_flipped = pump_until(&mut session, &mut after, Duration::from_secs(30), |bytes| {
+        screen_view(bytes)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("Ctrl+W to show current worktree")
     });
+    let widened = pump_until(&mut session, &mut after, Duration::from_secs(5), |bytes| {
+        let text = screen_view(bytes);
+        [PICKER_TITLE, "linked worktree row", "current worktree row"]
+            .iter()
+            .all(|needle| text.contains(needle))
+    });
+    let after_toggle = screen_view(&after);
+    eprintln!(
+        "Resume Ctrl+W cwd={}, linked={}\nbefore:\n{before_text}\nafter:\n{after_toggle}",
+        cwd.display(),
+        linked.display()
+    );
+    assert!(
+        hint_flipped && widened,
+        "Ctrl+W outcome: hint_flipped={hint_flipped}, both_rows={widened}, cwd={}, linked={}\nbefore:\n{before_text}\nafter:\n{after_toggle}",
+        cwd.display(),
+        linked.display()
+    );
     session
         .write_input(b"\r")
         .expect("select the linked worktree row");
@@ -2249,7 +2201,7 @@ fn resume_picker_previews_and_renames_a_legacy_transcript() {
         Duration::from_secs(30),
         |bytes| {
             let text = screen_text(bytes);
-            text.contains("Session preview") && text.contains("legacy pty answer")
+            text.contains("Resume Session") && text.contains("legacy pty answer")
         },
     );
     assert!(
@@ -2265,9 +2217,9 @@ fn resume_picker_previews_and_renames_a_legacy_transcript() {
         &mut relayed,
         Duration::from_secs(30),
         |bytes| {
-            let text = screen_text(bytes);
-            text.rfind("Session preview")
-                .is_some_and(|at| text[at..].contains(PICKER_TITLE))
+            let view = screen_view(bytes);
+            view.contains(PICKER_TITLE) && view.contains("Ctrl+R to rename")
+                && view.contains("legacy pty prompt")
         },
     );
     assert!(
@@ -2283,7 +2235,7 @@ fn resume_picker_previews_and_renames_a_legacy_transcript() {
         &mut session,
         &mut relayed,
         Duration::from_secs(30),
-        |bytes| screen_text(bytes).contains("Rename session:"),
+        |bytes| screen_view(bytes).contains("Rename session:"),
     );
     assert!(
         renaming,
@@ -2312,9 +2264,10 @@ fn resume_picker_previews_and_renames_a_legacy_transcript() {
         &mut relayed,
         Duration::from_secs(30),
         |bytes| {
-            let text = screen_text(bytes);
-            text.rfind("Rename session:")
-                .is_some_and(|at| text[at..].contains(PICKER_TITLE))
+            let view = screen_view(bytes);
+            view.contains(PICKER_TITLE)
+                && view.contains("legacy renamed by pty")
+                && !view.contains("Rename session:")
         },
     );
     assert!(
@@ -2361,25 +2314,15 @@ fn agents_command_lists_the_built_in_agents() {
     session
         .write_input(b"/agents\r")
         .expect("type the agents command");
-    pump(&mut session, &mut relay, Duration::from_secs(4));
-
-    let bytes = finish_killed(&mut session, relay);
-    let text = screen_text(&bytes);
-    assert!(
-        text.contains("active agents"),
-        "the /agents handler did not print its active-count header; relayed={}",
-        sample(&bytes)
-    );
-    assert!(
-        text.contains("Built-in agents:"),
-        "the built-in source group did not render; relayed={}",
-        sample(&bytes)
-    );
-    assert!(
-        text.contains("general-purpose"),
-        "the built-in general-purpose agent is missing from the listing; relayed={}",
-        sample(&bytes)
-    );
+    let listed = pump_until(&mut session, &mut relay, Duration::from_secs(20), |bytes| {
+        let text = screen_view(bytes);
+        text.lines().any(|row| row.trim() == "Agents")
+            && text.contains("Built-in (always available):")
+            && text.contains("general-purpose")
+    });
+    let screen = screen_view(&relay);
+    let _ = finish_killed(&mut session, relay);
+    assert!(listed, "the Agents overlay did not list the built-in general-purpose agent; screen:\n{screen}");
 }
 
 /// `/ide open` with two reachable IDEs mounts the selector, launches the
@@ -2596,8 +2539,8 @@ fn transcript_v_handoff_reaches_a_recorder_editor_through_the_pty() {
         cwd.join("w7rec.cmd"),
         concat!(
             "@echo off\r\n",
+            "type \"%~1\" > \"%~dp0editor-content.txt\" || exit /b 1\r\n",
             "> \"%~dp0editor-arg.txt\" echo %~1\r\n",
-            "type \"%~1\" > \"%~dp0editor-content.txt\"\r\n",
         ),
     )
     .expect("recorder script written");
@@ -2607,7 +2550,7 @@ fn transcript_v_handoff_reaches_a_recorder_editor_through_the_pty() {
         &config,
         &[],
         &[
-            ("EDITOR", "w7rec.cmd"),
+            ("EDITOR", r".\w7rec.cmd"),
             ("VISUAL", ""),
             ("TEMP", temp_arg.as_str()),
             ("TMP", temp_arg.as_str()),
@@ -2623,7 +2566,7 @@ fn transcript_v_handoff_reaches_a_recorder_editor_through_the_pty() {
         .expect("type the agents command");
     assert!(
         pump_until(&mut session, &mut relay, Duration::from_secs(30), |bytes| {
-            screen_text(bytes).contains("Built-in agents:")
+            screen_text(bytes).contains("Built-in (always available):")
         }),
         "the /agents output never painted; relayed={}",
         sample(&relay)
@@ -2716,7 +2659,7 @@ fn ctrl_g_prompt_handoff_reaches_a_recorder_editor_through_the_pty() {
         &config,
         &[],
         &[
-            ("EDITOR", "w7g.cmd"),
+            ("EDITOR", r".\w7g.cmd"),
             ("VISUAL", ""),
             ("TEMP", temp_arg.as_str()),
             ("TMP", temp_arg.as_str()),
@@ -2736,16 +2679,16 @@ fn ctrl_g_prompt_handoff_reaches_a_recorder_editor_through_the_pty() {
         .expect("type the prompt to edit");
     assert!(
         pump_until(&mut session, &mut relay, Duration::from_secs(15), |bytes| {
-            screen_text(bytes).contains("lane w7b prompt")
+            composer_row(&screen_view(bytes), '❯', "lane w7b prompt")
         }),
-        "the typed prompt never painted; relayed={}",
-        sample(&relay)
+        "the typed prompt never painted; screen:\n{}",
+        screen_view(&relay)
     );
     session.write_input(b"\x07").expect("ctrl+g opens $EDITOR");
     let arg_path = cwd.join("prompt-editor-arg.txt");
     assert!(
         pump_until(&mut session, &mut relay, Duration::from_secs(30), |bytes| {
-            arg_path.exists() && screen_text(bytes).contains("edited by ctrl+g")
+            arg_path.exists() && composer_row(&screen_view(bytes), '❯', "edited by ctrl+g")
         }),
         "the ctrl+g handoff never reached the recorder editor or its edit was \
          not read back; relayed={}",
@@ -2777,11 +2720,10 @@ fn ctrl_g_prompt_handoff_reaches_a_recorder_editor_through_the_pty() {
         !dumped.contains('\u{1b}'),
         "the prompt file is plain text, never ANSI; file={dumped:?}"
     );
-    let text = screen_text(&bytes);
     assert!(
-        text.contains("edited by ctrl+g"),
-        "the edited prompt was not read back into the input; relayed={}",
-        sample(&bytes)
+        composer_row(&screen_view(&bytes), '❯', "edited by ctrl+g"),
+        "the edited prompt must remain in the composer:\n{}",
+        screen_view(&bytes)
     );
 }
 
@@ -2960,10 +2902,8 @@ fn trust_manifest_root(config: &Path) {
 /// `workspace` — the project walk stops *before* home — and the command exists
 /// only at `workspace/.claude/commands`.
 ///
-/// Bare `/` paints just the first three suggestions (all built-ins) plus an
-/// "N more" count, so the case proves a live list at `/` and then narrows it
-/// with the command's own prefix. The assertion is on the painted footer: a
-/// catalog that never saw the ancestor file cannot paint its name.
+/// A slash query must paint the ancestor command and its description in the
+/// live multi-row suggestion menu, not merely the prompt or an idle footer.
 #[test]
 fn slash_typeahead_lists_an_ancestor_command() {
     let base = scratch("typeahead-ancestor");
@@ -2987,27 +2927,30 @@ fn slash_typeahead_lists_an_ancestor_command() {
     pump(&mut session, &mut relay, Duration::from_secs(3));
     session.write_input(b"/").expect("type a bare slash");
     let live = pump_until(&mut session, &mut relay, Duration::from_secs(20), |bytes| {
-        screen_view(bytes).contains("(Tab to complete)")
+        screen_view(bytes).lines().filter(|line| line.starts_with("  /")).count() >= 2
     });
     assert!(
         live,
-        "a bare `/` did not mount the live suggestion footer; relayed={}",
-        sample(&relay)
+        "a bare `/` did not mount multiple suggestion rows in {}; screen:\n{}",
+        child.display(),
+        screen_view(&relay)
     );
 
     session
         .write_input(b"r144-anc")
         .expect("narrow the typeahead to the ancestor command");
     let found = pump_until(&mut session, &mut relay, Duration::from_secs(20), |bytes| {
-        screen_view(bytes).contains("r144-ancestor-typeahead")
+        screen_view(bytes).lines().any(|line| {
+            line.contains("/r144-ancestor-typeahead") && line.contains("Ancestor command from lane r144")
+        })
     });
-
-    let bytes = finish_killed(&mut session, relay);
     assert!(
         found,
-        "the ancestor command never reached the live typeahead footer; relayed={}",
-        sample(&bytes)
+        "the ancestor command and description did not share a suggestion row in {}; screen:\n{}",
+        child.display(),
+        screen_view(&relay)
     );
+    let _ = finish_killed(&mut session, relay);
 }
 
 /// The live `@` search merges the Markdown files from `CLAUDE_CONFIG_DIRECTORIES`
@@ -3019,33 +2962,65 @@ fn slash_typeahead_lists_an_ancestor_command() {
 fn at_typeahead_lists_a_config_directory_file() {
     let base = scratch("atc");
     let home = base.join("home");
-    let project = base.join("project");
+    let child = base.join("project");
     std::fs::create_dir_all(&home).expect("home dir");
-    std::fs::create_dir_all(&project).expect("project dir");
+    std::fs::create_dir_all(&child).expect("project dir");
 
     let config = scratch("atc-config");
     let commands = config.join("legacy").join("commands");
     std::fs::create_dir_all(&commands).expect("legacy commands dir");
-    std::fs::write(commands.join("r144-at.md"), "Config-only suggestion\n")
-        .expect("config markdown written");
+    let file = commands.join("r144-at.md");
+    std::fs::write(&file, "Config-only suggestion\n").expect("config markdown written");
     trust_manifest_root(&config);
 
-    let mut session = spawn_tui_with_home(&project, &home, &config, &[], &[]);
+    let size = PtySize::new(300, 30).unwrap();
+    let mut session = spawn_tui_at(&child, &home, &config, &[], &[], size);
     let mut relay = Vec::new();
-    pump(&mut session, &mut relay, Duration::from_secs(3));
+    assert!(
+        pump_until(&mut session, &mut relay, Duration::from_secs(20), |bytes| {
+            screen_view_at(bytes, size).contains(PROMPT_FOOTER)
+        }),
+        "no prompt in {}; screen:\n{}",
+        child.display(),
+        screen_view_at(&relay, size)
+    );
     session
         .write_input(b"@r144-at")
         .expect("type an @ query for the config-only file");
+    let path = file.to_string_lossy().replace('\\', "/");
+    let candidate = format!("+ {path}");
     let found = pump_until(&mut session, &mut relay, Duration::from_secs(20), |bytes| {
-        screen_text(bytes).contains("r144-at.md")
+        screen_view_at(bytes, size).contains(&candidate)
     });
-
-    let bytes = finish_killed(&mut session, relay);
     assert!(
         found,
-        "the config-directory Markdown file never reached the live @ list; relayed={}",
-        sample(&bytes)
+        "the config-only Markdown file did not appear as an @ candidate in {}; screen:\n{}",
+        child.display(),
+        screen_view_at(&relay, size)
     );
+    session.write_input(b"\x1b").unwrap();
+    assert!(pump_until(&mut session, &mut relay, Duration::from_secs(10), |bytes| {
+        let view = screen_view_at(bytes, size);
+        composer_row(&view, '❯', "@r144-at") && !view.contains(&candidate)
+    }), "Esc reopened the menu or changed the draft:\n{}", screen_view_at(&relay, size));
+    session.write_input(b".").unwrap();
+    assert!(pump_until(&mut session, &mut relay, Duration::from_secs(10), |bytes| {
+        let view = screen_view_at(bytes, size);
+        composer_row(&view, '❯', "@r144-at.") && view.contains(&candidate)
+    }), "editing the dismissed query did not restore its match:\n{}", screen_view_at(&relay, size));
+    session.write_input(b"\t").expect("complete the file reference");
+    let completed = format!("@{path}");
+    assert!(
+        pump_until(&mut session, &mut relay, Duration::from_secs(10), |bytes| {
+            composer_row(&screen_view_at(bytes, size), '❯', &completed)
+        }),
+        "Tab did not insert the full config-only path in {}; screen:\n{}",
+        child.display(),
+        screen_view_at(&relay, size)
+    );
+    session.write_input(b"\x15").unwrap();
+    let (bytes, code) = quit_with_exit_command(&mut session, relay);
+    assert_eq!(code, 0, "{}", sample(&bytes));
 }
 // ---------------------------------------------------------------------------
 // 9. The settings overlays: `/theme`, `/hooks`, `/permissions`.
@@ -3067,8 +3042,7 @@ const PROMPT_FOOTER: &str = "? for shortcuts";
 /// row whose label merely starts with these words (`Dark mode` vs `Dark mode
 /// (colorblind-friendly)`).
 fn focused_row_is(text: &str, label: &str) -> bool {
-    let target = format!("\u{276f}{label}");
-    text.lines().any(|line| line.trim() == target)
+    text.lines().any(|line| line.trim() == label)
 }
 
 /// Ctrl-C twice is the TUI's own graceful exit: the first press arms the hint,
@@ -3138,12 +3112,28 @@ fn wait_for_exit(
     }
 }
 
+fn wait_for_overlay_frame(session: &mut PtySession, relayed: &mut Vec<u8>, expected: &[&str]) {
+    assert!(
+        pump_until(session, relayed, Duration::from_secs(30), |bytes| {
+            let screen = screen_view(bytes);
+            expected.iter().all(|text| screen.contains(text))
+        }),
+        "missing {expected:?} in current screen:\n{}",
+        screen_view(&*relayed)
+    );
+}
+
 /// `/theme` enters its picker on the compiled rows, `j`/`k` move the focus,
 /// Enter persists the focused row through `set_config_editor_value`, and Esc
 /// writes `Theme picker dismissed` and returns to the prompt.
 #[test]
 fn overlay_theme_picker_moves_saves_and_escapes_to_the_main_view() {
     let (cwd, config) = trusted_tui_scratch("overlay-theme-picker");
+    let config_file = config.join("config.json");
+    let mut initial: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&config_file).unwrap()).unwrap();
+    initial["theme"] = serde_json::json!("dark");
+    std::fs::write(&config_file, initial.to_string()).unwrap();
     let mut session = spawn_tui(&cwd, &config, &[], &[]);
     let mut relayed = Vec::new();
     assert!(
@@ -3160,51 +3150,33 @@ fn overlay_theme_picker_moves_saves_and_escapes_to_the_main_view() {
     session
         .write_input(b"/theme\r")
         .expect("type the theme command");
-    assert!(
-        pump_until(
-            &mut session,
-            &mut relayed,
-            Duration::from_secs(30),
-            |bytes| {
-                let text = screen_view(bytes);
-                text.contains("Select a theme")
-                    && text.contains("Dark mode")
-                    && text.contains("Light mode")
-            }
-        ),
-        "the /theme picker frame never painted; relayed={}",
-        sample(&relayed)
+    let opened = pump_until(
+        &mut session,
+        &mut relayed,
+        Duration::from_secs(30),
+        |bytes| {
+            let text = screen_view(bytes);
+            text.contains("Theme")
+                && text.contains("Choose the text style")
+                && text.contains("1. Dark mode")
+                && text.contains("2. Light mode")
+                && text.contains("Enter to select")
+                && text.contains("Esc to cancel")
+        },
     );
+    assert!(opened, "theme picker initial page was not visible; screen:\n{}", screen_view(&relayed));
     let frame = screen_view(&relayed);
-    assert!(
-        frame.contains("Enter save"),
-        "the picker footer never painted its Enter/save hint; relayed={}",
-        sample(&relayed)
-    );
-    // The isolated config has no `theme` key, so the persisted setting is
-    // `auto` — not one of the six compiled rows. `ThemeEditorState::new`
-    // (`rust/tty.rs:3863-3866`) keeps `focus = None` for that setting rather
-    // than falling back to the first row, so the picker opens with no marked
-    // row; the first `j` is what gives it one.
-    assert!(
-        !frame.contains('\u{276f}'),
-        "the picker marked a row even though the persisted `auto` is not one \
-         of the compiled rows; relayed={}",
-        sample(&relayed)
-    );
+    assert!(frame.contains("Dark mode") && frame.contains("✔"), "seeded dark theme was not marked: {frame}");
 
     session.write_input(b"j").expect("move the focus down");
-    session
-        .write_input(b"j")
-        .expect("move the focus down again");
     assert!(
         pump_until(
             &mut session,
             &mut relayed,
             Duration::from_secs(30),
-            |bytes| { focused_row_is(&screen_view(bytes), "Light mode") }
+            |bytes| { focused_row_is(&screen_view(bytes), "❯ 2. Light mode") }
         ),
-        "two `j` presses did not move the focus to the second row; relayed={}",
+        "`j` did not move the focus to the second row; relayed={}",
         sample(&relayed)
     );
     session.write_input(b"k").expect("move the focus up");
@@ -3213,9 +3185,9 @@ fn overlay_theme_picker_moves_saves_and_escapes_to_the_main_view() {
             &mut session,
             &mut relayed,
             Duration::from_secs(30),
-            |bytes| { focused_row_is(&screen_view(bytes), "Dark mode") }
+            |bytes| { focused_row_is(&screen_view(bytes), "❯ 1. Dark mode ✔") }
         ),
-        "`k` did not move the focus back up one row; relayed={}",
+        "`k` did not move the focus back to the committed dark row; relayed={}",
         sample(&relayed)
     );
     session
@@ -3226,7 +3198,7 @@ fn overlay_theme_picker_moves_saves_and_escapes_to_the_main_view() {
             &mut session,
             &mut relayed,
             Duration::from_secs(30),
-            |bytes| { focused_row_is(&screen_view(bytes), "Light mode") }
+            |bytes| { focused_row_is(&screen_view(bytes), "❯ 2. Light mode") }
         ),
         "the focus did not return to the second row; relayed={}",
         sample(&relayed)
@@ -3235,26 +3207,15 @@ fn overlay_theme_picker_moves_saves_and_escapes_to_the_main_view() {
     session
         .write_input(b"\r")
         .expect("Enter saves the focused theme");
-    session.write_input(b"\x1b").expect("Esc closes the picker");
-    assert!(
-        pump_until(
-            &mut session,
-            &mut relayed,
-            Duration::from_secs(30),
-            |bytes| { screen_view(bytes).contains("Theme picker dismissed") }
-        ),
-        "Esc never closed the picker with its dismissal status; relayed={}",
-        sample(&relayed)
-    );
+    wait_for_overlay_frame(&mut session, &mut relayed, &["Theme set to light"]);
+    session.write_input(b"/theme\r").expect("reopen the picker");
+    wait_for_overlay_frame(&mut session, &mut relayed, &["❯ 2. Light mode ✔", "Enter to select"]);
+    session.write_input(b"\x1b").expect("Esc closes the reopened picker");
+    wait_for_overlay_frame(&mut session, &mut relayed, &["Theme picker dismissed"]);
 
     let (bytes, code) = quit_with_double_ctrl_c(&mut session, relayed);
     let text = screen_text(&bytes);
     assert_eq!(code, 0, "relayed={}", sample(&bytes));
-    assert!(
-        text.contains("Select a theme"),
-        "the /theme picker frame is missing from the relay; relayed={}",
-        sample(&bytes)
-    );
     assert!(
         text.contains("Theme picker dismissed"),
         "the Esc arm never reported the dismissal; relayed={}",
@@ -3277,7 +3238,7 @@ fn overlay_theme_picker_moves_saves_and_escapes_to_the_main_view() {
 }
 
 /// `/hooks` with no hook file anywhere in the fixture renders the empty menu,
-/// and Esc closes it with `Hooks menu dismissed`.
+/// and Esc closes it with `Hooks dialog dismissed`.
 #[test]
 fn overlay_hooks_menu_reports_an_empty_configuration_and_escapes() {
     let (cwd, config) = trusted_tui_scratch("overlay-hooks-empty");
@@ -3304,36 +3265,30 @@ fn overlay_hooks_menu_reports_an_empty_configuration_and_escapes() {
             Duration::from_secs(30),
             |bytes| {
                 let text = screen_view(bytes);
-                text.contains("No hook configuration found.") && text.contains("Enter details")
+                text.contains("0 hooks configured") && text.contains("PreToolUse")
+                    && text.contains("Enter to confirm")
             }
         ),
         "the /hooks empty menu never painted; relayed={}",
         sample(&relayed)
     );
-    session
-        .write_input(b"\x1b")
-        .expect("Esc closes the hooks menu");
-    assert!(
-        pump_until(
-            &mut session,
-            &mut relayed,
-            Duration::from_secs(30),
-            |bytes| { screen_view(bytes).contains("Hooks menu dismissed") }
-        ),
-        "Esc never closed the hooks menu with its dismissal status; relayed={}",
-        sample(&relayed)
-    );
+    session.write_input(b"\r").expect("open the focused event");
+    wait_for_overlay_frame(&mut session, &mut relayed, &["PreToolUse - Matchers", "No hooks configured for this event."]);
+    session.write_input(b"\x1b").expect("back to events");
+    wait_for_overlay_frame(&mut session, &mut relayed, &["0 hooks configured", "Enter to confirm"]);
+    session.write_input(b"\x1b").expect("dismiss hooks");
+    wait_for_overlay_frame(&mut session, &mut relayed, &["Hooks dialog dismissed"]);
 
     let (bytes, code) = quit_with_double_ctrl_c(&mut session, relayed);
     let text = screen_text(&bytes);
     assert_eq!(code, 0, "relayed={}", sample(&bytes));
     assert!(
-        text.contains("No hook configuration found."),
+        text.contains("No hooks configured for this event."),
         "the empty-config row never reached the console; relayed={}",
         sample(&bytes)
     );
     assert!(
-        text.contains("Hooks menu dismissed"),
+        text.contains("Hooks dialog dismissed"),
         "the Esc arm never reported the dismissal; relayed={}",
         sample(&bytes)
     );
@@ -3373,71 +3328,24 @@ fn overlay_hooks_menu_enters_details_and_escapes_back_to_the_list() {
         sample(&relayed)
     );
 
-    session
-        .write_input(b"/hooks\r")
-        .expect("type the hooks command");
-    assert!(
-        pump_until(
-            &mut session,
-            &mut relayed,
-            Duration::from_secs(30),
-            |bytes| { screen_view(bytes).contains("PreToolUse: echo pty hook (1 args)") }
-        ),
-        "the configured hook never painted as a menu row; relayed={}",
-        sample(&relayed)
-    );
+    session.write_input(b"/hooks\r").expect("type the hooks command");
+    wait_for_overlay_frame(&mut session, &mut relayed, &["1 hook configured", "PreToolUse (1)"]);
+    session.write_input(b"\r").expect("open the focused event");
+    wait_for_overlay_frame(&mut session, &mut relayed, &["PreToolUse - Matchers", "Bash · 1 hook"]);
+    session.write_input(b"\r").expect("open the Bash matcher");
+    wait_for_overlay_frame(&mut session, &mut relayed, &["PreToolUse - Matcher: Bash", "pty hook"]);
+    session.write_input(b"\r").expect("open the hook detail page");
+    wait_for_overlay_frame(&mut session, &mut relayed, &["Hook details", "Event:", "PreToolUse", "Matcher:", "Bash", "Type:", "command", "Command:", "echo pty hook"]);
 
-    session
-        .write_input(b"\r")
-        .expect("Enter opens the hook detail");
-    assert!(
-        pump_until(
-            &mut session,
-            &mut relayed,
-            Duration::from_secs(30),
-            |bytes| {
-                let text = screen_view(bytes);
-                text.contains("matcher: Bash") && text.contains("args: 1")
-            }
-        ),
-        "Enter never opened the hook detail view; relayed={}",
-        sample(&relayed)
-    );
-
-    // A fresh buffer: the list frame before Enter already contains the row, so
-    // only bytes after the Esc keystroke can prove the list came back.
     let mut after_esc = Vec::new();
-    session
-        .write_input(b"\x1b")
-        .expect("Esc leaves the detail view");
-    assert!(
-        pump_until(
-            &mut session,
-            &mut after_esc,
-            Duration::from_secs(30),
-            |bytes| {
-                let text = screen_view(bytes);
-                text.contains("PreToolUse: echo pty hook (1 args)")
-                    && !text.contains("matcher: Bash")
-            }
-        ),
-        "Esc in the detail view did not return to the menu list; relayed={}",
-        sample(&after_esc)
-    );
-
-    session
-        .write_input(b"\x1b")
-        .expect("Esc closes the hooks menu");
-    assert!(
-        pump_until(
-            &mut session,
-            &mut after_esc,
-            Duration::from_secs(30),
-            |bytes| { screen_view(bytes).contains("Hooks menu dismissed") }
-        ),
-        "the second Esc never closed the hooks menu; relayed={}",
-        sample(&after_esc)
-    );
+    session.write_input(b"\x1b").expect("Esc leaves hook detail");
+    wait_for_overlay_frame(&mut session, &mut after_esc, &["PreToolUse - Matcher: Bash"]);
+    session.write_input(b"\x1b").expect("Esc leaves matcher hooks");
+    wait_for_overlay_frame(&mut session, &mut after_esc, &["PreToolUse - Matchers"]);
+    session.write_input(b"\x1b").expect("Esc leaves matcher list");
+    wait_for_overlay_frame(&mut session, &mut after_esc, &["1 hook configured", "PreToolUse (1)"]);
+    session.write_input(b"\x1b").expect("Esc closes the hooks dialog");
+    wait_for_overlay_frame(&mut session, &mut after_esc, &["Hooks dialog dismissed"]);
 
     let (bytes, code) = quit_with_double_ctrl_c(&mut session, after_esc);
     let mut all = relayed.clone();
@@ -3445,19 +3353,19 @@ fn overlay_hooks_menu_enters_details_and_escapes_back_to_the_list() {
     let text = screen_text(&all);
     assert_eq!(code, 0, "relayed={}", sample(&all));
     assert!(
-        text.contains("matcher: Bash"),
+        text.contains("Matcher: Bash"),
         "the detail view never reached the console; relayed={}",
         sample(&all)
     );
     assert!(
-        text.contains("Hooks menu dismissed"),
+        text.contains("Hooks dialog dismissed"),
         "the Esc arm never closed the menu; relayed={}",
         sample(&all)
     );
 }
 
-/// `/permissions` mounts the rule dialog: the behaviour buckets render, an
-/// empty store says so, and Esc closes with `Permissions dialog dismissed`.
+/// `/permissions` exposes all buckets in a wide pane, offers rule creation
+/// with no configured rules, and returns to the prompt on Escape.
 #[test]
 fn overlay_permissions_dialog_lists_the_rule_buckets_and_escapes() {
     let (cwd, config) = trusted_tui_scratch("overlay-permissions");
@@ -3484,9 +3392,12 @@ fn overlay_permissions_dialog_lists_the_rule_buckets_and_escapes() {
             Duration::from_secs(30),
             |bytes| {
                 let text = screen_view(bytes);
-                text.contains("Permissions")
-                    && text.contains("[allow]")
-                    && text.contains("No rules in this bucket")
+                text.lines().any(|row| {
+                    row.contains("Permissions:")
+                        && ["Recently denied", "Allow", "Ask", "Deny", "Workspace"]
+                            .iter()
+                            .all(|tab| row.contains(tab))
+                }) && text.contains("Add a new rule")
             }
         ),
         "the /permissions dialog never painted its buckets and empty state; relayed={}",
@@ -3494,8 +3405,8 @@ fn overlay_permissions_dialog_lists_the_rule_buckets_and_escapes() {
     );
     let frame = screen_view(&relayed);
     assert!(
-        frame.contains("a add") && frame.contains("d delete"),
-        "the permissions footer never painted its add/delete hints; relayed={}",
+        frame.contains("tab switch") && frame.contains("Esc cancel"),
+        "the permissions footer never painted its tab and cancel hints; relayed={}",
         sample(&relayed)
     );
 
@@ -3513,12 +3424,12 @@ fn overlay_permissions_dialog_lists_the_rule_buckets_and_escapes() {
         sample(&relayed)
     );
 
-    let (bytes, code) = quit_with_double_ctrl_c(&mut session, relayed);
+    let (bytes, code) = quit_with_exit_command(&mut session, relayed);
     let text = screen_text(&bytes);
     assert_eq!(code, 0, "relayed={}", sample(&bytes));
     assert!(
-        text.contains("No rules in this bucket"),
-        "the empty rule bucket never reached the console; relayed={}",
+        text.contains("Add a new rule"),
+        "the empty bucket did not offer rule creation; relayed={}",
         sample(&bytes)
     );
     assert!(
@@ -3527,6 +3438,46 @@ fn overlay_permissions_dialog_lists_the_rule_buckets_and_escapes() {
         sample(&bytes)
     );
 }
+
+#[test]
+fn responsive_permissions_dialog_keeps_complete_tab_names() {
+    let (cwd, config) = trusted_tui_scratch("narrow-permissions-tabs");
+    let size = PtySize::new(50, 12).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &[], &[], size);
+    let mut relayed = Vec::new();
+
+    assert!(pump_until(
+        &mut session,
+        &mut relayed,
+        Duration::from_secs(30),
+        |bytes| screen_view_at(bytes, size).contains(PROMPT_FOOTER)
+    ));
+    session.write_input(b"/permissions\r").unwrap();
+    for tab in ["Allow", "Ask", "Deny", "Workspace", "Recently denied"] {
+        let heading = format!("Permissions: {tab}  ←/→");
+        assert!(
+            pump_until(
+                &mut session,
+                &mut relayed,
+                Duration::from_secs(10),
+                |bytes| { screen_view_at(bytes, size).contains(&heading) }
+            ),
+            "{tab} was not visible: {}",
+            screen_view_at(&relayed, size)
+        );
+        session.write_input(b"\x1b[C").unwrap();
+    }
+    session.write_input(b"\x1b").unwrap();
+    assert!(pump_until(
+        &mut session,
+        &mut relayed,
+        Duration::from_secs(10),
+        |bytes| screen_view_at(bytes, size).contains("Permissions dialog dismissed")
+    ));
+    let (bytes, code) = quit_with_exit_command(&mut session, relayed);
+    assert_eq!(code, 0, "relayed={}", sample(&bytes));
+}
+
 // ---------------------------------------------------------------------------
 // 13. AskUserQuestion and MCP elicitation through the real console.
 //
@@ -3549,9 +3500,193 @@ struct ScriptedProvider {
     handle: Option<thread::JoinHandle<()>>,
 }
 
+struct ScriptedReply {
+    status: &'static str,
+    request_id: Option<&'static str>,
+    body: serde_json::Value,
+}
+
+impl ScriptedReply {
+    fn ok(body: serde_json::Value) -> Self {
+        Self { status: "200 OK", request_id: None, body }
+    }
+}
+
+enum SseGate {
+    Delta(String, mpsc::Sender<()>),
+    ObserveSocket(mpsc::Sender<std::net::TcpStream>),
+    Finish,
+}
+
+struct DelayedSseProvider {
+    address: String,
+    requests: mpsc::Receiver<Vec<u8>>,
+    release_final: mpsc::Sender<SseGate>,
+    first_chunk_sent: mpsc::Receiver<()>,
+    server_error: mpsc::Receiver<String>,
+    stop: Arc<AtomicBool>,
+    handle: Option<thread::JoinHandle<()>>,
+}
+
+impl DelayedSseProvider {
+    fn start() -> Self {
+        Self::with_chunks("首批流式正文", "；最终补全")
+    }
+
+    fn with_chunks(first_chunk: &str, last_chunk: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("SSE mock binds loopback");
+        Self::on_listener(listener, first_chunk, last_chunk)
+    }
+
+    fn on_listener(listener: TcpListener, first_chunk: &str, last_chunk: &str) -> Self {
+        let delta = |text: &str| {
+            let event = serde_json::json!({
+                "type": "content_block_delta", "index": 0,
+                "delta": {"type": "text_delta", "text": text},
+            });
+            format!("event: content_block_delta\ndata: {event}\n\n")
+        };
+        let first_delta = delta(first_chunk);
+        let last_delta = delta(last_chunk);
+        listener
+            .set_nonblocking(true)
+            .expect("SSE mock accepts without blocking");
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (request_tx, requests) = mpsc::channel();
+        let (release_final, release_rx) = mpsc::channel();
+        let (first_tx, first_chunk_sent) = mpsc::channel();
+        let (error_tx, server_error) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let handle = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(45);
+            let (mut socket, body) = loop {
+                if thread_stop.load(Ordering::SeqCst) {
+                    return;
+                }
+                if Instant::now() >= deadline {
+                    let _ = error_tx.send("timed out accepting SSE request".into());
+                    return;
+                }
+                match listener.accept() {
+                    Ok((mut socket, _)) => {
+                        socket.set_nonblocking(false).expect("blocking request socket");
+                        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        if let Some(body) = read_http_request(&mut socket) {
+                            break (socket, body);
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => {
+                        let _ = error_tx.send(format!("accept failed: {error}"));
+                        return;
+                    }
+                }
+            };
+            let _ = request_tx.send(body);
+            let headers = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n";
+            let first = concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_screen_sse\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"scripted\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+            );
+            for bytes in [headers.as_slice(), first.as_bytes(), first_delta.as_bytes()] {
+                if let Err(error) = socket.write_all(bytes) {
+                    let _ = error_tx.send(format!("writing first SSE batch failed: {error}"));
+                    return;
+                }
+            }
+            if let Err(error) = socket.flush() {
+                let _ = error_tx.send(format!("flushing first SSE batch failed: {error}"));
+                return;
+            }
+            let _ = first_tx.send(());
+            loop {
+                match release_rx.recv_timeout(Duration::from_secs(45)) {
+                    Ok(SseGate::Finish) => break,
+                    Ok(SseGate::ObserveSocket(observer)) => {
+                        let _ = observer.send(socket.try_clone().unwrap());
+                    }
+                    Ok(SseGate::Delta(text, ack)) => {
+                        if let Err(error) = socket.write_all(delta(&text).as_bytes()).and_then(|()| socket.flush()) {
+                            let _ = error_tx.send(format!("writing intermediate SSE batch failed: {error}"));
+                            return;
+                        }
+                        let _ = ack.send(());
+                    }
+                    Err(error) => {
+                        let _ = error_tx.send(format!("final SSE batch was not released: {error}"));
+                        return;
+                    }
+                }
+            }
+            let final_events = concat!(
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":6}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            );
+            if let Err(error) = socket
+                .write_all(last_delta.as_bytes())
+                .and_then(|()| socket.write_all(final_events.as_bytes()))
+                .and_then(|()| socket.flush())
+            {
+                let _ = error_tx.send(format!("writing final SSE batch failed: {error}"));
+            }
+        });
+        Self {
+            address,
+            requests,
+            release_final,
+            first_chunk_sent,
+            server_error,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn send_delta(&self, text: &str) {
+        let (ack, flushed) = mpsc::channel();
+        self.release_final.send(SseGate::Delta(text.into(), ack)).unwrap();
+        flushed.recv_timeout(Duration::from_secs(5)).expect("SSE delta flushed to client");
+    }
+
+    fn release_final(&self) {
+        self.release_final
+            .send(SseGate::Finish)
+            .expect("SSE server is waiting for final-batch release");
+    }
+
+    fn assert_server_ok(&self) {
+        if let Ok(error) = self.server_error.try_recv() {
+            panic!("delayed SSE provider failed: {error}");
+        }
+    }
+}
+
+impl Drop for DelayedSseProvider {
+    fn drop(&mut self) {
+        // An early assertion must not strand the local server waiting for the
+        // second half of the stream or for a client connection.
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.release_final.send(SseGate::Finish);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl ScriptedProvider {
     fn start(replies: Vec<serde_json::Value>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("mock binds an ephemeral port");
+        Self::on_listener(listener, replies)
+    }
+
+    fn on_listener(listener: TcpListener, replies: Vec<serde_json::Value>) -> Self {
+        Self::with_responses(listener, replies.into_iter().map(ScriptedReply::ok).collect())
+    }
+
+    fn with_responses(listener: TcpListener, replies: Vec<ScriptedReply>) -> Self {
         listener
             .set_nonblocking(true)
             .expect("the accept loop polls with a sleep");
@@ -3560,7 +3695,7 @@ impl ScriptedProvider {
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let handle = thread::spawn(move || {
-            let mut served = 0usize;
+            let mut replies = replies.into_iter();
             while !thread_stop.load(Ordering::SeqCst) {
                 let (mut socket, _) = match listener.accept() {
                     Ok(connection) => connection,
@@ -3580,18 +3715,17 @@ impl ScriptedProvider {
                     continue;
                 };
                 let _ = sender.send(body);
-                let reply = replies
-                    .get(served)
-                    .cloned()
-                    .unwrap_or_else(|| assistant_text("scripted replies exhausted"));
-                served += 1;
-                let text = serde_json::to_vec(&reply).expect("a canned reply serializes");
-                let _ = socket.write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        text.len()
-                    )
-                    .as_bytes(),
+                let reply = replies.next().unwrap_or_else(|| {
+                    ScriptedReply::ok(assistant_text("scripted replies exhausted"))
+                });
+                let text = serde_json::to_vec(&reply.body).expect("a canned reply serializes");
+                let _ = write!(socket, "HTTP/1.1 {}\r\n", reply.status);
+                if let Some(id) = reply.request_id {
+                    let _ = write!(socket, "request-id: {id}\r\n");
+                }
+                let _ = write!(socket,
+                    "content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    text.len()
                 );
                 let _ = socket.write_all(&text);
                 let _ = socket.flush();
@@ -3608,10 +3742,22 @@ impl ScriptedProvider {
     /// The next request body, in arrival order. The caller knows how many turns
     /// the script has, so no filtering is needed: suggestion traffic is switched
     /// off in these fixtures.
-    fn next_request(&self, timeout: Duration) -> Vec<u8> {
-        self.requests
-            .recv_timeout(timeout)
-            .unwrap_or_else(|_| panic!("the CLI sent no provider request inside {timeout:?}"))
+    fn next_request(
+        &self,
+        session: &mut PtySession,
+        relayed: &mut Vec<u8>,
+        phase: &str,
+    ) -> Vec<u8> {
+        let mut body = None;
+        assert!(
+            pump_until(session, relayed, Duration::from_secs(30), |_| {
+                body = self.requests.try_recv().ok();
+                body.is_some()
+            }),
+            "no provider request for {phase}; current screen:\n{}",
+            screen_view(&*relayed)
+        );
+        body.expect("the received request body")
     }
 }
 
@@ -3646,6 +3792,2168 @@ fn tool_use(id: &str, name: &str, input: serde_json::Value) -> serde_json::Value
         "stop_reason": "tool_use",
         "usage": {"input_tokens": 9, "output_tokens": 4}
     })
+}
+
+fn terminal_copy_receiver() -> (PathBuf, std::ffi::OsString) {
+    let tools = scratch("terminal-copy-tools");
+    let receipt = tools.join("selected.txt");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tmux_copy_recorder.rs");
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let build = std::process::Command::new(rustc)
+        .current_dir(&tools)
+        .args(["--edition=2024", "-C", "debuginfo=0", "-o", "tmux.exe"])
+        .arg(source)
+        .env("TMP", &tools)
+        .env("TEMP", &tools)
+        .output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let old_path = std::env::var_os("PATH").unwrap();
+    let path = std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&old_path))).unwrap();
+    (receipt, path)
+}
+
+fn open_transcript_for_mouse_copy(code: &str, size: PtySize) -> (PtySession, ResizeCapture, PathBuf) {
+    let base_url = "http://127.0.0.1:9";
+    let (cwd, config) = trusted_tui_scratch("transcript-mouse-copy");
+    let (receipt, path) = terminal_copy_receiver();
+    let id = "e1234567-0000-4000-8000-00000000000c";
+    seed_native_session(&config, &cwd, id, "copy fixture", None, 10, 10, serde_json::json!([
+        {"role": "user", "content": "saved question"},
+        {"role": "assistant", "content": format!("```text\n{code}\n```")}
+    ]));
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", base_url], &[
+        ("CLAUDEX_BASE_URL", base_url), ("ANTHROPIC_BASE_URL", base_url),
+        ("CLAUDE_CODE_NO_FLICKER", "1"), ("CLAUDE_CODE_DISABLE_MOUSE", "0"),
+        ("CLAUDE_CODE_DISABLE_MOUSE_CLICKS", "0"), ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ("SSH_CONNECTION", "isolated-copy-fixture"), ("TMUX", "isolated-copy-fixture"),
+        ("PATH", path.to_str().unwrap()), ("CLAUDEX_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "prompt before reading view", |view| view.contains(PROMPT_FOOTER));
+    session.write_input(b"\x0f").unwrap();
+    (session, capture, receipt)
+}
+
+#[test]
+fn stats_ctrl_s_copies_the_selected_source_and_range_without_closing() {
+    let (cwd, config) = trusted_tui_scratch("stats-copy");
+    let (receipt, path) = terminal_copy_receiver();
+    let log_dir = config.join("legacy/projects/example");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let model = "legacy-model-with-a-long-name-中文";
+    let log = serde_json::json!({"type":"assistant", "timestamp":chrono::Utc::now().to_rfc3339(),
+        "message":{"role":"assistant", "model":model, "content":[], "usage":{"input_tokens":12345,"output_tokens":7}}});
+    std::fs::write(log_dir.join("historical.jsonl"), log.to_string()).unwrap();
+    let size = PtySize::new(32, 26).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", "http://127.0.0.1:9"], &[
+        ("SSH_CONNECTION", "isolated-copy-fixture"), ("TMUX", "isolated-copy-fixture"),
+        ("PATH", path.to_str().unwrap()), ("CLAUDEX_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "prompt before /stats", |view| view.contains(PROMPT_FOOTER));
+    session.write_input(b"/stats\r").unwrap();
+    capture.wait(&mut session, "native overview and usable shortcuts at 32 columns", |view| {
+        ["Rust sessions · All time", "Sessions: 1", "s source", "Ctrl+S copy", "Esc back"]
+            .iter().all(|label| view.contains(label))
+    });
+    let copy = |session: &mut PtySession, capture: &mut ResizeCapture| {
+        session.write_input(b"\x13").unwrap();
+        assert!(pump_until(session, &mut capture.bytes, Duration::from_secs(5), |_| receipt.is_file()),
+            "Ctrl+S did not deliver a report; screen:\n{}", screen_view_at(&capture.bytes, size));
+        let text = std::fs::read_to_string(&receipt).unwrap();
+        std::fs::remove_file(&receipt).unwrap();
+        text
+    };
+    let native = copy(&mut session, &mut capture);
+    assert!(native.contains("Rust sessions · All time") && native.contains("Sessions: 1")
+        && native.contains("Total tokens: 0 (input + output)") && !native.contains(model), "{native}");
+    session.write_input(b"sr").unwrap();
+    capture.wait(&mut session, "legacy stats, last week", |view| view.contains("Legacy logs · Last 7 days"));
+    let legacy = copy(&mut session, &mut capture);
+    assert!(legacy.contains("Legacy logs · Last 7 days") && legacy.contains("Total tokens: 12,352 (input + output)")
+        && legacy.contains(&format!("{model}: In: 12,345 · Out: 7")), "{legacy}");
+    for text in [&native, &legacy] {
+        assert!(!text.contains('\x1b') && !text.contains("to cancel") && !text.contains("to copy"), "{text:?}");
+    }
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(&mut session, "Esc from stats", |view| view.contains("Stats dialog dismissed"));
+    let (bytes, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&bytes));
+}
+
+#[test]
+fn transcript_mouse_copy_delivers_wrapped_code_to_the_terminal_receiver() {
+    const CODE: &str = "    copy_anchor_0123456789_0123456789  \n    中文 copy_end!";
+    let size = PtySize::new(32, 18).unwrap();
+    let (mut session, mut capture, receipt) = open_transcript_for_mouse_copy(CODE, size);
+    let view = capture.wait(&mut session, "wrapped code visible", |view| {
+        view.contains("copy_anchor_") && view.contains("copy_end!")
+    });
+    let lines: Vec<_> = view.lines().collect();
+    let first = lines.iter().position(|row| row.contains("copy_anchor_")).unwrap();
+    let last = lines.iter().position(|row| row.contains("copy_end!")).unwrap();
+    assert!(last >= first + 2, "{view}");
+    let end_column: usize = lines[last].split_once('!').unwrap().0.chars().map(char_width).sum::<usize>() + 1;
+    let drag = format!("\x1b[<0;3;{}M\x1b[<32;{end_column};{}M\x1b[<0;{end_column};{}m", first + 1, last + 1, last + 1);
+    session.write_input(drag.as_bytes()).unwrap();
+    assert!(pump_until(&mut session, &mut capture.bytes, Duration::from_secs(10), |_| receipt.is_file()),
+        "copy receiver started={}, drag={drag:?}, screen:\n{}", receipt.with_extension("started").exists(), screen_view_at(&capture.bytes, size));
+    assert_eq!(std::fs::read(&receipt).unwrap(), CODE.as_bytes());
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "back to the prompt", |view| view.contains(PROMPT_FOOTER));
+    let (bytes, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&bytes));
+}
+
+#[test]
+fn saved_long_prompt_expands_and_copies_its_hidden_middle_in_the_reading_view() {
+    const HEAD: &str = "Saved question begins here";
+    const TAIL: &str = "Saved question ends here";
+    const BEGIN: &str = "BEGIN hidden excerpt";
+    const END: &str = "END hidden excerpt!";
+    let excerpt = format!("{BEGIN}\n    中段保留  两个空格  \n    {END}");
+    let prompt = format!("{HEAD}\n{}\n{excerpt}\n{}\n{TAIL}", "a".repeat(8_000), "z".repeat(2_600));
+    let (cwd, config) = trusted_tui_scratch("saved-long-question");
+    let id = "e1234567-0000-4000-8000-000000000050";
+    seed_native_session(&config, &cwd, id, "long question", None, 10, 10, serde_json::json!([
+        {"role": "user", "content": prompt},
+        {"role": "assistant", "content": "Saved answer"}
+    ]));
+    let (receipt, path) = terminal_copy_receiver();
+    let size = PtySize::new(160, 44).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", "http://127.0.0.1:9"], &[
+        ("CLAUDE_CODE_NO_FLICKER", "1"), ("CLAUDE_CODE_DISABLE_MOUSE", "0"),
+        ("CLAUDE_CODE_DISABLE_MOUSE_CLICKS", "0"), ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ("SSH_CONNECTION", "isolated-copy-fixture"), ("TMUX", "isolated-copy-fixture"),
+        ("PATH", path.to_str().unwrap()), ("CLAUDEX_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "resumed composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(b"\x0f").unwrap();
+    let compact = |view: &str| {
+        view.contains("to show all") && view.contains(HEAD) && view.contains(TAIL)
+    };
+    let check_preview = |view: &str| {
+        let (_, body) = view.split_once(HEAD).unwrap();
+        let (preview, _) = body.split_once(TAIL).unwrap();
+        assert!(preview.contains('…') || preview.contains("hidden"), "missing omission indicator:\n{view}");
+        assert!(!preview.contains(BEGIN) && !preview.contains(END), "middle leaked into compact view:\n{view}");
+    };
+    let preview = capture.wait(&mut session, "compact preview with both ends", compact);
+    check_preview(&preview);
+
+    session.write_input(b"\x05\x1b[1;5F").unwrap(); // Ctrl+E, Ctrl+End
+    let expanded = capture.wait(&mut session, "expanded last page", |v| v.contains("to collapse") && v.contains(TAIL));
+    let cell_of = |needle: &str| {
+        expanded.lines().enumerate().find_map(|(y, row)| {
+            let (prefix, _) = row.split_once(needle)?;
+            Some((1 + prefix.chars().map(char_width).sum::<usize>(), y + 1))
+        }).unwrap_or_else(|| panic!("expanded last page still missing {needle:?}:\n{expanded}"))
+    };
+    let (x1, y1) = cell_of(BEGIN);
+    let (x2, y2) = cell_of(END);
+    assert!(y2 > y1, "{expanded}");
+    let x2 = x2 + END.chars().map(char_width).sum::<usize>() - 1;
+    let drag = format!("\x1b[<0;{x1};{y1}M\x1b[<32;{x2};{y2}M\x1b[<0;{x2};{y2}m");
+    session.write_input(drag.as_bytes()).unwrap();
+    assert!(pump_until(&mut session, &mut capture.bytes, Duration::from_secs(10), |_| receipt.is_file()),
+        "no terminal copy receipt for {drag:?}:\n{expanded}");
+    assert_eq!(std::fs::read(receipt).unwrap(), excerpt.as_bytes());
+
+    session.write_input(b"\x05").unwrap();
+    let folded = capture.wait(&mut session, "folded back to the preview", compact);
+    check_preview(&folded);
+    session.write_input(b"\x0f").unwrap();
+    session.write_input(b"draft after fold").unwrap();
+    capture.wait(&mut session, "editable composer after fold", |v| composer_row(v, '❯', "draft after fold"));
+    session.write_input(b"\x15").unwrap();
+    capture.wait(&mut session, "draft cleared", |v| composer_row(v, '❯', ""));
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+}
+
+#[test]
+fn retention_setting_controls_interactive_command_and_prompt_history() {
+    const PROMPT: &str = "retention fixture prompt";
+    const REPLY: &str = "retention fixture reply";
+    for (days, tag) in [(0, "ephemeral-history"), (2, "persistent-history")] {
+        let (cwd, config) = trusted_tui_scratch(tag);
+        let history = config.join("history.jsonl");
+        let old = "{\"project\":\"other\",\"display\":\"prior entry\",\"timestamp\":1}\n";
+        std::fs::write(&history, old).unwrap();
+        std::fs::write(config.join("settings.json"), serde_json::json!({"cleanupPeriodDays": days}).to_string()).unwrap();
+        let provider = ScriptedProvider::start(vec![assistant_text(REPLY)]);
+        let size = PtySize::new(100, 30).unwrap();
+        let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", &provider.address], &[
+            ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ], size);
+        let mut capture = ResizeCapture::new(size);
+        capture.wait(&mut session, "initial composer", |v| v.contains(PROMPT_FOOTER));
+        session.write_input(format!("{PROMPT}\r").as_bytes()).unwrap();
+        let request = provider.next_request(&mut session, &mut capture.bytes, "retention probe");
+        assert_wire_user_turns(&request, &[PROMPT]);
+        wait_for_multiline_reply(&mut session, &mut capture, REPLY);
+        session.write_input(b"/cost\r").unwrap();
+        capture.wait(&mut session, "local cost report", |v| v.contains("Total cost:"));
+        let (out, code) = quit_with_exit_command(&mut session, capture.bytes);
+        assert_eq!(code, 0, "{}", sample(&out));
+        let saved = std::fs::read_to_string(&history).unwrap();
+        let db_path = config.join("command_history.db");
+        if days == 0 {
+            assert_eq!(saved, old);
+            assert!(!db_path.exists());
+        } else {
+            assert!(saved.starts_with(old) && saved.contains(PROMPT));
+            let db = rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let count: i64 = db.query_row("SELECT COUNT(*) FROM commands WHERE command='/cost'", [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 1);
+        }
+        assert_no_prompt_request(&provider, "after the local cost command");
+    }
+}
+
+#[test]
+fn history_only_reading_view_expands_only_cached_text_for_the_exact_project() {
+    use sha2::{Digest, Sha256};
+    const TEXT: &str = "[Pasted text #1 +3 lines]";
+    const MISSING: &str = "[Pasted text #2]";
+    const IMAGE: &str = "[Image #3]";
+    const IMAGE_BODY: &str = "image-body-must-not-be-rendered";
+    const FOREIGN: &str = "other-project-only-history";
+    let (cwd, config) = trusted_tui_scratch("history-only-paste");
+    let native_cwd = cwd.canonicalize().unwrap();
+    let native_cwd = native_cwd.to_str().unwrap();
+    let project = native_cwd.strip_prefix(r"\\?\").unwrap_or(native_cwd);
+    let body = format!("cache-body-start\n    中文缩进  保留\n{}\ncache-body-end", "x".repeat(1024));
+    let hash = format!("{:x}", Sha256::digest(body.as_bytes()));
+    let cache_dir = config.join("paste-cache");
+    std::fs::create_dir(&cache_dir).unwrap();
+    let cache_file = cache_dir.join(format!("{}.txt", &hash[..16]));
+    std::fs::write(&cache_file, body.as_bytes()).unwrap();
+    let display = format!("inspect {TEXT}\nmissing {MISSING}\nimage {IMAGE}");
+    let history = format!("{}\n{}\n",
+        serde_json::json!({"project": project, "timestamp": 1, "display": display, "pastedContents": {
+            "1": {"id": 1, "type": "text", "contentHash": &hash[..16]},
+            "2": {"id": 2, "type": "text", "contentHash": "cccccccccccccccc"},
+            "3": {"id": 3, "type": "image", "content": IMAGE_BODY}
+        }}),
+        serde_json::json!({"project": format!("{project}-other"), "timestamp": 2, "display": FOREIGN}));
+    let history_file = config.join("history.jsonl");
+    std::fs::write(&history_file, history.as_bytes()).unwrap();
+
+    let size = PtySize::new(110, 32).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", "http://127.0.0.1:9"],
+        &[("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0")], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "new, empty composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(b"\x0f").unwrap();
+    let compact = |v: &str| v.contains("to show all") && v.contains("image [Image #3]");
+    let preview = capture.wait(&mut session, "compact history", compact);
+    session.write_input(b"\x05").unwrap();
+    let expanded = capture.wait(&mut session, "expanded history", |v| v.contains("to collapse") && v.contains("image [Image #3]"));
+    session.write_input(b"\x05").unwrap();
+    let folded = capture.wait(&mut session, "compact history again", compact);
+    session.write_input(b"\x0f").unwrap();
+    session.write_input(b"editable draft").unwrap();
+    capture.wait(&mut session, "editable composer", |v| composer_row(v, '❯', "editable draft"));
+    session.write_input(b"\x15").unwrap();
+    capture.wait(&mut session, "draft cleared", |v| composer_row(v, '❯', ""));
+    let (output, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+
+    assert_eq!(std::fs::read(&history_file).unwrap(), history.as_bytes());
+    assert_eq!(std::fs::read(&cache_file).unwrap(), body.as_bytes());
+    assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 1, "missing cache entry was created");
+    for view in [&preview, &expanded, &folded] {
+        assert!(!view.contains(FOREIGN) && !view.contains(IMAGE_BODY), "{view}");
+        assert!(view.lines().any(|r| r == format!("  missing {MISSING}")), "{view}");
+        assert!(view.lines().any(|r| r == format!("  image {IMAGE}")), "{view}");
+    }
+    for view in [&preview, &folded] {
+        assert!(view.lines().any(|r| r == format!("❯ inspect {TEXT}")), "{view}");
+        assert!(!view.contains("cache-body-") && !view.contains("中文缩进"), "{view}");
+    }
+    assert!(!expanded.contains(TEXT) && expanded.contains("❯ inspect cache-body-start\n      中文缩进  保留\n"),
+        "expanded history must replace the available chip and retain its line break and indentation:\n{expanded}");
+    assert!(expanded.lines().any(|r| r == "  cache-body-end"), "{expanded}");
+}
+
+#[test]
+fn session_find_keeps_offscreen_code_hit_copyable_verbatim_after_resize() {
+    const START: &str = "    COPY86";
+    const QUERY: &str = "命中86";
+    const END: &str = "END86!";
+    let excerpt = format!("{START}  中文  =  {QUERY}  abcdefghijklmnopqrstuvwxyz  \n    终点  {END}");
+    let mut lines: Vec<_> = (0..76).map(|n| format!("code row {n:02}")).collect();
+    lines[49] = excerpt.clone();
+    let provider = ScriptedProvider::start(vec![]);
+    let (cwd, config) = trusted_tui_scratch("find-osc52-copy");
+    let id = "e1234567-0000-4000-8000-000000000086";
+    seed_native_session(&config, &cwd, id, "find and copy", None, 10, 10, serde_json::json!([
+        {"role": "user", "content": "saved question"},
+        {"role": "assistant", "content": format!("```text\n{}\n```", lines.join("\n"))},
+    ]));
+    let size = PtySize::new(80, 22).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", &provider.address], &[
+        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
+        ("CLAUDE_CODE_NO_FLICKER", "1"), ("CLAUDE_CODE_DISABLE_MOUSE", "0"),
+        ("CLAUDE_CODE_DISABLE_MOUSE_CLICKS", "0"), ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ("SSH_CONNECTION", "isolated-osc52-receiver"),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "prompt before reading view", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "end of saved code", |v| v.contains("code row 75"));
+    session.write_input(b"\x1b[1;5H").unwrap(); // Ctrl+Home
+    let top = capture.wait(&mut session, "first page before search", |v| v.contains("saved question") && v.contains("code row 00"));
+    assert!(!top.contains(START) && !top.contains(QUERY) && !top.contains(END), "{top}");
+    let footer = |v: &str, text: &str| v.lines().last().is_some_and(|r| r.contains(text));
+    session.write_input(b"/").unwrap();
+    capture.wait(&mut session, "find bar before jump", |v| footer(v, "Find:"));
+    session.write_input(QUERY.as_bytes()).unwrap();
+    capture.wait(&mut session, "literal Chinese query", |v| footer(v, &format!("Find: {QUERY}")));
+    session.write_input(b"\r").unwrap();
+    capture.wait(&mut session, "offscreen target on one wide code line", |v| {
+        footer(v, "1/1") && v.lines().any(|r| r.contains(START) && r.contains(QUERY) && r.contains("xyz"))
+    });
+    capture.resize(&mut session, PtySize::new(32, 22).unwrap());
+    let view = capture.wait(&mut session, "same hit after reflow", |v| {
+        footer(v, "1/1") && v.lines().any(|r| r.contains(START) && r.contains(QUERY) && !r.contains("xyz"))
+            && v.lines().any(|r| r.trim_end().ends_with("xyz")) && v.contains(END)
+    });
+    let mut body = view.lines();
+    body.next_back(); // Never use the find/result footer as a mouse target.
+    let rows: Vec<_> = body.collect();
+    let cell_of = |text: &str| rows.iter().enumerate().find_map(|(y, line)| {
+        let (prefix, _) = line.split_once(text)?;
+        Some((1 + prefix.chars().map(char_width).sum::<usize>(), y + 1))
+    }).unwrap_or_else(|| panic!("missing {text:?} in resized code:\n{view}"));
+    let (x1, y1) = cell_of(START);
+    let (end_col, y2) = cell_of(END);
+    assert!(y2 >= y1 + 2, "selection must span a soft and a hard line break:\n{view}");
+    let x2 = end_col + END.len() - 1; // END is ASCII, inclusive SGR mouse column.
+    let drag = format!("\x1b[<0;{x1};{y1}M\x1b[<32;{x2};{y2}M\x1b[<0;{x2};{y2}m");
+    let start = capture.bytes.len();
+    session.write_input(drag.as_bytes()).unwrap();
+    const HEADER: &[u8] = b"\x1b]52;c;";
+    let mut copy = None;
+    assert!(pump_until(&mut session, &mut capture.bytes, Duration::from_secs(5), |all| {
+        let bytes = &all[start..];
+        let Some(pos) = bytes.windows(HEADER.len()).position(|w| w == HEADER) else { return false; };
+        assert!(!bytes[..pos].ends_with(b"\x1bPtmux;\x1b") && !bytes[..pos].ends_with(b"\x1bP"), "expected a direct OSC 52 frame");
+        let data = &bytes[pos + HEADER.len()..];
+        let Some(end) = data.iter().position(|&c| c == 7 || c == 27) else { return false; };
+        if !data[end..].starts_with(b"\x07") && !data[end..].starts_with(b"\x1b\\") { return false; }
+        use base64::Engine as _;
+        copy = Some(base64::engine::general_purpose::STANDARD.decode(&data[..end]).expect("OSC 52 base64"));
+        true
+    }), "no OSC 52 frame on the ConPTY pipe: {}", escape(&capture.bytes[start..]));
+    assert_eq!(copy.unwrap(), excerpt.as_bytes());
+
+    session.write_input(b"/").unwrap();
+    capture.wait(&mut session, "editing find again", |v| v.lines().last().is_some_and(|line| line.trim() == "Find:"));
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(&mut session, "Esc leaves find editing in the reader", |v| !footer(v, "Find:") && v.contains(START));
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "prompt restored", |v| v.contains(PROMPT_FOOTER) && composer_row(v, '❯', ""));
+    let (output, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+    assert_no_prompt_request(&provider, "after finding and copying saved code");
+}
+
+#[test]
+fn session_find_starts_at_viewport_wraps_between_soft_wrapped_hits_and_preserves_draft() {
+    const PRIOR: &str = "Read the saved record";
+    const DRAFT: &str = "unsent find draft 85";
+    const QUERY: &str = "Case qv蓝句";
+    const FIRST: &str = "anchor-A-12345678";
+    const SECOND: &str = "anchor-B-12345678";
+    const PIVOT: &str = "between the two hits";
+    let mut lines: Vec<_> = (0..90).map(|n| format!("record line {n:02}")).collect();
+    lines[5] = format!("{FIRST} {QUERY}");
+    lines[19] = PIVOT.into();
+    lines[40] = "case qv蓝句".into();
+    lines[65] = format!("{SECOND} {QUERY}");
+    let answer = lines.join("\n");
+    let (cwd, config) = trusted_tui_scratch("session-find-wrap");
+    let id = "e1234567-0000-4000-8000-000000000085";
+    let record = seed_native_session(&config, &cwd, id, "find fixture", None, 10, 10, serde_json::json!([
+        {"role":"user", "content":PRIOR}, {"role":"assistant", "content":answer}
+    ]));
+    let provider = ScriptedProvider::start(vec![]);
+    let size = PtySize::new(80, 18).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", &provider.address], &[
+        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
+        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "initial composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(DRAFT.as_bytes()).unwrap();
+    capture.wait(&mut session, "draft before reading", |v| composer_row(v, '❯', DRAFT));
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "last page of the session", |v| v.contains("record line 89"));
+    capture.resize(&mut session, PtySize::new(28, 18).unwrap());
+    session.write_input(b"\x1b[1;5H").unwrap(); // Ctrl+Home
+    let wrapped_at = |view: &str, anchor: &str| {
+        let mut body = view.lines();
+        body.next_back(); // Don't let a query shown in the footer count as a body hit.
+        body.collect::<Vec<_>>().windows(2).any(|pair| {
+            pair[0].contains(anchor) && pair[0].trim_end().ends_with("Case") && pair[1].trim() == "qv蓝句"
+        })
+    };
+    capture.wait(&mut session, "top of narrow transcript with the phrase visibly wrapped", |v| v.contains(PRIOR) && wrapped_at(v, FIRST));
+    session.write_input(b"\x1b[6~\x1b[6~").unwrap(); // PageDown twice
+    capture.wait(&mut session, "begin search between the hits", |v| v.contains(PIVOT) && !v.contains(FIRST) && !v.contains(SECOND));
+
+    let footer = |v: &str, s: &str| v.lines().last().is_some_and(|line| line.contains(s));
+    session.write_input(b"/").unwrap();
+    capture.wait(&mut session, "find input replaces reader footer", |v| footer(v, "Find:"));
+    session.write_input(QUERY.as_bytes()).unwrap();
+    capture.wait(&mut session, "q/v and Chinese belong to the find input", |v| footer(v, &format!("Find: {QUERY}")));
+    session.write_input(b"\r").unwrap();
+    let hit = |view: &str, position: &str, anchor: &str, other: &str| {
+        footer(view, position) && !view.contains(other) && wrapped_at(view, anchor)
+    };
+    capture.wait(&mut session, "first submit finds the later hit from this viewport", |v| hit(v, "2/2", SECOND, FIRST));
+    for (key, index, here, away) in [(b'n', "1/2", FIRST, SECOND), (b'n', "2/2", SECOND, FIRST),
+        (b'N', "1/2", FIRST, SECOND), (b'N', "2/2", SECOND, FIRST)] {
+        session.write_input(&[key]).unwrap();
+        capture.wait(&mut session, "result counter and wrapped body follow the same hit", |v| hit(v, index, here, away));
+    }
+
+    session.write_input(b"/").unwrap();
+    capture.wait(&mut session, "reopen find", |v| footer(v, "Find:"));
+    session.write_input(b"NoSuchTerm85\r").unwrap();
+    capture.wait(&mut session, "no match in this session", |v| footer(v, "No matches"));
+    session.write_input(b"/").unwrap();
+    capture.wait(&mut session, "start editing another find", |v| footer(v, "Find:"));
+    session.write_input(b"qv85").unwrap();
+    capture.wait(&mut session, "uncommitted find text visible", |v| footer(v, "Find:") && footer(v, "qv85"));
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(&mut session, "Esc cancels editing without leaving transcript", |v| {
+        v.lines().any(|r| r.trim_start().starts_with("rows ") && r.contains(" of ")) && !footer(v, "qv85")
+            && !composer_row(v, '❯', DRAFT)
+    });
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "original draft restored", |v| composer_row(v, '❯', DRAFT));
+    session.write_input(b"!").unwrap();
+    capture.wait(&mut session, "draft remains editable", |v| composer_row(v, '❯', "unsent find draft 85!"));
+    session.write_input(b"\x15").unwrap();
+    capture.wait(&mut session, "clear draft", |v| composer_row(v, '❯', ""));
+    let (output, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+    assert_no_prompt_request(&provider, "after searching and exiting");
+    assert_saved_turns(&record, &[("user", PRIOR), ("assistant", &answer)]);
+}
+
+#[test]
+fn reading_view_keys_neither_edit_nor_submit_the_hidden_composer_draft() {
+    const PRIOR: &str = "saved question for reader";
+    const ANSWER: &str = "saved answer in reader";
+    const DRAFT: &str = "private draft 52ad";
+    const SUFFIX: &str = " explicit send 7bc1";
+    const REPLY: &str = "local reply 63fa";
+    let (cwd, config) = trusted_tui_scratch("reading-view-draft");
+    let id = "e1234567-0000-4000-8000-000000000052";
+    let mut answer = (0..32).map(|n| format!("reader line {n:02}\n")).collect::<String>();
+    answer.push_str(ANSWER);
+    let record = seed_native_session(&config, &cwd, id, "read-only transcript", None, 10, 10, serde_json::json!([
+        {"role":"user", "content":PRIOR}, {"role":"assistant", "content":answer}
+    ]));
+    let provider = ScriptedProvider::start(vec![assistant_text(REPLY)]);
+    let size = PtySize::new(100, 24).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", &provider.address], &[
+        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
+        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "resumed prompt", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(DRAFT.as_bytes()).unwrap();
+    capture.wait(&mut session, "draft visible before opening transcript", |v| composer_row(v, '❯', DRAFT));
+    session.write_input(b"\x0f").unwrap();
+    let compact = |v: &str| v.contains(ANSWER) && v.contains("to show all");
+    let bottom = capture.wait(&mut session, "compact transcript", compact);
+    let first_row = |view: &str| -> Option<usize> {
+        view.lines().find_map(|row| row.trim_start().strip_prefix("rows ")?.split_once('-')?.0.parse().ok())
+    };
+    let last_page = first_row(&bottom).expect("transcript range");
+    assert!(last_page > 1, "{bottom}");
+    session.write_input(b"\x1b[A").unwrap();
+    capture.wait(&mut session, "up arrow reads one line earlier", |v| {
+        first_row(v) == Some(last_page - 1) && !v.contains(ANSWER)
+    });
+    session.write_input(b"\x1b[B").unwrap();
+    capture.wait(&mut session, "down arrow restores the last line", |v| {
+        first_row(v) == Some(last_page) && compact(v)
+    });
+    session.write_input(b"\x05").unwrap();
+    capture.wait(&mut session, "expanded transcript", |v| v.contains(ANSWER) && v.contains("to collapse"));
+    session.write_input(b"\x1b[200~pasted52\x1b[201~xyz\x7f\r\x05").unwrap();
+
+    assert!(pump_until(&mut session, &mut capture.bytes, Duration::from_secs(15), |bytes| {
+        if let Ok(body) = provider.requests.try_recv() {
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let last = request["messages"].as_array().unwrap().last().unwrap();
+            let content = &last["content"];
+            let prompt = content.as_str().or_else(|| content.as_array()?.iter().find_map(|p| {
+                p["text"].as_str().filter(|s| !s.starts_with("<system-reminder>"))
+            }));
+            panic!("received a provider POST before returning to the composer: {prompt:?}");
+        }
+        compact(&screen_view_at(bytes, size))
+    }), "did not fold back after reader input:\n{}", screen_view_at(&capture.bytes, size));
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "original draft visible after leaving the reader", |v| {
+        !v.contains("to show all") && composer_row(v, '❯', DRAFT)
+    });
+    session.write_input(SUFFIX.as_bytes()).unwrap();
+    let explicit = format!("{DRAFT}{SUFFIX}");
+    capture.wait(&mut session, "draft edited after return", |v| composer_row(v, '❯', &explicit));
+    session.write_input(b"\r").unwrap();
+    let first = provider.next_request(&mut session, &mut capture.bytes, "explicit send after reading");
+    assert_wire_user_turns(&first, &[PRIOR, &explicit]);
+    wait_for_multiline_reply(&mut session, &mut capture, REPLY);
+    let (output, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+    assert_no_prompt_request(&provider, "after the explicit send and clean exit");
+    assert_saved_turns(&record, &[
+        ("user", PRIOR), ("assistant", &answer), ("user", &explicit), ("assistant", REPLY),
+    ]);
+}
+
+#[test]
+fn transcript_mouse_copy_keeps_the_offscreen_anchor_across_pages() {
+    let size = PtySize::new(32, 18).unwrap();
+    let mut rows: Vec<_> = (0..40).map(|n| format!("    row_{n:02} 中文!  ")).collect();
+    rows[7].push_str("continued_after_soft_wrap");
+    let code = rows.join("\n");
+    let anchor = "row_03";
+    let end = "row_37 中文!";
+    let expected = &code[code.find(anchor).unwrap()..code.find(end).unwrap() + end.len()];
+    let (mut session, mut capture, receipt) = open_transcript_for_mouse_copy(&code, size);
+
+    // Mouse reports use one-based terminal cells, not bytes or frame-relative rows.
+    let cell_of = |view: &str, marker: &str| {
+        view.lines().enumerate().find_map(|(y, line)| {
+            let (before, _) = line.split_once(marker)?;
+            Some((1 + before.chars().map(char_width).sum::<usize>(), y + 1))
+        }).unwrap_or_else(|| panic!("missing {marker:?}:\n{view}"))
+    };
+    session.write_input(b"\x1b[1;5H").unwrap(); // Ctrl+Home
+    let top = capture.wait(&mut session, "first transcript page", |v| {
+        v.contains(anchor) && v.contains("ctrl+o back")
+    });
+    assert!(!top.contains(end), "end already visible:\n{top}");
+    let (x, y) = cell_of(&top, anchor);
+    let (_, edge) = cell_of(&top, "ctrl+o back");
+    let hold = format!("\x1b[<0;{x};{y}M\x1b[<32;{x};{edge}M");
+    session.write_input(hold.as_bytes()).unwrap();
+
+    // Wait for the last page, so a timer tick cannot move the release target.
+    let bottom = capture.wait(&mut session, "held drag reached last transcript page", |v| {
+        !v.contains(anchor) && v.contains(end) && v.contains("row_39 中文!")
+    });
+    let (start_x, end_y) = cell_of(&bottom, end);
+    let end_x = start_x + end.chars().map(char_width).sum::<usize>() - 1;
+    let release = format!("\x1b[<32;{end_x};{end_y}M\x1b[<0;{end_x};{end_y}m");
+    session.write_input(release.as_bytes()).unwrap();
+    assert!(pump_until(&mut session, &mut capture.bytes, Duration::from_secs(10), |_| receipt.is_file()),
+        "no receipt; hold={hold:?}, release={release:?}\n{bottom}");
+    let actual = std::fs::read(&receipt).unwrap();
+    assert_eq!(actual, expected.as_bytes(), "received {:?}\nfirst page:\n{top}\nlast page:\n{bottom}",
+        String::from_utf8_lossy(&actual));
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "back to the prompt", |view| view.contains(PROMPT_FOOTER));
+    let (bytes, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&bytes));
+}
+
+#[test]
+fn provider_denial_is_readable_and_not_sent_in_the_next_turn() {
+    const DENIED: &str = "denied-turn-fixture-71";
+    const FOLLOW_UP: &str = "fresh-turn-fixture-72";
+    const REQUEST_ID: &str = "req-403-fixture-71";
+    const PRIOR: &str = "accepted-answer-before-denial";
+    const HINT: &str = "Check the provider credentials and model access";
+    let (cwd, config) = trusted_tui_scratch("provider-denial");
+    let id = "e1234567-0000-4000-8000-000000000071";
+    seed_native_session(&config, &cwd, id, "denial recovery", None, 10, 10, serde_json::json!([
+        {"role": "user", "content": "previous accepted question"},
+        {"role": "assistant", "content": PRIOR}
+    ]));
+    let provider = ScriptedProvider::with_responses(TcpListener::bind("127.0.0.1:0").unwrap(), vec![
+        ScriptedReply {
+            status: "403 Forbidden",
+            request_id: Some(REQUEST_ID),
+            body: serde_json::json!({"type": "error", "error": {
+                "type": "permission_error", "message": "This model is not enabled for this account"
+            }}),
+        },
+        ScriptedReply::ok(assistant_text("Successful answer after denial")),
+    ]);
+    let size = PtySize::default_size();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", &provider.address], &[
+        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "ready for rejected turn", |view| view.contains(PROMPT_FOOTER));
+    session.write_input(format!("{DENIED}\r").as_bytes()).unwrap();
+    let diagnosis = |view: &str| {
+        ["Request failed:", HINT, "HTTP 403", REQUEST_ID].iter().all(|part| view.contains(part))
+    };
+    capture.wait(&mut session, "actionable denial and live prompt", |view| {
+        diagnosis(view) && view.contains(PROMPT_FOOTER)
+    });
+    let first: serde_json::Value = serde_json::from_slice(&provider.requests.try_recv().unwrap()).unwrap();
+    assert!(first["messages"].to_string().contains(DENIED));
+
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "denial retained in the transcript", |view| {
+        diagnosis(view) && view.contains("Showing detailed transcript")
+    });
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "returned from the transcript", |view| {
+        view.contains(PROMPT_FOOTER) && !view.contains("Showing detailed transcript")
+    });
+    session.write_input(format!("{FOLLOW_UP}\r").as_bytes()).unwrap();
+    capture.wait(&mut session, "successful follow-up and live prompt", |view| {
+        view.contains("Successful answer after denial") && view.contains(PROMPT_FOOTER)
+    });
+    let next: serde_json::Value = serde_json::from_slice(&provider.requests.try_recv().unwrap()).unwrap();
+    let sent = next["messages"].to_string();
+    assert!(sent.contains(PRIOR) && sent.contains(FOLLOW_UP), "lost committed history or follow-up");
+    assert!(!sent.contains(DENIED) && !sent.contains(REQUEST_ID), "sent a failed turn or UI diagnostic to the model");
+    let (bytes, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&bytes));
+    assert!(provider.requests.try_recv().is_err(), "unexpected extra provider request");
+}
+
+#[test]
+fn responsive_conversation_renders_markdown_and_restores_the_active_history() {
+    let (cwd, config) = trusted_tui_scratch("responsive-conversation");
+    let original = "e1234567-0000-4000-8000-000000000001";
+    let selected = "e1234567-0000-4000-8000-000000000002";
+    for (id, answer) in [
+        (original, "First saved answer"),
+        (selected, "已恢复的回答"),
+    ] {
+        seed_native_session(
+            &config,
+            &cwd,
+            id,
+            id,
+            None,
+            10,
+            10,
+            serde_json::json!([
+                {"role": "user", "content": "Previously saved question"},
+                {"role": "assistant", "content": answer},
+            ]),
+        );
+    }
+    let reply = concat!(
+        "## 回答标题\n\n",
+        "```text\n    保存代码缩进\n```\n\n",
+        "对话完整显示。"
+    );
+    let provider = ScriptedProvider::start(vec![assistant_text(reply)]);
+    let size = PtySize::new(46, 20).unwrap();
+    let transcript_footer = "ctrl+o back · ctrl+e show all";
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--resume", original, "--base-url", &provider.address],
+        &[
+            ("CLAUDEX_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+        size,
+    );
+    let mut relayed = Vec::new();
+    let wait_screen = |session: &mut PtySession, relayed: &mut Vec<u8>, expected: &[&str]| {
+        assert!(
+            pump_until(session, relayed, Duration::from_secs(20), |bytes| {
+                let screen = screen_view_at(bytes, size);
+                expected.iter().all(|text| screen.contains(text))
+            }),
+            "missing {expected:?} in terminal:\n{}",
+            screen_view_at(&*relayed, size)
+        );
+    };
+
+    wait_screen(&mut session, &mut relayed, &[PROMPT_FOOTER]);
+    session.write_input(b"\x0f").unwrap();
+    wait_screen(&mut session, &mut relayed, &["First saved answer", transcript_footer]);
+    session.write_input(b"\x0f").unwrap();
+    wait_screen(&mut session, &mut relayed, &[PROMPT_FOOTER]);
+
+    session.write_input(format!("/resume {selected}\r").as_bytes()).unwrap();
+    wait_screen(&mut session, &mut relayed, &["Resumed session:", PROMPT_FOOTER]);
+    session.write_input(b"\x0f").unwrap();
+    wait_screen(&mut session, &mut relayed, &["已恢复的回答", transcript_footer]);
+    assert!(!screen_view_at(&relayed, size).contains("First saved answer"));
+    session.write_input(b"\x0f").unwrap();
+    wait_screen(&mut session, &mut relayed, &[PROMPT_FOOTER]);
+
+    session.write_input(b"continue this conversation\r").unwrap();
+    let request = provider.next_request(&mut session, &mut relayed, "the resumed turn");
+    let request = String::from_utf8(request).unwrap();
+    assert!(request.contains("已恢复的回答") && !request.contains("First saved answer"));
+    wait_screen(&mut session, &mut relayed, &["对话完整显示。", PROMPT_FOOTER]);
+    let painted = screen_view_at(&relayed, size);
+    assert!(painted.contains("回答标题") && painted.contains("    保存代码缩进"), "{painted}");
+    assert!(!painted.contains("```"), "{painted}");
+
+    session.write_input(b"\x0f").unwrap();
+    wait_screen(&mut session, &mut relayed, &[transcript_footer]);
+    let transcript = screen_view_at(&relayed, size);
+    assert!(transcript.contains("已恢复的回答") && transcript.contains("对话完整显示。"), "{transcript}");
+    session.write_input(b"\x0f").unwrap();
+    wait_screen(&mut session, &mut relayed, &[PROMPT_FOOTER]);
+    let (bytes, code) = quit_with_exit_command(&mut session, relayed);
+    assert_eq!(code, 0, "relayed={}", sample(&bytes));
+}
+
+#[test]
+fn live_and_frozen_fenced_code_keep_markdown_context_after_tail_eviction() {
+    const QUESTION: &str = "stream the long fenced sample";
+    const EARLY: &str = "```python\n    print(\"**EARLY97**\")";
+    const HELD: &str = "    print(\"**HELD97**\")  # resize proof abcdefghijklmnopqrstuvwxyz";
+    const CODE: &str = "    print(\"**CODE97**\")";
+    const CLOSE: &str = "\n```\n\n**POST97**";
+    const FINAL: &str = "\n\nDONE97";
+    let filler = (0..256).map(|i| format!("\n    value_{i:03} = '0123456789abcdefghijklmnopqrstuvwxyz'")).collect::<String>();
+    assert!(filler.len() > 8192);
+    let growth = format!("{filler}\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n{HELD}\n    pass  # tail\n{CODE}");
+    let expected = format!("{EARLY}{growth}{CLOSE}{FINAL}");
+    let (cwd, config) = trusted_tui_scratch("fence-tail-eviction");
+    let id = "e1234567-0000-4000-8000-000000000097";
+    let record = config.join("data/sessions").join(format!("{id}.json"));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let sse = DelayedSseProvider::on_listener(listener.try_clone().unwrap(), EARLY, FINAL);
+    let size = PtySize::new(80, 24).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--session-id", id, "--base-url", &sse.address], &[
+        ("CLAUDEX_BASE_URL", &sse.address), ("ANTHROPIC_BASE_URL", &sse.address),
+        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"), ("FORCE_COLOR", "0"),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "initial composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(format!("{QUESTION}\r").as_bytes()).unwrap();
+    let early = capture.wait(&mut session, "opened code fence", |v| v.contains("EARLY97"));
+    assert!(early.lines().any(|r| r == "●     print(\"**EARLY97**\")"), "{early}");
+    assert_wire_user_turns(&sse.requests.recv_timeout(Duration::from_secs(2)).unwrap(), &[QUESTION]);
+    let extra = ScriptedProvider::on_listener(listener, vec![]);
+    sse.send_delta(&growth);
+    let live = capture.wait(&mut session, "tail after opening fence evicted", |v| v.contains("CODE97"));
+    session.write_input(b"\x1b[5~").unwrap();
+    let held = capture.wait(&mut session, "previous code line in frozen review", |v| v.contains("HELD97") && !v.contains("CODE97"));
+    capture.resize(&mut session, PtySize::new(42, 20).unwrap());
+    let narrow = capture.wait(&mut session, "frozen marker after real reflow", |v| {
+        v.lines().any(|r| r.contains("HELD97") && !r.contains("xyz")) && !v.contains("CODE97")
+    });
+    session.write_input(&b"\x1b[6~".repeat(3)).unwrap();
+    let resumed = capture.wait(&mut session, "PgDn back to live code tail", |v| v.contains("CODE97") && !v.contains("HELD97"));
+    sse.send_delta(CLOSE);
+    let post = capture.wait(&mut session, "normal prose after closing fence", |v| v.contains("POST97"));
+
+    let marked = |v: &str, tag: &str| v.lines().find(|r| r.contains(tag)).unwrap().to_owned();
+    let code_row = format!("  {CODE}");
+    assert_eq!([marked(&live,"CODE97"), marked(&held,"HELD97"), marked(&resumed,"CODE97"), marked(&post,"POST97")],
+        [code_row.clone(), format!("  {HELD}"), code_row.clone(), "  POST97".into()], "captured before final SSE release");
+    assert!(marked(&narrow,"HELD97").starts_with("      print(\"**HELD97**\")"), "{narrow}");
+    assert_no_prompt_request(&extra, "before final release");
+    sse.release_final();
+    capture.wait(&mut session, "finished answer and idle composer", |v| v.contains("DONE97") && v.contains(PROMPT_FOOTER));
+    session.write_input(b"\x0f").unwrap();
+    let transcript = capture.wait(&mut session, "committed transcript tail", |v| v.contains("ctrl+o") && v.contains("DONE97") && v.contains("POST97"));
+    assert_eq!(marked(&transcript,"CODE97"), code_row);
+    assert_eq!(marked(&transcript,"POST97"), "  POST97");
+    assert!(marked(&transcript,"HELD97").starts_with("      print(\"**HELD97**\")"), "{transcript}");
+    session.write_input(b"\x1b[1;5H").unwrap();
+    capture.wait(&mut session, "transcript includes original fence opening", |v| {
+        v.lines().any(|r| r == "●     print(\"**EARLY97**\")") && v.contains("ctrl+o")
+    });
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "idle after reader", |v| v.contains(PROMPT_FOOTER));
+    let (out, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&out));
+    sse.assert_server_ok();
+    assert_no_prompt_request(&extra, "after clean exit");
+    assert_saved_turns(&record, &[("user", QUESTION), ("assistant", &expected)]);
+}
+
+#[test]
+fn resized_pinned_live_review_cancels_without_sending_the_busy_draft() {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+
+    const FIRST: &str = "start stream 92cd";
+    const DRAFT: &str = "unsent note 92cd";
+    const NEXT: &str = "explicit next turn 92ef";
+    const REPLY: &str = "follow-up accepted 92ef";
+    const NEVER: &str = "unreleased SSE end 92cd";
+    let (cwd, config) = trusted_tui_scratch("live-review-resize-cancel");
+    let id = "e1234567-0000-4000-8000-000000000092";
+    let record = config.join("data/sessions").join(format!("{id}.json"));
+    let lines: Vec<_> = (1..=36).map(|n| format!("frozen-{n:02} amber birch cedar maple willow end-{n:02}")).collect();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = DelayedSseProvider::on_listener(listener.try_clone().unwrap(), &lines[0], NEVER);
+    let size = PtySize::new(80, 24).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", &stream.address, "--session-id", id], &[
+        ("CLAUDEX_BASE_URL", &stream.address), ("ANTHROPIC_BASE_URL", &stream.address),
+        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "initial composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(format!("{FIRST}\r").as_bytes()).unwrap();
+    capture.wait(&mut session, "first partial assistant text", |v| v.contains(&lines[0]));
+    assert_wire_user_turns(&stream.requests.try_recv().unwrap(), &[FIRST]);
+    let next = ScriptedProvider::on_listener(listener, vec![assistant_text(REPLY)]);
+    stream.send_delta(&format!("\n{}", lines[1..].join("\n")));
+    let numbered = |v: &str| -> Vec<usize> {
+        v.lines().filter_map(|row| {
+            let label = row.trim().trim_start_matches("● ").split_whitespace().next()?;
+            label.strip_prefix("frozen-")?.parse().ok()
+        }).collect()
+    };
+    let bottom = capture.wait(&mut session, "partial stream at tail", |v| numbered(v).contains(&36));
+    let tail_top = numbered(&bottom)[0];
+    session.write_input(b"\x1b[5~").unwrap();
+    let page = capture.wait(&mut session, "pinned numbered page before resize", |v| {
+        numbered(v).first().is_some_and(|n| *n < tail_top) && !numbered(v).contains(&36)
+    });
+    let anchor = numbered(&page)[0];
+    let pinned = |v: &str| {
+        let rows = numbered(v);
+        rows.first() == Some(&anchor) && !rows.contains(&36) && rows.windows(2).all(|w| w[0] + 1 == w[1])
+    };
+    capture.resize(&mut session, PtySize::new(42, 18).unwrap());
+    session.write_input(DRAFT.as_bytes()).unwrap();
+    let resized = capture.wait(&mut session, "same review anchor and a single busy draft after resize", |v| {
+        pinned(v) && !v.contains(&lines[anchor - 1]) && composer_row(v, '>', DRAFT) && v.matches(DRAFT).count() == 1
+    });
+    for n in numbered(&resized) {
+        assert_eq!(resized.matches(&format!("frozen-{n:02}")).count(), 1, "duplicate anchor after resize:\n{resized}");
+    }
+    assert_no_prompt_request(&next, "while reading and drafting");
+    let (observe, socket) = mpsc::channel();
+    stream.release_final.send(SseGate::ObserveSocket(observe)).unwrap();
+    let mut socket = socket.recv_timeout(Duration::from_secs(3)).unwrap();
+    session.write_input(b"\x03").unwrap();
+    capture.wait(&mut session, "keyboard cancellation returns exactly the unsent draft", |v| {
+        v.contains("Request cancelled by user") && composer_row(v, '❯', DRAFT) && v.matches(DRAFT).count() == 1
+    });
+    // A cancelled blocking reader can still be parked on response.read(). A
+    // comment wakes it without completing the response or adding assistant text.
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    if let Err(e) = socket.write_all(b": probe after cancel\n\n") {
+        assert!(matches!(e.kind(), ConnectionReset | ConnectionAborted | BrokenPipe), "heartbeat: {e}");
+    } else {
+        match socket.peek(&mut [0; 1]) {
+            Ok(0) => {},
+            Err(e) if matches!(e.kind(), ConnectionReset | ConnectionAborted) => {},
+            other => panic!("client did not close the uncompleted SSE request after cancelling: {other:?}"),
+        }
+    }
+    assert_no_prompt_request(&next, "after cancellation but before explicit send");
+    session.write_input(b"!").unwrap();
+    capture.wait(&mut session, "edit the restored draft", |v| composer_row(v, '❯', &format!("{DRAFT}!")));
+    session.write_input(b"\x15").unwrap();
+    capture.wait(&mut session, "discard edited draft", |v| composer_row(v, '❯', ""));
+    session.write_input(format!("{NEXT}\r").as_bytes()).unwrap();
+    let follow = next.next_request(&mut session, &mut capture.bytes, "explicit request after cancelling pinned review");
+    let req: serde_json::Value = serde_json::from_slice(&follow).unwrap();
+    let messages = req["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let user_text: Vec<_> = match &last["content"] {
+        serde_json::Value::String(text) => vec![text.as_str()],
+        blocks => blocks.as_array().unwrap().iter().filter_map(|p| p["text"].as_str()).filter(|s| !s.starts_with("<system-reminder>")).collect(),
+    };
+    // The API can merge the interruption marker and the next prompt into
+    // one user message. It must not merge any of the unsubmitted busy draft.
+    assert!(user_text == [NEXT] || user_text == ["[Request interrupted by user]\n", NEXT], "unexpected follow-up text: {user_text:?}");
+    assert!(!req["messages"].to_string().contains(DRAFT));
+    capture.wait(&mut session, "normal reply and empty idle composer", |v| v.contains(REPLY) && composer_row(v, '❯', ""));
+    let (out, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&out));
+    assert_no_prompt_request(&next, "after successful follow-up and exit");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    let turns = saved["messages"].as_array().unwrap();
+    assert!(turns.ends_with(&[serde_json::json!({"role":"user", "content":NEXT}), serde_json::json!({"role":"assistant", "content":REPLY})]));
+    assert!(!saved["messages"].to_string().contains(DRAFT) && !saved["messages"].to_string().contains(NEVER));
+}
+
+#[test]
+fn live_review_pages_through_staged_sse_at_80_columns() {
+    assert_live_review("review-wide", PtySize::new(80, 24).unwrap());
+}
+
+#[test]
+fn live_review_pages_through_staged_sse_at_42_columns() {
+    assert_live_review("review-narrow", PtySize::new(42, 14).unwrap());
+}
+
+fn assert_live_review(tag: &str, size: PtySize) {
+    const QUESTION: &str = "stream numbered review fixture";
+    const DRAFT: &str = "unsent review draft";
+    const FINAL: &str = "\nreview-fixture-complete";
+    const UP: &[u8] = b"\x1b[5~";
+    const DOWN: &[u8] = b"\x1b[6~";
+    let (cwd, config) = trusted_tui_scratch(tag);
+    let id = "e1234567-0000-4000-8000-000000000091";
+    let record = config.join("data/sessions").join(format!("{id}.json"));
+    let first = "row-01-live";
+    let opening = (2..=32).map(|i| format!("\nrow-{i:02}-live")).collect::<String>();
+    let latest = "newest-live-anchor";
+    let growth = format!("{}\n{latest}", (0..180).map(|i| format!("\nextra-{i:03} {}", "新".repeat(14))).collect::<String>());
+    assert!(growth.len() > 8192);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let provider = DelayedSseProvider::on_listener(listener.try_clone().unwrap(), first, FINAL);
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", &provider.address, "--session-id", id], &[
+        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
+        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "initial composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(format!("{QUESTION}\r").as_bytes()).unwrap();
+    let body = |v: &str| -> Vec<usize> {
+        v.lines().filter_map(|row| {
+            let text = row.trim().trim_start_matches("● ");
+            text.strip_prefix("row-")?.strip_suffix("-live")?.parse().ok()
+        }).collect()
+    };
+    capture.wait(&mut session, "first delta on screen", |v| body(v) == [1]);
+    assert_wire_user_turns(&provider.requests.recv_timeout(Duration::from_secs(2)).unwrap(), &[QUESTION]);
+    let extra = ScriptedProvider::on_listener(listener, vec![]);
+    provider.send_delta(&opening);
+    let tail = capture.wait(&mut session, "live tail displaced the opening line", |v| body(v).contains(&32) && !body(v).contains(&1));
+    let tail_top = body(&tail)[0];
+    session.write_input(UP).unwrap();
+    let moved = capture.wait(&mut session, "PgUp reveals older assistant text while final SSE is held", |v| {
+        body(v).first().is_some_and(|n| *n < tail_top)
+    });
+    let mut top = body(&moved)[0];
+    while top > 1 {
+        session.write_input(UP).unwrap();
+        top = body(&capture.wait(&mut session, "PgUp reaches an earlier numbered row", |v| {
+            body(v).first().is_some_and(|n| *n < top)
+        }))[0];
+    }
+    session.write_input(DOWN).unwrap();
+    let next_page = capture.wait(&mut session, "measure one page from the top before growth", |v| {
+        body(v).first().is_some_and(|n| (2..32).contains(n))
+    });
+    let next_top = body(&next_page)[0];
+    session.write_input(UP).unwrap();
+    capture.wait(&mut session, "pin the opening again", |v| body(v).first() == Some(&1));
+    assert_no_prompt_request(&extra, "while reviewing first line");
+    provider.send_delta(&growth);
+    // The socket flush is a server fence. The next visible page change is
+    // the keyboard fence: the same step must land on the same body row.
+    session.write_input(DOWN).unwrap();
+    capture.wait(&mut session, "PgDn from the pinned position after 8 KiB of growth", |v| {
+        body(v).first() == Some(&next_top) && !v.contains(latest)
+    });
+    session.write_input(UP).unwrap();
+    capture.wait(&mut session, "PgUp restores the same first line after growth", |v| body(v).first() == Some(&1));
+    // All rows fit at either width; even a one-row page reaches the end.
+    session.write_input(&DOWN.repeat(32 + 180 + 2)).unwrap();
+    capture.wait(&mut session, "PgDn restores the actual latest body row", |v| {
+        v.lines().any(|r| r.trim() == latest) && !body(v).contains(&1)
+    });
+    session.write_input(DRAFT.as_bytes()).unwrap();
+    capture.wait(&mut session, "only explicitly typed text entered the busy draft", |v| composer_row(v, '>', DRAFT));
+    assert_no_prompt_request(&extra, "before SSE completion");
+    provider.release_final();
+    capture.wait(&mut session, "completed reply and original unsent draft", |v| {
+        composer_row(v, '❯', DRAFT) && v.contains(FINAL.trim_start())
+    });
+    session.write_input(b"!").unwrap();
+    capture.wait(&mut session, "returned draft is editable", |v| composer_row(v, '❯', "unsent review draft!"));
+    session.write_input(b"\x15").unwrap();
+    capture.wait(&mut session, "clear without submitting", |v| composer_row(v, '❯', ""));
+    let (out, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&out));
+    provider.assert_server_ok();
+    assert_no_prompt_request(&extra, "after clean exit");
+    assert_saved_turns(&record, &[("user", QUESTION), ("assistant", &format!("{first}{opening}{growth}{FINAL}"))]);
+}
+
+/// Observe the first half of a delayed loopback SSE response in the live
+/// ConPTY screen before allowing the server to finish. The final transcript
+/// must contain each chunk exactly once, regardless of renderer repaint bytes.
+#[test]
+fn delayed_sse_text_is_visible_before_completion_and_saved_once() {
+    const FIRST: &str = "首批流式正文";
+    const LAST: &str = "最终补全";
+    let (cwd, config) = trusted_tui_scratch("delayed-sse-screen");
+    let provider = DelayedSseProvider::start();
+    let address = provider.address.clone();
+    let env = [
+        ("CLAUDEX_BASE_URL", address.as_str()),
+        ("ANTHROPIC_BASE_URL", address.as_str()),
+        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+    ];
+    let id = "e1234567-0000-4000-8000-000000000003";
+    let record = config.join("data").join("sessions").join(format!("{id}.json"));
+    let mut session = spawn_tui(
+        &cwd,
+        &config,
+        &["--base-url", &address, "--session-id", id],
+        &env,
+    );
+    let mut relayed = Vec::new();
+    assert!(
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(30),
+            |bytes| screen_view(bytes).contains(PROMPT_FOOTER),
+        ),
+        "the delayed SSE fixture never reached the prompt; relayed={}",
+        sample(&relayed)
+    );
+
+    session
+        .write_input(b"stream the answer in two batches\r")
+        .expect("submit the delayed SSE prompt");
+    let mut request = None;
+    assert!(
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(30),
+            |_| {
+                request = provider.requests.try_recv().ok();
+                request.is_some()
+            },
+        ),
+        "the delayed SSE request never reached the loopback provider; screen:\n{}",
+        screen_view(&relayed)
+    );
+    assert!(
+        String::from_utf8_lossy(request.as_deref().unwrap()).contains("stream the answer in two batches"),
+        "the provider received an unexpected prompt"
+    );
+    provider
+        .first_chunk_sent
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the SSE server must flush its first batch");
+
+    assert!(
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(20),
+            |bytes| {
+                let screen = screen_view(bytes);
+                screen.contains(FIRST) && !screen.contains(LAST)
+            },
+        ),
+        "the first SSE batch was not visible before the server released the final batch; screen:\n{}",
+        screen_view(&relayed)
+    );
+    provider.assert_server_ok();
+    provider.release_final();
+
+    // The provider's final delta can still be painted by the live band. Wait
+    // for the committed assistant turn before sending the idle Ctrl+O gesture.
+    let final_answer = format!("{FIRST}；{LAST}");
+    assert!(
+        pump_until(&mut session, &mut relayed, Duration::from_secs(30), |_| {
+            std::fs::read(&record)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|saved| {
+                    saved["messages"].as_array().map(|messages| {
+                        messages.iter().any(|message| {
+                            message["role"] == "assistant"
+                                && message["content"].as_str() == Some(final_answer.as_str())
+                        })
+                    })
+                })
+                .unwrap_or(false)
+        }),
+        "no completed SSE answer in {}; screen:\n{}",
+        record.display(),
+        screen_view(&relayed)
+    );
+
+    assert!(
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(30),
+            |bytes| {
+                let screen = screen_view(bytes);
+                screen.contains(&final_answer) && screen.contains(PROMPT_FOOTER)
+            },
+        ),
+        "the completed SSE answer never returned to the prompt; screen:\n{}",
+        screen_view(&relayed)
+    );
+
+    session
+        .write_input(b"\x0f")
+        .expect("open the completed turn transcript");
+    assert!(
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(20),
+            |bytes| screen_text(bytes).contains("Showing detailed transcript"),
+        ),
+        "the completed turn transcript did not open; screen:\n{}",
+        screen_view(&relayed)
+    );
+    let transcript = screen_view(&relayed);
+    let rows: Vec<_> = transcript.lines().collect();
+    let footer = rows
+        .iter()
+        .position(|row| row.contains("Showing detailed transcript"))
+        .expect("transcript footer is visible");
+    // ConPTY can retain the preceding inline answer above the transcript frame.
+    let header = rows[..footer]
+        .iter()
+        .rposition(|row| row.trim_start().starts_with("rows ") && row.contains(" of "))
+        .expect("transcript row range is visible");
+    let messages = rows[header + 1..footer].join("\n");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).expect("saved session")).unwrap();
+    let assistants: Vec<_> = saved["messages"]
+        .as_array()
+        .expect("saved messages")
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .map(|message| message["content"].as_str().expect("assistant text"))
+        .collect();
+    assert_eq!(assistants, [final_answer.as_str()]);
+    assert!(messages.contains(FIRST) && messages.contains(LAST), "{transcript}");
+    assert_eq!(
+        messages.matches(FIRST).count(),
+        1,
+        "the first chunk should occur once in transcript rows, irrespective of raw redraws:\n{transcript}"
+    );
+    assert_eq!(
+        messages.matches(LAST).count(),
+        1,
+        "the final chunk should occur once in transcript rows:\n{transcript}"
+    );
+    provider.assert_server_ok();
+    session
+        .write_input(b"\x0f")
+        .expect("close the transcript and return to the prompt");
+    assert!(
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(20),
+            |bytes| screen_view(bytes).contains(PROMPT_FOOTER),
+        ),
+        "the prompt did not return after closing the transcript; screen:\n{}",
+        screen_view(&relayed)
+    );
+    let (bytes, code) = quit_with_exit_command(&mut session, relayed);
+    assert_eq!(code, 0, "relayed={}", sample(&bytes));
+}
+
+#[test]
+fn legacy_resume_preview_preserves_literal_xml_and_only_visible_main_chain_text() {
+    use serde_json::json;
+    const TITLE: &str = "legacy preview sample 108";
+    const ANSWER: &str = "<command-name>/DOC108</command-name> is documentation, not a command.";
+    const BODY: &str = "Show <entry>ON_108</entry> intact.";
+    let (cwd, config) = trusted_tui_scratch("legacy-xml-preview");
+    let id = "e1234567-0000-4000-8000-000000000108";
+    let source = seed_legacy_transcript(&config, &cwd, id, TITLE, ANSWER);
+    let mut file = std::fs::OpenOptions::new().append(true).open(&source).unwrap();
+    let mut parent = "pty-legacy-assistant".to_owned();
+    for (i, (role, content, meta)) in [
+        ("user", json!([{"type":"text","text":"<ide_selection>IDE_SECRET_108"},
+            {"type":"text","text":format!(" across blocks</ide_selection>\n{BODY}")}]), false),
+        ("user", json!("META_SECRET_108"), true),
+        ("assistant", json!([{"type":"tool_use", "id":"read-108", "name":"Read", "input":{"file_path":"sample108.png"}}]), false),
+        ("user", json!([{"type":"tool_result", "tool_use_id":"read-108", "content":"TOOL_SECRET_108"},
+            {"type":"text","text":"RESULT_SIBLING_108"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"aW1hZ2UxMDg="}}]), false),
+        ("assistant", json!([{"type":"text", "text":"Saved answer 108"}]), false),
+        ("user", json!([{"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"bWVkaWEtMTA4"}}]), false),
+        ("user", json!("<local-command-caveat>COMMAND_CAVEAT_108</local-command-caveat>"), true),
+        ("user", json!("<command-name>/cost</command-name>\n<command-message>cost</command-message>\n<command-args></command-args>"), false),
+        ("user", json!("<local-command-stdout>Saved cost: $0.0108</local-command-stdout>"), false),
+    ].into_iter().enumerate() {
+        let uuid = format!("pty-legacy-108-{i}");
+        writeln!(file, "{}", json!({"type":role,"uuid":uuid,"parentUuid":parent,"sessionId":id,
+            "timestamp":format!("2026-01-02T03:04:{:02}.000Z", i+7),"cwd":cwd.to_string_lossy(),
+            "isMeta":meta,"message":{"role":role,"content":content}})).unwrap();
+        parent = uuid;
+    }
+    drop(file);
+    let original = std::fs::read(&source).unwrap();
+    let provider = ScriptedProvider::start(vec![]);
+    let size = PtySize::new(110, 30).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", &provider.address], &[
+        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
+        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"), ("FORCE_COLOR", "0"),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "new composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(b"/resume\r").unwrap();
+    let selected = |v: &str| v.contains("Ctrl+R to rename") && v.lines().any(|r| r.trim() == format!("❯ {TITLE}"));
+    capture.wait(&mut session, "selected legacy row", selected);
+    let native_dir = config.join("data/sessions");
+    let native_files = || -> std::collections::BTreeSet<_> {
+        if !native_dir.exists() { return Default::default(); }
+        std::fs::read_dir(&native_dir).unwrap().map(|e| e.unwrap().file_name()).collect()
+    };
+    let before = native_files();
+    session.write_input(b"\x16").unwrap();
+    let preview = capture.wait(&mut session, "legacy Ctrl+V preview", |v| v.contains("Enter to resume"));
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert_eq!(native_files(), before, "preview imported a session");
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(&mut session, "Esc returns to legacy list", selected);
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(&mut session, "Esc returns to composer", |v| !v.contains("Ctrl+R to rename") && composer_row(v, '❯', ""));
+    let (out, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&out));
+    assert_eq!(std::fs::read(source).unwrap(), original);
+    assert_eq!(native_files(), before);
+    assert_no_prompt_request(&provider, "after previewing a legacy transcript without resuming");
+
+    let rows: Vec<_> = preview.lines().filter(|&r| r != "❯ /resume" && (r.starts_with("❯ ") || r.starts_with("● ") || r.trim_start().starts_with("⎿ "))).collect();
+    assert_eq!(rows, [format!("❯ {TITLE}"), format!("● {ANSWER}"), format!("❯ {BODY}"),
+        "● Saved answer 108".into(), "❯ /cost".into(), "  ⎿  Saved cost: $0.0108".into()], "{preview}");
+    for hidden in ["IDE_SECRET_108", "across blocks", "</ide_selection>", "META_SECRET_108", "TOOL_SECRET_108",
+        "RESULT_SIBLING_108", "aW1hZ2UxMDg=", "bWVkaWEtMTA4", "COMMAND_CAVEAT_108"] {
+        assert!(!preview.contains(hidden), "legacy preview exposed {hidden}:\n{preview}");
+    }
+}
+
+#[test]
+fn native_resume_preview_preserves_literal_xml_roles_and_local_command_output() {
+    const TITLE: &str = "native-xml-probe-106";
+    const USER: &str = "Config <entry>ON_106</entry> then continue";
+    const ANSWER: &str = "Literal <command-name>/SAMPLE_106</command-name> is user documentation.";
+    const STDOUT: &str = "Total cost:            $0.0106";
+    let (cwd, config) = trusted_tui_scratch("native-xml-preview");
+    let id = "e1234567-0000-4000-8000-000000000106";
+    let messages = serde_json::json!([
+        {"role":"user", "content":USER}, {"role":"assistant", "content":ANSWER},
+        {"role":"user", "content":"Next question 106"}, {"role":"assistant", "content":"Next answer 106"},
+    ]);
+    // record_local_command persists these three rows only on the rich track.
+    // Seed saved stdout: recomputing /cost now would not yield this amount.
+    let rich = serde_json::json!([
+        {"role":"user", "content":[{"Text":USER}]},
+        {"role":"assistant", "content":[{"Text":ANSWER}]},
+        {"role":"user", "isMeta":true, "content":[{"Text":"<local-command-caveat>HIDDEN_CAVEAT_106</local-command-caveat>"}]},
+        {"role":"user", "content":[{"Text":"<command-name>/cost</command-name>\n            <command-message>cost</command-message>\n            <command-args></command-args>"}]},
+        {"role":"user", "content":[{"Text":format!("<local-command-stdout>{STDOUT}</local-command-stdout>")}]},
+        {"role":"user", "content":[{"Text":"Next question 106"}]},
+        {"role":"assistant", "content":[{"Text":"Next answer 106"}]},
+    ]);
+    let record = seed_native_session(&config, &cwd, id, TITLE, None, 10, 10, messages.clone());
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    saved["rich_history"] = rich.clone();
+    let original = serde_json::to_vec(&saved).unwrap();
+    std::fs::write(&record, &original).unwrap();
+
+    let provider = ScriptedProvider::start(vec![]);
+    let size = PtySize::new(110, 30).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", &provider.address], &[
+        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
+        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"), ("FORCE_COLOR", "0"),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "new composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(b"/resume\r").unwrap();
+    capture.wait(&mut session, "selected native XML session", |v| v.lines().any(|r| r.trim() == format!("❯ {TITLE}")));
+    let session_files = || std::fs::read_dir(record.parent().unwrap()).unwrap()
+        .map(|entry| entry.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+    let before = session_files();
+    session.write_input(b"\x16").unwrap();
+    let preview = capture.wait(&mut session, "Ctrl+V preview", |v| v.contains("Enter to resume"));
+    assert_eq!(session_files(), before, "preview created or removed a session");
+    assert_eq!(std::fs::read(&record).unwrap(), original, "preview rewrote the source record");
+    session.write_input(b"\r").unwrap();
+    capture.wait(&mut session, "resumed the previewed session", |v| v.contains(&format!("Resumed session: {id}")) && composer_row(v, '❯', ""));
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "reading view", |v| v.contains("to show all"));
+    session.write_input(b"\x05").unwrap();
+    let reader = capture.wait(&mut session, "expanded reading view", |v| v.contains("to collapse"));
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "returned composer", |v| composer_row(v, '❯', "") && !v.contains("to collapse"));
+    let (out, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&out));
+    assert_no_prompt_request(&provider, "after preview, resume and exit");
+    let after: serde_json::Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    assert_eq!(after["messages"], messages);
+    assert_eq!(after["rich_history"], rich);
+
+    let expected = [format!("❯ {USER}"), format!("● {ANSWER}"), "❯ /cost".into(), format!("  ⎿  {STDOUT}"),
+        "❯ Next question 106".into(), "● Next answer 106".into()];
+    for (stage, view) in [("Ctrl+O expanded", &reader), ("Ctrl+V preview", &preview)] {
+        for hidden in ["HIDDEN_CAVEAT_106", "<local-command-caveat>", "<local-command-stdout>", "<command-message>", "<command-args>"] {
+            assert!(!view.contains(hidden), "{stage} leaked {hidden}:\n{view}");
+        }
+        let rows: Vec<_> = view.lines().filter(|&r| r != "❯ /resume" && (r.starts_with("❯ ") || r.starts_with("● ") || r.trim_start().starts_with("⎿ "))).collect();
+        assert_eq!(rows, expected, "{stage} body and roles:\n{view}");
+    }
+}
+
+#[test]
+fn resumed_user_text_blocks_follow_canonical_turns_without_exposing_attachments() {
+    const HEAD: &str = "Shared prompt 98";
+    const SECOND: &str = "  第一行\n    正文  qv第二段";
+    const END: &str = " 末尾";
+    const QUERY: &str = "qv第二段";
+    const DRAFT: &str = "unsent resume check 98";
+    const A1: &str = "Saved first answer";
+    const A2: &str = "Saved second answer";
+    const IMAGE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
+    let (cwd, config) = trusted_tui_scratch("resume-split-user-blocks");
+    let id = "e1234567-0000-4000-8000-000000000098";
+    let messages = serde_json::json!([
+        {"role":"user", "content":format!("{HEAD}{SECOND}{END}")}, {"role":"assistant", "content":A1},
+        {"role":"user", "content":HEAD}, {"role":"assistant", "content":A2},
+    ]);
+    let rich = serde_json::json!([
+        {"role":"user", "content":[{"Text":HEAD}, {"Text":SECOND}, {"Text":END}]},
+        {"role":"assistant", "content":[{"ToolUse":{"id":"read-98", "name":"Read", "input":{"file_path":"sample98.txt"}}}]},
+        {"role":"user", "content":[{"ToolResult":{"id":"read-98", "content":"tool proof 98", "is_error":false}}]},
+        {"role":"user", "isMeta":true, "content":[{"Text":"META_ONLY_98"}]},
+        {"role":"assistant", "content":[{"Text":A1}]},
+        {"role":"user", "content":[{"Text":HEAD}, {"Text":"PLAIN_ATTACHMENT_98"}, {"Image":IMAGE},
+            {"InstructionAttachment":{"path":"rules98.txt", "content":"INSTRUCTION_ONLY_98"}}]},
+        {"role":"assistant", "content":[{"Text":A2}]},
+    ]);
+    let record = seed_native_session(&config, &cwd, id, "canonical text blocks", None, 10, 10, messages.clone());
+    let mut source: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    source["rich_history"] = rich.clone();
+    std::fs::write(&record, serde_json::to_vec(&source).unwrap()).unwrap();
+
+    let provider = ScriptedProvider::start(vec![]);
+    let size = PtySize::new(100, 24).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", &provider.address], &[
+        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
+        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"), ("FORCE_COLOR", "0"),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "resumed composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(DRAFT.as_bytes()).unwrap();
+    capture.wait(&mut session, "draft before opening transcript", |v| composer_row(v, '❯', DRAFT));
+    session.write_input(b"\x0f").unwrap();
+    let compact = capture.wait(&mut session, "both resumed turns", |v| v.contains(A2) && v.contains("to show all"));
+    session.write_input(b"\x05").unwrap();
+    let expanded = capture.wait(&mut session, "expanded rich transcript", |v| v.contains(A2) && v.contains("to collapse"));
+    assert!(expanded.lines().any(|r| r == "Tool: Read(sample98.txt)") && expanded.lines().any(|r| r == "  ⎿  tool proof 98"),
+        "rich track was not restored:\n{expanded}");
+
+    session.write_input(b"/").unwrap();
+    capture.wait(&mut session, "current session find", |v| v.lines().last().is_some_and(|r| r.trim() == "Find:"));
+    session.write_input(QUERY.as_bytes()).unwrap();
+    capture.wait(&mut session, "query literal", |v| v.lines().last().is_some_and(|r| r.trim() == format!("Find: {QUERY}")));
+    session.write_input(b"\r").unwrap();
+    let search = capture.wait(&mut session, "search completed", |v| v.lines().last().is_some_and(|r| r.contains("1/1") || r.contains("No matches")));
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "same unsent draft", |v| composer_row(v, '❯', DRAFT));
+    session.write_input(b"!").unwrap();
+    capture.wait(&mut session, "draft still editable", |v| composer_row(v, '❯', "unsent resume check 98!"));
+    session.write_input(b"\x15").unwrap();
+    capture.wait(&mut session, "clear draft", |v| composer_row(v, '❯', ""));
+    let (out, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&out));
+    assert_no_prompt_request(&provider, "after reading saved prompts");
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    assert_eq!(saved["messages"], messages);
+    assert_eq!(saved["rich_history"], rich);
+
+    for (view, show_result) in [(&compact, false), (&expanded, true)] {
+        let mut rows = view.lines().skip_while(|r| !r.trim_start().starts_with("rows 1-"));
+        rows.next().expect("all saved turns fit on one page");
+        let mut body: Vec<_> = rows.take_while(|r| !r.contains("ctrl+o")).collect();
+        while body.last() == Some(&"") { body.pop(); }
+        let mut expected = vec!["❯ Shared prompt 98  第一行", "      正文  qv第二段 末尾", "Tool: Read(sample98.txt)"];
+        if show_result { expected.push("  ⎿  tool proof 98"); }
+        expected.extend(["● Saved first answer", "", "❯ Shared prompt 98", "● Saved second answer"]);
+        assert_eq!(body, expected, "reconstructed prompts or role markers differ:\n{view}\nfind footer: {:?}", search.lines().last());
+    }
+    assert!(search.lines().last().is_some_and(|r| r.contains("1/1")) && search.lines().any(|r| r == "      正文  qv第二段 末尾"),
+        "only the second text block of the first user turn should match:\n{search}");
+}
+
+#[test]
+fn monochrome_reading_view_distinguishes_tool_calls_at_the_48_column_boundary() {
+    const QUESTION: &str = "Inspect the sample";
+    const CALL: &str = "Read(sample.txt)";
+    const RESULT: &str = "sample result";
+    let (cwd, config) = trusted_tui_scratch("monochrome-conversation-roles");
+    let id = "e1234567-0000-4000-8000-000000000048";
+    let record = seed_native_session(&config, &cwd, id, "role markers", None, 10, 10, serde_json::json!([
+        {"role": "user", "content": QUESTION},
+        {"role": "assistant", "content": CALL},
+    ]));
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    saved["rich_history"] = serde_json::json!([
+        {"role": "user", "content": [{"Text": QUESTION}]},
+        {"role": "assistant", "content": [{"ToolUse": {"id": "read-48", "name": "Read", "input": {"file_path": "sample.txt"}}}]},
+        {"role": "user", "content": [{"ToolResult": {"id": "read-48", "content": RESULT, "is_error": false}}]},
+        {"role": "assistant", "content": [{"Text": CALL}]},
+    ]);
+    std::fs::write(record, serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let size = PtySize::new(48, 22).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", "http://127.0.0.1:9"], &[
+        ("FORCE_COLOR", "0"), ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+    ], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "resumed composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "48-column reading view", |v| v.contains("ctrl+e show all"));
+    let expanded = |v: &str| {
+        v.contains("ctrl+e collapse") && v.contains(RESULT) && v.matches(CALL).count() >= 2
+    };
+    session.write_input(b"\x05").unwrap();
+    let wide = capture.wait(&mut session, "48-column expanded reading view", expanded);
+    capture.resize(&mut session, PtySize::new(47, 20).unwrap());
+    session.write_input(b"\x05").unwrap();
+    capture.wait(&mut session, "collapsed after resize", |v| v.contains("ctrl+e show all") && !v.contains(RESULT));
+    session.write_input(b"\x05").unwrap();
+    let narrow = capture.wait(&mut session, "47-column expanded reading view", expanded);
+    session.write_input(b"\x0f").unwrap();
+    session.write_input(b"draft after resize").unwrap();
+    capture.wait(&mut session, "editable composer after closing the reading view", |v| {
+        composer_row(v, '❯', "draft after resize") && !v.contains("ctrl+e collapse")
+    });
+    session.write_input(b"\x15").unwrap();
+    capture.wait(&mut session, "draft cleared", |v| composer_row(v, '❯', ""));
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+
+    for (view, prefix) in [(&wide, "Tool: "), (&narrow, "◇ ")] {
+        // Ignore retained scrollback above the current transcript header.
+        let rows: Vec<_> = view.lines().collect();
+        let footer = rows.iter().rposition(|r| r.contains("ctrl+e")).unwrap();
+        let header = rows[..footer].iter().rposition(|r| r.trim_start().starts_with("rows ") && r.contains(" of ")).unwrap();
+        let roles: Vec<_> = rows[header + 1..footer].iter().copied()
+            .filter(|r| r.contains(QUESTION) || r.contains(CALL)).collect();
+        assert_eq!(roles, [format!("❯ {QUESTION}"), format!("{prefix}{CALL}"), format!("● {CALL}")],
+            "monochrome roles at 48 and 47 columns respectively:\n{wide}\n--- resized ---\n{narrow}");
+    }
+}
+
+#[test]
+fn markdown_table_wraps_joined_emoji_like_equal_width_ascii_after_resize() {
+    let (cwd, config) = trusted_tui_scratch("table-grapheme-wrap");
+    let id = "e1234567-0000-4000-8000-000000000028";
+    // Both cells use 34 columns: 2 + 16 + 2 + 14. At 28 columns the
+    // assistant gutter, grid and safety margin leave 18 for the cell.
+    let answer = concat!("| Payload |\n| --- |\n",
+        "| AB1234567890123456CDabcdefgh_END-A |\n",
+        "| 👩‍💻1234567890123456👩‍💻abcdefgh_END-B |");
+    seed_native_session(&config, &cwd, id, "table wrap", None, 10, 10, serde_json::json!([
+        {"role": "user", "content": "Show the table"},
+        {"role": "assistant", "content": answer},
+    ]));
+    let size = PtySize::new(80, 22).unwrap();
+    let mut session = spawn_tui_at(&cwd, &cwd, &config,
+        &["--resume", id, "--base-url", "http://127.0.0.1:9"],
+        &[("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0")], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "resumed composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(b"\x0f").unwrap();
+    let wide = capture.wait(&mut session, "wide table", |v| v.contains("to show all") && v.contains("END-B"));
+    capture.resize(&mut session, PtySize::new(28, 22).unwrap());
+    let narrow = capture.wait(&mut session, "narrow table", |v| v.lines().any(|r| r.starts_with("ctrl+o back")) && v.contains("Payload"));
+
+    // This ASCII range is the application's own logical row count, not
+    // a count of cells or visual wraps in the ConPTY replay of the emoji.
+    let total = |view: &str| -> usize {
+        view.lines().find_map(|r| r.trim().strip_prefix("rows 1-")?.split_once(" of ")?.1.parse().ok())
+            .unwrap_or_else(|| panic!("no complete transcript range:\n{view}"))
+    };
+    for view in [&wide, &narrow] {
+        assert!(view.contains("┌") && view.contains("└") && view.contains("END-A"), "{view}");
+    }
+    assert_eq!(total(&narrow), total(&wide) + 2,
+        "each equal-width table cell should gain just one continuation row:\n{wide}\n--- 28 columns ---\n{narrow}");
+    assert!(narrow.contains("abcdefgh_END-B"), "emoji row lost its intact ASCII tail:\n{narrow}");
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "back to prompt", |v| v.contains(PROMPT_FOOTER));
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+}
+
+#[test]
+fn assistant_markdown_matches_in_live_output_committed_history_and_ctrl_o() {
+    const FIRST: &str = "**TuiBold** `gap   check`";
+    const LAST: &str = "\n\n```text\n    codepoint  =  7\n```";
+    const TITLE: &str = "● TuiBold gap   check";
+    const DRAFT: &str = "editor proof";
+    let assert_answer = |view: &str, stage: &str, code_visible: bool, metadata: bool| {
+        assert_eq!(view.matches("TuiBold").count(), 1, "{stage}:\n{view}");
+        let mut rows = view.lines();
+        let title = rows.find(|row| row.contains("TuiBold")).unwrap();
+        assert!(
+            title == TITLE || (metadata && title.strip_prefix(TITLE).is_some_and(|s| s.starts_with(' '))),
+            "{stage} lost the role marker, Markdown rendering, or literal spacing:\n{view}"
+        );
+        assert!(!title.contains(['*', '`']) && !view.contains("```"), "{stage}:\n{view}");
+        assert_eq!(view.matches("codepoint").count(), usize::from(code_visible), "{stage}:\n{view}");
+        if code_visible {
+            assert_eq!(
+                rows.find(|row| row.contains("codepoint")),
+                Some("      codepoint  =  7"),
+                "{stage}: two gutter cells, four code spaces and literal inner spaces:\n{view}"
+            );
+        }
+    };
+
+    let (cwd, config) = trusted_tui_scratch("assistant-markdown-three-views");
+    let id = "e1234567-0000-4000-8000-000000000004";
+    let record = config.join("data").join("sessions").join(format!("{id}.json"));
+    let provider = DelayedSseProvider::with_chunks(FIRST, LAST);
+    let mut session = spawn_tui(
+        &cwd,
+        &config,
+        &["--base-url", &provider.address, "--session-id", id],
+        &[
+            ("CLAUDEX_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+    );
+    let mut capture = ResizeCapture::new(PtySize::default_size());
+    capture.wait(&mut session, "initial composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(b"show the format\r").unwrap();
+    let live = capture.wait(&mut session, "first SSE batch before release", |v| {
+        v.lines().any(|row| row.contains("TuiBold") && row.contains("check"))
+    });
+    assert_answer(&live, "live band", false, false);
+    session.write_input(DRAFT.as_bytes()).unwrap();
+    capture.wait(&mut session, "busy editor before final batch", |view| {
+        composer_row(view, '>', DRAFT)
+    });
+
+    provider.release_final();
+    capture.wait(&mut session, "draft returned to idle composer", |view| {
+        composer_row(view, '❯', DRAFT) && view.contains("codepoint")
+    });
+    session.write_input(b"!").unwrap();
+    let edited = format!("{DRAFT}!");
+    let committed = capture.wait(&mut session, "edited idle composer after completion", |view| {
+        composer_row(view, '❯', &edited)
+    });
+    assert_answer(&committed, "permanent terminal history", true, false);
+    session.write_input(b"\x15").unwrap();
+    capture.wait(&mut session, "idle editor cleared", |v| {
+        composer_row(v, '❯', "") && !v.contains(DRAFT)
+    });
+
+    session.write_input(b"\x0f").unwrap();
+    let detail = capture.wait(&mut session, "Ctrl+O reading view", |v| {
+        v.contains("Showing detailed transcript")
+    });
+    let rows: Vec<_> = detail.lines().collect();
+    let footer = rows.iter().rposition(|r| r.contains("Showing detailed transcript")).unwrap();
+    let header = rows[..footer].iter().rposition(|r| r.trim_start().starts_with("rows ") && r.contains(" of "))
+        .expect("the transcript row range precedes its footer");
+    assert_answer(
+        &rows[header + 1..footer].join("\n"),
+        "Ctrl+O transcript body",
+        true,
+        true,
+    );
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "return from transcript", |v| {
+        v.contains(PROMPT_FOOTER) && !v.contains("Showing detailed transcript")
+    });
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+    provider.assert_server_ok();
+
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    let assistants: Vec<_> = saved["messages"].as_array().unwrap().iter()
+        .filter(|m| m["role"] == "assistant")
+        .map(|m| m["content"].as_str().expect("stored assistant text"))
+        .collect();
+    assert_eq!(assistants, [format!("{FIRST}{LAST}").as_str()]);
+}
+
+#[test]
+fn status_uses_the_started_model_and_build_version() {
+    let (cwd, config) = trusted_tui_scratch("status-model-version");
+    let (bytes, code) = run_to_exit(
+        &[&binary().to_string_lossy(), "--version"],
+        &cwd,
+        isolated_env(&config, &cwd).as_deref(),
+        Duration::from_secs(30),
+    );
+    assert_eq!(code, 0, "{}", sample(&bytes));
+    let version_line = screen_view(&bytes);
+    let cli_version = version_line.split_whitespace().next().expect("CLI compatibility version");
+    let path = config.join("config.json");
+    let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    settings["current_provider_id"] = "fixture".into();
+    settings["customApiKeyStored"] = "rootValueCanary".into();
+    settings["providers"] = serde_json::json!([{
+        "id": "fixture", "name": "Fixture profile", "model": "fixture-model", "api_format": "anthropic",
+        "base_url": "http://fixtureUser:pwdCanary@127.0.0.1:9/pathCanary?key=queryCanary",
+        "api_key_env": "CLAUDEX_TEST_CONFIG_REFERENCE"
+    }]);
+    std::fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
+    let mut session = spawn_tui(&cwd, &config, &["--base-url", "http://127.0.0.1:9"], &[
+        ("CLAUDEX_TEST_CONFIG_REFERENCE", "shortKeyCanary"),
+    ]);
+    let mut capture = ResizeCapture::new(PtySize::default_size());
+    let welcome = capture.wait(&mut session, "initial composer", |view| {
+        view.contains(PROMPT_FOOTER) && view.contains("Claudex v")
+    });
+    let build_version = welcome.split_once("Claudex v").unwrap().1
+        .split_whitespace().next().expect("welcome build version");
+    assert_eq!(build_version, env!("CARGO_PKG_VERSION"));
+    session.write_input(b"/status\r").unwrap();
+    let status = capture.wait(&mut session, "Status tab model and version", |view| {
+        let mut body = view.lines();
+        if !body.any(|row| ["Status", "Config", "Usage"].iter().all(|t| row.contains(*t))) {
+            return false;
+        }
+        let field = |label: &str, value: &str| {
+            body.clone().any(|row| {
+                row.trim_start().strip_prefix(label).is_some_and(|field| {
+                    field.trim_start_matches(':').split_whitespace().next() == Some(value)
+                })
+            })
+        };
+        field("Model", "claude-opus-5") && field("Rust build", build_version)
+            && field("CLI compatibility", cli_version)
+            && view.contains("Authentication: API key configured")
+            && view.contains("API protocol: anthropic") && view.contains("0 connected")
+    });
+    assert!(!status.contains("Fixture profile"));
+    session.write_input(b"\t").unwrap();
+    let config_view = capture.wait(&mut session, "configured credential and endpoint", |view| {
+        view.contains("Environment reference configured") && view.contains("http://127.0.0.1:9")
+    });
+    for needle in ["shortKeyCanary", "rootValueCanary", "pwdCanary", "pathCanary", "queryCanary"] {
+        assert!(!config_view.contains(needle), "configuration field exposed {needle}");
+        assert!(!String::from_utf8_lossy(&capture.bytes).contains(needle), "terminal stream exposed {needle}");
+    }
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(&mut session, "close Status tab", |view| {
+        view.contains("Status dialog dismissed")
+    });
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+}
+
+#[test]
+fn resizing_the_prompt_keeps_the_committed_answer_and_the_editable_draft() {
+    const ANSWER: &str = "上轮回答要保留";
+    const DRAFT: &str = "草稿";
+    let (cwd, config) = trusted_tui_scratch("resize-conversation");
+    let provider = ScriptedProvider::start(vec![assistant_text(ANSWER)]);
+    let initial = PtySize::new(42, 22).unwrap();
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", &provider.address],
+        &[("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0")],
+        initial,
+    );
+    let mut capture = ResizeCapture::new(initial);
+    capture.wait(&mut session, "initial prompt", |view| {
+        view.contains(PROMPT_FOOTER)
+    });
+    session.write_input(b"first turn\r").unwrap();
+    capture.wait(&mut session, "completed turn", |view| {
+        view.contains(ANSWER) && view.contains(PROMPT_FOOTER)
+    });
+    session.write_input(DRAFT.as_bytes()).unwrap();
+    capture.wait(&mut session, "editable draft", |view| {
+        view.contains(ANSWER) && composer_row(view, '❯', DRAFT)
+    });
+    let mut draft = DRAFT.to_owned();
+    for (cols, rows, next) in [(68, 22, "宽"), (31, 22, "窄"), (42, 14, "矮")] {
+        capture.resize(&mut session, PtySize::new(cols, rows).unwrap());
+        session.write_input(next.as_bytes()).unwrap();
+        draft.push_str(next);
+        let view = capture.wait(&mut session, "editable draft after resize", |view| {
+            composer_row(view, '❯', &draft)
+        });
+        assert_eq!(view.matches(ANSWER).count(), 1, "{view}");
+        assert_eq!(view.matches(draft.as_str()).count(), 1, "{view}");
+    }
+    session.write_input(b"\x15").unwrap();
+    capture.wait(&mut session, "cleared composer", |view| {
+        view.contains(PROMPT_FOOTER) && composer_row(view, '❯', "") && !view.contains(DRAFT)
+    });
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+}
+
+#[test]
+fn resizing_during_delayed_sse_preserves_the_question_answer_and_editable_draft() {
+    const QUESTION: &str = "本轮短问题";
+    const FIRST: &str = "首批流式正文";
+    const FINAL: &str = "首批流式正文；最终补全";
+    const DRAFT: &str = "下一轮草稿";
+    const PROBE: &str = "琥";
+    let (cwd, config) = trusted_tui_scratch("resize-during-delayed-sse");
+    let provider = DelayedSseProvider::start();
+    let initial = PtySize::new(92, 30).unwrap();
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", &provider.address],
+        &[
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+        initial,
+    );
+    let mut capture = ResizeCapture::new(initial);
+    capture.wait(&mut session, "initial prompt", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
+    session.write_input(QUESTION.as_bytes()).unwrap();
+    capture.wait(&mut session, "question typed", |v| {
+        composer_row(v, '❯', QUESTION)
+    });
+    session.write_input(b"\r").unwrap();
+    capture.wait(&mut session, "first SSE batch", |v| v.contains(FIRST));
+    let request = provider
+        .requests
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
+    let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+    assert!(request["messages"].to_string().contains(QUESTION));
+
+    session.write_input(DRAFT.as_bytes()).unwrap();
+    let before = capture.wait(&mut session, "busy draft", |v| composer_row(v, '>', DRAFT));
+    let visible_once = |v: &str, draft: &str| {
+        for text in [QUESTION, FIRST, draft] {
+            assert_eq!(v.matches(text).count(), 1, "expected one {text:?}:\n{v}");
+        }
+        assert!(!v.contains("最终补全"), "premature final batch:\n{v}");
+    };
+    visible_once(&before, DRAFT);
+    assert!(!before.contains(PROBE));
+
+    capture.resize(&mut session, PtySize::new(64, 24).unwrap());
+    session.write_input(PROBE.as_bytes()).unwrap();
+    let marked = format!("{DRAFT}{PROBE}");
+    let after = capture.wait(&mut session, "busy draft after resize", |v| {
+        composer_row(v, '>', &marked)
+    });
+    visible_once(&after, &marked);
+    assert_eq!(
+        after.matches(DRAFT).count(),
+        1,
+        "stale unmarked draft:\n{after}"
+    );
+    session.write_input(b"\x7f").unwrap();
+    let restored = capture.wait(&mut session, "remove resize probe", |v| {
+        composer_row(v, '>', DRAFT) && !v.contains(PROBE)
+    });
+    visible_once(&restored, DRAFT);
+
+    provider.release_final();
+    let idle = capture.wait(&mut session, "completed answer and idle composer", |v| {
+        v.contains(FINAL) && composer_row(v, '❯', DRAFT)
+    });
+    assert_eq!(idle.matches(FINAL).count(), 1, "{idle}");
+    assert_eq!(idle.matches(DRAFT).count(), 1, "{idle}");
+    session.write_input(b"!").unwrap();
+    let edited = format!("{DRAFT}!");
+    capture.wait(&mut session, "edit original draft after completion", |v| {
+        composer_row(v, '❯', &edited) && v.contains(FINAL)
+    });
+    session.write_input(b"\x15").unwrap();
+    capture.wait(&mut session, "cleared composer", |v| {
+        composer_row(v, '❯', "") && !v.contains(DRAFT)
+    });
+    provider.assert_server_ok();
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+}
+
+#[test]
+fn a_draft_typed_during_streaming_stays_visible_and_returns_to_the_composer() {
+    const QUESTION: &str = "检查中文输入";
+    const DRAFT: &str = "先保留这份草稿";
+    let (cwd, config) = trusted_tui_scratch("live-follow-up");
+    let provider = DelayedSseProvider::start();
+    let mut session = spawn_tui(
+        &cwd,
+        &config,
+        &["--base-url", &provider.address],
+        &[
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDEX_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+    );
+    let mut bytes = Vec::new();
+    let wait = |session: &mut PtySession, bytes: &mut Vec<u8>, expected: &[&str]| {
+        assert!(
+            pump_until(session, bytes, Duration::from_secs(15), |raw| {
+                let screen = screen_view(raw);
+                expected.iter().all(|text| screen.contains(text))
+            }),
+            "expected {expected:?} on screen:\n{}",
+            screen_view(&*bytes)
+        );
+    };
+    wait(&mut session, &mut bytes, &[PROMPT_FOOTER, "claude-opus-5"]);
+    session.write_input(QUESTION.as_bytes()).unwrap();
+    wait(&mut session, &mut bytes, &[QUESTION]);
+    session.write_input(b"\r").unwrap();
+    wait(&mut session, &mut bytes, &["首批流式正文"]);
+    let request = provider.requests.recv_timeout(Duration::from_secs(1)).unwrap();
+    let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
+    assert_eq!(request["model"], "claude-opus-5");
+    assert!(request["messages"].to_string().contains(QUESTION));
+
+    session.write_input(DRAFT.as_bytes()).unwrap();
+    wait(&mut session, &mut bytes, &["首批流式正文", DRAFT]);
+    assert_eq!(screen_view(&bytes).matches(DRAFT).count(), 1);
+    provider.release_final();
+    assert!(
+        pump_until(&mut session, &mut bytes, Duration::from_secs(20), |raw| {
+            let screen = screen_view(raw);
+            screen.contains("最终补全")
+                && screen.lines().any(|row| row.trim_start().starts_with('❯') && row.contains(DRAFT))
+        }),
+        "the completed turn must return the draft to the idle composer:\n{}",
+        screen_view(&bytes)
+    );
+    session.write_input(b"\x15").unwrap();
+    wait(&mut session, &mut bytes, &[PROMPT_FOOTER]);
+    let (output, code) = quit_with_exit_command(&mut session, bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+}
+
+#[test]
+fn reference_windows_chat_shows_the_created_file_preview_and_full_transcript() {
+    let (cwd, config) = trusted_tui_scratch("reference-write-preview");
+    let content = (1..=12).map(|i| format!("<div>line-{i:02}</div>\n")).collect::<String>();
+    let provider = ScriptedProvider::start(vec![tool_use("write-ref", "Write", serde_json::json!({"file_path":"preview.html","content":content})), assistant_text("文件已创建。")]);
+    let mut session = spawn_tui(&cwd, &config, &["--base-url", &provider.address, "--allowed-tools", "Write", "--permission-mode", "acceptEdits"], &[("FORCE_COLOR", "3"), ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0")]);
+    let mut cap = ResizeCapture::new(session.size());
+    let idle_composer = |v: &str| composer_row(v, '❯', "") && v.contains("accept edits on") && !v.contains("to interrupt");
+    cap.wait(&mut session, "ready for file preview", idle_composer);
+    session.write_input("生成页面\r".as_bytes()).unwrap();
+    let idle = cap.wait(&mut session, "file result and answer committed", |v| v.contains("文件已创建。") && idle_composer(v));
+    let rows: Vec<_> = idle.lines().collect();
+    let at = |s: &str| rows.iter().position(|r| r.contains(s)).unwrap_or_else(|| panic!("missing {s}:\n{idle}"));
+    assert_eq!(at("Tool: Write(preview.html)"), at("❯ 生成页面")+2, "{idle}");
+    assert_eq!(at("⎿  Wrote 12 lines to preview.html"), at("Tool: Write(preview.html)")+1);
+    assert!(at("10 <div>line-10</div>") < at("… +2 lines (ctrl+o to expand)"));
+    assert!(!idle.contains("line-11") && !idle.contains("line-12"));
+    assert!(at("● 文件已创建。") > at("… +2 lines (ctrl+o to expand)")+1);
+    assert_eq!(std::fs::read_to_string(cwd.join("preview.html")).unwrap(), content);
+    let _first = provider.next_request(&mut session, &mut cap.bytes, "first tool request");
+    let result = provider.next_request(&mut session, &mut cap.bytes, "returning the write receipt");
+    let body = String::from_utf8(result).unwrap();
+    assert!(body.contains("File created successfully at:"));
+    assert!(!body.contains("ctrl+o to expand"));
+    session.write_input(b"\x0f").unwrap();
+    cap.wait(&mut session, "expanded file has line twelve", |v| v.contains("12 <div>line-12</div>") && v.contains("Showing detailed transcript"));
+    session.write_input(b"\x0f").unwrap();
+    cap.wait(&mut session, "back to the composer", idle_composer);
+    let (_, code) = quit_with_exit_command(&mut session, cap.bytes);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn hiding_the_footer_hint_keeps_shortcuts_and_drafts_working_after_restart() {
+    let (cwd, config) = trusted_tui_scratch("shortcut-hint-preference");
+    let start = || spawn_tui(&cwd, &config, &["--base-url", "http://127.0.0.1:9"], &[]);
+    let mut session = start();
+    let mut capture = ResizeCapture::new(session.size());
+    capture.wait(&mut session, "hint enabled by default", |v| v.contains(PROMPT_FOOTER));
+    session.write_input(b"/config\r").unwrap();
+    capture.wait(&mut session, "config search box", |v| v.contains("Search settings"));
+    session.write_input(b"show shortcut hint").unwrap();
+    capture.wait(&mut session, "filter to hint setting", |v| v.contains("Show shortcut hint") && !v.contains("Auto-compact"));
+    session.write_input(b"\r \r").unwrap();
+    capture.wait(&mut session, "config saved", |v| !v.contains("Space to change") && composer_row(v, '❯', ""));
+    let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(config.join("config.json")).unwrap()).unwrap();
+    assert_eq!(settings["showShortcutHint"], false);
+    let (_, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0);
+    let mut session = start();
+    let mut capture = ResizeCapture::new(session.size());
+    capture.wait(&mut session, "clean footer after restart", |v| composer_row(v, '❯', "") && v.contains("/effort") && !v.contains("for shortcuts"));
+    session.write_input(b"Hi?").unwrap();
+    capture.wait(&mut session, "literal punctuation", |v| composer_row(v, '❯', "Hi?") && !v.contains("for shortcuts"));
+    session.write_input(b"\x1bOP").unwrap();
+    capture.wait(&mut session, "help still works", |v| v.contains("F1 to close") && composer_row(v, '❯', "Hi?"));
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(&mut session, "draft restored", |v| composer_row(v, '❯', "Hi?") && !v.contains("F1 to close"));
+    session.write_input(b"\x15").unwrap();
+    capture.wait(&mut session, "editable prompt", |v| composer_row(v, '❯', "") && !v.contains("Hi?"));
+    let (_, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn queued_followup_keeps_the_composer_live_across_both_replies() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let first = DelayedSseProvider::on_listener(listener.try_clone().unwrap(), "第一段", "已完成");
+    let (mut session, mut capture, _) = multiline_fixture("continuous-composer", &first.address);
+    session.write_input(b"?").unwrap();
+    capture.wait(&mut session, "shortcut key opens menu", |v| v.contains("Shortcuts") && v.contains("to close"));
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(&mut session, "back to empty composer", |v| v.contains(PROMPT_FOOTER));
+    session.write_input("问题一".as_bytes()).unwrap();
+    capture.wait(&mut session, "help stays discoverable while typing", |v| v.contains("F1 for shortcuts"));
+    session.write_input(b"\x1bOP").unwrap();
+    capture.wait(&mut session, "F1 opens help without eating draft", |v| v.contains("Shortcuts") && composer_row(v, '❯', "问题一"));
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(&mut session, "draft editor restored", |v| v.contains("F1 for shortcuts") && composer_row(v, '❯', "问题一"));
+    session.write_input("\r问题二".as_bytes()).unwrap();
+    capture.wait(&mut session, "type immediately after sending", |v| {
+        v.contains("第一段") && composer_row(v, '>', "问题二")
+    });
+    let second = DelayedSseProvider::on_listener(listener, "第二段", "已完成");
+    session.write_input(b"\r").unwrap();
+    capture.wait(&mut session, "follow-up queued and editor still visible", |v| {
+        v.contains("queued for next turn") && composer_row(v, '>', "")
+    });
+    first.release_final();
+    capture.wait(&mut session, "queued provider turn started", |v| v.contains("第二段"));
+    session.write_input("A中C\x1b[DB".as_bytes()).unwrap();
+    let live = capture.wait(&mut session, "edit inside a queued turn", |v| {
+        composer_row(v, '>', "A中BC") && v.contains("第二段")
+    });
+    assert!(live.contains("第一段已完成") && live.contains("问题二"), "{live}");
+    let size = session.size();
+    assert!(pump_until(&mut session, &mut capture.bytes, Duration::from_secs(5), |bytes| {
+        let (screen, (x, y)) = terminal_view::screen_and_cursor_at(bytes, size);
+        x == 6 && screen.lines().nth(y).is_some_and(|line| composer_row(line, '>', "A中BC"))
+    }), "the cursor must stay between B and C on the editable row");
+    second.release_final();
+    let idle = capture.wait(&mut session, "draft returned without another Enter", |v| {
+        v.contains("第二段已完成") && composer_row(v, '❯', "A中BC")
+    });
+    let rows: Vec<_> = idle.lines().collect();
+    let row = |text: &str| rows.iter().position(|line| line.contains(text)).unwrap();
+    assert_eq!(row("问题二"), row("第一段已完成") + 2, "{idle}");
+    assert!(rows[row("问题二") - 1].trim().is_empty(), "{idle}");
+    assert!(!idle.contains("Run /login"), "{idle}");
+    let body = second.requests.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_wire_user_turns(&body, &["问题一", "问题二"]);
+    session.write_input("文".as_bytes()).unwrap();
+    capture.wait(&mut session, "caret preserved into idle", |v| composer_row(v, '❯', "A中B文C"));
+    session.write_input(b"\x15\x05\x15").unwrap();
+    capture.wait(&mut session, "draft cleared", |v| composer_row(v, '❯', ""));
+    first.assert_server_ok();
+    second.assert_server_ok();
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+}
+
+const MULTILINE_HINT: &str = "Multiline · Enter inserts a line · Esc to finish";
+const F6: &[u8] = b"\x1b[17~";
+
+fn multiline_fixture(tag: &str, address: &str) -> (PtySession, ResizeCapture, PathBuf) {
+    let (cwd, config) = trusted_tui_scratch(tag);
+    let id = "bd321aad-1dd2-4588-82b1-94fa5471c018";
+    let size = PtySize::new(74, 30).unwrap();
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", address, "--session-id", id, "--tools", ""],
+        &[
+            ("CLAUDEX_BASE_URL", address),
+            ("ANTHROPIC_BASE_URL", address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+        size,
+    );
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "normal prompt before F6", |v| {
+        v.contains(PROMPT_FOOTER) && composer_row(v, '❯', "") && !v.contains(MULTILINE_HINT)
+    });
+    let record = config.join("data").join("sessions").join(format!("{id}.json"));
+    (session, capture, record)
+}
+
+fn draft_lines(view: &str, marker: char, expected: &[&str]) -> bool {
+    view.lines().collect::<Vec<_>>().windows(expected.len()).any(|rows| {
+        composer_row(rows[0], marker, expected[0])
+            && rows[1..].iter().map(|row| row.trim_start()).eq(expected[1..].iter().copied())
+    })
+}
+
+fn assert_no_prompt_request(provider: &ScriptedProvider, phase: &str) {
+    match provider.requests.try_recv() {
+        Err(mpsc::TryRecvError::Empty) => {}
+        Ok(body) => panic!("unexpected POST {phase}: {}", String::from_utf8_lossy(&body)),
+        Err(error) => panic!("provider stopped {phase}: {error}"),
+    }
+}
+
+fn assert_wire_user_turns(body: &[u8], expected: &[&str]) {
+    let request: serde_json::Value = serde_json::from_slice(body).expect("Messages request JSON");
+    let users: Vec<_> = request["messages"].as_array().unwrap().iter()
+        .filter(|m| m["role"] == "user")
+        .collect();
+    assert_eq!(users.len(), expected.len(), "unexpected user turns: {users:?}");
+    for (user, &prompt) in users.iter().zip(expected) {
+        let content = &user["content"];
+        if let Some(text) = content.as_str() {
+            assert_eq!(text, prompt);
+        } else {
+            let parts: Vec<_> = content.as_array().expect("user content blocks").iter()
+                .map(|part| part["text"].as_str().expect("text-only request"))
+                .filter(|text| !text.starts_with("<system-reminder>"))
+                .collect();
+            assert_eq!(parts, [prompt], "expected one unsplit user text block");
+        }
+    }
+}
+
+fn wait_for_multiline_reply(session: &mut PtySession, capture: &mut ResizeCapture, reply: &str) {
+    let size = session.size();
+    assert!(
+        pump_until(session, &mut capture.bytes, Duration::from_secs(20), |bytes| {
+            let view = screen_view_at(bytes, size);
+            view.contains(reply) && view.contains(PROMPT_FOOTER) && composer_row(&view, '❯', "")
+        }),
+        "missing reply or idle composer:\n{}",
+        screen_view_at(&capture.bytes, size)
+    );
+}
+
+fn assert_saved_turns(record: &Path, expected: &[(&str, &str)]) {
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
+    let turns: Vec<_> = saved["messages"].as_array().unwrap().iter()
+        .map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
+        .collect();
+    assert_eq!(turns.as_slice(), expected, "{}", record.display());
+}
+
+#[test]
+fn idle_f6_multiline_paste_submits_one_exact_turn_only_after_leaving_the_mode() {
+    const FIRST: &str = "alpha  甲?";
+    const SECOND: &str = "beta  乙";
+    const REPLY: &str = "idle multiline accepted";
+    let provider = ScriptedProvider::start(vec![assistant_text(REPLY)]);
+    let (mut session, mut capture, record) = multiline_fixture("multiline-idle", &provider.address);
+    session.write_input(F6).unwrap();
+    capture.wait(&mut session, "F6 entered multiline", |v| v.contains(MULTILINE_HINT));
+    let paste = format!("\x1b[200~{FIRST}\r\n{SECOND}\x1b[201~");
+    session.write_input(paste.as_bytes()).unwrap();
+    capture.wait(&mut session, "both pasted lines in multiline editor", |v| {
+        v.contains(MULTILINE_HINT) && draft_lines(v, '❯', &[FIRST, SECOND])
+    });
+    assert_no_prompt_request(&provider, "after bracketed paste");
+
+    session.write_input(b"\rtail").unwrap();
+    capture.wait(&mut session, "plain Enter inserted a third line", |v| {
+        v.contains(MULTILINE_HINT) && draft_lines(v, '❯', &[FIRST, SECOND, "tail"])
+    });
+    assert_no_prompt_request(&provider, "after multiline Enter");
+    session.write_input(F6).unwrap();
+    capture.wait(&mut session, "F6 left multiline without submitting", |v| {
+        !v.contains(MULTILINE_HINT) && draft_lines(v, '❯', &[FIRST, SECOND, "tail"])
+    });
+    assert_no_prompt_request(&provider, "after leaving with F6");
+
+    session.write_input(b"!").unwrap();
+    capture.wait(&mut session, "editable draft after F6", |v| {
+        !v.contains(MULTILINE_HINT) && draft_lines(v, '❯', &[FIRST, SECOND, "tail!"])
+    });
+    assert_no_prompt_request(&provider, "before explicit submit");
+    session.write_input(b"\r").unwrap();
+    let prompt = format!("{FIRST}\n{SECOND}\ntail!");
+    let request = provider.next_request(&mut session, &mut capture.bytes, "submitting idle draft");
+    assert_wire_user_turns(&request, &[&prompt]);
+    wait_for_multiline_reply(&mut session, &mut capture, REPLY);
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+    assert_no_prompt_request(&provider, "after the idle session exited");
+    assert_saved_turns(&record, &[("user", &prompt), ("assistant", REPLY)]);
+}
+
+#[test]
+fn busy_f6_multiline_draft_folds_into_the_idle_editor_without_auto_submitting() {
+    const QUESTION: &str = "hold the first turn";
+    const FIRST: &str = "alpha  甲?";
+    const SECOND: &str = "beta  乙";
+    const NEXT_REPLY: &str = "follow-up multiline accepted";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let delayed = DelayedSseProvider::on_listener(listener.try_clone().unwrap(), "SSE opening", " complete");
+    let (mut session, mut capture, record) = multiline_fixture("multiline-fold", &delayed.address);
+    session.write_input(format!("{QUESTION}\r").as_bytes()).unwrap();
+    capture.wait(&mut session, "in-flight first SSE chunk", |v| {
+        v.contains("SSE opening") && !v.contains("SSE opening complete")
+    });
+    let opening = delayed.requests.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_wire_user_turns(&opening, &[QUESTION]);
+    let follow = ScriptedProvider::on_listener(listener, vec![assistant_text(NEXT_REPLY)]);
+
+    session.write_input(F6).unwrap();
+    capture.wait(&mut session, "F6 entered busy multiline", |v| v.contains(MULTILINE_HINT));
+    let paste = format!("\x1b[200~{FIRST}\r\n{SECOND}\x1b[201~");
+    session.write_input(paste.as_bytes()).unwrap();
+    capture.wait(&mut session, "pasted draft held while streaming", |v| {
+        v.contains(MULTILINE_HINT) && draft_lines(v, '>', &[FIRST, SECOND])
+    });
+    assert_no_prompt_request(&follow, "after paste while SSE was held");
+    session.write_input(b"\rbusy-tail").unwrap();
+    capture.wait(&mut session, "busy Enter inserted a line, not a queued prompt", |v| {
+        v.contains(MULTILINE_HINT) && v.lines().any(|row| row.trim_start() == "busy-tail")
+    });
+    assert_no_prompt_request(&follow, "after busy Enter");
+    delayed.release_final();
+    capture.wait(&mut session, "multiline mode and draft returned to idle", |v| {
+        v.contains("SSE opening complete") && v.contains(MULTILINE_HINT)
+            && draft_lines(v, '❯', &[FIRST, SECOND, "busy-tail"])
+    });
+    assert_no_prompt_request(&follow, "after the busy-to-idle fold");
+    session.write_input(b"\ridle-tail").unwrap();
+    capture.wait(&mut session, "Enter still edits the folded draft", |v| {
+        v.contains(MULTILINE_HINT) && draft_lines(v, '❯', &[FIRST, SECOND, "busy-tail", "idle-tail"])
+    });
+    assert_no_prompt_request(&follow, "after editing the folded draft");
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(&mut session, "Esc preserved the folded draft", |v| {
+        !v.contains(MULTILINE_HINT)
+            && draft_lines(v, '❯', &[FIRST, SECOND, "busy-tail", "idle-tail"])
+    });
+    assert_no_prompt_request(&follow, "after leaving with Esc");
+    session.write_input(b"!").unwrap();
+    capture.wait(&mut session, "edited after Esc", |v| {
+        !v.contains(MULTILINE_HINT)
+            && draft_lines(v, '❯', &[FIRST, SECOND, "busy-tail", "idle-tail!"])
+    });
+    assert_no_prompt_request(&follow, "before explicit follow-up submit");
+
+    session.write_input(b"\r").unwrap();
+    let prompt = format!("{FIRST}\n{SECOND}\nbusy-tail\nidle-tail!");
+    let body = follow.next_request(&mut session, &mut capture.bytes, "submitting folded draft");
+    assert_wire_user_turns(&body, &[QUESTION, &prompt]);
+    wait_for_multiline_reply(&mut session, &mut capture, NEXT_REPLY);
+    let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0, "{}", sample(&output));
+    delayed.assert_server_ok();
+    assert_no_prompt_request(&follow, "after the folded session exited");
+    assert_saved_turns(&record, &[
+        ("user", QUESTION), ("assistant", "SSE opening complete"),
+        ("user", &prompt), ("assistant", NEXT_REPLY),
+    ]);
 }
 
 /// Two single-select questions, answered by digits: the first digit advances to
@@ -3690,18 +5998,47 @@ fn ask_user_question_digits_and_enter_return_the_answers_to_the_model() {
         ("ANTHROPIC_BASE_URL", address.as_str()),
         ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
     ];
-    let mut session = spawn_tui(&cwd, &config, &["--allowed-tools", "AskUserQuestion"], &env);
+    let mut session = spawn_tui(
+        &cwd,
+        &config,
+        &["--base-url", &address, "--allowed-tools", "AskUserQuestion"],
+        &env,
+    );
     let mut relayed = Vec::new();
+    assert!(
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(30),
+            |bytes| screen_view(bytes).contains(PROMPT_FOOTER),
+        ),
+        "the question fixture never reached the prompt; relayed={}",
+        sample(&relayed)
+    );
 
     session
         .write_input(b"ask the lane which database and migration to use\r")
         .expect("submit a prompt that the scripted model answers with a tool call");
-    let first = provider.next_request(Duration::from_secs(90));
+    let first = provider.next_request(&mut session, &mut relayed, "opening the question dialog");
     assert!(
         String::from_utf8_lossy(&first).contains("AskUserQuestion"),
         "the turn never advertised the tool: {}",
         sample(&first)
     );
+
+    assert!(
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(30),
+            |bytes| screen_text(bytes).contains("> 1. Yes"),
+        ),
+        "the question approval never offered a one-time Yes; screen:\n{}",
+        screen_view(&relayed)
+    );
+    session
+        .write_input(b"\r")
+        .expect("allow the question tool for this call");
 
     assert!(
         pump_until(
@@ -3748,7 +6085,11 @@ fn ask_user_question_digits_and_enter_return_the_answers_to_the_model() {
         .write_input(b"\r")
         .expect("Enter submits the reviewed answers");
 
-    let second = provider.next_request(Duration::from_secs(60));
+    let second = provider.next_request(
+        &mut session,
+        &mut relayed,
+        "submitting the reviewed answers",
+    );
     let body = String::from_utf8_lossy(&second);
     assert!(
         body.contains("Postgres") && body.contains("Inline"),
@@ -3838,6 +6179,8 @@ fn mcp_elicitation_form_paints_errors_and_escapes_to_cancel() {
         &cwd,
         &config,
         &[
+            "--base-url",
+            &address,
             "--mcp-config",
             mcp_config.to_str().expect("the fixture path is UTF-8"),
             "--strict-mcp-config",
@@ -3847,11 +6190,21 @@ fn mcp_elicitation_form_paints_errors_and_escapes_to_cancel() {
         &env,
     );
     let mut relayed = Vec::new();
+    assert!(
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(30),
+            |bytes| screen_view(bytes).contains(PROMPT_FOOTER),
+        ),
+        "the elicitation fixture never reached the prompt; relayed={}",
+        sample(&relayed)
+    );
 
     session
         .write_input(b"call the fixture tool\r")
         .expect("submit the prompt that calls the MCP tool");
-    let first = provider.next_request(Duration::from_secs(90));
+    let first = provider.next_request(&mut session, &mut relayed, "opening the elicitation dialog");
     assert!(
         String::from_utf8_lossy(&first).contains("mcp__fixture__fixture_echo"),
         "the MCP tool was not advertised to the model: {}",
@@ -3896,7 +6249,11 @@ fn mcp_elicitation_form_paints_errors_and_escapes_to_cancel() {
     session
         .write_input(b"\x1b")
         .expect("Esc cancels the elicitation");
-    let second = provider.next_request(Duration::from_secs(60));
+    let second = provider.next_request(
+        &mut session,
+        &mut relayed,
+        "returning the cancelled elicitation",
+    );
     let body = String::from_utf8_lossy(&second);
     assert!(
         body.contains("cancel"),

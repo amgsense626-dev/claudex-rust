@@ -1032,10 +1032,10 @@ mod tests {
     use clap::Parser;
     use serde_json::json;
 
+    use crate::Options;
     use crate::structured_io::{
         RemoteTransportFactory, StructuredIoError, TransportKind, TransportSelection,
     };
-    use crate::Options;
 
     fn print_options() -> PrintIoOptions<'static> {
         PrintIoOptions {

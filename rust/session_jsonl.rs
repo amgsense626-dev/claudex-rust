@@ -638,53 +638,136 @@ pub fn content_replacement_entry(session_id: &str, replacements: Vec<Value>) -> 
     }
 }
 
-/// The legacy `message.content` value behind an entry, when the entry was
-/// parsed from a legacy line (or written by a fork). An entry built in memory
-/// with no `raw` content falls back to its first text block.
-pub fn entry_message_content(entry: &TranscriptEntry) -> Option<Value> {
-    if let Some(content) = entry
-        .raw
-        .get("message")
-        .and_then(|message| message.get("content"))
+pub(crate) fn branch_prompt_from_entry(entry: &TranscriptEntry) -> Option<String> {
+    if entry.kind != EntryKind::User || entry.is_meta || entry.is_compact_summary || entry.has_tool_result() {
+        return None;
+    }
+    if let Some(content) = entry.raw.get("message").and_then(|message| message.get("content"))
         .or_else(|| entry.raw.get("content"))
     {
-        return Some(content.clone());
+        return (!content_has_tool_result(Some(content)))
+            .then(|| visible_branch_prompt(content_text_blocks(Some(content))))
+            .flatten();
     }
-    entry.blocks.iter().find_map(|block| match block {
-        TranscriptBlock::Text { text } => Some(Value::String(text.clone())),
-        _ => None,
+    visible_branch_prompt(entry.blocks.iter().filter_map(TranscriptBlock::as_text).collect())
+}
+
+pub(crate) const PROMPT_WRAPPERS: [(&str, &str); 4] = [
+    ("<system-reminder>", "</system-reminder>"),
+    ("<local-command-caveat>", "</local-command-caveat>"),
+    ("<ide_selection>", "</ide_selection>"),
+    ("<ide_opened_file>", "</ide_opened_file>"),
+];
+
+fn prompt_wrapper_ends(text: &str) -> HashMap<usize, usize> {
+    let mut pairs = HashMap::new();
+    let mut pending = PROMPT_WRAPPERS.map(|_| Vec::new());
+    for (at, _) in text.match_indices('<') {
+        let rest = &text[at..];
+        for ((open, close), stack) in PROMPT_WRAPPERS.iter().zip(&mut pending) {
+            if rest.starts_with(open) {
+                stack.push(at);
+                break;
+            }
+            if rest.starts_with(close) {
+                if let Some(start) = stack.pop() {
+                    pairs.insert(start, at + close.len());
+                }
+                break;
+            }
+        }
+    }
+    pairs
+}
+
+/// Filter one message at a time. Only a block prefix or the suffix of a
+/// removed wrapper is structural. Return slices of the original blocks: a
+/// preview joins them, whereas a title can stop at the first meaningful one.
+pub(crate) fn visible_prompt_blocks(parts: Vec<&str>) -> Vec<&str> {
+    if !parts.iter().any(|part| part.contains('<')) {
+        return parts;
+    }
+    let text = parts.concat();
+    let mut pairs = None;
+    let mut visible = Vec::new();
+    let mut cursor = 0;
+    let mut ends = Vec::with_capacity(parts.len());
+    let mut end = 0;
+    for part in &parts {
+        end += part.len();
+        ends.push(end);
+    }
+    for (part, &end) in parts.iter().zip(&ends) {
+        if cursor >= end {
+            continue;
+        }
+        while cursor < end {
+            let start = end - text[cursor..end].trim_start().len();
+            let wrapper = PROMPT_WRAPPERS
+                .iter()
+                .find(|(open, _)| start < end && text[start..].starts_with(open));
+            let Some((open, _)) = wrapper else {
+                visible.push(&part[part.len() - (end - cursor)..]);
+                cursor = end;
+                continue;
+            };
+            if let Some(&after) = pairs
+                .get_or_insert_with(|| prompt_wrapper_ends(&text))
+                .get(&start)
+            {
+                cursor = after;
+                if text[cursor..].starts_with("\r\n") {
+                    cursor += 2;
+                } else if text[cursor..].starts_with('\n') {
+                    cursor += 1;
+                }
+            } else {
+                // An unclosed wrapper hides only the text block where its
+                // opening delimiter finishes, not later independent blocks.
+                cursor = ends[ends.partition_point(|&end| end < start + open.len())];
+            }
+        }
+    }
+    visible
+}
+
+fn content_text_blocks(content: Option<&Value>) -> Vec<&str> {
+    match content {
+        Some(Value::String(text)) => vec![text],
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn content_has_tool_result(content: Option<&Value>) -> bool {
+    content.and_then(Value::as_array).is_some_and(|blocks| {
+        blocks
+            .iter()
+            .any(|block| block.get("type").and_then(Value::as_str) == Some("tool_result"))
     })
 }
 
-/// Legacy `deriveFirstPrompt` (`src/commands/branch/branch.ts:38-54`): the
-/// single-line title base of a user message.
-///
-/// `content` is the legacy `message.content`: either a string or an array whose
-/// first `text` block wins. Whitespace runs collapse to one space, the result
-/// is trimmed and cut to 100 JavaScript string units; absent or blank content
-/// falls back to `Branched conversation`.
+/// Legacy `deriveFirstPrompt` uses the first meaningful visible text, collapses
+/// whitespace and cuts the title at 100 UTF-16 code units.
+pub(crate) fn visible_branch_prompt(parts: Vec<&str>) -> Option<String> {
+    let mut command_fallback = None;
+    let text = listed_user_prompt(parts, &|_| false, true, &mut command_fallback)
+        .or(command_fallback)?;
+    Some(slice_utf16_units(
+        &collapse_js_whitespace(&text),
+        100,
+    ))
+}
+
 pub fn derive_first_prompt(content: Option<&Value>) -> String {
-    const FALLBACK: &str = "Branched conversation";
-    let raw = match content {
-        Some(Value::String(text)) => text.as_str(),
-        Some(Value::Array(blocks)) => blocks
-            .iter()
-            .find(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-            .and_then(|block| block.get("text").and_then(Value::as_str))
-            .unwrap_or_default(),
-        _ => return FALLBACK.to_owned(),
-    };
-    if raw.is_empty() {
-        return FALLBACK.to_owned();
-    }
-    let collapsed = collapse_js_whitespace(raw);
-    let trimmed = collapsed.trim_matches(is_js_whitespace);
-    let sliced = slice_utf16_units(trimmed, 100);
-    if sliced.is_empty() {
-        FALLBACK.to_owned()
-    } else {
-        sliced
-    }
+    let prompt = (!content_has_tool_result(content))
+        .then(|| visible_branch_prompt(content_text_blocks(content)))
+        .flatten();
+    prompt.unwrap_or_else(|| "Branched conversation".to_owned())
 }
 
 /// `/\s+/g` with JS semantics: each maximal run of ECMAScript whitespace
@@ -2468,15 +2551,14 @@ impl LegacyTranscript {
     }
 
     fn latest_leaf_uuid_in(&self, view: &ChainView) -> Option<String> {
-        let mut best: Option<(u64, usize, String)> = None;
+        let mut best: Option<(Option<i64>, usize, String)> = None;
         for leaf in self.leaf_uuids_in(view) {
             let index = view.by_uuid.get(leaf.as_str()).copied().unwrap_or(0);
             let timestamp = self
                 .entries
                 .get(index)
                 .and_then(|entry| entry.timestamp.as_deref())
-                .and_then(parse_timestamp_ms)
-                .unwrap_or(0);
+                .and_then(parse_timestamp_ms);
             let candidate = (timestamp, index, leaf);
             if best
                 .as_ref()
@@ -2556,7 +2638,7 @@ impl LegacyTranscript {
     }
 
     fn latest_non_sidechain_message_in(&self, view: &ChainView) -> Option<String> {
-        let mut best: Option<(u64, String)> = None;
+        let mut best: Option<(i64, String)> = None;
         let mut last_in_file_order: Option<String> = None;
         for &index in &view.live {
             let entry = &self.entries[index];
@@ -2693,19 +2775,17 @@ impl LegacyTranscript {
     }
 }
 
-fn parse_timestamp_ms(timestamp: &str) -> Option<u64> {
-    // Legacy timestamps are ISO-8601. Compare lexicographically after
-    // normalising to UTC; a full calendar parse is not needed to pick a leaf.
-    let trimmed = timestamp.trim();
-    if trimmed.len() < 19 {
-        return None;
-    }
-    let digits: String = trimmed
-        .chars()
-        .take(19)
-        .filter(|character| character.is_ascii_digit())
-        .collect();
-    digits.parse::<u64>().ok()
+fn parse_timestamp_ms(timestamp: &str) -> Option<i64> {
+    let parsed = time::OffsetDateTime::parse(
+        timestamp.trim(),
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    parsed
+        .unix_timestamp_nanos()
+        .div_euclid(1_000_000)
+        .try_into()
+        .ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -2881,8 +2961,8 @@ fn slice_str(text: &str, range: std::ops::Range<usize>) -> &str {
 }
 
 /// Like [`extract_json_string_field`] but tolerates a closing quote that never
-/// arrived: returns the first `max_len` characters of the value. Legacy
-/// `extractJsonStringFieldPrefix`, used as the last-resort prompt source.
+/// arrived: returns the first `max_len` characters of the value. Retained for
+/// callers that explicitly read a JSON string prefix.
 pub fn extract_json_string_field_prefix(text: &str, key: &str, max_len: usize) -> String {
     let quoted_key = format!("\"{key}\"");
     for pattern in [format!("{quoted_key}:\""), format!("{quoted_key}: \"")] {
@@ -2928,73 +3008,69 @@ pub fn extract_first_prompt_from_head(
     head: &str,
     built_in_commands: &impl std::ops::Fn(&str) -> bool,
 ) -> String {
-    // A document BOM would sit on the first line and make it fail both the
-    // `"type":"user"` substring scan below and the JSON parse, hiding the
-    // session's first prompt from the picker. Same single document-level
-    // strip as `parse_transcript`.
-    let head = strip_document_bom(head);
-    let mut command_fallback = String::new();
-    for line in head.lines() {
-        let has_type = line.contains("\"type\":\"user\"") || line.contains("\"type\": \"user\"");
-        if !has_type
-            || line.contains("\"tool_result\"")
-            || line.contains("\"isMeta\":true")
-            || line.contains("\"isMeta\": true")
-            || line.contains("\"isCompactSummary\":true")
-            || line.contains("\"isCompactSummary\": true")
-        {
-            continue;
-        }
+    let mut command_fallback = None;
+    for line in strip_document_bom(head).lines() {
         let Ok(value) = serde_json::from_str::<Value>(line) else {
             continue;
         };
-        if value.get("type").and_then(Value::as_str) != Some("user") {
+        if value["type"] != "user" || value["isMeta"] == true || value["isCompactSummary"] == true {
             continue;
         }
-        let Some(message) = value.get("message") else {
+        let content = value.get("message").and_then(|message| message.get("content"))
+            .or_else(|| value.get("content"));
+        if content_has_tool_result(content) {
             continue;
-        };
-        for raw in text_values(message.get("content")) {
-            let result = raw.replace('\n', " ");
-            let result = result.trim();
-            if result.is_empty() {
-                continue;
-            }
-            if let Some(name) = extract_tag(result, "command-name") {
-                let bare = name.trim_start_matches('/');
-                if bare.is_empty() || built_in_commands(bare) {
-                    if command_fallback.is_empty() {
-                        command_fallback = name;
-                    }
-                    continue;
-                }
-                let args = extract_tag(result, "command-args")
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned();
-                if args.is_empty() {
-                    if command_fallback.is_empty() {
-                        command_fallback = name;
-                    }
-                    continue;
-                }
-                return format!("{name} {args}");
-            }
-            if let Some(input) = extract_tag(result, "bash-input") {
-                return format!("! {}", input.trim());
-            }
-            if starts_with_skippable_marker(result) {
-                continue;
-            }
-            let characters: Vec<char> = result.chars().collect();
-            if characters.len() > 200 {
-                let head: String = characters[..200].iter().collect();
-                return format!("{}\u{2026}", head.trim());
-            }
-            return result.to_owned();
+        }
+        if let Some(prompt) = listed_user_prompt(content_text_blocks(content), built_in_commands, false, &mut command_fallback) {
+            return prompt;
         }
     }
-    command_fallback
+    command_fallback.unwrap_or_default()
+}
+
+pub(crate) fn listed_user_prompt(
+    parts: Vec<&str>,
+    built_in_commands: &impl Fn(&str) -> bool,
+    keep_tick: bool,
+    command_fallback: &mut Option<String>,
+) -> Option<String> {
+    let visible = visible_prompt_blocks(parts);
+    let first = visible.iter().map(|part| part.trim()).find(|part| !part.is_empty())?;
+    let is_command = first.starts_with("<command-name>") || first.starts_with("<command-message>");
+    let is_bash = first.starts_with("<bash-input>");
+    if is_command || is_bash {
+        let text = visible.concat().replace('\n', " ");
+        let text = text.trim();
+        if is_command
+            && let Some(name) = extract_tag(text, "command-name")
+        {
+            let bare = name.trim_start_matches('/');
+            let args = extract_tag(text, "command-args").unwrap_or_default();
+            let args = args.trim();
+            if !bare.is_empty() && !args.is_empty() && !built_in_commands(bare) {
+                return Some(format!("{name} {args}"));
+            }
+            command_fallback.get_or_insert(name);
+        } else if is_bash
+            && let Some(input) = text.strip_prefix("<bash-input>").and_then(|s| s.strip_suffix("</bash-input>"))
+        {
+            return Some(format!("! {}", input.trim()));
+        }
+        return None;
+    }
+    if keep_tick && first.starts_with("<tick>") {
+        return Some(first.to_owned());
+    }
+    if starts_with_skippable_marker(first) {
+        return None;
+    }
+    // A plain prompt keeps its text but not its line breaks: the one-line
+    // session summary flattens them the same way the command branch does.
+    let first = first.replace(['\n', '\r'], " ");
+    if let Some((cut, _)) = first.char_indices().nth(200) {
+        return Some(format!("{}…", first[..cut].trim()));
+    }
+    Some(first)
 }
 
 /// Legacy `extractTag` for the plain, non-nested case the transcript markers
@@ -3026,21 +3102,6 @@ pub(crate) fn extract_session_tag(tail: &str) -> Option<String> {
         .rev()
         .find(|line| line.starts_with("{\"type\":\"tag\""))?;
     extract_last_json_string_field(line, "tag").filter(non_empty)
-}
-
-/// Concatenate the text values of a legacy `message.content` (string, or an
-/// array where only `text` blocks carry prompt text).
-fn text_values(content: Option<&Value>) -> Vec<String> {
-    match content {
-        Some(Value::String(text)) => vec![text.clone()],
-        Some(Value::Array(blocks)) => blocks
-            .iter()
-            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 /// Read exactly the first and last [`LITE_READ_BUF_SIZE`] bytes of a transcript.
@@ -3197,16 +3258,9 @@ pub fn lite_metadata_from_window(
     // Legacy joins the first-prompt sources with `||`, so both `undefined` and
     // `''` are falsy and the next source is tried. `non_empty` keeps that
     // behaviour instead of letting a zero-length `lastPrompt` clear the chain.
-    let first_prompt = [
-        extract_last_json_string_field(tail, "lastPrompt"),
-        Some(extract_first_prompt_from_head(head, built_in_commands)),
-        Some(extract_json_string_field_prefix(head, "content", 200)),
-        Some(extract_json_string_field_prefix(head, "text", 200)),
-    ]
-    .into_iter()
-    .flatten()
-    .find(non_empty)
-    .unwrap_or_default();
+    let first_prompt = extract_last_json_string_field(tail, "lastPrompt")
+        .filter(non_empty)
+        .unwrap_or_else(|| extract_first_prompt_from_head(head, built_in_commands));
     // The title chain is joined with `??`, not `||`: an empty `customTitle` the
     // SDK wrote to *clear* a title still beats falling back to an AI title, so
     // the first present value wins even when it is zero-length.
@@ -3253,19 +3307,10 @@ pub fn lite_metadata_from_window(
     }
 }
 
-/// Legacy `Date.parse` on an ISO-8601 `timestamp` value: epoch milliseconds,
-/// or `None` when the value does not parse (`Date.parse` → NaN → the legacy
-/// `createdAt` stays `undefined`). Millisecond precision matches
-/// `new Date().toISOString()`; the fractional and offset forms `Date.parse`
-/// accepts are handled via RFC 3339.
+/// Nonnegative epoch milliseconds for the session list's `createdAt` field.
+/// Invalid and pre-epoch timestamps cannot populate that field.
 pub(crate) fn parse_iso_timestamp_ms(value: &str) -> Option<u64> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    chrono::DateTime::parse_from_rfc3339(trimmed)
-        .ok()
-        .and_then(|parsed| parsed.timestamp_millis().try_into().ok())
+    parse_timestamp_ms(value)?.try_into().ok()
 }
 
 /// JS truthiness for a scanned string: `""` is falsy, so a legacy `||` chain
@@ -4216,10 +4261,6 @@ fn legacy_message_content(message: &RichMessage) -> Value {
     Value::Array(message.content.iter().map(legacy_block_json).collect())
 }
 
-fn legacy_now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
-}
-
 fn legacy_model_name() -> String {
     std::env::var("ANTHROPIC_MODEL")
         .or_else(|_| std::env::var("CLAUDE_MODEL"))
@@ -4398,18 +4439,18 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
             lines.push(legacy_queue_operation_line(
                 "enqueue",
                 &session.id,
-                &legacy_now(),
+                &crate::timestamps::now_iso(),
                 queued,
             )?);
             lines.push(legacy_queue_operation_line(
                 "dequeue",
                 &session.id,
-                &legacy_now(),
+                &crate::timestamps::now_iso(),
                 None,
             )?);
         }
         let uuid = crate::api::new_uuid();
-        let timestamp = legacy_now();
+        let timestamp = crate::timestamps::now_iso();
         let kind = if turn.role == "assistant" {
             EntryKind::Assistant
         } else {
@@ -6479,6 +6520,42 @@ mod tests {
             assert!(value.get("isSidechain").is_none(), "{value}");
             assert!(value.get("type").is_some(), "{value}");
         }
+    }
+
+    #[test]
+    fn resume_uses_the_latest_instant_within_a_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("history.jsonl");
+        let body = r#"{"type":"user","uuid":"u","sessionId":"rapid","timestamp":"2026-01-01T00:00:00.100Z","message":{"content":"question"}}
+{"type":"assistant","uuid":"a","parentUuid":"u","timestamp":"2026-01-01T00:00:00.900Z","message":{"content":"latest reply"}}
+{"type":"assistant","uuid":"b","parentUuid":"u","timestamp":"2026-01-01T00:00:00.400Z","message":{"content":"older branch"}}"#;
+        fs::write(&source, body).unwrap();
+        let locator = crate::session::SessionLocator::new(dir.path()).unwrap();
+        locator.import_legacy(&source, None).unwrap();
+
+        let reopened = crate::session::SessionLocator::new(dir.path()).unwrap();
+        let session = reopened.load("rapid").unwrap();
+        let messages: Vec<_> = session
+            .messages
+            .iter()
+            .map(|msg| msg.content.as_str())
+            .collect();
+        assert_eq!(messages, ["question", "latest reply"]);
+        let transcript = reopened.read_legacy(&source).unwrap();
+        assert_eq!(transcript.latest_leaf_uuid().as_deref(), Some("a"));
+        assert_eq!(fs::read_to_string(&source).unwrap(), body);
+    }
+
+    #[test]
+    fn resume_uses_the_latest_instant_across_offsets_and_ignores_invalid_dates() {
+        let text = r#"{"type":"user","uuid":"u","timestamp":"1969-12-31T20:00:00Z","content":"question"}
+{"type":"assistant","uuid":"a","parentUuid":"u","timestamp":"1969-12-31T23:00:00Z","content":"latest reply"}
+{"type":"assistant","uuid":"b","parentUuid":"u","timestamp":"1970-01-01T00:30:00+02:00","content":"older branch"}
+{"type":"assistant","uuid":"tie","parentUuid":"u","timestamp":"1970-01-01T00:00:00+01:00","content":"same instant as a"}
+{"type":"assistant","uuid":"c","parentUuid":"u","timestamp":"2099-13-01T00:00:00Z","content":"invalid date"}"#;
+        let transcript = parse_transcript(Path::new("history.jsonl"), text);
+        assert_eq!(transcript.latest_leaf_uuid().as_deref(), Some("tie"));
+        assert_eq!(transcript.main_conversation_chain(), [0, 1]);
     }
 
     #[test]

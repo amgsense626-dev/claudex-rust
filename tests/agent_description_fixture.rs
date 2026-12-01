@@ -40,6 +40,47 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "support/agent_config_routes.rs"]
+mod agent_routes;
+
+mod agent_controls_wire {
+    include!("support/agent_controls_wire.rs");
+
+    #[test]
+    fn a_tier_cannot_authorize_a_literal_deployment_by_expanding_its_name_again() {
+        let mut call = args("general-purpose");
+        call["model_tier"] = json!("fast");
+        let settings = json!({
+            "availableModels": [PARENT, "Lab/Allowed"],
+            "modelSelection": {"fast":{"providerId":"lab", "model":"opus"}, "quality":"Lab/Allowed"}
+        });
+        chat_exchange_expect(&[], &[], call, settings, Some("not allowed"));
+    }
+
+    #[test]
+    fn markdown_tier_reaches_the_child_without_expanding_a_compat_deployment_id() {
+        let plugin = tempfile::tempdir().unwrap();
+        let root = plugin.path();
+        std::fs::create_dir(root.join(".claude-plugin")).unwrap();
+        std::fs::write(root.join(".claude-plugin/plugin.json"), r#"{"name":"wire-probe"}"#).unwrap();
+        std::fs::create_dir(root.join("agents")).unwrap();
+        std::fs::write(
+            root.join("agents/markdown-reviewer.md"),
+            "---\nname: markdown-reviewer\ndescription: Check the deployment\nmodelTier: 'FAST' # capability, not a model ID\n---\nReview the task.",
+        )
+        .unwrap();
+        let requests = chat_exchange_with_settings(
+            &["--plugin-dir", root.to_str().unwrap()],
+            &[("CLAUDE_CODE_SUBAGENT_MODEL", "Process/Default")],
+            args("markdown-reviewer"),
+            json!({"modelSelection": {
+                "fast": {"providerId":"lab", "model":"opus"}, "quality":"Wrong/IfReexpanded"
+            }}),
+        );
+        assert_eq!(requests[1]["model"], "opus");
+    }
+}
+
 /// The 18-byte string that used to be advertised — legacy's `description()` GETTER
 /// (`src/tools/AgentTool/AgentTool.tsx:230-232`), not what legacy sends.
 const GETTER_STRING: &str = "Launch a new agent";

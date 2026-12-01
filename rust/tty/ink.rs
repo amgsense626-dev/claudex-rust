@@ -24,9 +24,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use ratatui::style::{Color, Modifier, Style};
+#[cfg(test)]
+use ratatui::style::Color;
+use ratatui::style::{Modifier, Style};
 
-use super::cursor::display_width;
+use super::{colour::colour_code, cursor::display_width};
 
 // ---------------------------------------------------------------------------
 // ANSI codes and the style pool
@@ -125,11 +127,15 @@ fn diff_ansi_codes(from: &[AnsiCode], to: &[AnsiCode]) -> Vec<AnsiCode> {
         })
         .cloned()
         .collect();
+    // SGR 22 同时清除粗体和暗色；重新开启目标样式仍需要的强度属性。
+    let resets_intensity = kept.iter().any(is_intensity);
     for code in reduce_ansi_codes(&kept).into_iter().rev() {
         result.push(AnsiCode::raw(code.end_code.clone(), code.code));
     }
     for code in to {
-        if !start_codes_in_from.contains(code.code.as_str()) {
+        if !start_codes_in_from.contains(code.code.as_str())
+            || (resets_intensity && is_intensity(code))
+        {
             result.push(code.clone());
         }
     }
@@ -244,39 +250,6 @@ pub(crate) fn style_codes(level: i8, style: Style) -> Vec<AnsiCode> {
         codes.push(AnsiCode::new(&code, "49"));
     }
     codes
-}
-
-fn colour_code(level: i8, colour: Option<Color>, background: bool) -> Option<String> {
-    if level <= 0 {
-        return None;
-    }
-    let prefix = if background { "48" } else { "38" };
-    match colour {
-        None | Some(Color::Reset) => None,
-        Some(Color::Rgb(red, green, blue)) => Some(if level >= super::colour::LEVEL_TRUECOLOR {
-            format!("{prefix};2;{red};{green};{blue}")
-        } else if level >= super::colour::LEVEL_256 {
-            format!(
-                "{prefix};5;{}",
-                super::colour::rgb_to_ansi256(red, green, blue)
-            )
-        } else {
-            let base = super::colour::rgb_to_ansi(red, green, blue);
-            if background {
-                (base + 10).to_string()
-            } else {
-                base.to_string()
-            }
-        }),
-        Some(Color::Indexed(index)) => Some(format!("{prefix};5;{index}")),
-        Some(named) => super::colour::named_code(named).map(|base| {
-            if background {
-                (base + 10).to_string()
-            } else {
-                base.to_string()
-            }
-        }),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -899,6 +872,20 @@ fn diff_each(
     let end_y = (region.y + region.height).min(max_height);
     let end_x = (region.x + region.width).min(max_width);
 
+    if prev.width == next.width && prev.height == next.height {
+        let stride = prev.width as usize;
+        for y in region.y..end_y {
+            let base = y as usize * stride;
+            let range = base + region.x as usize..base + end_x as usize;
+            for (offset, (a, b)) in prev.cells[range.clone()].iter().zip(&next.cells[range]).enumerate() {
+                if a != b && cb(region.x + offset as i32, y, Some(a), Some(b)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
     if prev.width == next.width {
         for y in region.y..end_y {
             let prev_in = y < prev.height;
@@ -998,7 +985,50 @@ pub(crate) struct Frame {
     pub cursor_visible: bool,
 }
 
+pub(super) fn reflow_line(cells: impl Iterator<Item = usize>, width: usize) -> (usize, usize) {
+    let width = width.max(1);
+    let (mut wraps, mut column) = (0, 0);
+    for cells in cells {
+        let cells = cells.min(width);
+        if column + cells > width {
+            wraps += 1;
+            column = 0;
+        }
+        column += cells;
+    }
+    (wraps, column)
+}
+
 impl Frame {
+    pub(super) fn caret_row_after_resize(&self, width: i32) -> i32 {
+        let width = width.max(1);
+        if width >= self.viewport_width {
+            return self.cursor_y;
+        }
+        let mut row = self.cursor_y;
+        for y in 0..=self.cursor_y.min(self.screen.height) {
+            let end = if y == self.cursor_y {
+                self.cursor_x.min(self.screen.width)
+            } else {
+                (0..self.screen.width)
+                    .rev()
+                    .find(|&x| !self.screen.is_empty_cell(x, y))
+                    .map_or(0, |x| x + 1)
+            };
+            let cells = (0..end).filter_map(|x| match self.screen.cell_at(x, y).map(|c| c.width) {
+                Some(CellWidth::Wide) => Some(2),
+                Some(CellWidth::SpacerTail | CellWidth::SpacerHead) => None,
+                _ => Some(1),
+            });
+            let (wraps, column) = reflow_line(cells, width as usize);
+            row += wraps as i32;
+            if y == self.cursor_y && column == width as usize {
+                row += 1;
+            }
+        }
+        row
+    }
+
     pub(crate) fn empty(viewport_width: i32, viewport_height: i32) -> Self {
         Self {
             screen: Screen::new(0, 0),
@@ -1273,6 +1303,9 @@ fn render_frame_slice(
         current_style_id =
             transition_style(&mut screen.diff, styles, current_style_id, styles.none());
         current_hyperlink = transition_hyperlink(&mut screen.diff, &current_hyperlink, None);
+        if frame.viewport_height == 1 && y + 1 == frame.screen.height {
+            continue;
+        }
         let prev_x = screen.cursor_x;
         screen.txn(
             vec![Patch::CarriageReturn, Patch::Stdout("\n".to_owned())],
@@ -1354,21 +1387,15 @@ fn write_cell_with_style_str(screen: &mut VirtualScreen, cell: &Cell, style_str:
     let cell_width = if cell.width == CellWidth::Wide { 2 } else { 1 };
     let px = screen.cursor_x;
     let vw = screen.viewport_width;
-    if cell_width == 2 && px < vw {
-        let threshold = if cell.ch.encode_utf16().count() > 2 {
-            vw
-        } else {
-            vw + 1
-        };
-        if px + 2 >= threshold {
-            return false;
-        }
+    if cell_width == 2 && px < vw && px + cell_width > vw {
+        return false;
     }
     if !style_str.is_empty() {
         screen.diff.push(Patch::StyleStr(style_str.to_owned()));
     }
-    let compensation = cell_width == 2 && needs_width_compensation(&cell.ch);
-    if compensation && px + 1 < vw {
+    let compensation =
+        cell_width == 2 && px + cell_width < vw && needs_width_compensation(&cell.ch);
+    if compensation {
         screen.diff.push(Patch::CursorTo(px + 2));
         screen.diff.push(Patch::Stdout(" ".to_owned()));
         screen.diff.push(Patch::CursorTo(px + 1));
@@ -1678,6 +1705,29 @@ mod tests {
     }
 
     #[test]
+    fn a_full_width_grapheme_is_drawn_in_the_last_two_columns() {
+        let mut virtual_screen = VirtualScreen {
+            cursor_x: 8,
+            cursor_y: 0,
+            viewport_width: 10,
+            diff: Vec::new(),
+        };
+        for symbol in ["👩‍💻", "❤️", "界"] {
+            virtual_screen.cursor_x = 8;
+            virtual_screen.diff.clear();
+            let cell = Cell {
+                ch: symbol.to_owned(),
+                style_id: 0,
+                width: CellWidth::Wide,
+                hyperlink: None,
+            };
+            assert!(write_cell_with_style_str(&mut virtual_screen, &cell, ""));
+            assert_eq!(virtual_screen.diff, vec![Patch::Stdout(symbol.to_owned())]);
+            assert_eq!(virtual_screen.cursor_x, 10);
+        }
+    }
+
+    #[test]
     fn transition_reverts_removed_attributes_in_reverse_order() {
         let mut pool = StylePool::new();
         let none = pool.none();
@@ -1685,6 +1735,18 @@ mod tests {
         assert_eq!(pool.transition(none, styled), "\u{1b}[31m\u{1b}[1m");
         assert_eq!(pool.transition(styled, none), "\u{1b}[22m\u{1b}[39m");
         assert_eq!(pool.transition(styled, styled), "");
+    }
+
+    #[test]
+    fn transition_restores_intensity_after_shared_reset() {
+        let mut pool = StylePool::new();
+        let bold = pool.intern(codes(&[("1", "22")]));
+        let dim = pool.intern(codes(&[("2", "22")]));
+        let both = pool.intern(codes(&[("1", "22"), ("2", "22")]));
+        assert_eq!(pool.transition(both, bold), "\u{1b}[22m\u{1b}[1m");
+        assert_eq!(pool.transition(both, dim), "\u{1b}[22m\u{1b}[2m");
+        assert_eq!(pool.transition(bold, both), "\u{1b}[2m");
+        assert_eq!(pool.transition(dim, both), "\u{1b}[1m");
     }
 
     #[test]

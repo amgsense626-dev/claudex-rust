@@ -1274,11 +1274,8 @@ mod tests {
         assert_eq!(value["result"], "the child report");
     }
 
-    /// `getAgentModel`'s Bedrock region inheritance on the forked-skill path
-    /// (agent.ts:51-95): the skill's alias model inherits the parent's eu
-    /// prefix; with no parent model the alias passes through unchanged.
     #[test]
-    fn forked_skill_inherits_the_parents_bedrock_region_prefix() {
+    fn forked_skill_defers_model_selection_until_the_provider_is_known() {
         let _guard = crate::env_guard::EnvGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");
         let dir = tempfile::tempdir().unwrap();
         write_skill(
@@ -1294,12 +1291,8 @@ mod tests {
         context.parent_model = Some("eu.anthropic.claude-opus-4-6-v1".to_owned());
         let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);
         execute_with_fork(&mut sources, &json!({"skill": "forked"}), &context).unwrap();
-        assert_eq!(
-            runner.requests()[0].0.model.as_deref(),
-            Some("eu.anthropic.claude-haiku-4-5-20251001-v1:0")
-        );
+        assert_eq!(runner.requests()[0].0.model.as_deref(), Some("haiku"));
 
-        // Absent parent model: no prefix to inherit, the alias stays raw.
         let runner = RecordingForkRunner::replying(Some("ok"));
         let context = fork_context(&runner, &definitions, &available);
         let mut sources = SkillSources::new(vec![dir.path().to_path_buf()]);

@@ -222,16 +222,10 @@ static VERTEX: Vertex = Vertex;
 const BEDROCK_ANTHROPIC_VERSION: &str = "bedrock-2023-05-31";
 const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
 
-// The Bedrock region-prefix helpers (`bedrock_is_foundation_model` through
-// `bedrock_alias_default_model`, legacy `src/utils/model/bedrock.ts` +
-// `agent.ts:59-68`) live in `crate::agents` so the Agent/Skill model
-// resolution can reach them: this module is private to `api.rs`
-// (`#[path = "providers.rs"] mod providers;`), which this lane does not own.
-// Re-imported for the provider-domain tests below, their original home.
 #[cfg(test)]
 use crate::agents::{
-    bedrock_alias_default_model, bedrock_apply_region_prefix, bedrock_extract_model_id_from_arn,
-    bedrock_inherit_parent_region_prefix, bedrock_is_foundation_model, bedrock_region_prefix,
+    bedrock_apply_region_prefix, bedrock_extract_model_id_from_arn, bedrock_inherit_parent_region_prefix,
+    bedrock_is_foundation_model, bedrock_region_prefix,
 };
 
 /// Gemini content-block indices are offset above every real block index so a
@@ -982,6 +976,58 @@ fn push_call(turn: &mut ProviderTurn, id: &str, name: &str, arguments: &Value) -
     Ok(())
 }
 
+fn chat_call_field<'a>(field: &'a Value, output_cut: bool, label: &str) -> Result<&'a str> {
+    match field {
+        Value::String(raw) => Ok(raw),
+        Value::Null if output_cut => Ok(""),
+        _ => bail!("missing or invalid Chat tool {label}"),
+    }
+}
+
+fn chat_delta_string<'a>(field: &'a Value, label: &str) -> Result<Option<&'a str>> {
+    match field {
+        Value::Null => Ok(None),
+        Value::String(text) => Ok(Some(text)),
+        _ => bail!("invalid Chat tool {label} delta: expected a string"),
+    }
+}
+
+// A partial member invalidates the whole batch: running its siblings before a
+// retry would make it unsafe to ask for a fresh set of calls.
+fn chat_tool_batch<'a>(
+    parts: impl Iterator<Item = Result<(usize, &'a str, &'a str, &'a str)>>,
+    output_cut: bool,
+) -> Result<Option<Vec<(usize, ToolCall)>>> {
+    let mut calls = Vec::new();
+    let mut ids = std::collections::BTreeSet::new();
+    for part in parts {
+        let (index, id, name, raw) = part?;
+        if id.is_empty() || name.is_empty() {
+            if output_cut {
+                return Ok(None);
+            }
+            bail!("missing Chat tool id or name");
+        }
+        if !ids.insert(id) {
+            bail!("invalid or duplicate provider tool call");
+        }
+        let args: Value = match serde_json::from_str(raw) {
+            Ok(args) => args,
+            Err(err) if output_cut && err.is_eof() => return Ok(None),
+            Err(err) => return Err(err).context("invalid Chat tool arguments"),
+        };
+        if !args.is_object() {
+            bail!("invalid or duplicate provider tool call");
+        }
+        calls.push((index, ToolCall {
+            id: id.into(),
+            name: name.into(),
+            input: normalize_provider_tool_input(name, &args),
+        }));
+    }
+    Ok(Some(calls))
+}
+
 const EFFORT_BETA: &str = "effort-2025-11-24";
 
 #[derive(Default)]
@@ -1306,6 +1352,83 @@ fn thinking_parameters(
         json!({"type":"enabled","budget_tokens":budget.min(u64::from(cap))}),
     ))
 }
+struct ChatThinking {
+    enabled: bool,
+    budget: Option<u64>,
+    level: Option<&'static str>,
+}
+
+impl ChatThinking {
+    fn resolve(max_tokens: u32, options: &RichOptions, gates: &ThinkingGates) -> Result<Self> {
+        let effort = validated_effort(options)?;
+        let intent = thinking_intent(options, gates)?;
+        if effort == Some("none") || matches!(intent, None | Some(ThinkingIntent::Disabled)) {
+            return Ok(Self { enabled: false, budget: None, level: None });
+        }
+        // Gateway deployment IDs are opaque. Only an explicit numeric budget
+        // should reserve tokens, and it must leave room in the actual wire cap.
+        let requested = match intent {
+            Some(ThinkingIntent::Budget(tokens)) => Some(tokens),
+            _ => options.thinking_budget_tokens.filter(|n| *n > 0),
+        };
+        let budget = if let Some(requested) = requested {
+            let cap = compat_max_tokens(max_tokens);
+            if cap < 2 { bail!("Chat thinking budget requires an output limit of at least 2 tokens"); }
+            Some(requested.min(u64::from(cap - 1)))
+        } else {
+            None
+        };
+        let level = match effort {
+            Some("low") => Some("low"),
+            Some("medium") => Some("medium"),
+            Some("high" | "max") => Some("high"),
+            Some(n) if n.parse::<i64>().is_ok() => Some("high"),
+            _ => None,
+        };
+        Ok(Self { enabled: true, budget, level })
+    }
+
+    fn report(&self, switch_only: bool) -> super::EffortReport {
+        use super::EffortReport as E;
+        if !self.enabled { return E::Off; }
+        match (self.level.filter(|_| !switch_only), self.budget) {
+            (Some(level), Some(tokens)) => E::RequestedWithBudget { level: level.into(), tokens },
+            (Some(level), None) => E::Requested(level.into()),
+            (None, Some(tokens)) => E::Budget(tokens),
+            (None, None) if switch_only => E::SwitchOnly,
+            (None, None) => E::Auto,
+        }
+    }
+}
+
+fn responses_level(effort: Option<&str>) -> &str {
+    match effort {
+        Some("max") => "high",
+        Some(n) if n.parse::<i64>().is_ok() => "high",
+        Some(level) => level,
+        None => "medium",
+    }
+}
+
+pub(super) fn effort_report(kind: ProviderKind, model: &str, max_tokens: u32, options: &RichOptions, switch_only: bool) -> Result<super::EffortReport> {
+    use super::EffortReport as E;
+    let gates = ThinkingGates::from_env();
+    if kind == ProviderKind::OpenAiChat {
+        return Ok(ChatThinking::resolve(max_tokens, options, &gates)?.report(switch_only));
+    }
+    let effort = validated_effort(options)?;
+    let intent = thinking_intent(options, &gates)?;
+    let thinking = thinking_parameters(model, kind, max_tokens, intent, &gates)?;
+    Ok(match kind {
+        ProviderKind::OpenAiResponses | ProviderKind::Gemini if effort == Some("none") || thinking.is_none() => E::Off,
+        ProviderKind::OpenAiResponses => E::Requested(responses_level(effort).into()),
+        ProviderKind::Gemini => match effort { Some(level) => E::Budget(gemini_thinking_budget(level)?.into()), None => E::Auto },
+        _ if matches!(intent, Some(ThinkingIntent::Disabled)) => E::Off,
+        _ if let Some(level) = effort && supports_effort(model, kind, &gates) => E::Requested(applied_effort(model, kind, level, &gates).into()),
+        _ => thinking.and_then(|v| v["budget_tokens"].as_u64()).map_or(E::Auto, E::Budget),
+    })
+}
+
 
 /// The session latch behind the first-party 1h-TTL decision
 /// (`src/services/api/claude.ts:409-430`).
@@ -2190,30 +2313,13 @@ impl ProviderAdapter for Chat {
         if let Some(c) = choice(options, ProviderKind::OpenAiChat)? {
             body["tool_choice"] = c;
         }
-        validated_effort(options)?;
         let gates = ThinkingGates::from_env();
-        let intent = thinking_intent(options, &gates)?;
-        // Legacy writes this key UNCONDITIONALLY (`openaiCompat.ts:248-249`:
-        // `enable_thinking: input.thinking?.type === 'enabled' ||
-        // input.thinking?.type === 'adaptive'`), so a request with no thinking
-        // intent still carries `enable_thinking: false`. The assignment used to
-        // sit inside `if intent.is_some()`, which OMITTED the key instead --
-        // and an absent key is not the same request: a provider that defaults
-        // to thinking-on reads it as "not specified", where legacy sends an
-        // explicit `false`. `thinking_parameters` already answers `None` for
-        // both `None` and `Disabled` intent (`providers.rs:579-581`), so the
-        // guard was redundant as well as wrong. Confirmed against a real oracle
-        // run: `tests/golden/tool_search_adapter_oracle.jsonl` `chat` key.
-        let thinking = thinking_parameters(model, self.kind(), max_tokens, intent, &gates)?;
-        body["enable_thinking"] = json!(thinking.is_some());
-        if let Some(thinking) = thinking.filter(|v| v["type"] == "enabled") {
-            body["thinking_budget"] = thinking["budget_tokens"].clone();
+        let plan = ChatThinking::resolve(max_tokens, options, &gates)?;
+        body["enable_thinking"] = json!(plan.enabled);
+        if let Some(budget) = plan.budget { body["thinking_budget"] = json!(budget); }
+        if let Some(level) = plan.level {
+            body["reasoning_effort"] = json!(level);
         }
-        // The chat conversion carries `params.temperature` through verbatim
-        // (`src/services/api/openaiCompat.ts:254`) — undefined drops the key,
-        // so thinking-on sends `[enable_thinking, max_tokens, messages, model,
-        // tools]` exactly as the golden `tool_search_adapter_oracle.jsonl`
-        // chat capture lists, and thinking-off adds `temperature: 1`.
         if let Some(temperature) = config_temperature(options, &gates) {
             body["temperature"] = temperature;
         }
@@ -2253,32 +2359,30 @@ impl ProviderAdapter for Chat {
         if let Some(text) = message["reasoning_content"].as_str() {
             turn.content.push(ContentBlock::Reasoning(text.into()));
         }
+        let output_cut = choices[0]["finish_reason"] == "length";
+        if output_cut {
+            turn.status = TurnStatus::Incomplete("length".into());
+        }
         if let Some(calls) = message["tool_calls"].as_array() {
-            for call in calls {
-                if call["type"] != "function" {
+            let parts = calls.iter().enumerate().map(|(i, call)| {
+                if !call.is_object() || call["type"] != "function" {
                     bail!("unsupported Chat tool type");
                 }
-                let args: Value = serde_json::from_str(
-                    call["function"]["arguments"]
-                        .as_str()
-                        .context("missing Chat tool arguments")?,
-                )
-                .context("invalid Chat tool arguments")?;
-                push_call(
-                    &mut turn,
-                    call["id"].as_str().context("missing Chat tool id")?,
-                    call["function"]["name"]
-                        .as_str()
-                        .context("missing Chat tool name")?,
-                    &args,
-                )?;
+                Ok((
+                    i,
+                    chat_call_field(&call["id"], output_cut, "id")?,
+                    chat_call_field(&call["function"]["name"], output_cut, "name")?,
+                    chat_call_field(&call["function"]["arguments"], output_cut, "arguments")?,
+                ))
+            });
+            if let Some(batch) = chat_tool_batch(parts, output_cut)? {
+                for (_, call) in batch {
+                    turn.content.push(ContentBlock::ToolUse(call.clone()));
+                    turn.tool_calls.push(call);
+                }
+            } else {
+                turn.status = TurnStatus::TruncatedToolBatch;
             }
-        }
-        // Status keys off the raw wire token, not the mapped stop reason.
-        // `chat_finish_reason` folds `length` into `max_tokens` the way legacy
-        // does, and the truncation reason stays human-readable here.
-        if choices[0]["finish_reason"].as_str() == Some("length") {
-            turn.status = TurnStatus::Incomplete("length".into());
         }
         Ok(turn)
     }
@@ -2402,14 +2506,7 @@ impl ProviderAdapter for Responses {
         if effort != Some("none")
             && thinking_parameters(model, self.kind(), max_tokens, intent, &gates)?.is_some()
         {
-            body["reasoning"] = json!({"effort":match effort {
-                // `mapEffortToResponsesReasoning` (`openaiResponsesCompat.ts:82-102`):
-                // `max` AND numeric efforts both become `high` (`:92-96`).
-                Some("max") => "high",
-                Some(level) if level.parse::<i64>().is_ok() => "high",
-                Some(level) => level,
-                None => "medium",
-            },"summary":"auto"});
+            body["reasoning"] = json!({"effort":responses_level(effort),"summary":"auto"});
         }
         // Responses conversion passes `temperature: input.temperature` through
         // (`src/services/api/openaiResponsesCompat.ts:236`); same undefined-
@@ -2678,15 +2775,9 @@ fn gemini_usage(usage: Option<&Value>) -> Option<Value> {
 /// `u32`, so the `??` branch is unreachable here. Only the upper bound is ours
 /// to apply.
 ///
-/// Note that this is the WIRE cap only. Legacy derives the Chat thinking budget
-/// before it: `paramsFromContext` computes its own `maxOutputTokens`
-/// (`src/services/api/claude.ts:1597`), caps the budget with that pre-clamp value
-/// (`:1630` `Math.min(maxOutputTokens - 1, thinkingBudget)`), and only then
-/// publishes it as the request field (`:1721` `max_tokens: maxOutputTokens`),
-/// which `:1840` clamps for the compat wire. So the budget can exceed the clamped
-/// field and callers must keep passing the original value to
-/// `thinking_parameters`.
-fn compat_max_tokens(max_tokens: u32) -> u32 {
+/// Chat also bounds an explicit thinking budget to one below this limit; a
+/// gateway may count both thinking and answer tokens against the same cap.
+pub(super) fn compat_max_tokens(max_tokens: u32) -> u32 {
     if max_tokens > 8192 { 8192 } else { max_tokens }
 }
 
@@ -3435,13 +3526,8 @@ impl RichStream {
         emit: &mut impl FnMut(RichEvent),
     ) -> Result<()> {
         let part = self.tool_parts.entry(index).or_default();
-        // Legacy overwrites identity on continuation frames rather than
-        // failing the turn: `openaiCompat.ts` does `state.id = toolCall.id`
-        // and `state.name = toolCall.function.name` unconditionally (probed:
-        // a `call-A` -> `call-B` id change and a `Read` -> `Write` name
-        // change on one index both complete with the LATER value and the
-        // fully accumulated arguments). A gateway that re-issues the id
-        // must not kill the turn.
+        // Chat may replace the id or name of a slot; its arguments remain a
+        // single append-only JSON document (openaiCompat.ts:468-477).
         if let Some(id) = id {
             part.id = id.into();
         }
@@ -3786,25 +3872,30 @@ impl RichStream {
                         // ordering space; this also avoids duplicating it in turn.content.
                         self.reasoning(usize::MAX, t, emit);
                     }
-                    if let Some(calls) = c.pointer("/delta/tool_calls").and_then(Value::as_array) {
-                        for call in calls {
+                    if let Some(calls) = c.pointer("/delta/tool_calls").filter(|v| !v.is_null()) {
+                        for call in calls.as_array().context("invalid Chat tool_calls delta")? {
+                            if self.saw_stop {
+                                bail!("Chat tool delta after finish_reason");
+                            }
                             let i =
                                 call["index"].as_u64().context("missing Chat tool index")? as usize;
+                            if call.get("type").is_some_and(|kind| !kind.is_null() && kind != "function") {
+                                bail!("invalid Chat tool type");
+                            }
+                            let function = &call["function"];
+                            if !function.is_null() && !function.is_object() {
+                                bail!("invalid Chat tool function delta");
+                            }
+                            let id = chat_delta_string(&call["id"], "id")?;
+                            let name = chat_delta_string(&function["name"], "name")?;
+                            let args = chat_delta_string(&function["arguments"], "arguments")?;
                             // The slot ordinal restarts at 0 like the text block, so it
                             // cannot be a block key. Legacy maps it through
                             // `toolIndexByOpenAIIndex` onto the shared arrival-order
                             // counter (`src/services/api/openaiCompat.ts:441-447`); the
                             // mapping is reused by every continuation frame.
                             let key = self.tool_key(i);
-                            self.tool_delta(
-                                key,
-                                call["id"].as_str(),
-                                call.pointer("/function/name").and_then(Value::as_str),
-                                call.pointer("/function/arguments")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(""),
-                                emit,
-                            )?;
+                            self.tool_delta(key, id, name, args.unwrap_or(""), emit)?;
                         }
                     }
                     if let Some(reason) = c["finish_reason"].as_str() {
@@ -4079,6 +4170,24 @@ impl RichStream {
                 bail!("stream content index collision");
             }
         }
+        if self.kind == ProviderKind::OpenAiChat {
+            let output_cut = self.turn.stop_reason.as_deref() == Some("max_tokens");
+            let tools = std::mem::take(&mut self.tool_parts);
+            let parts = tools.iter().map(|(&i, p)| {
+                let raw = if p.args.is_empty() && !output_cut { "{}" } else { &p.args };
+                Ok((i, p.id.as_str(), p.name.as_str(), raw))
+            });
+            if let Some(batch) = chat_tool_batch(parts, output_cut)? {
+                for (index, call) in batch {
+                    self.turn.tool_calls.push(call.clone());
+                    if blocks.insert(index, ContentBlock::ToolUse(call)).is_some() {
+                        bail!("stream content index collision");
+                    }
+                }
+            } else {
+                self.turn.status = TurnStatus::TruncatedToolBatch;
+            }
+        }
         for (index, part) in self.tool_parts {
             // Legacy's fallback, not an invention: `normalizeContentFromAPI`
             // does `normalizedInput = parsed ?? {}` when the streamed tool
@@ -4204,7 +4313,41 @@ mod tests {
     }
 
     #[test]
-    fn effort_wire_chat_uses_legacy_thinking_fields() {
+    fn chat_effort_numeric_budget_respects_the_wire_cap_independent_of_the_deployment_name() {
+        let gates = ThinkingGates::default();
+        let options = RichOptions {
+            reasoning_effort: Some("low".into()),
+            thinking_mode: Some("enabled".into()),
+            thinking_budget_tokens: Some(24_000),
+            ..Default::default()
+        };
+        for (max, wanted) in [(32_000, 8191), (128, 127)] {
+            let plan = ChatThinking::resolve(max, &options, &gates).unwrap();
+            assert_eq!(plan.budget, Some(wanted));
+            assert_eq!(plan.report(false).requested_level(), Some("low"));
+            assert!(plan.report(false).description().contains(&format!("{wanted} tokens")));
+            assert_eq!(plan.report(true), super::super::EffortReport::Budget(wanted));
+        }
+        assert!(ChatThinking::resolve(1, &options, &gates).is_err());
+        let _lock = crate::test_support::process_env_guard();
+        let _env = crate::test_support::EnvGuard::remove(&["CLAUDE_CODE_DISABLE_THINKING", "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "MAX_THINKING_TOKENS"]);
+        for model in ["x/sonnet-bridge", "haiku", "lab/claude-3-legacy", "custom/opaque"] {
+            for (mode, numeric, expected) in [("adaptive", None, None), ("enabled", Some(2048), Some(2048)), ("disabled", Some(2048), None)] {
+                let opts = RichOptions {
+                    reasoning_effort: Some("low".into()), thinking_mode: Some(mode.into()), thinking_budget_tokens: numeric,
+                    ..Default::default()
+                };
+                let body = CHAT.rich_body(model, 32_000, &[RichMessage::user("hi")], &opts, true).unwrap();
+                assert_eq!(body["model"], model);
+                assert_eq!(body["enable_thinking"], mode != "disabled");
+                assert_eq!(body.get("thinking_budget").and_then(Value::as_u64), expected);
+                assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), (mode != "disabled").then_some("low"));
+            }
+        }
+    }
+
+    #[test]
+    fn effort_wire_chat_distinguishes_explicit_levels_without_enabling_disabled_thinking() {
         for effort in ["none", "low", "medium", "high", "max"] {
             let options = RichOptions {
                 reasoning_effort: Some(effort.into()),
@@ -4220,13 +4363,14 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(body["enable_thinking"], effort != "none");
-            assert!(body.get("reasoning_effort").is_none());
+            let field = match effort { "none" => None, "max" => Some("high"), other => Some(other) };
+            assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), field);
             assert!(body.get("thinking_budget").is_none());
         }
         for (mode, effort, expected) in [
             ("disabled", "high", false),
-            ("enabled", "none", true),
-            ("adaptive", "none", true),
+            ("enabled", "none", false),
+            ("adaptive", "none", false),
         ] {
             let options = RichOptions {
                 reasoning_effort: Some(effort.into()),
@@ -6089,35 +6233,92 @@ mod tests {
         assert_eq!(turn.tool_calls[0].input["file_path"], "a");
     }
 
-    /// Lane D, mock-fixture parity: Chat tool name changing mid-stream for
-    /// one slot. Legacy overwrites (`state.name = ...`) and succeeds
-    /// (probe: 7 events, `message_stop`); Rust must overwrite, not bail
-    /// "tool name changed mid-stream".
+    fn finish_chat_deltas(calls: &[Value]) -> Result<ProviderTurn> {
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        let mut before_finish = |event| assert!(!matches!(event, RichEvent::ToolUse(_)), "Chat deltas must not dispatch");
+        for call in calls {
+            let frame = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
+            stream.accept(frame.to_string().as_str(), &mut before_finish)?;
+        }
+        stream.accept(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#, &mut before_finish)?;
+        stream.accept("[DONE]", &mut before_finish)?;
+        stream.finish()
+    }
+
+    fn renamed_chat_write() -> ProviderTurn {
+        finish_chat_deltas(&[
+            json!({"index":0,"id":"call-A","function":{"name":"Read","arguments":r#"{"file_path":"note.txt","#}}),
+            json!({"index":0,"function":{"name":"Write","arguments":r#""content":"payload  "}"#}}),
+        ]).unwrap()
+    }
+
     #[test]
     fn lane_d_chat_tool_name_change_mid_stream_overwrites_like_legacy() {
-        let mut stream = RichStream::new(ApiFormat::Openai);
-        stream
-            .accept(
-                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-A","function":{"name":"Read","arguments":"{}"}}]}}]}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        stream
-            .accept(
-                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"Write","arguments":"{}"}}]}}]}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        stream
-            .accept(
-                r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
-                &mut |_| {},
-            )
-            .unwrap();
-        stream.accept("[DONE]", &mut |_| {}).unwrap();
-        let turn = stream.finish().unwrap();
+        let turn = renamed_chat_write();
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].name, "Write");
+        assert_eq!(turn.tool_calls[0].id, "call-A");
+        // Write normalizes trailing spaces in a non-Markdown file; Read does not.
+        assert_eq!(turn.tool_calls[0].input, json!({"file_path":"note.txt","content":"payload"}));
+        assert!(matches!(turn.content.as_slice(), [ContentBlock::ToolUse(call)] if call == &turn.tool_calls[0]));
+    }
+
+    #[test]
+    fn chat_renamed_tool_rejects_concatenated_documents() {
+        let error = finish_chat_deltas(&[
+            json!({"index":0,"id":"call-A","function":{"name":"Read","arguments":"{}"}}),
+            json!({"index":0,"function":{"name":"Write","arguments":"{}"}}),
+        ]).unwrap_err();
+        assert_eq!(error.to_string(), "invalid Chat tool arguments");
+        assert!(error.downcast_ref::<serde_json::Error>().unwrap().is_syntax());
+    }
+
+    #[test]
+    fn chat_renamed_tool_dispatch_uses_final_name_and_input() {
+        use crate::permissions::{PermissionContext, Permissions};
+        use crate::tool_loop::{DispatchStatus, dispatch_call};
+
+        let turn = renamed_chat_write();
+        let call = &turn.tool_calls[0];
+        let context = PermissionContext::default();
+        let read_only = Permissions::with_tool_filters(Some(["Read"]), ["Write"]);
+        let denied = dispatch_call(call, &read_only, &context, |_| panic!("a renamed Write was executed under Read-only permissions"));
+        assert_eq!(denied.status, DispatchStatus::Denied);
+        assert_eq!(denied.result.id, "call-A");
+        assert!(denied.result.is_error);
+
+        let write_only = Permissions::with_tool_filters(Some(["Write"]), ["Read"]).with_grants(["Write"]);
+        let allowed = dispatch_call(call, &write_only, &context, |call| {
+            assert_eq!(call.name, "Write");
+            assert_eq!(call.input, json!({"file_path":"note.txt","content":"payload"}));
+            ToolResult::success(&call.id, "recorded in memory")
+        });
+        assert_eq!(allowed.status, DispatchStatus::Completed);
+        assert_eq!(allowed.result.content, "recorded in memory");
+    }
+
+    #[test]
+    fn chat_tool_deltas_reject_wrong_types_without_reusing_a_prior_call() {
+        let first = json!({"index":0,"id":"call-A","function":{"name":"Read","arguments":"{}"}});
+        for (next, message) in [
+            (json!({"index":0,"function":{"name":"Write","arguments":{"content":"ignored"}}}), "invalid Chat tool arguments delta"),
+            (json!({"index":0,"function":{"name":123}}), "invalid Chat tool name delta"),
+            (json!({"index":0,"id":["new-id"]}), "invalid Chat tool id delta"),
+            (json!({"index":0,"function":42}), "invalid Chat tool function delta"),
+            (json!({"index":0,"type":"other"}), "invalid Chat tool type"),
+        ] {
+            let error = finish_chat_deltas(&[first.clone(), next]).unwrap_err();
+            assert!(error.to_string().contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn chat_tool_delta_after_finish_reason_cannot_rename_a_call() {
+        let mut stream = RichStream::new(ApiFormat::Openai);
+        let mut before_finish = |event| assert!(!matches!(event, RichEvent::ToolUse(_)));
+        stream.accept(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-A","function":{"name":"Read","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#, &mut before_finish).unwrap();
+        let error = stream.accept(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"Write"}}]}}]}"#, &mut before_finish).unwrap_err();
+        assert_eq!(error.to_string(), "Chat tool delta after finish_reason");
     }
 
     /// Lane D, mock-fixture parity: Responses `response.failed` must be an
@@ -6625,6 +6826,39 @@ mod tests {
         let turn = stream.finish().unwrap();
         assert_eq!(turn.status, TurnStatus::Incomplete("length".into()));
         assert_eq!(turn.tool_calls[0].input["file_path"], "a");
+    }
+
+    #[test]
+    fn chat_cutoff_discards_all_calls_but_keeps_reason_text_and_usage() {
+        let first = json!({"index":0,"id":"whole","type":"function","function":{"name":"Read","arguments":"{}"}});
+        for (args, reason, discard) in [
+            ("{\"content\":\"partial", "length", true),
+            ("", "length", true),
+            ("{\"content\":\"partial", "tool_calls", false),
+            ("{bad}", "length", false),
+            ("null", "length", false),
+        ] {
+            let calls = json!([first, {"index":1,"id":"cut","type":"function","function":{"name":"Write","arguments":args}}]);
+            let body = json!({"choices":[{"message":{"content":"prose","tool_calls":calls},"finish_reason":reason}],"usage":{"completion_tokens":42}});
+            let json_turn = adapter(ApiFormat::Openai).turn(&body);
+            let mut stream = RichStream::new(ApiFormat::Openai);
+            let frame = json!({"choices":[{"delta":{"content":"prose","tool_calls":calls},"finish_reason":reason}],"usage":{"completion_tokens":42}}).to_string();
+            stream.accept(frame.as_str(), &mut |_| {}).unwrap();
+            stream.accept("[DONE]", &mut |_| {}).unwrap();
+            for result in [json_turn, stream.finish()] {
+                if !discard {
+                    assert!(result.is_err(), "{reason} {args:?} is not a recoverable cut");
+                    continue;
+                }
+                let turn = result.unwrap();
+                assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
+                assert_eq!(turn.stop_reason.as_deref(), Some("max_tokens"));
+                assert_eq!(turn.text(), "prose");
+                assert_eq!(turn.content.len(), 1);
+                assert!(turn.tool_calls.is_empty());
+                assert_eq!(turn.usage.as_ref().unwrap()["completion_tokens"], 42);
+            }
+        }
     }
 
     /// An Anthropic thinking block keeps its own buffer from the `reasoning`
@@ -8333,39 +8567,19 @@ mod tests {
     }
 
     #[test]
-    fn bedrock_alias_defaults_are_the_configs_bedrock_column() {
-        // `ALL_MODEL_CONFIGS` bedrock column (configs.ts:30-84) with the 3P
-        // sonnet default (`model.ts:141-142` → sonnet45, not sonnet46).
-        assert_eq!(
-            bedrock_alias_default_model("haiku"),
-            Some("us.anthropic.claude-haiku-4-5-20251001-v1:0")
-        );
-        assert_eq!(
-            bedrock_alias_default_model("sonnet"),
-            Some("us.anthropic.claude-sonnet-4-5-20250929-v1:0")
-        );
-        for alias in ["opus", "best", "opusplan"] {
-            assert_eq!(
-                bedrock_alias_default_model(alias),
-                Some("us.anthropic.claude-opus-4-6-v1")
-            );
+    fn bedrock_agent_routes_do_not_invent_a_model_for_an_unmapped_tier() {
+        let routes = crate::model_tiers::AgentModelRoutes::default();
+        let parent = "eu.anthropic.parent-deployment";
+        for tier in crate::model_tiers::ModelTier::ALL {
+            assert_eq!(routes.resolve_tier(tier, parent).unwrap(), parent);
         }
         assert_eq!(
-            bedrock_alias_default_model(" Sonnet "),
-            Some("us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+            routes.resolve(Some("anthropic.child-deployment"), parent, ProviderKind::Bedrock).unwrap(),
+            "eu.anthropic.child-deployment"
         );
-        assert_eq!(bedrock_alias_default_model("claude-opus-4-6"), None);
-        // Composed with inheritance: an alias spec under an eu parent lands on
-        // the eu profile (`getAgentModel`, agent.ts:59-68, over the resolved id).
-        let resolved = bedrock_alias_default_model("haiku").unwrap();
         assert_eq!(
-            bedrock_inherit_parent_region_prefix(
-                resolved,
-                "haiku",
-                Some("eu"),
-                ProviderKind::Bedrock
-            ),
-            "eu.anthropic.claude-haiku-4-5-20251001-v1:0"
+            routes.resolve(Some("us.anthropic.own-region"), parent, ProviderKind::Bedrock).unwrap(),
+            "us.anthropic.own-region"
         );
     }
 }

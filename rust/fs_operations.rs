@@ -63,7 +63,7 @@
 //! selection, which is the wiring recorded in this round's inventory row.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -149,9 +149,8 @@ const REVERSE_CHUNK_SIZE: usize = 1024 * 4;
 ///   into U+FFFD on both sides, which for `history.jsonl` means `JSON.parse`
 ///   throws and the entry is silently dropped (`fsOperations.ts:734-737` says
 ///   exactly this).
-/// * Lines within one 4 KiB window are yielded **newest first**: everything
-///   after the window's first newline splits on `\n` and walks backwards, so
-///   the later lines come out first.
+/// * Each window is scanned backwards up to the next `\n`. Only the unfinished
+///   line spans windows; bytes already scanned are not searched again.
 /// * Empty lines are skipped (`if (line)`, `:756`), so a trailing `\n` yields
 ///   nothing for the position after it. `\r\n` files keep the `\r` — legacy
 ///   never strips it.
@@ -161,9 +160,9 @@ const REVERSE_CHUNK_SIZE: usize = 1024 * 4;
 /// Divergence, disclosed: legacy propagates a mid-iteration read error to the
 /// consumer (`history.ts:113` catches it and treats the whole read as "no
 /// entries"). Here the file is opened and sized by [`read_lines_reverse`], and
-/// a read that fails *after* that ends the iteration quietly — the observable
-/// difference is bounded to files that mutate or vanish mid-read, and the
-/// consumers treat a short read the same way they treat the legacy error.
+/// a failure *after* that ends the iteration quietly. Short reads are filled
+/// and interruptions retried; unexpected EOF (e.g. truncation) drops the
+/// incomplete window instead of joining discontinuous bytes into a line.
 pub fn read_lines_reverse(path: &Path) -> std::io::Result<ReverseLines<std::fs::File>> {
     let file = std::fs::File::open(path)?;
     ReverseLines::new(file)
@@ -174,24 +173,29 @@ pub fn read_lines_reverse(path: &Path) -> std::io::Result<ReverseLines<std::fs::
 pub struct ReverseLines<F> {
     file: F,
     position: u64,
-    remainder: Vec<u8>,
     chunk: Vec<u8>,
-    /// Lines decoded from the current window, newest first; drained before the
-    /// next chunk is read so the iterator stays lazy one line at a time.
-    pending: VecDeque<String>,
+    end: usize,
 }
 
 impl<F: Read + Seek> ReverseLines<F> {
     /// Wrap an already-open, seekable source; its length is the end position.
     pub fn new(mut file: F) -> std::io::Result<Self> {
-        let position = file.seek(SeekFrom::End(0))?;
+        let position = Self::seek(&mut file, SeekFrom::End(0))?;
         Ok(Self {
             file,
             position,
-            remainder: Vec::new(),
             chunk: vec![0u8; REVERSE_CHUNK_SIZE],
-            pending: VecDeque::new(),
+            end: 0,
         })
+    }
+
+    fn seek(file: &mut F, pos: SeekFrom) -> std::io::Result<u64> {
+        loop {
+            match file.seek(pos) {
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                result => return result,
+            }
+        }
     }
 }
 
@@ -199,59 +203,43 @@ impl<F: Read + Seek> Iterator for ReverseLines<F> {
     type Item = String;
 
     fn next(&mut self) -> Option<String> {
-        if let Some(line) = self.pending.pop_front() {
-            return Some(line);
-        }
+        let mut reversed = Vec::new();
         loop {
-            if self.position == 0 {
-                // The last remainder is the file's first line (no newline
-                // precedes it). Legacy yields it when the loop exits.
-                if self.remainder.is_empty() {
+            if self.end == 0 {
+                let take = self.position.min(self.chunk.len() as u64) as usize;
+                if take == 0 {
                     return None;
                 }
-                let line = String::from_utf8_lossy(&self.remainder).into_owned();
-                self.remainder.clear();
-                return Some(line);
-            }
-            let take = std::cmp::min(self.chunk.len() as u64, self.position);
-            self.position -= take;
-            if self.file.seek(SeekFrom::Start(self.position)).ok()? != self.position {
-                return None;
-            }
-            let target = take as usize;
-            let mut filled = 0usize;
-            while filled < target {
-                match self.file.read(&mut self.chunk[filled..target]) {
-                    Ok(0) => break,
-                    Ok(n) => filled += n,
-                    // The disclosed divergence: a mid-read failure ends the
-                    // iteration instead of propagating.
-                    Err(_) => return None,
+                let start = self.position - take as u64;
+                if Self::seek(&mut self.file, SeekFrom::Start(start)).ok() != Some(start)
+                    || self.file.read_exact(&mut self.chunk[..take]).is_err()
+                {
+                    self.position = 0;
+                    return None;
                 }
+                self.position = start;
+                self.end = take;
             }
-            // combined = new chunk + previous remainder, exactly legacy's
-            // `Buffer.concat([chunk, remainder])` (`fsOperations.ts:744-747`).
-            let mut combined = Vec::with_capacity(filled + self.remainder.len());
-            combined.extend_from_slice(&self.chunk[..filled]);
-            combined.append(&mut self.remainder);
 
-            let Some(first_newline) = combined.iter().position(|b| *b == 0x0a) else {
-                // No newline in the window: everything carries back as bytes.
-                self.remainder = combined;
-                continue;
-            };
-            self.remainder = combined[..first_newline].to_vec();
-            let decoded = String::from_utf8_lossy(&combined[first_newline + 1..]).into_owned();
-            // Split and walk backwards (`fsOperations.ts:751-759`), skipping
-            // empty lines exactly where `if (line)` does. The queue keeps the
-            // window's remaining lines so laziness is per line, not per chunk.
-            for line in decoded.split('\n').rev() {
-                if !line.is_empty() {
-                    self.pending.push_back(line.to_owned());
+            let window = &self.chunk[..self.end];
+            let newline = window.iter().rposition(|&byte| byte == b'\n');
+            let bytes = &window[newline.map_or(0, |i| i + 1)..];
+            self.end = newline.unwrap_or(0);
+            let complete = newline.is_some() || self.position == 0;
+            if complete && reversed.is_empty() {
+                if !bytes.is_empty() {
+                    return Some(String::from_utf8_lossy(bytes).into_owned());
                 }
+                continue;
             }
-            if let Some(line) = self.pending.pop_front() {
-                return Some(line);
+            // Append in scan order so extending a long line never prepends to or
+            // rescans its accumulated suffix. Restore byte order once at its start.
+            reversed.extend(bytes.iter().rev().copied());
+            if complete {
+                reversed.reverse();
+                return Some(String::from_utf8(reversed).unwrap_or_else(|invalid| {
+                    String::from_utf8_lossy(invalid.as_bytes()).into_owned()
+                }));
             }
         }
     }
@@ -1319,6 +1307,112 @@ mod tests {
         let path = write_fixture("fs-reverse-blank", b"a\n\n\nb\n");
         let lines: Vec<String> = read_lines_reverse(&path).unwrap().collect();
         assert_eq!(lines, ["b", "a"]);
+    }
+
+    struct ChoppyReader {
+        cursor: std::io::Cursor<Vec<u8>>,
+        bytes_read: usize,
+        interrupt_read: bool,
+        interrupt_seek: bool,
+    }
+
+    impl Read for ChoppyReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.interrupt_read = !self.interrupt_read;
+            if self.interrupt_read {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            let limit = buf.len().min(173);
+            let n = self.cursor.read(&mut buf[..limit])?;
+            self.bytes_read += n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for ChoppyReader {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.interrupt_seek = !self.interrupt_seek;
+            if self.interrupt_seek {
+                return Err(ErrorKind::Interrupted.into());
+            }
+            self.cursor.seek(pos)
+        }
+    }
+
+    #[test]
+    fn reverse_lines_reads_only_the_requested_tail_and_retries_partial_io() {
+        let older = "ab\u{1f642}cd".repeat(32 * 1024);
+        let data = format!("{older}\n\r\n\nrecent\r\nnewest\n").into_bytes();
+        let total = data.len();
+        let mut reader = ChoppyReader {
+            cursor: std::io::Cursor::new(data),
+            bytes_read: 0,
+            interrupt_read: false,
+            interrupt_seek: false,
+        };
+        {
+            let lines = ReverseLines::new(&mut reader).unwrap();
+            assert_eq!(lines.take(2).collect::<Vec<_>>(), ["newest", "recent\r"]);
+        }
+        assert_eq!(reader.bytes_read, REVERSE_CHUNK_SIZE);
+
+        reader.bytes_read = 0;
+        let lines: Vec<_> = ReverseLines::new(&mut reader).unwrap().collect();
+        assert_eq!(lines, ["newest", "recent\r", "\r", older.as_str()]);
+        assert_eq!(reader.bytes_read, total);
+    }
+
+    #[test]
+    fn reverse_lines_matches_byte_splitting_at_every_kind_of_chunk_seam() {
+        let mut body = b"\nolder\n".to_vec();
+        body.extend(std::iter::repeat_n(b'x', REVERSE_CHUNK_SIZE * 3));
+        let seam = body.len();
+        body.extend_from_slice(b"\xf0\x9f\x99\x82\xfe\r\n\n");
+        body.resize(seam + REVERSE_CHUNK_SIZE, b'z');
+        // Move the start of the final window from the emoji through both LFs.
+        for _ in 0..=8 {
+            let expected: Vec<_> = body
+                .rsplit(|&b| b == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(String::from_utf8_lossy)
+                .collect();
+            let lines: Vec<_> = ReverseLines::new(std::io::Cursor::new(&body))
+                .unwrap()
+                .collect();
+            assert_eq!(lines, expected);
+            body.push(b'y');
+        }
+    }
+
+    #[test]
+    #[ignore = "manual scaling probe; run with --ignored --nocapture"]
+    fn reverse_lines_long_line_scaling() {
+        for mib in [1, 2, 4] {
+            let data = vec![b'x'; mib * 1024 * 1024];
+            let mut samples = [std::time::Duration::ZERO; 3];
+            for sample in &mut samples {
+                let start = std::time::Instant::now();
+                let mut lines = ReverseLines::new(std::io::Cursor::new(&data)).unwrap();
+                let line = lines.next().unwrap();
+                *sample = start.elapsed();
+                assert_eq!(line.as_bytes(), data);
+                assert!(lines.next().is_none());
+            }
+            samples.sort();
+            eprintln!("{mib} MiB line, median of three: {:?}", samples[1]);
+        }
+    }
+
+    #[test]
+    fn reverse_lines_stops_on_premature_eof_without_splicing_a_partial_line() {
+        let chunk = REVERSE_CHUNK_SIZE;
+        let mut bytes = vec![b'x'; 3 * chunk];
+        bytes[3 * chunk - 3..].copy_from_slice(b"\nok");
+        let mut lines = ReverseLines::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(lines.next().as_deref(), Some("ok"));
+        lines.file.get_mut().truncate(chunk + 5);
+        assert_eq!(lines.next(), None);
+        assert_eq!(lines.next(), None);
     }
 
     // -- `src/utils/file.ts` helpers ---------------------------------------

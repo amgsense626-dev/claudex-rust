@@ -38,10 +38,7 @@ mod example {
     }
 
     /// Example: Monitor an API operation
-    pub fn monitor_api_operation<F, R>(
-        collector: &MetricsCollector,
-        operation: F,
-    ) -> R
+    pub fn monitor_api_operation<F, R>(collector: &MetricsCollector, operation: F) -> R
     where
         F: FnOnce() -> R,
     {

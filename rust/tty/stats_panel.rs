@@ -18,8 +18,8 @@ use ratatui::{
 };
 
 use crate::stats_aggregate::{
-    aggregate_claude_code_stats_for_range, ClaudeCodeStats, DailyActivity, DailyModelTokens,
-    StatsDateRange, SystemClock,
+    ClaudeCodeStats, DailyActivity, DailyModelTokens, StatsDateRange, SystemClock,
+    aggregate_claude_code_stats_for_range,
 };
 use crate::tty::theme::Theme;
 use crate::tty::ui;
@@ -47,11 +47,18 @@ impl StatsTab {
     }
 }
 
+mod report;
+mod sources;
+use sources::{NativeStats, Sources};
+
 /// The interactive state `/stats` owns while the TUI pane is mounted.
 #[derive(Clone, Debug)]
 pub struct StatsDialogState {
     stats: ClaudeCodeStats,
     all_time: ClaudeCodeStats,
+    sources: Option<Sources>,
+    showing_native: bool,
+    copy_requested: bool,
     tab: StatsTab,
     range: StatsDateRange,
     model_scroll: usize,
@@ -61,10 +68,38 @@ impl StatsDialogState {
     pub fn new(stats: ClaudeCodeStats) -> Self {
         Self {
             all_time: stats.clone(),
+            sources: None,
+            showing_native: false,
+            copy_requested: false,
             stats,
             tab: StatsTab::Overview,
             range: StatsDateRange::All,
             model_scroll: 0,
+        }
+    }
+
+    pub fn open() -> Self {
+        let store = crate::bootstrap::LifecyclePaths::resolve()
+            .ok()
+            .and_then(|p| crate::session::SessionStore::new(p.data_dir).ok());
+        Self::from_sources(Sources::load(
+            store.as_ref(),
+            crate::session::legacy_config_home().ok(),
+        ))
+    }
+
+    fn from_sources(sources: Sources) -> Self {
+        let mut state = Self::new(sources.legacy(StatsDateRange::All));
+        state.showing_native = sources.native(StatsDateRange::All).sessions > 0;
+        state.sources = Some(sources);
+        state
+    }
+
+    pub fn toggle_source(&mut self) {
+        if self.sources.is_some() {
+            self.showing_native = !self.showing_native;
+            self.model_scroll = 0;
+            self.copy_requested = false;
         }
     }
 
@@ -90,21 +125,28 @@ impl StatsDialogState {
     }
 
     pub fn set_range(&mut self, range: StatsDateRange) {
+        self.copy_requested = false;
         self.range = range;
+        if let Some(sources) = &self.sources {
+            self.stats = if range == StatsDateRange::All {
+                self.all_time.clone()
+            } else {
+                sources.legacy(range)
+            };
+        }
+        self.model_scroll = 0;
     }
 
     pub fn next_tab(&mut self) {
-        self.tab = self.tab.next();
-        self.model_scroll = 0;
+        self.set_tab(self.tab.next());
     }
 
     pub fn prev_tab(&mut self) {
-        // Two tabs: previous is the same toggle, named for keybinding callers.
-        self.tab = self.tab.next();
-        self.model_scroll = 0;
+        self.next_tab();
     }
 
     pub fn set_tab(&mut self, tab: StatsTab) {
+        self.copy_requested = false;
         self.tab = tab;
         self.model_scroll = 0;
     }
@@ -112,7 +154,14 @@ impl StatsDialogState {
     /// ModelsTab's `useInput` (`Stats.tsx:716-745`): down advances by two,
     /// up retreats by two, and the offset clamps to the four-row window.
     pub fn scroll_models(&mut self, delta: isize) {
-        let max = visible_model_count(&self.stats).saturating_sub(4);
+        let count = if self.showing_native
+            && let Some(sources) = &self.sources
+        {
+            sources.native(self.range).usage.len()
+        } else {
+            visible_model_count(&self.stats)
+        };
+        let max = count.saturating_sub(4);
         self.model_scroll = if delta < 0 {
             self.model_scroll.saturating_sub(delta.unsigned_abs())
         } else {
@@ -128,25 +177,102 @@ impl StatsDialogState {
     /// Advance `All time -> Last 7 days -> Last 30 days -> All time` and reload
     /// the aggregate for the new range.
     pub fn cycle_range(&mut self) {
-        self.range = next_range(self.range);
-        self.all_time = load_legacy_stats(StatsDateRange::All);
-        self.stats = load_legacy_stats(self.range);
-        self.model_scroll = self
-            .model_scroll
-            .min(visible_model_count(&self.stats).saturating_sub(4));
+        self.set_range(next_range(self.range));
     }
 
     pub fn render(&self, width: u16, theme: &Theme) -> ui::Rendered {
-        render_with_all_time(
-            &self.stats,
-            &self.all_time,
-            self.tab,
-            self.range_label(),
-            self.model_scroll,
-            width,
-            theme,
-        )
+        let mut lines = Vec::new();
+        if let Some(sources) = &self.sources {
+            let heading = Line::from(Span::styled(
+                format!("{} · {}", self.source_name(), self.range_label()),
+                theme
+                    .style("claude")
+                    .unwrap_or_default()
+                    .add_modifier(Modifier::BOLD),
+            ));
+            lines.extend(ui::wrap_dialog_lines(heading, width));
+            if sources.native_unavailable {
+                lines.extend(ui::wrap_dialog_lines(
+                    Line::from("Rust session store unavailable"),
+                    width,
+                ));
+            }
+        }
+        if self.showing_native
+            && let Some(sources) = &self.sources
+        {
+            for line in native_lines(
+                sources.native(self.range),
+                self.tab,
+                self.model_scroll,
+                theme,
+            ) {
+                lines.extend(ui::wrap_dialog_lines(line, width));
+            }
+        } else {
+            lines.extend(panel_lines(
+                &self.stats,
+                &self.all_time,
+                self.tab,
+                self.range_label(),
+                self.model_scroll,
+                width,
+                theme,
+            ));
+        }
+        if self.copy_requested {
+            lines.extend(ui::wrap_dialog_lines(
+                Line::from(Span::styled("Copy requested", dim_style(theme))),
+                width,
+            ));
+        }
+        lines.extend(control_lines(width, self.sources.is_some(), theme));
+        rendered(lines, width)
     }
+}
+
+fn native_lines(
+    stats: &NativeStats,
+    tab: StatsTab,
+    offset: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![tabs_line(tab, theme), Line::default()];
+    if stats.sessions == 0 {
+        lines.push(Line::from("  No Rust sessions started in this range."));
+    } else if tab == StatsTab::Overview {
+        lines.extend([
+            Line::from(format!("  Sessions: {}", stats.sessions)),
+            Line::from(format!("  Messages: {}", stats.messages)),
+            Line::from(format!("  Checkpoints: {}", stats.checkpoints)),
+        ]);
+        lines.push(Line::from(format!("  {}", stats.token_line())));
+    } else if stats.usage.is_empty() {
+        lines.push(Line::from("  No recorded per-model usage"));
+    } else {
+        for (model, usage) in stats.usage.iter().skip(offset).take(4) {
+            lines.push(Line::from(format!(
+                "  {}",
+                report::model_line(model, usage)
+            )));
+        }
+        if stats.usage.len() > 4 {
+            lines.push(Line::from(format!(
+                "  {}–{} of {} models (↑↓ to scroll)",
+                offset + 1,
+                (offset + 4).min(stats.usage.len()),
+                stats.usage.len()
+            )));
+        }
+    }
+    if let Some(note) = stats.missing_totals() {
+        lines.push(Line::from(format!("  {note}")));
+    }
+    lines.push(Line::from(Span::styled(
+        "All projects · By session start date",
+        dim_style(theme),
+    )));
+    lines
 }
 
 fn range_label(range: StatsDateRange) -> &'static str {
@@ -213,10 +339,9 @@ fn render_with_all_time(
     width: u16,
     theme: &Theme,
 ) -> ui::Rendered {
-    rendered(
-        panel_lines(stats, all_time, tab, date_range, model_scroll, width, theme),
-        width,
-    )
+    let mut lines = panel_lines(stats, all_time, tab, date_range, model_scroll, width, theme);
+    lines.extend(control_lines(width, false, theme));
+    rendered(lines, width)
 }
 
 fn rendered(lines: Vec<Line<'static>>, width: u16) -> ui::Rendered {
@@ -224,10 +349,7 @@ fn rendered(lines: Vec<Line<'static>>, width: u16) -> ui::Rendered {
     let area = Rect::new(0, 0, width.max(1), height);
     let mut buffer = Buffer::empty(area);
     Paragraph::new(lines).render(area, &mut buffer);
-    ui::Rendered {
-        buffer,
-        caret: None,
-    }
+    ui::Rendered::new(buffer, None)
 }
 
 fn panel_lines(
@@ -280,13 +402,49 @@ fn panel_lines(
         ),
     }
     lines.push(Line::default());
-    lines.push(Line::from(Span::styled(
-        truncate(
-            "    Esc to cancel · r to cycle dates · ctrl+s to copy",
-            width,
-        ),
-        dim.add_modifier(Modifier::ITALIC),
-    )));
+    lines
+}
+
+fn control_lines(width: u16, can_switch_source: bool, theme: &Theme) -> Vec<Line<'static>> {
+    let room = usize::from(width.max(1));
+    let actions = [
+        ("Tab", "Tab to switch view", "Tab view"),
+        ("r", "r to cycle dates", "r dates"),
+        ("s", "s to switch source", "s source"),
+        ("Ctrl+S", "Ctrl+S to copy", "Ctrl+S copy"),
+        ("Esc", "Esc to cancel", "Esc back"),
+    ];
+    let actions = actions
+        .iter()
+        .filter(|(key, _, _)| *key != "s" || can_switch_source);
+    let full = actions
+        .clone()
+        .map(|(_, label, _)| *label)
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let style = dim_style(theme).add_modifier(Modifier::ITALIC);
+    if Span::raw(full.as_str()).width() <= room {
+        return vec![Line::from(Span::styled(full, style))];
+    }
+    let mut lines = Vec::new();
+    let mut row = String::new();
+    for &(key, _, compact) in actions {
+        let label = if compact.len() <= room { compact } else { key };
+        if label.len() > room {
+            continue;
+        }
+        if !row.is_empty() {
+            if Span::raw(row.as_str()).width() + 3 + label.len() <= room {
+                row.push_str(" · ");
+            } else {
+                lines.push(Line::from(Span::styled(std::mem::take(&mut row), style)));
+            }
+        }
+        row.push_str(label);
+    }
+    if !row.is_empty() {
+        lines.push(Line::from(Span::styled(row, style)));
+    }
     lines
 }
 
@@ -360,11 +518,7 @@ fn overview_lines(
     lines.push(date_range_line(date_range, theme));
     lines.push(Line::default());
 
-    let total_tokens: u64 = stats
-        .model_usage
-        .values()
-        .map(|usage| usage.input_tokens.saturating_add(usage.output_tokens))
-        .sum();
+    let total_tokens = report::total_tokens(&stats.model_usage);
     let favorite = stats
         .model_usage
         .iter()
@@ -460,10 +614,7 @@ fn models_lines(
     token_chart_lines(lines, stats, &models, width, theme, bold);
     lines.push(date_range_line(date_range, theme));
     lines.push(Line::default());
-    let total_tokens: u64 = models
-        .iter()
-        .map(|(_, usage)| usage.input_tokens.saturating_add(usage.output_tokens))
-        .sum();
+    let total_tokens = report::total_tokens(&stats.model_usage);
     let scroll = scroll.min(models.len().saturating_sub(4));
     let visible = models.len().saturating_sub(scroll).min(4);
     let midpoint = visible.div_ceil(2);
@@ -1240,6 +1391,95 @@ mod tests {
             .iter()
             .map(|span| span.content.as_ref())
             .collect()
+    }
+
+    #[test]
+    fn stats_controls_show_whole_actions_at_narrow_widths() {
+        let theme = Theme::default();
+        for width in [8u16, 16, 24, 32, 48, 120] {
+            let lines = control_lines(width, true, &theme);
+            assert!(lines.iter().all(|line| line.width() <= usize::from(width)));
+            let labels: Vec<String> = lines
+                .iter()
+                .flat_map(|row| {
+                    row.to_string()
+                        .split(" · ")
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(
+                labels
+                    .iter()
+                    .map(|label| label.split_whitespace().next().unwrap())
+                    .collect::<Vec<_>>(),
+                ["Tab", "r", "s", "Ctrl+S", "Esc"],
+                "width={width}: {labels:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stats_copy_exports_all_models_and_keeps_chat_stash_separate() {
+        use crate::tty::{HistoryStore, InputEvent, InteractiveState};
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        use std::time::Instant;
+
+        let mut stats = fixture();
+        let model = "very-long-model-name-中文";
+        stats.model_usage.insert(
+            model.into(),
+            ModelUsage {
+                input_tokens: 21,
+                output_tokens: 4,
+                ..Default::default()
+            },
+        );
+        for i in 0..6 {
+            stats.model_usage.insert(
+                format!("model-{i}"),
+                ModelUsage {
+                    input_tokens: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("stats-copy", None), (24, 16));
+        state.input.set_text("unsent draft");
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        assert_eq!(state.map_key(&ctrl_s), InputEvent::Stash);
+        state.stats_dialog = Some(StatsDialogState::new(stats));
+        let now = Instant::now();
+        state.apply(state.map_key(&ctrl_s), now);
+        let text = state.take_clipboard_text().expect("stats report queued");
+        assert!(
+            text.contains("Legacy logs · All time") && text.contains("Total tokens: 15,031"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("{model}: In: 21 · Out: 4"))
+                && text.contains("model-5: In: 1 · Out: 0"),
+            "{text}"
+        );
+        assert!(state.stats_dialog.is_some() && state.stash.is_none());
+        assert_eq!(state.input.text(), "unsent draft");
+        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+            let key = KeyEvent::new_with_kind(ctrl_s.code, ctrl_s.modifiers, kind);
+            assert_eq!(state.map_key(&key), InputEvent::Unhandled);
+            state.apply(state.map_key(&key), now);
+            assert!(state.take_clipboard_text().is_none());
+        }
+        state.user_bindings.push(crate::tty::keybindings::Binding {
+            context: Some("Chat".into()),
+            chord: crate::tty::keybindings::parse_chord("ctrl+q"),
+            action: Some("chat:cancel".into()),
+        });
+        let dismiss = KeyEvent::new(KeyCode::Char('q'), KeyModifiers::CONTROL);
+        assert_eq!(state.map_key(&dismiss), InputEvent::Cancel);
+        state.apply(state.map_key(&dismiss), now);
+        assert!(state.stats_dialog.is_none());
+        assert_eq!(state.map_key(&ctrl_s), InputEvent::Stash);
     }
 
     #[test]

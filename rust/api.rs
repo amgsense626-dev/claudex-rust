@@ -806,6 +806,7 @@ pub enum TurnStatus {
     Completed,
     Failed(String),
     Incomplete(String),
+    TruncatedToolBatch,
     Cancelled,
 }
 
@@ -840,6 +841,34 @@ pub fn output_limit_error(max_output_tokens: u32) -> String {
     format!(
         "API Error: Claude's response exceeded the {max_output_tokens} output token maximum. To configure this behavior, set the CLAUDE_CODE_MAX_OUTPUT_TOKENS environment variable."
     )
+}
+
+pub const TRUNCATED_TOOL_BATCH: &str = "Tool arguments were cut off. No tools from that batch ran.";
+
+impl TurnStatus {
+    pub(crate) fn output_limit_recovery(&self) -> Option<&'static str> {
+        match self {
+            Self::TruncatedToolBatch => Some("Output token limit hit during a tool call. No tools from that batch ran. Reissue the required calls with complete arguments, in smaller independent pieces. Do not continue a partial JSON string."),
+            Self::Incomplete(reason) if is_output_limit_stop(reason) => Some(OUTPUT_TOKEN_LIMIT_RECOVERY_MESSAGE),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn exhausted_recovery_message(&self, max_tokens: u32) -> String {
+        if self == &Self::TruncatedToolBatch {
+            format!("API Error: The provider reached the {} output token maximum. {TRUNCATED_TOOL_BATCH} Split the work into smaller edits.", providers::compat_max_tokens(max_tokens))
+        } else {
+            output_limit_error(max_tokens)
+        }
+    }
+
+    pub(crate) fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::Failed(reason) | Self::Incomplete(reason) => Some(reason),
+            Self::TruncatedToolBatch => Some(TRUNCATED_TOOL_BATCH),
+            Self::Cancelled | Self::Completed => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1030,6 +1059,9 @@ pub struct RichOptions {
     pub task_budget: Option<TaskBudget>,
 }
 
+#[path = "chat_effort.rs"]
+mod chat_effort;
+pub(crate) use chat_effort::EffortReport;
 #[path = "providers.rs"]
 mod providers;
 
@@ -1228,8 +1260,13 @@ impl ProviderAccounting {
     pub fn total_cost_usd() -> f64 {
         let global = Self::global();
         match global.models.lock() {
-            Ok(models) => models.values().fold(0.0_f64, |total, usage| total + usage.cost_usd),
-            Err(poisoned) => poisoned.into_inner().values().fold(0.0_f64, |total, usage| total + usage.cost_usd),
+            Ok(models) => models
+                .values()
+                .fold(0.0_f64, |total, usage| total + usage.cost_usd),
+            Err(poisoned) => poisoned
+                .into_inner()
+                .values()
+                .fold(0.0_f64, |total, usage| total + usage.cost_usd),
         }
     }
 
@@ -1259,7 +1296,7 @@ impl ProviderAccounting {
     pub fn current() -> ProviderAccountingSnapshot {
         let global = Self::global();
         let (models, cumulative, total_cost_usd) = match global.models.lock() {
-            Ok(ref models_guard) => {
+            Ok(models_guard) => {
                 let mut cumulative = empty_usage();
                 let (mut input, mut output, mut cache_read, mut cache_creation, mut web_search) =
                     (0u64, 0u64, 0u64, 0u64, 0u64);
@@ -1285,7 +1322,7 @@ impl ProviderAccounting {
                     }
                 }
                 (models_guard.clone(), cumulative, total_cost_usd)
-            },
+            }
             // A panic elsewhere while adding usage must not take the run down;
             // an empty map reports "no accounting", which the envelope renders
             // as `modelUsage: {}` — the same shape legacy emits before any
@@ -1294,7 +1331,7 @@ impl ProviderAccounting {
                 let models = poisoned.into_inner();
                 let cumulative = empty_usage();
                 (models.clone(), cumulative, 0.0)
-            },
+            }
         };
         ProviderAccountingSnapshot {
             duration_ms: global.api_duration_ms.load(Ordering::Relaxed),
@@ -2165,7 +2202,7 @@ pub fn parse_max_tokens_context_overflow(status: u16, body: &str) -> Option<Cont
         regex::Regex::new(
             r"input length and `max_tokens` exceed context limit: (\d+) \+ (\d+) > (\d+)",
         )
-        .expect("context-overflow pattern is valid")
+        .unwrap_or_else(|e| panic!("context-overflow regex pattern is invalid (this is a bug): {}", e))
     });
     let captures = PATTERN.captures(body)?;
     let group = |index: usize| captures.get(index)?.as_str().parse::<i64>().ok();
@@ -2346,7 +2383,7 @@ fn extract_inner_message(text: &str) -> Option<&str> {
     static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         const WS: &str = r"[\x09\x0A\x0B\x0C\x0D\x20\xA0\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
         regex::Regex::new(&format!(r#""message"{WS}*:{WS}*"([^"]*)""#))
-            .expect("inner-message pattern is valid")
+            .unwrap_or_else(|e| panic!("inner-message regex pattern is invalid (this is a bug): {}", e))
     });
     PATTERN
         .captures(text)
@@ -2560,7 +2597,7 @@ pub fn parse_prompt_too_long_token_counts(text: &str) -> PromptTooLongTokens {
             "[pP][rR][oO][mM][pP][tT] [iI][sS] [tT][oO][oO] [lL][oO][nN][gG][^0-9]*([0-9]+){WS}*{}{WS}*>{WS}*([0-9]+)",
             "[tT][oO][kK][eE][nN][sS]?"
         );
-        regex::Regex::new(&pattern).expect("prompt-too-long pattern is valid")
+        regex::Regex::new(&pattern).unwrap_or_else(|e| panic!("prompt-too-long regex pattern is invalid (this is a bug): {}", e))
     });
     let Some(captures) = PATTERN.captures(text) else {
         return PromptTooLongTokens::default();
@@ -2803,41 +2840,21 @@ fn has_thinking_for_context_management(
     reasoning_effort: Option<&str>,
     disable_thinking_env: Option<&str>,
     max_thinking_env: Option<&str>,
-    target_effort_enables: bool,
 ) -> bool {
     // JS truthiness for `process.env.CLAUDE_CODE_DISABLE_THINKING`: the env
     // is only consulted through isEnvTruthy, so "0"/"false" do NOT disable.
     let env_truthy = |raw: Option<&str>| {
         raw.is_some_and(|value| matches!(value.to_lowercase().trim(), "1" | "true" | "yes" | "on"))
     };
-    if env_truthy(disable_thinking_env) {
+    if env_truthy(disable_thinking_env) || reasoning_effort == Some("none") {
         return false;
     }
     match thinking_mode {
         Some("disabled") => false,
         Some("adaptive" | "enabled") => true,
-        // MAX_THINKING_TOKENS `parseInt(..., 10)`: >0 enabled, 0/NaN falls
-        // through to the options/effort default (main.tsx:2479-2493 uses
-        // `!== undefined` for the parsed value — NaN from "abc" is defined,
-        // so neither >0 nor ===0 branch fires and the default stays as the
-        // earlier `shouldEnableThinkingByDefault()` answer: enabled).
-        None => {
-            if let Some(raw) = max_thinking_env.filter(|value| !value.is_empty()) {
-                match crate::compact::js_parse_int_radix10(raw) {
-                    Some(tokens) if tokens > 0 => return true,
-                    Some(0) => return false,
-                    _ => {}
-                }
-            }
-            // An explicit effort of "none" resolves thinkingConfig to
-            // disabled through the Rust intent layer; absent both, the
-            // default config is adaptive → thinking true.
-            if target_effort_enables {
-                true
-            } else {
-                !matches!(reasoning_effort, Some("none"))
-            }
-        }
+        None => max_thinking_env.filter(|value| !value.is_empty()).is_none_or(|raw| {
+            crate::compact::js_parse_int_radix10(raw).is_some_and(|tokens| tokens > 0)
+        }),
         Some(other) => {
             // Unsupported modes fail closed at body construction
             // (providers::thinking_intent); be conservative here.
@@ -2897,20 +2914,9 @@ pub struct RetryPolicy {
     /// Ceiling for a server-directed wait (`Retry-After`, rate-limit reset).
     pub max_server_wait: Duration,
     pub max_529_retries: usize,
-    /// Legacy `options.fallbackModel` (`withRetry.ts:337`): the model the caller
-    /// asked to switch to when the counted third consecutive 529 fires. `None`
-    /// is legacy's default — the third counted overload surfaces the
-    /// repeated-529 error instead of a switch. The field sits beside
-    /// `max_529_retries` because the two move together: a fallback with no 529
-    /// budget is dead.
-    ///
-    /// Wired end-to-end (r101 loop raise + r102 turn-loop consumer):
-    /// `main.rs:901` and `:2661` install `--fallback-model` via
-    /// [`ApiClient::with_fallback_model`], `retry_attempts` raises the switch
-    /// (`api.rs:3576-3601`, `:3665-3698`) under [`counted_529_gate`], and
-    /// `main.rs:11292-11320` consumes it once (`set_model` + notice + re-issue)
-    /// — the legacy `query.ts:894-950` shape. See `rust/retry.rs`'s header for
-    /// the full subsumption record.
+    /// A distinct, explicit fallback opts the active deployment into counted
+    /// overloads. Without one, only the legacy [`counted_529_gate`] can stop
+    /// retries early. The caller, not the transport, consumes a switch once.
     pub model_fallback: Option<String>,
 }
 
@@ -2943,10 +2949,10 @@ impl RetryPolicy {
         base.saturating_add(base.mul_f64(0.25 * fraction))
     }
 
-    /// Delay before retrying a response, or `None` when the response must not be
-    /// retried. `Retry-After` is a server directive and takes precedence over the
-    /// exponential backoff; `x-should-retry: false` stops retrying outright and
-    /// `x-should-retry: true` retries even a status that is normally fatal.
+    /// Delay before retrying an unsuccessful response, or `None` when it must
+    /// not be retried. `Retry-After` is a server directive and takes precedence
+    /// over exponential backoff; `x-should-retry: false` stops retrying outright
+    /// and `x-should-retry: true` retries even a status that is normally fatal.
     ///
     /// Reads legacy's `USER_TYPE === 'ant'` identity from the environment per
     /// call, as legacy does; [`Self::status_delay_for`] is the same decision
@@ -2957,6 +2963,9 @@ impl RetryPolicy {
         headers: &HeaderMap,
         attempt: usize,
     ) -> Option<Duration> {
+        if status.is_success() || attempt >= self.max_retries {
+            return None;
+        }
         let (subscriber, enterprise) = crate::auth::stored_subscriber_flags_from_process();
         self.status_delay_for(
             status,
@@ -2980,7 +2989,7 @@ impl RetryPolicy {
         ant: bool,
         subscriber_not_enterprise: bool,
     ) -> Option<Duration> {
-        if attempt >= self.max_retries {
+        if status.is_success() || attempt >= self.max_retries {
             return None;
         }
         let directive = headers
@@ -3189,8 +3198,11 @@ pub fn is_non_custom_opus_model(model: &str) -> bool {
 /// and comes from the same stored-credential seam
 /// [`RetryPolicy::status_delay`] uses.
 pub fn counted_529_gate(model: &str) -> bool {
+    fallback_for_all_primary_models() || (is_non_custom_opus_model(model) && !claude_ai_subscriber())
+}
+
+fn fallback_for_all_primary_models() -> bool {
     std::env::var("FALLBACK_FOR_ALL_PRIMARY_MODELS").is_ok_and(|value| !value.is_empty())
-        || (!claude_ai_subscriber() && is_non_custom_opus_model(model))
 }
 
 /// Legacy `isClaudeAISubscriber()` (`src/utils/auth.ts:1568-1574`) as the
@@ -3415,6 +3427,26 @@ enum Attempt<T> {
     Retry(String),
 }
 
+#[derive(Debug)]
+struct StreamOverload {
+    reason: String,
+    before_output: bool,
+    previously_retryable: bool,
+}
+
+impl std::fmt::Display for StreamOverload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for StreamOverload {}
+
+fn terminal_overload(error: &anyhow::Error) -> bool {
+    error.is::<StreamOverload>()
+        || error.downcast_ref::<ProviderError>().is_some_and(|error| error.status == 529)
+}
+
 /// Refreshes a rejected OAuth credential and returns the token to rebuild the
 /// request with. Installed on [`ApiClient`] only for credential sources that
 /// can be refreshed in place (a stored bearer token); an API key or an env-var
@@ -3612,7 +3644,10 @@ pub fn extra_body_params(beta_headers: &[String]) -> serde_json::Map<String, Val
 /// `thinking`, `temperature` and `context_management` all precede the spread in
 /// legacy's object literal.
 fn apply_extra_body_params(wire_body: &mut Value, beta_headers: &[String]) {
-    let extra = extra_body_params(beta_headers);
+    merge_extra_body_params(wire_body, &extra_body_params(beta_headers));
+}
+
+fn merge_extra_body_params(wire_body: &mut Value, extra: &serde_json::Map<String, Value>) {
     if extra.is_empty() {
         return;
     }
@@ -3687,6 +3722,7 @@ pub struct ApiClient {
     model_override: Mutex<Option<String>>,
     kind: ProviderKind,
     base: Url,
+    chat_effort: chat_effort::GatewaySupport,
     signer: Option<Arc<dyn RequestSigner>>,
     retry: RetryPolicy,
     /// Effective per-request ceiling, from [`request_timeout`]. Held here so the
@@ -3761,6 +3797,101 @@ impl crate::retry::CloudCredentialCache for ProviderCredentialCache<'_> {
 }
 
 impl ApiClient {
+    fn standard_effort(&self) -> bool {
+        self.kind == ProviderKind::OpenAiResponses || self.chat_effort.is_standard()
+    }
+
+    fn request_options<'a>(&self, options: &'a RichOptions, extra: &serde_json::Map<String, Value>) -> Result<std::borrow::Cow<'a, RichOptions>> {
+        use std::borrow::Cow;
+        let operator_off = match self.kind {
+            ProviderKind::OpenAiChat if !self.chat_effort.is_standard() => extra.get("enable_thinking") == Some(&Value::Bool(false)),
+            k if k.is_anthropic_messages() => extra.get("thinking").and_then(|v| v["type"].as_str()) == Some("disabled"),
+            _ => false,
+        };
+        if operator_off || chat_effort::explicitly_off(options) {
+            let mut normalized = options.clone();
+            normalized.thinking_mode = Some("disabled".into());
+            normalized.reasoning_effort = None;
+            normalized.thinking_budget_tokens = None;
+            return Ok(Cow::Owned(normalized));
+        }
+        if options.thinking_budget_tokens == Some(0) {
+            bail!("thinking budget must represent at least one whole token");
+        }
+        if self.kind.is_anthropic_messages() && options.reasoning_effort.as_deref().is_some_and(|s| s.parse::<i64>().is_ok()) {
+            bail!("Anthropic output_config.effort requires a named level, not a token count; use --max-thinking-tokens for a budget");
+        }
+        if self.standard_effort() && options.thinking_budget_tokens.is_some() {
+            let mut normalized = options.clone();
+            normalized.thinking_budget_tokens = None;
+            return Ok(Cow::Owned(normalized));
+        }
+        Ok(Cow::Borrowed(options))
+    }
+
+    fn rich_request_body(&self, messages: &[RichMessage], options: &RichOptions, stream: bool) -> Result<Value> {
+        let settings = self.settings_snapshot();
+        let options = self.request_options(options, &extra_body_params(&[]))?;
+        let mut body = adapter_for(self.kind).rich_body_with_source(
+            &settings.model, settings.effective_max_tokens(), messages, &options, stream, self.query_source(),
+        )?;
+        if self.standard_effort() {
+            chat_effort::apply_standard(self.kind, &mut body, &options)?;
+        }
+        Ok(body)
+    }
+
+    pub(crate) fn effort_report(&self, options: &RichOptions) -> EffortReport {
+        self.resolve_effort_report(options).unwrap_or(EffortReport::Unavailable)
+    }
+
+    fn resolve_effort_report(&self, options: &RichOptions) -> Result<EffortReport> {
+        let extra = extra_body_params(&[]);
+        if chat_effort::operator_controls(self.kind, &extra) {
+            return Ok(EffortReport::CustomBody);
+        }
+        let options = self.request_options(options, &extra)?;
+        if self.standard_effort() {
+            return chat_effort::standard_report(&options);
+        }
+        let settings = self.settings_snapshot();
+        let max_tokens = settings.effective_max_tokens();
+        let report = |opts| providers::effort_report(self.kind, &settings.model, max_tokens, opts, self.chat_switch_only(&settings.model));
+        let mut result = report(&options)?;
+        if self.kind.is_anthropic_messages() {
+            if let EffortReport::Requested(level) = &result {
+                let budget_only = RichOptions {
+                    thinking_mode: options.thinking_mode.clone().or_else(|| {
+                        std::env::var("MAX_THINKING_TOKENS").unwrap_or_default().is_empty().then(|| "adaptive".into())
+                    }),
+                    thinking_budget_tokens: options.thinking_budget_tokens,
+                    ..Default::default()
+                };
+                if let EffortReport::Budget(tokens) = report(&budget_only)? {
+                    result = EffortReport::RequestedWithBudget { level: level.clone(), tokens };
+                }
+            } else if extra.get("output_config").and_then(|v| v.get("effort")).is_some() {
+                return Ok(EffortReport::CustomBody);
+            }
+        }
+        let tokens = match &mut result {
+            EffortReport::Budget(n) if self.kind != ProviderKind::Gemini => n,
+            EffortReport::RequestedWithBudget { tokens, .. } => tokens,
+            _ => return Ok(result),
+        };
+        let cap = json!(max_tokens);
+        *tokens = chat_effort::bound_budget(*tokens, extra.get("max_tokens").unwrap_or(&cap), self.minimum_thinking_budget())?;
+        Ok(result)
+    }
+
+    fn minimum_thinking_budget(&self) -> u64 {
+        if self.kind == ProviderKind::Anthropic && self.is_first_party_endpoint() { 1024 } else { 1 }
+    }
+
+    pub(crate) fn chat_switch_only(&self, model: &str) -> bool {
+        self.kind == ProviderKind::OpenAiChat && self.chat_effort.switch_only(model)
+    }
+
     pub fn api_format(&self) -> ApiFormat {
         self.settings.api_format
     }
@@ -4245,6 +4376,7 @@ impl ApiClient {
             settings,
             model_override: Mutex::new(None),
             kind,
+            chat_effort: chat_effort::GatewaySupport::for_client(kind, base.host_str())?,
             base,
             signer,
             retry: RetryPolicy::default(),
@@ -4354,6 +4486,7 @@ impl ApiClient {
         let outcome = self.try_stream(messages, cancel, &mut emit);
         let outcome = match outcome {
             Ok(text) => Ok(text),
+            Err(error) if terminal_overload(&error) => Err(error),
             Err(error) => match self.nonstreaming_text_fallback(messages, cancel) {
                 Some(Ok(text)) => Ok(text),
                 // Same diagnostic rule as `stream_rich`: when recovery fails,
@@ -4436,8 +4569,11 @@ impl ApiClient {
                     if retry_reason.is_some() {
                         return Ok(ChunkFlow::Stop);
                     }
-                    if let Err(error) = state.accept(&frame, emit) {
-                        if !state.emitted_any_content() && is_retryable_stream_error(&error) {
+                    let accepted = self.accept_stream_frame(frame, state.emitted_any_content(), true, |frame| {
+                        state.accept(&frame, emit)
+                    });
+                    if let Err(error) = accepted {
+                        if !error.is::<StreamOverload>() && !state.emitted_any_content() && is_retryable_stream_error(&error) {
                             retry_reason = Some(error.to_string());
                             return Ok(ChunkFlow::Stop);
                         }
@@ -4521,14 +4657,7 @@ impl ApiClient {
             let mut messages = crate::messages::normalize_history_for_api(&messages);
             normalize_tool_inputs_for_api(&mut messages);
             let messages = crate::tool_pairing::repair_history(&messages);
-            let body = adapter_for(self.kind).rich_body_with_source(
-                &self.model_owned(),
-                self.settings.effective_max_tokens(),
-                &messages,
-                options,
-                false,
-                self.query_source(),
-            )?;
+            let body = self.rich_request_body(&messages, options, false)?;
             self.send_with_retries(
                 &body,
                 false,
@@ -4552,6 +4681,28 @@ impl ApiClient {
         messages: &[RichMessage],
         options: &RichOptions,
         cancel: &CancellationToken,
+    ) -> Result<ProviderTurn> {
+        self.send_rich_inner(messages, options, cancel, None)
+    }
+
+    /// [`Self::send_rich`] with a transient observer for SSE text and reasoning.
+    /// Tools are still returned only in the completed, authoritative turn.
+    pub(crate) fn send_rich_observing(
+        &self,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        cancel: &CancellationToken,
+        mut observe: impl FnMut(RichEvent),
+    ) -> Result<ProviderTurn> {
+        self.send_rich_inner(messages, options, cancel, Some(&mut observe))
+    }
+
+    fn send_rich_inner(
+        &self,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        cancel: &CancellationToken,
+        mut observe: Option<&mut dyn FnMut(RichEvent)>,
     ) -> Result<ProviderTurn> {
         let messages = crate::instruction_context::request_history(messages)?;
         // Legacy `normalizeMessagesForAPI` (`src/utils/messages.ts:1989`) runs
@@ -4587,27 +4738,23 @@ impl ApiClient {
         // speak the same wire. The response reader below accepts both framings:
         // SSE (what legacy's provider sends) and a JSON message (compat
         // gateways and the existing non-streaming fixtures).
-        let body = adapter_for(self.kind).rich_body_with_source(
-            &self.model_owned(),
-            self.settings.effective_max_tokens(),
-            &messages,
-            options,
-            true,
-            self.query_source(),
-        )?;
+        let body = self.rich_request_body(&messages, options, true)?;
         let outcome = self.send_with_retries(
             &body,
             true,
             cancel,
             true,
             Some(options),
-            |response, cancel| self.blocking_rich_turn(response, cancel),
+            |response, cancel| match &mut observe {
+                Some(observer) => self.blocking_rich_turn(response, cancel, Some(&mut **observer)),
+                None => self.blocking_rich_turn(response, cancel, None),
+            },
         );
         outcome
     }
 
-    /// Read one non-incremental rich response, preferring SSE exactly as
-    /// [`Self::try_stream_rich`] does and falling back to a JSON message.
+    /// Read one rich response, accepting SSE and compatibility JSON.
+    /// With an observer, a declared SSE response is decoded as chunks arrive.
     ///
     /// Legacy's non-streaming fallback (`executeNonStreamingRequest`,
     /// `claude.ts:2650-2705`) is the only path that asks for a JSON body, and
@@ -4620,6 +4767,7 @@ impl ApiClient {
         &self,
         response: Response,
         cancel: &CancellationToken,
+        observe: Option<&mut dyn FnMut(RichEvent)>,
     ) -> Result<Attempt<ProviderTurn>> {
         let content_type = response
             .headers()
@@ -4627,30 +4775,52 @@ impl ApiClient {
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        let bytes = read_response_cancelable(response, cancel)?;
-        let looks_sse = content_type.contains("text/event-stream")
-            || content_type.contains("application/vnd.amazon.eventstream")
-            || bytes.starts_with(b"event:")
-            || bytes.starts_with(b"data:");
-        if !looks_sse {
-            let text = String::from_utf8(bytes).context("provider response body is not UTF-8")?;
-            let value: Value =
-                serde_json::from_str(&text).context("provider returned invalid JSON")?;
-            return Ok(Attempt::Done(adapter_for(self.kind).turn(&value)?));
-        }
+        let declared_stream = content_type.contains("text/event-stream")
+            || content_type.contains("application/vnd.amazon.eventstream");
         let mut decoder = FrameSource::for_kind(self.kind);
         let mut state = providers::RichStream::for_kind(self.kind);
-        let mut discard = |_event: RichEvent| {};
-        for frame in decoder.push(&bytes)? {
-            cancel.check()?;
-            state.accept(frame, &mut discard)?;
+        if let (true, Some(observe)) = (declared_stream, observe) {
+            // Preserve send_rich's return/retry contract; this callback is display
+            // only, not the SDK stream consumer or the streaming tool executor.
+            let idle = self.stream_idle_guard();
+            for_each_response_chunk_cancelable(response, cancel, idle.clone(), |chunk| {
+                for frame in decoder.push(chunk)? {
+                    cancel.check()?;
+                    idle.touch();
+                    self.accept_stream_frame(frame, state.emitted_any_content(), false, |frame| {
+                        state.accept(frame, &mut |event| {
+                            if matches!(&event, RichEvent::Text(_) | RichEvent::Reasoning(_)) {
+                                observe(event);
+                            }
+                        })
+                    })?;
+                }
+                Ok(ChunkFlow::Continue)
+            })?;
+        } else {
+            let bytes = read_response_cancelable(response, cancel)?;
+            let looks_sse = declared_stream
+                || bytes.starts_with(b"event:")
+                || bytes.starts_with(b"data:");
+            if !looks_sse {
+                let text = String::from_utf8(bytes).context("provider response body is not UTF-8")?;
+                let value: Value =
+                    serde_json::from_str(&text).context("provider returned invalid JSON")?;
+                return Ok(Attempt::Done(adapter_for(self.kind).turn(&value)?));
+            }
+            for frame in decoder.push(&bytes)? {
+                cancel.check()?;
+                self.accept_stream_frame(frame, state.emitted_any_content(), false, |frame| {
+                    state.accept(frame, &mut |_| {})
+                })?;
+            }
         }
         if !decoder.is_clean() {
             bail!("incomplete provider SSE frame");
         }
         if !state.is_complete() && !state.emitted_any_content() {
-            // Same replayable failure as the incremental reader: nothing was
-            // produced, so the retry loop may re-issue the request.
+            // Nothing was displayed, so retrying cannot replay visible text.
+            // Otherwise finish() rejects a partial turn without replaying it.
             return Ok(Attempt::Retry(
                 "provider stream closed before completion".into(),
             ));
@@ -4673,6 +4843,7 @@ impl ApiClient {
         let outcome = self.try_stream_rich(messages, options, cancel, &mut emit);
         let outcome = match outcome {
             Ok(turn) => Ok(turn),
+            Err(error) if terminal_overload(&error) => Err(error),
             Err(error) => {
                 // Legacy seeds the non-streaming retry with
                 // `initialConsecutive529Errors: is529Error(streamingError) ? 1 : 0`
@@ -4737,14 +4908,7 @@ impl ApiClient {
         let mut messages = crate::messages::normalize_history_for_api(&messages);
         normalize_tool_inputs_for_api(&mut messages);
         let messages = crate::tool_pairing::repair_history(&messages);
-        let body = adapter_for(self.kind).rich_body_with_source(
-            &self.model_owned(),
-            self.settings.effective_max_tokens(),
-            &messages,
-            options,
-            true,
-            self.query_source(),
-        )?;
+        let body = self.rich_request_body(&messages, options, true)?;
         let mut started = false;
         let idle = self.stream_idle_guard();
         let outcome = self.send_with_retries(
@@ -4776,10 +4940,11 @@ impl ApiClient {
                             // `SseFrame::classify` is applied inside and the two
                             // readers (`StreamState`, `RichStream`) share one
                             // rule instead of two call sites of it.
-                            let accepted = state.accept(frame, emit);
+                            let accepted = self.accept_stream_frame(frame, state.emitted_any_content(), true, |frame| {
+                                state.accept(frame, emit)
+                            });
                             if let Err(error) = accepted {
-                                if !state.emitted_any_content() && is_retryable_stream_error(&error)
-                                {
+                                if !error.is::<StreamOverload>() && !state.emitted_any_content() && is_retryable_stream_error(&error) {
                                     retry_reason = Some(error.to_string());
                                     return Ok(ChunkFlow::Stop);
                                 }
@@ -4832,6 +4997,9 @@ impl ApiClient {
                     TurnStatus::Failed(reason) | TurnStatus::Incomplete(reason) => {
                         emit(RichEvent::Error(reason.clone()));
                     }
+                    TurnStatus::TruncatedToolBatch => {
+                        emit(RichEvent::Error(TRUNCATED_TOOL_BATCH.into()));
+                    }
                     TurnStatus::Cancelled => {
                         emit(RichEvent::Error("provider request cancelled".into()))
                     }
@@ -4844,7 +5012,7 @@ impl ApiClient {
         // `stream_rich` distinguish legacy's iteration-catch fallback from a
         // creation error the outer catch rethrows (`claude.ts:2600-2720`).
         match outcome {
-            Err(error) if started => Err(StreamIterationFailure(error).into()),
+            Err(error) if started && !terminal_overload(&error) => Err(StreamIterationFailure(error).into()),
             other => other,
         }
     }
@@ -4936,11 +5104,32 @@ impl ApiClient {
         // real run window, and one that fails before dispatch has a zero-length
         // one which `dispatched` then suppresses.
         timing.run_started = Instant::now();
-        for attempt in 0..=self.retry.max_retries {
+        let mut attempts = 0..=self.retry.max_retries;
+        let mut same_attempt = None;
+        let mut downgraded = None;
+        // Negotiate only a level generated by us, and remember the *wire* model.
+        // A custom budget is independent and survives both toggle-only and a retry.
+        let extra = extra_body_params(&[]);
+        let active_model = self.model_owned();
+        // An operator-pinned wire model would override the backup on the next POST too.
+        let fallback = self.distinct_fallback(&active_model).filter(|_| {
+            body.get("model").is_none() || !extra.contains_key("model")
+        });
+        let chat_model = extra.get("model").or_else(|| body.get("model")).and_then(Value::as_str).filter(|_| {
+            self.kind == ProviderKind::OpenAiChat && !self.chat_effort.is_standard()
+                && body.get("reasoning_effort").is_some() && !extra.contains_key("reasoning_effort")
+                && extra.get("enable_thinking").and_then(Value::as_bool) != Some(false)
+        });
+        while let Some(attempt) = same_attempt.take().or_else(|| attempts.next()) {
             cancel.check()?;
+            if downgraded.is_none() && chat_model.is_some_and(|m| self.chat_effort.switch_only(m)) {
+                let mut compatible = body.clone();
+                compatible.as_object_mut().expect("provider request object").remove("reasoning_effort");
+                downgraded = Some(compatible);
+            }
             let was_fast_mode_active = self.is_fast_mode_active();
             let request =
-                self.request(body, stream, agentic_query, thinking, max_tokens_override)?;
+                self.request(downgraded.as_ref().unwrap_or(body), stream, agentic_query, thinking, max_tokens_override)?;
             // From here on the request is real: even a cancellation or a
             // connection failure spent wall-clock time against the provider,
             // which is what legacy bills (`logAPIError` records duration for an
@@ -4958,6 +5147,9 @@ impl ApiClient {
                 Err(error) => return Err(transport_error(error, self.timeout)),
             };
             self.capture_request_id(response.headers());
+            if response.status().as_u16() == 529 && !should_retry_529(self.query_source()) {
+                return Err(self.status_error(response, cancel)?.into());
+            }
             // Fast-mode fallback (`withRetry.ts:261-314`) precedes both the
             // 529 counter and ordinary retry delay. `wasFastModeActive` was
             // fixed for this attempt inside `request()`, and early returns
@@ -4965,7 +5157,8 @@ impl ApiClient {
             if was_fast_mode_active
                 && (response.status().as_u16() == 429 || response.status().as_u16() == 529)
             {
-                let overage_reason = response.headers()
+                let overage_reason = response
+                    .headers()
                     .get("anthropic-ratelimit-unified-overage-disabled-reason")
                     .and_then(|value| value.to_str().ok())
                     .map(str::to_owned);
@@ -4990,7 +5183,8 @@ impl ApiClient {
                 continue;
             }
             if was_fast_mode_active && response.status().as_u16() == 400 {
-                let rejected = response.headers()
+                let rejected = response
+                    .headers()
                     .get("x-fast-mode-error")
                     .and_then(|value| value.to_str().ok())
                     .is_some_and(|value| value == "not-enabled");
@@ -5001,70 +5195,12 @@ impl ApiClient {
                 }
             }
             if response.status().as_u16() == 529 {
-                // Legacy `withRetry.ts:317-325`: a query source that is not on
-                // `FOREGROUND_529_RETRY_SOURCES` bails on the FIRST overload,
-                // with no backoff and no second request at all. During a
-                // capacity cascade every retry of a background call is 3-10x
-                // gateway amplification and no human is waiting on the answer,
-                // so the drop is the whole point; without this gate a
-                // background request here spends `MAX_529_RETRIES` attempts
-                // against an endpoint that is already saturated.
-                //
-                // The header status is only one of legacy's two 529 spellings;
-                // the text spelling (`is529Error` at `:610-621`, "the SDK
-                // sometimes fails to properly pass the 529 status code during
-                // streaming") is handled where this loop consumes `Attempt::Retry`,
-                // so both paths agree on who may retry an overload.
-                //
-                // RECORDED COPY DIVERGENCE: the error surfaced here renders as
-                // legacy's `REPEATED_529_ERROR_MESSAGE` sentence, which legacy
-                // reserves for the *counted* third overload
-                // (`withRetry.ts:352-363`); its background-drop path throws
-                // `CannotRetryError(error, …)` — the original 529 — so a
-                // subscriber to the exact text sees "Repeated 529" after a
-                // single overload. That conflation predates this gate (any 529
-                // that reaches `status_error` renders that way) and fixing it
-                // means branching `ProviderError`'s Display on why it was
-                // raised, which is a different claim. The request count — the
-                // thing the gate exists to control — is now exact.
-                if !should_retry_529(self.query_source()) {
-                    return Err(self.status_error(response, cancel)?.into());
-                }
-                // Legacy `withRetry.ts:329-365`: the counter increments ONLY
-                // when the model is a non-custom Opus (for a non-subscriber) OR
-                // `FALLBACK_FOR_ALL_PRIMARY_MODELS` is set. A 529 on any other
-                // model is a non-success the retry scheduler below handles
-                // normally (it does not advance this count and so cannot
-                // trigger the switch). On the third COUNTED overload a
-                // `--fallback-model` turns the failure into a model switch,
-                // thrown as a typed error for the caller to consume — legacy
-                // sends NO fourth request from inside the loop.
-                if counted_529_gate(&self.model_owned()) {
-                    overloads += 1;
-                    if overloads >= self.retry.max_529_retries {
-                        if let Some(fallback) = self.retry.model_fallback.as_deref() {
-                            // Legacy `throw new FallbackTriggeredError(model,
-                            // fallbackModel)` (`:346-349`); the caller
-                            // (`src/query.ts:894-950`) swaps the model and
-                            // re-issues the turn once.
-                            return Err(ProviderError {
-                                status: 529,
-                                provider_type: "overloaded_error".into(),
-                                message: "Overloaded".into(),
-                                request_id: None,
-                                class: ErrorClass::Retryable,
-                                error_kind: None,
-                                fallback: Some(ModelFallbackSwitch {
-                                    original_model: self.model_owned(),
-                                    fallback_model: fallback.to_owned(),
-                                }),
-                            }
-                            .into());
-                        }
-                        // Legacy `REPEATED_529_ERROR_MESSAGE`: stop amplifying a
-                        // capacity cascade once the overloads are consecutive.
-                        return Err(self.status_error(response, cancel)?.into());
+                cancel.check()?;
+                if let Some(overload) = self.counted_overload(&mut overloads, &active_model, fallback) {
+                    if overload.model_fallback().is_some() {
+                        return Err(overload.into());
                     }
+                    return Err(self.status_error(response, cancel)?.into());
                 }
             }
             // NO reset here, deliberately. Legacy's `consecutive529Errors` is
@@ -5092,14 +5228,24 @@ impl ApiClient {
                 // (`withRetry.ts:384-427`) sits ABOVE the `shouldRetry` verdict
                 // at `:379`, so it fires on a 400 that `shouldRetry` would
                 // otherwise reject.
-                let (error, overflow) = self.error_with_context_overflow(response, cancel)?;
+                let (error, overflow, rejects_effort) = self.error_with_context_overflow(response, cancel)?;
+                if rejects_effort && downgraded.is_none() && let Some(model) = chat_model {
+                    self.chat_effort.record_rejection(model);
+                    if !std::io::stdout().is_terminal() {
+                        eprintln!("claudex: gateway rejected reasoning_effort; retrying without the level (other request fields are unchanged)");
+                    }
+                    same_attempt = Some(attempt);
+                    continue;
+                }
                 if let Some(overflow) = overflow {
-                    let thinking_budget = thinking.and_then(|options| {
-                        options
-                            .thinking_budget_tokens
-                            .filter(|_| options.thinking_mode.as_deref() == Some("enabled"))
-                    });
-                    match overflow.max_tokens_override_for(thinking_budget) {
+                    // Generated budgets can shrink with the retry's new cap. A
+                    // raw CLI budget may have been clamped, or never sent at all.
+                    let fixed_budget = match self.kind {
+                        ProviderKind::OpenAiChat if !self.chat_effort.is_standard() => extra.get("thinking_budget"),
+                        kind if kind.is_anthropic_messages() => extra.get("thinking").and_then(|v| v.get("budget_tokens")),
+                        _ => None,
+                    };
+                    match overflow.max_tokens_override_for(fixed_budget.and_then(Value::as_u64)) {
                         Some(adjusted) => {
                             max_tokens_override = Some(adjusted);
                             last_reason =
@@ -5155,78 +5301,39 @@ impl ApiClient {
                 // and a second refresh of a token that just failed cannot be
                 // anything but a loop. Any other status — 400, 404, a plain 403
                 // — never enters this branch.
-                if !credential_retry_used && self.refresh_rejected_credential(&error)? {
+                if attempt < self.retry.max_retries
+                    && !credential_retry_used
+                    && self.refresh_rejected_credential(&error)?
+                {
                     credential_retry_used = true;
                     continue;
                 }
                 return Err(error.into());
             }
-            match consume(response, cancel)? {
-                Attempt::Done(value) => return Ok(value),
-                Attempt::Retry(reason) => {
-                    let is_overload = reason.contains("overloaded_error");
-                    // The text half of legacy `is529Error` (`:610-621`, "the SDK
-                    // sometimes fails to properly pass the 529 status code
-                    // during streaming"): a stream that reported
-                    // `overloaded_error` in its payload is an overload for
-                    // retry-policy purposes even though the headers said 200, so
-                    // the same non-foreground bail applies to it. Foreground and
-                    // untagged clients are untouched — they replay as before.
-                    if is_overload && !should_retry_529(self.query_source()) {
-                        bail!("{reason}");
+            match consume(response, cancel) {
+                Ok(Attempt::Done(value)) => return Ok(value),
+                Ok(Attempt::Retry(reason)) => last_reason = Some(reason),
+                Err(error) => {
+                    let Some(overload) = error.downcast_ref::<StreamOverload>() else {
+                        return Err(error);
+                    };
+                    cancel.check()?;
+                    if !overload.before_output || !should_retry_529(self.query_source()) {
+                        return Err(error);
                     }
-                    // Legacy counts BOTH 529 spellings (`is529Error`, `:610-621`);
-                    // the streaming text form arrives here rather than the header
-                    // arm above, so it advances the same consecutive counter and
-                    // can trigger the model switch / repeated-529 error. A
-                    // non-overload retry reason resets the run, exactly as a
-                    // non-529 header status does.
-                    if is_overload {
-                        if counted_529_gate(&self.model_owned()) && {
-                            overloads += 1;
-                            overloads >= self.retry.max_529_retries
-                        } {
-                            if let Some(fallback) = self.retry.model_fallback.as_deref() {
-                                return Err(ProviderError {
-                                    status: 529,
-                                    provider_type: "overloaded_error".into(),
-                                    message: "Overloaded".into(),
-                                    request_id: None,
-                                    class: ErrorClass::Retryable,
-                                    error_kind: None,
-                                    fallback: Some(ModelFallbackSwitch {
-                                        original_model: self.model_owned(),
-                                        fallback_model: fallback.to_owned(),
-                                    }),
-                                }
-                                .into());
-                            }
-                            // Legacy `REPEATED_529_ERROR_MESSAGE` on the counted
-                            // third overload with no fallback; the header arm
-                            // surfaces the same sentence, so both spellings agree.
-                            return Err(ProviderError {
-                                status: 529,
-                                provider_type: "overloaded_error".into(),
-                                message: "Overloaded".into(),
-                                request_id: None,
-                                class: ErrorClass::Retryable,
-                                error_kind: None,
-                                fallback: None,
-                            }
-                            .into());
-                        }
+                    if !overload.previously_retryable && fallback.is_none() && !fallback_for_all_primary_models() {
+                        return Err(error);
                     }
-                    // No reset in the NON-overload arm either. Legacy's counter
-                    // only ever increments (`withRetry.ts:186` init, `:334`
-                    // increment), so a run of 529s separated by other retryable
-                    // failures still counts toward the switch. Resetting here
-                    // would be a second, quieter version of the bug this commit
-                    // removed from the status arm.
-                    last_reason = Some(reason);
-                    if attempt < self.retry.max_retries {
-                        cancellable_wait(self.retry.delay(attempt + 1), cancel)?;
+                    if let Some(verdict) = self.counted_overload(&mut overloads, &active_model, fallback) {
+                        return Err(verdict.into());
+                    }
+                    if attempt >= self.retry.max_retries {
+                        return Err(error);
                     }
                 }
+            }
+            if attempt < self.retry.max_retries {
+                cancellable_wait(self.retry.delay(attempt + 1), cancel)?;
             }
         }
         bail!(
@@ -5234,6 +5341,57 @@ impl ApiClient {
             self.retry.max_retries + 1,
             last_reason.unwrap_or_else(|| "no attempt completed".into())
         )
+    }
+
+    fn distinct_fallback(&self, model: &str) -> Option<&str> {
+        self.retry.model_fallback.as_deref().filter(|&target| {
+            !target.is_empty() && target != model
+                && !target.chars().any(|c| c.is_whitespace() || c.is_control())
+                && adapter_for(self.kind).endpoint_path(target, true).is_ok()
+        })
+    }
+
+    fn counted_overload(&self, count: &mut usize, model: &str, target: Option<&str>) -> Option<ProviderError> {
+        if target.is_none() && !counted_529_gate(model) {
+            return None;
+        }
+        *count = count.saturating_add(1);
+        (*count >= self.retry.max_529_retries).then(|| ProviderError {
+            status: 529,
+            provider_type: "overloaded_error".into(),
+            message: "Overloaded".into(),
+            class: ErrorClass::Retryable,
+            error_kind: None,
+            request_id: None,
+            fallback: target.map(|target| ModelFallbackSwitch {
+                original_model: model.to_owned(),
+                fallback_model: target.to_owned(),
+            }),
+        })
+    }
+
+    /// Keep the structured type even if the adapter renders only a human message.
+    /// Only an explicit fallback or an existing overload gate opts in to retrying
+    /// errors which this reader previously treated as terminal.
+    fn accept_stream_frame(
+        &self,
+        frame: SseFrame,
+        emitted: bool,
+        legacy_stream_retry: bool,
+        accept: impl FnOnce(SseFrame) -> Result<()>,
+    ) -> Result<()> {
+        let overload = frame.is_overload();
+        accept(frame).map_err(|error| {
+            if overload {
+                StreamOverload {
+                    reason: error.to_string(),
+                    before_output: !emitted,
+                    previously_retryable: legacy_stream_retry && is_retryable_stream_error(&error),
+                }.into()
+            } else {
+                error
+            }
+        })
     }
 
     /// Refresh the credential after the provider rejected it, and report whether
@@ -5327,7 +5485,7 @@ impl ApiClient {
         &self,
         response: Response,
         cancel: &CancellationToken,
-    ) -> Result<(ProviderError, Option<ContextOverflow>)> {
+    ) -> Result<(ProviderError, Option<ContextOverflow>, bool)> {
         let status = response.status().as_u16();
         let request_id = response_request_id(response.headers());
         let body = String::from_utf8(read_response_cancelable(response, cancel)?)
@@ -5346,6 +5504,7 @@ impl ApiClient {
                 fallback: None,
             },
             overflow,
+            self.kind == ProviderKind::OpenAiChat && chat_effort::field_rejected(status, &body),
         ))
     }
 
@@ -5451,7 +5610,12 @@ impl ApiClient {
         // for the following attempt only. `None` leaves the caller's
         // `effective_max_tokens()` untouched.
         if let Some(max_tokens) = max_tokens_override {
-            wire_body["max_tokens"] = json!(max_tokens);
+            match self.kind {
+                ProviderKind::OpenAiResponses => wire_body["max_output_tokens"] = json!(providers::compat_max_tokens(max_tokens)),
+                ProviderKind::OpenAiChat if self.chat_effort.is_standard() => wire_body["max_completion_tokens"] = json!(providers::compat_max_tokens(max_tokens)),
+                ProviderKind::OpenAiChat => wire_body["max_tokens"] = json!(providers::compat_max_tokens(max_tokens)),
+                _ => wire_body["max_tokens"] = json!(max_tokens),
+            }
         }
         // Legacy runs these inside `toolToAPISchema` while it builds the
         // request's tool array (`src/utils/api.ts:199-260`); the adapter has
@@ -5464,15 +5628,7 @@ impl ApiClient {
         );
         // Read the live credential, not `settings`: a refresh swaps it mid-run.
         let credential = self.credential();
-        // The request builder must serialize the mutated body below.  It is
-        // intentionally created after the beta/body assembly rather than
-        // borrowing the caller's immutable value.
-        let mut request = self.authorize(
-            self.http.post(endpoint.clone()),
-            &endpoint,
-            &wire_body,
-            &credential,
-        )?;
+        let mut request = self.http.post(endpoint.clone());
         // The Anthropic and Vertex wires carry the model's beta list as one
         // comma-joined `anthropic-beta` header, exactly as the legacy SDK does
         // with the `betas` option (`claude.ts:1719`). Bedrock is excluded:
@@ -5575,12 +5731,6 @@ impl ApiClient {
                         reasoning_effort,
                         disable_thinking_env.as_deref(),
                         max_thinking_env.as_deref(),
-                        // No settings-level `alwaysThinkingEnabled` /
-                        // `options.maxThinkingTokens` seam is ported here (the
-                        // recorded divergence at the helper's doc comment), so
-                        // nothing outside env + request options can enable
-                        // thinking by itself.
-                        false,
                     ),
                     None,
                     (),
@@ -5655,7 +5805,10 @@ impl ApiClient {
         } else {
             Vec::new()
         };
-        apply_extra_body_params(&mut wire_body, &extra_beta_headers);
+        let extra = extra_body_params(&extra_beta_headers);
+        merge_extra_body_params(&mut wire_body, &extra);
+        chat_effort::limit_generated_budget(self.kind, &mut wire_body, &extra, self.minimum_thinking_budget())?;
+        let request = self.authorize(request, &endpoint, &wire_body, &credential)?;
         // Legacy hands the provider a `JSON.stringify`ed body: the Anthropic SDK
         // serializes `body` itself, and the OpenAI-compatible adapters build the
         // string directly (`src/services/api/openaiCompat.ts:287`,
@@ -5983,65 +6136,24 @@ pub(crate) fn is_first_party_base_url(base: &Url) -> bool {
     }
 }
 
-/// `preconnectAnthropicApi` (`src/utils/apiPreconnect.ts:25-64`).
-///
-/// Fire-and-forget HEAD to the configured first-party base URL so TCP/TLS is
-/// warmed while startup work continues. Returns the URL to warm, or `None`
-/// when legacy skips preconnect: cloud providers use a different endpoint and
-/// auth, and a proxy/mTLS/unix socket means the SDK's custom dispatcher would
-/// not share the global keep-alive pool.
-pub fn preconnect_base_url(lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
-    for var in [
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        "CLAUDE_CODE_USE_FOUNDRY",
-    ] {
-        if lookup(var)
-            .as_deref()
-            .is_some_and(crate::config::is_env_truthy)
-        {
-            return None;
-        }
-    }
-    for var in [
-        "HTTPS_PROXY",
-        "https_proxy",
-        "HTTP_PROXY",
-        "http_proxy",
-        "ANTHROPIC_UNIX_SOCKET",
-        "CLAUDE_CODE_CLIENT_CERT",
-        "CLAUDE_CODE_CLIENT_KEY",
-    ] {
-        if lookup(var).is_some_and(|value| !value.is_empty()) {
-            return None;
-        }
-    }
-    let base = lookup("ANTHROPIC_BASE_URL")
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "https://api.anthropic.com".to_owned());
-    Some(base)
+fn should_preconnect(kind: ProviderKind, base: &Url, lookup: impl Fn(&str) -> Option<String>) -> bool {
+    kind == ProviderKind::Anthropic
+        && is_first_party_base_url(base)
+        && !crate::analytics::is_essential_traffic_only(&lookup)
+        && proxy_env_var(&lookup).is_none()
+        && !["ALL_PROXY", "all_proxy", "ANTHROPIC_UNIX_SOCKET", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY"]
+            .iter().any(|name| lookup(name).is_some_and(|value| !value.is_empty()))
+        && !["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]
+            .iter().any(|name| lookup(name).as_deref().is_some_and(crate::config::is_env_truthy))
 }
 
-/// Kick [`preconnect_base_url`] once per process. The real request handshakes
-/// fresh if the warm connection is gone, so every failure is intentionally
-/// ignored — legacy `.catch(() => {})` (`apiPreconnect.ts:61-63`).
-pub fn preconnect_anthropic_api() {
-    static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let Some(base) = preconnect_base_url(|key| std::env::var(key).ok()) else {
-        return;
-    };
-    if FIRED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
+impl ApiClient {
+    pub(crate) fn preconnect(&self) {
+        if should_preconnect(self.kind, &self.base, |name| std::env::var(name).ok()) {
+            let request = self.http.head(self.base.clone()).timeout(self.timeout.min(Duration::from_secs(10)));
+            std::thread::spawn(move || { let _ = request.send(); });
+        }
     }
-    std::thread::spawn(move || {
-        let Ok(client) = reqwest::blocking::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
-            .build()
-        else {
-            return;
-        };
-        let _ = client.head(&base).send();
-    });
 }
 
 /// Endpoint for one provider request. Exposed so callers and tests can verify
@@ -7280,28 +7392,7 @@ pub fn new_uuid() -> String {
 /// (`new Date().toISOString()`, e.g. `2026-11-07T09:32:32.123Z`). Used for the
 /// system/informational envelope's `timestamp` (`createSystemMessage`).
 pub fn new_uuid_iso() -> String {
-    
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let secs = (nanos / 1_000_000_000) as i64;
-    let millis = (nanos % 1_000_000_000) / 1_000_000;
-    // Howard Hinnant's civil-from-days; epoch 1970-01-01.
-    let days = secs.div_euclid(86_400);
-    let tod = secs.rem_euclid(86_400);
-    let (hh, mm, ss) = (tod / 3600, (tod % 3600) / 60, tod % 60);
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z")
+    crate::timestamps::now_iso()
 }
 
 /// Process-level `STATE.sessionId` (`src/bootstrap/state.ts:447` mints it at
@@ -7314,13 +7405,11 @@ pub fn new_uuid_iso() -> String {
 static PROCESS_SESSION_ID: Mutex<Option<String>> = Mutex::new(None);
 
 pub fn process_session_id() -> String {
-    let mut slot = PROCESS_SESSION_ID
-        .lock()
-        .unwrap_or_else(|poisoned| {
-            // Lock poisoned means another thread panicked while holding it.
-            // Recover by clearing the poison and using the value anyway.
-            poisoned.into_inner()
-        });
+    let mut slot = PROCESS_SESSION_ID.lock().unwrap_or_else(|poisoned| {
+        // Lock poisoned means another thread panicked while holding it.
+        // Recover by clearing the poison and using the value anyway.
+        poisoned.into_inner()
+    });
     slot.get_or_insert_with(new_uuid).clone()
 }
 
@@ -7914,6 +8003,25 @@ impl SseFrame {
         }
     }
 
+    fn is_overload(&self) -> bool {
+        if !self.data.contains("overloaded_error") {
+            return false;
+        }
+        let named_error = self.event.as_deref() == Some("error");
+        let Ok(value) = serde_json::from_str::<Value>(&self.data) else {
+            return named_error && self.data.trim() == "overloaded_error";
+        };
+        let error = match value.get("error") {
+            Some(error) => error,
+            None if named_error => &value,
+            None => return false,
+        };
+        match error["type"].as_str().or_else(|| error["code"].as_str()) {
+            Some(kind) => kind == "overloaded_error",
+            None => error.as_str().or_else(|| error["message"].as_str()) == Some("overloaded_error"),
+        }
+    }
+
     /// A named frame, as the SSE decoder commits it. Test-only today: the
     /// decoder builds frames itself and the wire never hands a pre-named one
     /// to the parsers, so a production constructor would be dead code — the
@@ -8481,7 +8589,9 @@ fn ingress_client() -> &'static Client {
         Client::builder()
             .timeout(Duration::from_secs(20))
             .build()
-            .expect("build session-ingress HTTP client")
+            .unwrap_or_else(|e| {
+                panic!("Failed to build session-ingress HTTP client (check system TLS configuration): {}", e)
+            })
     })
 }
 
@@ -10216,6 +10326,11 @@ mod tests {
             policy
                 .status_delay(StatusCode::BAD_REQUEST, &demand, 0)
                 .is_some()
+        );
+        assert_eq!(
+            policy.status_delay_for(StatusCode::OK, &demand, 0, false, false),
+            None,
+            "a retry directive must not retry a successful response"
         );
         assert_eq!(
             policy.status_delay(StatusCode::BAD_REQUEST, &HeaderMap::new(), 0),
@@ -11994,21 +12109,11 @@ mod tests {
         serde_json::from_slice(bytes).expect("request body must be JSON")
     }
 
-    /// Serialises the two process-global env gates `toolToAPISchema` reads, so a
-    /// concurrent test cannot observe a flipped value. The guard restores every
-    /// value it changed on drop.
-    struct ToolSchemaEnvGuard {
-        _guards: Vec<crate::env_guard::EnvGuard>,
-    }
-
-    impl ToolSchemaEnvGuard {
-        fn set(names: &[&'static str]) -> Self {
-            let guards = names
-                .iter()
-                .map(|name| crate::env_guard::EnvGuard::set(name, "1"))
-                .collect();
-            Self { _guards: guards }
-        }
+    fn tool_schema_env(eager: bool, disable_betas: bool) -> crate::env_guard::EnvGuard {
+        crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING", if eager { "1" } else { "0" }),
+            ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", if disable_betas { "1" } else { "0" }),
+        ])
     }
 
     /// Legacy `toolToAPISchema`'s fine-grained-tool-streaming arm
@@ -12035,8 +12140,7 @@ mod tests {
         let first_party = local_client(ApiFormat::Anthropic, "https://api.anthropic.com".into());
         let gateway = local_client(ApiFormat::Anthropic, "https://gateway.example.test".into());
 
-        // Control first: without the env the field is absent everywhere, so the
-        // guarded assertions below cannot pass vacuously.
+        let off = tool_schema_env(false, false);
         let wire = built_request_body(
             first_party
                 .request(&body, false, false, None, None)
@@ -12047,7 +12151,8 @@ mod tests {
             "the gate must be off without the env: {wire}"
         );
 
-        let guard = ToolSchemaEnvGuard::set(&["CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING"]);
+        drop(off);
+        let guard = tool_schema_env(true, false);
         let wire = built_request_body(
             first_party
                 .request(&body, false, false, None, None)
@@ -12102,7 +12207,7 @@ mod tests {
         // Control: with FGTS on but the kill switch off, both overlay fields
         // reach the body. Without this the strip assertion could be satisfied
         // by a body that never had them.
-        let fgts = ToolSchemaEnvGuard::set(&["CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING"]);
+        let fgts = tool_schema_env(true, false);
         let wire = built_request_body(
             client
                 .request(&body, false, false, None, None)
@@ -12117,10 +12222,7 @@ mod tests {
         // Release the lock before the second phase takes it.
         drop(fgts);
 
-        let kill_switch = ToolSchemaEnvGuard::set(&[
-            "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING",
-            "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
-        ]);
+        let kill_switch = tool_schema_env(true, true);
         let wire = built_request_body(
             client
                 .request(&body, false, false, None, None)
@@ -12170,7 +12272,7 @@ mod tests {
             (base_url, server)
         };
 
-        let guard = ToolSchemaEnvGuard::set(&["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"]);
+        let guard = tool_schema_env(false, true);
         let (base_url, server) = serve();
         let mut client = local_client(ApiFormat::Anthropic, base_url);
         client.set_model("claude-sonnet-4-6").unwrap();
@@ -12191,6 +12293,7 @@ mod tests {
         );
 
         drop(guard);
+        let _off = tool_schema_env(false, false);
         let (base_url, server) = serve();
         let mut client = local_client(ApiFormat::Anthropic, base_url);
         client.set_model("claude-sonnet-4-6").unwrap();
@@ -12242,6 +12345,68 @@ mod tests {
             assert_eq!(provider.retryable(), expect_retry);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn successful_response_with_retry_header_is_not_retried() {
+        let config = tempfile::tempdir().unwrap();
+        let _env = crate::test_support::process_env_guard();
+        let _config_dir = crate::test_support::EnvGuard::new(&["CLAUDEX_CONFIG_DIR"]);
+        unsafe { std::env::set_var("CLAUDEX_CONFIG_DIR", config.path()) };
+        let (base_url, server) = recorded_loopback_server(vec![
+            (
+                200,
+                vec![(SHOULD_RETRY_HEADER.to_owned(), "true".to_owned())],
+                r#"{"content":[{"type":"text","text":"ok"}]}"#.to_owned(),
+            ),
+            (
+                200,
+                Vec::new(),
+                r#"{"content":[{"type":"text","text":"retried"}]}"#.to_owned(),
+            ),
+        ]);
+        let mut client = local_client(ApiFormat::Anthropic, base_url);
+        client.set_retry_policy(RetryPolicy {
+            max_retries: 1,
+            base_delay: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..RetryPolicy::default()
+        });
+
+        let reply = client.send(&[Message::user("hi")]).unwrap();
+        assert_eq!(server.join().unwrap().len(), 1, "the request was replayed");
+        assert_eq!(reply, "ok");
+    }
+
+    #[test]
+    fn exhausted_retry_budget_preserves_auth_error() {
+        let (base_url, server) = recorded_loopback_server(vec![(
+            401,
+            Vec::new(),
+            r#"{"error":{"type":"authentication_error","message":"expired"}}"#.to_owned(),
+        )]);
+        let refreshes = Arc::new(Mutex::new(0usize));
+        let observed = Arc::clone(&refreshes);
+        let mut client = bearer_client(
+            base_url,
+            Arc::new(move |_| {
+                *observed.lock().unwrap() += 1;
+                Ok(refreshed("fresh-token"))
+            }),
+        );
+        client.set_retry_policy(RetryPolicy {
+            max_retries: 0,
+            ..RetryPolicy::default()
+        });
+
+        let error = client.send(&[Message::user("hi")]).unwrap_err();
+        let provider = error
+            .downcast_ref::<ProviderError>()
+            .expect("the original provider auth error must be preserved");
+        assert_eq!(provider.status, 401);
+        assert_eq!(provider.message, "expired");
+        assert_eq!(*refreshes.lock().unwrap(), 0);
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 
     #[test]
@@ -12647,16 +12812,11 @@ mod tests {
         );
     }
 
-    /// The model predicate half of the counter gate (`withRetry.ts:329-333`):
-    /// a non-custom-Opus model with no env var does NOT count, so the overloads
-    /// keep retrying until the whole `max_retries` budget is spent — no switch,
-    /// even with a fallback configured. Legacy `.tmp-fm-probe`
-    /// `sonnet_noenv_with_fallback` sends 10 (max_retries 9 + 1) and ends on the
-    /// original 529.
+    /// A self-target is not a fallback: without the legacy gate a non-counted
+    /// model still spends its ordinary retry budget and never switches.
     #[test]
     fn a_non_counted_model_spends_the_whole_retry_budget() {
-        // This test's expected request count depends on the model being
-        // NON-counted, so it must not run while another test modifies the gate.
+        let _env = crate::env_guard::EnvGuard::remove("FALLBACK_FOR_ALL_PRIMARY_MODELS");
         let (base_url, server) = canned_provider(
             (0..20)
                 .map(|_| (529, "application/json", overloaded_body()))
@@ -12760,10 +12920,7 @@ mod tests {
         }
     }
 
-    /// Legacy counts BOTH 529 spellings (`is529Error`, `:610-621`). The
-    /// streaming text form reaches the loop's `Attempt::Retry` arm, not the
-    /// header arm, so it must advance the same counter and trigger the switch on
-    /// its third consecutive occurrence too — proving the two spellings agree.
+    /// A legacy string-valued `error` advances the same counter as HTTP 529.
     #[test]
     fn a_text_spelling_overloaded_stream_also_triggers_the_switch() {
         let overload = "data: {\"type\":\"error\",\"error\":\"overloaded_error\"}\n\n";
@@ -12860,6 +13017,183 @@ mod tests {
             served
         });
         (base_url, server)
+    }
+
+    mod deployment_overload {
+        use super::*;
+
+        const MAIN: &str = "Lab/Team.Parent-v1";
+        const BACKUP: &str = "Lab/Capacity-v3";
+        const OK_FRAME: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"capacity receipt\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+
+        #[derive(Clone, Copy, Debug)]
+        enum Wire { Http, Sse, LegacySse, Partial }
+
+        impl Wire {
+            fn reply(self) -> (u16, Vec<(String, String)>, String) {
+                let data = overloaded_body();
+                let (status, ty, body) = match self {
+                    Self::Http => (529, "application/json", data),
+                    Self::Sse => (200, "text/event-stream", format!("data: {data}\n\n")),
+                    Self::LegacySse => (200, "text/event-stream", "data: {\"type\":\"error\",\"error\":\"overloaded_error\"}\n\n".into()),
+                    Self::Partial => (200, "text/event-stream", format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}}}}]}}\n\ndata: {data}\n\n")),
+                };
+                (status, vec![("Content-Type".into(), ty.into())], body)
+            }
+        }
+
+        // Never change a parallel unit test's home, credentials, proxy or retry gates.
+        fn in_test_home(gate: &str, extra: &str) -> bool {
+            const CHILD: &str = "CLAUDEX_TEST_OVERLOAD_CASE";
+            let thread = std::thread::current();
+            let name = thread.name().expect("named libtest case");
+            if std::env::var(CHILD).as_deref() == Ok(name) { return true; }
+            let home = tempfile::tempdir().unwrap();
+            std::fs::write(home.path().join("oauth.json"), r#"{"scopes":["user:inference"],"subscriptionType":"max"}"#).unwrap();
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            cmd.env_clear();
+            for key in ["SystemRoot", "WINDIR", "PATH", "TEMP", "TMP"] {
+                if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
+            }
+            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "CLAUDEX_CONFIG_DIR"] {
+                cmd.env(key, home.path());
+            }
+            for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
+                cmd.env(key, "http://127.0.0.1:9");
+            }
+            let child = cmd.current_dir(home.path()).env(CHILD, name)
+                .env("CLAUDE_CONFIG_DIR", home.path().join("legacy"))
+                .env("NO_PROXY", "127.0.0.1,localhost").env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+                .env("FALLBACK_FOR_ALL_PRIMARY_MODELS", gate).env("CLAUDE_CODE_EXTRA_BODY", extra)
+                .args(["--exact", name, "--test-threads=1"]).output().unwrap();
+            assert!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed;"),
+                "{}\n{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+            false
+        }
+
+        fn client(url: String, model: &str, target: Option<&str>, source: &str, max_retries: usize) -> ApiClient {
+            let mut client = local_client(ApiFormat::Openai, url)
+                .with_nonstreaming_fallback(true).with_query_source(source);
+            client.set_model(model).unwrap();
+            client.set_retry_policy(RetryPolicy {
+                max_retries, base_delay: Duration::ZERO, max_backoff: Duration::ZERO,
+                ..RetryPolicy::default()
+            });
+            client.with_fallback_model(target.map(str::to_owned))
+        }
+
+        fn turn(client: &ApiClient, cancel: &CancellationToken) -> Result<ProviderTurn> {
+            client.stream_rich(&[RichMessage::user("check capacity")], &RichOptions::default(), cancel, |event| {
+                assert!(!matches!(event, RichEvent::StreamingFallback), "an overload must not replay in blocking mode");
+            })
+        }
+
+        fn models(requests: &[String]) -> Vec<String> {
+            requests.iter().map(|raw| {
+                let body = captured_body(raw);
+                assert!(raw.starts_with("POST /v1/chat/completions HTTP/1.1"));
+                assert_eq!(body["stream"], true);
+                body["model"].as_str().unwrap().to_owned()
+            }).collect()
+        }
+
+        #[test]
+        fn explicit_private_pair_switches_on_the_third_http_sse_or_mixed_overload() {
+            if !in_test_home("", "{}") { return; }
+            assert!(claude_ai_subscriber());
+            use Wire::{Http, Sse};
+            for (series, blocking_reader) in [([Http; 3], false), ([Sse; 3], false), ([Sse, Http, Sse], false), ([Sse; 3], true)] {
+                let mut replies: Vec<_> = series.into_iter().map(Wire::reply).collect();
+                replies.push((200, vec![("Content-Type".into(), "text/event-stream".into())], OK_FRAME.into()));
+                let (url, server) = recorded_loopback_server(replies);
+                let client = client(url, MAIN, Some(BACKUP), "agent:custom", 5);
+                let cancel = CancellationToken::new();
+                let send = || if blocking_reader {
+                    client.send_rich(&[RichMessage::user("check capacity")], &RichOptions::default(), &cancel)
+                } else { turn(&client, &cancel) };
+                let error = send().expect_err("the transport must return the switch, not send a fourth request");
+                let switch = error.downcast_ref::<ProviderError>().and_then(ProviderError::model_fallback).unwrap();
+                assert_eq!((&*switch.original_model, &*switch.fallback_model), (MAIN, BACKUP));
+                assert_eq!(client.model(), MAIN);
+                client.set_model(switch.fallback_model.clone()).unwrap();
+                assert_eq!(send().unwrap().text(), "capacity receipt");
+                assert_eq!(models(&server.join().unwrap()), [MAIN, MAIN, MAIN, BACKUP]);
+            }
+        }
+
+        #[test]
+        fn absent_self_invalid_background_and_limited_overloads_do_not_switch() {
+            use Wire::{Http, Sse, LegacySse, Partial};
+            if !in_test_home("", "{}") { return; }
+            for (wire, target, source, retries, count) in [
+                (Http, None, "sdk", 3, 4), (Http, Some(MAIN), "sdk", 3, 4),
+                (Http, Some(""), "sdk", 3, 4), (Http, Some(" bad"), "sdk", 3, 4),
+                (Sse, None, "sdk", 3, 1), (Sse, Some(MAIN), "sdk", 3, 1),
+                (LegacySse, None, "sdk", 3, 1), (Sse, Some("bad\nmodel"), "sdk", 3, 1),
+                (Http, Some(BACKUP), "session_memory", 5, 1), (Sse, Some(BACKUP), "session_memory", 5, 1),
+                (Http, Some(BACKUP), "sdk", 1, 2), (Sse, Some(BACKUP), "sdk", 1, 2),
+                (Partial, Some(BACKUP), "sdk", 5, 1),
+            ] {
+                let (url, server) = recorded_loopback_server(vec![wire.reply(); count + 1]);
+                let client = client(url, MAIN, target, source, retries);
+                let error = turn(&client, &CancellationToken::new()).unwrap_err();
+                assert!(error.downcast_ref::<ProviderError>().and_then(ProviderError::model_fallback).is_none(), "{error}");
+                assert_eq!(models(&server.join().unwrap()), vec![MAIN; count], "{wire:?} target={target:?} source={source} retries={retries}");
+            }
+        }
+
+        #[test]
+        fn legacy_gate_still_caps_a_private_deployment_without_switching_to_itself() {
+            if !in_test_home("0", "{}") { return; }
+            for (wire, target) in [(Wire::Http, None), (Wire::Http, Some(BACKUP)), (Wire::Sse, Some(BACKUP)), (Wire::LegacySse, Some(BACKUP))] {
+                let (url, server) = recorded_loopback_server(vec![wire.reply(); 4]);
+                let client = client(url, BACKUP, target, "sdk", 6);
+                let error = if matches!(wire, Wire::LegacySse) {
+                    client.stream(&[Message::user("check capacity")], &CancellationToken::new(), |_| {}).unwrap_err()
+                } else { turn(&client, &CancellationToken::new()).unwrap_err() };
+                let provider = error.downcast_ref::<ProviderError>().expect("counted overload");
+                assert_eq!(provider.status, 529);
+                assert!(provider.model_fallback().is_none());
+                assert_eq!(models(&server.join().unwrap()), [BACKUP; 3]);
+            }
+        }
+
+        #[test]
+        fn an_operator_pinned_wire_model_cannot_switch_to_itself() {
+            if !in_test_home("", r#"{"model":"Lab/Capacity-v3"}"#) { return; }
+            for (wire, count) in [(Wire::Http, 4), (Wire::Sse, 1)] {
+                let (url, server) = recorded_loopback_server(vec![wire.reply(); count + 1]);
+                let client = client(url, MAIN, Some(BACKUP), "sdk", 3);
+                let error = turn(&client, &CancellationToken::new()).unwrap_err();
+                assert!(error.downcast_ref::<ProviderError>().and_then(ProviderError::model_fallback).is_none());
+                assert_eq!(models(&server.join().unwrap()), vec![BACKUP; count]);
+            }
+        }
+
+        #[test]
+        fn mentioning_overload_in_assistant_text_or_in_a_validation_error_is_not_a_switch() {
+            if !in_test_home("", "{}") { return; }
+            let not_overload = SseFrame::unnamed(r#"{"error":{"type":"invalid_request_error","message":"overloaded_error"}}"#);
+            assert!(!not_overload.is_overload());
+            let (url, server) = recorded_loopback_server(vec![(200, vec![("Content-Type".into(), "text/event-stream".into())],
+                OK_FRAME.replace("capacity receipt", "overloaded_error"))]);
+            let client = client(url, MAIN, Some(BACKUP), "sdk", 3).with_initial_overloads(2);
+            assert_eq!(turn(&client, &CancellationToken::new()).unwrap().text(), "overloaded_error");
+            assert_eq!(models(&server.join().unwrap()), [MAIN]);
+        }
+
+        #[test]
+        fn cancellation_beats_a_seeded_private_switch() {
+            if !in_test_home("", "{}") { return; }
+            let (url, server) = recorded_loopback_server(vec![Wire::Sse.reply(); 2]);
+            let client = client(url, MAIN, Some(BACKUP), "sdk", 5).with_initial_overloads(2);
+            let cancel = CancellationToken::new();
+            let error = client.stream_rich(&[RichMessage::user("hi")], &RichOptions::default(), &cancel, |event| {
+                if matches!(event, RichEvent::Start) { cancel.cancel(); }
+            }).unwrap_err();
+            assert!(error.to_string().contains("cancelled"), "{error}");
+            assert_eq!(models(&server.join().unwrap()), [MAIN]);
+        }
     }
 
     #[test]
@@ -13389,6 +13723,123 @@ mod tests {
         );
         let body = captured_body(&request);
         assert_eq!(body["stream"], json!(true), "{body}");
+    }
+
+    /// A side-channel observer sees flushed text before the response completes,
+    /// without changing the authoritative final turn returned to the caller.
+    #[test]
+    fn rich_tui_observer_receives_delayed_text_before_completion_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let (release, gate) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let request = read_request(&mut socket);
+            let events = [
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_live\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"test\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"中文首段\"}}\n\n",
+            ];
+            let second = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"末段\"}}\n\n";
+            let finish = concat!(
+                "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+            );
+            let tail = format!("{second}{finish}");
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            for event in events {
+                write!(socket, "{:X}\r\n{event}\r\n", event.len()).unwrap();
+            }
+            socket.flush().unwrap();
+            gate.recv_timeout(Duration::from_secs(3))
+                .expect("first SSE segment was not observed before completion");
+            write!(socket, "{:X}\r\n{tail}\r\n0\r\n\r\n", tail.len()).unwrap();
+            socket.flush().unwrap();
+            request
+        });
+        let client = local_client(ApiFormat::Anthropic, base_url);
+        let (tx, rx) = mpsc::channel();
+        let query = thread::spawn(move || {
+            client.send_rich_observing(
+                &[RichMessage::user("hi")],
+                &RichOptions::default(),
+                &CancellationToken::new(),
+                |event| {
+                    if let RichEvent::Text(text) = event {
+                        tx.send(text).unwrap();
+                    }
+                },
+            )
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            "中文首段"
+        );
+        assert!(!query.is_finished(), "query returned before completion");
+        release.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "末段");
+        let turn = query.join().unwrap().unwrap();
+        assert_eq!(turn.text(), "中文首段末段");
+        assert!(rx.try_iter().next().is_none(), "a text delta was repeated");
+        assert_eq!(captured_body(&server.join().unwrap())["stream"], json!(true));
+    }
+
+    #[test]
+    fn rich_tui_observer_accepts_compatibility_json_without_deltas() {
+        let (base_url, server) = recorded_loopback_server(vec![(
+            200,
+            vec![("Content-Type".into(), "application/json".into())],
+            r#"{"content":[{"type":"text","text":"json ok"}],"stop_reason":"end_turn","usage":{}}"#.into(),
+        )]);
+        let client = local_client(ApiFormat::Anthropic, base_url);
+        let turn = client
+            .send_rich_observing(
+                &[RichMessage::user("hi")],
+                &RichOptions::default(),
+                &CancellationToken::new(),
+                |event| panic!("JSON reply emitted an incremental event: {event:?}"),
+            )
+            .unwrap();
+        assert_eq!(turn.text(), "json ok");
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rich_tui_observer_does_not_replay_a_partial_reply() {
+        let (partial, _) = TEXT_SSE_REPLY.split_once("event: content_block_stop").unwrap();
+        let sse = vec![("Content-Type".into(), "text/event-stream".into())];
+        let (base_url, server) = recorded_loopback_server(vec![
+            (200, sse.clone(), partial.into()),
+            (200, sse, TEXT_SSE_REPLY.into()),
+        ]);
+        let mut client = local_client(ApiFormat::Anthropic, base_url);
+        client.set_retry_policy(RetryPolicy {
+            max_retries: 1,
+            base_delay: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+            ..RetryPolicy::default()
+        });
+        let mut observed = Vec::new();
+        let error = client
+            .send_rich_observing(
+                &[RichMessage::user("hi")],
+                &RichOptions::default(),
+                &CancellationToken::new(),
+                |event| {
+                    if let RichEvent::Text(text) = event {
+                        observed.push(text);
+                    }
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("missing completion marker"), "{error:#}");
+        assert_eq!(observed, ["hello"]);
+        assert_eq!(server.join().unwrap().len(), 1, "partial reply was retried");
     }
 
     /// The tolerance half of the rule above: a provider that answers a
@@ -15275,8 +15726,7 @@ mod tests {
     /// The environment leg (`CLAUDE_CODE_DISABLE_FAST_MODE`,
     /// `isFastModeEnabled()` at `:38-40`) is the one leg NOT flipped here: it is
     /// a process-global read, and mutating it would leak into any api test that
-    /// runs in parallel (the same reason `ToolSchemaEnvGuard` exists for the two
-    /// tool-schema vars). It is covered at the wire level by
+    /// runs in parallel. It is covered at the wire level by
     /// `fast_mode_tier_is_gated_on_the_disable_env_var` and by the `speed`
     /// omissions in the loopback fast-mode tests above; here it is asserted to
     /// be the ON side so the `enabled` rows below are unambiguous.
@@ -17928,7 +18378,7 @@ mod tests {
 
 #[cfg(test)]
 mod preconnect_tests {
-    use super::preconnect_base_url;
+    use super::{ProviderKind, Url, should_preconnect};
     use std::collections::BTreeMap;
 
     fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -17940,49 +18390,30 @@ mod preconnect_tests {
     }
 
     #[test]
-    fn preconnect_uses_the_configured_first_party_base() {
-        assert_eq!(
-            preconnect_base_url(env(&[])).as_deref(),
-            Some("https://api.anthropic.com")
-        );
-        assert_eq!(
-            preconnect_base_url(env(&[("ANTHROPIC_BASE_URL", "https://local.test")])).as_deref(),
-            Some("https://local.test")
-        );
-        // Empty is legacy's falsy `||`, so the default wins.
-        assert_eq!(
-            preconnect_base_url(env(&[("ANTHROPIC_BASE_URL", "")])).as_deref(),
-            Some("https://api.anthropic.com")
-        );
+    fn preconnect_uses_only_the_resolved_direct_first_party_route() {
+        let first_party = Url::parse("https://api.anthropic.com").unwrap();
+        let gateway = Url::parse("https://gateway.example.test").unwrap();
+        let stale = [("ANTHROPIC_BASE_URL", first_party.as_str())];
+        assert!(should_preconnect(ProviderKind::Anthropic, &first_party, env(&[])));
+        assert!(!should_preconnect(ProviderKind::Anthropic, &gateway, env(&stale)));
+        for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses, ProviderKind::Gemini, ProviderKind::Bedrock, ProviderKind::Vertex] {
+            assert!(!should_preconnect(kind, &first_party, env(&stale)), "{kind:?}");
+        }
     }
 
     #[test]
-    fn preconnect_skips_cloud_providers_and_custom_transports() {
-        for provider in [
-            "CLAUDE_CODE_USE_BEDROCK",
-            "CLAUDE_CODE_USE_VERTEX",
-            "CLAUDE_CODE_USE_FOUNDRY",
+    fn preconnect_respects_privacy_and_custom_transports() {
+        let base = Url::parse("https://api.anthropic.com").unwrap();
+        for (name, value) in [
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "0"),
+            ("CLAUDE_CODE_USE_BEDROCK", "1"), ("CLAUDE_CODE_USE_VERTEX", "1"),
+            ("CLAUDE_CODE_USE_FOUNDRY", "1"), ("HTTPS_PROXY", "proxy"), ("https_proxy", "proxy"),
+            ("HTTP_PROXY", "proxy"), ("http_proxy", "proxy"), ("ALL_PROXY", "proxy"),
+            ("CLAUDEX_PROXY", "proxy"), ("ANTHROPIC_UNIX_SOCKET", "path"),
+            ("CLAUDE_CODE_CLIENT_CERT", "path"), ("CLAUDE_CODE_CLIENT_KEY", "path"),
         ] {
-            assert_eq!(
-                preconnect_base_url(env(&[(provider, "1")])),
-                None,
-                "{provider}"
-            );
-        }
-        for transport in [
-            "HTTPS_PROXY",
-            "https_proxy",
-            "HTTP_PROXY",
-            "http_proxy",
-            "ANTHROPIC_UNIX_SOCKET",
-            "CLAUDE_CODE_CLIENT_CERT",
-            "CLAUDE_CODE_CLIENT_KEY",
-        ] {
-            assert_eq!(
-                preconnect_base_url(env(&[(transport, "x")])),
-                None,
-                "{transport}"
-            );
+            assert!(!should_preconnect(ProviderKind::Anthropic, &base, env(&[(name, value)])), "{name}");
         }
     }
 }
@@ -18437,9 +18868,7 @@ mod proxy_tests {
         }
     }
 
-    /// Pins `CLAUDE_CODE_EXTRA_BODY` for one test, with the same discipline
-    /// [`ToolSchemaEnvGuard`] uses for the tool-schema gates above: one lock
-    /// serialises the flips, and the guard restores the previous value on drop.
+    /// Pins `CLAUDE_CODE_EXTRA_BODY` until this test restores the previous value.
     struct ExtraBodyEnvGuard {
         _guard: crate::env_guard::EnvGuard,
     }

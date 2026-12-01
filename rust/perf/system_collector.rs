@@ -1,8 +1,8 @@
 //! System-level metrics collection using Windows APIs
 
-use std::sync::Arc;
-use std::time::{Duration, Instant};
 use crate::perf::MetricsCollector;
+use std::sync::Arc;
+use std::time::Instant;
 
 #[cfg(target_os = "windows")]
 mod windows {
@@ -49,7 +49,7 @@ mod windows {
     }
 
     #[link(name = "kernel32")]
-    extern "system" {
+    unsafe extern "system" {
         fn GetCurrentProcess() -> *mut c_void;
         fn GetProcessTimes(
             handle: *mut c_void,
@@ -58,16 +58,12 @@ mod windows {
             kernel: *mut FileTime,
             user: *mut FileTime,
         ) -> i32;
-        fn GetSystemTimes(
-            idle: *mut FileTime,
-            kernel: *mut FileTime,
-            user: *mut FileTime,
-        ) -> i32;
+        fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
         fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
     }
 
     #[link(name = "psapi")]
-    extern "system" {
+    unsafe extern "system" {
         fn K32GetProcessMemoryInfo(
             handle: *mut c_void,
             counters: *mut ProcessMemoryCounters,

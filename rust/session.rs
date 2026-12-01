@@ -423,7 +423,8 @@ fn to_base36(mut value: u32) -> String {
         value /= 36;
     }
     digits.reverse();
-    String::from_utf8(digits).expect("base36 digits are ASCII")
+    // SAFETY: digits contains only ASCII bytes from DIGITS constant
+    String::from_utf8(digits).unwrap_or_else(|_| "0".to_owned())
 }
 
 fn is_false(value: &bool) -> bool {
@@ -469,7 +470,11 @@ impl PersistedWorktreeSession {
     /// The transcript shape written back by `saveWorktreeState`
     /// (`src/utils/sessionStorage.ts:2960-2965`).
     pub fn to_transcript_value(&self) -> Value {
-        serde_json::to_value(self).expect("a persisted worktree session is serializable")
+        serde_json::to_value(self).unwrap_or_else(|_| {
+            // Serialization should always succeed for this type; if it fails,
+            // return Null rather than panicking to prevent session crashes
+            Value::Null
+        })
     }
 }
 
@@ -970,14 +975,10 @@ pub struct Session {
     /// `resetSessionFilePointer` / `adoptResumedSessionFile`.
     #[serde(skip)]
     pub session_file: Option<PathBuf>,
-    /// Whether this value was loaded through [`Session::prepare_for_resume`].
-    /// The wire replay applies legacy's resume-only transforms (skill-reminder
-    /// stripping and the same-response assistant merge) only then; a live
-    /// session's history is left exactly as the turn produced it. Not
-    /// persisted: a process that loads a session and resumes it sets this every
-    /// time.
+    /// Only this restored prefix is eligible for the Anthropic resume wire merge.
+    /// Entries appended by the current process remain distinct provider turns.
     #[serde(skip)]
-    pub resumed: bool,
+    pub(crate) resumed_history_len: usize,
 }
 
 impl Default for Session {
@@ -997,7 +998,7 @@ impl Default for Session {
             permission_modes: Vec::new(),
             transcript: Vec::new(),
             session_file: None,
-            resumed: false,
+            resumed_history_len: 0,
         }
     }
 }
@@ -1060,31 +1061,70 @@ impl Session {
             permission_modes: Vec::new(),
             transcript: Vec::new(),
             session_file: None,
-            resumed: false,
+            resumed_history_len: 0,
         }
+    }
+
+    /// Canonical user text keyed by rich-history index. Later text blocks may be
+    /// either parts of the prompt or request-only attachments; only alignment distinguishes them.
+    pub(crate) fn aligned_display_prompts(&self) -> HashMap<usize, &str> {
+        let multiple_texts = |entry: &RichMessage| {
+            entry.role == "user"
+                && entry.is_meta != Some(true)
+                && entry
+                    .content
+                    .iter()
+                    .filter(|block| matches!(block, ContentBlock::Text(_)))
+                    .nth(1)
+                    .is_some()
+        };
+        if self.messages.is_empty() || !self.rich_history.iter().any(multiple_texts) {
+            return HashMap::new();
+        }
+        let Some(offsets) =
+            history_alignment_allow_trailing_internal(&self.messages, &self.rich_history)
+        else {
+            return HashMap::new();
+        };
+        offsets
+            .into_iter()
+            .skip(1)
+            .zip(&self.messages)
+            .filter_map(|(end, message)| {
+                let index = end - 1;
+                multiple_texts(&self.rich_history[index])
+                    .then_some((index, message.content.as_str()))
+            })
+            .collect()
     }
 
     /// Prepare persisted turns for a provider request. Existing callers of
     /// reconcile_rich_history retain their compatibility behavior; new callers
     /// must use this checked entry point before replaying stored rich turns.
     pub fn replay_history_for_provider(&self, format: ApiFormat) -> Result<Vec<RichMessage>> {
-        let history = replay_history_for_provider(
+        replay_history_for_provider(
             &self.messages,
             &self.rich_history,
             self.metadata.rich_provider,
             format,
-        )?;
-        // The replay the provider sees for a resumed conversation is legacy's
-        // `normalizeMessagesForAPI` input, not the raw persisted track: legacy
-        // never persists its request-only reminders and merges the two assistant
-        // records of one response (see [`legacy_resume_replay`]). Only a
-        // resumed value takes this path; a live turn's in-memory history is
-        // already what the turn produced.
-        if self.resumed {
-            Ok(legacy_resume_replay(history))
-        } else {
-            Ok(history)
+        )
+    }
+
+    pub(crate) fn resume_wire_history(
+        &self,
+        mut request: Vec<RichMessage>,
+        prior_len: usize,
+    ) -> Vec<RichMessage> {
+        let prefix = self.resumed_history_len.min(prior_len).min(request.len());
+        if prefix == 0 {
+            return request;
         }
+        // The legacy merge moves assistant text across tool results. Apply it
+        // only to the wire copy, never to the history aligned with `messages`.
+        let live = request.split_off(prefix);
+        let mut replay = merge_assistant_siblings_for_resume(request);
+        replay.extend(live);
+        replay
     }
 
     /// Set only after successfully persisting the turns generated in this
@@ -1130,7 +1170,7 @@ impl Session {
         // resume read would otherwise re-attach the whole skill list to the
         // first user turn (PROTO-016). Strip them from the replayed track here.
         strip_resume_only_reminders(&mut self.rich_history);
-        self.resumed = true;
+        self.resumed_history_len = self.rich_history.len();
         prepared.turn_interruption
     }
 
@@ -1254,6 +1294,7 @@ impl Session {
         remove_prompt_and_sentinel(&mut self.messages, index);
         if let Some(rich_index) = rich_prompt_position(&self.rich_history, &prompt) {
             remove_rich_prompt_and_sentinel(&mut self.rich_history, rich_index);
+            self.resumed_history_len = self.resumed_history_len.min(self.rich_history.len());
         }
         Some(PromptToReoffer {
             index,
@@ -1432,7 +1473,7 @@ impl Session {
             reconcile_rich_history(&self.messages, &self.rich_history)
         };
         let boundaries = history_alignment(&self.messages, &aligned)
-            .expect("reconciled history has a text-message boundary for every message");
+            .context("reconciled history should have a text-message boundary for every message")?;
         // Legacy `rewindConversationTo` restores `toolPermissionContext.mode`
         // from the selected message (`src/screens/REPL.tsx:3721-3728`) before
         // the next prompt runs; keep the same value on the saved session so
@@ -1443,6 +1484,7 @@ impl Session {
         self.permission_modes
             .retain(|checkpoint| checkpoint.message_count <= message_count);
         self.rich_history = aligned[..boundaries[message_count]].to_vec();
+        self.resumed_history_len = self.resumed_history_len.min(self.rich_history.len());
         self.messages.truncate(message_count);
         self.checkpoint();
         Ok(())
@@ -1481,7 +1523,7 @@ impl Session {
             reconcile_rich_history(&self.messages, &self.rich_history)
         };
         let boundaries = history_alignment(&self.messages, &aligned)
-            .expect("reconciled history has a boundary for every visible message");
+            .context("reconciled history should have a boundary for every visible message")?;
         let marker = format!("[Conversation summary]\n\n{}", summary.trim());
 
         let mut messages = self.messages[..system_count].to_vec();
@@ -1494,6 +1536,7 @@ impl Session {
 
         self.messages = messages;
         self.rich_history = rich_history;
+        self.resumed_history_len = 0;
         self.checkpoint();
         Ok(())
     }
@@ -1935,7 +1978,7 @@ impl Session {
             reconcile_rich_history(&self.messages, &self.rich_history)
         };
         let boundaries = history_alignment(&self.messages, &aligned)
-            .expect("reconciled history has a boundary for every visible message");
+            .context("reconciled history should have a boundary for every visible message")?;
 
         // Rust text messages carry no uuid, so the logical parent is the uuid of
         // the last transcript entry recorded before this boundary. It is absent
@@ -1978,6 +2021,7 @@ impl Session {
 
         self.messages = messages;
         self.rich_history = rich_history;
+        self.resumed_history_len = 0;
 
         let boundary = boundary_entry(&metadata, last_pre_compact_uuid.as_deref());
         let summary = summary_entry_after(boundary.uuid.as_deref(), &summary_text);
@@ -2007,24 +2051,16 @@ impl Session {
     }
 }
 
-/// Legacy `firstPrompt` of a branch (`branch.ts:242-244`): the first user entry
-/// copied into the fork transcript, through `deriveFirstPrompt`. A session
-/// without a full transcript has no such entry, so its first user message
-/// stands in for the equivalent turn instead of forcing the generic fallback.
+/// Imported entries retain visibility flags that the flat message track lacks.
 fn first_branch_prompt(entries: &[TranscriptEntry], messages: &[Message]) -> String {
-    match entries.iter().find(|entry| entry.kind == EntryKind::User) {
-        Some(entry) => {
-            let content = session_jsonl::entry_message_content(entry);
-            session_jsonl::derive_first_prompt(content.as_ref())
-        }
-        None => messages
-            .iter()
-            .find(|message| message.role == "user")
-            .map(|message| {
-                session_jsonl::derive_first_prompt(Some(&Value::String(message.content.clone())))
-            })
-            .unwrap_or_else(|| session_jsonl::derive_first_prompt(None)),
-    }
+    let prompt = if entries.iter().any(|entry| entry.kind == EntryKind::User) {
+        entries.iter().find_map(session_jsonl::branch_prompt_from_entry)
+    } else {
+        messages.iter().filter(|message| message.role == "user").find_map(|message| {
+            session_jsonl::visible_branch_prompt(vec![message.content.as_str()])
+        })
+    };
+    prompt.unwrap_or_else(|| "Branched conversation".to_owned())
 }
 
 // --- `getTranscriptStats()` (`src/utils/attribution.ts:251-282`) -------------
@@ -2569,7 +2605,7 @@ pub fn boundary_entry(
     logical_parent_uuid: Option<&str>,
 ) -> TranscriptEntry {
     let uuid = new_session_id();
-    let timestamp = iso_timestamp();
+    let timestamp = crate::timestamps::now_iso();
     let mut raw = json!({
         "type": "system",
         "subtype": "compact_boundary",
@@ -2625,7 +2661,7 @@ pub fn summary_entry(text: &str) -> TranscriptEntry {
 /// the boundary's uuid.
 pub fn summary_entry_after(boundary_uuid: Option<&str>, text: &str) -> TranscriptEntry {
     let uuid = new_session_id();
-    let timestamp = iso_timestamp();
+    let timestamp = crate::timestamps::now_iso();
     let mut raw = json!({
         "type": "user",
         "uuid": uuid,
@@ -3435,9 +3471,13 @@ fn is_local_command_display(message: &RichMessage) -> bool {
         })
         .collect::<String>();
     let text = text.trim_start();
-    ["<local-command-caveat>", "<command-name>", "<local-command-stdout>"]
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
+    [
+        "<local-command-caveat>",
+        "<command-name>",
+        "<local-command-stdout>",
+    ]
+    .iter()
+    .any(|prefix| text.starts_with(prefix))
 }
 
 fn contains_unreplayable_reasoning(rich: &[RichMessage]) -> bool {
@@ -3552,17 +3592,18 @@ fn history_alignment_inner(
                 matched = true;
                 break;
             }
-            // A CLI-injected `isMeta` user turn has no text-track counterpart:
-            // legacy persists it with `isMeta: true` and its scanner skips those
-            // lines when it looks for real turns
-            // (`src/utils/sessionStoragePortable.ts:147`). `Read`'s image arm
-            // delivers its `[Image: …]` coordinate note exactly this way
-            // (`FileReadTool.ts:879-890`), so without this skip the extra turn
-            // makes `history_alignment` fail and the whole rich history is
-            // discarded (losing pixels and thinking signatures) on any session
-            // that read an image. Tried only AFTER the exact match above, so a
-            // meta turn that DOES mirror a text message still aligns to it.
-            if offsets.len() > 1 && pending_tool_ids.is_empty() && entry.is_meta == Some(true) {
+            // Injected meta user turns have no flat-text row. The first prompt may
+            // already have one (attachments::inject_prompt_attachments_with_state
+            // inserts it before the prompt), including when there is no explicit
+            // system message. Keep later internal-turn alignment unchanged.
+            let initial_reminders = message.role == "user" && entry.role == "user"
+                && !entry.content.is_empty() && entry.content.iter().all(|block| {
+                    matches!(block, ContentBlock::Text(text) if text.starts_with("<system-reminder>\n") && text.ends_with("\n</system-reminder>"))
+                });
+            if entry.is_meta == Some(true)
+                && pending_tool_ids.is_empty()
+                && (offsets.len() > 1 || initial_reminders)
+            {
                 cursor += 1;
                 continue;
             }
@@ -4264,6 +4305,13 @@ impl SessionStore {
     }
 
     pub fn load(&self, id: &str) -> Result<Session> {
+        let (mut session, contents) = self.read_session(id)?;
+        Self::reconcile_loaded_history(&mut session);
+        self.known.borrow_mut().insert(id.to_owned(), contents);
+        Ok(session)
+    }
+
+    fn read_session(&self, id: &str) -> Result<(Session, Vec<u8>)> {
         let path = self.resolve_path(id)?;
         let contents = fs::read_to_string(&path)
             .with_context(|| format!("could not read Rust session {}", path.display()))?;
@@ -4272,7 +4320,7 @@ impl SessionStore {
         // still what the `known` fingerprint stores, so the stale-write
         // check in `save` is unchanged.
         let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-        let mut session: Session = serde_json::from_str(stripped).with_context(|| {
+        let session: Session = serde_json::from_str(stripped).with_context(|| {
             format!(
                 "invalid Rust session {}; migration was not attempted",
                 path.display()
@@ -4284,6 +4332,10 @@ impl SessionStore {
         if session.id != id {
             bail!("session file {} contains a different id", path.display());
         }
+        Ok((session, contents.into_bytes()))
+    }
+
+    fn reconcile_loaded_history(session: &mut Session) {
         // Provider reasoning without its replay signature is not representable
         // by the current adapters. Preserve its bytes on load so checked replay
         // reports an error instead of silently replacing it with plain text.
@@ -4294,10 +4346,6 @@ impl SessionStore {
             // `prepare_for_resume` could classify it.
             session.rich_history = resume_rich_history(&session.messages, &session.rich_history);
         }
-        self.known
-            .borrow_mut()
-            .insert(id.to_owned(), contents.into_bytes());
-        Ok(session)
     }
 
     pub fn latest(&self) -> Result<Option<Session>> {
@@ -4318,7 +4366,7 @@ impl SessionStore {
         // Atomic replacement and coarse filesystem clocks can otherwise make an
         // older conversation win --continue even though its Session::updated_at
         // is newer. Keep the path/id as a deterministic tie breaker.
-        let mut candidates = Vec::new();
+        let mut latest: Option<(Session, Vec<u8>)> = None;
         let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -4337,22 +4385,26 @@ impl SessionStore {
             let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
                 continue;
             };
-            match self.load(id) {
-                Ok(session) => {
+            match self.read_session(id) {
+                Ok((session, contents)) => {
                     let owned_by_cwd = cwd.is_none_or(|directory| {
                         session.metadata.cwd.as_deref().is_some_and(|stored| {
                             same_working_directory(Path::new(stored), directory)
                         })
                     });
-                    if owned_by_cwd {
-                        candidates.push((session.updated_at, session.id.clone(), session));
+                    let newest = latest.as_ref().is_none_or(|(previous, _)| {
+                        (session.updated_at, &session.id) > (previous.updated_at, &previous.id)
+                    });
+                    if owned_by_cwd && newest {
+                        latest = Some((session, contents));
                     }
                 }
                 Err(error) => last_error = Some(error),
             }
         }
-        candidates.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| right.1.cmp(&left.1)));
-        if let Some((_, _, session)) = candidates.into_iter().next() {
+        if let Some((mut session, contents)) = latest {
+            Self::reconcile_loaded_history(&mut session);
+            self.known.borrow_mut().insert(session.id.clone(), contents);
             return Ok(Some(session));
         }
         if cwd.is_none() {
@@ -4481,6 +4533,19 @@ impl SessionStore {
         Ok(())
     }
 
+    pub(crate) fn visit_for_stats(&self, mut visit: impl FnMut(Session)) -> Result<()> {
+        for entry in fs::read_dir(&self.root)? {
+            let path = entry?.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("json")
+                && let Some(id) = path.file_stem().and_then(|id| id.to_str())
+                && let Ok((session, _)) = self.read_session(id)
+            {
+                visit(session);
+            }
+        }
+        Ok(())
+    }
+
     pub fn list(&self) -> Result<Vec<SessionSummary>> {
         let mut sessions = Vec::new();
         let entries = match fs::read_dir(&self.root) {
@@ -4497,7 +4562,8 @@ impl SessionStore {
                 .file_stem()
                 .and_then(|value| value.to_str())
                 .unwrap_or_default();
-            if let Ok(session) = self.load(id) {
+            if let Ok((mut session, _)) = self.read_session(id) {
+                Self::reconcile_loaded_history(&mut session);
                 let first_prompt = first_meaningful_user_prompt(&session.messages);
                 sessions.push(SessionSummary {
                     id: session.id,
@@ -4544,7 +4610,7 @@ impl SessionStore {
             let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
                 continue;
             };
-            let Ok(session) = self.load(id) else {
+            let Ok((mut session, contents)) = self.read_session(id) else {
                 continue;
             };
             let fields = [
@@ -4558,6 +4624,8 @@ impl SessionStore {
                 .flatten()
                 .any(|field| field.to_ascii_lowercase().contains(&query))
             {
+                Self::reconcile_loaded_history(&mut session);
+                self.known.borrow_mut().insert(session.id.clone(), contents);
                 sessions.push(session);
             }
         }
@@ -5853,49 +5921,16 @@ pub fn current_git_branch(cwd: &Path) -> Option<String> {
 /// skippable marker; a bare built-in command is kept as a fallback, the
 /// way legacy's `_temp2` resume filter treats a non-empty `firstPrompt`.
 pub fn first_meaningful_user_prompt(messages: &[Message]) -> Option<String> {
-    let mut command_fallback: Option<String> = None;
+    let mut command_fallback = None;
     for message in messages.iter().filter(|message| message.role == "user") {
-        let result = message.content.replace('\n', " ");
-        let result = result.trim();
-        if result.is_empty() {
-            continue;
+        if let Some(prompt) = session_jsonl::listed_user_prompt(
+            vec![message.content.as_str()],
+            &|name| crate::command_registry::lookup(name).is_some(),
+            true,
+            &mut command_fallback,
+        ) {
+            return Some(prompt);
         }
-        if let Some(name) = session_jsonl::extract_tag(result, "command-name") {
-            let bare = name.trim_start_matches('/');
-            let args = session_jsonl::extract_tag(result, "command-args").unwrap_or_default();
-            let args = args.trim().to_owned();
-            if bare.is_empty() || args.is_empty() || crate::command_registry::lookup(bare).is_some()
-            {
-                if command_fallback.is_none() {
-                    command_fallback = Some(name);
-                }
-                continue;
-            }
-            return Some(format!("{name} {args}"));
-        }
-        if let Some(input) = session_jsonl::extract_tag(result, "bash-input") {
-            return Some(format!("! {}", input.trim()));
-        }
-        // The autonomous tick prompt is kept, not skipped: legacy's
-        // `getLogDisplayTitle` reads it to choose the "Autonomous session"
-        // fallback (`src/utils/log.ts:35-52`), while the other skippable
-        // markers (command output, task notifications, IDE tags) are not
-        // a prompt.
-        if result.starts_with("<tick>") {
-            return Some(result.to_owned());
-        }
-        if session_jsonl::starts_with_skippable_marker(result) {
-            continue;
-        }
-        let characters: Vec<char> = result.chars().collect();
-        return Some(if characters.len() > 200 {
-            format!(
-                "{}\u{2026}",
-                characters[..200].iter().collect::<String>().trim()
-            )
-        } else {
-            result.to_owned()
-        });
     }
     command_fallback
 }
@@ -5939,13 +5974,6 @@ fn timestamp() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
-}
-
-/// Legacy transcript timestamps are `new Date().toISOString()`: UTC with
-/// millisecond precision and a `Z` suffix, which is exactly the RFC 3339
-/// millisecond form used here.
-fn iso_timestamp() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
 /// A fresh session id in legacy's shape: `crypto.randomUUID()` (`uuid: UUID`
@@ -6168,6 +6196,62 @@ mod tests {
         assert!(error.contains("changed on disk"));
         assert_eq!(first.load("shared").unwrap().messages.len(), 1);
         assert!(!dir.path().join("sessions/shared.json.lock").exists());
+    }
+
+    #[test]
+    fn discovery_only_remembers_selected_sessions_and_preserves_a_stale_write_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let writer = SessionStore::new_with_legacy_home(dir.path(), None).unwrap();
+        let reader = SessionStore::new_with_legacy_home(dir.path(), None).unwrap();
+        let project = dir.path().join("current");
+        let other = dir.path().join("other");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        for (id, cwd, updated_at) in [
+            ("a", &project, 10),
+            ("b", &project, 10),
+            ("foreign", &other, 20),
+        ] {
+            let mut session = writer.create(None);
+            session.id = id.into();
+            if id == "b" {
+                session.name = Some("selected discovery fixture".into());
+            }
+            session.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+            session.updated_at = updated_at;
+            writer.save(&session).unwrap();
+        }
+
+        let mut stale = reader.load("foreign").unwrap();
+        let mut updated = writer.load("foreign").unwrap();
+        updated.messages.push(Message::user("external update"));
+        writer.save(&updated).unwrap();
+
+        assert_eq!(reader.list().unwrap().len(), 3);
+        let mut resumed = reader.latest_for_cwd(&project).unwrap().unwrap();
+        assert_eq!(resumed.id, "b");
+        assert_eq!(reader.known.borrow().len(), 2);
+        assert!(!reader.known.borrow().contains_key("a"));
+        let matches = reader.search("selected discovery fixture").unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, "b");
+        assert_eq!(reader.known.borrow().len(), 2);
+
+        stale.messages.push(Message::user("outdated update"));
+        assert!(
+            reader
+                .save(&stale)
+                .unwrap_err()
+                .to_string()
+                .contains("changed on disk")
+        );
+        resumed.messages.push(Message::user("new turn"));
+        reader.save(&resumed).unwrap();
+        assert_eq!(writer.load("b").unwrap().messages[0].content, "new turn");
+        assert_eq!(
+            writer.load("foreign").unwrap().messages[0].content,
+            "external update"
+        );
     }
 
     #[test]
@@ -10466,7 +10550,10 @@ mod restore_state_tests {
             ),
             RichMessage::user("<local-command-stdout>Stats: 12 sessions</local-command-stdout>"),
         ];
-        assert_eq!(detect_turn_interruption(&history), TurnInterruptionState::None);
+        assert_eq!(
+            detect_turn_interruption(&history),
+            TurnInterruptionState::None
+        );
     }
 
     #[test]

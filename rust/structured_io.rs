@@ -2383,7 +2383,12 @@ impl<T: RemoteTransport> RemoteRouteTransport<T> {
 
 impl<T: RemoteTransport> IoTransport for RemoteRouteTransport<T> {
     fn read_line(&mut self) -> io::Result<Option<String>> {
-        if self.input.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).closed {
+        if self
+            .input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed
+        {
             return Ok(None);
         }
         self.transport.read_line()
@@ -2395,15 +2400,11 @@ impl<T: RemoteTransport> IoTransport for RemoteRouteTransport<T> {
             // this module just serialized is semantically identical.
             let message: Value = serde_json::from_str(line)
                 .map_err(|error| io::Error::other(format!("remote write is not JSON: {error}")))?;
-            let guard = ccr
-                .lock()
-                .unwrap_or_else(|poisoned| {
-                    // Mutex poisoned: recover last-known state to avoid cascade failure
-                    poisoned.into_inner()
-                });
-            return guard
-                .write_event(&message)
-                .map_err(io::Error::other);
+            let mut guard = ccr.lock().unwrap_or_else(|poisoned| {
+                // Mutex poisoned: recover last-known state to avoid cascade failure
+                poisoned.into_inner()
+            });
+            return guard.write_event(&message).map_err(io::Error::other);
         }
         self.transport.write_line(line)
     }

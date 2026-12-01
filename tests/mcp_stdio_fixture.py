@@ -22,6 +22,9 @@ def log(value):
         with open(log_path, "a", encoding="utf-8") as output:
             output.write(json.dumps(value) + "\n")
 
+if mode == "trust_gate":
+    log({"event": "spawned"})
+
 for line in sys.stdin:
     request = json.loads(line)
     method = request.get("method")

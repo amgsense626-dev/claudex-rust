@@ -153,20 +153,7 @@ pub fn text_obj_scope_for_key(key: char) -> Option<TextObjScope> {
 pub fn is_text_obj_type(key: char) -> bool {
     matches!(
         key,
-        'w' | 'W'
-            | '"'
-            | '\''
-            | '`'
-            | '('
-            | ')'
-            | 'b'
-            | '['
-            | ']'
-            | '{'
-            | '}'
-            | 'B'
-            | '<'
-            | '>'
+        'w' | 'W' | '"' | '\'' | '`' | '(' | ')' | 'b' | '[' | ']' | '{' | '}' | 'B' | '<' | '>'
     )
 }
 
@@ -238,10 +225,7 @@ impl CommandState {
     fn expects_motion(&self) -> bool {
         matches!(
             self,
-            Self::Idle
-                | Self::Count { .. }
-                | Self::Operator { .. }
-                | Self::OperatorCount { .. }
+            Self::Idle | Self::Count { .. } | Self::Operator { .. } | Self::OperatorCount { .. }
         )
     }
 }
@@ -909,12 +893,7 @@ fn line_start_offset(lines: &[&[char]], line_index: usize) -> usize {
 }
 
 /// `executeOperatorMotion`.
-pub fn execute_operator_motion(
-    buffer: &mut VimBuffer,
-    op: Operator,
-    motion: &str,
-    count: usize,
-) {
+pub fn execute_operator_motion(buffer: &mut VimBuffer, op: Operator, motion: &str, count: usize) {
     let target = resolve_motion(motion, &buffer.text, buffer.offset, count);
     if target == buffer.offset {
         return;
@@ -1378,13 +1357,7 @@ fn operator_range_for_find(cursor: usize, target: usize) -> (usize, usize) {
     (from, (max_offset + 1).min(usize::MAX))
 }
 
-fn apply_operator(
-    buffer: &mut VimBuffer,
-    op: Operator,
-    from: usize,
-    to: usize,
-    linewise: bool,
-) {
+fn apply_operator(buffer: &mut VimBuffer, op: Operator, from: usize, to: usize, linewise: bool) {
     let to = to.min(buffer.text.len());
     let from = from.min(to);
     let mut content: String = buffer.text[from..to].iter().collect();
@@ -1422,8 +1395,7 @@ pub fn execute_operator_g(buffer: &mut VimBuffer, op: Operator, count: usize) {
     if target == buffer.offset {
         return;
     }
-    let (from, to, linewise) =
-        operator_range(&buffer.text, buffer.offset, target, "G", op, count);
+    let (from, to, linewise) = operator_range(&buffer.text, buffer.offset, target, "G", op, count);
     apply_operator(buffer, op, from, to, linewise);
     buffer.record(RecordedChange::Operator {
         op,
@@ -1442,8 +1414,7 @@ pub fn execute_operator_gg(buffer: &mut VimBuffer, op: Operator, count: usize) {
     if target == buffer.offset {
         return;
     }
-    let (from, to, linewise) =
-        operator_range(&buffer.text, buffer.offset, target, "gg", op, count);
+    let (from, to, linewise) = operator_range(&buffer.text, buffer.offset, target, "gg", op, count);
     apply_operator(buffer, op, from, to, linewise);
     buffer.record(RecordedChange::Operator {
         op,
@@ -1461,9 +1432,7 @@ fn execute_repeat_find(buffer: &mut VimBuffer, reverse: bool, count: usize) {
     } else {
         find_type
     };
-    if let Some(offset) =
-        find_character(&buffer.text, buffer.offset, character, find_type, count)
-    {
+    if let Some(offset) = find_character(&buffer.text, buffer.offset, character, find_type, count) {
         buffer.offset = offset;
     }
 }
@@ -1664,11 +1633,7 @@ fn handle_operator_input(
 }
 
 /// `transition`: dispatch on the current parser state and apply the effect.
-pub fn transition(
-    buffer: &mut VimBuffer,
-    state: &CommandState,
-    input: char,
-) -> TransitionOutcome {
+pub fn transition(buffer: &mut VimBuffer, state: &CommandState, input: char) -> TransitionOutcome {
     match state {
         CommandState::Idle => from_idle(buffer, input),
         CommandState::Count { digits } => from_count(buffer, digits, input),
@@ -1689,8 +1654,7 @@ pub fn transition(
             }
         }
         CommandState::Find { find, count } => {
-            if let Some(offset) =
-                find_character(&buffer.text, buffer.offset, input, *find, *count)
+            if let Some(offset) = find_character(&buffer.text, buffer.offset, input, *find, *count)
             {
                 buffer.offset = offset;
                 buffer.last_find = Some((*find, input));
@@ -1815,8 +1779,7 @@ fn from_operator_count(
     }
     let motion_count = digits.parse::<usize>().unwrap_or(1);
     let effective = count.saturating_mul(motion_count);
-    handle_operator_input(buffer, op, effective, input)
-        .unwrap_or_else(TransitionOutcome::cancelled)
+    handle_operator_input(buffer, op, effective, input).unwrap_or_else(TransitionOutcome::cancelled)
 }
 
 /// `replayLastChange`: the `.` command.
@@ -1839,9 +1802,7 @@ pub fn replay_last_change(buffer: &mut VimBuffer) {
             }
         }
         RecordedChange::X { count } => execute_x(buffer, count),
-        RecordedChange::Replace { character, count } => {
-            execute_replace(buffer, character, count)
-        }
+        RecordedChange::Replace { character, count } => execute_replace(buffer, character, count),
         RecordedChange::ToggleCase { count } => execute_toggle_case(buffer, count),
         RecordedChange::Indent { dir, count } => execute_indent(buffer, dir, count),
         RecordedChange::Join { count } => execute_join(buffer, count),

@@ -48,6 +48,9 @@
 //! `.loop/r62-lanes/THEME-NOTES.md` — that is a named parity gap, not a silent alias.
 
 use ratatui::style::{Color, Style};
+use std::{collections::HashMap, sync::Arc};
+
+type Overrides = HashMap<String, HashMap<String, Color>>;
 
 include!("theme_corpus.rs");
 
@@ -194,6 +197,7 @@ pub struct Theme {
     pub setting: String,
     /// The renderable name [`Self::setting`] resolved to.
     pub name: &'static str,
+    overrides: Option<Arc<Overrides>>,
 }
 
 impl Default for Theme {
@@ -211,6 +215,7 @@ impl Theme {
         Self {
             setting: setting.to_owned(),
             name: resolve_setting(setting),
+            overrides: None,
         }
     }
 
@@ -221,6 +226,7 @@ impl Theme {
         Self {
             setting: name.to_owned(),
             name: theme_for_name(name),
+            overrides: None,
         }
     }
 
@@ -233,7 +239,54 @@ impl Theme {
     /// treated as unset (which is `'auto'`). So a theme set with `/theme` is what the next
     /// session resolves, and a hand-edited `"theme": 5` cannot wedge the renderer.
     pub fn from_settings() -> Self {
-        Self::new(&persisted_theme_setting().unwrap_or_else(|| "auto".to_owned()))
+        let config = crate::config::claudex_home()
+            .and_then(|dir| std::fs::read(dir.join("config.json")).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        Self::from_config(&config)
+    }
+
+    fn from_config(config: &serde_json::Value) -> Self {
+        let mut theme = Self::new(config["theme"].as_str().unwrap_or("auto"));
+        let mut overrides = Overrides::new();
+        if let Some(palettes) = config["themeOverrides"].as_object() {
+            for (name, roles) in palettes {
+                let Some(roles) = roles.as_object() else {
+                    continue;
+                };
+                if palette(name).is_none() {
+                    continue;
+                }
+                let mut colors = HashMap::new();
+                for (role, value) in roles {
+                    if locate(role).is_none()
+                        && !matches!(
+                            role.as_str(),
+                            "syntaxKeyword" | "syntaxFunction" | "syntaxString"
+                        )
+                    {
+                        continue;
+                    }
+                    if let Some(color) = value.as_str().and_then(parse_override) {
+                        colors.insert(role.clone(), color);
+                    }
+                }
+                if !colors.is_empty() {
+                    overrides.insert(name.clone(), colors);
+                }
+            }
+        }
+        if !overrides.is_empty() {
+            theme.overrides = Some(Arc::new(overrides));
+        }
+        theme
+    }
+
+    pub(crate) fn with_setting(&self, setting: &str) -> Self {
+        Self {
+            overrides: self.overrides.clone(),
+            ..Self::new(setting)
+        }
     }
 
     /// Legacy's raw string spelling for a colour token (`'rgb(0,204,204)'`,
@@ -243,12 +296,49 @@ impl Theme {
         locate(token).map(|index| table[index].1)
     }
 
-    /// The token as a ratatui colour in its deepest spelling. The support **level** is
-    /// applied later by [`crate::tty::colour::encode`], exactly as for every other style in
-    /// the viewport, so a truecolor token still downgrades to 256-colour or basic on a
-    /// terminal that asks for it — this module never decides that for itself.
+    /// The render colour before terminal depth is applied. Picker instructions use the
+    /// `subtle` foreground. The RGB overrides are exact xterm greys 245 and 242, so they
+    /// retain contrast at 256 colours. [`Self::token`] returns the original palette value.
     pub fn color(&self, token: &str) -> Option<Color> {
-        self.token(token).and_then(parse_color)
+        if let Some(color) = self
+            .overrides
+            .as_ref()
+            .and_then(|map| map.get(self.name))
+            .and_then(|roles| roles.get(token))
+        {
+            return Some(*color);
+        }
+        if let Some(color) = crate::themes::default_colors::color(self.name, token) {
+            return Some(color);
+        }
+        match (token, self.name) {
+            ("syntaxKeyword", _) => self.color("permission"),
+            ("syntaxFunction", _) => self.color("suggestion"),
+            ("syntaxString", _) => self.color("success"),
+            ("subtle", "dark" | "dark-daltonized") => Some(Color::Rgb(138, 138, 138)),
+            ("subtle", "light" | "light-daltonized") => Some(Color::Rgb(108, 108, 108)),
+            _ => self.token(token).and_then(parse_color),
+        }
+    }
+
+    pub(super) fn shares_palette(&self, other: &Self) -> bool {
+        self.name == other.name
+            && match (&self.overrides, &other.overrides) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+
+    pub(crate) fn surface_style(&self) -> Style {
+        let bg = if matches!(self.name, "dark" | "light") {
+            self.color("background").unwrap_or(Color::Reset)
+        } else if self.name.starts_with("light") {
+            Color::White
+        } else {
+            Color::Black
+        };
+        self.style("text").unwrap_or_default().bg(bg)
     }
 
     /// A [`Style`] carrying only this token's foreground, so render sites do not each
@@ -259,20 +349,17 @@ impl Theme {
     }
 }
 
-/// Read the `theme` member out of the Rust-native config document.
-///
-/// Deliberately a local read rather than a call into `commands::config_string`: that helper
-/// is `fn`-private to a module this lane may not edit (`## Handoff` carries the one-line
-/// change that would let both callers share it). Same path, same key, same shape, so the two
-/// cannot disagree about what a theme setting looks like.
-fn persisted_theme_setting() -> Option<String> {
-    let dir = crate::config::claudex_home()?;
-    let contents = std::fs::read_to_string(dir.join("config.json")).ok()?;
-    let value = serde_json::from_str::<serde_json::Value>(&contents).ok()?;
-    value
-        .get("theme")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
+/// Overrides accept exactly six ASCII hex digits or a named ANSI color.
+fn parse_override(value: &str) -> Option<Color> {
+    if let Some(name) = value.strip_prefix("ansi:") {
+        return ansi_color(name);
+    }
+    let hex = value.strip_prefix('#')?;
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let [_, r, g, b] = u32::from_str_radix(hex, 16).ok()?.to_be_bytes();
+    Some(Color::Rgb(r, g, b))
 }
 
 /// # The paint decision, in one call
@@ -289,19 +376,19 @@ fn persisted_theme_setting() -> Option<String> {
 /// state — so the palette in force is always an argument, never a global a reader has to
 /// go and find.
 
-/// The resolved theme for the process, built once.
-///
-/// A `OnceLock` because that is what "takes effect on the next session" means: legacy holds
-/// its setting in React context for the life of the render, and this port builds its renderer
-/// once per process, so a `/theme` change mid-session must NOT repaint the live frame — the
-/// promise it carries is about the next one. Reading per cell would also re-resolve `'auto'`
-/// per frame, and a terminal whose `$COLORFGBG` answer arrived late would flicker.
+/// The palette shared by sessions and dialogs without their own state.
 pub fn current() -> Theme {
-    PROCESS.get_or_init(Theme::from_settings).clone()
+    process_theme().read().clone()
 }
 
-/// The one slot [`current`] reads, so the read-once policy has exactly one definition.
-static PROCESS: std::sync::OnceLock<Theme> = std::sync::OnceLock::new();
+pub(crate) fn set_current(theme: &Theme) {
+    *process_theme().write() = theme.clone();
+}
+
+fn process_theme() -> &'static parking_lot::RwLock<Theme> {
+    static PROCESS: std::sync::OnceLock<parking_lot::RwLock<Theme>> = std::sync::OnceLock::new();
+    PROCESS.get_or_init(|| parking_lot::RwLock::new(Theme::from_settings()))
+}
 
 /// Parse legacy's colour spelling into a ratatui [`Color`].
 ///
@@ -853,6 +940,133 @@ mod tests {
             "dark-ansi text is ansi:whiteBright"
         );
         assert_eq!(encode(LEVEL_TRUECOLOR, ansi), Some("\u{1b}[97m".to_owned()));
+    }
+
+    #[test]
+    fn theme_default_contrast_on_base_and_selection() {
+        fn luminance(color: Color) -> f64 {
+            let Color::Rgb(r, g, b) = color else {
+                panic!("expected RGB")
+            };
+            let linear = |v: u8| {
+                let x = f64::from(v) / 255.0;
+                if x <= 0.04045 {
+                    x / 12.92
+                } else {
+                    ((x + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        }
+        for name in ["dark", "light"] {
+            let theme = Theme::new(name);
+            let contrast = |fg, bg| {
+                let a = luminance(theme.color(fg).unwrap());
+                let b = luminance(theme.color(bg).unwrap());
+                (a.max(b) + 0.05) / (a.min(b) + 0.05)
+            };
+            for bg in [
+                "background",
+                "selectionBg",
+                "userMessageBackground",
+                "bashMessageBackgroundColor",
+            ] {
+                for fg in [
+                    "text",
+                    "syntaxKeyword",
+                    "syntaxString",
+                    "syntaxFunction",
+                    "success",
+                    "warning",
+                    "error",
+                    "suggestion",
+                ] {
+                    assert!(contrast(fg, bg) >= 4.5, "{name}: {fg} on {bg}");
+                }
+            }
+            assert!(contrast("promptBorder", "background") >= 3.0);
+            assert_ne!(theme.color("syntaxKeyword"), theme.color("syntaxFunction"));
+        }
+    }
+
+    #[test]
+    fn theme_overrides_follow_preview_without_mutating_the_original() {
+        let theme = Theme::from_config(&serde_json::json!({"theme":"dark", "themeOverrides":{
+            "dark": {"syntaxKeyword":"#123ABC", "warning":"#broken", "bogus":"#123456"},
+            "light": {"syntaxKeyword":"ansi:blue"}
+        }}));
+        let preview = theme.with_setting("light");
+        assert_eq!(preview.color("syntaxKeyword"), Some(Color::Blue));
+        assert_eq!(theme.color("syntaxKeyword"), Some(Color::Rgb(18, 58, 188)));
+        assert_eq!(theme.color("warning"), Theme::new("dark").color("warning"));
+        assert_eq!(theme.color("bogus"), None);
+    }
+
+    #[test]
+    fn subtle_text_has_contrast_without_overtaking_primary_text() {
+        let luminance = |grey: u8| {
+            let srgb = f64::from(grey) / 255.0;
+            if srgb <= 0.04045 {
+                srgb / 12.92
+            } else {
+                ((srgb + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        for (name, background) in [
+            ("dark", 30),
+            ("dark-daltonized", 30),
+            ("light", 245),
+            ("light-daltonized", 245),
+        ] {
+            let theme = Theme::from_name(name);
+            let contrast = |role| {
+                let Some(Color::Rgb(r, g, b)) = theme.color(role) else {
+                    panic!("{name}/{role}")
+                };
+                assert_eq!((r, g), (g, b), "{name}/{role} must be neutral");
+                (luminance(r.max(background)) + 0.05) / (luminance(r.min(background)) + 0.05)
+            };
+            let subtle = contrast("subtle");
+            let inactive = contrast("inactive");
+            assert!(
+                subtle >= 4.5 && subtle < inactive && inactive < contrast("text"),
+                "{name}: {subtle}"
+            );
+        }
+    }
+
+    #[test]
+    fn picker_help_stays_legible_at_each_terminal_colour_depth() {
+        use crate::tty::{export_dialog::ExportDialogState, ink, ui};
+
+        let dialog = ExportDialogState::new(String::new(), String::new());
+        for (name, truecolor, indexed, basic) in [
+            ("dark", "38;2;138;138;138", "38;5;245", "37"),
+            ("dark-daltonized", "38;2;138;138;138", "38;5;245", "37"),
+            ("light", "38;2;108;108;108", "38;5;242", "30"),
+            ("light-daltonized", "38;2;108;108;108", "38;5;242", "30"),
+            ("dark-ansi", "37", "37", "37"),
+            ("light-ansi", "90", "90", "90"),
+        ] {
+            let frame = dialog.render(80, &Theme::from_name(name));
+            let row = ui::lines_at(&frame.buffer, LEVEL_NONE)
+                .iter()
+                .position(|row| row == "Select export method:")
+                .expect("the instruction must survive a monochrome render");
+            let style = frame.buffer.cell((0, row as u16)).unwrap().style();
+            assert!(ink::style_codes(LEVEL_NONE, style).is_empty());
+            for (level, sgr) in [
+                (LEVEL_BASIC, basic),
+                (LEVEL_256, indexed),
+                (LEVEL_TRUECOLOR, truecolor),
+            ] {
+                assert_eq!(
+                    ink::style_codes(level, style),
+                    [ink::AnsiCode::new(sgr, "39")],
+                    "{name} at {level}"
+                );
+            }
+        }
     }
 
     #[test]

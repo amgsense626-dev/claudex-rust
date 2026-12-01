@@ -248,8 +248,10 @@ fn rewrite_required_option_values(command: &clap::Command, argv: &[String]) -> V
             continue;
         }
         if option_shaped(token) {
-            let short = token.chars().nth(1).unwrap_or(' ');
-            let attached = &token[2..];
+            let mut chars = token.chars();
+            chars.next();
+            let short = chars.next().unwrap_or(' ');
+            let attached = token.get(2..).unwrap_or("");
             let Some(arg) = current
                 .get_arguments()
                 .find(|arg| arg.get_short() == Some(short))
@@ -322,9 +324,9 @@ fn rewrite_required_option_values(command: &clap::Command, argv: &[String]) -> V
 /// ```text
 /// --bogus --help                  0   help     (`--help` lands in `unknown`)
 /// --bogus -- --help               0   help     (`--` is kept in `unknown`)
-/// -- --help                       0   help     (leading `--` still scanned)
-/// -- -h                           0   help
-/// -- --bogus --help               0   help     (option-shaped tail)
+/// -- --help                       1   operand; help is not scanned
+/// -- -h                           1   operand; help is not scanned
+/// -- --bogus --help               1   operand tail; help is not scanned
 /// -- foo --help                   1   too many arguments (operand ends scan)
 /// --no-chrome -- --help           1   session  (recognised flag, then operand)
 /// -p -- --help                    0   print    (print mode, empty stdin)
@@ -334,11 +336,12 @@ fn rewrite_required_option_values(command: &clap::Command, argv: &[String]) -> V
 /// --help --version                0   version  (version wins in any order)
 /// ```
 ///
-/// So `--` stops the scan only while options are still being collected
-/// (`dest === operands`); once an unrecognised token has switched commander to
-/// its `unknown` bucket, `--` and everything after it stay in that bucket and
-/// are still scanned for a help flag — but not for a version flag, because
-/// parseOptions has already stopped tokenising options there.
+/// So a separator with no earlier unknown token ends the help scan: everything
+/// after it is an operand, including `--help` and `--version`. Once an
+/// unrecognised token has switched commander to its `unknown` bucket, `--` and
+/// everything after it stay in that bucket and are still scanned for a help
+/// flag — but not for a version flag, because parseOptions has already stopped
+/// tokenising options there.
 ///
 /// Value positions are respected through clap's own metadata, so the rule
 /// cannot drift from the parser: `--name --help` does not request help,
@@ -362,13 +365,7 @@ pub fn help_request_prefix(argv: &[String]) -> Option<EarlyExit> {
     }
     let mut current = command.clone();
     let mut path: Vec<String> = Vec::new();
-    // Bare `-- --help`, `-- -h` and `-- --bogus --help` still print the help
-    // page in legacy (measured rc 0); an operand first (`-- foo --help`) is
-    // "too many arguments", and any recognised flag before the separator
-    // (`-p -- --help`, `--no-chrome -- --help`) runs the session instead. So
-    // only a separator in argv[1] opens the operand-tail help scan.
-    let leading_separator = argv.get(1).is_some_and(|token| token == "--");
-    let mut scanning_leading_operands = false;
+    let mut after_separator = false;
     let mut queue: std::collections::VecDeque<String> = argv.iter().skip(1).cloned().collect();
     let mut value_next: Option<PendingValue> = None;
     let mut variadic_active = false;
@@ -398,49 +395,34 @@ pub fn help_request_prefix(argv: &[String]) -> Option<EarlyExit> {
                 // parseOptions keeps the separator in the unknown bucket and
                 // stops option processing; the help scan still runs over it.
                 scanning_unknown_tail = true;
-                continue;
+            } else {
+                // A delimiter is consumed for option parsing, but everything
+                // that follows is an operand and cannot request help.
+                after_separator = true;
             }
-            if leading_separator {
-                scanning_leading_operands = true;
-                continue;
-            }
-            break;
+            continue;
         }
-        if token == "--help" || token == "-h" {
-            // The help flag is not a REGISTERED commander option, so it lands
-            // in the same `unknown` bucket an unrecognised option does; that
-            // also blocks any later subcommand dispatch (`--help mcp` stays on
-            // the top-level page). Keep scanning: `--version` still wins if it
-            // appears later. The FIRST help spelling decides the page: legacy
-            // commander renders the same text for both, while this port's clap
-            // grammar has distinct short (`-h`) and long (`--help`) pages, and
-            // existing fixtures pin the short page's legacy wording.
+        if (token == "--help" || token == "-h") && !after_separator {
+            // After a separator with no earlier unknown token the flag is an
+            // operand, not a request. Otherwise it is not a REGISTERED
+            // commander option, so it lands in the same `unknown` bucket an
+            // unrecognised option does; that also blocks any later subcommand
+            // dispatch (`--help mcp` stays on the top-level page). Keep
+            // scanning: `--version` still wins if it appears later. The FIRST
+            // help spelling decides the page.
             unknown = true;
             if help.is_none() {
                 help = Some((path.clone(), token == "--help"));
             }
             continue;
         }
-        if scanning_leading_operands {
-            // Operand tail behind a leading `--`. Option-shaped tokens are
-            // opaque (`-- --bogus --help` still finds the help flag); a real
-            // operand ends the scan (`-- foo --help` is "too many arguments").
-            // `--version` is not re-armed here: bare `-- --version` is answered
-            // by a different legacy path, and this scanner would print the
-            // commander label instead.
-            if token.starts_with('-') && token.len() > 1 {
-                continue;
-            }
-            break;
-        }
-        if (token == "--version" || token == "-v") && !scanning_unknown_tail {
+        if (token == "--version" || token == "-v") && !scanning_unknown_tail && !after_separator {
             return Some(EarlyExit::Version);
         }
-        if scanning_unknown_tail {
-            // parseOptions stopped at `--`: every remaining token is opaque
-            // unknown-bucket text, and only an exact help flag is still
-            // honoured (`_outputHelpIfRequested`). `--name` here is not an
-            // option and does not swallow the `--help` that follows it.
+        if after_separator || scanning_unknown_tail {
+            // parseOptions stops interpreting the operand tail as options.
+            // Commander's deferred help pass only considers unknown tokens, not
+            // ordinary operands after `--`.
             continue;
         }
         if let Some(name) = token.strip_prefix("--") {
@@ -458,8 +440,10 @@ pub fn help_request_prefix(argv: &[String]) -> Option<EarlyExit> {
             continue;
         }
         if token.starts_with('-') && token.len() > 1 {
-            let attached = &token[2..];
-            let short = token.chars().nth(1).unwrap_or(' ');
+            let mut chars = token.chars();
+            chars.next();
+            let short = chars.next().unwrap_or(' ');
+            let attached = token.get(2..).unwrap_or("");
             if let Some(arg) = current
                 .get_arguments()
                 .find(|arg| arg.get_short() == Some(short))
@@ -783,6 +767,15 @@ const LEGACY_VALUE_NAMES: &[(&str, &str)] = &[
     ("worktree", "name"),
 ];
 
+// Keep the legacy four-value prefix in diagnostics; none and auto are Rust extensions.
+const EFFORT_CHOICES: &str = "low, medium, high, max, none, auto";
+
+pub(crate) fn cli_effort_level(value: &str) -> Option<&'static str> {
+    EFFORT_CHOICES
+        .split(", ")
+        .find(|level| level.eq_ignore_ascii_case(value))
+}
+
 /// Options whose value commander validates at parse time, with the exact
 /// sentence it throws. `true` is commander's custom-argParser wording
 /// ("It must be one of: …", no trailing period); `false` is `.choices(…)`'s
@@ -797,7 +790,7 @@ const LEGACY_CHOICES: &[(&str, bool, &str)] = &[
     ),
     ("thinking", false, "enabled, adaptive, disabled"),
     ("teammate-mode", false, "auto, tmux, in-process"),
-    ("effort", true, "low, medium, high, max"),
+    ("effort", true, EFFORT_CHOICES),
 ];
 
 fn find_long<'a>(command: &'a clap::Command, long: &str) -> Option<&'a clap::Arg> {
@@ -844,15 +837,11 @@ fn legacy_choice_accepts(long: &str, value: &str) -> bool {
     let Some((_, _, choices)) = LEGACY_CHOICES.iter().find(|(flag, _, _)| *flag == long) else {
         return true;
     };
-    // `--effort`'s argParser lowercases before its membership test
-    // (`src/main.tsx:999-1006`), so `--effort HIGH` is valid; every other
-    // table entry is an exact `.choices(…)` match.
-    let normalized = if long == "effort" {
-        value.to_ascii_lowercase()
+    if long == "effort" {
+        cli_effort_level(value).is_some()
     } else {
-        value.to_owned()
-    };
-    choices.split(", ").any(|choice| choice == normalized)
+        choices.split(", ").any(|choice| choice == value)
+    }
 }
 
 fn commander_choice_error(command: &clap::Command, long: &str, value: &str) -> Option<clap::Error> {
@@ -1025,8 +1014,10 @@ fn commander_scan(command: &clap::Command, argv: &[String]) -> Option<LegacyScan
             continue;
         }
         if token.starts_with('-') && token.len() > 1 {
-            let attached = &token[2..];
-            let short = token.chars().nth(1).unwrap_or(' ');
+            let mut chars = token.chars();
+            chars.next();
+            let short = chars.next().unwrap_or(' ');
+            let attached = token.get(2..).unwrap_or("");
             if let Some(arg) = command
                 .get_arguments()
                 .find(|arg| arg.get_short() == Some(short))
@@ -1201,6 +1192,11 @@ fn commander_verb_unknown_option(
     {
         return None;
     }
+    let agent_op = args.args.first().map(String::as_str);
+    if verb == "agents" && matches!(agent_op, Some("create" | "edit")) {
+        // These local subcommands validate their own flag/value pairs, including values beginning with '-'.
+        return None;
+    }
     for token in &args.args {
         if !token.starts_with('-') || token == "-" {
             continue;
@@ -1208,6 +1204,7 @@ fn commander_verb_unknown_option(
         let long = token.split('=').next().unwrap_or(token);
         let known = match verb {
             "setup-token" => long == "--authorization-code",
+            "agents" if agent_op == Some("delete") => token == "--yes",
             "agents" => long == "--setting-sources",
             // `--local` is this port's `update`→`install` bridge, not legacy's.
             "update" => long == "--local",
@@ -1340,7 +1337,10 @@ pub struct Options {
     pub provider: Option<String>,
     #[arg(long)]
     pub base_url: Option<String>,
-    #[arg(long)]
+    #[arg(
+        long,
+        help = "Model or deployment ID accepted by your endpoint (e.g. Lab/Chat.v2)."
+    )]
     pub model: Option<String>,
     /// `--fallback-model <model>` (`src/main.tsx:1012`, visible).
     ///
@@ -1445,15 +1445,10 @@ pub struct Options {
         value_parser = parse_task_budget
     )]
     pub task_budget: Option<u64>,
-    /// Effort level (`src/main.tsx:999-1006`).
+    /// Effort for this process: low, medium, high, max, none, or auto.
     ///
-    /// Legacy's `argParser` lowercases the raw value and then rejects anything
-    /// outside `['low','medium','high','max']`, so `HIGH` arrives as `high` and
-    /// `auto` is INVALID. Both halves run at the parse layer here — see
-    /// `parse_effort_value` for why the per-OCCURRENCE behaviour matters once
-    /// repeated flags became legal. `validation::validate` keeps a
-    /// case-insensitive backstop because `main.rs:2108` also assigns this field
-    /// from the `/effort` slash command, bypassing the parser.
+    /// Rust extensions: none turns thinking off; auto ignores the saved level
+    /// and leaves effort to the provider. Neither changes the saved setting.
     #[arg(long, value_name = "LEVEL", value_parser = parse_effort_value)]
     pub effort: Option<String>,
     /// Thinking mode (`src/main.tsx:994`,
@@ -2288,47 +2283,11 @@ fn js_number_from_string(value: &str) -> f64 {
     trimmed.parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// Legacy's `--effort` argParser (`src/main.tsx:999-1006`), reproduced at the
-/// layer legacy runs it: `rawValue.toLowerCase()` then a membership throw.
-///
-/// Both halves belong HERE, not in `validation::validate`, and the reason is
-/// D1. Commander runs an option's argParser on EVERY occurrence, so an
-/// overridden bad value still fails: measured on commander 13.1.0 with the
-/// verbatim declaration, `--effort bogus --effort high` REJECTS with
-/// `argument 'bogus' is invalid` even though `high` wins the value
-/// (`.loop/r51-lanes/r51-lastwins-oracle.txt`). Once `args_override_self` made a
-/// repeated `--effort` legal, a check that only looks at the surviving value
-/// would have accepted that argv — a permissive divergence this lane would have
-/// manufactured while fixing another one. A `value_parser` runs per occurrence,
-/// which is the same seam commander uses.
-///
-/// The text is legacy's own clause (`It must be one of: low, medium, high, max`)
-/// inside clap's envelope, so the refusal line reads
-/// `error: invalid value 'bogus' for '--effort <LEVEL>': It must be one
-/// of: low, medium, high, max (got bogus)` — clap diagnostics print bare,
-/// runtime errors keep `claudex:` — where legacy prints
-/// `error: option '--effort <level>' argument 'bogus' is invalid. It must be one
-/// of: low, medium, high, max` — same rc, same flag, same value, same list,
-/// clap's word order. The `(got …)` tail repeats clap's own quoting; the clause
-/// without it would be legacy's exactly, but clap interpolates the parser's
-/// message verbatim, so the tail is part of MY string and is kept because it
-/// names the value the user typed.
-///
-/// `auto` is NOT in the list: that is this port's own word for "no override",
-/// valid for the `/effort` command and the settings key
-/// (`commands::normalize_effort`, `rust/commands.rs:3688-3695`) and never
-/// admissible on the flag. `validation::validate` keeps a case-insensitive
-/// backstop for this field because `main.rs:2108` assigns it from the slash
-/// command without passing through any parser.
+/// Validate each occurrence before clap applies last-wins to repeated flags.
 fn parse_effort_value(value: &str) -> Result<String, String> {
-    let lowered = value.to_lowercase();
-    if matches!(lowered.as_str(), "low" | "medium" | "high" | "max") {
-        Ok(lowered)
-    } else {
-        Err(format!(
-            "It must be one of: low, medium, high, max (got {value})"
-        ))
-    }
+    cli_effort_level(value)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("It must be one of: {EFFORT_CHOICES} (got {value})"))
 }
 
 /// Legacy's `--thinking` `.choices(['enabled','adaptive','disabled'])`
@@ -2961,9 +2920,8 @@ pub fn all_hook_events_requested(include_hook_events: bool) -> bool {
 mod tests {
     use super::*;
 
-    /// cli-GEN-2/3 and cli-034/048/087/089: these are the complete stderr
-    /// strings captured from legacy commander under bun. In particular there
-    /// is no blank line, Usage block, or help trailer after the diagnostic.
+    /// The commander diagnostic shape has no blank line, usage block, or help trailer.
+    /// Effort appends the two Rust-specific levels to the legacy choices.
     #[test]
     fn legacy_option_value_diagnostics_are_byte_exact() {
         let cases = [
@@ -2977,7 +2935,7 @@ mod tests {
             ),
             (
                 &["claudex", "--effort", "bogus"][..],
-                "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max\n",
+                "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max, none, auto\n",
             ),
             (
                 &["claudex", "--input-format", "bogus"][..],
@@ -3008,7 +2966,7 @@ mod tests {
         let cases = [
             (
                 &["claudex", "--effort=bogus"][..],
-                "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max\n",
+                "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max, none, auto\n",
             ),
             (
                 &["claudex", "--input-format=bogus"][..],
@@ -3785,11 +3743,6 @@ mod tests {
     // D2 — --effort normalisation at the parse layer
     // ---------------------------------------------------------------------
 
-    /// Legacy's argParser (`src/main.tsx:999-1006`) lowercases the raw value
-    /// BEFORE anything reads it, so `options.effort` is `high` for `--effort
-    /// HIGH`, and it rejects the four-name miss. Both halves are asserted here
-    /// because both now run at the parse layer; the `validation.rs` effort tests
-    /// cover only the `/effort` route, which bypasses this parser.
     #[test]
     fn effort_argv_is_lowercased_and_membership_checked_per_occurrence() {
         for (raw, expected) in [
@@ -3797,47 +3750,22 @@ mod tests {
             ("Max", "max"),
             ("MEDIUM", "medium"),
             ("low", "low"),
-            ("HiGh", "high"),
+            ("NoNe", "none"),
+            ("AUTO", "auto"),
         ] {
-            let options = Options::try_parse_from(["claudex", "--effort", raw, "-p", "hi"])
-                .unwrap_or_else(|error| panic!("--effort {raw} must parse: {error}"));
+            let options =
+                Options::try_parse_from(["claudex", "--effort", "high", "--effort", raw]).unwrap();
             assert_eq!(options.effort.as_deref(), Some(expected));
         }
-        // Rejected values, all measured against commander 13.1.0 with the
-        // verbatim declaration: `auto` (this port's own word, never legacy's),
-        // `none`, the empty string, and the two whitespace-padded forms —
-        // commander lowercases but never trims.
-        for rejected in ["auto", "AUTO", "none", "", "  high  ", "high ", "highest"] {
-            let parsed = Options::try_parse_from(["claudex", "--effort", rejected, "-p", "hi"]);
-            assert!(
-                parsed.is_err(),
-                "legacy rejects --effort {rejected:?}; clap accepted {parsed:?}"
-            );
+        for rejected in ["bogus", "unset", "", "  none  ", "auto ", "highest"] {
+            for (first, last) in [(rejected, "Auto"), ("NONE", rejected)] {
+                assert!(
+                    Options::try_parse_from(["claudex", "--effort", first, "--effort", last])
+                        .is_err(),
+                    "invalid occurrence must be refused: {first:?}, {last:?}"
+                );
+            }
         }
-        // THE D1 INTERACTION. Commander runs the argParser on every occurrence,
-        // so an overridden bad value still fails
-        // (`.loop/r51-lanes/r51-lastwins-oracle.txt`). Once repeated scalars
-        // became legal, a check on the surviving value alone would have accepted
-        // this argv; a per-occurrence `value_parser` is what keeps it refused.
-        for argv in [
-            [
-                "claudex", "--effort", "bogus", "--effort", "high", "-p", "hi",
-            ],
-            [
-                "claudex", "--effort", "high", "--effort", "bogus", "-p", "hi",
-            ],
-            ["claudex", "--effort", "auto", "--effort", "max", "-p", "hi"],
-        ] {
-            assert!(
-                Options::try_parse_from(argv).is_err(),
-                "an overridden bad --effort must still be refused: {argv:?}"
-            );
-        }
-        // And the legal repetition still works.
-        let repeated =
-            Options::try_parse_from(["claudex", "--effort", "LOW", "--effort", "High", "-p", "hi"])
-                .expect("two valid --effort occurrences are last-wins, not an error");
-        assert_eq!(repeated.effort.as_deref(), Some("high"));
     }
 
     // ---------------------------------------------------------------------

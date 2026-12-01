@@ -25,7 +25,7 @@ pub struct RunCancellation {
 impl RunCancellation {
     pub fn new(
         probe: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
-        token: CancellationToken,
+        token: Option<CancellationToken>,
     ) -> Self {
         let flag = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
@@ -36,7 +36,9 @@ impl RunCancellation {
                 while !done.load(Ordering::Acquire) {
                     if probe() {
                         flag.store(true, Ordering::Release);
-                        token.cancel();
+                        if let Some(token) = &token {
+                            token.cancel();
+                        }
                         break;
                     }
                     thread::park_timeout(Duration::from_millis(20));
@@ -48,6 +50,11 @@ impl RunCancellation {
             done,
             monitor,
         }
+    }
+
+    pub fn watch_token(token: &CancellationToken) -> Self {
+        let token = token.clone();
+        Self::new(Some(Arc::new(move || token.is_cancelled())), None)
     }
 }
 impl Drop for RunCancellation {
@@ -358,7 +365,7 @@ mod tests {
         let token = CancellationToken::new();
         let monitor = RunCancellation::new(
             Some(Arc::new(move || probe.load(Ordering::Acquire))),
-            token.clone(),
+            Some(token.clone()),
         );
         requested.store(true, Ordering::Release);
         let deadline = std::time::Instant::now() + Duration::from_secs(2);

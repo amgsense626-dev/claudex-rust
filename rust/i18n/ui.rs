@@ -2,11 +2,11 @@ use crate::i18n::{I18n, Locale};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
+    Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph},
-    Frame,
 };
 
 /// Language selection UI component
@@ -21,10 +21,7 @@ impl LanguageSelector {
     pub fn new(i18n: I18n) -> Self {
         let locales = I18n::available_locales();
         let current = i18n.current_locale();
-        let selected_index = locales
-            .iter()
-            .position(|l| *l == current)
-            .unwrap_or(0);
+        let selected_index = locales.iter().position(|l| *l == current).unwrap_or(0);
 
         Self {
             i18n,
@@ -109,7 +106,11 @@ impl LanguageSelector {
         // Render title
         let title = self.i18n.t("menu.language");
         let title_widget = Paragraph::new(title)
-            .style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+            .style(
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )
             .alignment(Alignment::Center)
             .block(Block::default().borders(Borders::TOP | Borders::LEFT | Borders::RIGHT));
 

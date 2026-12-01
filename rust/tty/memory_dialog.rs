@@ -197,9 +197,7 @@ impl MemoryDialogState {
             Focus::AutoMemory => Focus::File(0),
             Focus::AutoDream => Focus::File(0),
             Focus::File(index) if index + 1 < self.files.len() => Focus::File(index + 1),
-            Focus::File(index)
-                if index + 1 == self.files.len() && self.show_dream_row =>
-            {
+            Focus::File(index) if index + 1 == self.files.len() && self.show_dream_row => {
                 Focus::File(index + 1)
             }
             Focus::File(index) => Focus::File(index),
@@ -494,10 +492,17 @@ mod tests {
         )
     }
 
+    fn load_fixture(project: &Path, config: &Path) -> MemoryDialogState {
+        let mut state = MemoryDialogState::load(project, Some(config));
+        // 测试的读写只落在临时目录，不能使用宿主注入的记忆路径。
+        state.auto_memory_path = config.join("memory");
+        state
+    }
+
     #[test]
     fn render_matches_the_doge_memory_layout() {
         let (project, config) = fixture();
-        let state = MemoryDialogState::load(project.path(), Some(config.path()));
+        let state = load_fixture(project.path(), config.path());
         let text = rendered_text(&state);
 
         assert!(text.contains("Memory"), "{text}");
@@ -515,7 +520,7 @@ mod tests {
     #[test]
     fn navigation_reaches_toggles_and_file_rows() {
         let (project, config) = fixture();
-        let mut state = MemoryDialogState::load(project.path(), Some(config.path()));
+        let mut state = load_fixture(project.path(), config.path());
 
         assert_eq!(
             state.apply(OverlayKey::Submit),
@@ -572,12 +577,10 @@ mod tests {
 
         save_auto_memory_enabled(config.path(), true).unwrap();
         save_auto_dream_enabled(config.path(), true).unwrap();
-        let enabled = MemoryDialogState::load(project.path(), Some(config.path()));
+        let enabled = load_fixture(project.path(), config.path());
         assert!(enabled.auto_memory_enabled());
         assert!(enabled.auto_dream_enabled());
-        assert!(
-            rendered_text(&enabled).contains("Auto-dream: on · never · /dream to run")
-        );
+        assert!(rendered_text(&enabled).contains("Auto-dream: on · never · /dream to run"));
     }
 
     #[test]
@@ -586,10 +589,8 @@ mod tests {
         let settings = read_settings(config.path());
         let auto_memory = setting_bool(&settings, AUTO_MEMORY_KEY).unwrap_or(true);
         assert!(auto_memory);
-        let memory_dir = auto_memory_path(project.path(), config.path());
-        crate::auto_dream::record_consolidation(&memory_dir, std::process::id() as i64);
-
-        let state = MemoryDialogState::load(project.path(), Some(config.path()));
+        let state = load_fixture(project.path(), config.path());
+        crate::auto_dream::record_consolidation(&state.auto_memory_path, std::process::id() as i64);
         let text = rendered_text(&state);
         assert!(text.contains("Auto-dream: off · last ran"), "{text}");
     }

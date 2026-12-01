@@ -2,10 +2,11 @@
 //!
 //! This module provides thread-safe collection of performance metrics.
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 /// Performance metrics snapshot
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -34,13 +35,48 @@ pub struct PerformanceMetrics {
     pub gc_pause_ms: f64,
 }
 
+struct RingBuffer {
+    samples: VecDeque<u64>,
+    capacity: usize,
+}
+
+impl RingBuffer {
+    fn new(capacity: usize) -> Self {
+        Self {
+            samples: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    fn push(&mut self, value: u64) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.samples.len() == self.capacity {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(value);
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    fn to_sorted_vec(&self) -> Vec<u64> {
+        let mut samples: Vec<_> = self.samples.iter().copied().collect();
+        samples.sort_unstable();
+        samples
+    }
+}
+
 /// Thread-safe metrics collector
 pub struct MetricsCollector {
     cpu_usage: Arc<AtomicU64>,
     memory_bytes: Arc<AtomicU64>,
     total_events: Arc<AtomicU64>,
     active_operations: Arc<AtomicU64>,
-    response_times: Arc<parking_lot::Mutex<Vec<u64>>>,
+    response_times: Arc<parking_lot::Mutex<RingBuffer>>,
     last_collection: Arc<parking_lot::Mutex<Instant>>,
 }
 
@@ -52,7 +88,7 @@ impl MetricsCollector {
             memory_bytes: Arc::new(AtomicU64::new(0)),
             total_events: Arc::new(AtomicU64::new(0)),
             active_operations: Arc::new(AtomicU64::new(0)),
-            response_times: Arc::new(parking_lot::Mutex::new(Vec::with_capacity(1024))),
+            response_times: Arc::new(parking_lot::Mutex::new(RingBuffer::new(10000))),
             last_collection: Arc::new(parking_lot::Mutex::new(Instant::now())),
         }
     }
@@ -61,10 +97,7 @@ impl MetricsCollector {
     pub fn record_response_time(&self, duration_us: u64) {
         let mut times = self.response_times.lock();
         times.push(duration_us);
-        // Keep only last 10k measurements for memory efficiency
-        if times.len() > 10000 {
-            times.drain(0..5000);
-        }
+        // Ring buffer automatically overwrites oldest values, no drain needed
     }
 
     /// Record an event
@@ -100,16 +133,16 @@ impl MetricsCollector {
         let total_events = self.total_events.load(Ordering::Relaxed);
         let active_operations = self.active_operations.load(Ordering::Relaxed);
 
-        let response_times = self.response_times.lock();
+        let sorted_times = self.response_times.lock().to_sorted_vec();
         let (response_time_ms, response_time_p95_ms, response_time_p99_ms) =
-            Self::calculate_percentiles(&response_times);
+            Self::calculate_percentiles(&sorted_times);
 
         let mut last_collection = self.last_collection.lock();
         let elapsed = last_collection.elapsed();
         *last_collection = Instant::now();
 
         // Estimate memory percentage (assuming 16GB system)
-        let memory_percent = (memory_bytes as f64 / (16 * 1024 * 1024 * 1024) as f64) * 100.0;
+        let memory_percent = (memory_bytes as f64 / (16_u64 * 1024 * 1024 * 1024) as f64) * 100.0;
         let memory_percent = memory_percent.min(100.0);
 
         // Calculate events per second
@@ -135,14 +168,11 @@ impl MetricsCollector {
         }
     }
 
-    /// Calculate percentiles from response times
-    fn calculate_percentiles(times: &[u64]) -> (f64, f64, f64) {
-        if times.is_empty() {
+    /// Calculate percentiles from sorted response times
+    fn calculate_percentiles(sorted: &[u64]) -> (f64, f64, f64) {
+        if sorted.is_empty() {
             return (0.0, 0.0, 0.0);
         }
-
-        let mut sorted = times.to_vec();
-        sorted.sort_unstable();
 
         let avg = sorted.iter().sum::<u64>() as f64 / sorted.len() as f64 / 1000.0; // Convert to ms
         let p95_idx = ((sorted.len() as f64 * 0.95) as usize).min(sorted.len() - 1);
@@ -217,5 +247,108 @@ mod tests {
         let metrics = collector.collect();
         assert!(metrics.response_time_p95_ms > 0.0);
         assert!(metrics.response_time_p99_ms > 0.0);
+    }
+
+    #[test]
+    fn test_ring_buffer_basic() {
+        let mut rb = RingBuffer::new(5);
+        assert!(rb.is_empty());
+
+        rb.push(10);
+        rb.push(20);
+        rb.push(30);
+
+        let sorted = rb.to_sorted_vec();
+        assert_eq!(sorted, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn test_ring_buffer_wraparound() {
+        let mut rb = RingBuffer::new(5);
+
+        // Fill the buffer
+        for i in 1..=5 {
+            rb.push(i * 10);
+        }
+        assert_eq!(rb.to_sorted_vec(), vec![10, 20, 30, 40, 50]);
+
+        // Overwrite oldest values
+        rb.push(60);
+        rb.push(70);
+
+        // Should contain [60, 70, 30, 40, 50]
+        let sorted = rb.to_sorted_vec();
+        assert_eq!(sorted, vec![30, 40, 50, 60, 70]);
+    }
+
+    #[test]
+    fn test_ring_buffer_full_overwrite() {
+        let mut rb = RingBuffer::new(3);
+
+        // Fill completely
+        rb.push(100);
+        rb.push(200);
+        rb.push(300);
+
+        // Overwrite all
+        rb.push(10);
+        rb.push(20);
+        rb.push(30);
+
+        let sorted = rb.to_sorted_vec();
+        assert_eq!(sorted, vec![10, 20, 30]);
+    }
+
+    #[test]
+    fn test_metrics_with_ring_buffer_overflow() {
+        let collector = MetricsCollector::new();
+
+        // Record more than 10k values to test ring buffer wraparound
+        for i in 0..15000 {
+            collector.record_response_time((i % 1000) * 1000); // Cycle 0-999 ms
+        }
+
+        let metrics = collector.collect();
+
+        // Should still have valid percentiles
+        assert!(metrics.response_time_ms >= 0.0);
+        assert!(metrics.response_time_p95_ms > 0.0);
+        assert!(metrics.response_time_p99_ms > 0.0);
+        assert!(metrics.response_time_p99_ms >= metrics.response_time_p95_ms);
+        assert!(metrics.response_time_p95_ms >= metrics.response_time_ms);
+    }
+
+    #[test]
+    fn test_ring_buffer_percentile_accuracy() {
+        let collector = MetricsCollector::new();
+
+        // Record 1000 values: 0, 1000, 2000, ..., 999000 microseconds
+        for i in 0..1000 {
+            collector.record_response_time(i * 1000);
+        }
+
+        let metrics = collector.collect();
+
+        // P95 should be around 950ms, P99 around 990ms
+        assert!(metrics.response_time_p95_ms >= 940.0 && metrics.response_time_p95_ms <= 960.0);
+        assert!(metrics.response_time_p99_ms >= 980.0 && metrics.response_time_p99_ms <= 1000.0);
+    }
+
+    #[test]
+    fn test_ring_buffer_no_reallocation() {
+        let collector = MetricsCollector::new();
+
+        // Record exactly at capacity
+        for i in 0..10000 {
+            collector.record_response_time(i);
+        }
+
+        // Record beyond capacity - should not cause reallocation or panic
+        for i in 10000..20000 {
+            collector.record_response_time(i);
+        }
+
+        let metrics = collector.collect();
+        assert!(metrics.response_time_ms > 0.0);
     }
 }

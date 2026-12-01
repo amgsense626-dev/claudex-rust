@@ -1,14 +1,14 @@
 //! SQLite database layer for command history storage.
 
-use anyhow::{Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::statistics::CommandStats;
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 /// A single command entry in the history.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,44 +42,53 @@ pub struct Database {
 impl Database {
     /// Open or create database at the given path.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let conn = Connection::open(path.as_ref())
-            .context("Failed to open command history database")?;
+        let conn =
+            Connection::open(path.as_ref()).context("Failed to open command history database")?;
 
         let mut db = Self { conn };
         db.initialize()?;
         Ok(db)
     }
 
-    /// Initialize schema if needed.
     fn initialize(&mut self) -> Result<()> {
-        // Check schema version
-        self.conn.execute(
-            "CREATE TABLE IF NOT EXISTS schema_info (
-                version INTEGER PRIMARY KEY
-            )",
+        // Independent CLI processes must check the version *after* obtaining the writer lock.
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "CREATE TABLE IF NOT EXISTS schema_info (version INTEGER PRIMARY KEY)",
             [],
         )?;
-
-        let current_version: Option<i32> = self
-            .conn
-            .query_row("SELECT version FROM schema_info", [], |row| row.get(0))
+        let version: Option<i32> = tx
+            .query_one("SELECT version FROM schema_info", [], |row| row.get(0))
             .optional()?;
-
-        if current_version.is_none() {
-            self.create_schema()?;
-            self.conn.execute(
-                "INSERT INTO schema_info (version) VALUES (?1)",
-                params![SCHEMA_VERSION],
-            )?;
+        match version {
+            Some(SCHEMA_VERSION) => (),
+            Some(1) | None => {
+                if version.is_none() {
+                    // A v1 crash could leave any prefix of this DDL but no version row.
+                    Self::create_v1_tables(&tx)?;
+                }
+                Self::migrate_v1_stats(&tx)?;
+                let set_version = if version.is_some() {
+                    "UPDATE schema_info SET version = ?1"
+                } else {
+                    "INSERT INTO schema_info (version) VALUES (?1)"
+                };
+                anyhow::ensure!(
+                    tx.execute(set_version, [SCHEMA_VERSION])? == 1,
+                    "Failed to set command history schema version"
+                );
+            }
+            Some(other) => bail!("Unsupported command history schema version {other}"),
         }
-
+        tx.commit()?;
         Ok(())
     }
 
-    /// Create initial database schema.
-    fn create_schema(&mut self) -> Result<()> {
-        self.conn.execute_batch(
-            "CREATE TABLE commands (
+    fn create_v1_tables(tx: &Transaction<'_>) -> Result<()> {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS commands (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 command TEXT NOT NULL,
                 timestamp INTEGER NOT NULL,
@@ -90,11 +99,11 @@ impl Database {
                 session_id TEXT
             );
 
-            CREATE INDEX idx_timestamp ON commands(timestamp);
-            CREATE INDEX idx_command ON commands(command);
-            CREATE INDEX idx_session ON commands(session_id);
+            CREATE INDEX IF NOT EXISTS idx_timestamp ON commands(timestamp);
+            CREATE INDEX IF NOT EXISTS idx_command ON commands(command);
+            CREATE INDEX IF NOT EXISTS idx_session ON commands(session_id);
 
-            CREATE TABLE command_stats (
+            CREATE TABLE IF NOT EXISTS command_stats (
                 command_hash TEXT PRIMARY KEY,
                 command_pattern TEXT NOT NULL,
                 total_runs INTEGER DEFAULT 0,
@@ -105,10 +114,32 @@ impl Database {
                 first_run INTEGER
             );
 
-            CREATE INDEX idx_total_runs ON command_stats(total_runs DESC);
-            CREATE INDEX idx_last_run ON command_stats(last_run DESC);",
+            CREATE INDEX IF NOT EXISTS idx_total_runs ON command_stats(total_runs DESC);
+            CREATE INDEX IF NOT EXISTS idx_last_run ON command_stats(last_run DESC);",
         )?;
+        Ok(())
+    }
 
+    fn migrate_v1_stats(tx: &Transaction<'_>) -> Result<()> {
+        // v1's rounded averages and failure counts cannot distinguish missing observations.
+        tx.execute_batch(
+            "ALTER TABLE command_stats ADD COLUMN timed_runs INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE command_stats ADD COLUMN duration_sum_ms INTEGER NOT NULL DEFAULT 0
+                 CHECK (typeof(duration_sum_ms) = 'integer');
+             DELETE FROM command_stats;",
+        )?;
+        let mut stmt =
+            tx.prepare("SELECT command, duration_ms, exit_code, timestamp FROM commands")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            Self::update_stats(
+                tx,
+                row.get_ref(0)?.as_str()?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+            )?;
+        }
         Ok(())
     }
 
@@ -125,95 +156,58 @@ impl Database {
         let command = command.into();
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .context("System clock is before the Unix epoch")?
             .as_millis() as i64;
 
-        // Insert into commands table
-        self.conn.execute(
+        let tx = self.conn.transaction()?;
+        let id = tx.prepare_cached(
             "INSERT INTO commands (command, timestamp, duration_ms, exit_code, output_preview, cwd, session_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                command,
-                timestamp,
-                duration_ms,
-                exit_code,
-                output_preview,
-                cwd,
-                session_id,
-            ],
-        )?;
-
-        let id = self.conn.last_insert_rowid();
-
-        // Update statistics
-        self.update_stats(&command, duration_ms, exit_code, timestamp)?;
-
+        )?.insert(params![
+            command, timestamp, duration_ms, exit_code, output_preview, cwd, session_id,
+        ])?;
+        Self::update_stats(&tx, &command, duration_ms, exit_code, timestamp)?;
+        tx.commit()?;
         Ok(id)
     }
 
-    /// Update command statistics.
     fn update_stats(
-        &mut self,
+        tx: &Transaction<'_>,
         command: &str,
         duration_ms: Option<i64>,
         exit_code: Option<i32>,
         timestamp: i64,
     ) -> Result<()> {
         let pattern = normalize_command(command);
-        let hash = command_hash(&pattern);
-
-        // Check if stats exist
-        let exists: bool = self
-            .conn
-            .query_row(
-                "SELECT 1 FROM command_stats WHERE command_hash = ?1",
-                params![hash],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-
-        if exists {
-            // Update existing stats
-            let success = exit_code == Some(0);
-            self.conn.execute(
-                "UPDATE command_stats
-                 SET total_runs = total_runs + 1,
-                     success_runs = success_runs + ?1,
-                     failed_runs = failed_runs + ?2,
-                     avg_duration_ms = CASE
-                         WHEN ?3 IS NOT NULL THEN
-                             COALESCE((avg_duration_ms * total_runs + ?3) / (total_runs + 1), ?3)
-                         ELSE avg_duration_ms
-                     END,
-                     last_run = ?4
-                 WHERE command_hash = ?5",
-                params![
-                    if success { 1 } else { 0 },
-                    if success { 0 } else { 1 },
-                    duration_ms,
-                    timestamp,
-                    hash,
-                ],
-            )?;
-        } else {
-            // Insert new stats
-            let success = exit_code == Some(0);
-            self.conn.execute(
+        let changed = tx
+            .prepare_cached(
                 "INSERT INTO command_stats
-                 (command_hash, command_pattern, total_runs, success_runs, failed_runs, avg_duration_ms, last_run, first_run)
-                 VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?6)",
-                params![
-                    hash,
-                    pattern,
-                    if success { 1 } else { 0 },
-                    if success { 0 } else { 1 },
-                    duration_ms,
-                    timestamp,
-                ],
-            )?;
-        }
-
+                 (command_hash, command_pattern, total_runs, success_runs, failed_runs,
+                  avg_duration_ms, first_run, last_run, timed_runs, duration_sum_ms)
+             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?6, ?5 IS NOT NULL, COALESCE(?5, 0))
+             ON CONFLICT(command_hash) DO UPDATE SET
+                 total_runs = total_runs + 1,
+                 success_runs = success_runs + excluded.success_runs,
+                 failed_runs = failed_runs + excluded.failed_runs,
+                 avg_duration_ms = (duration_sum_ms + excluded.duration_sum_ms)
+                                   / NULLIF(timed_runs + excluded.timed_runs, 0),
+                 duration_sum_ms = duration_sum_ms + excluded.duration_sum_ms,
+                 timed_runs = timed_runs + excluded.timed_runs,
+                 first_run = MIN(first_run, excluded.first_run),
+                 last_run = MAX(last_run, excluded.last_run)",
+            )?
+            .execute(params![
+                command_hash(&pattern),
+                pattern,
+                exit_code == Some(0),
+                exit_code.is_some_and(|code| code != 0),
+                duration_ms,
+                timestamp,
+            ])?;
+        anyhow::ensure!(
+            changed == 1,
+            "Command statistics update affected {changed} rows"
+        );
         Ok(())
     }
 
@@ -363,8 +357,10 @@ impl Database {
 
     /// Clear all history.
     pub fn clear_all(&mut self) -> Result<()> {
-        self.conn.execute("DELETE FROM commands", [])?;
-        self.conn.execute("DELETE FROM command_stats", [])?;
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM commands", [])?;
+        tx.execute("DELETE FROM command_stats", [])?;
+        tx.commit()?;
         Ok(())
     }
 }

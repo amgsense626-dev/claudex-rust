@@ -7,12 +7,11 @@
 use std::sync::{Arc, Mutex};
 
 use ratatui::{
-    backend::Backend,
+    Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span, Text},
+    text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
-    Frame,
 };
 
 use crate::logging::{LogEntry, LogFilter, LogLevel, LogSubscriber, LoggingSystem};
@@ -194,18 +193,14 @@ impl LogViewerState {
 }
 
 /// Render log viewer panel.
-pub fn render_log_viewer<B: Backend>(
-    frame: &mut Frame<B>,
-    area: Rect,
-    state: &mut LogViewerState,
-) {
+pub fn render_log_viewer(frame: &mut Frame, area: Rect, state: &mut LogViewerState) {
     // Split area into header, content, and footer
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // Header with filters
-            Constraint::Min(0),     // Log content
-            Constraint::Length(2),  // Footer with help
+            Constraint::Min(0),    // Log content
+            Constraint::Length(2), // Footer with help
         ])
         .split(area);
 
@@ -220,7 +215,7 @@ pub fn render_log_viewer<B: Backend>(
 }
 
 /// Render header with filter controls.
-fn render_header<B: Backend>(frame: &mut Frame<B>, area: Rect, state: &LogViewerState) {
+fn render_header(frame: &mut Frame, area: Rect, state: &LogViewerState) {
     let level_text = match state.selected_level {
         None => "ALL".to_string(),
         Some(level) => format!("{}+", level.as_str()),
@@ -250,7 +245,11 @@ fn render_header<B: Backend>(frame: &mut Frame<B>, area: Rect, state: &LogViewer
     ];
 
     let header = Paragraph::new(Line::from(header_spans))
-        .block(Block::default().borders(Borders::ALL).title("Logging System"))
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Logging System"),
+        )
         .wrap(Wrap { trim: true });
 
     frame.render_widget(header, area);
@@ -265,19 +264,18 @@ fn render_header<B: Backend>(frame: &mut Frame<B>, area: Rect, state: &LogViewer
         };
 
         let input_text = format!("Search: {}_", state.filter_input);
-        let input_widget = Paragraph::new(input_text)
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
+        let input_widget = Paragraph::new(input_text).style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        );
 
         frame.render_widget(input_widget, input_area);
     }
 }
 
 /// Render log content list.
-fn render_log_content<B: Backend>(
-    frame: &mut Frame<B>,
-    area: Rect,
-    state: &mut LogViewerState,
-) {
+fn render_log_content(frame: &mut Frame, area: Rect, state: &mut LogViewerState) {
     let items: Vec<ListItem> = state
         .entries
         .iter()
@@ -336,7 +334,7 @@ fn render_log_content<B: Backend>(
 }
 
 /// Render footer with keyboard shortcuts.
-fn render_footer<B: Backend>(frame: &mut Frame<B>, area: Rect, state: &LogViewerState) {
+fn render_footer(frame: &mut Frame, area: Rect, state: &LogViewerState) {
     let shortcuts = if state.filter_input_active {
         "Enter: Apply | Esc: Cancel"
     } else {
@@ -374,7 +372,7 @@ pub fn handle_log_viewer_input(
     state: &mut LogViewerState,
     key: crossterm::event::KeyEvent,
 ) -> bool {
-    use crossterm::event::{KeyCode, KeyModifiers};
+    use crossterm::event::KeyCode;
 
     if state.filter_input_active {
         match key.code {

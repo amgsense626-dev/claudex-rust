@@ -56,16 +56,14 @@ impl LocaleFormatter {
     pub fn format_time(&self, dt: &DateTime<Local>, opts: &FormatOptions) -> String {
         let locale = self.get_locale();
 
-        let use_24h = opts.use_24h || matches!(locale,
-            Locale::ChineseSimplified | Locale::Japanese | Locale::Spanish
-        );
+        let use_24h = opts.use_24h
+            || matches!(
+                locale,
+                Locale::ChineseSimplified | Locale::Japanese | Locale::Spanish
+            );
 
         let format = if opts.include_seconds {
-            if use_24h {
-                "%H:%M:%S"
-            } else {
-                "%I:%M:%S %p"
-            }
+            if use_24h { "%H:%M:%S" } else { "%I:%M:%S %p" }
         } else if use_24h {
             "%H:%M"
         } else {
@@ -216,13 +214,19 @@ impl LocaleFormatter {
         let abs_num = num.abs();
 
         let integer_part = abs_num.trunc() as i64;
-        let fractional_part = ((abs_num.fract() * 10_f64.powi(decimal_places as i32)).round()) as i64;
+        let fractional_part =
+            ((abs_num.fract() * 10_f64.powi(decimal_places as i32)).round()) as i64;
 
         let integer_formatted = self.format_number(integer_part);
         let fractional_str = format!("{:0width$}", fractional_part, width = decimal_places);
 
-        format!("{}{}{}{}", sign, integer_formatted.replace(",", thousands_separator),
-                decimal_separator, fractional_str)
+        format!(
+            "{}{}{}{}",
+            sign,
+            integer_formatted.replace(",", thousands_separator),
+            decimal_separator,
+            fractional_str
+        )
     }
 
     /// Format file size in human-readable format

@@ -104,9 +104,9 @@ fn vim_bindings() -> Vec<Binding> {
     bind!("Chat", "ctrl+p", "chat:modelPicker");
     bind!("Chat", "ctrl+f", "chat:fastMode");
     bind!("Chat", "enter", "chat:submit");
-    bind!("Chat", "k", "history:previous");  // Vim: k = up
-    bind!("Chat", "j", "history:next");      // Vim: j = down
-    bind!("Chat", "u", "chat:undo");         // Vim: u = undo
+    bind!("Chat", "k", "history:previous"); // Vim: k = up
+    bind!("Chat", "j", "history:next"); // Vim: j = down
+    bind!("Chat", "u", "chat:undo"); // Vim: u = undo
     bind!("Chat", "ctrl+e", "chat:externalEditor");
     bind!("Chat", "ctrl+s", "chat:stash");
     bind!("Chat", "alt+v", "chat:imagePaste");
@@ -126,7 +126,7 @@ fn vim_bindings() -> Vec<Binding> {
     bind!("Settings", "ctrl+d", "select:next");
     bind!("Settings", "space", "select:accept");
     bind!("Settings", "enter", "settings:close");
-    bind!("Settings", "/", "settings:search");  // Vim: / = search
+    bind!("Settings", "/", "settings:search"); // Vim: / = search
     bind!("Settings", "r", "settings:retry");
 
     // Confirmation - Vim-style y/n
@@ -144,14 +144,17 @@ fn vim_bindings() -> Vec<Binding> {
     // Tabs
     bind!("Tabs", "tab", "tabs:next");
     bind!("Tabs", "shift+tab", "tabs:previous");
-    bind!("Tabs", "l", "tabs:next");     // Vim: l = right
+    bind!("Tabs", "l", "tabs:next"); // Vim: l = right
     bind!("Tabs", "h", "tabs:previous"); // Vim: h = left
 
     // Transcript - Vim-style quit
+    bind!("Transcript", "/", "transcript:find");
+    bind!("Transcript", "n", "transcript:findNext");
+    bind!("Transcript", "shift+n", "transcript:findPrevious");
     bind!("Transcript", "ctrl+e", "transcript:toggleShowAll");
     bind!("Transcript", "ctrl+c", "transcript:exit");
     bind!("Transcript", "escape", "transcript:exit");
-    bind!("Transcript", "q", "transcript:exit");  // Vim: q = quit
+    bind!("Transcript", "q", "transcript:exit"); // Vim: q = quit
 
     // HistorySearch
     bind!("HistorySearch", "ctrl+r", "historySearch:next");
@@ -161,19 +164,19 @@ fn vim_bindings() -> Vec<Binding> {
     bind!("HistorySearch", "enter", "historySearch:execute");
 
     // Task
-    bind!("Task", "ctrl+z", "task:background");  // Vim: ctrl+z = background
+    bind!("Task", "ctrl+z", "task:background"); // Vim: ctrl+z = background
 
     // ThemePicker
     bind!("ThemePicker", "ctrl+t", "theme:toggleSyntaxHighlighting");
 
     // Scroll - Vim-style
-    bind!("Scroll", "ctrl+u", "scroll:pageUp");   // Vim: ctrl+u = half page up
+    bind!("Scroll", "ctrl+u", "scroll:pageUp"); // Vim: ctrl+u = half page up
     bind!("Scroll", "ctrl+d", "scroll:pageDown"); // Vim: ctrl+d = half page down
     bind!("Scroll", "wheelup", "scroll:lineUp");
     bind!("Scroll", "wheeldown", "scroll:lineDown");
-    bind!("Scroll", "g g", "scroll:top");         // Vim: gg = top
-    bind!("Scroll", "shift+g", "scroll:bottom");  // Vim: G = bottom
-    bind!("Scroll", "y", "selection:copy");       // Vim: y = yank
+    bind!("Scroll", "g g", "scroll:top"); // Vim: gg = top
+    bind!("Scroll", "shift+g", "scroll:bottom"); // Vim: G = bottom
+    bind!("Scroll", "y", "selection:copy"); // Vim: y = yank
 
     // Help
     bind!("Help", "escape", "help:dismiss");
@@ -251,17 +254,17 @@ fn emacs_bindings() -> Vec<Binding> {
     bind!("Global", "ctrl+r", "history:search");
 
     // Chat - Emacs-style
-    bind!("Chat", "ctrl+g", "chat:cancel");  // Emacs: ctrl+g = cancel
+    bind!("Chat", "ctrl+g", "chat:cancel"); // Emacs: ctrl+g = cancel
     bind!("Chat", "ctrl+x ctrl+k", "chat:killAgents");
     bind!("Chat", "shift+tab", "chat:cycleMode");
     bind!("Chat", "meta+p", "chat:modelPicker");
     bind!("Chat", "meta+f", "chat:fastMode");
     bind!("Chat", "meta+t", "chat:thinkingToggle");
     bind!("Chat", "enter", "chat:submit");
-    bind!("Chat", "ctrl+p", "history:previous");  // Emacs: ctrl+p = previous
-    bind!("Chat", "ctrl+n", "history:next");      // Emacs: ctrl+n = next
+    bind!("Chat", "ctrl+p", "history:previous"); // Emacs: ctrl+p = previous
+    bind!("Chat", "ctrl+n", "history:next"); // Emacs: ctrl+n = next
     bind!("Chat", "ctrl+_", "chat:undo");
-    bind!("Chat", "ctrl+x ctrl+e", "chat:externalEditor");  // Emacs: ctrl+x ctrl+e = edit
+    bind!("Chat", "ctrl+x ctrl+e", "chat:externalEditor"); // Emacs: ctrl+x ctrl+e = edit
     bind!("Chat", "ctrl+x ctrl+s", "chat:stash");
     bind!("Chat", "alt+v", "chat:imagePaste");
 
@@ -279,7 +282,7 @@ fn emacs_bindings() -> Vec<Binding> {
     bind!("Settings", "ctrl+v", "select:next");
     bind!("Settings", "space", "select:accept");
     bind!("Settings", "enter", "settings:close");
-    bind!("Settings", "ctrl+s", "settings:search");  // Emacs: ctrl+s = search
+    bind!("Settings", "ctrl+s", "settings:search"); // Emacs: ctrl+s = search
     bind!("Settings", "r", "settings:retry");
 
     // Confirmation - Emacs y/n
@@ -301,6 +304,9 @@ fn emacs_bindings() -> Vec<Binding> {
     bind!("Tabs", "meta+left", "tabs:previous");
 
     // Transcript
+    bind!("Transcript", "/", "transcript:find");
+    bind!("Transcript", "n", "transcript:findNext");
+    bind!("Transcript", "shift+n", "transcript:findPrevious");
     bind!("Transcript", "ctrl+e", "transcript:toggleShowAll");
     bind!("Transcript", "ctrl+c", "transcript:exit");
     bind!("Transcript", "ctrl+g", "transcript:exit");
@@ -319,13 +325,13 @@ fn emacs_bindings() -> Vec<Binding> {
     bind!("ThemePicker", "ctrl+t", "theme:toggleSyntaxHighlighting");
 
     // Scroll - Emacs-style
-    bind!("Scroll", "meta+v", "scroll:pageUp");   // Emacs: meta+v = page up
+    bind!("Scroll", "meta+v", "scroll:pageUp"); // Emacs: meta+v = page up
     bind!("Scroll", "ctrl+v", "scroll:pageDown"); // Emacs: ctrl+v = page down
     bind!("Scroll", "wheelup", "scroll:lineUp");
     bind!("Scroll", "wheeldown", "scroll:lineDown");
-    bind!("Scroll", "meta+<", "scroll:top");      // Emacs: meta+< = beginning
-    bind!("Scroll", "meta+>", "scroll:bottom");   // Emacs: meta+> = end
-    bind!("Scroll", "meta+w", "selection:copy");  // Emacs: meta+w = copy
+    bind!("Scroll", "meta+<", "scroll:top"); // Emacs: meta+< = beginning
+    bind!("Scroll", "meta+>", "scroll:bottom"); // Emacs: meta+> = end
+    bind!("Scroll", "meta+w", "selection:copy"); // Emacs: meta+w = copy
 
     // Help
     bind!("Help", "ctrl+g", "help:dismiss");
@@ -403,7 +409,7 @@ fn vscode_bindings() -> Vec<Binding> {
     bind!("Chat", "ctrl+shift+m", "chat:modelPicker");
     bind!("Chat", "ctrl+shift+f", "chat:fastMode");
     bind!("Chat", "ctrl+shift+t", "chat:thinkingToggle");
-    bind!("Chat", "ctrl+enter", "chat:submit");  // VS Code: ctrl+enter = submit
+    bind!("Chat", "ctrl+enter", "chat:submit"); // VS Code: ctrl+enter = submit
     bind!("Chat", "up", "history:previous");
     bind!("Chat", "down", "history:next");
     bind!("Chat", "ctrl+z", "chat:undo");
@@ -447,8 +453,11 @@ fn vscode_bindings() -> Vec<Binding> {
     bind!("Tabs", "left", "tabs:previous");
 
     // Transcript
+    bind!("Transcript", "/", "transcript:find");
+    bind!("Transcript", "n", "transcript:findNext");
+    bind!("Transcript", "shift+n", "transcript:findPrevious");
     bind!("Transcript", "ctrl+e", "transcript:toggleShowAll");
-    bind!("Transcript", "ctrl+w", "transcript:exit");  // VS Code: ctrl+w = close
+    bind!("Transcript", "ctrl+w", "transcript:exit"); // VS Code: ctrl+w = close
     bind!("Transcript", "escape", "transcript:exit");
     bind!("Transcript", "q", "transcript:exit");
 
@@ -463,7 +472,11 @@ fn vscode_bindings() -> Vec<Binding> {
     bind!("Task", "ctrl+b", "task:background");
 
     // ThemePicker
-    bind!("ThemePicker", "ctrl+k ctrl+t", "theme:toggleSyntaxHighlighting");
+    bind!(
+        "ThemePicker",
+        "ctrl+k ctrl+t",
+        "theme:toggleSyntaxHighlighting"
+    );
 
     // Scroll - VS Code-like
     bind!("Scroll", "pageup", "scroll:pageUp");
@@ -532,8 +545,10 @@ fn vscode_bindings() -> Vec<Binding> {
 
 /// Generate a keybindings.json template from a binding list.
 fn generate_preset_json(preset_name: &str, bindings: Vec<Binding>) -> String {
+    use crate::tty::keybindings::{
+        NON_REBINDABLE, chord_to_raw_string, normalize_key_for_comparison,
+    };
     use std::collections::HashMap;
-    use crate::tty::keybindings::{chord_to_raw_string, NON_REBINDABLE, normalize_key_for_comparison};
 
     // Filter out non-rebindable keys
     let reserved: std::collections::HashSet<String> = NON_REBINDABLE
@@ -546,8 +561,12 @@ fn generate_preset_json(preset_name: &str, bindings: Vec<Binding>) -> String {
     let mut context_bindings: HashMap<String, Vec<(String, String)>> = HashMap::new();
 
     for binding in bindings {
-        let Some(context) = binding.context else { continue };
-        let Some(action) = binding.action else { continue };
+        let Some(context) = binding.context else {
+            continue;
+        };
+        let Some(action) = binding.action else {
+            continue;
+        };
         let key = chord_to_raw_string(&binding.chord);
 
         if reserved.contains(&normalize_key_for_comparison(&key)) {
@@ -581,7 +600,11 @@ fn generate_preset_json(preset_name: &str, bindings: Vec<Binding>) -> String {
         lines.push("      \"bindings\": {".to_owned());
 
         for (position, (key, action)) in bindings.iter().enumerate() {
-            let comma = if position + 1 == bindings.len() { "" } else { "," };
+            let comma = if position + 1 == bindings.len() {
+                ""
+            } else {
+                ","
+            };
             lines.push(format!(
                 "        {}: {}{}",
                 json_string(key),
@@ -628,9 +651,15 @@ mod tests {
     fn preset_names_parse() {
         assert_eq!(PresetScheme::from_name("vim"), Some(PresetScheme::Vim));
         assert_eq!(PresetScheme::from_name("Emacs"), Some(PresetScheme::Emacs));
-        assert_eq!(PresetScheme::from_name("vscode"), Some(PresetScheme::VsCode));
+        assert_eq!(
+            PresetScheme::from_name("vscode"),
+            Some(PresetScheme::VsCode)
+        );
         assert_eq!(PresetScheme::from_name("code"), Some(PresetScheme::VsCode));
-        assert_eq!(PresetScheme::from_name("default"), Some(PresetScheme::Default));
+        assert_eq!(
+            PresetScheme::from_name("default"),
+            Some(PresetScheme::Default)
+        );
         assert_eq!(PresetScheme::from_name("unknown"), None);
     }
 

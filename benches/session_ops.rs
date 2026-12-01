@@ -1,4 +1,4 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion, BenchmarkId};
+use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use serde_json::json;
 use std::time::Duration;
 
@@ -7,48 +7,59 @@ fn bench_session_metadata_serialization(c: &mut Criterion) {
     let mut group = c.benchmark_group("session_metadata_serialization");
 
     let metadata_sizes = vec![
-        ("minimal", json!({
-            "id": "session_123",
-            "created_at": "2026-11-28T00:00:00Z",
-            "model": "claude-opus-5-5"
-        })),
-        ("standard", json!({
-            "id": "session_456",
-            "created_at": "2026-11-28T00:00:00Z",
-            "updated_at": "2026-11-28T01:00:00Z",
-            "model": "claude-opus-5-5",
-            "title": "Test Session",
-            "working_directory": "/path/to/project",
-            "token_usage": {
-                "input_tokens": 1000,
-                "output_tokens": 500,
-                "cache_read_tokens": 200
-            }
-        })),
-        ("full", json!({
-            "id": "session_789",
-            "created_at": "2026-11-28T00:00:00Z",
-            "updated_at": "2026-11-28T01:00:00Z",
-            "model": "claude-opus-5-5",
-            "title": "Full Session with All Metadata",
-            "working_directory": "/path/to/large/project",
-            "token_usage": {
-                "input_tokens": 50000,
-                "output_tokens": 25000,
-                "cache_read_tokens": 10000
-            },
-            "files_accessed": vec!["file1.rs", "file2.rs", "file3.rs"],
-            "commands_executed": 25,
-            "turn_count": 15
-        })),
+        (
+            "minimal",
+            json!({
+                "id": "session_123",
+                "created_at": "2026-11-28T00:00:00Z",
+                "model": "claude-opus-5-5"
+            }),
+        ),
+        (
+            "standard",
+            json!({
+                "id": "session_456",
+                "created_at": "2026-11-28T00:00:00Z",
+                "updated_at": "2026-11-28T01:00:00Z",
+                "model": "claude-opus-5-5",
+                "title": "Test Session",
+                "working_directory": "/path/to/project",
+                "token_usage": {
+                    "input_tokens": 1000,
+                    "output_tokens": 500,
+                    "cache_read_tokens": 200
+                }
+            }),
+        ),
+        (
+            "full",
+            json!({
+                "id": "session_789",
+                "created_at": "2026-11-28T00:00:00Z",
+                "updated_at": "2026-11-28T01:00:00Z",
+                "model": "claude-opus-5-5",
+                "title": "Full Session with All Metadata",
+                "working_directory": "/path/to/large/project",
+                "token_usage": {
+                    "input_tokens": 50000,
+                    "output_tokens": 25000,
+                    "cache_read_tokens": 10000
+                },
+                "files_accessed": vec!["file1.rs", "file2.rs", "file3.rs"],
+                "commands_executed": 25,
+                "turn_count": 15
+            }),
+        ),
     ];
 
     for (name, metadata) in metadata_sizes {
-        group.bench_with_input(BenchmarkId::from_parameter(name), &metadata, |b, metadata| {
-            b.iter(|| {
-                black_box(serde_json::to_string(metadata).unwrap())
-            });
-        });
+        group.bench_with_input(
+            BenchmarkId::from_parameter(name),
+            &metadata,
+            |b, metadata| {
+                b.iter(|| black_box(serde_json::to_string(metadata).unwrap()));
+            },
+        );
     }
 
     group.finish();
@@ -64,35 +75,33 @@ fn bench_message_history_serialization(c: &mut Criterion) {
     ];
 
     let medium_history: Vec<_> = (0..10)
-        .flat_map(|i| vec![
-            json!({"role": "user", "content": format!("Message {}", i)}),
-            json!({"role": "assistant", "content": format!("Response {}", i)}),
-        ])
+        .flat_map(|i| {
+            vec![
+                json!({"role": "user", "content": format!("Message {}", i)}),
+                json!({"role": "assistant", "content": format!("Response {}", i)}),
+            ]
+        })
         .collect();
 
     let large_history: Vec<_> = (0..50)
-        .flat_map(|i| vec![
-            json!({"role": "user", "content": format!("Message {}", i)}),
-            json!({"role": "assistant", "content": "Response ".repeat(100)}),
-        ])
+        .flat_map(|i| {
+            vec![
+                json!({"role": "user", "content": format!("Message {}", i)}),
+                json!({"role": "assistant", "content": "Response ".repeat(100)}),
+            ]
+        })
         .collect();
 
     group.bench_function("small_2_messages", |b| {
-        b.iter(|| {
-            black_box(serde_json::to_string(&small_history).unwrap())
-        });
+        b.iter(|| black_box(serde_json::to_string(&small_history).unwrap()));
     });
 
     group.bench_function("medium_20_messages", |b| {
-        b.iter(|| {
-            black_box(serde_json::to_string(&medium_history).unwrap())
-        });
+        b.iter(|| black_box(serde_json::to_string(&medium_history).unwrap()));
     });
 
     group.bench_function("large_100_messages", |b| {
-        b.iter(|| {
-            black_box(serde_json::to_string(&large_history).unwrap())
-        });
+        b.iter(|| black_box(serde_json::to_string(&large_history).unwrap()));
     });
 
     group.finish();
@@ -103,9 +112,7 @@ fn bench_session_state_operations(c: &mut Criterion) {
     let mut group = c.benchmark_group("session_state_operations");
 
     group.bench_function("create_session_id", |b| {
-        b.iter(|| {
-            black_box(format!("session_{}", uuid_simple()))
-        });
+        b.iter(|| black_box(format!("session_{}", uuid_simple())));
     });
 
     group.bench_function("parse_session_id", |b| {

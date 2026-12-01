@@ -52,12 +52,10 @@
 //!
 //! ## Where the level is applied
 //!
-//! `ui::ansi_at` (in `../tty.rs`) is the crate's only style-to-SGR encoder for the
-//! ratatui viewport, and its only caller is `ui::lines_at`; `ui::ansi`/`ui::lines` are
-//! the full-palette spellings that delegate with `LEVEL_TRUECOLOR`. So the level is
-//! applied in the encoder, where one decision covers every block kind the renderer
-//! draws — prose, quote bar, table border, tool status, spinner footer and diff alike —
-//! instead of at each block.
+//! `InlineRenderer` passes the terminal level to `ink::style_codes` when it builds the
+//! viewport's cell styles. Ink and the line-oriented `ui::ansi_at` encoder use the same
+//! RGB downgrade and named-colour tables here. At level zero both suppress SGR and still
+//! paint the cells' text.
 //!
 //! This is NOT the whole story about colour in the binary, and an earlier draft of this
 //! comment claimed it was. An earlier measurement found two bypasses: `StreamingBand::
@@ -284,23 +282,20 @@ fn js_min_3(value: f64) -> f64 {
     }
 }
 
-/// `Number.parseInt(s, 10)`: scan a leading integer, `NaN` when there is none. Note
-/// `"2abc"` is 2 and `"0.5"` is 0, which `str::parse` would reject outright.
+/// `Number.parseInt(s, 10)`: skip leading ECMAScript whitespace, accept an optional
+/// sign, and scan the leading integer. `"2abc"` is 2 and `"0.5"` is 0, which
+/// `str::parse` would reject outright.
 fn js_parse_int_10(raw: &str) -> f64 {
-    let trimmed = raw.trim_start_matches([' ', '\t', '\n']);
-    let signed = trimmed
-        .strip_prefix('-')
-        .map(|rest| (rest, -1.0))
-        .unwrap_or((trimmed, 1.0));
-    let digits: String = signed
-        .0
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    match digits.parse::<f64>() {
-        Ok(value) => value * signed.1,
-        Err(_) => f64::NAN,
-    }
+    let trimmed =
+        raw.trim_start_matches(|c: char| c == '\u{feff}' || (c != '\u{0085}' && c.is_whitespace()));
+    let digits = trimmed
+        .strip_prefix('+')
+        .or_else(|| trimmed.strip_prefix('-'))
+        .unwrap_or(trimmed);
+    let tail = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+    trimmed[..trimmed.len() - tail.len()]
+        .parse()
+        .unwrap_or(f64::NAN)
 }
 
 /// The detector plus the two adjustments `src/ink/colorize.ts` layers on top. Pure
@@ -607,24 +602,30 @@ pub(crate) fn encode(level: i8, style: Style) -> Option<String> {
             codes.push(code.to_owned());
         }
     }
-    match style.fg {
-        None | Some(Color::Reset) => {}
-        Some(Color::Rgb(red, green, blue)) => match level {
-            l if l >= LEVEL_TRUECOLOR => codes.push(format!("38;2;{red};{green};{blue}")),
-            l if l >= LEVEL_256 => codes.push(format!("38;5;{}", rgb_to_ansi256(red, green, blue))),
-            _ => codes.push(rgb_to_ansi(red, green, blue).to_string()),
-        },
-        Some(Color::Indexed(index)) => codes.push(format!("38;5;{index}")),
-        Some(named) => {
-            if let Some(code) = named_code(named) {
-                codes.push(code.to_string());
-            }
-        }
-    }
+    codes.extend(colour_code(level, style.fg, false));
+    codes.extend(colour_code(level, style.bg, true));
     if codes.is_empty() {
         None
     } else {
         Some(format!("\u{1b}[{}m", codes.join(";")))
+    }
+}
+
+pub(super) fn colour_code(level: i8, colour: Option<Color>, background: bool) -> Option<String> {
+    if !level_allows_colour(level) {
+        return None;
+    }
+    let prefix = if background { 48 } else { 38 };
+    let basic = |code: u8| (if background { code + 10 } else { code }).to_string();
+    match colour? {
+        Color::Reset => None,
+        Color::Rgb(r, g, b) if level >= LEVEL_TRUECOLOR => Some(format!("{prefix};2;{r};{g};{b}")),
+        Color::Rgb(r, g, b) if level >= LEVEL_256 => {
+            Some(format!("{prefix};5;{}", rgb_to_ansi256(r, g, b)))
+        }
+        Color::Rgb(r, g, b) => Some(basic(rgb_to_ansi(r, g, b))),
+        Color::Indexed(index) => Some(format!("{prefix};5;{index}")),
+        named => named_code(named).map(basic),
     }
 }
 
@@ -875,10 +876,7 @@ mod wiring_tests {
             cell.set_symbol("h");
             cell.set_style(ORANGE);
         }
-        let rendered = ui::Rendered {
-            buffer,
-            caret: None,
-        };
+        let rendered = ui::Rendered::new(buffer, None);
 
         let mut sink: Vec<u8> = Vec::new();
         {
@@ -933,10 +931,7 @@ mod wiring_tests {
                 cell.set_symbol("h");
                 cell.set_style(ORANGE);
             }
-            let rendered = ui::Rendered {
-                buffer,
-                caret: None,
-            };
+            let rendered = ui::Rendered::new(buffer, None);
             let mut sink: Vec<u8> = Vec::new();
             run(&mut sink, &rendered);
             String::from_utf8(sink).unwrap()
@@ -1031,19 +1026,16 @@ mod wiring_tests {
 
     #[test]
     fn the_approval_dialog_paints_through_the_ladder_not_a_constant() {
-        let source = include_str!("../tty.rs");
-        let line = source
-            .lines()
-            .find(|l| l.contains("for line in ui::lines_at(&rendered.buffer"))
-            .expect("approval_dialog::repaint no longer paints through `ui::lines_at`");
-        assert!(
-            line.contains("colour::level()"),
-            "the approval dialog stopped asking the ladder: {line}"
-        );
-        assert!(
-            !line.contains("LEVEL_TRUECOLOR"),
-            "the approval dialog hardcodes the deepest palette: {line}"
-        );
+        let (_, approval) = include_str!("../tty.rs")
+            .split_once("mod approval_dialog {")
+            .unwrap();
+        let (approval, _) = approval.split_once("mod approval_tests {").unwrap();
+        assert!(approval.contains("run_modal("));
+        let (_, painter) = include_str!("question_dialog.rs")
+            .split_once("fn drive_modal<")
+            .unwrap();
+        let (painter, _) = painter.split_once("fn run_modal<").unwrap();
+        assert!(painter.contains("ui::lines_at(&rendered.buffer, colour::level())"));
     }
 }
 
@@ -1097,7 +1089,7 @@ mod tests {
 
     #[test]
     fn force_color_zero_and_false_are_the_off_switches_legacy_actually_has() {
-        for value in ["0", "false"] {
+        for value in ["0", "false", "+0", "\r0", "\u{feff}+0"] {
             assert_eq!(
                 tty(&[("TERM", "xterm-256color"), ("FORCE_COLOR", value)], &[]),
                 LEVEL_NONE
@@ -1634,9 +1626,14 @@ mod tests {
     #[test]
     fn js_int_parsing_follows_parseint_not_str_parse() {
         assert!(js_parse_int_10("abc").is_nan());
+        assert!(js_parse_int_10("+abc").is_nan());
         assert_eq!(js_parse_int_10("2abc"), 2.0);
         assert_eq!(js_parse_int_10("0.5"), 0.0);
         assert_eq!(js_parse_int_10("-1"), -1.0);
+        assert_eq!(js_parse_int_10("+0"), 0.0);
+        assert_eq!(js_parse_int_10("+2abc"), 2.0);
+        assert_eq!(js_parse_int_10("\u{feff}+2abc"), 2.0);
+        assert!(js_parse_int_10("\u{0085}2").is_nan());
         // `is_nan`, not `assert_eq!(…, f64::NAN)`: NaN is not equal to itself, so the
         // latter can never pass. (This was a real failure in the salvaged draft, which
         // had never been compiled — see the commit that wired it.)

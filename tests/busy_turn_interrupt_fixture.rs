@@ -1,66 +1,15 @@
-//! BUSY-TURN lane — Esc / Ctrl+C ending a turn that is in flight, end to end.
-//!
-//! ## The gap this file closes
-//!
-//! `rust/tty/busy_turn.rs` owns the keyboard while a turn runs (the host handler
-//! parks the main loop, so the pump thread is the only reader). Its unit tests
-//! prove the state machine (`BusyKeyboard::handle`'s `Cancel`/`Interrupt` arm,
-//! `busy_turn.rs:355-367`) and the interrupt registration
-//! (`register_turn_interrupt` / `cancel_registered_turn`, `busy_turn.rs:437-512`).
-//! What no test pinned was the *assembled* binary: a real Esc and a real Ctrl+C
-//! delivered through a real console, the provider actually unwinding, and the
-//! process staying at the prompt instead of exiting.
-//!
-//! ## The seam: the shipped binary under a real pseudo-console
-//!
-//! There is no lib target (`Cargo.toml:17-19` is the only `[[bin]]`), so an
-//! integration test cannot call `tty::busy_turn` — the module is `pub(crate)`
-//! and its `super::` parent is the 36k-line `tty.rs`. The cheap hermetic seam
-//! that still runs the production path is the one `tests/tui_pty_acceptance.rs`
-//! and `tests/tui_misc_coverage_fixture.rs` already use: spawn
-//! `CARGO_BIN_EXE_claudex` as a child of a Windows pseudo-console
-//! (`rust/pty.rs`, `#[path]`-included verbatim), type into it, and assert on
-//! what the console relays. The helpers below are a trimmed copy of those two
-//! files (they are private to their test targets; importing either file as a
-//! module would also register its tests here).
-//!
-//! The production path exercised, keystroke to exit, is:
-//!
-//! 1. `rust/tty.rs:17970-17975` — a prompt-bearing turn arms the busy keyboard
-//!    (`busy_turn::start`) because the live band is up and the action runs a
-//!    prompt turn.
-//! 2. `rust/main.rs:8815-8823` — `ask_with_cancel` registers the provider's
-//!    `CancellationToken` with that pump.
-//! 3. `rust/pty.rs` console -> crossterm -> `busy_turn::pump_loop`
-//!    (`busy_turn.rs:709-741`) -> `route_key` (`:746-758`). Esc maps to
-//!    `InputEvent::Cancel` (`tty.rs:2298`) and Ctrl+C to `InputEvent::Interrupt`
-//!    (`tty.rs:2380`); both land on the same `Interrupt` outcome while
-//!    `turn_is_live()` (`busy_turn.rs:466-475`).
-//! 4. `busy_turn::cancel_registered_turn` flips the token, so the provider's
-//!    transport unwinds at its next `check()` boundary and the host prints
-//!    `provider request cancelled` (`rust/api.rs:1920`, emitted at `:4363`).
-//! 5. `rust/tty.rs:18078-18085` — the post-handler fold prints the legacy
-//!    notice `Request cancelled by user` and keeps the draft and the queue
-//!    (`useCancelRequest.ts:95-102`).
-//! 6. `rust/tty.rs:11339-11352` — only *after* that, an idle Ctrl+C with an
-//!    empty buffer arms `Press Ctrl+C again to exit` (`EXIT_HINT_CTRL_C`,
-//!    `tty.rs:478`) and a second press inside `DOUBLE_PRESS_TIMEOUT_MS`
-//!    (`tty.rs:462`) quits with code 0.
-//!
-//! No real provider is contacted: the model is a loopback listener that accepts
-//! one request, reports its body, and never answers, so the turn is genuinely
-//! in flight when the key arrives (same shape as
-//! `tests/tui_pty_acceptance.rs:638-740`).
-//!
-//! Scratch lives under the crate's own `target/`, never `%TEMP%` (this host
-//! denies `tempfile::tempdir()` there — see `tests/cli_lane_r80.rs`).
+//! End-to-end cancellation through a Windows pseudo-console. The loopback provider
+//! never answers the marked request. After Esc or Ctrl+C, the transcript must be
+//! usable, the prompt must return without a second error, and idle Ctrl+C must
+//! still follow the normal two-press exit path.
 
-use std::io::Read;
-use std::net::TcpListener;
+#[path = "support/hanging_provider.rs"]
+mod hanging_provider;
+#[path = "support/terminal_view.rs"]
+mod terminal_view;
+use hanging_provider::HangingProvider;
+use terminal_view::screen_view;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -81,8 +30,6 @@ const PROMPT_FOOTER: &str = "? for shortcuts";
 /// (`rust/tty.rs:18082`).
 const CANCELLED_NOTICE: &str = "Request cancelled by user";
 
-/// The cancelled provider's own unwind message (`rust/api.rs:1920`, emitted at
-/// `:4363`) — the UI notice alone would not prove the token was flipped.
 const PROVIDER_CANCELLED: &str = "provider request cancelled";
 
 /// `rust/tty.rs:478` (`EXIT_HINT_CTRL_C`): what the first *idle* Ctrl+C paints.
@@ -178,13 +125,18 @@ fn binary() -> PathBuf {
 
 /// Scratch under the crate's own `target/`, never `%TEMP%`.
 fn scratch(tag: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("lane-busy-turn")
-        .join(tag);
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("scratch under target/");
-    path
+    thread_local! {
+        static RUN: tempfile::TempDir = {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/lane-busy-turn");
+            std::fs::create_dir_all(&root).unwrap();
+            tempfile::tempdir_in(root).expect("isolated busy-turn fixture")
+        };
+    }
+    RUN.with(|dir| {
+        let path = dir.path().join(tag);
+        std::fs::create_dir(&path).unwrap();
+        path
+    })
 }
 
 /// MSVCRT command-line quoting, so one argv element survives `CreateProcessW`.
@@ -233,21 +185,11 @@ fn command_line(args: &[&str]) -> String {
 fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) -> Option<Vec<u16>> {
     let mut pairs: Vec<(String, String)> = std::env::vars()
         .filter(|(key, _)| {
-            !matches!(
-                key.as_str(),
-                "CLAUDEX_API_KEY"
-                    | "ANTHROPIC_API_KEY"
-                    | "ANTHROPIC_AUTH_TOKEN"
-                    | "ANTHROPIC_BASE_URL"
-                    | "CLAUDE_CODE_OAUTH_TOKEN"
-                    | "CLAUDE_CONFIG_DIR"
-                    | "CLAUDE_CODE_USE_BEDROCK"
-                    | "CLAUDE_CODE_USE_VERTEX"
-                    | "OPENAI_API_KEY"
-                    | "DOGE_API_KEY"
-                    | "USER_TYPE"
-            ) && !key.starts_with("CLAUDE_")
-                && !key.starts_with("CLAUDEX_")
+            let key = key.to_ascii_uppercase();
+            !key.starts_with("CLAUDEX_")
+                && !key.starts_with("CLAUDE_")
+                && !key.starts_with("ANTHROPIC_")
+                && !matches!(key.as_str(), "HOME" | "USERPROFILE" | "OPENAI_API_KEY" | "DOGE_API_KEY" | "USER_TYPE")
         })
         .collect();
     pairs.push((
@@ -352,117 +294,6 @@ fn quit_with_double_ctrl_c(session: &mut PtySession, collected: Vec<u8>) -> (Vec
 }
 
 // ---------------------------------------------------------------------------
-// The loopback provider: accepts one request, holds it open, never answers
-// ---------------------------------------------------------------------------
-
-/// A loopback provider that accepts one request, keeps the socket open, and
-/// reports the request body. The open socket *is* the busy turn: nothing may
-/// answer it until the CLI's cancellation token drops the wait, which is what
-/// makes the interrupt observable instead of a race with a fast reply.
-struct HangingProvider {
-    address: String,
-    received: mpsc::Receiver<Vec<u8>>,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-
-impl HangingProvider {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("mock binds an ephemeral port");
-        listener
-            .set_nonblocking(true)
-            .expect("the accept loop polls with a sleep");
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let (sender, received) = mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = stop.clone();
-        let handle = thread::spawn(move || {
-            let mut sent = false;
-            while !thread_stop.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((mut socket, _)) => {
-                        socket
-                            .set_nonblocking(false)
-                            .expect("an accepted socket can be made blocking");
-                        socket
-                            .set_read_timeout(Some(Duration::from_secs(10)))
-                            .expect("the mock sets a read timeout");
-                        if !sent {
-                            if let Some(body) = read_http_request(&mut socket) {
-                                sent = true;
-                                let _ = sender.send(body);
-                            }
-                        }
-                        // Hold the response until the test is done: the turn
-                        // must still be in flight when the key arrives.
-                        while !thread_stop.load(Ordering::SeqCst) {
-                            thread::sleep(Duration::from_millis(20));
-                        }
-                        let _ = socket.shutdown(std::net::Shutdown::Both);
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        Self {
-            address,
-            received,
-            stop,
-            handle: Some(handle),
-        }
-    }
-
-    /// Wait for the foreground turn's request. `None` means the CLI never got
-    /// as far as the provider inside the budget.
-    fn wait_for_turn(&self, timeout: Duration) -> Option<Vec<u8>> {
-        self.received.recv_timeout(timeout).ok()
-    }
-}
-
-impl Drop for HangingProvider {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-/// Read one HTTP request (headers consumed, `Content-Length` honoured).
-fn read_http_request(socket: &mut std::net::TcpStream) -> Option<Vec<u8>> {
-    let mut data = Vec::new();
-    let mut chunk = [0u8; 8192];
-    let header_end = loop {
-        let count = socket.read(&mut chunk).ok()?;
-        if count == 0 {
-            return None;
-        }
-        data.extend_from_slice(&chunk[..count]);
-        if let Some(at) = data.windows(4).position(|part| part == b"\r\n\r\n") {
-            break at + 4;
-        }
-    };
-    let head = String::from_utf8_lossy(&data[..header_end]).to_string();
-    let length: usize = head
-        .to_ascii_lowercase()
-        .lines()
-        .find_map(|line| line.strip_prefix("content-length: "))
-        .and_then(|value| value.trim().parse().ok())
-        .unwrap_or(0);
-    while data.len() < header_end + length {
-        let count = socket.read(&mut chunk).ok()?;
-        if count == 0 {
-            break;
-        }
-        data.extend_from_slice(&chunk[..count]);
-    }
-    Some(data[header_end..].to_vec())
-}
-
-// ---------------------------------------------------------------------------
 // One busy turn: fixture, child, mock, and the stream collected so far
 // ---------------------------------------------------------------------------
 
@@ -483,14 +314,15 @@ impl BusyTurn {
         std::fs::create_dir_all(&commands).expect("custom-command directory");
         std::fs::write(
             commands.join("busyturn.md"),
-            format!("Run the busy fixture prompt {TURN_MARKER}.\n"),
+            format!("---\ndescription: Interrupt fixture command\n---\nRun the busy fixture prompt {TURN_MARKER}.\n"),
         )
         .expect("custom slash command written");
 
-        let provider = HangingProvider::start();
+        let provider = HangingProvider::start(TURN_MARKER);
+        let home = scratch(&format!("{tag}-home"));
         let env_block = isolated_env_with(
             &config,
-            &cwd,
+            &home,
             &[
                 // A local fake credential, never a real key: the only endpoint
                 // it can authorise is the loopback mock below.
@@ -508,6 +340,8 @@ impl BusyTurn {
             "claude-opus-5",
             "--api-format",
             "anthropic",
+            "--base-url",
+            &provider.address,
         ]);
         let session = PtySession::spawn_with_env(
             &command,
@@ -532,22 +366,19 @@ impl BusyTurn {
             "the prompt footer never painted, so the TUI never owned the console; relayed={}",
             sample(&self.relayed)
         );
-        self.session
-            .write_input(b"/busyturn\r")
-            .expect("type the custom slash command");
-        let Some(body) = self.provider.wait_for_turn(Duration::from_secs(90)) else {
-            panic!(
-                "the /busyturn turn never reached the provider inside 90 s; relayed={}",
-                sample(&self.relayed)
-            );
-        };
+        self.session.write_input(b"/busyt").expect("type the command prefix");
+        self.expect_text(
+            "Interrupt fixture command",
+            Duration::from_secs(15),
+            "the custom command was not offered by the ready prompt",
+        );
+        self.session.write_input(b"urn\r").expect("submit the custom command");
         assert!(
-            String::from_utf8_lossy(&body).contains(TURN_MARKER),
-            "the provider request is not the custom command's turn: {}",
-            String::from_utf8_lossy(&body)
-                .chars()
-                .take(400)
-                .collect::<String>()
+            pump_until(&mut self.session, &mut self.relayed, Duration::from_secs(30), |_| {
+                self.provider.received_turn()
+            }),
+            "the marked /busyturn request never reached the provider; relayed={}",
+            sample(&self.relayed)
         );
     }
 
@@ -574,23 +405,33 @@ impl BusyTurn {
             .is_none()
     }
 
-    /// The interrupt notices every keyboard-cancelled turn must end with.
-    fn expect_cancelled_turn_notices(&mut self) {
-        // `rust/tty.rs:18078-18085`: printed by the fold *after* the pump is
-        // gone, so this doubles as "the turn is over and the prompt has the
-        // keyboard back".
-        self.expect_text(
-            CANCELLED_NOTICE,
-            Duration::from_secs(60),
-            "the post-handler fold never printed the legacy cancel notice",
+    fn expect_view(&mut self, phase: &str, ready: impl Fn(&str) -> bool) {
+        assert!(
+            pump_until(&mut self.session, &mut self.relayed, Duration::from_secs(15), |bytes| {
+                ready(&screen_view(bytes))
+            }),
+            "{phase}: current screen:\n{}",
+            screen_view(&self.relayed),
         );
-        // `rust/api.rs:1920` / `:4363`: the token really was flipped, not just
-        // painted over.
-        self.expect_text(
-            PROVIDER_CANCELLED,
-            Duration::from_secs(60),
-            "the registered token was not flipped - the UI notice alone is not \
-             proof the provider unwound",
+    }
+
+    fn expect_cancelled_turn_notices(&mut self) {
+        let composer_has = |view: &str, draft: &str| view.lines().any(|line| {
+            line.trim_start().strip_prefix('❯').is_some_and(|text| text.trim() == draft)
+        });
+        self.expect_view("cancellation notice", |view| view.contains(CANCELLED_NOTICE));
+        self.session.write_input(b"\x0f").unwrap();
+        self.expect_view("transcript after cancellation", |view| view.contains("Showing detailed transcript"));
+        self.session.write_input(b"\x0f").unwrap();
+        self.expect_view("back to composer", |view| !view.contains("Showing detailed transcript") && composer_has(view, ""));
+        self.session.write_input(b"editable-after-cancel").unwrap();
+        self.expect_view("new draft", |view| composer_has(view, "editable-after-cancel"));
+        self.session.write_input(b"\x15").unwrap();
+        self.expect_view("cleared draft", |view| composer_has(view, ""));
+        let text = screen_text(&self.relayed);
+        assert!(
+            !text.contains(PROVIDER_CANCELLED) && !text.contains("Request failed:"),
+            "a cancelled turn printed a second error: {}", sample(&self.relayed)
         );
     }
 
@@ -644,13 +485,7 @@ impl BusyTurn {
 // (a) Esc during a busy turn
 // ---------------------------------------------------------------------------
 
-/// Esc while the turn is in flight interrupts it and records the legacy text.
-///
-/// `KeyCode::Esc` -> `InputEvent::Cancel` (`rust/tty.rs:2298`) reaches the
-/// pump, which answers `BusyKeyAction::Interrupt` (`busy_turn.rs:355-367`) and
-/// fires `cancel_registered_turn` (`:486-505`, routed at `:746-758`). The
-/// prompt must come back with `Request cancelled by user` and the provider's
-/// own `provider request cancelled`, and the process must still be running.
+/// Esc stops the wait and returns the prompt without printing a second provider error.
 #[test]
 fn esc_during_a_busy_turn_interrupts_the_turn_and_records_the_legacy_text() {
     let mut turn = BusyTurn::start("esc");

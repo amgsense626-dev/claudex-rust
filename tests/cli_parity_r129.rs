@@ -20,9 +20,8 @@
 //!    'serve'. Expected 0 arguments but got 1.` (71 B); the port printed
 //!    serve's help at rc 0 (209 B). A parent-level `--` makes a verb's whole
 //!    tail OPERANDS, so help flags there are positionals.
-//! 3. `-p --help`: legacy 7,523 B (print mode registers no subcommands) vs the
-//!    port's 24,857 B. NOT matched on purpose — see
-//!    [`print_mode_help_keeps_the_documented_top_level_surface`].
+//! 3. `-p --help`: print mode registers no subcommands. The compact native
+//!    page retains that shape; only `--help-all` prints the expanded clap page.
 //!
 //! ## What is deliberately NOT asserted
 //!
@@ -37,6 +36,9 @@
 //!   [`mcp_parent_double_dash_makes_a_verbs_tail_operands`].
 
 use std::process::{Command, Stdio};
+
+#[path = "support/native_help.rs"]
+mod native_help;
 
 struct Observed {
     code: Option<i32>,
@@ -374,19 +376,16 @@ const LONG_HELP_ANCHOR: &str = "`trailing_var_arg` is deliberately NOT set";
 /// is exactly the usage line (`[options] [prompt]` instead of
 /// `[options] [command] [prompt]`) and the 957-byte `Commands:` section,
 /// because print mode never registers a subcommand (`src/main.tsx:3889-3895`).
-/// The port cannot reproduce 7,523 B without deleting text it deliberately
-/// carries: its OPTIONS section alone is 22,461 B (long paragraphs such as the
-/// anchor above), and `-p --help` is byte-identical to `--help`. That is the
-/// documented top-level surface extension, so this test records the DECISION
-/// rather than faking a match: print mode does not shrink the page, and the
-/// r126 `-h`/`--help` short/long split is still intact.
+/// Native wording differs only where declared. Test the reduced print page
+/// against the capture as well, not against another invocation of the binary.
 #[test]
 fn help_visibility_matches_legacy_and_help_all_keeps_the_expanded_page() {
     // `--help` / `-h` are the runnable legacy build's 8-command page.
     let (legacy, _dir) = run(&["--help"]);
     assert_eq!(legacy.code, Some(0));
     assert!(legacy.stderr.is_empty());
-    assert_eq!(legacy.stdout.len(), 8484, "legacy top-level page size");
+    let expected = native_help::top_level();
+    assert_eq!(legacy.stdout, expected);
     assert!(legacy.stdout.contains("Commands:"));
     assert!(!legacy.stdout.contains(LONG_HELP_ANCHOR));
 
@@ -398,26 +397,22 @@ fn help_visibility_matches_legacy_and_help_all_keeps_the_expanded_page() {
     // 957-byte `Commands:` block shorter and its usage line is
     // `[options] [prompt]`. Captured legacy bytes: 7,523 B with the
     // `claudex-legacy` token, 7,516 B with `claudex`.
-    let (print_help, _dir) = run(&["-p", "--help"]);
-    assert_eq!(print_help.code, Some(0));
-    assert_eq!(print_help.stdout.len(), 7516);
-    assert!(print_help.stdout.starts_with(
-        "Usage: claudex [options] [prompt]
-"
-    ));
-    assert!(!print_help.stdout.contains("Commands:"));
-    assert!(print_help.stdout.contains("--chrome"));
+    let (options, _) = expected.split_once("\nCommands:\n").expect("commands section");
+    let expected_print = options.replacen("[options] [command] [prompt]", "[options] [prompt]", 1);
+    for flag in ["-p", "--print"] {
+        let (print_help, _dir) = run(&[flag, "--help"]);
+        assert_eq!(print_help.code, Some(0));
+        assert!(print_help.stderr.is_empty());
+        assert_eq!(print_help.stdout, expected_print, "{flag} --help");
+    }
 
     // The expanded clap page is still reachable, but only through the hidden
     // `--help-all` spelling.
     let (all, _dir) = run(&["--help-all"]);
     assert_eq!(all.code, Some(0));
     assert!(all.stderr.is_empty());
-    // Local snapshot of the expanded clap page, not a legacy byte target: the
-    // user-facing `-p --help` above is the pinned parity surface, while this
-    // page grows with the port's Rust-only subcommands. Re-measured
-    // 2026-11-24 after the accumulated CLI additions (was 24,516).
-    assert_eq!(all.stdout.len(), 25423);
+    assert!(all.stdout.contains("Model or deployment ID accepted by your endpoint"));
+    assert!(all.stdout.contains("low, medium, high, max, none, or auto"));
     assert!(all.stdout.contains(LONG_HELP_ANCHOR));
     assert!(all.stdout.contains("--help-all") || all.stdout.contains("Commands:"));
     assert_ne!(all.stdout, legacy.stdout);

@@ -3,6 +3,7 @@ use std::{fs, path::Path, process::Command, time::Duration};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
+use time::OffsetDateTime;
 
 use crate::{
     agents::{self, MemoryFile, MemoryLoadOptions},
@@ -75,7 +76,8 @@ impl ConversationContext {
             bail!("conversation context loading cancelled");
         }
         let memory = agents::render_memory_files(&files);
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let now = OffsetDateTime::now_utc();
+        let date = format!("{:04}-{:02}-{:02}", now.year(), now.month() as u8, now.day());
         let user = user_context(&memory, &date);
         let include_git = should_include_git_instructions(
             std::env::var("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS")
@@ -135,10 +137,9 @@ impl ConversationContext {
         } else {
             format!("{memory}\n\n{auto}")
         };
-        self.user = Some(user_context(
-            &combined,
-            &chrono::Local::now().format("%Y-%m-%d").to_string(),
-        ));
+        let now = OffsetDateTime::now_utc();
+        let date = format!("{:04}-{:02}-{:02}", now.year(), now.month() as u8, now.day());
+        self.user = Some(user_context(&combined, &date));
     }
 
     pub fn request_history(&self, messages: &[RichMessage]) -> Vec<RichMessage> {

@@ -28,18 +28,9 @@
 //!
 //! ## What is NOT proven here, stated plainly
 //!
-//! No test in this file runs the TUI. The band arms only when
-//! `interactive_terminal_available()` holds — a terminal on BOTH stdin and stdout —
-//! and `cargo test` gives a spawned child pipes; there is no PTY crate in
-//! `Cargo.toml`'s dev-dependencies either (only `tempfile`). And r56-colour measured
-//! that `--print`, `--help`, `doctor`, `mcp list` and `agents` each emit ZERO escape
-//! sequences on this box whatever the env says, so a process-level "no colour on a
-//! pipe" assertion would pass for free and prove nothing. What is observable
-//! automatically is the band's byte stream at a CHOSEN level, one layer under the TTY:
-//! `LiveBand::repaint_at`/`commit_rows_at` paint through the same gate the live path
-//! uses and into an ordinary writer, which is where every behavioural assertion lives.
-//! That the live path hands that gate the ladder's own answer is this file's subject;
-//! that a real terminal renders the result is still end-to-end unverified here.
+//! This fixture checks only that the production painters pass the detected level to
+//! their shared writer. The exact SGR bytes are covered by the in-module tests;
+//! `tui_pty_acceptance` drives the assembled binary through Windows ConPTY.
 
 use std::path::PathBuf;
 
@@ -144,7 +135,7 @@ fn the_production_band_wrappers_hand_the_painters_the_ladder_s_level() {
         (
             "commit_rows",
             "commit_rows_at",
-            "fn commit_rows<W: Write>(&mut self, out: &mut W, extra: Option<&str>)",
+            "fn commit_rows<W: Write>(",
         ),
     ] {
         let region = production_region(&src, anchor);
@@ -210,35 +201,26 @@ fn the_gate_delegates_the_threshold_to_the_ladder_rather_than_restating_it() {
 
 #[test]
 fn the_colour_gate_reaches_the_terminal_only_through_the_band_painters() {
-    // Ownership guard, stated as a test because "the ladder is the only path to the
-    // terminal" is the property the whole roster item is driving at, and a second
-    // `SetAttribute` loop pasted somewhere new would re-open the gap silently. Every
-    // `queue!(out, SetAttribute(…))` in the band region must sit inside a painter
-    // that already asked `attributes_at`.
     let src = tty_source();
-    let emitters: Vec<usize> = src
-        .lines()
-        .enumerate()
-        .filter(|(_, line)| line.contains("queue!(out, SetAttribute(*attribute))"))
-        .map(|(number, _)| number + 1)
-        .collect();
+    let emitter = "queue!(out, SetAttribute(*attribute))";
+    let writer = production_region(&src, "fn write_band_line<W: Write>");
+    assert!(writer.contains(emitter));
+    assert!(writer.contains("write_styled_line(row, level, out)"));
+    assert_eq!(src.matches(emitter).count(), 1, "ungated attribute writer");
     assert_eq!(
-        emitters.len(),
+        src.matches("write_band_line(").count(),
         2,
-        "expected the band's two attribute loops (`repaint_at`, `commit_rows_at`) and \
-         found {emitters:?} at lines {emitters:?}. A third is a new bypass; fewer means \
-         the fixtures above have stale anchors.",
+        "unexpected band writer caller"
     );
     for anchor in ["fn repaint_at<W: Write>", "fn commit_rows_at<W: Write>"] {
         let region = production_region(&src, anchor);
         assert!(
-            region.contains("SetAttribute(*attribute)"),
-            "`{anchor}` no longer contains an attribute loop, so the line-count \
-             assertion above and this file's anchors disagree about where the band paints."
+            region.contains("self.kind.attributes_at(level)"),
+            "{anchor}"
         );
         assert!(
-            region.contains("attributes_at(level)"),
-            "`{anchor}` emits attributes without deriving them from the level."
+            region.contains("write_band_line(row, level, attributes, out)"),
+            "{anchor}"
         );
     }
 }

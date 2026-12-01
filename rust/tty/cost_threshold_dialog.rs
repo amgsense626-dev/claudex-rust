@@ -419,10 +419,7 @@ impl CostThresholdDialog {
             ratatui::layout::Rect::new(0, 0, width.max(1), height),
             &mut buffer,
         );
-        crate::tty::ui::Rendered {
-            buffer,
-            caret: None,
-        }
+        crate::tty::ui::Rendered::new(buffer, None)
     }
 }
 

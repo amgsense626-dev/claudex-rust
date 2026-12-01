@@ -90,8 +90,8 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, anyhow};
 
 use crate::native_installer::{
-    BaseDirectories, DetectionEnv, LockEnv, Platform, ProcessLifetimeLocks,
-    RealCommandRunner, get_package_manager,
+    BaseDirectories, DetectionEnv, LockEnv, Platform, ProcessLifetimeLocks, RealCommandRunner,
+    get_package_manager,
 };
 
 /// Legacy's `Current version: ...` line body: `MACRO.VERSION`, which is

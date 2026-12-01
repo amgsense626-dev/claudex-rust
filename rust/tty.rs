@@ -11,10 +11,11 @@ use std::{
 };
 
 use anyhow::Result;
+use ratatui::text::{Line, Span};
 
 use crate::{
     collapse_read_search,
-    command_queue::{BatchedDrain, QueuedCommand, TurnQueue},
+    command_queue::TurnQueue,
     image_paste::{self, ClipboardReader},
     lifecycle::ShutdownController,
     slash::{self, Action},
@@ -58,6 +59,7 @@ pub mod file_suggestions;
 // width, hard wrapping and the prompt's cursor motion. The emacs word rules
 // and kills were already here; this fills in the grapheme/visual-row half.
 mod cursor;
+mod copy_layout;
 // Ink-compatible renderer: the port of `src/ink/{screen,output,log-update,
 // terminal,optimizer}.ts`. The previous painter reprinted the whole viewport
 // with `\x1b[0m` separators; this module diffs a cell screen and emits Ink's
@@ -70,16 +72,31 @@ pub mod kill_ring;
 // The module header records legacy's behaviour per event and why it polls rather
 // than taking a watcher dependency.
 pub(crate) mod clipboard;
-pub(crate) mod keybindings_watch;
-pub(crate) mod keybindings_presets;
-pub(crate) mod keybindings_help;
 pub(crate) mod keybindings_commands;
+pub(crate) mod keybindings_help;
+pub(crate) mod keybindings_presets;
+pub(crate) mod keybindings_watch;
 pub(crate) mod log_selector;
 // Stable text/width half of CondensedLogo, measured from a fresh-profile
 // Windows ConPTY frame. Kept apart from the full viewport so its UTF-8 rows
 // can be byte-tested without terminal timing or style bytes.
 pub(crate) mod main_header;
 mod markdown;
+mod live_band_layout;
+mod turn_chrome;
+mod live_controls;
+pub(crate) use live_controls::LiveControls;
+pub(crate) mod pending_effort;
+pub(crate) use ui::tool_activity::CreatedFile as CreatedFilePreview;
+mod live_review;
+mod multiline;
+mod preview_display;
+mod preview_text;
+use preview_text::PreviewText;
+mod resume_preview;
+use resume_preview::PreviewBody;
+mod saved_transcript;
+mod transcript_find;
 pub(crate) mod wrap;
 // Legacy's multi-server approval dialog
 // (`src/components/MCPServerMultiselectDialog.tsx`, reached from
@@ -115,18 +132,19 @@ mod submit;
 // The THEME axis (which colour a semantic role is), distinct from `colour` (the
 // support LEVEL axis). Ported from `src/utils/theme.ts`; `theme.rs`'s header
 // records where the palette bytes came from and what is still unmapped.
-pub mod spinner_tips;
-pub(crate) mod theme;
-pub(crate) mod theme_extended;
+mod constants;
 pub(crate) mod context_panel;
-pub(crate) mod stats_panel;
+mod identity;
+mod input_mode;
 pub(crate) mod logo_full;
+pub mod spinner_tips;
+pub(crate) mod stats_panel;
+pub(crate) mod theme;
+pub(crate) mod theme_corpus;
+pub(crate) mod theme_extended;
 pub mod trust_dialog;
 pub(crate) mod usage;
 pub(crate) mod wheel;
-mod identity;
-mod constants;
-mod input_mode;
 mod word_breaks;
 // LANE-TUI r80 keyboard/editing parity tests. A separate `#[cfg(test)]` file
 // because `tty.rs` is already over 24k lines; it drives the real
@@ -154,11 +172,16 @@ use prompt_editor::PastedContents;
 pub use cost_threshold_dialog::{CostAck, CostThresholdGate, PostTurnCost};
 
 // Re-exports from extracted modules
-pub use identity::{Identity, KIRAKIRA_MAX_SHOW_COUNT};
-pub use identity::{full_logo_visible, record_kirakira_shown};
 pub use constants::{
-    EXIT_HINT_CTRL_C, EXIT_HINT_CTRL_D, ESC_AGAIN_TO_CLEAR, TRANSCRIPT_FOOTER,
-    KILL_AGENTS_CONFIRM, KILL_AGENTS_NONE, CHORD_TIMEOUT_MS, editor_mode_is_vim,
+    CHORD_TIMEOUT_MS, ESC_AGAIN_TO_CLEAR, EXIT_HINT_CTRL_C, EXIT_HINT_CTRL_D, KILL_AGENTS_CONFIRM,
+    KILL_AGENTS_NONE, TRANSCRIPT_FOOTER, editor_mode_is_vim,
+};
+pub use identity::{
+    ClientIdentity, CredentialStatus, DEFAULT_MODEL_ID, Identity, current_provider_name, display_model,
+};
+#[cfg(test)]
+use identity::{
+    footer_logged_in, provider_model_from_config, provider_name_from_config,
 };
 pub use input_mode::{InputMode, input_mode, input_value, trailing_backslashes};
 
@@ -185,7 +208,7 @@ pub fn run(
 /// Interactive entry with plugin-aware slash dispatch.
 ///
 /// `handle` receives [`InteractiveRequest`]s and answers with the permission
-/// mode in force when the request changed it (`CycleMode`, `/plan`); the
+/// mode in force when the request changed it (`CycleMode`, `/plan`, `/bypass`); the
 /// answer drives the footer's mode indicator. `permission_mode` seeds the
 /// indicator with the mode the CLI selected at startup.
 pub fn run_with_plugins(
@@ -200,6 +223,9 @@ pub fn run_with_plugins(
         |request| match request {
             InteractiveRequest::Action(_)
             | InteractiveRequest::CycleMode
+            | InteractiveRequest::RefreshLive
+            | InteractiveRequest::SetBypass(_)
+            | InteractiveRequest::ThinkingMode { .. }
             | InteractiveRequest::RecordLocalCommand { .. } => {
                 handle(request).map(InteractiveReply::Mode)
             }
@@ -211,6 +237,7 @@ pub fn run_with_plugins(
             InteractiveRequest::LoadProviderManager
             | InteractiveRequest::LoadExport
             | InteractiveRequest::LoadContext
+            | InteractiveRequest::LoadStatus
             | InteractiveRequest::ProviderManager(_)
             | InteractiveRequest::ModelTier(_)
             | InteractiveRequest::AddDir { .. }
@@ -228,13 +255,12 @@ pub fn run_with_plugins(
         },
         permission_mode,
         session_id,
-        // No caller of this legacy wrapper carries a CLI `--prefill`; the CLI
-        // entry uses `run_with_plugins_and_models`, which does. Passing `None`
-        // keeps the wrapper's existing behaviour rather than inventing a seed.
+        None,
         None,
         shutdown,
         plugin_dirs,
         &queue,
+        None,
     )
 }
 
@@ -297,7 +323,7 @@ fn live_slash_suggestions(
                 }
                 "model-selection" => {
                     command.description = format!(
-                        "Configure Fast / Balance / Quality model mappings (Active {current_model} (default) · Fast Default · Balance Default · Quality Default)"
+                        "Configure Fast / Balance / Quality model mappings (active model: {current_model})"
                     );
                 }
                 _ => {}
@@ -312,9 +338,11 @@ pub fn run_with_plugins_and_models(
     permission_mode: permissions::PermissionMode,
     session_id: Option<&str>,
     prefill: Option<&str>,
+    initial_client: Option<ClientIdentity>,
     shutdown: &ShutdownController,
     plugin_dirs: &[PathBuf],
     queue: &TurnQueue,
+    live_controls: Option<LiveControls>,
 ) -> Result<()> {
     let project = std::env::current_dir()?;
     let dispatch = |text: &str, id: Option<&str>| {
@@ -334,22 +362,25 @@ pub fn run_with_plugins_and_models(
         }
         slash::dispatch_with_plugins(text, id, plugin_dirs)
     };
-    let suggestions = |prefix: &str| {
-        let found = slash::suggestions_in_with_plugins(&project, prefix, plugin_dirs)?;
-        Ok(live_slash_suggestions(found, &Identity::resolve().model))
-    };
+    let suggestions = |prefix: &str| slash::suggestions_in_with_plugins(&project, prefix, plugin_dirs);
     if interactive_terminal_available() {
         return run_tui(
             &mut handle,
             permission_mode,
             session_id,
             prefill,
+            initial_client,
             shutdown,
             &dispatch,
             &suggestions,
             queue,
+            live_controls,
         );
     }
+    let model_id = initial_client.map(|identity| identity.model).or_else(display_model);
+    let model = std::cell::RefCell::new(crate::api::render_model_name(
+        model_id.as_deref().unwrap_or(DEFAULT_MODEL_ID),
+    ));
     let stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
@@ -357,11 +388,18 @@ pub fn run_with_plugins_and_models(
         stdin.lock(),
         &mut stdout,
         &mut stderr,
-        &mut |action: Action| handle(InteractiveRequest::Action(action)).map(drop),
+        &mut |action| {
+            if let InteractiveReply::ActionApplied { client, .. } =
+                handle(InteractiveRequest::Action(action))?
+            {
+                model.replace(crate::api::render_model_name(&client.model));
+            }
+            Ok(())
+        },
         session_id,
         || shutdown.requested(),
         dispatch,
-        suggestions,
+        |prefix| Ok(live_slash_suggestions(suggestions(prefix)?, &model.borrow())),
     )
 }
 
@@ -502,20 +540,63 @@ fn execute(
     handle: &mut impl FnMut(Action) -> Result<()>,
     errors: &mut impl Write,
 ) -> Result<()> {
-    match action {
-        Ok(Action::NotSlash) => {
-            if let Err(error) = handle(Action::Prompt(text.to_owned())) {
-                writeln!(errors, "claudex: {}", crate::render_run_error(&error))?;
-            }
-        }
-        Ok(action) => {
-            if let Err(error) = handle(action) {
-                writeln!(errors, "claudex: {}", crate::render_run_error(&error))?;
-            }
-        }
-        Err(error) => writeln!(errors, "claudex: {}", crate::render_run_error(&error))?,
+    if let Err(error) = run_action(action, text, handle) {
+        writeln!(errors, "claudex: {}", crate::render_run_error(&error))?;
     }
     Ok(())
+}
+
+fn run_action(
+    action: Result<Action>,
+    text: &str,
+    handle: &mut impl FnMut(Action) -> Result<()>,
+) -> Result<()> {
+    match action? {
+        Action::NotSlash => handle(Action::Prompt(text.to_owned())),
+        action => handle(action),
+    }
+}
+
+fn interactive_failure_text(error: &anyhow::Error, is_turn: bool) -> String {
+    let label = if is_turn { "Request failed" } else { "Command failed" };
+    let provider = error.downcast_ref::<crate::api::ProviderError>();
+    let summary = crate::api::legacy_api_error_text_from_error(error)
+        .unwrap_or_else(|| format!("{error:#}"));
+    let hint = match provider.map(|e| e.status) {
+        Some(401 | 403) => "Check the provider credentials and model access before retrying.",
+        Some(429) => "Check your provider quota and wait before retrying.",
+        Some(500..=599) => "Check the provider status and try again later.",
+        _ if error.downcast_ref::<crate::api::ProviderTransportFailure>().is_some() => {
+            "Check the connection, proxy and provider address before resending."
+        }
+        _ if is_turn && error.chain().any(|cause| {
+            cause.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+        }) => "Check the connection and provider status before resending.",
+        _ if is_turn => "Review any completed tool actions before resending.",
+        _ => "Check the command and its arguments. Use /help for available commands.",
+    };
+    let summary = safe_feedback_text(&summary);
+    let mut message = format!("{label}: {}\n{hint}", summary.trim_start_matches("API Error: "));
+    if let Some(provider) = provider {
+        message.push_str(&format!("\nHTTP {}", provider.status));
+        if let Some(id) = &provider.request_id {
+            let id = safe_feedback_text(id);
+            if !message.contains(&id) {
+                message.push_str(&format!(" · request ID: {id}"));
+            }
+        }
+    }
+    if error.chain().count() > 1 {
+        let detail = safe_feedback_text(&format!("{error:#}"));
+        if !message.contains(&detail) {
+            message.push_str(&format!("\nDetails: {detail}"));
+        }
+    }
+    message
+}
+
+fn safe_feedback_text(text: &str) -> String {
+    strip_ansi_sequences(text).chars().filter(|c| *c == '\n' || !c.is_control()).collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -546,13 +627,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use crossterm::{
-    cursor::{MoveTo, MoveToColumn, MoveUp},
+    cursor::{MoveToColumn, MoveUp},
     event::{
         DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         KeyCode, KeyEvent, KeyModifiers,
     },
     queue,
-    style::{Attribute, Print, SetAttribute},
+    style::{Attribute, SetAttribute},
     terminal::{Clear, ClearType},
 };
 use serde::{Deserialize, Serialize};
@@ -568,8 +649,12 @@ pub const DOUBLE_PRESS_TIMEOUT_MS: u64 = 800;
 pub const TOOL_PROGRESS_THROTTLE_MS: u64 = 30_000;
 /// Upper bound on throttle bookkeeping entries, matching the legacy LRU cap.
 pub const MAX_TOOL_PROGRESS_ENTRIES: usize = 100;
-/// Input rows drawn at once before the view scrolls to follow the caret.
 pub const INPUT_LINE_BUDGET: usize = 8;
+
+/// Input rows visible at once, scaled to height without allocating empty rows.
+fn input_line_budget(height: u16) -> usize {
+    usize::from(height / 3).clamp(1, 16)
+}
 /// Tool-progress rows drawn at once.
 pub const TOOL_PROGRESS_LINE_BUDGET: usize = 3;
 /// `useInputBuffer({ maxBufferSize: 50 })` in `PromptInput.tsx`.
@@ -584,869 +669,29 @@ pub const CONTINUATION_PREFIX: &str = "......> ";
 /// fixtures; a real TUI paints this one, which is what the legacy frames show.
 pub const TUI_PROMPT_PREFIX: &str = "\u{276f}\u{a0}";
 
-/// Word segmentation for readline word motions.
-    /// Public display name, already through [`crate::api::render_model_name`].
-    pub model: String,
-    pub logged_in: bool,
-    /// `low|medium|high|max`, the value the footer's `/effort` segment prints.
-    pub effort: String,
-    /// Whether the user explicitly chose an effort level. Legacy appends the
-    /// `with … effort` suffix to the logo's model line only when
-    /// `effortValue` is set; the footer still reports the resolved default.
-    pub effort_explicit: bool,
-    /// Legacy's billing column: the subscription name for a subscriber, or
-    /// `API Usage FREE!` for a BYO-key/provider session.
-    pub billing: String,
-    /// `getSubscriptionName()` (`auth.ts:1718-1733`) for a Claude.ai
-    /// subscriber, `None` for a BYO-key/provider session.
-    pub subscription: Option<String>,
-    /// Account identity for the footer row when the session is signed in:
-    /// the OAuth account's e-mail, else its organization. `None` when the
-    /// credential carries no account record (`getAccountInformation()`'s
-    /// "nothing to show" arms).
-    pub account: Option<String>,
-    /// `@name ·` prefix legacy prepends to the cwd line when a custom agent is
-    /// active (`CondensedLogo.tsx:80-114`).
-    pub agent: Option<String>,
-    /// `shouldShowKirakiraNotice()` (`KirakiraNotice.tsx:11-15`) for this run:
-    /// the 1m-merge gate AND `opus1mMergeNoticeSeenCount < 6`.
-    pub kirakira: bool,
-}
-
-/// This fork's default model id (`api.rs:1754`; legacy renders it `Sonnet 4.6`).
-const DEFAULT_MODEL_ID: &str = "claude-sonnet-4-6";
-
-/// The persisted provider row's model, read straight from `config.json`.
-///
-/// This port deliberately does NOT re-publish the row into `ANTHROPIC_MODEL`
-/// (`config::reset_persisted_provider_env` drops legacy's re-layer so a stored
-/// key cannot outrank an explicitly routed credential), which means the
-/// environment alone would leave the footer and Status tab on the default
-/// model while requests actually use the row's model.
-fn provider_model_from_config(config: &serde_json::Value) -> Option<String> {
-    let id = config.get("current_provider_id")?.as_str()?;
-    config
-        .get("providers")?
-        .as_array()?
-        .iter()
-        .find(|row| row.get("id").and_then(serde_json::Value::as_str) == Some(id))
-        .and_then(|row| row.get("model").and_then(serde_json::Value::as_str))
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .map(str::to_owned)
-}
-
-/// `getLogoDisplayData()` reads the active custom provider's display name and
-/// prefixes it to `API Usage FREE!`. The config row is the Rust equivalent of
-/// `readCurrentCustomApiProvider()`.
-fn provider_name_from_config(config: &serde_json::Value) -> Option<String> {
-    let id = config.get("current_provider_id")?.as_str()?;
-    config
-        .get("providers")?
-        .as_array()?
-        .iter()
-        .find(|row| row.get("id").and_then(serde_json::Value::as_str) == Some(id))
-        .and_then(|row| row.get("name").and_then(serde_json::Value::as_str))
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-}
-
-fn current_provider_model() -> Option<String> {
-    let home = crate::config::claudex_home()?;
-    let raw = std::fs::read_to_string(home.join("config.json")).ok()?;
-    let config: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    provider_model_from_config(&config)
-}
-
-fn current_provider_name() -> Option<String> {
-    let home = crate::config::claudex_home()?;
-    let raw = std::fs::read_to_string(home.join("config.json")).ok()?;
-    let config: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    provider_name_from_config(&config)
-}
-
-/// `getMainLoopModel()`'s `ANTHROPIC_MODEL || settings.model || default` with
-/// this port's provider row standing in for the environment leg legacy fills
-/// by re-laying `applyPersistedCustomApiEndpointEnv`.
-fn display_model() -> Option<String> {
-    ["ANTHROPIC_MODEL", "CLAUDEX_MODEL"]
-        .iter()
-        .find_map(|key| {
-            std::env::var(key)
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        })
-        .or_else(current_provider_model)
-}
-
-/// The custom agent name displayed on the cwd line (`getLogoDisplayData()`'s
-/// `agentName`, `CondensedLogo.tsx:80-114`). The Rust option lives on the
-/// process; the persisted `agent` key is the current-settings stand-in.
-fn display_agent() -> Option<String> {
-    ["CLAUDE_CODE_AGENT", "CLAUDEX_AGENT"]
-        .iter()
-        .find_map(|key| {
-            std::env::var(key)
-                .ok()
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-        })
-        .or_else(|| {
-            let home = crate::config::claudex_home()?;
-            let raw = std::fs::read_to_string(home.join("config.json")).ok()?;
-            let config: serde_json::Value = serde_json::from_str(&raw).ok()?;
-            config
-                .get("agent")
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        })
-}
-
-/// Legacy's `LogoV2` full-vs-condensed choice: an explicit force, or a project
-/// whose onboarding has not completed after four sightings. Release notes are
-/// the third legacy trigger; this port has no release-notes reader, so a
-/// caller that knows one is unseen can pass [`force`].
-fn full_logo_visible(project: &str) -> bool {
-    let force = env_truthy(
-        std::env::var("CLAUDE_CODE_FORCE_FULL_LOGO")
-            .ok()
-            .as_deref(),
-    );
-    let config = crate::config::claudex_home()
-        .and_then(|home| std::fs::read_to_string(home.join("config.json")).ok())
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .unwrap_or_default();
-    let project_path = std::path::Path::new(project);
-    let key = crate::config::normalize_path_for_config_key(project_path);
-    let entry = config
-        .get("projects")
-        .and_then(|projects| projects.get(&key));
-    let onboarding_complete = entry
-        .and_then(|entry| entry.get("hasCompletedProjectOnboarding"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-        || crate::tty::logo_full::project_onboarding_complete(project_path);
-    let onboarding_seen = entry
-        .and_then(|entry| entry.get("projectOnboardingSeenCount"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    crate::tty::logo_full::should_show_full_logo(force, onboarding_complete, onboarding_seen)
-}
-
-impl Default for Identity {
-    fn default() -> Self {
-        Self {
-            model: crate::api::render_model_name(DEFAULT_MODEL_ID),
-            logged_in: false,
-            effort: "high".to_owned(),
-            effort_explicit: false,
-            billing: "API Usage FREE!".to_owned(),
-            subscription: None,
-            account: None,
-            agent: None,
-            // A fresh config on the first-party provider shows the notice
-            // (legacy: enabled && seenCount 0 < 6).
-            kirakira: true,
-        }
-    }
-}
-
-/// Whether the footer represents an interactive Claude.ai login, rather than
-/// an environment credential that can authenticate API requests but has no
-/// `/login` account behind it (`Notifications.tsx`).
-fn footer_logged_in(status: &crate::auth::AuthStatus) -> bool {
-    status.persistent_credentials || status.auth_method == "claude.ai"
-}
-
-impl Identity {
-    /// Resolve from the same process state the rest of the CLI reads: the
-    /// model override env vars, the auth store, and the effort env var. Every
-    /// failure degrades to the [`Default`] value rather than blocking startup.
-    pub fn resolve() -> Self {
-        let model = display_model().unwrap_or_else(|| DEFAULT_MODEL_ID.to_owned());
-        let status = crate::auth::inspect().ok();
-        // `Notifications.tsx`'s signed-out warning describes the Claude.ai
-        // login, not whether a provider has any usable request credential.
-        // `auth::inspect().logged_in` is deliberately true for an environment
-        // API key; using it here hid `Not logged in · Run /login` in precisely
-        // the default BYO-key configuration where legacy paints that warning.
-        let logged_in = status.as_ref().is_some_and(footer_logged_in);
-        let effort = [
-            "CLAUDE_CODE_EFFORT_LEVEL",
-            "CLAUDE_EFFORT",
-            "CLAUDEX_EFFORT",
-        ]
-        .iter()
-        .find_map(|key| {
-            std::env::var(key)
-                .ok()
-                .map(|value| value.trim().to_ascii_lowercase())
-                .filter(|value| matches!(value.as_str(), "low" | "medium" | "high" | "max"))
-        })
-        .unwrap_or_else(|| "high".to_owned());
-        let effort_explicit = [
-            "CLAUDE_CODE_EFFORT_LEVEL",
-            "CLAUDE_EFFORT",
-            "CLAUDEX_EFFORT",
-        ]
-        .iter()
-        .any(|key| {
-            std::env::var(key)
-                .ok()
-                .map(|value| value.trim().to_ascii_lowercase())
-                .is_some_and(|value| {
-                    matches!(value.as_str(), "low" | "medium" | "high" | "max")
-                })
-        });
-
-        // `isClaudeAISubscriber()` (`auth.ts:1568-1574`): a stored /login
-        // record is the arm a claude.ai subscriber takes. Env-var API keys and
-        // env OAuth tokens are service keys with inference-only scopes; the
-        // Rust `persistent_credentials` flag is exactly the stored-record arm.
-        let subscriber = status
-            .as_ref()
-            .is_some_and(|status| status.persistent_credentials);
-        let subscription_type = status
-            .as_ref()
-            .and_then(|status| status.subscription_type.clone());
-        // `getSubscriptionName()`'s default arm is `Claude API`, so a stored
-        // subscriber whose tier the Rust store does not carry still gets a
-        // subscription label rather than the BYO-key one.
-        let subscription =
-            subscriber.then(|| subscription_display_name(subscription_type.as_deref()).to_owned());
-        // `logoV2Utils.ts:259-261`: subscriber → subscription name; otherwise
-        // `<providerLabel>API Usage FREE!`, where providerLabel includes its
-        // trailing ` · ` separator.
-        let billing = subscription.clone().unwrap_or_else(|| {
-            let provider = current_provider_name()
-                .map(|name| format!("{name} \u{b7} "))
-                .unwrap_or_default();
-            format!("{provider}API Usage FREE!")
-        });
-
-        // `isOpus1mMergeEnabled()` (`model.ts:389-406`): only the first-party
-        // provider reaches the notice.
-        let first_party = status
-            .as_ref()
-            .map(|status| status.api_provider == "anthropic")
-            .unwrap_or(true);
-        let context_disabled = env_truthy(
-            std::env::var("CLAUDE_CODE_DISABLE_1M_CONTEXT")
-                .ok()
-                .as_deref(),
-        );
-        let kirakira = kirakira_visible(
-            opus1m_merge_enabled(
-                context_disabled,
-                subscriber,
-                subscription_type.as_deref(),
-                first_party,
-            ),
-            kirakira_seen_count(),
-        );
-        let account = if logged_in {
-            stored_account_identity()
-        } else {
-            None
-        };
-        let agent = display_agent();
-        Self {
-            model: crate::api::render_model_name(&model),
-            logged_in,
-            effort,
-            effort_explicit,
-            billing,
-            subscription,
-            account,
-            agent,
-            kirakira,
-        }
-    }
-}
-
-/// `MAX_SHOW_COUNT` (`KirakiraNotice.tsx:9`).
-pub const KIRAKIRA_MAX_SHOW_COUNT: u32 = 6;
-
-/// The global-config key legacy persists the notice's exposure under
-/// (`KirakiraNotice.tsx:14`, `config.ts`'s `opus1mMergeNoticeSeenCount`).
-const KIRAKIRA_SEEN_KEY: &str = "opus1mMergeNoticeSeenCount";
-
-/// `shouldShowKirakiraNotice`'s second half: `seenCount < MAX_SHOW_COUNT`.
-fn kirakira_visible(enabled: bool, seen: u32) -> bool {
-    enabled && seen < KIRAKIRA_MAX_SHOW_COUNT
-}
-
-/// `isOpus1mMergeEnabled()` (`src/utils/model/model.ts:389-406`).
-///
-/// Inputs are the decisions that function reads: `is1mContextDisabled()`,
-/// `isProSubscriber()`, `getAPIProvider() !== 'firstParty'`, and the
-/// fail-closed guard for a subscriber whose tier is unknown.
-fn opus1m_merge_enabled(
-    context_disabled: bool,
-    subscriber: bool,
-    subscription_type: Option<&str>,
-    first_party: bool,
-) -> bool {
-    if context_disabled || subscription_type == Some("pro") || !first_party {
-        return false;
-    }
-    if subscriber && subscription_type.is_none() {
-        return false;
-    }
-    true
-}
-
-/// `getSubscriptionName()` (`src/utils/auth.ts:1718-1733`). `auth.rs` keeps
-/// its own copy private; this is the same table, including the `Claude API`
-/// default arm.
-fn subscription_display_name(subscription_type: Option<&str>) -> &'static str {
-    match subscription_type {
-        Some("enterprise") => "Claude Enterprise",
-        Some("team") => "Claude Team",
-        Some("max") => "Claude Max",
-        Some("pro") => "Claude Pro",
-        _ => "Claude API",
-    }
-}
-
-/// `<config_dir>/config.json`'s `opus1mMergeNoticeSeenCount`, defaulting to 0
-/// exactly as `getGlobalConfig().opus1mMergeNoticeSeenCount ?? 0` does.
-fn kirakira_seen_count() -> u32 {
-    let Some(home) = crate::config::claudex_home() else {
-        return 0;
-    };
-    let file = home.join("config.json");
-    let defaults = crate::config::default_global_config();
-    let loaded =
-        crate::config::load_global_config(&file, &defaults, &home.join("backups"), 0).config;
-    loaded
-        .get(KIRAKIRA_SEEN_KEY)
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|value| u32::try_from(value).ok())
-        .unwrap_or(0)
-}
-
-/// `KirakiraNotice.tsx:16-28`'s mount effect: the count only ever moves
-/// forward, and it is persisted into the global config. Best-effort, like
-/// legacy's `saveGlobalConfig` call: a failed write must not break startup.
-fn record_kirakira_shown() {
-    let Some(home) = crate::config::claudex_home() else {
-        return;
-    };
-    let file = home.join("config.json");
-    let backups = home.join("backups");
-    let defaults = crate::config::default_global_config();
-    let mut config = crate::config::load_global_config(&file, &defaults, &backups, 0).config;
-    let seen = config
-        .get(KIRAKIRA_SEEN_KEY)
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0);
-    let next = seen.saturating_add(1);
-    if next == seen {
-        return;
-    }
-    config[KIRAKIRA_SEEN_KEY] = serde_json::json!(next);
-    let _ = crate::config::save_global_config_with_backup_dir(
-        &file,
-        &config,
-        &defaults,
-        Some(backups.as_path()),
-    );
-}
-
-/// `getOauthAccountInfo()?.emailAddress`, else the organization name, from
-/// the Rust credential record's `account` envelope. Legacy reads the same
-/// fields from its global config's `oauthAccount`; the Rust CLI keeps them in
-/// `oauth.json` (see `OauthAccountInfo` in `auth.rs`).
-fn stored_account_identity() -> Option<String> {
-    let dir = crate::auth::config_dir().ok()?;
-    let contents = std::fs::read_to_string(dir.join("oauth.json")).ok()?;
-    let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-    let value: serde_json::Value = serde_json::from_str(stripped).ok()?;
-    let account = value.get("account").unwrap_or(&value);
-    let field = |keys: &[&str]| {
-        keys.iter().find_map(|key| {
-            let snake = crate::analytics::camel_to_snake_case(key);
-            account
-                .get(*key)
-                .or_else(|| account.get(snake.as_str()))
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(str::to_owned)
-        })
-    };
-    field(&["emailAddress", "email_address"])
-        .or_else(|| field(&["organizationName", "organization_name"]))
-        .or_else(|| field(&["displayName", "display_name"]))
-}
-
-impl Identity {
-    fn effort_suffix(&self) -> String {
-        if !self.effort_explicit {
-            return String::new();
-        }
-        match self.effort.as_str() {
-            "" => String::new(),
-            "none" => " with no thinking".to_owned(),
-            level => format!(" with {level} effort"),
-        }
-    }
-
-    /// The model column with legacy's `getEffortSuffix` appended
-    /// (`CondensedLogo.tsx:74`).
-    fn model_display(&self) -> String {
-        format!("{}{}", self.model, self.effort_suffix())
-    }
-
-    /// `Sonnet 4.6 with high effort · API Usage FREE!` — legacy's second logo
-    /// row (`CondensedLogo.tsx:74-79`, `logoV2Utils.ts:261`).
-    fn model_line(&self) -> String {
-        format!("{} \u{b7} {}", self.model_display(), self.billing)
-    }
-
-    /// `● high · /effort` (`EffortIndicator.ts:24`). The footer reports the
-    /// resolved effort level even when no explicit level was chosen, which is
-    /// why this is independent of [`Self::effort_suffix`]'s `effort_explicit`
-    /// gate.
-    fn effort_line(&self) -> String {
-        let symbol = match self.effort.as_str() {
-            "low" => "\u{25cb}",
-            "medium" => "\u{25d0}",
-            "max" => "\u{25c9}",
-            _ => "\u{25cf}",
-        };
-        format!("{symbol} {} \u{b7} /effort", self.effort)
-    }
-}
-pub const EXIT_HINT_CTRL_C: &str = "Press Ctrl-C again to exit";
-pub const EXIT_HINT_CTRL_D: &str = "Press Ctrl+D again to exit";
-/// `useTextInput`'s double-escape notification text.
-pub const ESC_AGAIN_TO_CLEAR: &str = "Esc again to clear";
-/// `TranscriptModeFooter` in `REPL.tsx`.
-pub const TRANSCRIPT_FOOTER: &str = "Showing detailed transcript";
-/// `chat:killAgents`'s first-press confirmation hint.
-pub const KILL_AGENTS_CONFIRM: &str = "Press ctrl+x ctrl+k again to stop background agents";
-/// `kill-agents-none` notification.
-pub const KILL_AGENTS_NONE: &str = "No background agents running";
-/// `CHORD_TIMEOUT_MS` in `KeybindingProviderSetup.tsx`: a pending chord is
-/// cancelled when it is not completed within this window.
-pub const CHORD_TIMEOUT_MS: u64 = 1000;
-
-/// `isVimModeEnabled()`: `getGlobalConfig().editorMode === 'vim'`, read from
-/// `<config_dir>/config.json` where `/vim` persists it.
-pub fn editor_mode_is_vim() -> bool {
-    let Ok(paths) = crate::bootstrap::LifecyclePaths::resolve() else {
-        return false;
-    };
-    let Ok(contents) = std::fs::read_to_string(paths.config_dir.join("config.json")) else {
-        return false;
-    };
-    serde_json::from_str::<serde_json::Value>(&contents)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("editorMode")
-                .and_then(serde_json::Value::as_str)
-                .map(|mode| mode == "vim")
-        })
-        .unwrap_or(false)
-}
-
-/// Prompt input mode, derived from the leading character. Mirrors
-/// `getModeFromInput` in legacy `components/PromptInput/inputModes`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InputMode {
-    Prompt,
-    Bash,
-}
-
-pub fn input_mode(text: &str) -> InputMode {
-    if text.starts_with('!') {
-        InputMode::Bash
-    } else {
-        InputMode::Prompt
-    }
-}
-
-/// Strip the bash-mode sigil. Mirrors `getValueFromInput`.
-pub fn input_value(text: &str) -> &str {
-    match input_mode(text) {
-        InputMode::Bash => text.strip_prefix('!').unwrap_or(text),
-        InputMode::Prompt => text,
-    }
-}
-
-fn trailing_backslashes(text: &str) -> usize {
-    text.bytes().rev().take_while(|byte| *byte == b'\\').count()
-}
-
-/// Word segmentation for the readline word motions (`alt+b` / `alt+f` /
-/// `ctrl+w` / `alt+d`).
-///
-/// Legacy does not use ASCII word rules: `Cursor.ts:566-567` calls
-/// `measuredText.getWordBoundaries()`, which defers to `Intl.Segmenter` with
-/// `granularity: 'word'` (`Cursor.ts:1173-1186`) — the ECMAScript binding of
-/// the UAX#29 word-boundary rules plus ICU's dictionary-based segmentation for
-/// scripts without spaces. Reproducing ICU's dictionaries is out of scope, so
-/// this module ports the RULES and leaves the dictionary behaviour as the one
-/// documented divergence:
-///
-/// * CJK: ICU's dictionary joins Han runs into words (`日本` is one word,
-///   `你好世界` is two). Without a dictionary this port makes each Han and each
-///   Hiragana character its own word, which is exactly what ICU itself does
-///   for characters the dictionary does not know (`龘龘` → `龘`,`龘`). Word
-///   motion therefore still stops at every character boundary; it differs only
-///   where ICU would have joined several characters into one longer word.
-/// * Katakana runs are joined, as ICU does (`カタカナ` is one word), including
-///   the standalone sound marks `ー` `ｰ` `゛` `゜`; `・` (U+30FB) always breaks.
-///
-/// Everything else was MEASURED against ICU 78.3 (Unicode 17) over a 92-case
-/// corpus and matches segment-for-segment; the deviations from a plain
-/// general-category reading, each established by probing `Intl.Segmenter`:
-///
-/// * `Extend` (WB4) is `\p{M}` plus U+FF9E/U+FF9F (halfwidth sound marks) and
-///   U+200C/U+200D — ICU keeps `a\u{FF9E}` and `a\u{200D}b` in one word.
-///   U+200B is NOT Extend: ICU splits `a\u{200B}b`.
-/// * `ExtendNumLet` is `\p{Pc}`, and a segment made only of them is word-like
-///   only when there are at least two (`__` yes, `_` no).
-/// * `MidLetter` = {U+003A, U+00B7, U+05F4, U+2027, U+FE13, U+FE55, U+FF1A};
-///   `MidNum` = {U+002C, U+003B, U+FF0C}; `MidNumLet` = {U+002E, U+0027,
-///   U+2018, U+2019, U+05F3}.
-/// * `isWordLike` is true when the segment holds an ALetter, a Numeric, a
-///   Katakana or an Ideographic — or two or more ExtendNumLet characters.
-///   Legacy only ever consumes `isWordLike` segments (`Cursor.ts:573`, `:631`).
-mod word_breaks {
-    use std::collections::HashMap;
-    use std::sync::OnceLock;
-
-    use regex::Regex;
-
-    /// The UAX#29 property this port cares about, one per character.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Class {
-        /// `ALetter` (WB5).
-        Alpha,
-        /// `Katakana` (WB13).
-        Katakana,
-        /// `Numeric` (WB8/WB9).
-        Numeric,
-        /// Han and Hiragana: word-like, but each character stands alone.
-        Ideographic,
-        /// `Extend` (WB4).
-        Extend,
-        /// `ExtendNumLet` (WB13a/WB13b).
-        ExtendNumLet,
-        /// `MidLetter` (WB6/WB7).
-        MidLetter,
-        /// `MidNum` (WB11/WB12).
-        MidNum,
-        /// `MidNumLet` (WB6/WB7 and WB11/WB12).
-        MidNumLet,
-        /// `Newline` (WB3a/WB3b).
-        Newline,
-        /// `WSegSpace` (WB3d).
-        Whitespace,
-        /// Everything else: WB999 breaks on both sides.
-        Other,
-    }
-
-    impl Class {
-        /// The classes WB5/WB8-WB13 chain into word bodies.
-        fn is_core(self) -> bool {
-            matches!(self, Self::Alpha | Self::Numeric | Self::Katakana)
-        }
-    }
-
-    /// The measured property regexes, each anchored and tested one char at a
-    /// time.
-    fn classes() -> &'static HashMap<&'static str, Regex> {
-        static CLASSES: OnceLock<HashMap<&'static str, Regex>> = OnceLock::new();
-        CLASSES.get_or_init(|| {
-            let mut map = HashMap::new();
-            for (name, pattern) in [
-                ("mark", r"^\p{M}$"),
-                ("connector", r"^\p{Pc}$"),
-                ("han", r"^\p{Script=Han}$"),
-                ("hiragana", r"^\p{Script=Hiragana}$"),
-                ("katakana", r"^\p{Script=Katakana}$"),
-                ("word", r"^[\p{L}\p{Nl}]$"),
-                ("numeric", r"^\p{Nd}$"),
-            ] {
-                map.insert(
-                    name,
-                    Regex::new(pattern).expect("static word-break pattern"),
-                );
-            }
-            map
-        })
-    }
-
-    fn is(name: &'static str, character: char) -> bool {
-        let mut buffer = [0u8; 4];
-        classes()
-            .get(name)
-            .expect("seeded word-break class")
-            .is_match(character.encode_utf8(&mut buffer))
-    }
-
-    /// Katakana as ICU words see it: `Script=Katakana` plus the sound marks
-    /// that `Script` reports as Common but ICU joins into Katakana runs
-    /// (measured: `アーア` and `ア゛ア` are single ICU words).
-    fn is_katakana(character: char) -> bool {
-        matches!(
-            character,
-            '\u{30FC}'
-                | '\u{FF70}'
-                | '\u{309B}'
-                | '\u{309C}'
-                | '\u{30A0}'..='\u{30FF}'
-                | '\u{31F0}'..='\u{31FF}'
-                | '\u{32D0}'..='\u{32FE}'
-                | '\u{3300}'..='\u{3357}'
-                | '\u{FF66}'..='\u{FF9D}'
-        ) || is("katakana", character)
-    }
-
-    /// `Extend` (WB4): `\p{M}` plus the halfwidth sound marks and the two
-    /// zero-width joiners. Measured: ICU keeps `a\u{FF9E}`, `a\u{200C}b` and
-    /// `a\u{200D}b` whole, while `a\u{200B}b` splits — U+200B is not Extend.
-    fn is_extend(character: char) -> bool {
-        matches!(character, '\u{FF9E}' | '\u{FF9F}' | '\u{200C}' | '\u{200D}')
-            || is("mark", character)
-    }
-
-    /// `MidLetter` as measured.
-    fn is_mid_letter(character: char) -> bool {
-        matches!(
-            character,
-            '\u{003A}'
-                | '\u{00B7}'
-                | '\u{05F4}'
-                | '\u{2027}'
-                | '\u{FE13}'
-                | '\u{FE55}'
-                | '\u{FF1A}'
-        )
-    }
-
-    /// `MidNum` as measured: comma and semicolon, in the widths ICU joins.
-    fn is_mid_num(character: char) -> bool {
-        matches!(character, '\u{002C}' | '\u{003B}' | '\u{FF0C}')
-    }
-
-    /// `MidNumLet` as measured.
-    fn is_mid_num_let(character: char) -> bool {
-        matches!(
-            character,
-            '\u{002E}' | '\u{0027}' | '\u{2018}' | '\u{2019}' | '\u{05F3}'
-        )
-    }
-
-    fn classify(character: char) -> Class {
-        match character {
-            '\r' | '\n' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}' => {
-                Class::Newline
-            }
-            ' ' | '\t' => Class::Whitespace,
-            // U+30FB (・) is Script_Extensions=Katakana but ICU always breaks
-            // on it, so the Katakana test must not claim it.
-            '\u{30FB}' => Class::Other,
-            _ if is_extend(character) => Class::Extend,
-            _ if is("connector", character) => Class::ExtendNumLet,
-            _ if is("han", character) || is("hiragana", character) => Class::Ideographic,
-            _ if is_katakana(character) => Class::Katakana,
-            _ if is("word", character) => Class::Alpha,
-            _ if is("numeric", character) => Class::Numeric,
-            _ if is_mid_letter(character) => Class::MidLetter,
-            _ if is_mid_num(character) => Class::MidNum,
-            _ if is_mid_num_let(character) => Class::MidNumLet,
-            _ => Class::Other,
-        }
-    }
-
-    /// The `isWordLike` segments of `text`, as character ranges — the subset
-    /// of `Intl.Segmenter` output the legacy cursor consumes.
-    pub fn segments(text: &[char]) -> Vec<(usize, usize)> {
-        let classes: Vec<Class> = text.iter().copied().map(classify).collect();
-        // WB4: Extend attaches to what precedes it, so every pair rule looks
-        // through runs of them.
-        let skip_left = |mut index: isize| -> Option<usize> {
-            while index >= 0 && classes[index as usize] == Class::Extend {
-                index -= 1;
-            }
-            (index >= 0).then_some(index as usize)
-        };
-        let skip_right = |mut index: usize| -> Option<usize> {
-            while index < classes.len() && classes[index] == Class::Extend {
-                index += 1;
-            }
-            (index < classes.len()).then_some(index)
-        };
-
-        // `true` when there is NO break between `index - 1` and `index`.
-        let joined = |index: usize| -> bool {
-            let previous = classes[index - 1];
-            let next = classes[index];
-            if previous == Class::Newline || next == Class::Newline {
-                return false; // WB3a/WB3b
-            }
-            if previous == Class::Whitespace && next == Class::Whitespace {
-                return true; // WB3d
-            }
-            if next == Class::Extend {
-                return true; // WB4
-            }
-            if next == Class::Ideographic || previous == Class::Ideographic {
-                return false; // no rule joins them: each stands alone
-            }
-            let Some(left) = skip_left(index as isize - 1) else {
-                return false;
-            };
-            let before = classes[left];
-            if before == Class::Alpha && next == Class::Alpha {
-                return true; // WB5
-            }
-            if before == Class::ExtendNumLet || next == Class::ExtendNumLet {
-                // WB13a/WB13b.
-                if before == Class::ExtendNumLet && next == Class::ExtendNumLet {
-                    return true;
-                }
-                if before.is_core() || next.is_core() {
-                    return true;
-                }
-            }
-            if before == Class::Katakana && next == Class::Katakana {
-                return true; // WB13
-            }
-            if before == Class::Alpha && next == Class::Numeric {
-                return true; // WB9
-            }
-            if before == Class::Numeric && matches!(next, Class::Alpha | Class::Numeric) {
-                return true; // WB8 / WB10
-            }
-            // WB6/WB7 (letters around MidLetter|MidNumLet) and WB11/WB12
-            // (numerics around MidNum|MidNumLet).
-            if is_mid(next) {
-                if let Some(after) = skip_right(index + 1) {
-                    let following = classes[after];
-                    if matches!(next, Class::MidLetter | Class::MidNumLet)
-                        && before == Class::Alpha
-                        && following == Class::Alpha
-                    {
-                        return true; // WB6
-                    }
-                    if matches!(next, Class::MidNum | Class::MidNumLet)
-                        && before == Class::Numeric
-                        && following == Class::Numeric
-                    {
-                        return true; // WB12
-                    }
-                }
-            }
-            if is_mid(before) {
-                if let Some(earlier) = skip_left(left as isize - 1) {
-                    let previous_core = classes[earlier];
-                    if matches!(before, Class::MidLetter | Class::MidNumLet)
-                        && previous_core == Class::Alpha
-                        && next == Class::Alpha
-                    {
-                        return true; // WB7
-                    }
-                    if matches!(before, Class::MidNum | Class::MidNumLet)
-                        && previous_core == Class::Numeric
-                        && next == Class::Numeric
-                    {
-                        return true; // WB11
-                    }
-                }
-            }
-            false // WB999
-        };
-
-        fn is_mid(class: Class) -> bool {
-            matches!(class, Class::MidLetter | Class::MidNum | Class::MidNumLet)
-        }
-
-        let mut out = Vec::new();
-        let mut start = 0;
-        for index in 1..=classes.len() {
-            if index == classes.len() || !joined(index) {
-                // Measured `isWordLike`: a core, or two or more ExtendNumLet,
-                // or anything Ideographic.
-                let body = &classes[start..index];
-                let word_like = body.iter().any(|class| class.is_core())
-                    || body
-                        .iter()
-                        .filter(|class| **class == Class::ExtendNumLet)
-                        .count()
-                        >= 2
-                    || body.iter().any(|class| *class == Class::Ideographic);
-                if word_like {
-                    out.push((start, index));
-                }
-                start = index;
-            }
-        }
-        out
-    }
-
-    /// `Cursor.nextWord` (`src/utils/Cursor.ts:561-579`): the start of the
-    /// first word-like segment wholly after `offset`, else the end of the text.
-    pub fn next_word(text: &[char], offset: usize) -> usize {
-        if offset >= text.len() {
-            return text.len();
-        }
-        segments(text)
-            .into_iter()
-            .find(|(start, _)| *start > offset)
-            .map(|(start, _)| start)
-            .unwrap_or(text.len())
-    }
-
-    /// `Cursor.prevWord` (`src/utils/Cursor.ts:620-650`): the start of the
-    /// word the caret is inside, else the start of the last word entirely
-    /// before it, else 0.
-    pub fn prev_word(text: &[char], offset: usize) -> usize {
-        if offset == 0 {
-            return 0;
-        }
-        let mut candidate = None;
-        for (start, end) in segments(text) {
-            if start >= offset {
-                break;
-            }
-            if offset > start && offset <= end {
-                return start;
-            }
-            candidate = Some(start);
-        }
-        candidate.unwrap_or(0)
-    }
-}
-
 /// Prompt body columns for a terminal `width` in the line REPL / fixture mode.
 pub fn input_body_columns(width: u16) -> usize {
     input_body_columns_for(width, false)
 }
 
-/// Prompt body columns for a terminal `width`.
-///
-/// The measured doge frame paints `❯ ` (two cells) and wraps the body at
-/// `columns - 4`: at 120 columns the first row is 116 body cells plus the
-/// two-cell marker, leaving two columns at the right edge. The line REPL
-/// prints the wider `claudex> ` marker and subtracts its full width.
-pub fn input_body_columns_for(width: u16, chrome: bool) -> usize {
-    let marker = if chrome {
-        4
+/// Prefix for the first logical input row. Keep room for a wide glyph and
+/// its caret before spending cells on a marker.
+fn input_prefix(width: u16, chrome: bool) -> &'static str {
+    if chrome && width >= 5 {
+        TUI_PROMPT_PREFIX
+    } else if !chrome && usize::from(width) > PROMPT_PREFIX.len() {
+        PROMPT_PREFIX
     } else {
-        PROMPT_PREFIX.chars().count()
-    };
-    usize::from(width).saturating_sub(marker).max(1)
+        ""
+    }
+}
+
+/// Normal TUI frames retain the measured two-cell right gutter; very narrow
+/// frames only reserve the caret cell. Line-mode fixtures have no right gutter.
+pub fn input_body_columns_for(width: u16, chrome: bool) -> usize {
+    let prefix = Span::raw(input_prefix(width, chrome)).width();
+    let gutter = if !chrome { 0 } else if width >= 8 { 2 } else { usize::from(width >= 3) };
+    usize::from(width).saturating_sub(prefix + gutter).max(1)
 }
 
 /// Default body width for a fresh editor: an 80-column terminal, which is the
@@ -1478,16 +723,22 @@ pub struct VisualLayout {
 ///
 /// Characters are stored raw; motion, deletion and wrapping go through
 /// [`cursor`], which segments them into extended grapheme clusters and measures
-/// display cells. `preferred_column` is the desired column for consecutive
-/// vertical moves: a step into a shorter wrapped row clamps the caret, but the
-/// next step returns to the remembered column.
+/// display cells. Vertical moves remember both the desired column and the
+/// visual row: the start of a continuation and the end of the preceding row
+/// share a single editable offset.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultiLineInput {
     rows: Vec<Vec<char>>,
     row: usize,
     column: usize,
     columns: usize,
-    preferred_column: Option<usize>,
+    vertical_goal: Option<VerticalGoal>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerticalGoal {
+    row: usize,
+    column: usize,
 }
 
 /// A default editor is an empty one-row buffer, never a zero-row buffer that
@@ -1505,7 +756,7 @@ impl MultiLineInput {
             row: 0,
             column: 0,
             columns: DEFAULT_INPUT_COLUMNS,
-            preferred_column: None,
+            vertical_goal: None,
         }
     }
 
@@ -1526,7 +777,7 @@ impl MultiLineInput {
             row,
             column,
             columns: DEFAULT_INPUT_COLUMNS,
-            preferred_column: None,
+            vertical_goal: None,
         }
     }
 
@@ -1541,7 +792,7 @@ impl MultiLineInput {
     /// [`Self::visual_layout`]. The TUI updates this on every resize.
     pub fn set_columns(&mut self, columns: usize) {
         self.columns = columns.max(1);
-        self.preferred_column = None;
+        self.vertical_goal = None;
     }
 
     pub fn columns(&self) -> usize {
@@ -1592,7 +843,7 @@ impl MultiLineInput {
     /// A caller positioning the caret directly is not continuing a vertical
     /// run, so the desired column is forgotten.
     pub fn set_offset(&mut self, offset: usize) {
-        self.preferred_column = None;
+        self.vertical_goal = None;
         let mut remaining = offset;
         for (index, line) in self.rows.iter().enumerate() {
             if remaining <= line.len() {
@@ -1631,18 +882,32 @@ impl MultiLineInput {
         let column = self.column.min(self.rows[self.row].len());
         self.rows[self.row].insert(column, character);
         self.column = column + 1;
-        self.preferred_column = None;
+        self.vertical_goal = None;
     }
 
     /// Insert a run of text, honouring embedded newlines (bracketed paste).
     pub fn insert_str(&mut self, text: &str) {
-        for character in text.chars() {
-            match character {
-                '\n' => self.newline(),
-                '\r' => {}
-                other => self.insert_char(other),
-            }
+        if text.is_empty() || text.bytes().all(|b| b == b'\r') {
+            return;
         }
+        // Move the old suffix once, even for a large paste in the middle of a draft.
+        let suffix = self.rows[self.row].split_off(self.column);
+        let mut lines = text.split('\n');
+        self.rows[self.row].extend(lines.next().unwrap_or_default().chars().filter(|&c| c != '\r'));
+        let mut inserted: Vec<Vec<char>> = lines
+            .map(|line| line.chars().filter(|&c| c != '\r').collect())
+            .collect();
+        if let Some(last) = inserted.last_mut() {
+            self.column = last.len();
+            last.extend(suffix);
+            let start = self.row + 1;
+            self.row += inserted.len();
+            self.rows.splice(start..start, inserted);
+        } else {
+            self.column = self.rows[self.row].len();
+            self.rows[self.row].extend(suffix);
+        }
+        self.vertical_goal = None;
     }
 
     /// Split the current row at the caret.
@@ -1652,7 +917,7 @@ impl MultiLineInput {
         self.rows.insert(self.row + 1, tail);
         self.row += 1;
         self.column = 0;
-        self.preferred_column = None;
+        self.vertical_goal = None;
     }
 
     /// `true` when something was removed. Deletes one grapheme cluster, so
@@ -1671,7 +936,7 @@ impl MultiLineInput {
             let column = self.column.min(self.rows[self.row].len());
             self.rows[self.row].drain(target..column);
             self.column = target;
-            self.preferred_column = None;
+            self.vertical_goal = None;
             return true;
         }
         if self.row > 0 {
@@ -1679,7 +944,7 @@ impl MultiLineInput {
             self.row -= 1;
             self.column = self.rows[self.row].len();
             self.rows[self.row].extend(tail);
-            self.preferred_column = None;
+            self.vertical_goal = None;
             return true;
         }
         false
@@ -1697,57 +962,42 @@ impl MultiLineInput {
                 .find(|boundary| *boundary > self.column)
                 .unwrap_or(row.chars().count());
             self.rows[self.row].drain(self.column..target);
-            self.preferred_column = None;
+            self.vertical_goal = None;
             return true;
         }
         if self.row + 1 < self.rows.len() {
             let tail = self.rows.remove(self.row + 1);
             self.rows[self.row].extend(tail);
-            self.preferred_column = None;
+            self.vertical_goal = None;
             return true;
         }
         false
     }
 
     pub fn move_left(&mut self) -> bool {
-        self.preferred_column = None;
-        if self.column > 0 {
-            let row = self.row_string(self.row);
-            let boundaries = cursor::grapheme_boundaries(&row);
-            self.column = boundaries
-                .iter()
-                .copied()
-                .rev()
-                .find(|boundary| *boundary < self.column)
-                .unwrap_or(0);
-            true
-        } else if self.row > 0 {
-            self.row -= 1;
-            self.column = self.rows[self.row].len();
-            true
-        } else {
-            false
-        }
+        self.move_horizontally(false)
     }
 
     pub fn move_right(&mut self) -> bool {
-        self.preferred_column = None;
-        if self.column < self.rows[self.row].len() {
-            let row = self.row_string(self.row);
-            let boundaries = cursor::grapheme_boundaries(&row);
-            self.column = boundaries
-                .iter()
-                .copied()
-                .find(|boundary| *boundary > self.column)
-                .unwrap_or_else(|| self.rows[self.row].len());
-            true
-        } else if self.row + 1 < self.rows.len() {
-            self.row += 1;
-            self.column = 0;
-            true
+        self.move_horizontally(true)
+    }
+
+    fn move_horizontally(&mut self, forward: bool) -> bool {
+        let measured = cursor::MeasuredText::without_normalization(&self.text(), self.columns);
+        let offset = self.offset();
+        let target = if forward {
+            measured.next_offset(offset)
         } else {
-            false
+            measured.prev_offset(offset)
+        };
+        if target == offset {
+            return false;
         }
+        let (current_row, _) = self.visual_position(&measured);
+        let (row, column) = measured.position_on_row(target, Some(current_row));
+        self.set_offset(target);
+        self.vertical_goal = Some(VerticalGoal { row, column });
+        true
     }
 
     /// Up one *visual* row, including rows produced by hard wrapping. The
@@ -1755,51 +1005,41 @@ impl MultiLineInput {
     /// step into a short wrapped row clamps the caret without losing the
     /// column the caller was aiming for.
     pub fn move_up(&mut self) -> bool {
-        let measured = cursor::MeasuredText::without_normalization(&self.text(), self.columns);
-        let current = self.offset();
-        let (line, column) = measured.position(current);
-        if line == 0 {
-            return false;
-        }
-        let desired = self.preferred_column.unwrap_or(column);
-        let target_column = desired.min(measured.line_width(line - 1));
-        let target = measured.offset_at(line - 1, target_column);
-        if target == current {
-            return false;
-        }
-        self.set_offset(target);
-        self.preferred_column = Some(desired);
-        true
+        self.move_vertical(-1)
     }
 
     /// Down one visual row, with the same desired-column rule as
     /// [`Self::move_up`].
     pub fn move_down(&mut self) -> bool {
+        self.move_vertical(1)
+    }
+
+    fn move_vertical(&mut self, delta: isize) -> bool {
         let measured = cursor::MeasuredText::without_normalization(&self.text(), self.columns);
-        let current = self.offset();
-        let (line, column) = measured.position(current);
-        if line + 1 >= measured.line_count() {
+        let (line, column) = self.visual_position(&measured);
+        let Some(row) = line.checked_add_signed(delta).filter(|&row| row < measured.line_count()) else {
             return false;
-        }
-        let desired = self.preferred_column.unwrap_or(column);
-        let target_column = desired.min(measured.line_width(line + 1));
-        let target = measured.offset_at(line + 1, target_column);
-        if target == current {
-            return false;
-        }
-        self.set_offset(target);
-        self.preferred_column = Some(desired);
+        };
+        let column = self.vertical_goal.map_or(column, |goal| goal.column);
+        let offset = measured.offset_at(row, column.min(measured.line_width(row)));
+        self.set_offset(offset);
+        self.vertical_goal = Some(VerticalGoal { row, column });
         true
+    }
+
+    fn visual_position(&self, measured: &cursor::MeasuredText) -> (usize, usize) {
+        let row = self.vertical_goal.filter(|_| self.columns == measured.columns()).map(|goal| goal.row);
+        measured.position_on_row(self.offset(), row)
     }
 
     pub fn home(&mut self) {
         self.column = 0;
-        self.preferred_column = None;
+        self.vertical_goal = None;
     }
 
     pub fn end(&mut self) {
         self.column = self.rows[self.row].len();
-        self.preferred_column = None;
+        self.vertical_goal = None;
     }
 
     /// The wrapped rows the prompt painter draws, plus the caret in the same
@@ -1812,9 +1052,11 @@ impl MultiLineInput {
     /// [`Self::visual_layout`] for the TUI (`chrome`) or line-REPL prompt.
     pub fn visual_layout_for(&self, width: u16, chrome: bool) -> VisualLayout {
         let text = self.text();
-        let measured =
-            cursor::MeasuredText::without_normalization(&text, input_body_columns_for(width, chrome));
-        let (caret_row, caret_column) = measured.position(self.offset());
+        let measured = cursor::MeasuredText::without_normalization(
+            &text,
+            input_body_columns_for(width, chrome),
+        );
+        let (caret_row, caret_column) = self.visual_position(&measured);
         let rows = (0..measured.line_count())
             .map(|index| {
                 let line = measured
@@ -1860,7 +1102,7 @@ impl MultiLineInput {
         if self.row == last {
             self.column = self.column.min(self.rows[last].len());
         }
-        self.preferred_column = None;
+        self.vertical_goal = None;
         true
     }
 
@@ -2527,12 +1769,16 @@ impl ToolProgressState {
 
     /// Viewport rows, oldest first, with an overflow marker.
     pub fn render_lines(&self, now: Instant) -> Vec<String> {
+        self.render_lines_at(now, usize::MAX)
+    }
+
+    fn render_lines_at(&self, now: Instant, room: usize) -> Vec<String> {
         let mut lines: Vec<String> = self
             .active
             .iter()
             .rev()
             .take(TOOL_PROGRESS_LINE_BUDGET)
-            .map(|entry| format!("⏺ {}", entry.render(now)))
+            .map(|entry| TranscriptKind::ToolUse.compact_row(&entry.render(now), room))
             .collect();
         lines.reverse();
         let hidden = self.active.len().saturating_sub(lines.len());
@@ -2570,6 +1816,8 @@ impl ToolProgressState {
 pub enum InputEvent {
     Char(char),
     Paste(String),
+    ToggleMultiline,
+    DraftLineFeed,
     /// `chat:imagePaste` (`alt+v` on Windows, `defaultBindings.ts:87`): read an
     /// image from the OS clipboard and insert its `[Image #N]` chip, legacy's
     /// `handleImagePaste` → `getImageFromClipboard` → `onImagePaste`
@@ -2671,8 +1919,9 @@ pub enum InputEvent {
     Stash,
     /// Ctrl+_: undo the last edit (`chat:undo`).
     UndoInput,
-    /// `?`: open the prompt help menu.
+    /// `?`: open help on an empty prompt, otherwise insert punctuation.
     ToggleHelp,
+    ShortcutMenu,
     /// Shift+Tab / Meta+M: cycle the permission mode (`chat:cycleMode`).
     CycleMode,
     /// Alt+P / Alt+O / Alt+T: the model, fast-mode and thinking pickers.
@@ -2683,6 +1932,9 @@ pub enum InputEvent {
     ThinkingToggle,
     /// Ctrl+Shift+O: toggle the teammate message preview.
     ToggleTeammatePreview,
+    TranscriptFind,
+    TranscriptFindNext,
+    TranscriptFindPrevious,
     /// Ctrl+E inside the transcript (`transcript:toggleShowAll`).
     ToggleShowAll,
     /// Ctrl+C / Escape / q inside the transcript (`transcript:exit`).
@@ -2731,6 +1983,9 @@ pub enum Screen {
 /// must keep falling through instead of being swallowed. The text handed to
 /// the buffer always keeps the console's case, so typing `A` inserts `A`.
 pub fn map_key(key: &KeyEvent) -> InputEvent {
+    if key.code == KeyCode::F(6) && key.modifiers.is_empty() && key.kind == crossterm::event::KeyEventKind::Press {
+        return InputEvent::ToggleMultiline;
+    }
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -2816,7 +2071,8 @@ pub fn map_key(key: &KeyEvent) -> InputEvent {
         KeyCode::Char('_') if control => InputEvent::UndoInput,
         KeyCode::Char('-') if control && shift => InputEvent::UndoInput,
         // `chat:cycleMode`: shift+tab, or meta+m on terminals without VT mode.
-        KeyCode::BackTab => InputEvent::CycleMode,
+        KeyCode::BackTab if !control && !alt && !super_ => InputEvent::CycleMode,
+        KeyCode::Tab if shift && !control && !alt && !super_ => InputEvent::CycleMode,
         KeyCode::Char('m') if alt => InputEvent::CycleMode,
         KeyCode::Char('p') if alt => InputEvent::ModelPicker,
         KeyCode::Char('o') if alt => InputEvent::FastMode,
@@ -2885,6 +2141,9 @@ pub fn map_key(key: &KeyEvent) -> InputEvent {
 /// and the bare `v` editor handoff (its own `Transcript` context bindings),
 /// while the prompt keeps the readline meanings of the same keys.
 pub fn map_key_for_screen(key: &KeyEvent, screen: Screen) -> InputEvent {
+    if screen == Screen::Prompt && key.code == KeyCode::F(1) && key.modifiers.is_empty() {
+        return InputEvent::ShortcutMenu;
+    }
     if screen == Screen::Transcript {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -2913,8 +2172,16 @@ pub fn map_key_for_screen(key: &KeyEvent, screen: Screen) -> InputEvent {
             }
         }
         match key.code {
-            KeyCode::Char('c') if control => return InputEvent::ExitTranscript,
+            KeyCode::Char('c') if control && !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                return InputEvent::ExitTranscript;
+            }
+            KeyCode::Char('/') if key.modifiers.is_empty() => return InputEvent::TranscriptFind,
+            KeyCode::Char('N') if key.modifiers.is_empty() => return InputEvent::TranscriptFindPrevious,
+            KeyCode::Char('N' | 'n') if key.modifiers == KeyModifiers::SHIFT => return InputEvent::TranscriptFindPrevious,
+            KeyCode::Char('n') if key.modifiers.is_empty() => return InputEvent::TranscriptFindNext,
             KeyCode::Char('e') if control => return InputEvent::ToggleShowAll,
+            KeyCode::Up if key.modifiers.is_empty() => return InputEvent::ScrollUp,
+            KeyCode::Down if key.modifiers.is_empty() => return InputEvent::ScrollDown,
             // `scroll:top` / `scroll:bottom` (`defaultBindings.ts:202-203`) are
             // Scroll-context bindings the transcript reading view consumes. They
             // are deliberately *not* claimed in `map_key`: at the prompt the
@@ -2927,7 +2194,7 @@ pub fn map_key_for_screen(key: &KeyEvent, screen: Screen) -> InputEvent {
             // `REPL.tsx:4339`: bare `v` writes the transcript to a temp file
             // and hands it to the external editor. Legacy's guard is
             // `screen === 'transcript' && virtualScrollActive && !searchOpen`;
-            // this port has no transcript search bar, so the screen decides.
+            // an open find bar handles the literal `v` before this map.
             KeyCode::Char('v') if !control && !alt => {
                 return InputEvent::OpenTranscriptInEditor;
             }
@@ -2967,6 +2234,8 @@ fn map_overlay_key(key: &KeyEvent, rewind: bool) -> InputEvent {
         KeyCode::Enter => InputEvent::Overlay(OverlayKey::Submit),
         KeyCode::Tab => InputEvent::Overlay(OverlayKey::Tab),
         KeyCode::BackTab => InputEvent::Overlay(OverlayKey::BackTab),
+        KeyCode::PageUp => InputEvent::PageUp,
+        KeyCode::PageDown => InputEvent::PageDown,
         KeyCode::Delete => InputEvent::Overlay(OverlayKey::Delete),
         // `messageSelector:top` / `:bottom` are Shift/Ctrl/Meta+Up/Down
         // (`defaultBindings.ts:256-263`); `Select`, which the resume list
@@ -3064,6 +2333,9 @@ fn map_settings_dialog_key(
 /// the rest is the `OverlayKey` set `ThemeEditorState::apply` already reads.
 fn map_theme_editor_key(key: &KeyEvent, bindings: &[keybindings::Binding]) -> InputEvent {
     use theme_picker::PickerInput;
+    if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) {
+        return map_key(key);
+    }
     match PickerInput::from_key_event_with_bindings(key, bindings) {
         Some(PickerInput::Next) => InputEvent::Overlay(OverlayKey::Down),
         Some(PickerInput::Previous) => InputEvent::Overlay(OverlayKey::Up),
@@ -3117,6 +2389,7 @@ pub fn prompt_event_for_action(action: &str) -> Option<InputEvent> {
         "chat:cancel" => InputEvent::Cancel,
         "chat:submit" => InputEvent::Submit,
         "chat:newline" => InputEvent::Newline,
+        "chat:toggleMultiline" => InputEvent::ToggleMultiline,
         "chat:killAgents" => InputEvent::KillAgents,
         "chat:cycleMode" => InputEvent::CycleMode,
         "chat:modelPicker" => InputEvent::ModelPicker,
@@ -3127,6 +2400,9 @@ pub fn prompt_event_for_action(action: &str) -> Option<InputEvent> {
         "chat:stash" => InputEvent::Stash,
         "chat:imagePaste" => InputEvent::ImagePaste,
         "voice:pushToTalk" => InputEvent::PushToTalkPress,
+        "transcript:find" => InputEvent::TranscriptFind,
+        "transcript:findNext" => InputEvent::TranscriptFindNext,
+        "transcript:findPrevious" => InputEvent::TranscriptFindPrevious,
         "transcript:toggleShowAll" => InputEvent::ToggleShowAll,
         "transcript:exit" => InputEvent::ExitTranscript,
         "selection:copy" => InputEvent::CopySelection,
@@ -3271,6 +2547,7 @@ impl HistorySearch {
 pub enum InteractiveOutcome {
     Redraw,
     Submit(String),
+    LocalBypass(String),
     /// A submit that arrived while `state.busy` was set. Legacy's
     /// `handlePromptSubmit.ts:302-337` queues such input (`priority: 'next'`)
     /// and starts no turn; the turn loop drains it at its next drain point.
@@ -3332,6 +2609,7 @@ pub enum InteractiveOutcome {
     },
     FastMode,
     ThinkingToggle,
+    ReloadThinking,
     /// `app:toggleTeammatePreview`.
     ToggleTeammatePreview,
     /// `scroll:pageUp` / `scroll:pageDown` and the wheel equivalents.
@@ -3426,6 +2704,7 @@ pub enum OverlayKey {
     Left,
     Right,
     RetryUsage,
+    CopyStats,
 }
 
 /// The `/resume` picker's state: the session-store rows, the filtered
@@ -3504,80 +2783,7 @@ pub struct SessionPickerState {
 struct SessionPreview {
     entry: log_selector::LogSessionEntry,
     lines: Vec<String>,
-}
-
-/// One rendered preview row, in the shape the native and legacy transcript
-/// readers both feed it. `None` for a body that is empty after trimming, so a
-/// tool-only turn does not paint a bare marker.
-fn preview_line(role: &str, body: &str) -> Option<String> {
-    let body = body.trim();
-    if body.is_empty() {
-        return None;
-    }
-    let prefix = match role {
-        "user" => "\u{276f} ",
-        "assistant" => "\u{23fa} ",
-        "tool_result" => "  \u{23bf}  ",
-        _ => "  ",
-    };
-    Some(format!(
-        "{prefix}{}",
-        body.replace(['\r', '\n'], " ")
-    ))
-}
-
-/// One user/assistant body as preview rows, recognizing the local-command
-/// markers legacy writes when a slash command starts no model turn.
-///
-/// The generic reader strips every XML block, which is right for ordinary
-/// prompts but erases exactly the two rows the picker needs: the
-/// `<command-name>` breadcrumb and the `<local-command-stdout>` result. Legacy's
-/// `UserCommandMessage` renders the former as `❯ /name args` and
-/// `UserLocalCommandOutputMessage` renders the latter under `  ⎿  `.
-fn preview_body_lines(role: &str, body: &str) -> Vec<String> {
-    if body.contains("<local-command-caveat>") {
-        return Vec::new();
-    }
-    if let Some(name) = crate::session_jsonl::extract_tag(body, "command-name") {
-        let name = name.trim();
-        let name = name.strip_prefix('/').unwrap_or(name);
-        let arguments = crate::session_jsonl::extract_tag(body, "command-args")
-            .unwrap_or_default()
-            .trim()
-            .to_owned();
-        let command = if arguments.is_empty() {
-            format!("/{name}")
-        } else {
-            format!("/{name} {arguments}")
-        };
-        return vec![format!("\u{276f} {command}")];
-    }
-    if let Some(input) = crate::session_jsonl::extract_tag(body, "bash-input") {
-        return vec![format!("\u{276f} !{}", input.trim())];
-    }
-    for tag in [
-        "local-command-stdout",
-        "local-command-stderr",
-        "bash-stdout",
-        "bash-stderr",
-    ] {
-        if let Some(output) = crate::session_jsonl::extract_tag(body, tag) {
-            return preview_output_lines(&output);
-        }
-    }
-    preview_line(role, &crate::bridge_init::strip_display_tags_allow_empty(body))
-        .into_iter()
-        .collect()
-}
-
-fn preview_output_lines(output: &str) -> Vec<String> {
-    let plain = strip_ansi_sequences(output);
-    let mut rows = Vec::new();
-    for (index, line) in plain.trim().lines().enumerate() {
-        let prefix = if index == 0 { "  \u{23bf}  " } else { "     " };
-        rows.push(format!("{prefix}{}", line.trim_end_matches('\r')));
-    }
-    rows
+    messages: usize,
 }
 
 /// The transcript a legacy row restores from. A native row's [`LogSessionEntry::path`]
@@ -3769,73 +2975,41 @@ impl SessionPickerState {
         let Some(entry) = self.selected().cloned() else {
             return false;
         };
-        let Some(lines) = self.preview_lines(&entry) else {
+        let Some(PreviewBody { lines, messages }) = self.preview_lines(&entry) else {
             return false;
         };
-        self.preview = Some(SessionPreview { entry, lines });
+        self.preview = Some(SessionPreview { entry, lines, messages });
         true
     }
 
-    fn preview_lines(&self, entry: &log_selector::LogSessionEntry) -> Option<Vec<String>> {
+    fn preview_lines(&self, entry: &log_selector::LogSessionEntry) -> Option<PreviewBody> {
         if !entry.path.as_os_str().is_empty() {
             return self.legacy_preview_lines(&entry.path);
         }
         let locator = crate::session::SessionLocator::new(&self.data_dir).ok()?;
         let session = locator.load(&entry.session_id).ok()?;
-        let mut lines: Vec<String> = session
-            .messages
-            .iter()
-            .flat_map(|message| preview_body_lines(&message.role, &message.content))
-            .collect();
-        // Native sessions only persist model turns, so a command-only session
-        // (`/init`, `/context`, a picker dismissal) has an empty `messages`
-        // vector and legacy would still preview the command transcript. For
-        // the session currently on screen that transcript is the live TUI
-        // sink; use it rather than falling back to the bare session title.
-        if lines.is_empty()
+        let mut preview = PreviewBody::default();
+        saved_transcript::visit(&session, false, |row| preview.push(&row));
+        if session.messages.is_empty() && session.rich_history.is_empty()
             && crate::commands::slash_session_id().as_deref() == Some(entry.session_id.as_str())
             && let Ok(sink) = transcript_sink().lock()
         {
-            lines = sink
-                .entries
-                .iter()
-                .filter_map(|transcript| {
-                    let role = match transcript.kind {
-                        TranscriptKind::User => "user",
-                        TranscriptKind::Assistant => "assistant",
-                        TranscriptKind::ToolResult => "tool_result",
-                        _ => return None,
-                    };
-                    preview_line(role, &transcript.display_text())
-                })
-                .collect();
+            for row in &sink.entries {
+                preview.push_live(row);
+            }
         }
-        Some(lines)
+        Some(preview)
     }
 
-    /// The legacy half of [`Self::open_preview`]. `LegacyTranscript`'s
-    /// chain/relink pass is the same one the importer uses, so the preview
-    /// shows the conversation the resume would import rather than a raw file
-    /// dump; `text_content` skips tool/thinking-only turns just like the
-    /// native message projection above.
-    fn legacy_preview_lines(&self, path: &std::path::Path) -> Option<Vec<String>> {
+    /// Preview the legacy main conversation chain without importing or writing it.
+    fn legacy_preview_lines(&self, path: &std::path::Path) -> Option<PreviewBody> {
         let locator = crate::session::SessionLocator::new(&self.data_dir).ok()?;
         let transcript = locator.read_legacy(path).ok()?;
-        let mut lines = Vec::new();
+        let mut preview = PreviewBody::default();
         for index in transcript.main_conversation_chain() {
-            let entry = &transcript.entries[index];
-            if !matches!(
-                entry.kind,
-                crate::session_jsonl::EntryKind::User | crate::session_jsonl::EntryKind::Assistant
-            ) {
-                continue;
-            }
-            lines.extend(preview_body_lines(
-                entry.kind.as_legacy(),
-                &entry.text_content(),
-            ));
+            preview.push_legacy(&transcript.entries[index]);
         }
-        Some(lines)
+        Some(preview)
     }
 
     /// Enter `viewMode === "rename"` (`LogSelector.tsx:1122-1125`). The
@@ -4279,10 +3453,7 @@ impl RewindPickerState {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| stats.files_changed[0].clone());
-            return Some(format!(
-                "{name} +{} -{}",
-                stats.insertions, stats.deletions
-            ));
+            return Some(format!("{name} +{} -{}", stats.insertions, stats.deletions));
         }
         Some(format!(
             "{} files changed +{} -{}",
@@ -4299,7 +3470,10 @@ impl RewindPickerState {
         ) {
             return "The code will be unchanged.".to_owned();
         }
-        let Some(stats) = self.selected().and_then(|target| target.diff_stats.as_ref()) else {
+        let Some(stats) = self
+            .selected()
+            .and_then(|target| target.diff_stats.as_ref())
+        else {
             return "The code has not changed (nothing will be restored).".to_owned();
         };
         if stats.files_changed.is_empty() {
@@ -4458,18 +3632,7 @@ impl RewindPickerState {
 /// `render_with_theme` (`rust/tty/model_picker.rs:748-754`), so the erase
 /// budget and the paint agree without a second computation.
 fn picker_frame(lines: Vec<ratatui::text::Line<'static>>, width: u16) -> ui::Rendered {
-    use ratatui::{
-        buffer::Buffer,
-        layout::Rect,
-        widgets::{Paragraph, Widget},
-    };
-    let area = Rect::new(0, 0, width.max(1), lines.len() as u16);
-    let mut buffer = Buffer::empty(area);
-    Paragraph::new(lines).render(area, &mut buffer);
-    ui::Rendered {
-        buffer,
-        caret: None,
-    }
+    ui::dialog_frame(lines, width)
 }
 
 fn picker_styles(
@@ -4592,15 +3755,7 @@ impl SessionPickerState {
         // row's display title and whose footer promises Enter save /
         // Esc cancel (`:1412`).
         if let Some(value) = &self.rename {
-            push_resume_header(
-                &mut lines,
-                width_usize,
-                dim,
-                highlight,
-                "",
-                false,
-                None,
-            );
+            push_resume_header(&mut lines, width_usize, dim, highlight, "", false, None);
             lines.push(Line::default());
             lines.push(Line::from(Span::styled(
                 "  Rename session:".to_owned(),
@@ -4640,26 +3795,13 @@ impl SessionPickerState {
                     width_usize.saturating_sub(2),
                 ))));
             }
-            if preview.lines.is_empty() {
-                let fallback = if preview.entry.first_prompt.trim().is_empty() {
-                    preview.entry.display_title.clone()
-                } else {
-                    preview.entry.first_prompt.clone()
-                };
-                if !fallback.trim().is_empty() {
-                    lines.push(Line::from(Span::raw(truncate_to_width(
-                        &format!("\u{276f} {fallback}"),
-                        width_usize.saturating_sub(2),
-                    ))));
-                }
-            }
             lines.push(Line::default());
             let meta = log_selector::format_log_metadata(
                 preview.entry.modified_ms,
                 self.now_ms,
                 preview.entry.git_branch.as_deref(),
                 None,
-                preview.lines.len().max(1),
+                preview.messages,
                 preview.entry.tag.as_deref(),
                 None,
                 preview.entry.pr_number,
@@ -4695,10 +3837,8 @@ impl SessionPickerState {
             highlight,
             &self.query,
             self.search,
-            resume_task::show_scroll_position(total, max_visible).then_some((
-                self.focus + resume_task::FOCUSED_INDEX_INITIAL,
-                total,
-            )),
+            resume_task::show_scroll_position(total, max_visible)
+                .then_some((self.focus + resume_task::FOCUSED_INDEX_INITIAL, total)),
         );
 
         if !self.tag_tabs.is_empty() {
@@ -4798,10 +3938,7 @@ impl SessionPickerState {
                 ]));
                 lines.push(Line::from(vec![
                     Span::raw("  "),
-                    Span::styled(
-                        truncate_to_width(&meta, width_usize.saturating_sub(2)),
-                        dim,
-                    ),
+                    Span::styled(truncate_to_width(&meta, width_usize.saturating_sub(2)), dim),
                 ]));
                 lines.push(Line::default());
             }
@@ -4994,9 +4131,7 @@ impl ConfigEditorState {
 // are pure viewport state: they own no host writes beyond the setting values
 // that already have a persisted home (`commands::set_config_editor_value`).
 
-/// The `HelpV2` pane title. Legacy's frame is `Claude Code v<MACRO.VERSION>`;
-/// this fork's restored build reports the `-legacy` suffix.
-pub const HELP_DIALOG_TITLE: &str = "Claude Code v0.1.0-legacy";
+pub const HELP_DIALOG_TITLE: &str = concat!("Claudex v", env!("CARGO_PKG_VERSION"));
 /// `HelpV2.tsx`'s docs link (`For more help: …`).
 pub const HELP_DOCS_URL: &str = "https://code.claude.com/docs/en/overview";
 pub const HELP_DIALOG_DISMISSED: &str = "Help dialog dismissed";
@@ -5049,8 +4184,6 @@ pub fn settings_visible_rows(terminal_rows: u16) -> usize {
     pane_cap.saturating_sub(10).clamp(5, 20)
 }
 
-/// The General tab's shortcut grid, exactly the text the legacy 120x40 frame
-/// shows. `General.tsx` wraps `PromptInputHelpMenu` with `fixedWidth`.
 const HELP_SHORTCUT_GRID: [[&str; 3]; 6] = [
     [
         "! for bash mode",
@@ -5077,12 +4210,14 @@ const HELP_SHORTCUT_GRID: [[&str; 3]; 6] = [
         "backslash (\\) + return (\u{23ce}) for",
         "ctrl + s to stash prompt",
     ],
-    [
-        "",
-        "newline",
-        "ctrl + g to edit in $EDITOR",
-    ],
+    ["", "newline", "ctrl + g to edit in $EDITOR"],
 ];
+
+fn help_shortcut_grid(multiline_hint: &str) -> [[&str; 3]; 6] {
+    let mut grid = HELP_SHORTCUT_GRID;
+    grid[5][0] = multiline_hint;
+    grid
+}
 
 /// Which overlay a dialog belongs to. The close message is the one legacy's
 /// `onClose` passes to the REPL's system-display path.
@@ -5170,6 +4305,7 @@ impl HelpDialogState {
         width: u16,
         cancel_shortcut: &str,
         theme: &crate::tty::theme::Theme,
+        bindings: &[keybindings::Binding],
     ) -> ui::Rendered {
         use ratatui::style::Modifier;
         use ratatui::text::{Line, Span};
@@ -5182,14 +4318,9 @@ impl HelpDialogState {
         // HelpV2 divider in the captured frame.
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(rule, dim)));
-        // The captured frame's header is one line: version plus the three tab
-        // labels (`HelpV2.tsx` renders them lowercase, separated by 3 spaces).
         lines.push(Line::from(Span::styled(
             truncate_to_width(
-                &format!(
-                    "  Claude Code v{}  general   commands   custom-commands",
-                    crate::bootstrap::legacy_version()
-                ),
+                &format!("  {HELP_DIALOG_TITLE}  general   commands   custom-commands"),
                 width_usize,
             ),
             highlight,
@@ -5198,12 +4329,10 @@ impl HelpDialogState {
         lines.push(Line::default());
         match self.tab {
             HelpTab::General => {
-                let description = "Claude understands your codebase, makes edits with your permission, and executes commands \u{2014} right from your terminal.";
-                for line in crate::tty::wrap::wrap(
-                    description,
-                    width_usize.saturating_sub(4).max(20),
-                )
-                .lines()
+                let description = "Claudex understands your codebase and can make edits or run approved commands right from your terminal.";
+                for line in
+                    crate::tty::wrap::wrap(description, width_usize.saturating_sub(4).max(20))
+                        .lines()
                 {
                     lines.push(Line::from(Span::styled(
                         truncate_to_width(&format!("  {line}"), width_usize),
@@ -5215,7 +4344,8 @@ impl HelpDialogState {
                     "  Shortcuts".to_owned(),
                     highlight.add_modifier(Modifier::BOLD),
                 )));
-                for [first, second, third] in HELP_SHORTCUT_GRID {
+                let multiline_hint = multiline::shortcut_label(bindings);
+                for [first, second, third] in help_shortcut_grid(&multiline_hint) {
                     let text = format!("  {first:<26}{second:<37}{third}");
                     lines.push(Line::from(Span::styled(
                         truncate_to_width(&text, width_usize),
@@ -5304,25 +4434,29 @@ impl SettingsTab {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettingsDialogData {
     pub version: String,
+    pub compatibility_version: String,
     pub session_name: Option<String>,
     pub session_id: String,
     pub cwd: String,
-    pub auth_token: String,
+    pub authentication: CredentialStatus,
+    pub wire: Option<crate::api::ProviderKind>,
     pub model: String,
-    pub mcp_servers: String,
+    pub connected_mcp: Option<usize>,
     pub setting_sources: Vec<String>,
 }
 
 impl Default for SettingsDialogData {
     fn default() -> Self {
         Self {
-            version: "0.1.0".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            compatibility_version: crate::bootstrap::legacy_version(),
             session_name: None,
             session_id: String::new(),
             cwd: String::new(),
-            auth_token: "none".to_owned(),
-            model: "Default".to_owned(),
-            mcp_servers: "0 servers".to_owned(),
+            authentication: CredentialStatus::NotChecked,
+            wire: None,
+            model: String::new(),
+            connected_mcp: None,
             setting_sources: Vec::new(),
         }
     }
@@ -5480,12 +4614,9 @@ pub fn default_settings_rows() -> Vec<SettingsRow> {
             true,
         ),
         SettingsRow::boolean("verbose", "Verbose output", false),
-        SettingsRow::boolean(
-            "terminalProgressBarEnabled",
-            "Terminal progress bar",
-            true,
-        ),
+        SettingsRow::boolean("terminalProgressBarEnabled", "Terminal progress bar", true),
         SettingsRow::boolean("showTurnDuration", "Show turn duration", true),
+        SettingsRow::boolean("showShortcutHint", "Show shortcut hint", true),
         SettingsRow::enum_row(
             "defaultPermissionMode",
             "Default permission mode",
@@ -5559,6 +4690,16 @@ pub fn default_settings_rows() -> Vec<SettingsRow> {
     ]
 }
 
+fn configured_endpoint_label(value: Option<&str>) -> String {
+    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
+        return "Not set".to_owned();
+    };
+    reqwest::Url::parse(value)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+        .map_or_else(|| "Configured (hidden)".to_owned(), |url| url.origin().ascii_serialization())
+}
+
 /// Overlay the active custom provider's display name on the static settings
 /// rows. Kept out of [`default_settings_rows`] so tests (and any caller with
 /// no live home) stay deterministic.
@@ -5580,6 +4721,9 @@ fn settings_rows_with_live_provider() -> Vec<SettingsRow> {
         rows.retain(|row| row.key != "fileCheckpointingEnabled");
     }
     for row in &mut rows {
+        if matches!(row.key, "customApiKeyStored" | "customApiBaseURL") {
+            continue;
+        }
         let Some(value) = crate::commands::config_value(row.key) else {
             continue;
         };
@@ -5600,9 +4744,9 @@ fn settings_rows_with_live_provider() -> Vec<SettingsRow> {
             current_id
                 .as_deref()
                 .and_then(|id| {
-                    providers
-                        .iter()
-                        .find(|entry| entry.get("id").and_then(serde_json::Value::as_str) == Some(id))
+                    providers.iter().find(|entry| {
+                        entry.get("id").and_then(serde_json::Value::as_str) == Some(id)
+                    })
                 })
                 .or_else(|| providers.first())
                 .cloned()
@@ -5622,24 +4766,17 @@ fn settings_rows_with_live_provider() -> Vec<SettingsRow> {
             "openai_responses" => "OpenAI Responses-compatible",
             other => other,
         };
-        let base_url = provider
-            .get("base_url")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("Not set");
+        let base_url = configured_endpoint_label(provider.get("base_url").and_then(serde_json::Value::as_str));
         let model = provider
             .get("model")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("Not set");
-        let api_key = provider
-            .get("api_key_env")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|name| std::env::var(name).ok())
-            .filter(|value| !value.trim().is_empty())
-            .map(|value| {
-                let chars: Vec<char> = value.chars().collect();
-                chars[chars.len().saturating_sub(20)..].iter().collect()
-            })
-            .unwrap_or_else(|| "Not set".to_owned());
+        let api_key = if provider.get("api_key_env").and_then(serde_json::Value::as_str)
+            .is_some_and(|name| !name.trim().is_empty()) {
+            "Environment reference configured"
+        } else {
+            "Not set"
+        };
         for row in &mut rows {
             match row.key {
                 "customApiProvider" => {
@@ -5652,7 +4789,7 @@ fn settings_rows_with_live_provider() -> Vec<SettingsRow> {
                 }
                 "customApiKeyStored" => {
                     row.label = format!("Compatible API Key: {api_key}");
-                    row.value = api_key.clone();
+                    row.value = api_key.to_owned();
                 }
                 "customApiModel" => {
                     row.label = format!("{provider_name} model: {model}");
@@ -5671,8 +4808,7 @@ fn settings_rows_with_live_provider() -> Vec<SettingsRow> {
             providers
                 .iter()
                 .position(|entry| {
-                    entry.get("id").and_then(serde_json::Value::as_str)
-                        == current_id.as_deref()
+                    entry.get("id").and_then(serde_json::Value::as_str) == current_id.as_deref()
                 })
                 .map(|index| index + 1)
         })
@@ -5724,10 +4860,11 @@ fn auto_updater_disabled_reason() -> Option<crate::config::AutoUpdaterDisabledRe
 /// The `/config` Auto-update row's value column when the updater is disabled:
 /// legacy paints `(ENV set)` / `(config)` in place of the channel
 /// (`Config.tsx:1805-1815`), followed by a spacer row.
-fn auto_updater_disabled_value(
-    reason: &crate::config::AutoUpdaterDisabledReason,
-) -> String {
-    format!("({})", crate::config::format_auto_updater_disabled_reason(reason))
+fn auto_updater_disabled_value(reason: &crate::config::AutoUpdaterDisabledReason) -> String {
+    format!(
+        "({})",
+        crate::config::format_auto_updater_disabled_reason(reason)
+    )
 }
 
 /// The tabbed `/status` + `/config` pane. One state serves both commands; only
@@ -5750,7 +4887,6 @@ pub struct SettingsDialogState {
     theme_submenu_focus: Option<usize>,
     output_style_submenu_focus: Option<usize>,
     model_submenu_focus: Option<usize>,
-    model_submenu_effort: usize,
     language_input: Option<String>,
     auto_updates_dialog: Option<crate::config::AutoUpdaterDisabledReason>,
     auto_updates_enable_focus: usize,
@@ -5800,7 +4936,6 @@ impl SettingsDialogState {
             theme_submenu_focus: None,
             output_style_submenu_focus: None,
             model_submenu_focus: None,
-            model_submenu_effort: 0,
             language_input: None,
             auto_updates_dialog: None,
             auto_updates_enable_focus: 0,
@@ -5932,21 +5067,17 @@ impl SettingsDialogState {
                 self.model_submenu_focus = Some(
                     SETTINGS_MODEL_OPTIONS
                         .iter()
-                        .position(|(value, label, _)| {
-                            *value == current || *label == current
-                        })
+                        .position(|(value, label, _)| *value == current || *label == current)
                         .unwrap_or(0),
                 );
-                self.model_submenu_effort = 0;
                 true
             }
             "language" => {
-                self.language_input =
-                    Some(if current == "Default (English)" {
-                        String::new()
-                    } else {
-                        current
-                    });
+                self.language_input = Some(if current == "Default (English)" {
+                    String::new()
+                } else {
+                    current
+                });
                 true
             }
             _ => false,
@@ -5957,8 +5088,7 @@ impl SettingsDialogState {
         if let Some(existing) = self.changes.iter_mut().find(|entry| entry.0 == key) {
             existing.2 = value.to_owned();
         } else {
-            self.changes
-                .push((key, label.to_owned(), value.to_owned()));
+            self.changes.push((key, label.to_owned(), value.to_owned()));
         }
     }
 
@@ -5970,9 +5100,16 @@ impl SettingsDialogState {
                 match *key {
                     _key if value == "true" || value == "false" => Some(format!(
                         "{} {lower}",
-                        if value == "true" { "Enabled" } else { "Disabled" }
+                        if value == "true" {
+                            "Enabled"
+                        } else {
+                            "Disabled"
+                        }
                     )),
-                    "theme" => Some(format!("Set theme to {}", self.display_row_value(key, value))),
+                    "theme" => Some(format!(
+                        "Set theme to {}",
+                        self.display_row_value(key, value)
+                    )),
                     "notifChannel" => Some(format!(
                         "Set notifications to {}",
                         self.display_row_value(key, value)
@@ -6022,13 +5159,11 @@ impl SettingsDialogState {
             return match reason {
                 crate::config::AutoUpdaterDisabledReason::Config => match key {
                     OverlayKey::Up | OverlayKey::Char('k') => {
-                        self.auto_updates_enable_focus =
-                            (self.auto_updates_enable_focus + 1) % 2;
+                        self.auto_updates_enable_focus = (self.auto_updates_enable_focus + 1) % 2;
                         DialogOutcome::Redraw
                     }
                     OverlayKey::Down | OverlayKey::Char('j') => {
-                        self.auto_updates_enable_focus =
-                            (self.auto_updates_enable_focus + 1) % 2;
+                        self.auto_updates_enable_focus = (self.auto_updates_enable_focus + 1) % 2;
                         DialogOutcome::Redraw
                     }
                     OverlayKey::Submit => {
@@ -6037,12 +5172,9 @@ impl SettingsDialogState {
                         } else {
                             "latest"
                         };
+                        let _ = crate::commands::set_config_editor_value("autoUpdates", "true");
                         let _ =
-                            crate::commands::set_config_editor_value("autoUpdates", "true");
-                        let _ = crate::commands::set_config_editor_value(
-                            "autoUpdatesChannel",
-                            channel,
-                        );
+                            crate::commands::set_config_editor_value("autoUpdatesChannel", channel);
                         self.auto_updates_dialog = None;
                         if let Some(row) = self
                             .rows
@@ -6118,17 +5250,6 @@ impl SettingsDialogState {
                 }
                 OverlayKey::Down | OverlayKey::Char('j') => {
                     self.model_submenu_focus = Some((focus + 1) % len);
-                    DialogOutcome::Redraw
-                }
-                // `ModelPicker` shows the effort row with `← → to adjust`;
-                // the level is session state, so this only moves the on-screen
-                // label rather than persisting a setting.
-                OverlayKey::Left | OverlayKey::Char('h') => {
-                    self.model_submenu_effort = (self.model_submenu_effort + 2) % 3;
-                    DialogOutcome::Redraw
-                }
-                OverlayKey::Right | OverlayKey::Char('l') => {
-                    self.model_submenu_effort = (self.model_submenu_effort + 1) % 3;
                     DialogOutcome::Redraw
                 }
                 OverlayKey::Submit => {
@@ -6411,7 +5532,8 @@ impl SettingsDialogState {
                 ),
             ]));
         }
-        property(lines, "Version", &self.data.version, width_usize);
+        property(lines, "Rust build", &self.data.version, width_usize);
+        property(lines, "CLI compatibility", &self.data.compatibility_version, width_usize);
         property(
             lines,
             "Session name",
@@ -6423,12 +5545,18 @@ impl SettingsDialogState {
         );
         property(lines, "Session ID", &self.data.session_id, width_usize);
         property(lines, "cwd", &self.data.cwd, width_usize);
-        property(lines, "Auth token", &self.data.auth_token, width_usize);
+        property(lines, "Authentication", self.data.authentication.label(), width_usize);
         lines.push(Line::default());
         property(lines, "Model", &self.data.model, width_usize);
-        property(lines, "MCP servers", &self.data.mcp_servers, width_usize);
-        let sources = self.data.setting_sources.join(", ");
-        property(lines, "Setting sources", &sources, width_usize);
+        if let Some(wire) = self.data.wire {
+            property(lines, "API protocol", wire.as_str(), width_usize);
+        }
+        if let Some(count) = self.data.connected_mcp {
+            property(lines, "MCP servers", &format!("{count} connected · /mcp"), width_usize);
+        }
+        if !self.data.setting_sources.is_empty() {
+            property(lines, "Setting sources", &self.data.setting_sources.join(", "), width_usize);
+        }
     }
 
     fn render_config(
@@ -6442,6 +5570,8 @@ impl SettingsDialogState {
         use ratatui::text::{Line, Span};
         let (subtle, highlight, selected_style) = picker_styles(theme);
         let dim = subtle;
+        let width = width_usize as u16;
+        let padding = if width >= 12 { "  " } else { "" };
         if let Some(reason) = &self.auto_updates_dialog {
             lines.push(Line::from(Span::styled(
                 "  Enable Auto-Updates".to_owned(),
@@ -6450,12 +5580,10 @@ impl SettingsDialogState {
             lines.push(Line::default());
             match reason {
                 crate::config::AutoUpdaterDisabledReason::Config => {
-                    for (index, label) in [
-                        "Enable with latest channel",
-                        "Enable with stable channel",
-                    ]
-                    .iter()
-                    .enumerate()
+                    for (index, label) in
+                        ["Enable with latest channel", "Enable with stable channel"]
+                            .iter()
+                            .enumerate()
                     {
                         let focused = index == self.auto_updates_enable_focus;
                         lines.push(Line::from(Span::styled(
@@ -6504,8 +5632,11 @@ impl SettingsDialogState {
             // (`Config.tsx:1691`), so render through the shared builder instead
             // of a second option list.
             let mut picker = theme_picker::ThemePickerState::new(current, false, false, None);
-            for _ in 0..focus {
+            for _ in picker.focused().unwrap_or(0)..focus {
                 picker.move_focus(true);
+            }
+            while picker.focused().is_some_and(|row| row > focus) {
+                picker.move_focus(false);
             }
             let shortcut = theme_picker::toggle_shortcut_display(&[]);
             let env_value = std::env::var("CLAUDE_CODE_SYNTAX_HIGHLIGHT").ok();
@@ -6514,7 +5645,7 @@ impl SettingsDialogState {
             lines.extend(theme_picker_dialog_lines(
                 &picker,
                 width_usize,
-                theme,
+                &theme.with_setting(picker.machine().active_setting()),
                 &shortcut,
                 env_value.as_deref(),
                 syntax_theme.as_deref(),
@@ -6592,17 +5723,11 @@ impl SettingsDialogState {
                 )));
             }
             lines.push(Line::default());
-            for (index, (value, label, description)) in
-                SETTINGS_MODEL_OPTIONS.iter().enumerate()
-            {
+            for (index, (value, label, description)) in SETTINGS_MODEL_OPTIONS.iter().enumerate() {
                 let focused = index == focus;
-                let checked = *value == current
-                    || *label == current
-                    || (index == 0 && current.is_empty());
-                let display = format!(
-                    "{label}{}",
-                    if checked { " \u{2714}" } else { "" }
-                );
+                let checked =
+                    *value == current || *label == current || (index == 0 && current.is_empty());
+                let display = format!("{label}{}", if checked { " \u{2714}" } else { "" });
                 lines.push(Line::from(Span::styled(
                     format!(
                         "  {}{}. {display:<25}{description}",
@@ -6617,18 +5742,8 @@ impl SettingsDialogState {
                 )));
             }
             lines.push(Line::default());
-            let effort = match self.model_submenu_effort {
-                1 => "Medium",
-                2 => "Low",
-                _ => "High",
-            };
-            let default_suffix = if self.model_submenu_effort == 0 {
-                " (default)"
-            } else {
-                ""
-            };
             lines.push(Line::from(Span::styled(
-                format!("  \u{25cf} {effort} effort{default_suffix} \u{2190} \u{2192} to adjust"),
+                "  Change thinking effort with /effort",
                 ratatui::style::Style::default(),
             )));
             lines.push(Line::default());
@@ -6675,25 +5790,33 @@ impl SettingsDialogState {
         } else {
             format!("\u{2315} {}", self.search)
         };
-        let box_width = width_usize.saturating_sub(4).max(4);
-        let inner = box_width.saturating_sub(2);
-        lines.push(Line::from(Span::styled(
-            format!("  \u{256d}{}\u{256e}", "\u{2500}".repeat(inner)),
-            dim,
-        )));
-        let search_pad = inner.saturating_sub(1 + Span::raw(placeholder.as_str()).width());
-        lines.push(Line::from(Span::styled(
-            format!("  \u{2502} {placeholder}{}\u{2502}", " ".repeat(search_pad)),
-            if self.search_active {
-                highlight
-            } else {
-                ratatui::style::Style::default()
-            },
-        )));
-        lines.push(Line::from(Span::styled(
-            format!("  \u{2570}{}\u{256f}", "\u{2500}".repeat(inner)),
-            dim,
-        )));
+        let search_style = if self.search_active {
+            highlight
+        } else {
+            ratatui::style::Style::default()
+        };
+        if width_usize >= 12 {
+            let inner = width_usize - 6;
+            let placeholder = truncate_to_width(&placeholder, inner - 1);
+            let search_pad = inner - 1 - Span::raw(placeholder.as_str()).width();
+            lines.push(Line::from(Span::styled(
+                format!("  \u{256d}{}\u{256e}", "\u{2500}".repeat(inner)),
+                dim,
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  \u{2502} {placeholder}{}\u{2502}", " ".repeat(search_pad)),
+                search_style,
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  \u{2570}{}\u{256f}", "\u{2500}".repeat(inner)),
+                dim,
+            )));
+        } else {
+            lines.push(Line::from(Span::styled(
+                truncate_to_width(&placeholder, width_usize),
+                search_style,
+            )));
+        }
         lines.push(Line::default());
         let visible = self.filtered();
         if visible.is_empty() {
@@ -6720,11 +5843,10 @@ impl SettingsDialogState {
             let Some(row) = self.rows.get(*row_index) else {
                 continue;
             };
-            let selected =
-                self.row_focus_visible
-                    && !self.header_focused
-                    && !self.search_active
-                    && self.scroll + offset == self.focus;
+            let selected = self.row_focus_visible
+                && !self.header_focused
+                && !self.search_active
+                && self.scroll + offset == self.focus;
             let marker = if selected { "\u{276f}" } else { " " };
             let label = format!("{marker} {}", row.label);
             // `Config.tsx:1801` puts the label in a 44-column `Box`; Ink
@@ -6745,31 +5867,38 @@ impl SettingsDialogState {
             } else {
                 ratatui::style::Style::default()
             };
-            lines.push(Line::from(vec![
-                Span::raw("  "),
-                Span::styled(
-                    truncate_to_width(&first, width_usize.saturating_sub(2)),
-                    style,
-                ),
-                Span::styled(
-                    truncate_to_width(&value, width_usize.saturating_sub(2)),
-                    style,
-                ),
-            ]));
-            for continuation in label_lines {
-                if continuation.is_empty() {
-                    continue;
-                }
+            let value_room = width_usize.saturating_sub(SETTINGS_LABEL_COLUMN + padding.len());
+            if value_room >= 8 && Span::raw(value.as_str()).width() <= value_room {
                 lines.push(Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        truncate_to_width(
-                            continuation.trim_start(),
-                            width_usize.saturating_sub(2),
-                        ),
-                        style,
-                    ),
+                    Span::raw(padding),
+                    Span::styled(first, style),
+                    Span::styled(value, style),
                 ]));
+                for continuation in label_lines.filter(|line| !line.is_empty()) {
+                    lines.push(Line::from(Span::styled(
+                        format!("{padding}{}", continuation.trim_start()),
+                        style,
+                    )));
+                }
+            } else {
+                let label = format!("{padding}{label}");
+                let value_width = Span::raw(value.as_str()).width();
+                if value.is_empty() {
+                    lines.push(Line::from(Span::styled(label, style)));
+                } else if Span::raw(label.as_str()).width() + 2 + value_width <= width_usize {
+                    lines.push(Line::from(Span::styled(format!("{label}  {value}"), style)));
+                } else {
+                    lines.push(Line::from(Span::styled(label, style)));
+                    let indent = if width >= 12 { "    " } else { "" };
+                    let value_rows = ui::wrap_dialog_lines(
+                        Line::from(Span::styled(value, style)),
+                        width - indent.len() as u16,
+                    );
+                    for mut row in value_rows {
+                        row.spans.insert(0, Span::raw(indent));
+                        lines.push(row);
+                    }
+                }
             }
             // The disabled auto-update value is its own block in legacy
             // (`Config.tsx:1805-1815` renders a column), and the captured
@@ -6988,9 +6117,6 @@ impl ThemeEditorState {
         theme: &crate::tty::theme::Theme,
         bindings: &[keybindings::Binding],
     ) -> ui::Rendered {
-        
-        
-
         let (_subtle, _highlight, _selected_style) = picker_styles(theme);
         let width_usize = usize::from(width.max(1));
         let shortcut = theme_picker::toggle_shortcut_display(bindings);
@@ -6998,11 +6124,12 @@ impl ThemeEditorState {
         // `getSyntaxTheme(useTheme())` — the *resolved* theme name, so a
         // previewed row drives the status line exactly as in legacy.
         let resolved = self.picker.machine().active_theme_name();
+        let preview_theme = theme.with_setting(self.picker.machine().active_setting());
         let syntax_theme = theme_picker::legacy_syntax_theme_line(resolved, &shortcut);
         let lines = theme_picker_dialog_lines(
             &self.picker,
             width_usize,
-            theme,
+            &preview_theme,
             &shortcut,
             env_value.as_deref(),
             syntax_theme.as_deref(),
@@ -7033,13 +6160,14 @@ fn theme_picker_dialog_lines(
         env_value,
         syntax_theme,
     );
-    // The native `color-diff-napi` palette is not ported (see
-    // `theme_picker`'s "Syntax-highlight gap"); these app roles are the
-    // closest available styling, and the sample text is byte-identical.
+    let surface = theme.surface_style();
+    let highlight_code = !picker.syntax_highlighting_disabled()
+        && picker.color_module_reason().is_none()
+        && theme_picker::color_module_unavailable_reason(env_value).is_none();
     let syntax_style = |kind: theme_picker::SyntaxKind| match kind {
-        theme_picker::SyntaxKind::Keyword => theme.style("permission"),
-        theme_picker::SyntaxKind::Function => theme.style("suggestion"),
-        theme_picker::SyntaxKind::StringLiteral => theme.style("success"),
+        theme_picker::SyntaxKind::Keyword => theme.style("syntaxKeyword"),
+        theme_picker::SyntaxKind::Function => theme.style("syntaxFunction"),
+        theme_picker::SyntaxKind::StringLiteral => theme.style("syntaxString"),
         theme_picker::SyntaxKind::Identifier => theme.style("text"),
         theme_picker::SyntaxKind::Plain | theme_picker::SyntaxKind::Punctuation => None,
     };
@@ -7051,21 +6179,23 @@ fn theme_picker_dialog_lines(
             }
             // The four `StructuredDiff` sample lines: styled marker plus
             // syntax-tokenized patch text, gutter kept verbatim.
-            if let Some((prefix, patch)) = theme_picker::DEMO_PATCH_LINES.iter().find_map(|&patch| {
-                row.strip_suffix(patch)
-                    .map(|prefix| (prefix.to_owned(), patch))
-            }) {
-                let marker_style = match patch.chars().next() {
-                    Some('-') => theme.style("diffRemoved"),
-                    Some('+') => theme.style("diffAdded"),
+            if let Some((prefix, patch)) =
+                theme_picker::DEMO_PATCH_LINES.iter().find_map(|&patch| {
+                    row.strip_suffix(patch)
+                        .map(|prefix| (prefix.to_owned(), patch))
+                })
+            {
+                let marker = match patch.chars().next() {
+                    Some('-') => theme.style("error"),
+                    Some('+') => theme.style("success"),
                     _ => None,
-                };
-                let mut spans = vec![Span::styled(prefix, marker_style.unwrap_or_default())];
+                }.unwrap_or_default();
+                let mut spans = vec![Span::styled(prefix, marker)];
                 for token in theme_picker::tokenize_demo_line(patch) {
-                    let style = if token.kind == theme_picker::SyntaxKind::Punctuation {
-                        marker_style.unwrap_or_default()
-                    } else {
+                    let style = if highlight_code {
                         syntax_style(token.kind).unwrap_or_default()
+                    } else {
+                        Style::default()
                     };
                     spans.push(Span::styled(token.text, style));
                 }
@@ -7084,6 +6214,7 @@ fn theme_picker_dialog_lines(
             };
             Line::from(Span::styled(row, style))
         })
+        .map(|line| line.style(surface))
         .collect()
 }
 
@@ -9033,7 +8164,10 @@ impl AgentsMenuState {
             format!("  {}", "\u{2500}".repeat(width_usize.saturating_sub(4))),
             subtle,
         )));
-        lines.push(Line::from(Span::styled("  \u{2500}\u{2500}\u{2500}\u{2500}", subtle)));
+        lines.push(Line::from(Span::styled(
+            "  \u{2500}\u{2500}\u{2500}\u{2500}",
+            subtle,
+        )));
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
             "    Built-in (always available):",
@@ -9046,10 +8180,7 @@ impl AgentsMenuState {
                 .map(|model| format!(" \u{b7} {model}"))
                 .unwrap_or_else(|| " \u{b7} inherit".to_owned());
             lines.push(Line::from(Span::styled(
-                truncate_to_width(
-                    &format!("    {}{model}", row.name),
-                    width_usize,
-                ),
+                truncate_to_width(&format!("    {}{model}", row.name), width_usize),
                 subtle,
             )));
         }
@@ -9139,8 +8270,7 @@ impl RewindPickerState {
 
         if self.confirm {
             lines.push(Line::from(
-                "Confirm you want to restore to the point before you sent this message:"
-                    .to_owned(),
+                "Confirm you want to restore to the point before you sent this message:".to_owned(),
             ));
             lines.push(Line::default());
             if let Some(target) = self.selected() {
@@ -9256,10 +8386,7 @@ impl RewindPickerState {
                 && let Some(stats) = Self::diff_stats_line(target)
             {
                 lines.push(Line::from(Span::styled(
-                    truncate_to_width(
-                        &format!("   {stats}"),
-                        width_usize.saturating_sub(3),
-                    ),
+                    truncate_to_width(&format!("   {stats}"), width_usize.saturating_sub(3)),
                     dim,
                 )));
             }
@@ -9284,6 +8411,8 @@ impl RewindPickerState {
 pub enum InteractiveRequest {
     /// A dispatched slash command or submitted prompt (`Action` pipeline).
     Action(Action),
+    /// Explicit local TUI opt-in/out; never produced by the slash action pipeline.
+    SetBypass(bool),
     /// A local slash command that produced no model turn. The host records it
     /// in the session transcript the way legacy writes
     /// `<local-command-caveat>` / `<command-name>` / `<local-command-stdout>`,
@@ -9295,6 +8424,8 @@ pub enum InteractiveRequest {
     /// `chat:cycleMode` (shift+tab / meta+m): advance the session's
     /// permission mode.
     CycleMode,
+    RefreshLive,
+    ThinkingMode { toggle: bool },
     LoadModelPicker(ModelPickerOrigin),
     /// Bare `/export`: the host renders the active session to the dialog's
     /// initial content and default filename.
@@ -9302,6 +8433,7 @@ pub enum InteractiveRequest {
     /// Interactive `/context`: the host renders the colored panel that the
     /// TUI commits into scrollback.
     LoadContext,
+    LoadStatus,
     LoadModelTier,
     SelectModel(ModelPickerSelection),
     LoadProviderManager,
@@ -9349,6 +8481,10 @@ pub enum InteractiveRequest {
 #[derive(Debug, PartialEq, Eq)]
 pub enum InteractiveReply {
     Mode(Option<permissions::PermissionMode>),
+    ActionApplied {
+        mode: Option<permissions::PermissionMode>,
+        client: ClientIdentity,
+    },
     ModelTierSummary(String),
     ProviderManagerCatalog(crate::config::ProviderCatalog),
     AddDir {
@@ -9357,14 +8493,22 @@ pub enum InteractiveReply {
     ProviderManagerApplied {
         catalog: crate::config::ProviderCatalog,
         selected_provider_id: Option<String>,
+        client: ClientIdentity,
     },
     ModelCatalog(ModelPickerCatalog),
+    TierModelCatalog { catalog: ModelPickerCatalog, selected: String },
     Export {
         content: String,
         filename: String,
     },
     ContextPanel(String),
+    Status {
+        client: ClientIdentity,
+        session: Option<(String, Option<String>)>,
+        connected_mcp: usize,
+    },
     ModelSelected {
+        client: ClientIdentity,
         notice: Option<String>,
     },
     Renamed {
@@ -9781,7 +8925,7 @@ pub fn request_approval_when(
     // back when the dialog is done. The dialog's Esc/`n` is the tool call's
     // abort path while it owns the terminal, so nothing is lost by freezing
     // the draft meanwhile.
-    let _pump_pause = busy_turn::DialogPause::new();
+    let _pump_pause = busy_turn::DialogPause::new()?;
     approval_with(&mut io::stdout(), request, &approval_bindings())
 }
 
@@ -9900,7 +9044,7 @@ pub fn request_cost_threshold_ack_when<W: Write>(
     // dialog paints or polls and is handed back when the dialog returns. The
     // dialog's own Esc / double `ctrl+c` is the exit path while it owns the
     // keyboard, so nothing is lost by freezing the draft meanwhile.
-    let _pump_pause = busy_turn::DialogPause::new();
+    let _pump_pause = busy_turn::DialogPause::new()?;
     let mut dialog = cost_threshold_dialog::CostThresholdDialog::new();
     Ok(Some(cost_threshold_dialog::run(out, &mut dialog)?))
 }
@@ -10031,21 +9175,13 @@ impl ApprovalAnswer {
 mod approval_dialog {
     use std::io::{self, Write};
 
-    use crossterm::{
-        cursor::MoveToColumn,
-        event::{Event, KeyEvent, KeyEventKind, poll, read},
-        queue,
-        style::Print,
-        terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size as terminal_size},
-    };
+    use crossterm::event::{Event, KeyEvent, KeyEventKind};
     use ratatui::{
-        buffer::Buffer,
-        layout::Rect,
         style::{Color, Modifier, Style},
         text::{Line, Span},
-        widgets::{Paragraph, Widget},
     };
 
+    use super::question_dialog::{ModalEvent, drive_modal, editable_spans, run_modal};
     use super::{
         ApprovalAnswer, ApprovalOption, ApprovalOptionKind, ApprovalPersist, ApprovalRequest,
         InputEvent, map_key, ui,
@@ -10389,13 +9525,10 @@ mod approval_dialog {
         /// `FileEditToolDiff`'s `StructuredDiffList` (`FileEditToolDiff.tsx:69`),
         /// and `FilePermissionDialog.tsx:169` gives the content box no horizontal
         /// padding, so those columns are the whole terminal, not an inset.
-        fn lines(&self, width: u16, bindings: &[keybindings::Binding]) -> Vec<Line<'static>> {
+        fn layout(&self, width: u16, bindings: &[keybindings::Binding]) -> ui::Rendered {
             let request = &self.request;
-            // One resolution per render, threaded to the two rows that carry a theme
-            // role. The remaining literals in this function are `inactive`-family rows
-            // that this lane deliberately left for the next (they are listed per line
-            // with a reason in `.loop/r63-lanes/THEMEWIRE-NOTES.md`).
             let theme = crate::tty::theme::current();
+            let muted = Self::choice_style(&theme, false);
             let headline = if request.subtitle.is_empty() {
                 request.title.clone()
             } else {
@@ -10406,14 +9539,18 @@ mod approval_dialog {
                 Self::headline_style(&theme).add_modifier(Modifier::BOLD),
             ))];
             if !request.summary.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "\u{23fa} {}({})",
-                        request.tool_name,
-                        single_line(&request.summary)
-                    ),
-                    Style::default().fg(Color::DarkGray),
-                )));
+                lines.extend(ui::wrap_dialog_lines(
+                    Line::from(Span::styled(
+                        format!(
+                            "{}{}({})",
+                            super::TranscriptKind::ToolUse.marker_for_width(usize::from(width)),
+                            request.tool_name,
+                            single_line(&request.summary)
+                        ),
+                        muted,
+                    )),
+                    width,
+                ));
             }
             if let Some(message) = request
                 .message
@@ -10421,10 +9558,10 @@ mod approval_dialog {
                 .map(single_line)
                 .filter(|text| !text.is_empty())
             {
-                lines.push(Line::from(Span::styled(
-                    message,
-                    Style::default().fg(Color::DarkGray),
-                )));
+                lines.extend(ui::wrap_dialog_lines(
+                    Line::from(Span::styled(message, muted)),
+                    width,
+                ));
             }
             // The diff body for an Edit call. Legacy passes
             // `FileEditToolDiff` as the dialog's `content`
@@ -10452,7 +9589,7 @@ mod approval_dialog {
                 for row in rows {
                     lines.push(Line::from(Span::styled(
                         row,
-                        Style::default().fg(Color::DarkGray),
+                        muted,
                     )));
                 }
             }
@@ -10461,22 +9598,32 @@ mod approval_dialog {
             // `PowerShellPermissionRequest.tsx:218-220`) — the spacer keeps the
             // question from crowding the note the way the stacked column does.
             for warning in &self.destructive_warnings {
-                lines.push(Line::from(Span::styled(
-                    single_line(warning),
-                    Self::warning_style(&theme),
-                )));
+                lines.extend(ui::wrap_dialog_lines(
+                    Line::from(Span::styled(
+                        single_line(warning),
+                        Self::warning_style(&theme),
+                    )),
+                    width,
+                ));
             }
             if !self.destructive_warnings.is_empty() {
                 lines.push(Line::default());
             }
-            lines.push(Line::from(request.question.clone()));
+            lines.extend(ui::wrap_dialog_lines(
+                Line::from(request.question.clone()),
+                width,
+            ));
             let options = self.options();
             let first = self
                 .selected
                 .saturating_sub(VISIBLE_OPTIONS / 2)
                 .min(options.len().saturating_sub(VISIBLE_OPTIONS));
+            let mut focus_row = None;
             for (index, option) in options.iter().enumerate().skip(first).take(VISIBLE_OPTIONS) {
                 let focused = index == self.selected;
+                if focused {
+                    focus_row = Some(lines.len());
+                }
                 // `{marker}{index}. {label}`, the same row shape
                 // `model_picker.rs` renders for its `Select` (line 455:
                 // `format!("{} {}. ", if selected {">"} else {" "}, index + 1)`).
@@ -10494,7 +9641,7 @@ mod approval_dialog {
                     ),
                     Span::styled(
                         format!("{}. ", index + 1),
-                        Style::default().fg(Color::DarkGray),
+                        muted,
                     ),
                     Span::styled(
                         single_line(&option.label),
@@ -10505,22 +9652,36 @@ mod approval_dialog {
                         },
                     ),
                 ];
-                lines.push(Line::from(spans));
+                lines.extend(ui::wrap_dialog_lines(Line::from(spans), width));
             }
             if options.len() > VISIBLE_OPTIONS {
                 lines.push(Line::from(Span::styled(
                     format!("  and {} more...", options.len() - VISIBLE_OPTIONS),
-                    Style::default().fg(Color::DarkGray),
+                    muted,
                 )));
             }
             if self.feedback_open {
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        "  and tell Claude what to do differently: ",
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                    Span::raw(self.feedback.clone()),
-                ]));
+                let prompt = if width >= 52 {
+                    "  and tell Claude what to do differently: "
+                } else if width >= 16 {
+                    "Feedback: "
+                } else {
+                    ""
+                };
+                let mut spans = vec![Span::styled(prompt, muted)];
+                spans.extend(editable_spans(
+                    &self.feedback,
+                    self.feedback.chars().count(),
+                    usize::from(width).saturating_sub(prompt.len()),
+                    Self::choice_style(&theme, true),
+                ));
+                if options
+                    .get(self.selected)
+                    .is_some_and(|option| option.kind == ApprovalOptionKind::Reject)
+                {
+                    focus_row = Some(lines.len());
+                }
+                lines.push(Line::from(spans));
             }
             let cancel =
                 keybindings::get_shortcut_display("confirm:no", "Confirmation", "Esc", bindings);
@@ -10529,54 +9690,17 @@ mod approval_dialog {
                     "\u{2191}\u{2193} choose  1-{} select  tab feedback  {cancel} reject",
                     options.len().max(1)
                 ),
-                Style::default().fg(Color::DarkGray),
+                muted,
             )));
-            lines
+            ui::dialog_frame_with_focus(lines, width, focus_row)
         }
 
-        /// The dialog title's style. `Dialog.tsx:43` defaults its `color` prop to
-        /// the `permission` KEY and `:70` renders the title `bold color={color}`;
-        /// `FallbackPermissionRequest.tsx:323` passes no override, so a tool-use
-        /// dialog's headline IS `theme.permission` — `rgb(177,185,249)` in dark,
-        /// `ansi:blueBright` in dark-ansi. The port's `Color::Cyan` is what
-        /// `permission` is in none of the six.
-        ///
-        /// `BOLD` stays a modifier: legacy's `bold` is SGR 1 and ratatui's
-        /// `Attribute::Bold` is SGR 1, so the palette never had a say in it. That is
-        /// why only `.fg()` moves here and the frame's geometry does not.
-        ///
-        /// Takes the palette as an argument rather than reading a global, because the
-        /// dialog is built and painted before the viewport state exists
-        /// (`run_tui`'s approval path): [`ApprovalDialog::lines`] resolves
-        /// [`crate::tty::theme::current`] ONCE into a local and threads it, so the
-        /// dialog and the frame it appears in cannot disagree about the theme AND the
-        /// resolution is still one read per render, not one per row.
         pub(super) fn headline_style(theme: &crate::tty::theme::Theme) -> Style {
             theme
                 .style("permission")
                 .unwrap_or(Style::default().fg(Color::Cyan))
         }
 
-        /// A row of the dialog's option list. Legacy's
-        /// `select-input-option.tsx:378` paints a focused label with the
-        /// `suggestion` KEY; the unfocused arm keeps this port's existing grey, now
-        /// resolved through the palette instead of the `Color::DarkGray` literal,
-        /// because that row is already a hint and taking away its dim is not a
-        /// change this lane is owed.
-        ///
-        /// `suggestion` and [`Self::headline_style`]'s `permission` are the SAME colour
-        /// in every one of the six palettes (`dark.permission` == `dark.suggestion` ==
-        /// rgb(177,185,249), `dark-ansi` both `ansi:blueBright`, and so on — measured
-        /// from the golden TSV, and pinned by
-        /// `test_palette_table_matches_legacy_capture`), so the two keys are kept
-        /// separate because legacy keeps them separate, NOT because they render
-        /// differently today. A palette revision that diverges them is served correctly
-        /// by leaving them distinct here.
-        /// The destructive-warning row's style: legacy's `color="warning"`
-        /// (`PowerShellPermissionRequest.tsx:219`) is the theme's `warning`
-        /// KEY (amber in every palette — `dark` rgb(255,193,7), `light`
-        /// rgb(150,108,30), `dark-ansi` ansi:yellow; pinned by
-        /// `test_palette_table_matches_legacy_capture`), not a literal yellow.
         pub(super) fn warning_style(theme: &crate::tty::theme::Theme) -> Style {
             theme
                 .style("warning")
@@ -10598,14 +9722,7 @@ mod approval_dialog {
         /// The rendered frame. Its buffer height *is* the row count the painter
         /// prints and later erases, so the two can never disagree.
         pub fn render(&self, width: u16, bindings: &[keybindings::Binding]) -> ui::Rendered {
-            let lines = self.lines(width, bindings);
-            let area = Rect::new(0, 0, width.max(1), lines.len() as u16);
-            let mut buffer = Buffer::empty(area);
-            Paragraph::new(lines).render(area, &mut buffer);
-            ui::Rendered {
-                buffer,
-                caret: None,
-            }
+            self.layout(width, bindings)
         }
 
         /// Rows the frame occupies at `width` — read off the same buffer
@@ -10620,6 +9737,39 @@ mod approval_dialog {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ApprovalAbort {
         Interrupt,
+    }
+
+    fn handle_event(
+        dialog: &mut ApprovalDialog,
+        event: Event,
+        bindings: &[keybindings::Binding],
+    ) -> Option<Result<ApprovalAnswer, ApprovalAbort>> {
+        match event {
+            Event::Key(key) => dialog.handle_key_event(&key, bindings).transpose(),
+            Event::Paste(text) => {
+                let clean: String = text
+                    .chars()
+                    .filter(|character| !character.is_control())
+                    .collect();
+                dialog.push_feedback(&clean);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn render_in(
+        dialog: &ApprovalDialog,
+        width: u16,
+        height: u16,
+        bindings: &[keybindings::Binding],
+    ) -> ui::Rendered {
+        ui::fit_to_viewport(
+            dialog.render(width, bindings),
+            ui::inline_row_limit(height),
+            None,
+            "PgUp/PgDn",
+        )
     }
 
     /// Flatten to one display row, the same control-character scrub
@@ -10665,55 +9815,16 @@ mod approval_dialog {
         width: u16,
         mut events: I,
     ) -> io::Result<Result<ApprovalAnswer, ApprovalAbort>> {
-        let mut painted = 0usize;
-        let answer = loop {
-            repaint(out, dialog, bindings, width, &mut painted)?;
-            let Some(event) = events.next() else {
-                // Exhausted without a decision: the caller's event source ran
-                // out. A dismissal, never an approval — and `painted` is still
-                // taken back below so the terminal is left clean either way.
-                break Ok(dialog.dismiss());
-            };
-            match event {
-                Event::Key(key) => match dialog.handle_key_event(&key, bindings) {
-                    Ok(Some(answer)) => break Ok(answer),
-                    Ok(None) => {}
-                    Err(abort) => break Err(abort),
-                },
-                Event::Paste(text) => {
-                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-                    dialog.push_feedback(&clean);
-                }
-                // A resize is picked up by the next repaint, which erases the
-                // `painted` rows it printed at the old width first — the row
-                // count, not the width, is what the erase depends on.
-                Event::Resize(..) => {}
-                _ => {}
-            }
-        };
-        erase(out, painted)?;
-        Ok(answer)
-    }
-
-    /// Erase the previous frame and print a fresh one, leaving `painted` at the
-    /// number of rows now on screen. One call, one row count — this is the only
-    /// place the dialog's geometry is turned into bytes, so the print count and
-    /// the erase count cannot drift apart.
-    fn repaint<W: Write>(
-        out: &mut W,
-        dialog: &ApprovalDialog,
-        bindings: &[keybindings::Binding],
-        width: u16,
-        painted: &mut usize,
-    ) -> io::Result<()> {
-        erase(out, *painted)?;
-        *painted = 0;
-        let rendered = dialog.render(width, bindings);
-        for line in ui::lines_at(&rendered.buffer, crate::tty::colour::level()) {
-            queue!(out, Print(line.as_str()), Print("\r\n"))?;
-            *painted += 1;
-        }
-        out.flush()
+        let cancelled = Ok(dialog.dismiss());
+        drive_modal(
+            out,
+            dialog,
+            (width, 24),
+            |dialog, width, height| render_in(dialog, width, height, bindings),
+            |dialog, event| handle_event(dialog, event, bindings),
+            || Ok(events.next().map_or(ModalEvent::Closed, ModalEvent::Input)),
+            cancelled,
+        )
     }
 
     /// Paint the dialog and drive it from the terminal's own events.
@@ -10727,58 +9838,14 @@ mod approval_dialog {
         dialog: &mut ApprovalDialog,
         bindings: &[keybindings::Binding],
     ) -> io::Result<Result<ApprovalAnswer, ApprovalAbort>> {
-        let width = terminal_size().map(|(width, _)| width).unwrap_or(80);
-        enable_raw_mode()?;
-        let _raw = RawRestore;
-        let mut painted = 0usize;
-        let answer = loop {
-            repaint(out, dialog, bindings, width, &mut painted)?;
-            if !poll(std::time::Duration::from_millis(200))? {
-                continue;
-            }
-            match read()? {
-                Event::Key(key) => match dialog.handle_key_event(&key, bindings) {
-                    Ok(Some(answer)) => break Ok(answer),
-                    Ok(None) => {}
-                    Err(abort) => break Err(abort),
-                },
-                Event::Paste(text) => {
-                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-                    dialog.push_feedback(&clean);
-                }
-                Event::Resize(..) => {}
-                _ => {}
-            }
-        };
-        erase(out, painted)?;
-        Ok(answer)
-    }
-
-    /// Walk back over the `rows` lines the dialog printed and clear down from
-    /// there. [`InlineRenderer::move_to_start`] does the same job for the
-    /// prompt frame; this one is independent because the dialog never owns that
-    /// renderer — the live band may be holding rows above it.
-    fn erase<W: Write>(out: &mut W, rows: usize) -> io::Result<()> {
-        if rows == 0 {
-            return Ok(());
-        }
-        queue!(
+        let cancelled = Ok(dialog.dismiss());
+        run_modal(
             out,
-            MoveToColumn(0),
-            crossterm::cursor::MoveUp(rows as u16),
-            Clear(ClearType::FromCursorDown)
-        )?;
-        out.flush()
-    }
-
-    /// Restores cooked mode when the nested loop ends, including on an early
-    /// return — the same reason [`super::RawModeGuard`] exists.
-    struct RawRestore;
-
-    impl Drop for RawRestore {
-        fn drop(&mut self) {
-            let _ = disable_raw_mode();
-        }
+            dialog,
+            |dialog, width, height| render_in(dialog, width, height, bindings),
+            |dialog, event| handle_event(dialog, event, bindings),
+            cancelled,
+        )
     }
 }
 
@@ -10829,65 +9896,27 @@ mod approval_tests {
 
     #[test]
     fn the_painted_dialog_frame_carries_the_process_palette() {
-        // The setting→frame claim, measured on the RENDERED dialog rather than on the two
-        // helpers' return values. `headline_style`/`choice_style` take a `&Theme` and
-        // `lines()` resolves `theme::current()` once, so the only way the bytes a user
-        // sees can follow `/theme` is through that resolution — which is what this pins.
-        //
-        // It has to go through the process theme (not a parameter) because the dialog is
-        // built on `run_tui`'s approval path, where no `InteractiveState` exists yet. The
-        // assertion is therefore conditional on what this process resolved, and says so
-        // in the message rather than skipping silently: on a box with no config the
-        // process theme is `dark`, and the row must then carry `dark.permission`.
-        use crate::tty::theme::Theme;
+        use crate::tty::colour::{LEVEL_TRUECOLOR, encode};
+        use ratatui::style::Modifier;
 
-        let theme = crate::tty::theme::current();
         let request = ApprovalRequest::new(&write_call("src/notes.md"), ask(), false);
         let dialog = ApprovalDialog::new(request);
-        let lines =
-            crate::tty::ui::lines(&dialog.render(80, &keybindings::default_bindings()).buffer);
-        let permission = theme
-            .style("permission")
-            .expect("every palette carries `permission`");
-        // Composed THROUGH THE ENCODER, because the headline is `bold` + the role and the
-        // encoder emits attribute-then-colour in ONE sequence (`\e[1;38;2;…`), which does
-        // NOT contain the colour-only form (`\e[38;2;…`). A "does the line contain the
-        // colour's SGR" substring test is simply wrong once a modifier is involved — that
-        // is what the first version of this assertion tripped on.
-        let want_bold = crate::tty::colour::encode(
-            crate::tty::colour::LEVEL_TRUECOLOR,
-            permission.add_modifier(ratatui::style::Modifier::BOLD),
-        )
-        .expect("the encoder keeps a bold permission style at truecolor");
-        let want = crate::tty::colour::encode(crate::tty::colour::LEVEL_TRUECOLOR, permission)
-            .expect("the encoder keeps a permission colour at truecolor");
-        // The HEADLINE row: its text AND the role's bold-composed colour, in one row.
-        // What cannot be asserted is which row wins a colour contest — `permission` and
-        // `suggestion` are byte-identical in all six palettes (`dark` and `light` both
-        // rgb(177,185,249)/rgb(87,105,247), the ANSI pair both ansi:blue/ansi:blueBright,
-        // measured from the golden TSV and pinned by
-        // `test_palette_table_matches_legacy_capture`), so the headline and a focused
-        // option share a colour BY DESIGN. The conjunction carries the claim.
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("Create file") && line.contains(&want_bold)),
-            "no row carries both the headline and the process theme's bold `permission` \
-             ({want_bold}) from setting {:?}: {lines:?}",
-            theme.setting
-        );
-        // A non-bold row carries the same role colour (the focused option's marker, whose
-        // `suggestion` is this colour by the aliasing above) — proving the palette reached
-        // the painter through `lines()`' single resolution and not only the bold path.
-        assert!(
-            lines.iter().any(|line| line.contains(&want)),
-            "the rendered dialog never emitted the process theme's role colour ({want} \
-             from setting {:?}) — so `/theme` cannot be reaching the dialog: {lines:?}",
-            theme.setting
-        );
-        // The process theme is a real resolution of the read path, not a fixture default:
-        // `Theme::new` of its own setting must give the same name back.
-        assert_eq!(Theme::new(&theme.setting).name, theme.name);
+        let theme = crate::tty::theme::current();
+        let lines = super::ui::lines(&dialog.render(80, &keybindings::default_bindings()).buffer);
+        for (role, modifier, text) in [
+            ("permission", Modifier::BOLD, "Create file"),
+            ("suggestion", Modifier::empty(), ">"),
+            ("inactive", Modifier::empty(), "↑↓ choose"),
+        ] {
+            let style = theme.style(role).expect("defined theme role").add_modifier(modifier);
+            let prefix = encode(LEVEL_TRUECOLOR, style).expect("visible theme role at truecolor");
+            let expected = format!("{prefix}{text}");
+            assert!(
+                lines.iter().any(|row| row.contains(&expected)),
+                "{}: {text:?} must carry {role} ({prefix:?}): {lines:?}",
+                theme.name,
+            );
+        }
     }
 
     #[test]
@@ -11709,10 +10738,9 @@ mod approval_tests {
 pub enum TranscriptKind {
     /// A user prompt — `❯ <text>` in cyan.
     User,
-    /// Assistant prose — `⏺ <text>`, the same bullet `ToolProgressState` uses
-    /// for in-flight rows so the two views read as one system.
+    /// Assistant prose — `● <text>`.
     Assistant,
-    /// A tool call — `⏺ Name(summary)`.
+    /// A tool call — `Tool: Name(summary)`, or `◇ Name(summary)` on narrow screens.
     ToolUse,
     /// Two or more Agent calls from one provider message, merged into the
     /// transcript's single "N agents finished" row (`groupToolUses.ts`).
@@ -11726,16 +10754,38 @@ pub enum TranscriptKind {
     System,
 }
 
+const TOOL_LABEL: &str = "Tool: ";
+const COMPACT_TOOL_LABEL: &str = "◇ ";
+
 impl TranscriptKind {
-    /// The row's leading marker and the indent continuation rows line up under.
     fn marker(self) -> &'static str {
         match self {
             Self::User => "\u{276f} ",
-            Self::Assistant | Self::ToolUse | Self::GroupedToolUse => "\u{23fa} ",
+            Self::Assistant => "\u{25cf} ",
+            Self::ToolUse | Self::GroupedToolUse => TOOL_LABEL,
             Self::ToolResult => "  \u{23bf}  ",
             Self::Thinking => "\u{2234} ",
             Self::System => "",
         }
+    }
+
+    fn marker_for_width(self, room: usize) -> &'static str {
+        let marker = if matches!(self, Self::ToolUse | Self::GroupedToolUse) && room < 48 {
+            COMPACT_TOOL_LABEL
+        } else {
+            self.marker()
+        };
+        if Span::raw(marker).width() + 2 <= room {
+            marker
+        } else {
+            ""
+        }
+    }
+
+    fn compact_row(self, body: &str, room: usize) -> String {
+        let marker = self.marker_for_width(room);
+        let body = truncate_to_width(body, room.saturating_sub(Span::raw(marker).width()));
+        format!("{marker}{body}")
     }
 
     /// The row's theme roles, resolved against the session palette.
@@ -11770,26 +10820,20 @@ impl TranscriptKind {
     }
 }
 
-/// How many leading cells of a transcript row legacy paints inside `NoSelect`.
-///
-/// Only the message markers are `NoSelect` (`AssistantTextMessage.tsx:232`,
-/// `MessageResponse.tsx:22`); the bodies — including a grouped agent's tree
-/// gutter and a diff's `+`/`-` sigils, which legacy marks separately — are
-/// selectable. This is the char-count form of that cell bitmap, which the
-/// plain-row frame does not carry.
+/// Fallback for callers with only plain rows: skip a known role label in display
+/// columns, not a diff sigil or a tree branch in the message body.
 fn transcript_no_select_prefix(row: &str) -> usize {
-    const PREFIXES: [&str; 4] = [
-        "  \u{23bf}  ", // ToolResult gutter
-        "\u{23fa} ",    // Assistant / ToolUse / GroupedToolUse bullet
-        "\u{276f} ",    // User prompt pointer
-        "\u{2234} ",    // Thinking
-    ];
-    for prefix in PREFIXES {
-        if row.starts_with(prefix) {
-            return prefix.chars().count();
-        }
-    }
-    0
+    [
+        TranscriptKind::ToolResult.marker(),
+        TOOL_LABEL,
+        COMPACT_TOOL_LABEL,
+        TranscriptKind::Assistant.marker(),
+        TranscriptKind::User.marker(),
+        TranscriptKind::Thinking.marker(),
+    ]
+    .into_iter()
+    .find(|prefix| row.starts_with(prefix))
+    .map_or(0, |prefix| Span::raw(prefix).width())
 }
 
 /// One conversation entry shown in the transcript screen.
@@ -11807,7 +10851,7 @@ pub struct TranscriptEntry {
     pub text: String,
     /// Tool name for [`TranscriptKind::ToolUse`]; ignored by other kinds.
     pub tool: Option<String>,
-    /// A failed tool call / tool result. Legacy colours the tool's `⏺` with
+    /// A failed tool call / tool result. Legacy colours the tool's `●` with
     /// `lookups.erroredToolUseIDs` (`AssistantToolUseMessage.tsx:240`,
     /// `ToolUseLoader.tsx` `isError → color="error"`) and prints the failure
     /// body in that same `error` colour
@@ -11855,6 +10899,7 @@ pub struct TranscriptEntry {
     /// the predicate is equivalent to legacy's check wherever the denied text
     /// reaches this row.
     pub classifier_denial: bool,
+    pub(crate) created_file: Option<CreatedFilePreview>,
     /// Message timestamp (epoch milliseconds) for assistant messages in transcript mode.
     /// Legacy's `MessageTimestamp.tsx` shows this formatted as a time
     /// (e.g., "02:15 PM") above assistant text messages in ctrl+O view.
@@ -11876,6 +10921,7 @@ impl TranscriptEntry {
             input: None,
             tool_name: None,
             classifier_denial: false,
+            created_file: None,
             timestamp: None,
             model: None,
         }
@@ -11917,16 +10963,8 @@ impl TranscriptEntry {
     /// tool name + `(` + the tool's `getToolUseSummary` + `)`.
     pub fn tool_use(name: impl Into<String>, summary: impl Into<String>) -> Self {
         Self {
-            kind: TranscriptKind::ToolUse,
-            text: summary.into(),
             tool: Some(name.into()),
-            error: false,
-            id: None,
-            input: None,
-            tool_name: None,
-            classifier_denial: false,
-            timestamp: None,
-            model: None,
+            ..Self::new(TranscriptKind::ToolUse, summary)
         }
     }
 
@@ -11969,11 +11007,6 @@ impl TranscriptEntry {
                 TranscriptKind::ToolUse | TranscriptKind::GroupedToolUse
             )
         {
-            // `ToolUseLoader.tsx` names the key `error`; the palette answers
-            // `rgb(255,107,128)` in dark, `ansi:redBright` in dark-ansi,
-            // `rgb(171,43,63)` in light. Ratatui `Red` is none of those, and the
-            // module's own comment already cited the KEY — the literal just never
-            // resolved it.
             return theme.style("error").unwrap_or_default();
         }
         self.kind.style(theme)
@@ -11989,7 +11022,7 @@ impl TranscriptEntry {
         // The classifier-denial row is `<Text dimColor>` inside `MessageResponse`
         // (`UserToolErrorMessage.tsx:75-77`), not `FallbackToolUseErrorMessage`'s
         // `color="error"`, so it keeps the result gutter's dim style.
-        if self.error && self.kind == TranscriptKind::ToolResult && !self.classifier_denial {
+        if self.error && matches!(self.kind, TranscriptKind::ToolResult | TranscriptKind::System) && !self.classifier_denial {
             return theme.style("error").unwrap_or_default();
         }
         self.kind.style(theme)
@@ -12015,61 +11048,12 @@ impl TranscriptEntry {
     /// input ([`Self::input`]) — both already carried for the collapse
     /// classifier — not off the display label, which is why this works for
     /// entries the host built with [`Self::tool_call`] and declines every other
-    /// shape. `width` is the transcript's total column budget, the same value
-    /// legacy feeds as `width={columns}` (`FileEditToolDiff.tsx:69`).
+    /// shape. `width` is the body width remaining after the tool label.
     fn edit_diff_body(&self, width: usize) -> Option<Vec<String>> {
         let api_name = self.tool_name.as_deref()?;
         let input = self.input.as_ref()?;
         crate::tty::diff::edit_diff_rows(api_name, input, width)
     }
-}
-
-/// The main-view row a tool entry contributes, one line, under the marker
-/// legacy draws it with (`AssistantToolUseMessage.tsx:240`'s `⏺`, and the
-/// `⎿` gutter of `UserToolSuccessMessage.tsx`).
-///
-/// Only `ToolUse` and `ToolResult` have one. The user prompt and the answer are
-/// already written to stdout scrollback by the host, so reprinting those would
-/// double the conversation.
-fn tool_activity_text(entry: &TranscriptEntry) -> Option<String> {
-    if !matches!(
-        entry.kind,
-        TranscriptKind::ToolUse | TranscriptKind::ToolResult
-    ) {
-        return None;
-    }
-    // Tool output is arbitrary bytes: an escape sequence written straight to
-    // stdout would repaint the terminal. The transcript screen is safe because
-    // ratatui lays the text out as cells; scrollback is not, so strip ANSI and
-    // every other control character first, and keep the first line only.
-    let body = strip_ansi_sequences(&entry.display_text());
-    let line: String = body
-        .lines()
-        .next()
-        .unwrap_or("")
-        .chars()
-        .filter(|character| !character.is_control())
-        .collect();
-    let line = line.trim_end();
-    if line.is_empty() {
-        return None;
-    }
-    Some(format!("{}{line}", entry.kind.marker()))
-}
-
-/// [`tool_activity_text`] clipped to `width` display columns.
-///
-/// The clip is load-bearing: [`LiveBand::erase`] walks back over the number of
-/// rows it printed, and a row the terminal soft-wraps occupies two screen rows,
-/// which would desync that count over live scrollback.
-fn tool_activity_row(entry: &TranscriptEntry, width: u16) -> Option<String> {
-    if width == 0 {
-        return None;
-    }
-    Some(truncate_to_width(
-        &tool_activity_text(entry)?,
-        usize::from(width),
-    ))
 }
 
 /// `TOOL_SUMMARY_MAX_LENGTH` (`src/constants/toolLimits.ts:56`): "Maximum
@@ -12082,28 +11066,23 @@ pub const TOOL_SUMMARY_MAX_LENGTH: usize = 50;
 /// char-counted, so a CJK pattern in a summary truncates at the same column the
 /// legacy UI does. `maxWidth <= 1` is the ellipsis alone.
 ///
-/// Legacy iterates graphemes via `Intl.Segmenter`; this port has no
-/// grapheme crate in `Cargo.toml` (and cannot add one), so it walks `chars`.
-/// For the ASCII and CJK inputs a summary actually contains the two agree;
-/// a combining sequence or ZWJ emoji could keep one cell more than legacy
-/// would, which is a display nit inside a 50-column label.
 pub fn truncate_to_width(text: &str, max_width: usize) -> String {
-    use ratatui::text::Span;
+    use ratatui::{style::Style, text::Span};
+    if max_width == 0 {
+        return String::new();
+    }
     if Span::raw(text).width() <= max_width {
         return text.to_owned();
     }
-    if max_width <= 1 {
-        return "\u{2026}".to_owned();
-    }
     let mut kept = String::new();
     let mut width = 0usize;
-    for character in text.chars() {
-        let character_width = Span::raw(character.to_string()).width();
-        if width + character_width > max_width - 1 {
+    for grapheme in Span::raw(text).styled_graphemes(Style::default()) {
+        let glyph_width = Span::raw(grapheme.symbol).width();
+        if width + glyph_width >= max_width {
             break;
         }
-        kept.push(character);
-        width += character_width;
+        kept.push_str(grapheme.symbol);
+        width += glyph_width;
     }
     kept.push('\u{2026}');
     kept
@@ -12290,7 +11269,7 @@ pub const MAX_RENDERED_ERROR_LINES: usize = 10;
 
 /// Mark the tool-call row that this result belongs to as failed, so a call
 /// reported *before* its result (which is when the host has the input, and when
-/// legacy draws the `⏺`) still turns red once it fails.
+/// legacy draws the `●`) still turns red once it fails.
 ///
 /// This is `lookups.erroredToolUseIDs` from the ported side: legacy builds that
 /// set from the results and looks each call row up in it at render time
@@ -12302,7 +11281,7 @@ pub const MAX_RENDERED_ERROR_LINES: usize = 10;
 /// Returns whether a row changed. Both callers push the result immediately
 /// afterwards and bump their revision either way, so the flag exists for tests
 /// and for a caller that wants to skip a redraw.
-fn mark_tool_use_errored(entries: &mut Vec<TranscriptEntry>, id: &str) -> bool {
+fn mark_tool_use_errored(entries: &mut [TranscriptEntry], id: &str) -> bool {
     if entries
         .iter()
         .any(|entry| entry.error && entry.id.as_deref() == Some(id))
@@ -12366,54 +11345,74 @@ fn normalize_tool_error_text(raw: &str) -> String {
     let without_tags = without_sandbox_violations
         .replace("<error>", "")
         .replace("</error>", "");
-    let trimmed = without_tags.trim();
-    // `!verbose && trimmed.includes("InputValidationError: ")`.
-    let error = if trimmed.contains("InputValidationError: ") {
-        "Invalid tool parameters".to_owned()
+    let cleaned = safe_feedback_text(&without_tags);
+    let trimmed = cleaned.trim();
+    if let Some((_, detail)) = trimmed.split_once("InputValidationError: ") {
+        format!("Invalid tool parameters: {}", detail.trim())
+    } else if trimmed.is_empty() {
+        "Tool failed without an error message. Check its arguments and permissions.".into()
     } else if trimmed.starts_with("Error: ") || trimmed.starts_with("Cancelled: ") {
         trimmed.to_owned()
     } else {
         format!("Error: {trimmed}")
-    };
-    // `plusLines = countCharInString(error, '\n') + 1 - MAX_RENDERED_LINES`, and
-    // the visible text is `error.split('\n').slice(0, 10).join('\n')` with the
-    // `… +N lines (ctrl+o to see all)` note on its own row.
-    let lines: Vec<&str> = error.split('\n').collect();
-    if lines.len() <= MAX_RENDERED_ERROR_LINES {
-        return error;
     }
-    let hidden = lines.len() - MAX_RENDERED_ERROR_LINES;
-    let note = format!(
-        "\u{2026} +{hidden} {} (ctrl+o to see all)",
-        if hidden == 1 { "line" } else { "lines" }
-    );
-    format!("{}\n{note}", lines[..MAX_RENDERED_ERROR_LINES].join("\n"))
 }
 
-/// Head+tail cap on a displayed prompt — `UserPromptMessage.tsx:28-30,64-70`
-/// (`MAX_DISPLAY_CHARS` 10 000, head/tail 2 500, `… +N lines …` between them).
-/// Head *and* tail because `{ cat file; echo prompt; } | claude` puts the real
-/// question at the end.
+fn compact_tool_error(error: &str, expand_key: &str) -> String {
+    let mut lines = error.lines();
+    let shown: Vec<_> = lines.by_ref().take(MAX_RENDERED_ERROR_LINES).collect();
+    let hidden = lines.count();
+    if hidden == 0 {
+        return error.to_owned();
+    }
+    let unit = if hidden == 1 { "line" } else { "lines" };
+    format!("{}\n… +{hidden} {unit} ({expand_key} to see all)", shown.join("\n"))
+}
+
 const MAX_DISPLAY_CHARS: usize = 10_000;
 const TRUNCATE_HEAD_CHARS: usize = 2_500;
 const TRUNCATE_TAIL_CHARS: usize = 2_500;
 
-/// `UserPromptMessage`'s `displayText`. Character-counted like JS `slice`, and
-/// the hidden-line count is newlines after the head cut minus newlines in the
-/// tail (`countCharInString(text, '\n', HEAD) - countCharInString(tail, '\n')`).
-fn truncate_display(text: &str) -> String {
-    let characters: Vec<char> = text.chars().collect();
-    if characters.len() <= MAX_DISPLAY_CHARS {
-        return text.to_owned();
+/// The compact preview of display-normalized text, or `None` when no fold is needed.
+fn folded_prompt(text: &str) -> Option<String> {
+    if text.len() <= MAX_DISPLAY_CHARS {
+        return None;
     }
-    let head: String = characters[..TRUNCATE_HEAD_CHARS].iter().collect();
-    let tail: String = characters[characters.len() - TRUNCATE_TAIL_CHARS..]
-        .iter()
-        .collect();
-    let head_newlines = head.matches('\n').count();
-    let tail_newlines = tail.matches('\n').count();
-    let hidden_lines = head_newlines.saturating_sub(tail_newlines);
-    format!("{head}\n\u{2026} +{hidden_lines} lines \u{2026}\n{tail}")
+    let chars = text.chars().count();
+    if chars <= MAX_DISPLAY_CHARS {
+        return None;
+    }
+    let head_cut = text.char_indices().nth(TRUNCATE_HEAD_CHARS)?.0;
+    let tail_cut = text.char_indices().rev().nth(TRUNCATE_TAIL_CHARS - 1)?.0;
+    let head = &text[..prompt_cut_bounds(text, head_cut).0];
+    let tail = &text[prompt_cut_bounds(text, tail_cut).1..];
+    let hidden = chars - head.chars().count() - tail.chars().count();
+    let before = if head.is_empty() || head.ends_with('\n') { "" } else { "\n" };
+    let after = if tail.is_empty() || tail.starts_with('\n') { "" } else { "\n" };
+    Some(format!("{head}{before}… {hidden} characters hidden …{after}{tail}"))
+}
+
+fn prompt_cut_bounds(text: &str, cut: usize) -> (usize, usize) {
+    let (left, right) = text.split_at(cut);
+    if left.ends_with('\n') || right.starts_with('\n')
+        || (text.as_bytes()[cut - 1].is_ascii() && text.as_bytes()[cut].is_ascii())
+    {
+        return (cut, cut);
+    }
+    let line_start = left.rfind('\n').map_or(0, |i| i + 1);
+    let line_end = right.find('\n').map_or(text.len(), |i| cut + i);
+    let mut start = line_start;
+    for glyph in Span::raw(&text[line_start..line_end]).styled_graphemes(ratatui::style::Style::default()) {
+        let end = start + glyph.symbol.len();
+        if start == cut || end == cut {
+            return (cut, cut);
+        }
+        if end > cut {
+            return (start, end);
+        }
+        start = end;
+    }
+    (cut, cut)
 }
 
 /// Multi-click detection for mouse selection: how many left presses in a row
@@ -12462,6 +11461,9 @@ impl MouseClickTracker {
 /// Everything the prompt viewport renders from.
 pub struct InteractiveState {
     pub input: MultiLineInput,
+    pub(crate) multiline: multiline::DraftMode,
+    /// Last locally typed `on`/`off` suffix, never seeded by a paste, history or prefill.
+    bypass_arg_keys: &'static str,
     /// Live text/image payloads behind history and prompt paste references.
     pub pasted_contents: PastedContents,
     /// The OS clipboard seam behind `chat:imagePaste`
@@ -12502,6 +11504,7 @@ pub struct InteractiveState {
     /// neither nests: the renderer writes at the end of a render, readers take
     /// one shared borrow per click or paint.
     frame_links: std::cell::RefCell<Vec<ui::Hyperlink>>,
+    frame_copy: std::cell::RefCell<Option<copy_layout::CopyFrame>>,
     next_paste_id: u64,
     /// `hasAppliedTruncationToInput` (`useMaybeTruncateInput.ts:21-22`): latched
     /// after the input truncation below fires once, so the truncated result is
@@ -12515,6 +11518,10 @@ pub struct InteractiveState {
     /// that never reports its turns gets exactly the pre-existing behaviour
     /// (prompt history from `history`) instead of a half-populated view.
     pub transcript: Vec<TranscriptEntry>,
+    transcript_cache: ui::TranscriptCache,
+    transcript_find: transcript_find::FindState,
+    // Revision of local and sink-backed replacements, not just the producer's revision.
+    transcript_revision: u64,
     /// Last [`TranscriptSink`] revision folded into [`Self::transcript`]; lets
     /// [`InteractiveState::pull_transcript_from_sink`] detect "nothing new"
     /// without comparing the whole vector.
@@ -12540,6 +11547,8 @@ pub struct InteractiveState {
     pub exit: ExitState,
     pub progress: ToolProgressState,
     pub suggestions: Vec<Suggestion>,
+    dismissed_suggestion: Option<SuggestionQuery>,
+    pending_file_suggestions: bool,
     /// Declared `argumentHint`s for slash commands, keyed by canonical name.
     ///
     /// Filled by [`refresh_suggestions`] from each `DiscoveredCommand` the
@@ -12578,6 +11587,7 @@ pub struct InteractiveState {
     voice_user_intent: bool,
     pub busy: bool,
     pub size: (u16, u16),
+    overlay_scroll: Option<usize>,
     pub spinner: usize,
     /// `prompt` ↔ `transcript` screen, toggled by ctrl+o.
     pub screen: Screen,
@@ -12591,6 +11601,7 @@ pub struct InteractiveState {
     /// footer row for `<PromptInputHelpMenu>`, so the port swaps its status row
     /// for [`ui::help_menu_lines`] and the prompt/input rows above stay put.
     pub help_open: bool,
+    show_shortcut_hint: bool,
     /// Transcript scroll position in rows (`scroll:*` bindings).
     pub scroll_offset: usize,
     /// At-bottom auto-follow: whether the reading view is stuck to the newest
@@ -12687,8 +11698,7 @@ pub struct InteractiveState {
     ctrl_esc: DoublePress,
     /// The permission mode in force, mirrored for the footer indicator
     /// (`ModeIndicator`). Set from the host's answer to
-    /// [`InteractiveRequest::CycleMode`]; `/plan` updates it through the same
-    /// answer.
+    /// [`InteractiveRequest::CycleMode`], [`InteractiveRequest::SetBypass`] or `/plan`.
     pub permission_mode: permissions::PermissionMode,
     pub model_picker: Option<ModelPickerState>,
     /// The session id the viewport was opened for. Kept so the `/rewind`
@@ -12799,6 +11809,7 @@ pub struct InteractiveState {
     /// Whether that logo block is the full `LogoV2` welcome box (legacy's
     /// first-run / onboarding / release-notes mode) rather than CondensedLogo.
     pub show_full_logo: bool,
+    welcome_tips: Vec<String>,
     /// Model/login identity for the chrome footer and logo block.
     pub identity: Identity,
     /// The session's working directory, for the logo block's cwd row.
@@ -13064,10 +12075,12 @@ impl InteractiveState {
     /// `/vim` and `keybindings.json` surfaces actually drive the TUI.
     pub fn open(project: impl Into<String>, session_id: Option<String>, size: (u16, u16)) -> Self {
         let project: String = project.into();
-        let mut state = Self::with_history(
-            HistoryStore::open(project.clone(), session_id.clone()),
-            size,
-        );
+        let history = if session_id.is_some() {
+            HistoryStore::open(project.clone(), session_id.clone())
+        } else {
+            HistoryStore::in_memory(project.clone(), None)
+        };
+        let mut state = Self::with_history(history, size);
         // A real TUI session paints legacy's startup chrome; the hermetic
         // constructor does not, so fixtures keep the plain frame.
         state.chrome = true;
@@ -13075,15 +12088,13 @@ impl InteractiveState {
             .input
             .set_columns(input_body_columns_for(state.size.0, true));
         state.show_welcome = true;
-        state.identity = Identity::resolve();
-        // `KirakiraNotice.tsx:16-28`: when the notice paints, its exposure
-        // count advances in the global config, which is what eventually hides
-        // it after [`KIRAKIRA_MAX_SHOW_COUNT`] runs.
-        if state.identity.kirakira {
-            record_kirakira_shown();
-        }
+        state.show_shortcut_hint = crate::commands::config_value("showShortcutHint")
+            .and_then(|value| value.as_bool()).unwrap_or(true);
+        (state.identity, state.show_full_logo) = Identity::resolve_for_project(&project);
         state.project = project;
-        state.show_full_logo = full_logo_visible(&state.project);
+        if state.show_full_logo {
+            state.welcome_tips = logo_full::onboarding_tips(std::path::Path::new(&state.project));
+        }
         state.session_id = session_id;
         state.vim = vim::VimController::new(editor_mode_is_vim());
         let loaded = keybindings::load_keybindings_from_disk(
@@ -13166,21 +12177,29 @@ impl InteractiveState {
         input.set_columns(input_body_columns(size.0));
         Self {
             input,
+            multiline: multiline::DraftMode::default(),
+            bypass_arg_keys: "",
             pasted_contents: PastedContents::new(),
             clipboard: Box::new(image_paste::Win32Clipboard::new()),
             clipboard_pending: None,
             pending_hyperlink: None,
             frame_links: std::cell::RefCell::new(Vec::new()),
+            frame_copy: std::cell::RefCell::new(None),
             next_paste_id: 1,
             has_applied_truncation_to_input: false,
             history_draft: None,
             history,
             transcript: Vec::new(),
+            transcript_revision: 0,
+            transcript_cache: ui::TranscriptCache::default(),
+            transcript_find: transcript_find::FindState::default(),
             sink_revision: 0,
             navigator: HistoryNavigator::default(),
             exit: ExitState::default(),
             progress: ToolProgressState::default(),
             suggestions: Vec::new(),
+            dismissed_suggestion: None,
+            pending_file_suggestions: false,
             command_argument_hints: std::collections::HashMap::new(),
             selected_suggestion: None,
             search: None,
@@ -13200,7 +12219,9 @@ impl InteractiveState {
             screen: Screen::Prompt,
             show_all_in_transcript: false,
             help_open: false,
+            show_shortcut_hint: true,
             scroll_offset: 0,
+            overlay_scroll: None,
             follow: selection::TranscriptFollow::new(),
             drag_scroll: selection::DragAutoScroll::new(),
             drag_scroll_at: None,
@@ -13270,6 +12291,7 @@ impl InteractiveState {
             chrome: false,
             show_welcome: false,
             show_full_logo: false,
+            welcome_tips: Vec::new(),
             identity: Identity::default(),
             project: String::new(),
         }
@@ -13283,41 +12305,105 @@ impl InteractiveState {
         self.clipboard = Box::new(clipboard);
     }
 
-    /// `getSelectedText` (`src/ink/selection.ts:773-790`) over this port's plain
-    /// frame rows.
-    ///
-    /// Legacy reads an Ink cell buffer and stitches soft-wrapped rows back into
-    /// logical lines through a softWrap bitmap; the frame here is already plain
-    /// text (`ui::plain_rows`), so a wrapped row stays a row and each row's
-    /// trailing blanks are trimmed — legacy's `extractRowText` trims exactly the
-    /// rows that do not continue onto the next (`:743`). Rows captured while
-    /// drag-to-scroll moved content out of the viewport are joined back in from
-    /// the selection state, above and below the on-screen rows.
-    ///
-    /// `None` when there is no selection or it contains only whitespace, which
-    /// is the condition legacy's copy-on-select uses to skip an empty copy.
+    /// Windows console input cannot emit bracketed-paste events. Read native
+    /// text only when the user explicitly asks to paste into one of the supported
+    /// modal text fields; SSH sessions intentionally avoid the local clipboard.
+    fn native_overlay_text_paste(
+        &mut self,
+        key: &KeyEvent,
+        remote: bool,
+        now: Instant,
+    ) -> Option<InputEvent> {
+        if !cfg!(windows)
+            || key.kind != crossterm::event::KeyEventKind::Press
+            || !matches!(key.code, KeyCode::Char('v' | 'V'))
+            || key.modifiers != KeyModifiers::CONTROL
+        {
+            return None;
+        }
+
+        // Match apply_inner's keyboard precedence: never read on behalf of
+        // a text editor hidden behind a higher-priority dialog or a picker.
+        let focused = if self.add_dir.is_some() {
+            true
+        } else if self.memory_dialog.is_some()
+            || self.skills_dialog.is_some()
+            || self.doctor_dialog.is_some()
+            || self.export_dialog.is_some()
+            || self.permissions_dialog.is_some()
+            || self.hooks_dialog.is_some()
+            || self.mcp_dialog.is_some()
+            || self.plugin_manager.is_some()
+            || self.feedback_dialog.is_some()
+            || self.stats_dialog.is_some()
+            || self.diff_dialog.is_some()
+            || (self.model_tier.is_some() && self.model_picker.is_none())
+        {
+            false
+        } else if let Some(manager) = &self.provider_manager {
+            manager.text_input_active()
+        } else if self.help_dialog.is_some()
+            || self.settings_dialog.is_some()
+            || self.session_picker.is_some()
+            || self.rewind_picker.is_some()
+            || self.config_editor.is_some()
+            || self.theme_editor.is_some()
+            || self.permissions_editor.is_some()
+            || self.hooks_menu.is_some()
+            || self.agents_menu.is_some()
+            || self.mcp_menu.is_some()
+            || self.tasks_picker.is_some()
+            || self.setup_dialog.is_some()
+            || self.ide_picker.is_some()
+            || self.teleport_picker.is_some()
+            || self.model_picker.is_some()
+        {
+            false
+        } else {
+            (self.global_search.is_some() || self.search.is_some() || self.transcript_find.editing().is_some())
+                && !self.chord_pending_within(now)
+        };
+        if !focused {
+            return None;
+        }
+        // The editor owns Ctrl+V even if the clipboard cannot provide text.
+        // In particular, don't fall through to a prompt/user shortcut.
+        let text = if remote {
+            None
+        } else {
+            self.clipboard.read_text()
+        };
+        Some(
+            text.filter(|text| !text.is_empty())
+                .map_or(InputEvent::Unhandled, InputEvent::Paste),
+        )
+    }
+
+    /// Copy the logical text of the selected transcript cells. Other screens
+    /// and callers supplying their own plain rows use visual line boundaries.
     pub fn selected_text(&self, rows: &[String]) -> Option<String> {
+        if self.screen == Screen::Transcript
+            && let Some(frame) = self.frame_copy.borrow().as_ref()
+            && frame.matches(rows)
+        {
+            return selection::selected_text_with_layout(&self.selection, &frame.rows, &frame.layouts);
+        }
         let (start, end) = selection::selection_bounds(&self.selection)?;
         let mut lines: Vec<String> = self.selection.scrolled_off_above.clone();
         for row in start.row.max(0)..=end.row.max(0) {
             let Some(line) = rows.get(row as usize) else {
                 continue;
             };
-            let characters: Vec<char> = line.chars().collect();
             let lo = if row == start.row {
                 start.col.max(0) as usize
             } else {
                 0
             };
-            let hi = if row == end.row {
-                end.col.min(characters.len() as i32 - 1)
-            } else {
-                characters.len() as i32 - 1
-            };
+            let hi = if row == end.row { end.col } else { i32::MAX };
             // `extractRowText` skips `noSelect` cells
             // (`src/ink/selection.ts:722-731`). The transcript paints its
             // message markers inside `NoSelect` boxes — `AssistantTextMessage
-            // .tsx:232` for `⏺`, `MessageResponse.tsx:22` for `⎿` — so copying
+            // .tsx:232` for `●`, `MessageResponse.tsx:22` for `⎿` — so copying
             // a row yields its body, not the gutter glyphs. This frame has no
             // cell bitmap, so the exact marker prefix is the equivalent skip.
             let skip = if self.screen == Screen::Transcript {
@@ -13325,15 +12411,10 @@ impl InteractiveState {
             } else {
                 0
             };
-            let text: String = if lo as i32 > hi || lo >= characters.len() {
+            let text = if hi < 0 {
                 String::new()
             } else {
-                characters[lo..=hi as usize]
-                    .iter()
-                    .enumerate()
-                    .filter(|(offset, _)| lo + *offset >= skip)
-                    .map(|(_, character)| *character)
-                    .collect()
+                selection::text_in_columns(line, lo.max(skip), hi as usize)
             };
             lines.push(text.trim_end().to_owned());
         }
@@ -13385,6 +12466,7 @@ impl InteractiveState {
     /// the CURRENT `frontFrame.screen`, so a dialog frame answers no link.
     pub(crate) fn clear_frame_links(&self) {
         self.frame_links.borrow_mut().clear();
+        self.frame_copy.replace(None);
     }
 
     /// The OSC 8 regions of the last rendered frame. The paint wraps these
@@ -13454,10 +12536,20 @@ impl InteractiveState {
     /// buffer, no screen switch); the port has two frames, so it drops the
     /// highlight. Disclosed delta, not a parity claim.
     pub fn set_screen(&mut self, screen: Screen) {
+        self.transcript_find = Default::default();
+        self.clear_transcript_interactions();
         self.screen = screen;
         self.show_all_in_transcript = false;
         self.scroll_offset = 0;
+    }
+
+    fn clear_transcript_interactions(&mut self) {
+        self.clear_frame_links();
         selection::clear_selection(&mut self.selection);
+        self.mouse_clicks.reset();
+        self.stop_drag_scroll();
+        self.drag_scroll_last = None;
+        self.pending_hyperlink = None;
     }
 
     /// Report one conversation entry to the transcript screen *of this state*.
@@ -13487,6 +12579,7 @@ impl InteractiveState {
                 mark_tool_use_errored(&mut self.transcript, id);
             }
         }
+        self.transcript_revision = self.transcript_revision.wrapping_add(1);
         self.transcript.push(entry);
         let overflow = self.transcript.len().saturating_sub(MAX_TRANSCRIPT_ENTRIES);
         if overflow > 0 {
@@ -13505,11 +12598,13 @@ impl InteractiveState {
     /// [`Self::pull_transcript_from_sink`] does not immediately clobber what
     /// was just set — that is the point of calling this instead of pushing.
     pub fn set_transcript(&mut self, entries: Vec<TranscriptEntry>) {
+        self.transcript_find = Default::default();
         let mut entries = entries;
         entries.truncate(MAX_TRANSCRIPT_ENTRIES);
         for entry in &entries {
             note_agent_entry(entry);
         }
+        self.transcript_revision = self.transcript_revision.wrapping_add(1);
         self.transcript = entries;
         self.sink_revision = sink_revision();
         // A wholesale reload is a fresh view, so it re-arms the at-bottom stick
@@ -13555,6 +12650,7 @@ impl InteractiveState {
     /// is `jumpBy` → `scrollTo` (`ScrollKeybindingHandler.tsx:834-848`), so the
     /// caller clears the step (`apply`, `InputEvent::PageUp`).
     pub fn scroll_up(&mut self, rows: usize) {
+        self.transcript_find.manual_scroll();
         self.follow.unpin();
         let before = self.scroll_offset;
         self.scroll_offset = before.saturating_sub(rows);
@@ -13584,6 +12680,7 @@ impl InteractiveState {
     /// `scroll:pageDown` shares the movement but not the queue, for the same
     /// reason as `scroll:pageUp` ([`Self::scroll_up`]).
     pub fn scroll_down(&mut self, rows: usize) {
+        self.transcript_find.manual_scroll();
         self.follow.unpin();
         let before = self.scroll_offset;
         self.scroll_offset = before.saturating_add(rows);
@@ -13724,7 +12821,7 @@ impl InteractiveState {
             return selection::DragTick::Idle(selection::DragStop::NotRunning);
         };
         let visible = transcript_body_rows(self.size.1);
-        let all_rows = ui::transcript_rows(self, self.size.0);
+        let all_rows = ui::transcript_rows_tagged(self, self.size.0, self.show_all_in_transcript);
         let total = all_rows.len();
         // `getScrollTop()` is what the renderer drained, i.e. clamped; the
         // stored offset is allowed to run past the end (see
@@ -13738,7 +12835,7 @@ impl InteractiveState {
         ));
         if let selection::DragTick::Scroll { dir, rows, d_row } = verdict {
             let frame = Self::frame_rows_at(&all_rows, scroll_top, viewport);
-            selection::scroll_selection(&mut self.selection, &frame, d_row, viewport);
+            selection::scroll_selection_with_layout(&mut self.selection, &frame.rows, &frame.layouts, d_row, viewport);
             match dir {
                 selection::DragDirection::Up => {
                     self.scroll_offset = scroll_top.saturating_sub(rows);
@@ -13819,8 +12916,20 @@ impl InteractiveState {
         if !selection::has_selection(&self.selection) {
             return selection::ScrollShift::Nothing;
         }
+        let all_rows = ui::transcript_rows_tagged(self, self.size.0, self.show_all_in_transcript);
+        self.shift_selection_with_rows(before, &all_rows, viewport)
+    }
+
+    fn shift_selection_with_rows(
+        &mut self,
+        before: usize,
+        all_rows: &[ui::TranscriptRow],
+        viewport: selection::Viewport,
+    ) -> selection::ScrollShift {
+        if !selection::has_selection(&self.selection) {
+            return selection::ScrollShift::Nothing;
+        }
         let visible = transcript_body_rows(self.size.1);
-        let all_rows = ui::transcript_rows(self, self.size.0);
         let total = all_rows.len();
         let max = total.saturating_sub(visible);
         let old = before.min(max);
@@ -13835,11 +12944,7 @@ impl InteractiveState {
         // `scrolled_off_above`/`scrolled_off_below` were written by nobody and
         // a selection that scrolled partly off screen lost its off-screen text.
         //
-        // The rows must be the PRE-scroll frame the user is looking at. This
-        // path already materialises the whole transcript on the line above, so
-        // slicing the viewport window out of it costs nothing extra and keeps
-        // `apply`'s signature unchanged (option (b) in `L6-tty-patches.md`;
-        // option (a) would have threaded `rows` through every `apply` caller).
+        // Read the outgoing rows from the old offset before moving the selection.
         // The window is the same slice `render_transcript` draws
         // (`tty.rs:12860-12866`), read at the OLD offset, which is what makes it
         // the outgoing rows.
@@ -13848,10 +12953,11 @@ impl InteractiveState {
         // `capture_scrolled_rows` indexes it with the viewport's frame rows —
         // with chrome those start at row 1 (the header), so a body-only slice
         // would capture one row too low and read past its end on the way down.
-        let rows = Self::frame_rows_at(&all_rows, old, viewport);
-        selection::scroll_selection_on_key_scroll(
+        let rows = Self::frame_rows_at(all_rows, old, viewport);
+        selection::scroll_selection_on_key_scroll_with_layout(
             &mut self.selection,
-            &rows,
+            &rows.rows,
+            &rows.layouts,
             old as i32 - new as i32,
             viewport,
         )
@@ -13875,22 +12981,20 @@ impl InteractiveState {
     /// recovers from a painted buffer, so capture records what the user sees
     /// without needing a render.
     fn frame_rows_at(
-        all_rows: &[ratatui::text::Line<'static>],
+        all_rows: &[ui::TranscriptRow],
         offset: usize,
         viewport: selection::Viewport,
-    ) -> Vec<String> {
-        let rows_in_frame = (viewport.bottom + 1).max(0) as usize;
-        let mut frame: Vec<String> = vec![String::new(); rows_in_frame];
+    ) -> copy_layout::CopyFrame {
+        let mut frame = copy_layout::CopyFrame::default();
+        for _ in 0..viewport.top {
+            frame.push(String::new(), Default::default());
+        }
         let visible = (viewport.bottom - viewport.top + 1).max(0) as usize;
-        for (index, line) in all_rows.iter().skip(offset).take(visible).enumerate() {
-            let row = viewport.top as usize + index;
-            if let Some(slot) = frame.get_mut(row) {
-                *slot = line
-                    .spans
-                    .iter()
-                    .map(|span| span.content.as_ref())
-                    .collect::<String>();
-            }
+        for row in all_rows.iter().skip(offset).take(visible) {
+            frame.push(row.text_at_width(viewport.width.max(0) as usize), row.copy);
+        }
+        while frame.rows.len() < (viewport.bottom + 1).max(0) as usize {
+            frame.push(String::new(), Default::default());
         }
         frame
     }
@@ -13919,15 +13023,26 @@ impl InteractiveState {
     ///   the PRE-scroll window as frame rows — the port of `ink.tsx:462-513`, and
     ///   the reason a highlight stays anchored to its text while content streams.
     ///
-    /// Zero delta is the common case (an idle frame) and costs one transcript
-    /// materialisation, which the renderer pays again moments later; that is the
-    /// price of the state machine seeing true geometry rather than a guess.
+    /// Follow and paint share the same wrapped rows, including on idle frames.
     ///
     /// Off the transcript screen there is no scrollbox (legacy's alt-screen gate,
     /// `ink.tsx:536`), so the machine is not observed at all: entering the
     /// transcript primes it against that frame's geometry. The pending step dies
     /// with the scrollbox there, as it does in legacy when the node unmounts.
+    #[cfg(test)]
     fn apply_follow_scroll(&mut self) -> selection::FollowScroll {
+        let revision = group_revision();
+        let rows = self
+            .selection_viewport()
+            .map(|_| ui::transcript_rows_tagged(self, self.size.0, self.show_all_in_transcript));
+        self.apply_follow_scroll_with_rows(rows.as_deref(), revision)
+    }
+
+    fn apply_follow_scroll_with_rows(
+        &mut self,
+        rows: Option<&[ui::TranscriptRow]>,
+        group_revision: u64,
+    ) -> selection::FollowScroll {
         let Some(viewport) = self.selection_viewport() else {
             self.follow.clear_pending();
             return selection::FollowScroll {
@@ -13936,26 +13051,30 @@ impl InteractiveState {
             };
         };
         let visible = transcript_body_rows(self.size.1);
-        let all_rows = ui::transcript_rows(self, self.size.0);
-        let total = all_rows.len();
+        let rows = rows.expect("transcript viewport rows prepared for this frame");
+        self.find_in_frame(rows, group_revision);
+        let total = rows.len();
         // `isXtermJsHost()` at frame time (`render-node-to-output.ts:825`): the
         // XTVERSION half of the probe may resolve after startup, so this must
         // not be latched at construction. An xterm.js host drains at legacy's
         // adaptive cadence instead of the proportional one.
         self.follow.set_xterm_js_host(is_xterm_js());
         let before = self.follow.offset_before_pending(self.scroll_offset);
-        let follow = self.follow.observe(selection::FollowFrame::new(
-            total,
-            visible,
-            self.scroll_offset,
-        ));
+        let frame = selection::FollowFrame::new(total, visible, self.scroll_offset);
+        let follow = if self.transcript_find.holds_position() {
+            self.follow.observe_position(frame, false)
+        } else {
+            self.follow.observe(frame)
+        };
         // Capture before the offset moves: the rows about to leave the top are
         // the ones this frame is showing, and `scroll_selection` derives the
         // capture range from the same delta it shifts by (`ink.tsx:476-483`).
-        if let Some(d_row) = follow.selection_delta() {
+        if let Some(d_row) = follow.selection_delta()
+            && selection::has_selection(&self.selection)
+        {
             let start = before.min(total.saturating_sub(visible));
-            let rows = Self::frame_rows_at(&all_rows, start, viewport);
-            selection::scroll_selection(&mut self.selection, &rows, d_row, viewport);
+            let frame = Self::frame_rows_at(rows, start, viewport);
+            selection::scroll_selection_with_layout(&mut self.selection, &frame.rows, &frame.layouts, d_row, viewport);
         }
         self.scroll_offset = follow.offset;
         follow
@@ -14022,6 +13141,7 @@ impl InteractiveState {
     /// (`ScrollBox.tsx:125`, `:156`): the jump decides where the viewport goes,
     /// so the drag it interrupts must not guard the next frame.
     pub fn scroll_transcript_to_end(&mut self) {
+        self.transcript_find.release_follow();
         self.follow.pin();
         self.follow.clear_pending();
         let width = self.size.0;
@@ -14035,6 +13155,7 @@ impl InteractiveState {
     /// imperative form that breaks the stick (`render-node-to-output.ts:773-774`)
     /// and that clears the pending delta (`ScrollBox.tsx:125`).
     pub fn scroll_to_start(&mut self) {
+        self.transcript_find.manual_scroll();
         self.follow.unpin();
         self.follow.clear_pending();
         self.scroll_offset = 0;
@@ -14049,7 +13170,20 @@ impl InteractiveState {
     }
 
     pub fn resize(&mut self, width: u16, height: u16) {
+        let (width, height) = (width.max(1), height.max(1));
+        if self.size != (width, height) {
+            self.overlay_scroll = None;
+            if self.screen == Screen::Transcript {
+                self.clear_transcript_interactions();
+                self.frame_copy.get_mut().take();
+                if !transcript_find::has_bar((width, height)) {
+                    self.transcript_find = Default::default();
+                }
+            }
+        }
         self.size = (width, height);
+        self.input
+            .set_columns(input_body_columns_for(width, self.chrome));
     }
 
     /// Replace the live suggestion list, clearing the Tab selection when the
@@ -14130,7 +13264,7 @@ impl InteractiveState {
     /// (trim + paste expansion). The state effects below are this port's
     /// `onInputChange('')` / `setPastedContents({})` / `resetHistory()`; they
     /// stay here so the contract remains a pure decision.
-    fn submit(&mut self) -> InteractiveOutcome {
+    fn submit(&mut self, from_completion: bool) -> InteractiveOutcome {
         let text = self.input.text();
         let submission = match submit::handle_prompt_submit(submit::PromptSubmit {
             input: &text,
@@ -14185,10 +13319,23 @@ impl InteractiveState {
         // cleared, and no query starts. Reporting `Queued` keeps that contract
         // visible to the host; returning `Submit` would start a nested turn
         // inside the one already running.
+        let typed_arg = std::mem::take(&mut self.bypass_arg_keys);
         if submission.handler == submit::SubmitHandler::Queue {
             self.queue
                 .enqueue_user_prompt_with_pasted_contents(&submission.text, images);
             return InteractiveOutcome::Queued(submission.text);
+        }
+        if !text.contains(['\r', '\n'])
+            && submission.pre_expansion == submission.text
+            && submission.slash.as_ref().is_some_and(|slash| {
+                slash.name == "bypass" && match slash.args.as_str() {
+                    arg @ ("on" | "off") => !from_completion && arg == typed_arg,
+                    _ => true,
+                }
+            })
+            && !crate::commands::slash_disable_slash_commands()
+        {
+            return InteractiveOutcome::LocalBypass(submission.text);
         }
         InteractiveOutcome::Submit(submission.text)
     }
@@ -14230,9 +13377,7 @@ impl InteractiveState {
             // it with the same five-column `⎿` gutter, so carry that gutter on
             // a system row (system rows stay visible in the compact view).
             self.status = None;
-            self.push_transcript(TranscriptEntry::system(format!(
-                "  \u{23bf}  {notice}"
-            )));
+            self.push_transcript(TranscriptEntry::system(format!("  \u{23bf}  {notice}")));
         }
     }
 
@@ -14407,7 +13552,10 @@ impl InteractiveState {
             Screen::Prompt => ["Global", "Chat"],
             Screen::Transcript => ["Global", "Transcript"],
         };
-        let stroke = keybindings::keystroke_from_event(key)?;
+        let mut stroke = keybindings::keystroke_from_event(key)?;
+        if self.screen == Screen::Transcript && key.code == KeyCode::Char('N') && key.modifiers.is_empty() {
+            stroke.shift = true;
+        }
         match keybindings::resolve_key(&stroke, &contexts, &self.user_bindings) {
             keybindings::ResolveResult::Match(action) => prompt_event_for_action(&action),
             keybindings::ResolveResult::Unbound => Some(InputEvent::Unhandled),
@@ -14417,6 +13565,12 @@ impl InteractiveState {
 
     /// An overlay owns all keyboard input before prompt/chord/vim handlers.
     pub fn map_key(&self, key: &KeyEvent) -> InputEvent {
+        if self.model_picker.is_some()
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+            && key.modifiers == KeyModifiers::SHIFT
+        {
+            return map_key(key);
+        }
         if self.session_picker.is_some() {
             return map_overlay_key(key, false);
         }
@@ -14429,13 +13583,36 @@ impl InteractiveState {
         if self.ide_picker.is_some() {
             return map_overlay_key(key, false);
         }
+        if self.stats_dialog.is_some()
+            && matches!(key.code, KeyCode::Char('s' | 'S'))
+            && key.modifiers == KeyModifiers::CONTROL
+        {
+            return if key.kind == crossterm::event::KeyEventKind::Press {
+                InputEvent::Overlay(OverlayKey::CopyStats)
+            } else {
+                InputEvent::Unhandled
+            };
+        }
         if let Some(dialog) = &self.settings_dialog {
             return map_settings_dialog_key(key, dialog, &self.bindings);
         }
         if self.theme_editor.is_some() {
             return map_theme_editor_key(key, &self.bindings);
         }
+        if self.global_search.is_some() {
+            if key.code == KeyCode::BackTab {
+                return InputEvent::BackTab;
+            }
+            if self.screen == Screen::Transcript {
+                return map_key(key);
+            }
+        }
         if self.model_picker.is_none() {
+            if self.transcript_find.editing().is_some() {
+                if let Some(event) = transcript_find::edit_key(key) {
+                    return event;
+                }
+            }
             // Push-to-talk first: it is the one chord this build resolves from
             // the whole table (defaults included), and `None` for every key the
             // table does not route there keeps the path below untouched.
@@ -14443,9 +13620,18 @@ impl InteractiveState {
                 return event;
             }
             if let Some(event) = self.resolve_user_binding(key) {
-                return event;
+                return if event == InputEvent::ToggleMultiline {
+                    self.multiline.map_key(key, event)
+                } else {
+                    event
+                };
             }
-            return map_key_for_screen(key, self.screen);
+            let event = map_key_for_screen(key, self.screen);
+            return if self.screen == Screen::Prompt {
+                self.multiline.map_key(key, event)
+            } else {
+                event
+            };
         }
         if let Some(stroke) = keybindings::keystroke_from_event(key) {
             match keybindings::resolve_key(&stroke, &["ModelPicker", "Select"], &self.bindings) {
@@ -14816,6 +14002,7 @@ impl InteractiveState {
             return InteractiveOutcome::Redraw;
         };
         match key {
+            OverlayKey::CopyStats => self.clipboard_pending = Some(dialog.request_copy()),
             OverlayKey::Tab | OverlayKey::Right | OverlayKey::Char('l') => {
                 dialog.next_tab();
             }
@@ -14824,6 +14011,7 @@ impl InteractiveState {
                 dialog.next_tab();
             }
             OverlayKey::Char('r') => dialog.cycle_range(),
+            OverlayKey::Char('s') => dialog.toggle_source(),
             OverlayKey::Up if dialog.tab() == stats_panel::StatsTab::Models => {
                 dialog.scroll_models(-2);
             }
@@ -14861,6 +14049,16 @@ impl InteractiveState {
     }
 
     fn apply_add_dir(&mut self, event: InputEvent) -> InteractiveOutcome {
+        if let InputEvent::Paste(text) = event {
+            let Some(text) = single_line_field_paste(&text) else {
+                return InteractiveOutcome::Ignore;
+            };
+            let Some(dialog) = self.add_dir.as_mut() else {
+                return InteractiveOutcome::Ignore;
+            };
+            dialog.insert_text(&text);
+            return InteractiveOutcome::Redraw;
+        }
         let Some(key) = Self::editor_key(event) else {
             return InteractiveOutcome::Ignore;
         };
@@ -14880,14 +14078,23 @@ impl InteractiveState {
     }
 
     fn apply_provider_manager(&mut self, event: InputEvent) -> InteractiveOutcome {
-        let Some(key) = Self::editor_key(event) else {
+        let Some(manager) = self.provider_manager.as_mut() else {
             return InteractiveOutcome::Ignore;
         };
-        let outcome = self
-            .provider_manager
-            .as_mut()
-            .map(|manager| manager.apply(key))
-            .unwrap_or(provider_manager::ProviderManagerOutcome::Ignore);
+        let outcome = match event {
+            InputEvent::Paste(text) => {
+                let Some(text) = single_line_field_paste(&text) else {
+                    return InteractiveOutcome::Ignore;
+                };
+                manager.insert_text(&text)
+            }
+            event => {
+                let Some(key) = Self::editor_key(event) else {
+                    return InteractiveOutcome::Ignore;
+                };
+                manager.apply(key)
+            }
+        };
         match outcome {
             provider_manager::ProviderManagerOutcome::Ignore => InteractiveOutcome::Ignore,
             provider_manager::ProviderManagerOutcome::Redraw => InteractiveOutcome::Redraw,
@@ -15001,7 +14208,8 @@ impl InteractiveState {
                 match crate::commands::set_config_editor_value(key, &value) {
                     Ok(value) => {
                         if key == "theme" {
-                            self.theme = crate::tty::theme::Theme::from_name(&value);
+                            self.theme = self.theme.with_setting(&value);
+                            crate::tty::theme::set_current(&self.theme);
                             self.status = Some(format!("Theme set to {value}"));
                         } else {
                             self.status = Some(format!("Saved {key}={value}"));
@@ -15101,16 +14309,17 @@ impl InteractiveState {
                 match crate::commands::set_config_editor_value(key, &value) {
                     Ok(value) => {
                         if key == "theme" {
-                            self.theme = crate::tty::theme::Theme::from_name(&value);
+                            self.theme = self.theme.with_setting(&value);
+                            crate::tty::theme::set_current(&self.theme);
+                        } else if key == "showShortcutHint" {
+                            self.show_shortcut_hint = value == "true";
                         }
-                        if key == "model" {
-                            self.identity.model = if value == "default" {
-                                self.identity.model.clone()
-                            } else {
-                                value.clone()
-                            };
-                        }
-                        self.status = Some(format!("Saved {key}={value}"));
+                        self.status = Some(if key == "model" {
+                            format!("Saved default model: {value} · current session: {}", self.identity.model)
+                        } else {
+                            format!("Saved {key}={value}")
+                        });
+                        if key == "alwaysThinkingEnabled" { return InteractiveOutcome::ReloadThinking; }
                     }
                     // Rows with no persisted home keep the in-memory change
                     // the pane already shows; only a real write failure is a
@@ -15145,7 +14354,7 @@ impl InteractiveState {
             _ => None,
         };
         let result = self.apply_editor_outcome(outcome);
-        if let Some(message) = theme_message {
+        if let Some(message) = theme_message.filter(|message| self.status.as_ref() == Some(message)) {
             self.status = None;
             self.finish_submit();
             InteractiveOutcome::SystemMessage(message)
@@ -15277,9 +14486,7 @@ impl InteractiveState {
             SkillsDialogOutcome::Close => {
                 self.skills_dialog = None;
                 self.finish_submit();
-                InteractiveOutcome::SystemMessage(
-                    skills_dialog::DISMISS_MESSAGE.to_owned(),
-                )
+                InteractiveOutcome::SystemMessage(skills_dialog::DISMISS_MESSAGE.to_owned())
             }
         }
     }
@@ -15299,9 +14506,7 @@ impl InteractiveState {
             DoctorDialogOutcome::Close => {
                 self.doctor_dialog = None;
                 self.finish_submit();
-                InteractiveOutcome::SystemMessage(
-                    doctor_dialog::DISMISS_MESSAGE.to_owned(),
-                )
+                InteractiveOutcome::SystemMessage(doctor_dialog::DISMISS_MESSAGE.to_owned())
             }
         }
     }
@@ -15322,9 +14527,7 @@ impl InteractiveState {
                 self.export_dialog = None;
                 self.finish_submit();
                 self.clipboard_pending = Some(content);
-                InteractiveOutcome::SystemMessage(
-                    "Conversation copied to clipboard".to_owned(),
-                )
+                InteractiveOutcome::SystemMessage("Conversation copied to clipboard".to_owned())
             }
             ExportDialogOutcome::SaveFile(filename) => {
                 self.export_dialog = None;
@@ -15484,10 +14687,7 @@ impl InteractiveState {
                 if let Some(dialog) = self.permissions_dialog.as_mut() {
                     dialog.remove_workspace_directory(&path);
                 }
-                self.permissions_notice(format!(
-                    "Removed workspace directory: {}",
-                    path.display()
-                ));
+                self.permissions_notice(format!("Removed workspace directory: {}", path.display()));
                 InteractiveOutcome::Redraw
             }
             PermissionsDialogOutcome::ToggleDenial {
@@ -15500,9 +14700,7 @@ impl InteractiveState {
                 });
                 InteractiveOutcome::Redraw
             }
-            PermissionsDialogOutcome::RetryDenial {
-                retry, display, ..
-            } => {
+            PermissionsDialogOutcome::RetryDenial { retry, display, .. } => {
                 self.status = Some(if retry {
                     format!("Marked for retry: {display}")
                 } else {
@@ -15580,7 +14778,8 @@ impl InteractiveState {
                         self.status = Some(plan.summary);
                     }
                     Err(error) => {
-                        self.status = Some(format!("Failed to update MCP server {name}: {error:#}"));
+                        self.status =
+                            Some(format!("Failed to update MCP server {name}: {error:#}"));
                     }
                 }
                 InteractiveOutcome::Redraw
@@ -15756,29 +14955,33 @@ impl InteractiveState {
         let Some(mut dialog) = self.global_search.take() else {
             return InteractiveOutcome::Ignore;
         };
-        let key = match event {
-            InputEvent::Char(character) => global_search::SearchKey::Char(character),
-            InputEvent::Backspace => global_search::SearchKey::Backspace,
-            InputEvent::Delete => global_search::SearchKey::Delete,
-            InputEvent::Left => global_search::SearchKey::Left,
-            InputEvent::Right => global_search::SearchKey::Right,
-            InputEvent::Home => global_search::SearchKey::Home,
-            InputEvent::End => global_search::SearchKey::End,
-            InputEvent::Up => global_search::SearchKey::Up,
-            InputEvent::Down => global_search::SearchKey::Down,
-            InputEvent::Submit => global_search::SearchKey::Enter,
-            InputEvent::Tab => global_search::SearchKey::Tab,
-            InputEvent::BackTab => global_search::SearchKey::BackTab,
-            InputEvent::Cancel | InputEvent::Interrupt | InputEvent::Eof => {
-                global_search::SearchKey::Escape
-            }
-            _ => {
-                self.global_search = Some(dialog);
-                return InteractiveOutcome::Ignore;
-            }
+        let outcome = if let InputEvent::Paste(text) = event {
+            dialog.insert_text(&search_query_paste(&text))
+        } else {
+            let key = match event {
+                InputEvent::Char(character) => global_search::SearchKey::Char(character),
+                InputEvent::Backspace => global_search::SearchKey::Backspace,
+                InputEvent::Delete => global_search::SearchKey::Delete,
+                InputEvent::Left => global_search::SearchKey::Left,
+                InputEvent::Right => global_search::SearchKey::Right,
+                InputEvent::Home => global_search::SearchKey::Home,
+                InputEvent::End => global_search::SearchKey::End,
+                InputEvent::Up => global_search::SearchKey::Up,
+                InputEvent::Down => global_search::SearchKey::Down,
+                InputEvent::Submit => global_search::SearchKey::Enter,
+                InputEvent::Tab => global_search::SearchKey::Tab,
+                InputEvent::BackTab => global_search::SearchKey::BackTab,
+                InputEvent::Cancel | InputEvent::Interrupt | InputEvent::Eof => {
+                    global_search::SearchKey::Escape
+                }
+                _ => {
+                    self.global_search = Some(dialog);
+                    return InteractiveOutcome::Ignore;
+                }
+            };
+            dialog.handle_key(key)
         };
         let root = std::env::current_dir().unwrap_or_default();
-        let outcome = dialog.handle_key(key);
         match outcome {
             global_search::SearchOutcome::QueryChanged(_) => dialog.run_search(&root),
             global_search::SearchOutcome::Redraw => dialog.sync_preview(&root),
@@ -15790,6 +14993,9 @@ impl InteractiveState {
                 return InteractiveOutcome::Redraw;
             }
             global_search::SearchOutcome::Insert(text) => {
+                if self.screen == Screen::Transcript {
+                    self.set_screen(Screen::Prompt);
+                }
                 let cursor_char = self.input.text().chars().next_back();
                 let payload = global_search::insert_with_spacing(&text, cursor_char);
                 self.input.insert_str(&payload);
@@ -15819,7 +15025,7 @@ impl InteractiveState {
                     }
                 }
                 self.search = None;
-                return self.submit();
+                return self.submit(false);
             }
             InputEvent::Cancel | InputEvent::Tab => {
                 // `handleAccept`: the preview is already in the buffer (each
@@ -15840,10 +15046,17 @@ impl InteractiveState {
             _ => {}
         }
 
-        let query_changed = matches!(&event, InputEvent::Char(_) | InputEvent::Backspace);
+        let query_changed = matches!(
+            &event,
+            InputEvent::Char(_) | InputEvent::Backspace | InputEvent::Paste(_)
+        );
         let outcome = match event {
             InputEvent::Char(character) => {
                 search.query.push(character);
+                InteractiveOutcome::Redraw
+            }
+            InputEvent::Paste(text) => {
+                search.query.push_str(&search_query_paste(&text));
                 InteractiveOutcome::Redraw
             }
             InputEvent::Backspace => {
@@ -15864,8 +15077,7 @@ impl InteractiveState {
                 InteractiveOutcome::Redraw
             }
             InputEvent::Resize(width, height) => {
-                self.size = (width, height);
-                self.input.set_columns(input_body_columns_for(width, self.chrome));
+                self.resize(width, height);
                 InteractiveOutcome::Redraw
             }
             _ => InteractiveOutcome::Ignore,
@@ -16058,13 +15270,39 @@ impl InteractiveState {
     /// Advance the interactive state machine. `now` is injected so double-press
     /// and throttle windows are deterministic in tests.
     pub fn apply(&mut self, event: InputEvent, now: Instant) -> InteractiveOutcome {
+        if !matches!(event, InputEvent::Char(_) | InputEvent::Submit | InputEvent::Resize(..) | InputEvent::Tick) {
+            self.bypass_arg_keys = "";
+        }
+        let page_direction = match event {
+            InputEvent::PageUp => Some(-1),
+            InputEvent::PageDown => Some(1),
+            _ => None,
+        };
+        if let Some(direction) = page_direction
+            && ui::scroll_dialog(self, direction, true)
+        {
+            return InteractiveOutcome::Redraw;
+        }
+        if !matches!(event, InputEvent::Tick | InputEvent::Resize(..))
+            && let Some(start) = self.overlay_scroll.take()
+            && matches!(
+                event,
+                InputEvent::Submit
+                    | InputEvent::Overlay(OverlayKey::Submit)
+                    | InputEvent::Picker(PickerInput::Accept)
+            )
+            && ui::dialog_focus_hidden(self, start)
+        {
+            return InteractiveOutcome::Redraw;
+        }
         // The tick / resize / unhandled arms never assign the input a value, so
         // the hook's input-change effect cannot fire for them; every other arm
         // can, because the hook reacts to the value, not to the key.
-        let may_change_input = !matches!(
+        let may_change_input = !self.multiline.active() && !matches!(
             event,
             InputEvent::Tick
                 | InputEvent::Resize(..)
+                | InputEvent::ToggleMultiline
                 | InputEvent::Unhandled
                 // Hold-to-talk starts/stops a recording; the transcript reaches
                 // the buffer through [`Self::apply_voice_update`], which runs
@@ -16080,7 +15318,7 @@ impl InteractiveState {
         // keeps the byte contract because the effect only ever runs AFTER the
         // input value settles, and moving this call earlier could only
         // re-externalize mid-cascade.
-        if may_change_input {
+        if may_change_input && self.screen == Screen::Prompt {
             self.maybe_truncate_input_to_placeholder();
         }
         outcome
@@ -16202,6 +15440,10 @@ impl InteractiveState {
         if !matches!(event, InputEvent::Tick | InputEvent::Resize(..))
             && self.chord_pending_within(now)
         {
+            if self.screen == Screen::Transcript {
+                self.clear_chord();
+                return Outcome::Ignore;
+            }
             match event {
                 // These two keep their own arms below: a repeated ctrl+x is
                 // `chord_cancelled`, and a `KillAgents` event (a user rebind
@@ -16249,10 +15491,61 @@ impl InteractiveState {
             return self.apply_search(event, now);
         }
 
+        if self.edit_transcript_find(&event) {
+            return Outcome::Redraw;
+        }
+        if self.screen == Screen::Transcript
+            && !matches!(
+                event,
+                InputEvent::Tick
+                    | InputEvent::Resize(..)
+                    | InputEvent::Redraw
+                    | InputEvent::ToggleTranscript
+                    | InputEvent::ExitTranscript
+                    | InputEvent::ToggleShowAll
+                    | InputEvent::TranscriptFind
+                    | InputEvent::TranscriptFindNext
+                    | InputEvent::TranscriptFindPrevious
+                    | InputEvent::OpenTranscriptInEditor
+                    | InputEvent::ScrollUp
+                    | InputEvent::ScrollDown
+                    | InputEvent::PageUp
+                    | InputEvent::PageDown
+                    | InputEvent::ScrollToTop
+                    | InputEvent::ScrollToBottom
+                    | InputEvent::ExtendSelection(_)
+                    | InputEvent::CopySelection
+                    | InputEvent::Interrupt
+                    | InputEvent::Cancel
+                    | InputEvent::Eof
+                    | InputEvent::ReverseSearch
+                    | InputEvent::ToggleTodos
+                    | InputEvent::ToggleTeammatePreview
+                    | InputEvent::GlobalSearch
+                    | InputEvent::ChordPrefix
+            )
+        {
+            return Outcome::Ignore;
+        }
+
+        if self.screen == Screen::Prompt && (!self.vim.enabled || self.vim.mode == vim::VimMode::Insert) {
+            if event == InputEvent::ToggleMultiline && !self.multiline.active() {
+                self.snapshot_buffer(now);
+            }
+            if self.multiline.handle(&event, &mut self.input) {
+                self.help_open = false;
+                self.set_suggestions(Vec::new());
+                self.status = None;
+                self.kill_ring.reset_accumulation();
+                self.kill_ring.reset_yank_state();
+                return Outcome::Redraw;
+            }
+        }
+
         // Vim mode sits between the search gate and the readline editor: when
         // it handles the key the base editor never sees it, and `None` means
         // "fall through" (Ctrl chords, submit, resize, paste).
-        if self.vim.enabled && !self.busy {
+        if self.screen == Screen::Prompt && self.vim.enabled && !self.busy {
             let mut text: Vec<char> = self.input.text().chars().collect();
             let (row, column) = self.input.cursor();
             let mut offset = self.input.offset_of(row, column);
@@ -16345,11 +15638,10 @@ impl InteractiveState {
                 Outcome::Redraw
             }
             InputEvent::Resize(width, height) => {
-                self.size = (width, height);
-                self.input.set_columns(input_body_columns_for(width, self.chrome));
+                self.resize(width, height);
                 Outcome::Redraw
             }
-            InputEvent::Unhandled => Outcome::Ignore,
+            InputEvent::Unhandled | InputEvent::ToggleMultiline | InputEvent::DraftLineFeed => Outcome::Ignore,
             InputEvent::Picker(_) => Outcome::Ignore,
             // Picker overlays consume these in `apply_inner` before the
             // prompt state machine; reaching this arm means no overlay is
@@ -16381,8 +15673,13 @@ impl InteractiveState {
                     Outcome::Ignore
                 }
             }
+            InputEvent::TranscriptFind
+            | InputEvent::TranscriptFindNext
+            | InputEvent::TranscriptFindPrevious => self.find_action(&event),
             InputEvent::ToggleShowAll => {
                 if self.screen == Screen::Transcript {
+                    self.clear_transcript_interactions();
+                    self.follow.clear_pending();
                     self.show_all_in_transcript = !self.show_all_in_transcript;
                     Outcome::ToggleShowAll
                 } else {
@@ -16418,11 +15715,15 @@ impl InteractiveState {
             InputEvent::FastMode => Outcome::FastMode,
             InputEvent::ThinkingToggle => Outcome::ThinkingToggle,
             InputEvent::ScrollUp => {
+                let before = self.scroll_offset;
                 self.scroll_up(1);
+                self.shift_selection_for_scroll(before);
                 Outcome::ScrollUp
             }
             InputEvent::ScrollDown => {
+                let before = self.scroll_offset;
                 self.scroll_down(1);
+                self.shift_selection_for_scroll(before);
                 Outcome::ScrollDown
             }
             // `scroll:top` / `scroll:bottom` (ctrl+Home / ctrl+End): a jump to
@@ -16472,6 +15773,10 @@ impl InteractiveState {
             // `chat:undo` (`ctrl+_` / `ctrl+shift+-`).
             InputEvent::UndoInput => self.undo_input(),
             InputEvent::ToggleHelp => self.toggle_help(now),
+            InputEvent::ShortcutMenu => {
+                self.help_open = !self.help_open;
+                Outcome::ToggleHelp
+            }
             // `chat:stash` (`ctrl+s`): push when the prompt is non-empty, pop
             // when it is empty and something was stashed.
             InputEvent::Stash => self.stash(),
@@ -16636,6 +15941,10 @@ impl InteractiveState {
                 Outcome::Redraw
             }
             InputEvent::Eof => {
+                if self.screen == Screen::Transcript {
+                    self.set_screen(Screen::Prompt);
+                    return Outcome::ExitTranscript;
+                }
                 if !self.input.is_empty() {
                     self.input.delete();
                     return Outcome::Redraw;
@@ -16668,9 +15977,9 @@ impl InteractiveState {
                     self.help_open = false;
                     return Outcome::Redraw;
                 }
-                // `disableEscapeDoublePress: suggestions.length > 0` — while
-                // the autocomplete menu is open, Escape belongs to it.
-                if !self.suggestions.is_empty() {
+                if !self.suggestions.is_empty() || self.pending_file_suggestions {
+                    self.dismissed_suggestion = suggestion_query(&self.input.text(), self.input.offset());
+                    self.pending_file_suggestions = false;
                     self.set_suggestions(Vec::new());
                     self.selected_suggestion = None;
                     return Outcome::Redraw;
@@ -16737,16 +16046,22 @@ impl InteractiveState {
                     // prompt for further editing (`useTypeahead.tsx:1140-1205`).
                     Some(SuggestionKind::Command) => {
                         self.accept_selected_suggestion();
-                        self.submit()
+                        self.submit(true)
                     }
                     Some(SuggestionKind::File) => {
                         self.accept_selected_suggestion();
                         Outcome::Redraw
                     }
-                    _ => self.submit(),
+                    None if self.pending_file_suggestions && self.suggestions.is_empty() => {
+                        Outcome::Redraw
+                    }
+                    _ => self.submit(false),
                 }
             }
             InputEvent::ReverseSearch => {
+                if self.screen == Screen::Transcript {
+                    self.set_screen(Screen::Prompt);
+                }
                 // `handleStartSearch` (`useHistorySearch.ts:150-158`) saves the
                 // original input/caret/mode/pastes for cancel/empty-query
                 // restore. The Rust draft is the same triple minus mode, which
@@ -16760,6 +16075,14 @@ impl InteractiveState {
             InputEvent::Char(character) => {
                 self.snapshot_buffer(now);
                 self.input.insert_char(character);
+                self.bypass_arg_keys = match (self.bypass_arg_keys, character) {
+                    (_, 'o') => "o",
+                    ("o", 'n') => "on",
+                    ("o", 'f') => "of",
+                    ("of", 'f') => "off",
+                    (arg @ ("on" | "off"), ' ') => arg,
+                    _ => "",
+                };
                 self.selected_suggestion = None;
                 self.status = None;
                 Outcome::Redraw
@@ -17310,9 +16633,13 @@ pub fn suggestion_query(text: &str, cursor: usize) -> Option<SuggestionQuery> {
 fn refresh_suggestions(
     state: &mut InteractiveState,
     suggestions_for: &impl Fn(&str) -> Result<Vec<crate::command_registry::DiscoveredCommand>>,
-    files_for: &impl Fn(&str) -> Vec<Suggestion>,
+    files_for: impl FnOnce(&str) -> Vec<Suggestion>,
 ) -> Result<()> {
-    if state.model_tier.is_some()
+    if state.screen != Screen::Prompt
+        || state.help_open
+        || state.search.is_some()
+        || state.multiline.active()
+        || state.model_tier.is_some()
         || state.diff_dialog.is_some()
         || state.feedback_dialog.is_some()
         || state.plugin_manager.is_some()
@@ -17323,9 +16650,13 @@ fn refresh_suggestions(
         return Ok(());
     }
     let query = suggestion_query(&state.input.text(), state.input.offset());
+    if state.dismissed_suggestion.is_some() && state.dismissed_suggestion == query {
+        return Ok(());
+    }
+    state.dismissed_suggestion = None;
     match query {
         Some(SuggestionQuery::Command(prefix)) => {
-            let found = suggestions_for(&prefix)?;
+            let found = live_slash_suggestions(suggestions_for(&prefix)?, &state.identity.model);
             // Remember each row's declared `argumentHint` by CANONICAL name.
             // Aliases are deliberately not keyed: legacy matches the typed name
             // against `getCommandName(cmd)` (`useTypeahead.tsx:749`), so
@@ -17359,11 +16690,7 @@ fn refresh_suggestions(
                         };
                         let description =
                             crate::command_registry::description_with_source(&command);
-                        Suggestion::command_display(
-                            command.name,
-                            display_text,
-                            description,
-                        )
+                        Suggestion::command_display(command.name, display_text, description)
                     })
                     .collect(),
             );
@@ -17376,11 +16703,33 @@ fn refresh_suggestions(
     Ok(())
 }
 
-/// Pure rendering layer: ratatui widgets in, terminal-ready text out.
+fn refresh_live_suggestions(
+    state: &mut InteractiveState,
+    commands: &impl Fn(&str) -> Result<Vec<crate::command_registry::DiscoveredCommand>>,
+    index: &mut file_suggestions::LiveFileIndex,
+) -> Result<()> {
+    let mut pending = false;
+    refresh_suggestions(state, commands, |needle| {
+        let candidates = index.query(needle);
+        pending = index.is_building();
+        candidates
+            .into_iter()
+            .map(|candidate| {
+                let mut path = candidate.path;
+                if candidate.directory {
+                    path.push('/');
+                }
+                Suggestion::file(path)
+            })
+            .collect()
+    })?;
+    state.pending_file_suggestions = pending;
+    Ok(())
+}
 
+pub mod keybindings;
 /// Pure rendering layer: ratatui widgets in, terminal-ready text out.
 pub mod ui;
-pub mod keybindings;
 pub mod vim;
 
 /// The frame the transcript screen draws, for a terminal this tall.
@@ -17503,16 +16852,53 @@ pub fn transcript_page_rows() -> usize {
     half_page_rows(TRANSCRIPT_BODY_ROWS)
 }
 
-/// `onTextPaste` normalization (`PromptInput.tsx:1198-1237`): a bracketed
-/// paste is scrubbed of ANSI escape sequences, `\r` becomes `\n` and every tab
-/// expands to four spaces before it reaches the buffer. Probe
-/// `.tmp-vim-probe/ctrl-e-and-paste.ts` runs the legacy expression under bun:
-/// `a\tb` → `a    b`, `one\ntwo\r\nthree` → `one\ntwo\n\nthree`, `a\rb` →
-/// `a\nb`, `\x1b[31mred\x1b[0m` → `red`.
+fn clean_multiline_text(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+
+    if text.chars().all(|ch| matches!(ch, '\n' | '\t') || !ch.is_control()) {
+        return Cow::Borrowed(text);
+    }
+    let text = if text.contains(['\x1b', '\u{9b}']) {
+        Cow::Owned(strip_ansi_sequences(text))
+    } else {
+        Cow::Borrowed(text)
+    };
+    let mut clean = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                clean.push('\n');
+            }
+            '\n' | '\t' => clean.push(ch),
+            ch if !ch.is_control() => clean.push(ch),
+            _ => {}
+        }
+    }
+    Cow::Owned(clean)
+}
+
+fn display_multiline_text(text: &str) -> std::borrow::Cow<'_, str> {
+    let text = clean_multiline_text(text);
+    if text.contains('\t') {
+        std::borrow::Cow::Owned(text.replace('\t', "    "))
+    } else {
+        text
+    }
+}
+
 pub fn normalize_pasted_text(text: &str) -> String {
-    strip_ansi_sequences(text)
-        .replace('\r', "\n")
-        .replace('\t', "    ")
+    display_multiline_text(text).into_owned()
+}
+
+fn single_line_field_paste(text: &str) -> Option<String> {
+    let text = normalize_pasted_text(text);
+    (!text.contains('\n')).then_some(text)
+}
+
+fn search_query_paste(text: &str) -> String {
+    normalize_pasted_text(text).replace('\n', " ")
 }
 
 /// Drop ANSI/OSC escape sequences the way `strip-ansi` does for pastes.
@@ -17656,6 +17042,7 @@ pub struct InlineRenderer<W: Write> {
     /// The previous frame's cell screen. `None` means the next frame is painted
     /// from a cleared block (first paint, resize, or an explicit `clear`).
     previous: Option<ink::Frame>,
+    previous_input: Option<(ratatui::buffer::Buffer, Option<(u16, u16)>, i8, Vec<ui::Hyperlink>)>,
 }
 
 impl<W: Write> InlineRenderer<W> {
@@ -17665,6 +17052,7 @@ impl<W: Write> InlineRenderer<W> {
             drawn_lines: 0,
             cursor_row: 0,
             ink_styles: ink::StylePool::new(),
+            previous_input: None,
             previous: None,
         }
     }
@@ -17697,12 +17085,13 @@ impl<W: Write> InlineRenderer<W> {
         &mut self,
         rendered: &ui::Rendered,
         links: &[ui::Hyperlink],
+        viewport: (u16, u16),
     ) -> io::Result<()> {
-        self.draw_at_with_links_gated(
+        self.draw_in_viewport(
             rendered,
             crate::tty::colour::level(),
-            links,
-            supports_hyperlinks(),
+            if supports_hyperlinks() { links } else { &[] },
+            (i32::from(viewport.0.max(1)), i32::from(viewport.1.max(1))),
         )
     }
 
@@ -17741,44 +17130,35 @@ impl<W: Write> InlineRenderer<W> {
         level: i8,
         links: &[ui::Hyperlink],
     ) -> io::Result<()> {
-        let width = i32::from(rendered.buffer.area.width);
-        let height = i32::from(rendered.buffer.area.height);
-        // Ink reasons about the terminal viewport, not the frame: its
-        // scrollback branch must not fire for an inline block that is shorter
-        // than the terminal. `transcript_frame_height` already leaves the
-        // bottom row free, so production frames are always < this viewport.
-        let (viewport_width, viewport_height) = match crossterm::terminal::size() {
+        let viewport = match crossterm::terminal::size() {
             Ok((cols, rows)) if cols > 0 && rows > 0 => (i32::from(cols), i32::from(rows)),
-            // A captured/redirected stdout can report 0x0; a zero-width
-            // viewport would put Ink's cursor model in permanent pending-wrap
-            // and emit a carriage return on every steady frame.
-            _ => (width, height),
+            _ => (
+                i32::from(rendered.buffer.area.width.max(1)),
+                i32::from(u16::MAX),
+            ),
         };
-        // A shrink or width change is a block-layout change, not an Ink scrollback
-        // event: erase the old block and repaint from a clean screen. Ink's own
-        // full-reset path clears the whole terminal, which would destroy the
-        // transcript this inline renderer is anchored under.
-        let viewport_changed = self.previous.as_ref().is_some_and(|prev| {
-            prev.viewport_width != viewport_width || prev.viewport_height != viewport_height
-        });
-        let frame_height_changed = self
-            .previous
-            .as_ref()
-            .is_some_and(|prev| prev.screen.height != height);
-        // ANY viewport change invalidates the caret-relative erase: a width
-        // change reflows the block, and a height change can scroll it, so
-        // `clear()` lands inside the old rows and leaves half-overwritten
-        // frames behind (the repeated `? for shortcuts` blocks and the
-        // fragments at the left margin users hit when dragging the window
-        // edge). Legacy's Ink full-reset clears the viewport in both cases;
-        // this is that path.
-        if viewport_changed {
-            self.reset_viewport()?;
-        } else if frame_height_changed {
-            // A dialog/overlay frame changing height is NOT a terminal resize.
-            // Full-reset would clear scrollback (including the logo and the
-            // committed `❯ command` row); erase just the old block instead.
-            self.clear()?;
+        self.draw_in_viewport(rendered, level, links, viewport)
+    }
+
+    fn draw_in_viewport(
+        &mut self,
+        rendered: &ui::Rendered,
+        level: i8,
+        links: &[ui::Hyperlink],
+        (viewport_width, viewport_height): (i32, i32),
+    ) -> io::Result<()> {
+        let height = i32::from(rendered.buffer.area.height).min((viewport_height - 1).max(1));
+        if let Some(prev) = &self.previous {
+            if prev.viewport_width != viewport_width || prev.viewport_height != viewport_height {
+                self.erase_resized_frame(viewport_width, viewport_height)?;
+            } else if prev.screen.height != height {
+                self.erase_frame()?;
+            }
+        }
+        if self.previous.is_some() && self.previous_input.as_ref().is_some_and(|(buffer, caret, palette, old_links)| {
+            *caret == rendered.caret && *palette == level && old_links == links && buffer == &rendered.buffer
+        }) {
+            return Ok(());
         }
         let frame = self.frame_from(rendered, level, viewport_width, viewport_height, links);
         let prev = self
@@ -17789,24 +17169,34 @@ impl<W: Write> InlineRenderer<W> {
         let diff = ink::optimize(diff);
         let bytes = ink::write_diff(&diff, false);
         self.out.write_all(bytes.as_bytes())?;
-        self.drawn_lines = frame.screen.height.max(0) as u16;
-        self.cursor_row = if frame.cursor_y >= 0 && frame.cursor_y < frame.screen.height {
-            frame.cursor_y as u16
-        } else {
-            self.drawn_lines
-        };
+
+        self.cursor_row = frame.cursor_y as u16;
+        self.drawn_lines = (frame.screen.height as u16).max(self.cursor_row.saturating_add(1));
+
         self.previous = Some(frame);
-        self.out.flush()
+        self.out.flush()?;
+        if let Some((buffer, caret, palette, saved_links)) = &mut self.previous_input {
+            buffer.clone_from(&rendered.buffer);
+            *caret = rendered.caret;
+            *palette = level;
+            links.clone_into(saved_links);
+        } else {
+            self.previous_input = Some((rendered.buffer.clone(), rendered.caret, level, links.to_vec()));
+        }
+        Ok(())
     }
 
-    /// Convert the ratatui viewport into an Ink frame: one styled run per cell
-    /// span, written at its column so the renderer's screen owns the layout.
-    ///
-    /// `links` are the frame's OSC 8 regions ([`ui::Hyperlink`]). A run carries
-    /// one URL, so a hyperlink boundary ends the run even when the style is
-    /// unchanged; `ink::Output::write` copies the run's URL onto the cells it
-    /// covers (and onto a wide character's spacer tail), which is what
-    /// `ink::write_diff` later turns into the start/close patch pair.
+    /// Map a viewport row into the bottom-aligned inline block. `drawn_lines`
+    /// includes a cursor parked below the screen, but that row is not selectable.
+    fn mouse_frame_row(&self, terminal_row: u16) -> Option<u16> {
+        let frame = self.previous.as_ref()?;
+        let top = (frame.viewport_height as u16).saturating_sub(self.drawn_lines);
+        terminal_row
+            .checked_sub(top)
+            .filter(|&offset| i32::from(offset) < frame.screen.height)
+    }
+
+    /// Convert the ratatui viewport into an Ink frame without reflowing its cells.
     fn frame_from(
         &mut self,
         rendered: &ui::Rendered,
@@ -17815,46 +17205,51 @@ impl<W: Write> InlineRenderer<W> {
         viewport_height: i32,
         links: &[ui::Hyperlink],
     ) -> ink::Frame {
-        let width = i32::from(rendered.buffer.area.width);
-        let height = i32::from(rendered.buffer.area.height);
-        let mut output = ink::Output::new(width, height);
-        for y in 0..rendered.buffer.area.height {
+        let width = i32::from(rendered.buffer.area.width).min(viewport_width);
+        let height = i32::from(rendered.buffer.area.height).min((viewport_height - 1).max(1));
+        let mut screen = ink::Screen::new(width, height);
+        let mut last_style = None;
+        let mut last_style_id = self.ink_styles.none();
+        for y in 0..height as u16 {
             let row_links: Vec<&ui::Hyperlink> =
                 links.iter().filter(|link| link.row == y).collect();
-            let mut runs: Vec<ink::StyledRun> = Vec::new();
-            for x in 0..rendered.buffer.area.width {
-                let Some(cell) = rendered.buffer.cell(ratatui::layout::Position::new(x, y)) else {
-                    continue;
-                };
-                if cell.skip {
+            for (x, cell, cells) in ui::row_cells(&rendered.buffer, y) {
+                if i32::from(x) + cells as i32 > width
+                    || cells > 2
+                    || cell.diff_option == ratatui::buffer::CellDiffOption::Skip
+                {
                     continue;
                 }
-                let style_id = self
-                    .ink_styles
-                    .intern(ink::style_codes(level, cell.style()));
+                let style = cell.style();
+                if last_style != Some(style) {
+                    last_style_id = self.ink_styles.intern(ink::style_codes(level, style));
+                    last_style = Some(style);
+                }
+                let style_id = last_style_id;
                 let hyperlink = row_links
                     .iter()
                     .find(|link| link.contains(x, y))
-                    .map(|link| link.url.as_str());
+                    .map(|link| link.url.clone());
                 let symbol = cell.symbol();
-                match runs.last_mut() {
-                    Some(run)
-                        if run.style_id == style_id && run.hyperlink.as_deref() == hyperlink =>
-                    {
-                        run.text.push_str(symbol);
-                    }
-                    _ => runs.push(ink::StyledRun {
-                        text: symbol.to_owned(),
-                        style_id,
-                        hyperlink: hyperlink.map(str::to_owned),
-                    }),
+                if symbol == " " && style_id == self.ink_styles.none() && hyperlink.is_none() {
+                    continue;
                 }
-            }
-            if !runs.is_empty() {
-                output.write(0, i32::from(y), runs);
+                screen.set_cell_at(
+                    i32::from(x),
+                    i32::from(y),
+                    ink::Cell {
+                        ch: symbol.to_owned(),
+                        style_id,
+                        width: if cells == 2 {
+                            ink::CellWidth::Wide
+                        } else {
+                            ink::CellWidth::Narrow
+                        },
+                        hyperlink,
+                    },
+                );
             }
         }
-        let screen = output.get();
         let (cursor_x, cursor_y) = match rendered.caret {
             Some((x, y)) => (i32::from(x), i32::from(y)),
             None => (0, height),
@@ -17863,30 +17258,39 @@ impl<W: Write> InlineRenderer<W> {
             screen,
             viewport_width,
             viewport_height,
-            cursor_x,
-            cursor_y,
+            cursor_x: cursor_x.min(viewport_width - 1),
+            cursor_y: cursor_y.min(viewport_height - 1),
             cursor_visible: true,
         }
     }
 
-    /// Full reset for a width change: clear the viewport and repaint from the
-    /// top. The terminal reflowed the old block, so no caret-relative erase can
-    /// find its edges; this is Ink's own resize path. Scrollback above the
-    /// viewport is untouched.
-    pub fn reset_viewport(&mut self) -> io::Result<()> {
-        queue!(self.out, MoveTo(0, 0), Clear(ClearType::All))?;
-        self.drawn_lines = 0;
-        self.cursor_row = 0;
-        self.previous = None;
-        self.out.flush()
+    fn erase_resized_frame(&mut self, width: i32, height: i32) -> io::Result<()> {
+        if let Some(previous) = &self.previous {
+            self.cursor_row = previous.caret_row_after_resize(width).min(height - 1) as u16;
+        }
+        self.erase_frame()
     }
 
     /// Erase the block and park the cursor where the next normal write goes.
     pub fn clear(&mut self) -> io::Result<()> {
+        if let Some(previous) = &self.previous
+            && let Ok((width, height)) = crossterm::terminal::size()
+            && width > 0
+            && height > 0
+            && (i32::from(width), i32::from(height))
+                != (previous.viewport_width, previous.viewport_height)
+        {
+            return self.erase_resized_frame(i32::from(width), i32::from(height));
+        }
+        self.erase_frame()
+    }
+
+    fn erase_frame(&mut self) -> io::Result<()> {
         self.move_to_start()?;
         queue!(self.out, Clear(ClearType::FromCursorDown))?;
         self.drawn_lines = 0;
         self.previous = None;
+        self.previous_input = None;
         self.out.flush()
     }
 
@@ -18447,18 +17851,6 @@ pub fn mouse_capture_enabled(interactive: bool) -> bool {
     )
 }
 
-/// Map an absolute terminal row (crossterm reports 0-indexed viewport rows)
-/// to a row of the last rendered frame.
-///
-/// Legacy is alt-screen, so a terminal row IS a screen-buffer row. This port
-/// draws inline: the frame's last row lands on the terminal's bottom row
-/// whenever the scrollback is scrolled to the end (the normal case, since
-/// the frame is repainted in place), so the frame top is
-/// `terminal_height - frame_rows`. A mouse row above the frame (scrollback)
-/// or below it maps to `None` and the loop ignores the event for selection.
-/// When the user has scrolled the scrollback up, the frame is partially
-/// off-screen and this mapping is approximate — selection simply starts
-/// from the wrong row until the view scrolls back, never a panic.
 /// `FullscreenLayout.tsx:481-489`: a `file:` hyperlink opens through the OS
 /// default handler (`openPath(fileURLToPath(url))`), everything else through the
 /// browser (`openBrowser`). Legacy wraps each in `try {} catch {}` /
@@ -18488,13 +17880,6 @@ fn open_hyperlink(url: &str) {
     }
 }
 
-fn mouse_frame_row(terminal_row: u16, terminal_height: u16, frame_rows: usize) -> Option<u16> {
-    let top = terminal_height.saturating_sub(frame_rows.min(u16::MAX as usize) as u16);
-    terminal_row
-        .checked_sub(top)
-        .filter(|offset| (*offset as usize) < frame_rows)
-}
-
 /// Process-wide transcript hand-off between the CLI host and the TUI.
 ///
 /// The host (the `handle` callback threaded into [`run_with_plugins_and_models`])
@@ -18522,6 +17907,25 @@ fn transcript_sink() -> &'static std::sync::Mutex<TranscriptSink> {
     static TRANSCRIPT_SINK: std::sync::OnceLock<std::sync::Mutex<TranscriptSink>> =
         std::sync::OnceLock::new();
     TRANSCRIPT_SINK.get_or_init(|| std::sync::Mutex::new(TranscriptSink::default()))
+}
+
+pub(crate) fn restore_transcript(session: &crate::session::Session) {
+    let mut entries = saved_transcript::entries(session);
+    clear_agent_progress();
+    for index in 0..entries.len() {
+        let (previous, remaining) = entries.split_at_mut(index);
+        let entry = &remaining[0];
+        note_agent_entry(entry);
+        if entry.kind == TranscriptKind::ToolResult && entry.error
+            && let Some(id) = &entry.id
+        {
+            mark_tool_use_errored(previous, id);
+        }
+    }
+    if let Ok(mut sink) = transcript_sink().lock() {
+        sink.entries = entries;
+        sink.revision = sink.revision.wrapping_add(1);
+    }
 }
 
 /// XTVERSION-detected terminal name: `isXtermJs()`'s second clause
@@ -18915,6 +18319,11 @@ fn parse_int_10(raw: &str) -> f64 {
 /// completes. Grouping runs at transcript-render time, so a call recorded
 /// before the turn's `Complete` still sees its message id.
 static TOOL_MESSAGE_IDS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+static GROUP_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn group_revision() -> u64 {
+    GROUP_REVISION.load(Ordering::Relaxed)
+}
 
 fn tool_message_ids() -> &'static Mutex<HashMap<String, String>> {
     TOOL_MESSAGE_IDS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -18927,6 +18336,7 @@ pub fn note_tool_message_id(tool_use_id: &str, message_id: Option<&str>) {
     };
     if let Ok(mut ids) = tool_message_ids().lock() {
         ids.insert(tool_use_id.to_owned(), message_id.to_owned());
+        GROUP_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -19048,6 +18458,7 @@ fn register_agent_call(tool_use_id: &str, input: Option<&serde_json::Value>) {
             progress.is_async |= fresh.is_async;
         })
         .or_insert_with(|| agent_progress_from_input(input));
+    GROUP_REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Record one completed nested tool call for `agent_tool_use_id` — the counter
@@ -19065,6 +18476,7 @@ pub fn note_agent_tool_finished(agent_tool_use_id: &str, tool: &str) {
     let progress = agents.entry(agent_tool_use_id.to_owned()).or_default();
     progress.tool_use_count = progress.tool_use_count.saturating_add(1);
     progress.last_tool = Some(tool.to_owned());
+    GROUP_REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Record the token total of the newest nested assistant message: legacy sums
@@ -19079,6 +18491,7 @@ pub fn note_agent_tokens(agent_tool_use_id: &str, tokens: u64) {
         .entry(agent_tool_use_id.to_owned())
         .or_default()
         .tokens = Some(tokens);
+    GROUP_REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Legacy's `backgroundedMidExecution`: an agent launched in the foreground
@@ -19092,6 +18505,7 @@ pub fn note_agent_backgrounded(agent_tool_use_id: &str) {
         .entry(agent_tool_use_id.to_owned())
         .or_default()
         .is_async = true;
+    GROUP_REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Mark an agent's call resolved, and failed when its result said so. Called
@@ -19112,6 +18526,7 @@ fn note_agent_result(agent_tool_use_id: &str, error: bool, text: &str) {
     if progress.agent_id.is_none() {
         progress.agent_id = agent_id_from_result_text(text);
     }
+    GROUP_REVISION.fetch_add(1, Ordering::Relaxed);
 }
 
 /// `agentId: agent-… (use SendMessage …)` / `agentId: agent-…` from the two
@@ -19169,6 +18584,7 @@ pub fn agent_tool_use_id_for_agent(agent_id: &str) -> Option<String> {
 pub fn clear_agent_progress() {
     if let Ok(mut agents) = agent_progress_store().lock() {
         agents.clear();
+        GROUP_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -19201,10 +18617,7 @@ fn agent_group_header(count: usize, members: &[AgentProgress]) -> String {
 /// One group member as the two `AgentProgressLine` rows: the tree line and,
 /// unless the agent is a resolved background one, its status row.
 ///
-/// The leading space is not decoration: the transcript prefixes continuation
-/// rows with the two-column marker pad, while `AgentProgressLine` wraps both
-/// rows in `Box paddingLeft={3}` — so one extra column lands the tree at
-/// legacy's column 3.
+/// The tree starts one cell beyond the grouped header's label gutter.
 fn agent_progress_lines(members: &[AgentProgress]) -> Vec<String> {
     let all_same_type = members.first().is_some_and(|first| {
         members
@@ -19291,9 +18704,7 @@ fn agent_progress_lines(members: &[AgentProgress]) -> Vec<String> {
 ///
 /// Legacy groups by `messageId:toolName` in a first pass, so calls from one
 /// response group even when another tool ran between them; the second pass
-/// emits the group at the first member's position and skips the rest. This
-/// mirrors both passes. Results need no attachment: the collapsed transcript
-/// already hides every `ToolResult` row, and the verbose view must not group.
+/// entries — errored results remain visible in the compact view. The verbose view must not group.
 fn group_agent_tool_uses(entries: Vec<TranscriptEntry>) -> Vec<TranscriptEntry> {
     let message_key = |entry: &TranscriptEntry| {
         (entry.kind == TranscriptKind::ToolUse && entry.tool_name.as_deref() == Some("Agent"))
@@ -19483,6 +18894,9 @@ pub(crate) enum TurnEvent {
     /// apart would print the model's private deliberations in the same voice as
     /// its answer.
     ReasoningText(String),
+    Usage(serde_json::Value),
+    /// 新的 Provider 请求开始，只清除上一请求的临时正文。
+    ProviderRequestStarted,
     /// The turn ended (committed, failed or cancelled): put the terminal back.
     TurnFinished,
     /// A system/informational notice (legacy `createSystemMessage`,
@@ -19504,9 +18918,7 @@ pub(crate) enum TurnEvent {
 /// the same line of code and cannot drift into two designs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BandKind {
-    /// The answer itself: no gutter (the band printed answer rows gutter-less
-    /// before reasoning existed and that is the shape the host's own stdout
-    /// write repeats at commit), terminal-default attributes.
+    /// The assistant reply, with the same role mark and Markdown as scrollback.
     Assistant,
     /// Reasoning text: [`TranscriptKind::Thinking`]'s `∴ ` gutter on every row,
     /// in `dimColor italic` — the two attributes
@@ -19524,29 +18936,13 @@ impl BandKind {
         }
     }
 
-    /// The gutter every row of this kind leads with.
-    ///
-    /// An answer has none *here* even though `TranscriptKind::Assistant` carries
-    /// a `⏺`: the band's answer rows are byte-exact plain text today (see
-    /// `the_live_band_paints_streamed_text_and_takes_it_back_again`), and the
-    /// host prints the committed answer to stdout with its own bullet a moment
-    /// later, so a bullet in the transient band would be printed twice. Thinking
-    /// never reaches stdout at all, which is the only reason it needs a mark.
     fn marker(self) -> &'static str {
-        match self {
-            Self::Assistant => "",
-            Self::Reasoning => self.transcript().marker(),
-        }
+        self.transcript().marker()
     }
 
-    /// The SGR attributes to open a row of this kind with.
-    ///
-    /// Legacy expresses thinking as `dimColor italic`; crossterm has an actual
-    /// `Dim` attribute, which is the direct translation of faint. The transcript
-    /// view approximates the same `dimColor` as `Color::DarkGray` because a
-    /// ratatui cell is styled through a colour field — so the two views agree on
-    /// *which* rows are dim, not on the byte that says so. An answer gets
-    /// nothing: it must not inherit the thinking voice.
+    /// The base SGR attributes for this voice. Assistant Markdown has its own
+    /// per-span styles; reasoning retains the plain dim-and-italic treatment.
+    /// Thinking's dim colour in the transcript is supplied by its theme style.
     fn attributes(self) -> &'static [Attribute] {
         match self {
             Self::Assistant => &[],
@@ -19574,8 +18970,8 @@ impl BandKind {
     /// nothing else — one policy, not a second one. (A bare `level > 0` written here
     /// would be a private copy of that rule, which is exactly what drifts.)
     ///
-    /// `Dim` is the probe because `Dim` is the band's own voice; an [`Self::Assistant`]
-    /// row carries no attributes at all and is empty at every level either way.
+    /// `Dim` is the probe because `Dim` is the band's own voice. Assistant
+    /// Markdown spans are encoded individually by `write_styled_line`.
     ///
     /// Empty attributes also make both painters skip the closing `Reset` (each guards
     /// it on `!attributes.is_empty()`), so a monochrome band leaves no bare
@@ -19594,40 +18990,16 @@ impl BandKind {
 /// Rows of assistant text the band may hold at once, when the terminal has
 /// them.
 ///
-/// Deliberately a constant rather than a fraction of the terminal height: the
-/// frame contract [`InlineRenderer::draw`] erases against must not grow with the
-/// window, and the band never participates in that frame anyway — it only ever
-/// paints while the viewport is cleared. `band_wraps_without_a_terminal_height`
-/// pins the property. The band's *actual* budget is the smaller of this and the
-/// rows the caller knows to be free below the viewport it just erased
-/// ([`LiveBand::with_rows`]): painting past the last screen row scrolls the
-/// terminal, and a scrolled paint leaves the erase one row off — the exact
-/// failure [`transcript_frame_height`] documents.
+/// The live block uses at most this many rows and always leaves a row for handoff.
 pub(crate) const STREAM_BAND_ROWS: usize = 6;
 
 /// Rows the band holds back for the busy footer while a [`TurnFrame`] is live.
 ///
-/// The band's whole budget is the rows the prompt frame vacated at submit
-/// (`run_tui`'s `band_rows`: viewport height minus one), which for an ordinary
-/// prompt is one or two — [`STREAM_BAND_ROWS`] is a ceiling that is almost never
-/// the binding number. So the footer cannot be extra rows bolted under the text:
-/// it has to be paid for out of the same block, exactly as
-/// [`LiveBand::set_draft`] trims the draft to what the answer leaves free.
-///
-/// This is a *reservation*, not a quota: the footer is composed first and the
-/// text keeps what is left, so on a two-row band the busy row wins over a text
-/// row. That ordering is the whole point of the change — audit §7 #1 is "no
-/// in-flight indication at all", and a band that spent its last row on one more
-/// line of prose while showing no spinner has not fixed it.
-///
-/// Zero rows are reserved when no frame is live, which is what keeps every band
-/// test written before this change — and every slash turn, where no frame is
-/// published — byte-identical.
+/// The draft and streamed prose have priority when space is tight.
 pub(crate) const BAND_FOOTER_RESERVE: usize = 1;
 
-/// Bytes of streamed text the band retains. Only the newest rows are ever
-/// shown, so the head is dropped at a character boundary rather than growing
-/// with the length of the answer.
+/// The live preview retains the newest 8 KiB; paging freezes at most one additional copy.
+/// Neither buffer is the source of the final answer or the session record.
 const STREAM_BAND_MAX_BYTES: usize = 8_192;
 
 /// Body columns a band row must still have beside its gutter to be worth
@@ -19636,17 +19008,17 @@ const STREAM_BAND_MAX_BYTES: usize = 8_192;
 /// file cannot afford.
 const BAND_MIN_BODY_COLUMNS: usize = 4;
 
-/// One row as the band holds it: the gutter and the body are kept apart so the
-/// wrap can be asserted against the *body* room (`width` minus the gutter),
-/// which is the difference between a row that occupies one screen line and one
-/// the terminal soft-wraps into two. A flat string cannot show that property, so
-/// [`LiveBand::rows`] would be the wrong shape to test.
+#[derive(Clone, Debug)]
+struct LiveTextRows {
+    tail: Vec<Line<'static>>,
+    total: usize,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BandRow {
-    /// The [`TranscriptKind`] gutter this row leads with; empty for an answer.
-    pub prefix: String,
-    /// The wrapped body text. Never wider than `width - band_width(prefix)`.
-    pub text: String,
+struct BandFrame {
+    answer_rows: usize,
+    rows: Vec<Line<'static>>,
+    caret: Option<(u16, usize)>,
 }
 
 /// The band's own erase-and-reprint accounting, independent of
@@ -19654,17 +19026,22 @@ pub(crate) struct BandRow {
 /// handler runs with the viewport erased.
 #[derive(Clone, Debug)]
 pub(crate) struct LiveBand {
-    /// Columns to wrap at, frozen when the turn armed the band so a repaint
-    /// never asks the terminal.
+    /// Columns to wrap at, and the last terminal height observed by the painter.
     width: u16,
-    /// Screen rows this band may occupy, `1..=STREAM_BAND_ROWS`. Named apart
-    /// from [`Self::rows`] so the two never read as the same thing.
+    terminal_height: Option<u16>,
+    row_capacity: usize,
+    /// Screen rows this band may occupy at the current terminal size.
     budget: usize,
     /// Which prose [`Self::text`] currently holds — the answer, or the reasoning
     /// that preceded it. Decides the gutter and the attributes of every row.
     kind: BandKind,
-    /// Streamed text accumulated this turn, oldest first.
-    text: String,
+    /// Retained UTF-8 suffix and the display state at its first byte.
+    text: PreviewText,
+    theme: theme::Theme,
+    wrapped_rows: std::cell::OnceCell<LiveTextRows>,
+    review: Option<live_review::Review>,
+    review_enabled: bool,
+    draft_multiline: bool,
     /// Rows on screen right now. [`Self::erase`] walks back over exactly this
     /// many, so it must always equal what the last repaint printed — a row the
     /// terminal soft-wrapped would make that count wrong and corrupt the
@@ -19672,14 +19049,13 @@ pub(crate) struct LiveBand {
     /// [`Self::draft`] rows: the busy-turn prompt block is printed and erased
     /// by the same accounting, so the two counts cannot drift apart.
     visible: usize,
-    /// The busy-turn draft block ([`busy_turn`](tty/busy_turn)): the prompt
-    /// line the keyboard pump keeps under the streamed answer while a turn is
-    /// in flight. Empty outside a turn with the pump running. Painted last;
-    /// [`Self::set_draft`] is the only writer, and it runs on the main thread
-    /// from inside the two band repaint points ([`report_turn_event`],
-    /// [`record_transcript`]), so no second paint source ever touches stdout
-    /// while the handler is writing its own scrollback.
+    /// The editable busy-turn draft is painted below both live and frozen text.
+    /// [`publish_busy_draft`] updates it while holding the same lock as reply paints.
     draft: Vec<String>,
+    draft_caret: Option<(u16, usize)>,
+    composer: Option<(TurnFrame, Vec<String>)>,
+    turn_chrome: Option<turn_chrome::TurnChrome>,
+    pending_tools: HashMap<String, ui::tool_activity::Call>,
     /// The prompt frame kept on screen BELOW the band while the turn runs.
     ///
     /// Legacy keeps `PromptInput` mounted for the whole turn
@@ -19690,7 +19066,7 @@ pub(crate) struct LiveBand {
     /// answer, spinner/footer, then the box.
     tail: Vec<String>,
     /// The tool calls this band has seen start and not yet finish — the rows the
-    /// busy footer lists ("⏺ Bash · 12s"), oldest first.
+    /// busy footer lists ("Tool: Bash · 12s"), oldest first.
     ///
     /// Tracked here rather than through [`ToolProgressState::begin`] because that
     /// type hangs off the viewport state the event loop owns, and the loop is
@@ -19716,11 +19092,10 @@ pub(crate) struct LiveBand {
     /// level it painted at, and the block it printed.
     ///
     /// The periodic tick needs to be able to prove a repaint would send the same
-    /// bytes and skip it, because gap #2 records that this port has no damage-diff
+    /// rows and skip it, because gap #2 records that this port has no damage-diff
     /// renderer — a needless paint is a visible flicker, not a no-op. The kind is
-    /// part of the comparison because it decides the SGR wrapped around every row,
-    /// so the same block under `Reasoning` is not the same bytes as under
-    /// `Assistant`. The level joins it for exactly the same reason once the gate went
+    /// part of the comparison because it decides the voice around each row, so the
+    /// same block under `Reasoning` is not the same bytes as under `Assistant`. The level joins it for exactly the same reason once the gate went
     /// in: `repaint_at` can be asked for a terminal that is not this process's own,
     /// and a block re-painted one shade shallower IS a different byte sequence — so
     /// an "already printed" match that ignored the level would let the level-aware
@@ -19728,7 +19103,7 @@ pub(crate) struct LiveBand {
     /// Unreachable through the production wrappers, since
     /// [`colour::level`](crate::tty::colour::level) is cached per process; recorded as
     /// the reason the field is a triple and not a pair.
-    printed: Option<(BandKind, i8, Vec<String>)>,
+    printed: Option<(BandKind, i8, BandFrame)>,
     /// The collapsed run currently open: the tool messages seen since the last
     /// non-grouped entry, in the shape [`collapse_read_search`] consumes.
     ///
@@ -19741,7 +19116,7 @@ pub(crate) struct LiveBand {
     /// be printed with the display text its owner gave it (the port returns
     /// messages, which carry no rendered label).
     collapsed_held: Vec<TranscriptEntry>,
-    /// Whether a repaint may re-read the terminal width. Production only, so
+    /// Whether a repaint may re-read the terminal size. Production only, so
     /// fixture bands stay byte-deterministic.
     ///
     /// A resize while a turn runs cannot reach the event loop — the handler
@@ -19776,30 +19151,26 @@ pub(crate) struct RunningTool {
 impl RunningTool {
     /// The one-row TUI projection of the legacy progress payload
     /// (`ShellProgressMessage.tsx:84-118`).
-    fn row(&self, now: Instant) -> String {
-        let mut row = format!(
-            "⏺ {} · {:.0}s",
+    fn row(&self, now: Instant, room: usize) -> String {
+        let mut body = format!(
+            "{} · {:.0}s",
             self.name,
             now.saturating_duration_since(self.started_at).as_secs_f64()
         );
-        let Some(payload) = self.progress.as_ref() else {
-            return row;
-        };
-        if let crate::tools::progress::Payload::Shell(data) = payload {
-            if data.total_lines > 0 {
-                row.push_str(&format!(" · ~{} lines", data.total_lines));
+        if let Some(payload) = &self.progress {
+            if let crate::tools::progress::Payload::Shell(data) = payload {
+                if data.total_lines > 0 {
+                    body.push_str(&format!(" · ~{} lines", data.total_lines));
+                }
+                if data.total_bytes > 0 {
+                    body.push_str(&format!(" · {}", crate::format::format_file_size(data.total_bytes as f64)));
+                }
             }
-            if data.total_bytes > 0 {
-                row.push_str(&format!(
-                    " · {}",
-                    crate::format::format_file_size(data.total_bytes as f64)
-                ));
+            if let Some(task_id) = payload.task_id() {
+                body.push_str(&format!(" · {task_id}"));
             }
         }
-        if let Some(task_id) = payload.task_id() {
-            row.push_str(&format!(" · {task_id}"));
-        }
-        row
+        TranscriptKind::ToolUse.compact_row(&body, room)
     }
 }
 
@@ -19910,11 +19281,22 @@ impl LiveBand {
     pub(crate) fn with_rows(width: u16, rows: usize) -> Self {
         Self {
             width,
+            terminal_height: None,
+            row_capacity: rows.min(STREAM_BAND_ROWS),
             budget: rows.min(STREAM_BAND_ROWS),
             kind: BandKind::Assistant,
-            text: String::new(),
+            text: PreviewText::default(),
+            theme: theme::current(),
+            wrapped_rows: std::cell::OnceCell::new(),
+            review: None,
+            review_enabled: true,
+            draft_multiline: false,
             visible: 0,
             draft: Vec::new(),
+            draft_caret: None,
+            composer: None,
+            turn_chrome: None,
+            pending_tools: HashMap::new(),
             tail: Vec::new(),
             running: Vec::new(),
             frame: None,
@@ -19929,7 +19311,7 @@ impl LiveBand {
         }
     }
 
-    /// The column budget the band wraps at. Frozen when the turn armed it.
+    /// The current column budget the band wraps at.
     pub(crate) fn width(&self) -> u16 {
         self.width
     }
@@ -19963,11 +19345,7 @@ impl LiveBand {
     ///   is waiting to be shown** — [`Self::block_rows`] would otherwise hide the
     ///   answer behind the spinner on a two-row band, which is a worse trade than
     ///   the one below.
-    /// * **With no prose it may take every row.** That is the point of gap §7 #1:
-    ///   on the interactive path no text streams into the band at all (audit §5:
-    ///   the `AssistantText` feed is gated on `registry.stream`, which an
-    ///   interactive run does not set), so the rows are free and the one thing
-    ///   worth painting is the in-flight indication.
+    /// * **Before the first delta**, the available rows can show turn and tool status.
     ///
     /// Each row is clipped to the band's columns, so a footer row can never
     /// soft-wrap into a second screen row and put [`Self::visible`] off by one —
@@ -19980,13 +19358,15 @@ impl LiveBand {
         let width = usize::from(self.width).max(1);
         let mut rows = Vec::new();
         if frame.show_status {
-            rows.push(truncate_to_width(
-                &ui::busy_footer_text(frame.spinner, &frame.verb, &frame.interrupt_key),
-                width,
-            ));
+            let mut status = ui::busy_footer_text(frame.spinner, &frame.verb, &frame.interrupt_key);
+            let elapsed = now.saturating_duration_since(frame.started_at).as_secs();
+            if elapsed >= 5 {
+                status.push_str(&format!(" · {elapsed}s elapsed"));
+            }
+            rows.push(truncate_to_width(&status, width));
         }
         for tool in self.running.iter().take(BAND_PROGRESS_ROWS) {
-            rows.push(truncate_to_width(&tool.row(now), width));
+            rows.push(tool.row(now, width));
         }
         if self.running.len() > BAND_PROGRESS_ROWS {
             let hidden = self.running.len() - BAND_PROGRESS_ROWS;
@@ -19998,23 +19378,9 @@ impl LiveBand {
         if let Some(tip) = &frame.tip {
             rows.push(truncate_to_width(tip, width));
         }
-        // The footer is paid for out of SPARE rows only, never out of a block that
-        // has content. The band's whole budget is the rows `renderer.clear()`
-        // vacated at submit (`run_tui`'s `band_rows`, and it is *not* the six of
-        // [`STREAM_BAND_ROWS`]: for an ordinary one-line prompt it is one), and two
-        // other blocks already stand on them — the streamed answer, and the busy
-        // draft line [`busy_turn`] keeps for typing during a turn, a Windows P0 fix
-        // that must not be traded for a spinner. Each keeps one row when it has
-        // anything to show and the footer takes the rest.
-        //
-        // Which is also the honest shape of this gap on the interactive path: no
-        // answer text streams into the band there at all (audit §5 — the
-        // `AssistantText` feed is gated on `registry.stream`, which a plain TUI run
-        // does not set), so the rows are free and the in-flight indication is what
-        // gets painted. Where prose *is* streaming on a one-row band, the prose
-        // wins and the footer paints nothing, exactly as before this change.
+        // Keep one row each for streamed prose and the editable draft before budgeting status.
         let floors =
-            usize::from(!self.text.trim().is_empty()) + usize::from(!self.draft.is_empty());
+            usize::from(!self.text.raw().trim().is_empty()) + usize::from(!self.draft.is_empty());
         rows.truncate(self.budget.saturating_sub(floors));
         rows
     }
@@ -20108,11 +19474,26 @@ impl LiveBand {
     /// never interleave on the terminal — and [`Self::block_rows`] gives the three
     /// blocks one shared budget, so answer + footer + draft never scroll the last
     /// screen row.
+    #[cfg(test)]
     pub(crate) fn set_draft<W: Write>(&mut self, out: &mut W, rows: Vec<String>) -> io::Result<()> {
-        if rows == self.draft {
+        self.set_draft_mode(out, rows, false)
+    }
+
+    #[cfg(test)]
+    fn set_draft_mode<W: Write>(&mut self, out: &mut W, rows: Vec<String>, multiline: bool) -> io::Result<()> {
+        self.set_editor(out, rows, multiline, None)
+    }
+
+    fn set_editor<W: Write>(&mut self, out: &mut W, rows: Vec<String>, multiline: bool, caret: Option<(u16, usize)>) -> io::Result<()> {
+        if rows == self.draft && multiline == self.draft_multiline && caret == self.draft_caret && self.printed.is_some() {
             return Ok(());
         }
         self.draft = rows;
+        self.draft_multiline = multiline;
+        self.draft_caret = caret;
+        if multiline {
+            self.review = None;
+        }
         self.repaint(out)
     }
 
@@ -20126,39 +19507,41 @@ impl LiveBand {
         self.repaint(out)
     }
 
-    /// [`Self::styled_rows`] shaped by an explicit row budget rather than the
-    /// band's own ceiling.
-    ///
-    /// Split out so [`Self::block_parts`] can hand the prose fewer rows than the
-    /// band holds without mutating anything: the budget stays the band's, only the
-    /// share the text gets moves.
-    fn styled_text_rows(&self, room: usize) -> Vec<BandRow> {
-        let gutter = self.kind.marker();
-        let affordable = band_width(gutter) + BAND_MIN_BODY_COLUMNS;
-        let (prefix, columns) = if usize::from(self.width) >= affordable {
-            let columns = usize::from(self.width) - band_width(gutter);
-            (gutter.to_owned(), columns as u16)
-        } else {
-            (String::new(), self.width)
-        };
-        let wrapped = wrap_band_text(&self.text, columns);
-        let skip = wrapped.len().saturating_sub(room);
-        wrapped[skip..]
-            .iter()
-            .map(|text| BandRow {
-                prefix: prefix.clone(),
-                text: text.clone(),
-            })
-            .collect()
+    fn live_text(&self) -> &LiveTextRows {
+        self.wrapped_rows.get_or_init(|| {
+            let rows: Vec<Line<'static>> = match self.kind {
+                BandKind::Assistant => self.text
+                    .rows(self.width, &self.theme)
+                    .into_iter()
+                    .map(|row| row.line)
+                    .collect(),
+                BandKind::Reasoning => {
+                    let text = self.text.visible();
+                    let gutter = self.kind.marker();
+                    let width = usize::from(self.width);
+                    let prefix = if band_width(gutter) + BAND_MIN_BODY_COLUMNS <= width {
+                        gutter
+                    } else {
+                        ""
+                    };
+                    wrap_band_text(&text, (width - band_width(prefix)) as u16)
+                        .into_iter()
+                        .map(|line| Line::from(vec![Span::raw(prefix), Span::raw(line)]))
+                        .collect()
+                }
+            };
+            let total = rows.len();
+            let skip = total.saturating_sub(self.row_capacity);
+            LiveTextRows { tail: rows.into_iter().skip(skip).collect(), total }
+        })
     }
 
-    /// [`BandRow`]s flattened to gutter + body, the shape that goes to the
-    /// terminal. Same maths as [`Self::rows`], which stays defined against
-    /// [`Self::styled_rows`] so the committed-scrollback path is untouched.
-    fn flatten(rows: Vec<BandRow>) -> Vec<String> {
-        rows.into_iter()
-            .map(|row| format!("{}{}", row.prefix, row.text))
-            .collect()
+    fn styled_text_rows(&self, room: usize) -> Vec<Line<'static>> {
+        if room == 0 || self.text.raw().is_empty() {
+            return Vec::new();
+        }
+        let rows = &self.live_text().tail;
+        rows[rows.len().saturating_sub(room)..].to_vec()
     }
 
     /// Fold one event in, repainting when that changes what is on screen.
@@ -20168,14 +19551,29 @@ impl LiveBand {
     /// exactly the rows it painted before the footer existed.
     fn apply<W: Write>(&mut self, out: &mut W, event: &TurnEvent) -> io::Result<()> {
         match event {
-            TurnEvent::TurnFinished => {
+            TurnEvent::ProviderRequestStarted => {
+                self.finish_thinking(out)?;
+                if let Some(chrome) = self.turn_chrome.as_mut() { chrome.next_request(); }
+                self.review = None;
                 self.text.clear();
+                self.wrapped_rows.take();
+                self.kind = BandKind::Assistant;
+                self.refresh_footer(Instant::now());
+                self.repaint(out)
+            }
+            TurnEvent::TurnFinished => {
+                self.finish_thinking(out)?;
+                self.review = None;
+                self.draft_multiline = false;
+                self.text.clear();
+                self.wrapped_rows.take();
                 // The draft is transient like the answer: the host is about
                 // to write the committed answer with its own (unlocked)
                 // stdout, and the fold repaints the prompt frame anyway. A
                 // stale draft block would sit under that write and miscount
                 // the next erase.
                 self.draft.clear();
+                self.draft_caret = None;
                 // The footer goes with them, and it has to go *here*: this is the
                 // last paint before the handoff, so a live frame would leave the
                 // spinner row in scrollback while the host prints the answer under
@@ -20183,6 +19581,7 @@ impl LiveBand {
                 // this point. Clearing the cached rows alongside the frame is what
                 // keeps the two from disagreeing about what the next paint shows.
                 self.frame = None;
+                self.pending_tools.clear();
                 self.running.clear();
                 self.footer.clear();
                 // The pinned prompt box is erased with the rest at the handoff:
@@ -20193,157 +19592,65 @@ impl LiveBand {
                 self.repaint(out)
             }
             TurnEvent::AssistantText(delta) => {
+                if !delta.is_empty() { self.finish_thinking(out)?; }
                 self.push(BandKind::Assistant, delta)?;
+                self.refresh_footer(Instant::now());
+                self.repaint(out)
+            }
+            TurnEvent::Usage(value) => {
+                if let Some(chrome) = self.turn_chrome.as_mut() { chrome.usage(value); }
                 self.repaint(out)
             }
             TurnEvent::ReasoningText(delta) => {
+                if !delta.is_empty() && let Some(chrome) = self.turn_chrome.as_mut() {
+                    chrome.thinking.get_or_insert_with(Instant::now);
+                }
                 self.push(BandKind::Reasoning, delta)?;
+                self.refresh_footer(Instant::now());
                 self.repaint(out)
             }
             TurnEvent::SystemNotice(notice) => {
-                // Committed scrollback, not transient band text: push it as its
-                // own assistant-kind buffer content. `TurnFinished` clears
-                // `self.text`, so the notice would vanish with the answer; the
-                // committed path is `record_transcript`, not the band. Reporting
-                // the notice through `report_turn_event` alone therefore paints
-                // nothing durable — the host also records it (see `main.rs`).
-                // Painting it here keeps the live view consistent until
-                // `TurnFinished`; repaint is a no-op without a band.
-                let _ = notice;
-                Ok(())
+                self.sync_terminal_size(out)?;
+                self.commit_collapse_rows(out)?;
+                let style = TranscriptKind::System.style(&self.theme);
+                let rows: Vec<_> = wrap_band_text(&clean_multiline_text(notice), self.width)
+                    .into_iter()
+                    .map(|row| Line::styled(row, style))
+                    .collect();
+                self.commit_activity_lines(out, &rows, colour::level())
             }
         }
     }
 
     /// Append a delta of one kind, keeping the buffer to a single kind at a time.
-    ///
-    /// Both kinds share one text buffer because the band shows only the *newest*
-    /// rows and a turn commits exactly one answer. Reasoning arrives first and the
-    /// answer then takes the band over — which is the order the model produces
-    /// them in — so a kind change drops the previous kind's text rather than
-    /// interleaving two voices into one run of guttered rows. A turn that
-    /// interleaves thinking between two answer sentences (`INTERLEAVED_THINKING`,
-    /// `src/utils/betas.ts:261`) therefore shows the newest voice only; that is a
-    /// knowingly-lossy choice in a 6-row transient band, not a bug in the wrap.
+    /// A reasoning/answer transition starts a fresh preview; snapshots never cross it.
     fn push(&mut self, kind: BandKind, delta: &str) -> io::Result<()> {
         if delta.is_empty() {
             return Ok(());
         }
         if self.kind != kind {
+            self.review = None;
             self.kind = kind;
             self.text.clear();
         }
-        self.text.push_str(delta);
-        if self.text.len() > STREAM_BAND_MAX_BYTES {
-            let mut start = self.text.len() - STREAM_BAND_MAX_BYTES;
-            while !self.text.is_char_boundary(start) {
-                start += 1;
-            }
-            self.text.drain(..start);
-        }
+        self.wrapped_rows.take();
+        self.text.push(delta);
         Ok(())
     }
 
-    /// The rows on screen for the text held so far, newest last, gutter and body
-    /// kept apart. Pure: no terminal query, no stdout, no height parameter beyond
-    /// the `rows` the band was built with.
-    ///
-    /// The gutter is subtracted from the wrap room *before* wrapping rather than
-    /// prefixed afterwards: a row that already fills the window would otherwise
-    /// become one the terminal soft-wraps into two screen rows, and
-    /// [`Self::erase`] would then walk back over the wrong count. That is the
-    /// reason this returns [`BandRow`]s rather than flat strings — the split is
-    /// the property a test can check and a flat row cannot show.
-    pub(crate) fn styled_rows(&self) -> Vec<BandRow> {
-        // The gutter is only affordable if at least [`BAND_MIN_BODY_COLUMNS`] of
-        // body survive beside it. On a window too narrow for both, the row drops
-        // the gutter rather than overflowing: an overflow row is soft-wrapped by
-        // the terminal into two screen rows, and the next [`Self::erase`] would
-        // walk back over the wrong count and eat scrollback. Losing the `∴` on a
-        // 3-column window is recoverable; corrupting scrollback is not.
-        let gutter = self.kind.marker();
-        let affordable = band_width(gutter) + BAND_MIN_BODY_COLUMNS;
-        let (prefix, room) = if usize::from(self.width) >= affordable {
-            let room = usize::from(self.width) - band_width(gutter);
-            (gutter.to_owned(), room as u16)
-        } else {
-            (String::new(), self.width)
-        };
-        let wrapped = wrap_band_text(&self.text, room);
-        let skip = wrapped.len().saturating_sub(self.budget);
-        wrapped[skip..]
-            .iter()
-            .map(|text| BandRow {
-                prefix: prefix.clone(),
-                text: text.clone(),
-            })
-            .collect()
+    fn styled_rows(&self) -> Vec<Line<'static>> {
+        self.styled_text_rows(self.budget)
     }
 
-    /// [`Self::styled_rows`] flattened to what actually goes to the terminal,
-    /// gutter first. The answer rows only — the committed scrollback is the
-    /// conversation, so it must not carry the transient status block.
     pub(crate) fn rows(&self) -> Vec<String> {
-        self.styled_rows()
-            .into_iter()
-            .map(|row| format!("{}{}", row.prefix, row.text))
-            .collect()
+        self.styled_rows().iter().map(Line::to_string).collect()
     }
 
-    /// The band's three blocks as they are painted, top to bottom: the answer,
-    /// then the busy footer, then the draft. Their total is the count
-    /// [`Self::erase`] walks back over, so it can never exceed [`Self::budget`].
-    ///
-    /// The budget is resolved in one pass and the total is capped:
-    /// [`Self::compute_footer_rows`] already trimmed the footer to leave a row for
-    /// prose, the answer then gets what the footer left, and the draft gets what
-    /// both left. A row past the last screen row would scroll the terminal and
-    /// leave the next erase one row off — the failure
-    /// [`transcript_frame_height`] documents, and the corruption this file treats
-    /// as unaffordable.
-    fn block_parts(&self) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
-        // The tail comes off the budget first: it is the prompt box legacy keeps
-        // mounted, so it is the one prompt-side block that must not be trimmed
-        // away by a long answer. The footer then keeps its own reserved rows, and
-        // the answer gets what is left.
-        let tail: Vec<String> = self
-            .tail
-            .iter()
-            .take(self.budget.saturating_sub(self.footer.len()))
-            .cloned()
-            .collect();
-        let footer: Vec<String> = self
-            .footer
-            .iter()
-            .take(self.budget.saturating_sub(tail.len()))
-            .cloned()
-            .collect();
-        let answer_room = self.budget.saturating_sub(footer.len() + tail.len());
-        let answer = Self::flatten(self.styled_text_rows(answer_room));
-        let draft_room = self
-            .budget
-            .saturating_sub(answer.len() + footer.len() + tail.len());
-        // The *newest* draft rows are the ones kept, which is what `set_draft`
-        // did before the budget was shared: the block is prompt-side and its last
-        // row carries the status, so dropping from the head is the loss that hurts
-        // least.
-        let skip = self.draft.len().saturating_sub(draft_room);
-        let draft = self.draft[skip..].to_vec();
-        (answer, footer, draft, tail)
-    }
-
-    /// [`Self::block_parts`] as one vector — what is on screen right now.
     pub(crate) fn block_rows(&self) -> Vec<String> {
-        let (answer, footer, draft, tail) = self.block_parts();
-        let mut block = answer;
-        block.extend(footer);
-        block.extend(draft);
-        block.extend(tail);
-        block
+        self.block_parts().rows.iter().map(Line::to_string).collect()
     }
 
-    /// Replace what is on screen with [`Self::block_parts`], leaving the cursor
-    /// Just below the band so the handler's own stdout writes land under it.
+    /// Paint the block, parking the cursor in the live editor if one is visible.
     ///
     /// Paint the band on this process's terminal, i.e. at the depth
     /// [`colour::level`](crate::tty::colour::level) reports. Delegates to
@@ -20358,85 +19665,88 @@ impl LiveBand {
     /// for what that decides, and for why the row COUNT is deliberately not one of
     /// its outputs — the erase accounting below depends on it staying fixed.
     ///
-    /// A kind that has attributes opens each row with them and resets after it,
-    /// so a band that ends mid-thinking cannot leave the terminal dim-and-italic
-    /// for the host's own stdout write — the committed answer would otherwise
-    /// inherit the thinking voice. An answer kind queues no SGR byte at all,
-    /// which is what keeps its rows byte-identical to the band before reasoning
-    /// existed. The status and draft blocks are prompt-side chrome and always
-    /// print in the plain voice, which is also why they are painted separately.
-    ///
-    /// A block identical to the last one painted is skipped entirely: `printed`
-    /// remembers what was sent, so a tick that moved nothing costs zero bytes.
-    /// That guard is what makes a periodic repaint affordable at all on a renderer
-    /// with no damage-diff (gap #2), where every needless paint is a flicker.
+    /// Thinking attributes end at the row boundary; answer styles end with
+    /// their span. Neither leaks into the footer, the draft or the host's output.
+    /// `printed` compares styles as well as text so an unchanged frame emits no bytes.
     fn repaint_at<W: Write>(&mut self, out: &mut W, level: i8) -> io::Result<()> {
-        // A resize while the turn runs cannot reach the event loop (the
-        // handler owns it), so the band re-reads the width here. The old rows
-        // reflowed with the terminal, `MoveUp(visible)` no longer finds the top
-        // of the block, and each tick appended another prompt box to
-        // scrollback. Start over from a cleared viewport at the new width;
-        // chrome rows are clipped rather than allowed to soft-wrap into rows
-        // the erase count does not know about.
-        if self.resize_guard
-            && let Ok((cols, _)) = crossterm::terminal::size()
-            && cols > 0
-            && cols != self.width
-        {
-            queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
-            self.width = cols;
-            self.visible = 0;
-            self.printed = None;
-            let room = usize::from(cols);
-            self.tail = self
-                .tail
-                .iter()
-                .map(|row| truncate_to_width(row, room))
-                .collect();
-            self.footer = self
-                .footer
-                .iter()
-                .map(|row| truncate_to_width(row, room))
-                .collect();
-            self.draft = self
-                .draft
-                .iter()
-                .map(|row| truncate_to_width(row, room))
-                .collect();
-        }
-        let (answer, footer, draft, tail) = self.block_parts();
+        self.sync_terminal_size(out)?;
+        let painted = self.block_parts();
         let attributes = self.kind.attributes_at(level);
-        let painted: Vec<String> = {
-            let mut all = answer.clone();
-            all.extend(footer.clone());
-            all.extend(draft.clone());
-            all.extend(tail.clone());
-            all
-        };
         if self.printed.as_ref().is_some_and(|last| {
-            last.0 == self.kind
-                && last.1 == level
-                && last.2 == painted
-                && self.visible == painted.len()
+            last.0 == self.kind && last.1 == level && last.2 == painted && self.visible == painted.rows.len()
         }) {
             return Ok(());
         }
         self.erase(out)?;
-        for row in &answer {
-            for attribute in attributes {
-                queue!(out, SetAttribute(*attribute))?;
-            }
-            queue!(out, Print(row.as_str()), Print("\r\n"))?;
-            if !attributes.is_empty() {
-                queue!(out, SetAttribute(Attribute::Reset))?;
-            }
+        for (index, row) in painted.rows.iter().enumerate() {
+            let attributes = if index < painted.answer_rows { attributes } else { &[] };
+            write_band_line(row, level, attributes, out)?;
         }
-        for row in footer.iter().chain(draft.iter()).chain(tail.iter()) {
-            queue!(out, Print(row.as_str()), Print("\r\n"))?;
+        self.visible = painted.rows.len();
+        if let Some((column, row)) = painted.caret {
+            queue!(out, MoveUp((self.visible - row) as u16), MoveToColumn(column))?;
         }
-        self.visible = painted.len();
         self.printed = Some((self.kind, level, painted));
         out.flush()
+    }
+
+    fn sync_terminal_size<W: Write>(&mut self, out: &mut W) -> io::Result<()> {
+        if self.resize_guard
+            && let Ok((width, height)) = crossterm::terminal::size()
+        {
+            self.resize_for(out, width, height)?;
+        }
+        Ok(())
+    }
+
+    fn resize_for<W: Write>(&mut self, out: &mut W, width: u16, height: u16) -> io::Result<()> {
+        if width == 0 || height == 0 {
+            return Ok(());
+        }
+        let budget = self.row_capacity.min(usize::from(height - 1));
+        let changed = self.width != width
+            || self
+                .terminal_height
+                .is_some_and(|previous| previous != height)
+            || self.budget != budget;
+        if changed && self.visible > 0 {
+            let caret = self.printed.as_ref().and_then(|(_, _, frame)| frame.caret);
+            let (column, row) = caret.unwrap_or((0, self.visible));
+            let mut rows = row;
+            if width < self.width && let Some((_, _, printed)) = &self.printed {
+                for (index, line) in printed.rows.iter().take(row + 1).enumerate() {
+                    let mut end = 0;
+                    let cells = line.spans.iter()
+                        .flat_map(|span| span.styled_graphemes(line.style))
+                        .map(|glyph| band_width(glyph.symbol))
+                        .take_while(|n| { end += n; index < row || end <= usize::from(column) });
+                    let (wraps, last) = ink::reflow_line(cells, usize::from(width));
+                    rows += wraps + usize::from(index == row && last == usize::from(width));
+                }
+            }
+            queue!(out, MoveToColumn(0))?;
+            let up = rows.min(usize::from(height - 1)) as u16;
+            if up > 0 {
+                queue!(out, MoveUp(up))?;
+            }
+            queue!(out, Clear(ClearType::FromCursorDown))?;
+            self.visible = 0;
+            self.printed = None;
+            out.flush()?;
+        }
+        self.terminal_height = Some(height);
+        if self.width != width {
+            self.wrapped_rows.take();
+            self.width = width;
+            if let Some(review) = self.review.as_mut() {
+                review.reflow(width, &self.theme);
+            }
+        }
+        self.budget = budget;
+        if changed {
+            self.refresh_footer(Instant::now());
+        }
+        Ok(())
     }
 
     /// Walk back over what the last repaint printed and clear down from there.
@@ -20444,13 +19754,13 @@ impl LiveBand {
         if self.visible == 0 {
             return Ok(());
         }
-        let rows = self.visible as u16;
-        queue!(
-            out,
-            MoveToColumn(0),
-            MoveUp(rows),
-            Clear(ClearType::FromCursorDown)
-        )?;
+        let row = self.printed.as_ref().and_then(|(_, _, frame)| frame.caret)
+            .map_or(self.visible, |(_, y)| y) as u16;
+        queue!(out, MoveToColumn(0))?;
+        if row != 0 {
+            queue!(out, MoveUp(row))?;
+        }
+        queue!(out, Clear(ClearType::FromCursorDown))?;
         self.visible = 0;
         out.flush()
     }
@@ -20466,23 +19776,9 @@ impl LiveBand {
     /// cursor is left below both. The next [`Self::repaint`] paints only text that
     /// arrived after the call.
     ///
-    /// Re-printing [`Self::rows`] rather than accumulating text is deliberate: only
-    /// what the band budget kept was ever on screen, so the commit can never grow
-    /// past the rows the erase accounting already covers.
-    ///
-    /// # The transient blocks survive the commit
-    ///
-    /// [`Self::rows`] is the answer alone, so a commit puts the conversation into
-    /// scrollback and nothing else — the busy footer and the draft are not
-    /// conversation and must not end up in history. But they were on screen, the
-    /// erase above took them off with the answer rows, and nothing else puts them
-    /// back on every platform: the keyboard pump that would repaint the draft is
-    /// Windows-only, and on the interactive path no text streams to trigger a
-    /// repaint either (audit §5: the `AssistantText` feed is gated on
-    /// `registry.stream`). So the commit repaints them itself, which is what makes
-    /// the spinner row appear on Unix at all — once per tool call rather than not
-    /// at all.
-    fn commit_rows<W: Write>(&mut self, out: &mut W, extra: Option<&str>) -> io::Result<()> {
+    /// Commit the bounded live tail, not the page the reader happened to be on.
+    /// The draft and status are repainted below it, never committed to scrollback.
+    fn commit_rows<W: Write>(&mut self, out: &mut W, extra: Option<(TranscriptKind, &str)>) -> io::Result<()> {
         self.commit_rows_at(out, extra, crate::tty::colour::level())
     }
 
@@ -20495,25 +19791,33 @@ impl LiveBand {
     fn commit_rows_at<W: Write>(
         &mut self,
         out: &mut W,
-        extra: Option<&str>,
+        extra: Option<(TranscriptKind, &str)>,
         level: i8,
     ) -> io::Result<()> {
-        let rows = self.rows();
+        self.sync_terminal_size(out)?;
+        let extra: Vec<_> = extra.into_iter().map(|(kind, body)| Line::from(kind.compact_row(body, usize::from(self.width)))).collect();
+        self.commit_activity_lines(out, &extra, level)
+    }
+
+    fn commit_activity_lines<W: Write>(
+        &mut self,
+        out: &mut W,
+        extra: &[Line<'static>],
+        level: i8,
+    ) -> io::Result<()> {
+        self.finish_thinking(out)?;
+        self.review = None;
+        let rows = self.styled_rows();
         let attributes = self.kind.attributes_at(level);
         self.erase(out)?;
         for row in &rows {
-            for attribute in attributes {
-                queue!(out, SetAttribute(*attribute))?;
-            }
-            queue!(out, Print(row.as_str()), Print("\r\n"))?;
-            if !attributes.is_empty() {
-                queue!(out, SetAttribute(Attribute::Reset))?;
-            }
+            write_band_line(row, level, attributes, out)?;
         }
-        if let Some(extra) = extra {
-            queue!(out, Print(extra), Print("\r\n"))?;
+        for row in extra {
+            write_band_line(row, level, &[], out)?;
         }
         self.text.clear();
+        self.wrapped_rows.take();
         self.kind = BandKind::Assistant;
         self.visible = 0;
         // The screen now holds committed scrollback, not the band's block, so the
@@ -20556,10 +19860,31 @@ fn commit_tool_activity<W: Write>(
     band: &mut LiveBand,
     entry: &TranscriptEntry,
 ) -> io::Result<bool> {
-    let Some(row) = tool_activity_row(entry, band.width) else {
+    if band.width == 0 {
         return Ok(false);
+    }
+    band.sync_terminal_size(out)?;
+    let level = colour::level();
+    let mut rows = match entry.kind {
+        TranscriptKind::ToolUse => {
+            let call = ui::tool_activity::Call::new(entry);
+            if let Some(id) = entry.id.as_ref().filter(|id| !id.is_empty() && band.frame.is_some()) {
+                band.pending_tools.insert(id.clone(), call);
+                Vec::new()
+            } else {
+                call.rows(band.width, &band.theme, level, None)
+            }
+        }
+        TranscriptKind::ToolResult => {
+            let mut rows = entry.id.as_ref().and_then(|id| band.pending_tools.remove(id)).map_or_else(Vec::new, |call| call.rows(band.width, &band.theme, level, Some(entry.error)));
+            rows.extend(ui::tool_activity::result_rows(entry, band.width, &band.theme, false));
+            if rows.is_empty() { return Ok(false); }
+            rows
+        }
+        _ => return Ok(false),
     };
-    band.commit_rows(out, Some(&row))?;
+    if entry.kind == TranscriptKind::ToolResult && band.frame.is_some() { rows.push(Line::default()); }
+    band.commit_activity_lines(out, &rows, level)?;
     Ok(true)
 }
 
@@ -20612,6 +19937,9 @@ fn commit_tool_entry_to_band<W: Write>(out: &mut W, entry: &TranscriptEntry) -> 
         return Ok(false);
     };
     let now = Instant::now();
+    if matches!(entry.kind, TranscriptKind::ToolUse | TranscriptKind::ToolResult) {
+        band.review = None;
+    }
     note_tool_progress(band, entry, now);
     band.refresh_footer(now);
     match band.note_collapse_entry(entry) {
@@ -20727,7 +20055,7 @@ impl LiveBand {
             }
             // A user prompt or an answer is not something the collapse layer
             // groups on; it breaks an open run in legacy too, and its own row is
-            // the host's to write (`tool_activity_text` returns `None` for it).
+            // the host's to write.
             None if self.collapsed_run.is_empty() => return CollapseStep::Pass,
             None => return CollapseStep::FlushAndPass,
         }
@@ -20815,12 +20143,7 @@ impl LiveBand {
                     // gets: a row the terminal soft-wraps would put `visible` off
                     // by one, which is the corruption [`LiveBand::erase`] exists to
                     // avoid.
-                    let row = format!(
-                        "{}{}",
-                        TranscriptKind::ToolUse.marker(),
-                        truncate_to_width(&text, usize::from(self.width).max(1))
-                    );
-                    self.commit_rows(out, Some(&row))?;
+                    self.commit_rows(out, Some((TranscriptKind::ToolUse, &text)))?;
                     wrote = true;
                 }
                 CollapseOutput::Pass(message) => {
@@ -20836,7 +20159,7 @@ impl LiveBand {
                         // `wrote` only on an actual write: the caller uses it to
                         // decide whether the band erased rows and the busy draft
                         // must be repainted, and a blank result row
-                        // (`tool_activity_text` returns `None`) erases nothing.
+                        // with no visible activity erases nothing.
                         if commit_tool_activity(out, self, &entry)? {
                             wrote = true;
                         }
@@ -20912,7 +20235,15 @@ fn band_width(text: &str) -> usize {
     ratatui::text::Span::raw(text).width()
 }
 
-/// Break `text` into rows of at most `max(width, 2)` display columns.
+#[cfg(test)]
+fn wrap_assistant_plain_text(text: &str, width: u16) -> Vec<String> {
+    copy_layout::MessageRow::plain_assistant(&display_multiline_text(text), usize::from(width), "")
+        .into_iter()
+        .map(|row| row.line.to_string())
+        .collect()
+}
+
+/// Break `text` into rows of at most `max(width, 1)` display columns.
 ///
 /// Every row is guaranteed to fit: a row the terminal soft-wraps takes a second
 /// screen row, and the repaint's erase count would then walk back over the wrong
@@ -20922,7 +20253,7 @@ fn band_width(text: &str) -> usize {
 /// text, not a preserved column layout; that is what "no markdown dependency"
 /// buys back in rows.
 fn wrap_band_text(text: &str, width: u16) -> Vec<String> {
-    let room = usize::from(width).max(2);
+    let room = usize::from(width).max(1);
     let mut rows: Vec<String> = Vec::new();
     if text.trim().is_empty() {
         return rows;
@@ -20980,17 +20311,24 @@ fn flush_band_line(line: &mut String, line_width: &mut usize, rows: &mut Vec<Str
 
 /// Split a string into consecutive pieces of at most `room` display columns.
 fn cut_to_columns(text: &str, room: usize) -> Vec<String> {
+    use ratatui::{style::Style, text::Span};
+
     let mut pieces = Vec::new();
     let mut piece = String::new();
     let mut width = 0usize;
-    for ch in text.chars() {
-        let ch_width = band_width(&ch.to_string());
-        if !piece.is_empty() && width + ch_width > room {
+    for glyph in Span::raw(text).styled_graphemes(Style::default()) {
+        let symbol_width = band_width(glyph.symbol);
+        if !piece.is_empty() && width + symbol_width > room {
             pieces.push(std::mem::take(&mut piece));
             width = 0;
         }
-        piece.push(ch);
-        width += ch_width;
+        if symbol_width > room {
+            piece.push('…');
+            width += 1;
+        } else {
+            piece.push_str(glyph.symbol);
+            width += symbol_width;
+        }
     }
     if !piece.is_empty() {
         pieces.push(piece);
@@ -21023,8 +20361,91 @@ pub(crate) fn report_turn_event(event: TurnEvent) {
     let Some(band) = slot.as_mut() else {
         return;
     };
-    band.refresh_footer(Instant::now());
     let _ = band.apply(&mut io::stdout(), &event);
+}
+
+pub(crate) fn write_interactive_answer(text: &str, out: &mut dyn Write) -> io::Result<()> {
+    let (width, _) = crossterm::terminal::size().unwrap_or((80, 24));
+    write_interactive_answer_at(text, width, colour::level(), out)?;
+    let summary = band_slot().lock().ok().and_then(|slot| {
+        let band = slot.as_ref()?;
+        let text = band.turn_chrome.as_ref()?.duration_line()?;
+        Some(Line::styled(truncate_to_width(&text, usize::from(width)), band.theme.style("inactive").unwrap_or_default()))
+    });
+    if let Some(summary) = summary {
+        out.write_all(b"\r\n")?;
+        write_styled_line(&summary, colour::level(), out)?;
+        out.write_all(b"\r\n")?;
+    }
+    if !text.trim().is_empty() {
+        out.write_all(b"\r\n")?;
+    }
+    out.flush()
+}
+
+fn write_interactive_answer_at(
+    text: &str,
+    width: u16,
+    level: i8,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let rows = ui::assistant_rows(text, width, &theme::current());
+    if rows.is_empty() {
+        out.write_all(b"\r\n")?;
+    }
+    for row in &rows {
+        write_styled_line(row, level, out)?;
+        out.write_all(b"\r\n")?;
+    }
+    out.flush()
+}
+
+fn write_submitted_prompt(
+    text: &str,
+    width: u16,
+    theme: &theme::Theme,
+    level: i8,
+    out: &mut dyn Write,
+) -> io::Result<()> {
+    let entry = TranscriptEntry::user(text);
+    for row in ui::literal_message_rows(&entry, theme, usize::from(width)) {
+        if row.style.bg.is_some() && let Some(fill) = ui::ansi_at(level, row.style) {
+            write!(out, "{fill}\x1b[K\x1b[0m")?;
+        }
+        write_styled_line(&row, level, out)?;
+        out.write_all(b"\r\n")?;
+    }
+    out.flush()
+}
+
+fn write_styled_line(row: &Line<'_>, level: i8, out: &mut dyn Write) -> io::Result<()> {
+    for span in &row.spans {
+        if let Some(style) = ui::ansi_at(level, row.style.patch(span.style)) {
+            out.write_all(style.as_bytes())?;
+            out.write_all(span.content.as_bytes())?;
+            out.write_all(b"\x1b[0m")?;
+        } else {
+            out.write_all(span.content.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn write_band_line<W: Write>(
+    row: &Line<'_>,
+    level: i8,
+    attributes: &[Attribute],
+    out: &mut W,
+) -> io::Result<()> {
+    for attribute in attributes {
+        queue!(out, SetAttribute(*attribute))?;
+    }
+    write_styled_line(row, level, out)?;
+    out.write_all(b"\r\n")?;
+    if !attributes.is_empty() {
+        queue!(out, SetAttribute(Attribute::Reset))?;
+    }
+    Ok(())
 }
 
 /// Report one in-flight tool progress payload to the TUI's live band.
@@ -21073,6 +20494,16 @@ pub(crate) fn publish_turn_tick() {
     with_band_output(|out| {
         let mut out = out;
         let _ = band.tick(&mut out, Instant::now());
+    });
+}
+
+fn page_stream_preview(direction: live_review::Direction) {
+    let Ok(mut slot) = band_slot().lock() else { return };
+    let Some(band) = slot.as_mut() else { return };
+    with_band_output(|mut out| {
+        if band.sync_terminal_size(&mut out).is_ok() && band.page(direction) {
+            let _ = band.repaint(&mut out);
+        }
     });
 }
 
@@ -21225,12 +20656,14 @@ pub(crate) fn band_frame_live() -> bool {
 /// free row the band is not armed at all — [`stream_band_live`] then reports
 /// false and the host stops feeding it, which is what keeps a 1-row terminal
 /// byte-identical to the run that had no band.
-fn arm_stream_band(width: u16, rows: usize) {
+fn arm_stream_band(width: u16, rows: usize, bindings: &[keybindings::Binding]) {
     if rows == 0 {
         return;
     }
     if let Ok(mut slot) = band_slot().lock() {
-        *slot = Some(LiveBand::with_rows(width, rows));
+        let mut band = LiveBand::with_rows(width, rows);
+        band.review_enabled = live_band_layout::page_keys_available(bindings);
+        *slot = Some(band);
     }
 }
 
@@ -21286,7 +20719,7 @@ fn release_stream_band_to_with<W: Write>(
 ///
 /// This Windows-only port has no Unix cooked-console branch: the band is the
 /// input display here, so the draft is painted whenever a band is armed.
-pub(crate) fn publish_busy_draft(build: &dyn Fn(u16) -> Vec<String>) {
+pub(crate) fn publish_busy_draft(build: &dyn Fn(u16) -> (Vec<String>, bool, Option<(u16, usize)>)) {
     let Ok(mut slot) = band_slot().lock() else {
         return;
     };
@@ -21302,18 +20735,26 @@ pub(crate) fn publish_busy_draft(build: &dyn Fn(u16) -> Vec<String>) {
     if band.frame.is_none() {
         return;
     }
-    let width = band.width();
-    let rows = build(width);
-    with_band_output(|out| {
-        let mut out = out;
-        let _ = band.set_draft(&mut out, rows);
+    with_band_output(|mut out| {
+        if band.sync_terminal_size(&mut out).is_ok() {
+            let (rows, multiline, caret) = build(band.width());
+            let _ = band.set_editor(&mut out, rows, multiline, caret);
+        }
     });
+}
+
+fn publish_busy_mode(mode: crate::permissions::PermissionMode) {
+    let Ok(mut slot) = band_slot().lock() else { return };
+    let Some(band) = slot.as_mut() else { return };
+    let Some(chrome) = band.turn_chrome.as_mut() else { return };
+    chrome.mode = ui::mode_segment(mode, &chrome.cycle_shortcut, &band.theme);
+    with_band_output(|mut out| { let _ = band.repaint(&mut out); });
 }
 
 /// Pin the prompt frame under the armed band (`LiveBand::tail`), so the input
 /// box stays on screen for the turn the way legacy's mounted `PromptInput`
 /// does. No band armed (a `-p` run, a too-short terminal) is a no-op.
-pub(crate) fn publish_busy_tail(rows: Vec<String>) {
+fn publish_busy_tail(rows: Vec<String>, chrome: turn_chrome::TurnChrome) {
     let Ok(mut slot) = band_slot().lock() else {
         return;
     };
@@ -21322,8 +20763,38 @@ pub(crate) fn publish_busy_tail(rows: Vec<String>) {
     };
     with_band_output(|out| {
         let mut out = out;
+        if let Some(frame) = band.frame.as_ref() {
+            band.composer = Some((frame.clone(), rows.clone()));
+            band.turn_chrome = Some(chrome);
+        }
         let _ = band.set_tail(&mut out, rows);
     });
+}
+
+/// A queued prompt runs in the host loop without returning to the idle TUI.
+pub(crate) fn start_queued_prompt(text: Option<&str>) -> io::Result<()> {
+    let Ok(mut slot) = band_slot().lock() else { return Ok(()) };
+    let Some(band) = slot.as_mut() else { return Ok(()) };
+    let Some((mut frame, tail)) = band.composer.clone() else { return Ok(()) };
+    with_band_output(|mut out| {
+        band.sync_terminal_size(&mut out)?;
+        band.erase(&mut out)?;
+        band.printed = None;
+        if let Some(prompt) = text {
+            write_submitted_prompt(prompt, band.width, &band.theme, colour::level(), &mut out)?;
+            out.write_all(b"\r\n")?;
+        }
+        let now = Instant::now();
+        if let Some(chrome) = band.turn_chrome.as_mut() { chrome.restart(now); }
+        frame.started_at = now;
+        frame.ticked_at = now;
+        frame.spinner = 0;
+        band.set_frame(frame);
+        band.tail = tail;
+        (band.draft, band.draft_multiline, band.draft_caret) = busy_turn::next_turn_draft(band.width);
+        band.refresh_footer(now);
+        band.repaint(&mut out)
+    })
 }
 
 /// Disarms the band when the handler scope ends, including on an early `?` —
@@ -21340,10 +20811,23 @@ pub(crate) fn publish_busy_tail(rows: Vec<String>) {
 /// rows are ordinary scrollback: text the user was shown anyway.
 struct StreamBandGuard;
 
+struct BusyKeyboardGuard;
+
+impl Drop for BusyKeyboardGuard {
+    fn drop(&mut self) {
+        let _ = busy_turn::fold();
+    }
+}
+
 impl StreamBandGuard {
     /// Arms the band for one turn. See [`arm_stream_band`].
+    #[cfg(test)]
     fn arm(width: u16, rows: usize) -> Self {
-        arm_stream_band(width, rows);
+        Self::arm_for(width, rows, &[])
+    }
+
+    fn arm_for(width: u16, rows: usize, bindings: &[keybindings::Binding]) -> Self {
+        arm_stream_band(width, rows, bindings);
         Self
     }
 }
@@ -21369,6 +20853,7 @@ impl InteractiveState {
             return false;
         }
         self.sink_revision = sink.revision;
+        self.transcript_revision = self.transcript_revision.wrapping_add(1);
         self.transcript = sink.entries.clone();
         true
     }
@@ -21378,7 +20863,7 @@ impl InteractiveState {
     /// `handleMultiClick`/`handleSelectionDrag` (`src/ink/ink.tsx:1328-1357`).
     ///
     /// `col`/`row` are FRAME coordinates (0-indexed into `rows`, the plain
-    /// text of the last rendered frame — see [`mouse_frame_row`] for the
+    /// text of the last rendered frame — see [`InlineRenderer::mouse_frame_row`] for the
     /// terminal-to-frame mapping the loop applies first). `rows` stands in
     /// for legacy's screen buffer: word bounds are read from it, and the
     /// same ASCII-exact caveat [`selection::word_bounds_at`] documents
@@ -21595,6 +21080,40 @@ fn action_runs_prompt_turn(action: &Result<Action>) -> bool {
     )
 }
 
+pub(crate) fn bypass_remote_environment() -> bool {
+    let kind = std::env::var("CLAUDE_CODE_ENVIRONMENT_KIND").ok();
+    crate::config::env_truthy(crate::cli_args::REMOTE_ENV)
+        || std::env::var_os("SSH_CONNECTION").is_some()
+        || kind.as_deref() == Some("bridge")
+        || crate::plans::is_remote_environment(kind.as_deref())
+}
+
+fn local_bypass_reply(
+    text: &str,
+    state: &mut InteractiveState,
+    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
+) -> Result<String> {
+    const USAGE: &str = "Usage: /bypass on | /bypass off (this session only; not saved to settings).";
+    let parsed = slash::parse(text)
+        .filter(|parsed| parsed.name == "bypass" && !parsed.is_mcp)
+        .ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
+    let enabled = match parsed.arguments.trim_matches(' ') {
+        "" => None,
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => anyhow::bail!("{USAGE}"),
+    };
+    if let Some(enabled) = enabled {
+        apply_mode_reply(state, handle(InteractiveRequest::SetBypass(enabled))?)?;
+    }
+    let mode = state.permission_mode;
+    let status = if mode == permissions::PermissionMode::BypassPermissions { "on" } else { "off" };
+    Ok(format!(
+        "Permission bypass: {status} (mode: {}).\nRisk: tools may edit files or run commands without asking.\n{USAGE}",
+        mode.as_str()
+    ))
+}
+
 /// Whether this submission starts a model turn, decided BEFORE dispatch.
 ///
 /// Legacy mounts the spinner only for a prompt turn; a local command such as
@@ -21653,41 +21172,6 @@ fn recordable_local_command(
     Some((text.trim().to_owned(), output))
 }
 
-/// Split a turn-end drain into the `/plan <description>` prompt and the entries
-/// that must go back into the queue.
-///
-/// `plan.tsx:83-90` submits the description as the next query, so the TUI's
-/// `/plan` arm has to pull exactly that entry back out of the shared queue the
-/// handler just pushed it into. It matches on the description text rather than
-/// taking the first non-empty entry: `take_turn_end` batches consecutive plain
-/// prompts into one [`BatchedDrain`], and `old prompt` + `description` merge to
-/// `"old prompt\ndescription"`, which no shape-based rule can tell apart from a
-/// lone description. Matching also means an unqueued description (the handler
-/// took the display/open arm instead) can never swallow a pre-existing prompt.
-///
-/// The returned commands keep their drain order — batches first, then each
-/// batch's members — so re-enqueueing them in order preserves the queue's
-/// relative order. With no match, every drained command comes back and the
-/// description is `None`.
-fn take_plan_description(
-    drained: Vec<BatchedDrain>,
-    description: &str,
-) -> (Option<String>, Vec<QueuedCommand>) {
-    let mut taken = None;
-    let mut keep = Vec::new();
-    for batch in drained {
-        for command in batch.batch {
-            let text = command.value.extract_text();
-            if taken.is_none() && !description.is_empty() && text == description {
-                taken = Some(text);
-            } else {
-                keep.push(command);
-            }
-        }
-    }
-    (taken, keep)
-}
-
 /// Open the push-to-talk worker for this session.
 ///
 /// The endpoint and bearer come from [`crate::voice::session::SessionConfig`],
@@ -21725,13 +21209,9 @@ fn pump_voice_session(
 /// and raw mode off, so its ordinary stdout writes land in scrollback above
 /// the prompt instead of being clobbered by the next frame.
 /// First-run onboarding host: raw-mode key loop, then the legacy writes.
-fn run_onboarding(
-    config_home: &std::path::Path,
-    (width, _height): (u16, u16),
-    provider_only: bool,
-) -> Result<()> {
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+fn run_onboarding(config_home: &std::path::Path, provider_only: bool) -> Result<()> {
+    use console_oauth_flow::{OnboardingKey, OnboardingStage, OnboardingWizard};
+    use crossterm::event::{Event, KeyCode, KeyModifiers};
     use std::io::Write as _;
 
     let config_file = config_home.join("config.json");
@@ -21754,7 +21234,7 @@ fn run_onboarding(
         .get("theme")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("dark");
-    let mut wizard = console_oauth_flow::OnboardingWizard::new(theme);
+    let mut wizard = OnboardingWizard::new(theme);
     if let Some(entry) = current_onboarding_provider(&loaded.config) {
         wizard = wizard.with_persisted_provider(entry);
     }
@@ -21763,61 +21243,45 @@ fn run_onboarding(
     }
 
     let mut stdout = std::io::stdout();
-    enable_raw_mode().context("could not enable terminal raw mode")?;
-    let guard = RawModeGuard;
-    let mut painted = 0usize;
-    let result = (|| -> Result<()> {
-        loop {
-            if painted > 0 {
-                queue!(stdout, crossterm::cursor::MoveUp(painted as u16))?;
-            }
-            queue!(
-                stdout,
-                crossterm::terminal::Clear(crossterm::terminal::ClearType::FromCursorDown)
-            )?;
-            let lines = wizard.screen(width as usize);
-            for line in &lines {
-                writeln!(stdout, "{line}")?;
-            }
-            stdout.flush()?;
-            painted = lines.len();
-
-            let Event::Key(key) = event::read()? else {
-                continue;
-            };
-            if key.kind == KeyEventKind::Release {
-                continue;
-            }
-            let onboarding_key = match key.code {
-                KeyCode::Up => console_oauth_flow::OnboardingKey::Previous,
-                KeyCode::Down => console_oauth_flow::OnboardingKey::Next,
-                KeyCode::Enter => console_oauth_flow::OnboardingKey::Accept,
-                KeyCode::Esc => console_oauth_flow::OnboardingKey::Escape,
-                KeyCode::Backspace => console_oauth_flow::OnboardingKey::Backspace,
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    console_oauth_flow::OnboardingKey::Interrupt
+    question_dialog::run_modal(
+        &mut stdout,
+        &mut wizard,
+        OnboardingWizard::render_in,
+        |wizard, event| {
+            if let Event::Paste(text) = &event {
+                for character in text.chars().filter(|character| !character.is_control()) {
+                    wizard.handle_key(OnboardingKey::Char(character));
                 }
-                KeyCode::Char(character) => console_oauth_flow::OnboardingKey::Char(character),
-                _ => continue,
-            };
-            if wizard.stage() == console_oauth_flow::OnboardingStage::Success
-                && onboarding_key == console_oauth_flow::OnboardingKey::Accept
-            {
-                break;
+                return None;
             }
-            if provider_only && onboarding_key == console_oauth_flow::OnboardingKey::Escape {
-                break;
+            let Event::Key(key) = event else {
+                return None;
+            };
+            let onboarding_key = match key.code {
+                KeyCode::Up => OnboardingKey::Previous,
+                KeyCode::Down => OnboardingKey::Next,
+                KeyCode::Enter => OnboardingKey::Accept,
+                KeyCode::Esc => OnboardingKey::Escape,
+                KeyCode::Backspace => OnboardingKey::Backspace,
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    OnboardingKey::Interrupt
+                }
+                KeyCode::Char(character) if !character.is_control() => {
+                    OnboardingKey::Char(character)
+                }
+                _ => return None,
+            };
+            if (wizard.stage() == OnboardingStage::Success
+                && onboarding_key == OnboardingKey::Accept)
+                || (provider_only && onboarding_key == OnboardingKey::Escape)
+            {
+                return Some(());
             }
             wizard.handle_key(onboarding_key);
-            if wizard.stage() == console_oauth_flow::OnboardingStage::Cancelled {
-                break;
-            }
-        }
-        Ok(())
-    })();
-    drop(guard);
-    let _ = disable_raw_mode();
-    result?;
+            (wizard.stage() == OnboardingStage::Cancelled).then_some(())
+        },
+        (),
+    )?;
     let Some(outcome) = wizard.outcome() else {
         if provider_only {
             return Ok(());
@@ -21839,8 +21303,7 @@ fn run_onboarding(
 }
 
 pub fn run_provider_onboarding(config_home: &std::path::Path) -> Result<()> {
-    let size = crossterm::terminal::size().unwrap_or((80, 24));
-    run_onboarding(config_home, size, true)
+    run_onboarding(config_home, true)
 }
 
 /// legacy `readCurrentCustomApiProvider()` over the persisted document.
@@ -21886,10 +21349,12 @@ fn run_tui(
     permission_mode: permissions::PermissionMode,
     session_id: Option<&str>,
     prefill: Option<&str>,
+    initial_client: Option<ClientIdentity>,
     shutdown: &ShutdownController,
     dispatch_for: &impl Fn(&str, Option<&str>) -> Result<Action>,
     suggestions_for: &impl Fn(&str) -> Result<Vec<crate::command_registry::DiscoveredCommand>>,
     queue: &TurnQueue,
+    live_controls: Option<LiveControls>,
 ) -> Result<()> {
     use crossterm::event::{self, Event, KeyEventKind};
     use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size};
@@ -21905,7 +21370,7 @@ fn run_tui(
     // `rust/tty/console_oauth_flow.rs`; this host paints it, persists its
     // answer and exports the runtime env it names.
     if let Ok(paths) = crate::bootstrap::LifecyclePaths::resolve() {
-        run_onboarding(&paths.config_dir, (width, height), false)?;
+        run_onboarding(&paths.config_dir, false)?;
     }
     let mut state = InteractiveState::open(
         project.clone(),
@@ -21916,6 +21381,9 @@ fn run_tui(
     // enqueued while busy would sit in a second, never-drained instance.
     state.queue = queue.clone();
     state.permission_mode = permission_mode;
+    if let Some(client) = initial_client {
+        state.identity.apply_client(client);
+    }
     // `--prefill`: seed the editor BEFORE the first paint, the way legacy's
     // `useState(() => consumeEarlyInput())` (`src/screens/REPL.tsx:1363`) makes
     // the text part of the initial render rather than a post-mount repaint.
@@ -22113,77 +21581,33 @@ fn run_tui(
         keybindings::keybindings_path(),
     );
 
-    // The `@` file search. `project` is the process cwd captured at the top of
-    // this function — legacy's `getCwd()` (`fileSuggestions.ts:18`), which is
-    // the root its index is built under.
-    //
-    // The answer is cached for half a second rather than recomputed per
-    // keystroke. A directory walk is orders of magnitude more expensive than
-    // the in-memory slash registry the slash path queries, and the prompt
-    // repaints on every key: without the cache, holding a key down inside an
-    // `@`-token would walk the tree once per character. Legacy gets the same
-    // effect from a prebuilt index; this port buys it with a timestamp.
-    const FILE_SUGGESTION_TTL: Duration = Duration::from_millis(500);
     let root = std::path::PathBuf::from(&project);
-    // The config-directory Markdown files legacy merges into the same `@` list
-    // (`getClaudeConfigFiles`, `fileSuggestions.ts:445-455`, merged at
-    // `:535-543`). The root rule is the one `command_registry::discover_commands`
-    // uses: managed always, user and project under the enabled setting sources,
-    // with this session's project as both the walk root and the stop boundary.
-    let suggestion_home = crate::config::home_dir();
-    let suggestion_legacy_home = crate::session::legacy_config_home().ok();
-    let suggestion_rust_home = crate::config::claudex_home();
-    let suggestion_managed = crate::config::managed_settings_dir();
-    let suggestion_enabled = crate::config::enabled_setting_sources();
-    let suggestion_inputs = crate::markdown_config::MarkdownRootInputs {
-        // `config_markdown_files` replaces this with each
-        // `CLAUDE_CONFIG_DIRECTORIES` entry before resolving roots.
-        subdir: "",
-        generations: &[".claudex", ".claude"],
-        cwd: &root,
-        home: suggestion_home.as_deref(),
-        legacy_home: suggestion_legacy_home.as_deref(),
-        rust_home: suggestion_rust_home.as_deref(),
-        managed_base: Some(&suggestion_managed),
-        session_root: Some(&root),
-        gates: crate::markdown_config::MarkdownSourceGates {
-            // Managed is unconditional in legacy (`markdownConfigLoader.ts:339`).
-            managed: true,
-            user: suggestion_enabled.contains(&crate::config::SettingSource::User),
-            project: suggestion_enabled.contains(&crate::config::SettingSource::Project),
-        },
+    let home = crate::config::home_dir();
+    let legacy_home = crate::session::legacy_config_home().ok();
+    let rust_home = crate::config::claudex_home();
+    let managed = crate::config::managed_settings_dir();
+    let sources = crate::config::enabled_setting_sources();
+    let gates = crate::markdown_config::MarkdownSourceGates {
+        managed: true,
+        user: sources.contains(&crate::config::SettingSource::User),
+        project: sources.contains(&crate::config::SettingSource::Project),
     };
-    let file_cache: std::cell::RefCell<Option<(Instant, String, Vec<Suggestion>)>> =
-        std::cell::RefCell::new(None);
-    let files_for = |needle: &str| -> Vec<Suggestion> {
-        if let Some((at, cached_needle, cached)) = file_cache.borrow().as_ref() {
-            if cached_needle == needle && at.elapsed() < FILE_SUGGESTION_TTL {
-                return cached.clone();
-            }
-        }
-        let found = file_suggestions::candidates_with_config_roots(
-            &root,
-            needle,
-            file_suggestions::MAX_SUGGESTIONS,
-            &suggestion_inputs,
-        )
-        .into_iter()
-        .map(|candidate| {
-            Suggestion::file(if candidate.directory {
-                format!("{}/", candidate.path)
-            } else {
-                candidate.path
-            })
-        })
-        .collect::<Vec<_>>();
-        *file_cache.borrow_mut() = Some((Instant::now(), needle.to_owned(), found.clone()));
-        found
-    };
+    let mut file_index = file_suggestions::LiveFileIndex::new(move || {
+        let files = crate::markdown_config::config_markdown_files(&crate::markdown_config::MarkdownRootInputs {
+            subdir: "",
+            generations: &[".claudex", ".claude"],
+            cwd: &root,
+            home: home.as_deref(),
+            legacy_home: legacy_home.as_deref(),
+            rust_home: rust_home.as_deref(),
+            managed_base: Some(&managed),
+            session_root: Some(&root),
+            gates,
+        });
+        file_suggestions::FileIndex::scan(&root, &files)
+    });
 
-    // Plain-text rows of the last rendered frame: the screen-buffer
-    // stand-in mouse selection reads word bounds from. Updated on every
-    // draw, before the mouse arm can see an event.
-    let mut frame_rows: Vec<String> = Vec::new();
+    let mut cached_transcript_rows = ui::ExpandedLayout::default();
 
     // Push-to-talk. The worker (microphone + `voice_stream`) lives on its own
     // thread — see [`crate::voice::session`] — because `finalize` blocks for its
@@ -22243,7 +21667,7 @@ fn run_tui(
                     .collect();
                 state.set_home_panels(todos, teammates);
             }
-            refresh_suggestions(&mut state, suggestions_for, &files_for)?;
+            refresh_live_suggestions(&mut state, suggestions_for, &mut file_index)?;
             // The `keybindings.json` reload. `poll` is one throttled `stat`
             // (200 ms, `FILE_STABILITY_POLL_INTERVAL`); an event only appears
             // once the file has held still for 500 ms, which is chokidar's
@@ -22310,6 +21734,16 @@ fn run_tui(
                     controller.note_shown(prompt_suggestion::now_ms());
                 }
             }
+            // The frame, drag-scroll and follow calculations must all use the
+            // same terminal geometry. Resize events can be missed or coalesced,
+            // so reconcile the size before computing transcript rows or offsets.
+            if let Ok(current) = size()
+                && current.0 > 0
+                && current.1 > 0
+                && current != state.size
+            {
+                state.apply(InputEvent::Resize(current.0, current.1), Instant::now());
+            }
             // Drag-to-scroll (`useDragToScroll`,
             // `ScrollKeybindingHandler.tsx:632-792`). The loop IS the timer: a
             // due tick moves the viewport and shifts the selection before the
@@ -22323,21 +21757,12 @@ fn run_tui(
             // the same delta (`render-node-to-output.ts:745-795` →
             // `ink.tsx:461-513`). This is the producer the selection seam
             // needs; without it `scroll_offset` only moved on host/keys.
-            state.apply_follow_scroll();
-            // The frame must be laid out for the terminal the user is looking
-            // at. `Event::Resize` normally carries the change, but a missed or
-            // coalesced event leaves `state.size` on the old width and every
-            // full-width rule then soft-wraps — the stretched frame this port
-            // showed after a window resize. One `size()` per pass is cheap and
-            // makes the next `ui::render` use the real width.
-            if let Ok(current) = size()
-                && current != state.size
-            {
-                state.apply(InputEvent::Resize(current.0, current.1), Instant::now());
-                // Reset viewport when polling detects size change, not just when Event::Resize fires
-                renderer.reset_viewport()?;
-            }
-            let mut rendered = ui::render(&state, state.size.0, now);
+            let width = state.size.0;
+            let revision = group_revision();
+            let transcript_rows = cached_transcript_rows.frame_rows(&state, width);
+            state.apply_follow_scroll_with_rows(transcript_rows.as_deref(), revision);
+            let mut rendered =
+                ui::render_with_transcript_rows(&state, width, now, transcript_rows.as_deref());
             // Selection highlight, the port of `applySelectionOverlay`
             // (`selection.ts:893-917`, called at `ink.tsx:539`): rewrite the
             // styles of the selected cells in the frame buffer itself, so the
@@ -22356,11 +21781,8 @@ fn run_tui(
             // Gated on the transcript screen for the same reason legacy gates it
             // on the alt-screen (`ink.tsx:536`): a selection belongs to the
             // scrollback, and the prompt screen has no scrollbox to select in.
-            if state.screen == Screen::Transcript {
-                let gutter: Vec<usize> = frame_rows
-                    .iter()
-                    .map(|row| transcript_no_select_prefix(row))
-                    .collect();
+            if let Some(frame) = state.frame_copy.borrow().as_ref() {
+                let gutter: Vec<usize> = frame.layouts.iter().map(|layout| layout.prefix).collect();
                 selection::apply_selection_overlay(
                     &mut rendered.buffer,
                     &state.selection,
@@ -22368,11 +21790,11 @@ fn run_tui(
                     &gutter,
                 );
             }
-            frame_rows = ui::plain_rows(&rendered.buffer);
+            let frame_rows = || ui::plain_rows(&rendered.buffer);
             // The OSC 8 regions `ui::render` just published for this frame, so
             // the paint and the click lookup share one map (`getHyperlinkAt`
             // reads the same screen legacy does, `ink.tsx:1293-1303`).
-            renderer.draw_with_links(&rendered, state.frame_links().as_slice())?;
+            renderer.draw_with_links(&rendered, state.frame_links().as_slice(), state.size)?;
 
             // The wait is the smaller of the loop's idle cadence, the next
             // auto-scroll deadline, and "immediately" while the follow still
@@ -22389,10 +21811,10 @@ fn run_tui(
             // Poll its channel on every pass instead of sleeping through a fast
             // result (especially important for the dead-loopback parity probe).
             let poll_for =
-                if state.settings_dialog.as_ref().is_some_and(|dialog| {
+                if state.pending_file_suggestions || state.settings_dialog.as_ref().is_some_and(|dialog| {
                     dialog.tab() == SettingsTab::Usage && dialog.usage.loading()
                 }) {
-                    Duration::from_millis(10)
+                    poll_for.min(Duration::from_millis(10))
                 } else {
                     poll_for
                 };
@@ -22422,8 +21844,20 @@ fn run_tui(
                 Event::Key(key)
                     if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
                 {
-                    match state.apply(state.map_key(&key), Instant::now()) {
-                        InteractiveOutcome::Submit(text) => {
+                    let event = state
+                        .native_overlay_text_paste(
+                            &key,
+                            std::env::var_os("SSH_CONNECTION").is_some(),
+                            Instant::now(),
+                        )
+                        .unwrap_or_else(|| state.map_key(&key));
+                    if event == InputEvent::CycleMode && key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    let outcome = state.apply(event, Instant::now());
+                    let local_bypass = matches!(&outcome, InteractiveOutcome::LocalBypass(_));
+                    match outcome {
+                        InteractiveOutcome::Submit(text) | InteractiveOutcome::LocalBypass(text) => {
                             // `REPL.tsx:3394` clears the once-per-turn guard at
                             // submit, so the busy period about to start is
                             // entitled to a fresh tip.
@@ -22440,7 +21874,7 @@ fn run_tui(
                                 prompt_suggestion::now_ms(),
                             );
                             let welcome_rows = if state.chrome && state.show_welcome {
-                                ui::header_plain_rows(&state)
+                                ui::header_plain_rows(&state, now)
                             } else {
                                 Vec::new()
                             };
@@ -22475,44 +21909,28 @@ fn run_tui(
                                 }
                                 stdout.flush()?;
                             }
-                            // Legacy's PromptInput has already committed the
-                            // submitted prompt into scrollback before the
-                            // handler writes. `renderer.clear()` restored the
-                            // prompt rows; echo the same wrapped markup here so
-                            // local commands keep their `❯ /context` line.
                             if !text.trim().is_empty() {
-                                let echo = MultiLineInput::from_text(&text);
-                                let echo_layout =
-                                    echo.visual_layout_for(state.size.0, true);
-                                let mut stdout = io::stdout();
-                                for (index, row) in echo_layout.rows.iter().enumerate() {
-                                    let prefix = if index == 0 {
-                                        "\u{276f} "
-                                    } else {
-                                        "  "
-                                    };
-                                    writeln!(stdout, "{prefix}{}", row.text)?;
-                                }
-                                stdout.flush()?;
+                                write_submitted_prompt(
+                                    &text, state.size.0, &state.theme, colour::level(), &mut io::stdout(),
+                                )?;
+                                if starts_turn { io::stdout().write_all(b"\r\n")?; }
                             }
-                            disable_raw_mode()?;
-                            // Arm the live band for this turn. `renderer.clear()`
-                            // just vacated exactly the rows the prompt frame
-                            // owned, so that is the band's whole budget — text
-                            // above it is the user's scrollback and must not be
-                            // painted over. One row is held back for the same
-                            // reason [`transcript_frame_height`] holds one back:
-                            // the trailing `\r\n` on the last row of the screen
-                            // scrolls, and a scrolled paint leaves the next
-                            // erase one row off. No terminal query happens here,
-                            // so the band's geometry cannot depend on height.
-                            // A local command never arms the band: there is no
-                            // turn to stream, and the spinner row would be
-                            // committed by the handler's own stdout write.
+                            let action = if !local_bypass {
+                                dispatch_for(text.as_str(), session_id)
+                            } else if bypass_remote_environment() {
+                                Err(anyhow::anyhow!("/bypass is unavailable in remote sessions"))
+                            } else {
+                                local_bypass_reply(&text, &mut state, handle).map(Action::Message)
+                            };
+                            let busy_keyboard = cfg!(windows) && starts_turn && action_runs_prompt_turn(&action);
+                            // Keep type-ahead in key-event mode across the handoff to the reader.
+                            if !busy_keyboard {
+                                disable_raw_mode()?;
+                            }
+                            // Keep a row for handoff below the editable band, regardless of the old footer's height.
                             let _band = starts_turn.then(|| {
-                                let band_rows = usize::from(ui::viewport_height(&state, now))
-                                    .saturating_sub(1);
-                                StreamBandGuard::arm(state.size.0, band_rows)
+                                let band_rows = usize::from(state.size.1.saturating_sub(1)).min(STREAM_BAND_ROWS);
+                                StreamBandGuard::arm_for(state.size.0, band_rows, &state.user_bindings)
                             });
                             // Hand the busy footer to the band, and paint it once
                             // now that the terminal is the band's to write. This is
@@ -22542,14 +21960,16 @@ fn run_tui(
                                     state.busy = false;
                                     let rendered = ui::render(&state, state.size.0, now);
                                     state.busy = true;
-                                    ui::plain_rows(&rendered.buffer)
-                                        .iter()
-                                        .map(|row| row.trim_end().to_owned())
-                                        .collect::<Vec<_>>()
+                                    let mut rows = ui::plain_rows(&rendered.buffer);
+                                    if let Some((_, y)) = rendered.caret {
+                                        let end = usize::from(y) + 1;
+                                        let border = rows.get(end).is_some_and(|row| row.starts_with('─'));
+                                        rows.truncate(end + usize::from(border));
+                                    }
+                                    rows
                                 };
-                                publish_busy_tail(tail);
+                                publish_busy_tail(tail, turn_chrome::TurnChrome::new(&state, now));
                             }
-                            let action = dispatch_for(text.as_str(), session_id);
                             if let Some(parsed) = slash::parse(text.as_str())
                                 && crate::command_registry::command_is_prompt(
                                     std::path::Path::new(&state.project),
@@ -22559,41 +21979,6 @@ fn run_tui(
                                 crate::command_registry::record_skill_usage(&parsed.name);
                             }
                             let unavailable_builtin = unavailable_builtin_command(&text);
-                            // `/effort` changes the level the footer prints
-                            // (`getEffortSuffix`); the host persisted and
-                            // applied it, so only the on-screen mirror needs the
-                            // new value. `auto`/`unset` show the model default
-                            // the footer already uses, and `max` keeps legacy's
-                            // Opus-only clamp.
-                            if let Ok(slash::Action::Effort(argument)) = &action {
-                                let level = argument.trim().to_ascii_lowercase();
-                                // `auto`/`unset` show the model default; an
-                                // invalid argument changes nothing (legacy only
-                                // prints its refusal).
-                                if matches!(
-                                    level.as_str(),
-                                    "none" | "low" | "medium" | "high" | "max" | "auto" | "unset"
-                                ) {
-                                    state.identity.effort_explicit =
-                                        !matches!(level.as_str(), "auto" | "unset");
-                                    state.identity.effort = match level.as_str() {
-                                        "low" | "medium" | "high" => level,
-                                        // `getDisplayedEffortLevel` folds `none`
-                                        // into `low` for every display site.
-                                        "none" => "low".to_owned(),
-                                        "max"
-                                            if state
-                                                .identity
-                                                .model
-                                                .to_ascii_lowercase()
-                                                .contains("opus-4-6") =>
-                                        {
-                                            "max".to_owned()
-                                        }
-                                        _ => "high".to_owned(),
-                                    };
-                                }
-                            }
                             // `/exit` and `/quit` end the session here, in the
                             // loop that owns the terminal: the host's request
                             // handler treats `Action::Quit` as a no-op
@@ -22626,13 +22011,10 @@ fn run_tui(
                             // token the pump cancels. A picker/message command
                             // is excluded because its handler owns its own
                             // event-reading UX, and crossterm serves exactly
-                            // one reader. No band, no free draft rows — the
-                            // pump stays off there too.
-                            let busy_keyboard = cfg!(windows)
-                                && action_runs_prompt_turn(&action)
-                                && stream_band_live();
+                            // one reader.
+                            let _busy_keyboard_guard = busy_keyboard.then(|| BusyKeyboardGuard);
                             if busy_keyboard {
-                                busy_turn::start(state.queue.clone());
+                                busy_turn::start(state.queue.clone(), &state.user_bindings, live_controls.clone())?;
                             }
                             // `/resume` with no argument and bare `/rewind`
                             // mount their pickers here, at the same seam
@@ -22665,7 +22047,7 @@ fn run_tui(
                                 || (is_help_dialog_command(&text)
                                 && mount_help_dialog(&mut state))
                                 || (matches!(&action, Ok(Action::Status))
-                                    && mount_status_dialog(&mut state))
+                                    && mount_status_dialog(&mut state, handle))
                                 || (is_usage_dialog_command(&text)
                                     && mount_usage_dialog(&mut state))
                                 || (is_resume_picker_action(&action)
@@ -22703,11 +22085,7 @@ fn run_tui(
                                 println!();
                             }
                             let plan_query = match &action {
-                                Ok(Action::Plan(argument)) => {
-                                    let argument = argument.trim();
-                                    (!argument.is_empty() && argument != "open")
-                                        .then(|| argument.to_owned())
-                                }
+                                Ok(Action::Plan(argument)) => Some(argument.clone()),
                                 _ => None,
                             };
                             let submitted_text = text.trim().to_owned();
@@ -22732,7 +22110,7 @@ fn run_tui(
                                     crate::render_run_error(&error)
                                 )?;
                             }
-                            let handled = if matches!(&action, Ok(Action::Context)) {
+                            let mut handled = if matches!(&action, Ok(Action::Context)) {
                                 let reply = handle(InteractiveRequest::LoadContext)?;
                                 if let InteractiveReply::ContextPanel(text) = reply {
                                     if let Err(error) = handle(
@@ -22763,7 +22141,7 @@ fn run_tui(
                                         handle(InteractiveRequest::Action(action))?,
                                     )
                                 };
-                                execute(action, text.as_str(), &mut request_action, &mut errors)
+                                run_action(action, text.as_str(), &mut request_action)
                             } else if resume_empty {
                                 Ok(())
                             } else if is_model_picker_command(&text) {
@@ -22800,7 +22178,7 @@ fn run_tui(
                                         handle(InteractiveRequest::Action(action))?,
                                     )
                                 };
-                                execute(action, text.as_str(), &mut request_action, &mut errors)
+                                run_action(action, text.as_str(), &mut request_action)
                             };
                             // `/vim` persists `editorMode` in the handler; the
                             // running TUI must adopt it now instead of waiting
@@ -22815,36 +22193,13 @@ fn run_tui(
                                     state.vim.set_mode(vim::VimMode::Insert);
                                 }
                             }
-                            // `plan.tsx:83-90` (`shouldQuery: true`): the
-                            // description typed with `/plan` becomes the next
-                            // prompt immediately, not a queue entry that waits
-                            // for an unrelated turn to end. The handler queued it
-                            // through the shared `TurnQueue`; drain exactly that
-                            // entry and hand it to the same prompt path a typed
-                            // submission uses.
                             if handled.is_ok()
-                                && let Some(description) = plan_query
+                                && let Some(argument) = plan_query
+                                && let Some(command) = state.queue.take_plan_description(&argument)
                             {
-                                // `take_turn_end` drains the whole shared
-                                // queue, so any pre-existing prompts come back
-                                // with it and are re-enqueued in drain order
-                                // rather than silently dropped.
-                                let (taken, keep) = take_plan_description(
-                                    state.queue.take_turn_end(),
-                                    &description,
-                                );
-                                for command in keep {
-                                    state.queue.enqueue_command(command);
-                                }
-                                if let Some(description) = taken {
-                                    let mut request_action = |action: Action| {
-                                        apply_mode_reply(
-                                            &mut state,
-                                            handle(InteractiveRequest::Action(action))?,
-                                        )
-                                    };
-                                    request_action(Action::Prompt(description))?;
-                                }
+                                let action = Action::Prompt(command.value.extract_text());
+                                handled = handle(InteractiveRequest::Action(action))
+                                    .and_then(|reply| apply_mode_reply(&mut state, reply));
                             }
                             // The handler is back: stop the pump and fold the
                             // draft/commits into the viewport before it
@@ -22852,13 +22207,32 @@ fn run_tui(
                             // provider's error noise with the legacy notice;
                             // the queue and the draft survive
                             // (`useCancelRequest.ts:95-102`).
-                            if busy_turn::take_keyboard_cancel() {
+                            let cancelled = busy_turn::take_keyboard_cancel();
+                            if cancelled {
                                 if let Some(folded) = busy_turn::fold() {
                                     busy_turn::apply_fold(&mut state, folded);
                                 }
                                 state.status = Some("Request cancelled by user".into());
                             } else if let Some(folded) = busy_turn::fold() {
                                 busy_turn::apply_fold(&mut state, folded);
+                            }
+                            busy_turn::check_handoff()?;
+                            if busy_keyboard && live_controls.is_some() {
+                                // Join the key reader before taking the final snapshot; a key may
+                                // have arrived between the host's last tool decision and this fold.
+                                match handle(InteractiveRequest::RefreshLive).and_then(|reply| apply_mode_reply(&mut state, reply)) {
+                                    Ok(()) => {}
+                                    Err(error) => state.status = Some(format!("Could not apply session controls: {error:#}")),
+                                }
+                            }
+                            if let Err(error) = handled && !cancelled {
+                                report_turn_event(TurnEvent::TurnFinished);
+                                let message = interactive_failure_text(&error, starts_turn);
+                                record_transcript(TranscriptEntry {
+                                    error: true,
+                                    ..TranscriptEntry::system(message.clone())
+                                });
+                                print_tui_system_message(&message);
                             }
                             // The turn is over, so this is legacy's
                             // `resetLoadingState` → `pickNewSpinnerTip()`
@@ -22906,7 +22280,6 @@ fn run_tui(
                             if let Ok((width, height)) = size() {
                                 state.apply(InputEvent::Resize(width, height), Instant::now());
                             }
-                            handled?;
                         }
                         InteractiveOutcome::Quit => break,
                         // `app:redraw`: erase everything and repaint from a clean
@@ -22924,9 +22297,13 @@ fn run_tui(
                         // Scrolling moves the viewport, never the caret: the
                         // prompt viewport follows the caret on its own.
                         InteractiveOutcome::ScrollUp | InteractiveOutcome::ScrollDown => {}
-                        // `chat:cycleMode`: the host advances the session's
-                        // permission mode; its answer is the mode now in force
-                        // and feeds the footer indicator.
+                        event @ (InteractiveOutcome::ThinkingToggle | InteractiveOutcome::ReloadThinking) => {
+                            let toggle = event == InteractiveOutcome::ThinkingToggle;
+                            match handle(InteractiveRequest::ThinkingMode { toggle }).and_then(|reply| apply_mode_reply(&mut state, reply)) {
+                                Ok(()) => state.status = Some(state.identity.effort.description()),
+                                Err(e) => state.status = Some(format!("Cannot update thinking: {e}")),
+                            }
+                        }
                         InteractiveOutcome::CycleMode => {
                             apply_mode_reply(&mut state, handle(InteractiveRequest::CycleMode)?)?;
                         }
@@ -22970,8 +22347,10 @@ fn run_tui(
                             if let InteractiveReply::ProviderManagerApplied {
                                 catalog,
                                 selected_provider_id,
+                                client,
                             } = handle(InteractiveRequest::ProviderManager(action))?
                             {
+                                state.identity.apply_client(client);
                                 if let Some(manager) = &mut state.provider_manager {
                                     manager.reload(catalog);
                                     if let Some(id) = selected_provider_id {
@@ -23300,7 +22679,7 @@ fn run_tui(
                             // the frame selection; legacy's binding lives on
                             // the `Scroll` context and the text comes from the
                             // last painted frame, which is `frame_rows`.
-                            state.copy_selection(&frame_rows);
+                            state.copy_selection(&frame_rows());
                         }
                         InteractiveOutcome::VoiceStart => {
                             // Lazily spawn the worker on the first hold so a
@@ -23337,7 +22716,6 @@ fn run_tui(
                         | InteractiveOutcome::ToggleHelp
                         | InteractiveOutcome::Stash
                         | InteractiveOutcome::FastMode
-                        | InteractiveOutcome::ThinkingToggle
                         | InteractiveOutcome::ToggleTeammatePreview
                         | InteractiveOutcome::Redraw
                         // Already enqueued by `submit()`; the turn loop drains it.
@@ -23347,11 +22725,6 @@ fn run_tui(
                 }
                 Event::Resize(width, height) => {
                     state.apply(InputEvent::Resize(width, height), Instant::now());
-                    // The terminal already reflowed/scrolled the live block, so
-                    // its old edges are gone. Drop the diff and paint the next
-                    // frame from a cleared viewport; otherwise every resize
-                    // leaves another frame stacked in scrollback.
-                    renderer.reset_viewport()?;
                 }
                 Event::Paste(text) => {
                     if let InteractiveOutcome::SelectModel(selection) =
@@ -23383,14 +22756,13 @@ fn run_tui(
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .map(|d| d.as_secs_f64() * 1000.0)
                                 .unwrap_or(0.0);
-                            match action.as_str() {
-                                "scroll:lineUp" => {
-                                    state.scroll_wheel(-1, now_ms);
-                                }
-                                "scroll:lineDown" => {
-                                    state.scroll_wheel(1, now_ms);
-                                }
-                                _ => {}
+                            let direction = match action.as_str() {
+                                "scroll:lineUp" => -1,
+                                "scroll:lineDown" => 1,
+                                _ => 0,
+                            };
+                            if direction != 0 && !ui::scroll_dialog(&mut state, direction, false) {
+                                state.scroll_wheel(direction as i32, now_ms);
                             }
                         }
                     }
@@ -23410,12 +22782,10 @@ fn run_tui(
                             | crossterm::event::MouseEventKind::ScrollLeft
                             | crossterm::event::MouseEventKind::ScrollRight
                     ) {
-                        if let Some(frame_row) =
-                            mouse_frame_row(mouse.row, state.size.1, frame_rows.len())
-                        {
+                        if let Some(frame_row) = renderer.mouse_frame_row(mouse.row) {
                             let mut frame_mouse = mouse;
                             frame_mouse.row = frame_row;
-                            state.handle_mouse(&frame_mouse, &frame_rows, Instant::now());
+                            state.handle_mouse(&frame_mouse, &frame_rows(), Instant::now());
                         }
                     }
                 }
@@ -23575,36 +22945,19 @@ fn load_ide_picker(state: &mut InteractiveState) -> bool {
 }
 
 fn settings_dialog_data(state: &InteractiveState) -> SettingsDialogData {
-    let cwd = std::env::current_dir()
-        .map(|path| path.display().to_string())
-        .unwrap_or_default();
     SettingsDialogData {
-        version: format!("{}-legacy", env!("CARGO_PKG_VERSION")),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        compatibility_version: crate::bootstrap::legacy_version(),
         session_name: None,
         session_id: state
             .session_id
             .clone()
             .unwrap_or_else(|| "(none)".to_owned()),
-        cwd,
-        auth_token: "none".to_owned(),
-        // `getModelDisplayLabel(mainLoopModel)` (`status.tsx:354-362`):
-        // `modelDisplayString` prints the resolved id, and the default arm
-        // (no explicit ANTHROPIC_MODEL/CLAUDEX_MODEL override) gets the
-        // `Default (<resolved id>)` wrapper.
-        model: {
-            let resolved = display_model().unwrap_or_else(|| DEFAULT_MODEL_ID.to_owned());
-            let explicit = ["ANTHROPIC_MODEL", "CLAUDEX_MODEL"].iter().any(|key| {
-                std::env::var(key)
-                    .ok()
-                    .is_some_and(|value| !value.trim().is_empty())
-            });
-            if explicit {
-                resolved
-            } else {
-                format!("Default ({resolved})")
-            }
-        },
-        mcp_servers: "0 servers".to_owned(),
+        cwd: state.project.clone(),
+        authentication: state.identity.credential_status,
+        wire: state.identity.wire_provider,
+        model: state.identity.model.clone(),
+        connected_mcp: None,
         setting_sources: Vec::new(),
     }
 }
@@ -23634,8 +22987,27 @@ fn is_usage_dialog_command(text: &str) -> bool {
 
 /// Bare `/status` mounts the same Settings pane as `/config`, with legacy's
 /// `defaultTab="Status"` (`src/commands/status/status.tsx`).
-fn mount_status_dialog(state: &mut InteractiveState) -> bool {
-    let data = settings_dialog_data(state);
+fn host_settings_dialog_data(
+    state: &mut InteractiveState,
+    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
+) -> SettingsDialogData {
+    let Ok(InteractiveReply::Status { client, session, connected_mcp }) =
+        handle(InteractiveRequest::LoadStatus)
+    else {
+        return settings_dialog_data(state);
+    };
+    state.identity.apply_client(client);
+    let mut data = settings_dialog_data(state);
+    (data.session_id, data.session_name) = session.unwrap_or_else(|| ("(none)".to_owned(), None));
+    data.connected_mcp = Some(connected_mcp);
+    data
+}
+
+fn mount_status_dialog(
+    state: &mut InteractiveState,
+    handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
+) -> bool {
+    let data = host_settings_dialog_data(state, handle);
     state.settings_dialog = Some(
         SettingsDialogState::new(SettingsTab::Status, data)
             .with_live_provider()
@@ -23937,10 +23309,11 @@ fn mount_agents_menu(state: &mut InteractiveState) -> bool {
                 (Some(file), None) => Some(file.clone()),
                 _ => None,
             };
+            let model = Some(agent.model_selection_label());
             AgentsMenuRow {
                 name: agent.agent_type,
                 source: agent.source.label().to_owned(),
-                model: agent.model,
+                model,
                 description: agent.when_to_use,
                 tools: agent.tools,
                 path,
@@ -23967,9 +23340,8 @@ fn source_rank(label: &str) -> u8 {
     }
 }
 
-/// The data home the session store lives in, honouring `--settings`.
 fn session_data_dir() -> Option<PathBuf> {
-    crate::commands::session_data_dir_with_settings_flag()
+    crate::bootstrap::LifecyclePaths::resolve().ok().map(|paths| paths.data_dir)
 }
 
 /// The legacy JSONL half of the `/resume` candidate set:
@@ -24148,15 +23520,15 @@ fn load_rewind_picker(
             session_id: session.id.clone(),
             indices,
         }) {
-        Ok(InteractiveReply::RewindStats {
-            file_history_enabled,
-            code_restore,
-            diff_stats,
-        }) => (file_history_enabled, code_restore, diff_stats),
-        // A host that cannot answer leaves the code arms off and the
-        // dialog in its conversation-only shape; no restore is invented.
-        _ => (false, Vec::new(), Vec::new()),
-    };
+            Ok(InteractiveReply::RewindStats {
+                file_history_enabled,
+                code_restore,
+                diff_stats,
+            }) => (file_history_enabled, code_restore, diff_stats),
+            // A host that cannot answer leaves the code arms off and the
+            // dialog in its conversation-only shape; no restore is invented.
+            _ => (false, Vec::new(), Vec::new()),
+        };
     state.open_rewind_picker(
         session.id.clone(),
         &session.messages,
@@ -24189,15 +23561,18 @@ fn load_rewind_picker(
 }
 
 fn apply_mode_reply(state: &mut InteractiveState, reply: InteractiveReply) -> Result<()> {
-    match reply {
-        InteractiveReply::Mode(mode) => {
-            if let Some(mode) = mode {
-                state.permission_mode = mode;
-            }
-            Ok(())
+    let mode = match reply {
+        InteractiveReply::Mode(mode) => mode,
+        InteractiveReply::ActionApplied { mode, client } => {
+            state.identity.apply_client(client);
+            mode
         }
         _ => anyhow::bail!("interactive host returned a model reply to a mode/action request"),
+    };
+    if let Some(mode) = mode {
+        state.permission_mode = mode;
     }
+    Ok(())
 }
 
 fn mount_plugin_manager(state: &mut InteractiveState, manage: bool) -> bool {
@@ -24230,8 +23605,7 @@ fn mount_diff_dialog(state: &mut InteractiveState) -> bool {
 }
 
 fn mount_stats_dialog(state: &mut InteractiveState) -> bool {
-    let stats = stats_panel::load_legacy_stats(crate::stats_aggregate::StatsDateRange::All);
-    state.stats_dialog = Some(stats_panel::StatsDialogState::new(stats));
+    state.stats_dialog = Some(stats_panel::StatsDialogState::open());
     true
 }
 
@@ -24255,6 +23629,14 @@ fn load_model_picker(
     origin: ModelPickerOrigin,
 ) -> Result<()> {
     match handle(InteractiveRequest::LoadModelPicker(origin))? {
+        InteractiveReply::TierModelCatalog { catalog, selected } if matches!(origin, ModelPickerOrigin::Tier(_)) => {
+            state.open_model_picker(catalog, origin);
+            if let Some(picker) = &mut state.model_picker {
+                picker.focus_key(&selected);
+                picker.catalog.initial = Some(selected);
+            }
+            Ok(())
+        }
         InteractiveReply::ModelCatalog(catalog) => {
             state.open_model_picker(catalog, origin);
             Ok(())
@@ -24270,7 +23652,8 @@ fn select_model(
 ) -> Result<()> {
     let tier_selection = matches!(selection.origin, model_picker::ModelPickerOrigin::Tier(_));
     match handle(InteractiveRequest::SelectModel(selection))? {
-        InteractiveReply::ModelSelected { notice } => {
+        InteractiveReply::ModelSelected { client, notice } => {
+            state.identity.apply_client(client);
             state.close_model_picker(notice.clone());
             if tier_selection {
                 if mount_model_tier(state, handle) {
@@ -24404,6 +23787,12 @@ mod model_overlay_tests {
                         InteractiveReply::ModelCatalog(catalog())
                     }
                     InteractiveRequest::SelectModel(_) => InteractiveReply::ModelSelected {
+                        client: ClientIdentity {
+                            wire: crate::api::ProviderKind::OpenAiChat,
+                            credential: CredentialStatus::Bearer,
+                            profile: Some("Work proxy".to_owned()),
+                            ..ClientIdentity::fixture("claude-opus-4-6")
+                        },
                         notice: Some("fixture selected".to_owned()),
                     },
                     _ => panic!("unexpected request {request:?}"),
@@ -24421,14 +23810,14 @@ mod model_overlay_tests {
             assert_eq!(selection.origin, origin);
             assert_eq!(selection.provider_id.as_deref(), Some("b"));
             select_model(&mut state, &mut host, selection.clone()).unwrap();
+            assert_eq!(state.identity.model, "Opus 4.6");
             assert!(state.model_picker.is_none());
             // Legacy prints a local command's result in the reading view, not
             // in the footer, so the notice must be a visible transcript row.
             assert_eq!(state.status, None);
             assert!(
                 state.transcript.iter().any(|entry| {
-                    entry.kind == TranscriptKind::System
-                        && entry.text.contains("fixture selected")
+                    entry.kind == TranscriptKind::System && entry.text.contains("fixture selected")
                 }),
                 "{:?}",
                 state.transcript
@@ -24456,8 +23845,11 @@ mod model_overlay_tests {
         );
         let mut host = |request| {
             Ok(match request {
-                InteractiveRequest::LoadModelPicker(_) => InteractiveReply::ModelCatalog(catalog()),
+                InteractiveRequest::LoadModelPicker(_) => model_tier::picker_catalog(
+                    catalog(), Some(&serde_json::json!({"model":"same","providerId":"a"})),
+                ),
                 InteractiveRequest::SelectModel(_) => InteractiveReply::ModelSelected {
+                    client: ClientIdentity::fixture("claude-sonnet-4-6"),
                     notice: Some("Updated model mappings: Fast same".to_owned()),
                 },
                 InteractiveRequest::LoadModelTier => InteractiveReply::ModelTierSummary(
@@ -24477,7 +23869,7 @@ mod model_overlay_tests {
         let text = ui::lines(&rendered.buffer).join("\n");
         assert!(text.contains("Select model"), "{text}");
         assert!(
-            text.contains("Choose the default model used when code requests haiku."),
+            text.contains("Choose the model for the fast tier."),
             "{text}"
         );
         assert!(text.contains("Esc to back"), "{text}");
@@ -24506,6 +23898,25 @@ mod model_overlay_tests {
     }
 
     #[test]
+    fn provider_tier_picker_can_clear_a_saved_mapping_without_changing_effort() {
+        let now = Instant::now();
+        let mut state = state();
+        let origin = ModelPickerOrigin::Tier(model_picker::ModelTier::Quality);
+        let mut host = |_| Ok(model_tier::picker_catalog(
+            catalog(), Some(&serde_json::json!({"model":"same", "providerId":"b"})),
+        ));
+        load_model_picker(&mut state, &mut host, origin).unwrap();
+        let row = state.model_picker.as_ref().unwrap().focused_option().unwrap();
+        assert_eq!(row.provider_id.as_deref(), Some("b"));
+        state.apply(InputEvent::Down, now);
+        let InteractiveOutcome::SelectModel(clear) = state.apply(InputEvent::Submit, now) else {
+            panic!("expected to select the Default row");
+        };
+        assert_eq!(clear.origin, origin);
+        assert_eq!((clear.model, clear.provider_id, clear.selected_effort), (None, None, None));
+    }
+
+    #[test]
     fn model_overlay_slash_select_finishes_stash_and_hotkey_keeps_current_input() {
         for origin in [ModelPickerOrigin::SlashCommand, ModelPickerOrigin::Hotkey] {
             let now = Instant::now();
@@ -24525,7 +23936,10 @@ mod model_overlay_tests {
             };
             select_model(
                 &mut state,
-                &mut |_| Ok(InteractiveReply::ModelSelected { notice: None }),
+                &mut |_| Ok(InteractiveReply::ModelSelected {
+                    client: ClientIdentity::fixture("same"),
+                    notice: None,
+                }),
                 selection,
             )
             .unwrap();
@@ -24639,7 +24053,7 @@ mod model_overlay_tests {
         refresh_suggestions(
             &mut state,
             &|_| panic!("overlay must not query prompt suggestions"),
-            &|_| panic!("overlay must not walk the filesystem"),
+            |_| panic!("overlay must not walk the filesystem"),
         )
         .unwrap();
         for width in [1, 8, 20, 80] {
@@ -24683,7 +24097,6 @@ mod model_overlay_tests {
         assert_eq!(state.permission_mode, permissions::PermissionMode::Plan);
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Vim mode: port of `src/vim/` driven by `src/hooks/useVimInput.ts`
@@ -25145,6 +24558,11 @@ mod picker_overlay_tests {
 
     #[test]
     fn resume_preview_renders_local_command_breadcrumb_and_output() {
+        let preview_body_lines = |role: &str, text: &str| {
+            let mut preview = PreviewBody::default();
+            preview.push_body(role, text);
+            preview.lines
+        };
         assert_eq!(
             preview_body_lines(
                 "user",
@@ -25159,11 +24577,13 @@ mod picker_overlay_tests {
             ),
             vec!["  \u{23bf}  Stats: 12 sessions".to_owned()]
         );
-        assert!(preview_body_lines(
-            "user",
-            "<local-command-caveat>Caveat: local commands</local-command-caveat>",
-        )
-        .is_empty());
+        assert!(
+            preview_body_lines(
+                "user",
+                "<local-command-caveat>Caveat: local commands</local-command-caveat>",
+            )
+            .is_empty()
+        );
     }
 
     /// A legacy `~/.doge/projects/<sanitized cwd>/<uuid>.jsonl` transcript,
@@ -25364,9 +24784,7 @@ mod picker_overlay_tests {
         let rendered = picker.render(80, 24, "Esc", &theme());
         let lines = ui::lines(&rendered.buffer);
         assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("Resume Session")),
+            lines.iter().any(|line| line.contains("Resume Session")),
             "{lines:?}"
         );
         assert!(
@@ -25945,7 +25363,10 @@ mod picker_overlay_tests {
         );
         let rendered = empty.render(80, "Esc", &theme());
         let lines = ui::lines(&rendered.buffer);
-        assert!(lines.iter().any(|line| line.contains("(current)")), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("(current)")),
+            "{lines:?}"
+        );
         assert_eq!(
             empty.apply(OverlayKey::Cancel),
             InteractiveOutcome::CancelRequest
@@ -26035,7 +25456,10 @@ mod picker_overlay_tests {
             lines.contains("The code will be restored +2 -1 in demo.txt."),
             "{lines}"
         );
-        assert!(lines.contains("1. Restore code and conversation"), "{lines}");
+        assert!(
+            lines.contains("1. Restore code and conversation"),
+            "{lines}"
+        );
         assert!(lines.contains("5. Never mind"), "{lines}");
     }
 
@@ -26339,6 +25763,23 @@ mod tests {
     }
 
     #[test]
+    fn piped_bypass_is_refused_and_escaped_text_remains_a_prompt() {
+        let mut actions = Vec::new();
+        let mut errors = Vec::new();
+        run_with_io(
+            Cursor::new("/bypass on\n/bypass off\n/bypass\n//bypass on\n"),
+            &mut Vec::new(),
+            &mut errors,
+            &mut |action| { actions.push(action); Ok(()) },
+            None,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(actions, [Action::Prompt("/bypass on".into())]);
+        assert_eq!(String::from_utf8(errors).unwrap().matches("local interactive TUI").count(), 3);
+    }
+
+    #[test]
     fn shutdown_discards_input_without_dispatching_prompt() {
         use std::cell::Cell;
 
@@ -26473,6 +25914,196 @@ mod interactive_tests {
             HistoryStore::in_memory("project", Some("s".into())),
             (80, 24),
         )
+    }
+
+    #[test]
+    fn global_search_backtab_routes_to_search_instead_of_mode_cycle() {
+        let mut state = state();
+        state.global_search = Some(global_search::GlobalSearchState::new(
+            global_search::GlobalSearchOrigin::Hotkey,
+        ));
+        let dialog = state.global_search.as_mut().unwrap();
+        dialog.matches.push(global_search::Match {
+            file: "src/a.rs".into(),
+            line: 42,
+            text: "needle".into(),
+        });
+        dialog.focused = Some(0);
+        let key = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+        let event = state.map_key(&key);
+        assert_eq!(event, InputEvent::BackTab);
+        state.apply(event, Instant::now());
+        assert!(state.global_search.is_none());
+        assert_eq!(state.input.text(), " src/a.rs:42 ");
+        assert_eq!(state.map_key(&key), InputEvent::CycleMode);
+    }
+
+    #[test]
+    fn add_dir_paste_inserts_at_the_cursor_and_requires_submit() {
+        let now = Instant::now();
+        let mut state = state();
+        state.add_dir = Some(add_dir::AddDirState::new("目录/"));
+        state.apply(InputEvent::Left, now);
+        assert_eq!(
+            state.apply(InputEvent::Paste("测试".into()), now),
+            InteractiveOutcome::Redraw
+        );
+        assert_eq!(
+            state.apply(InputEvent::Paste("first\nsecond".into()), now),
+            InteractiveOutcome::Ignore
+        );
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::AddDir {
+                path: "目录测试/".into(),
+                remember: false,
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_overlay_text_paste_routes_ctrl_v_only_to_the_focused_local_editor() {
+        use crate::config::{ApiFormat, ProviderCatalog, ProviderCatalogBackend, ProviderCatalogEntry};
+        use crate::image_paste::test_support::FakeClipboard;
+        use crossterm::event::KeyEventKind;
+        use std::{cell::Cell, rc::Rc};
+
+        struct CountingClipboard(FakeClipboard, Rc<Cell<usize>>);
+        impl ClipboardReader for CountingClipboard {
+            fn has_image(&self) -> bool {
+                self.0.has_image()
+            }
+            fn read_image_dib(&self) -> Option<Vec<u8>> {
+                self.0.read_image_dib()
+            }
+            fn read_file_paths(&self) -> Vec<std::path::PathBuf> {
+                self.0.read_file_paths()
+            }
+            fn read_text(&self) -> Option<String> {
+                self.1.set(self.1.get() + 1);
+                self.0.read_text()
+            }
+        }
+
+        let now = Instant::now();
+        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+        let reads = Rc::new(Cell::new(0));
+        let mut state = state();
+        state.set_clipboard_reader(CountingClipboard(
+            FakeClipboard {
+                text: Some("中文".into()),
+                image: None,
+                files: Vec::new(),
+            },
+            reads.clone(),
+        ));
+        assert_eq!(state.native_overlay_text_paste(&ctrl_v, false, now), None);
+        assert_eq!(state.native_overlay_text_paste(&alt_v, false, now), None);
+        assert_eq!(state.map_key(&alt_v), InputEvent::ImagePaste);
+
+        state.add_dir = Some(add_dir::AddDirState::new(""));
+        assert_eq!(
+            state.native_overlay_text_paste(&ctrl_v, true, now),
+            Some(InputEvent::Unhandled)
+        );
+        for key in [
+            alt_v,
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL | KeyModifiers::ALT),
+            KeyEvent::new_with_kind(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Release),
+            KeyEvent::new_with_kind(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Repeat),
+        ] {
+            assert_eq!(state.native_overlay_text_paste(&key, false, now), None);
+        }
+        assert_eq!(reads.get(), 0);
+        let event = state.native_overlay_text_paste(&ctrl_v, false, now).unwrap();
+        assert_eq!(state.apply(event, now), InteractiveOutcome::Redraw);
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::AddDir {
+                path: "中文".into(),
+                remember: false,
+            }
+        );
+        assert!(state.input.is_empty());
+        assert_eq!(reads.get(), 1);
+        state.add_dir = None;
+
+        state.search = Some(HistorySearch::default());
+        let mut manager = provider_manager::ProviderManagerState::new(ProviderCatalog {
+            backend: ProviderCatalogBackend::Native,
+            current_provider_id: None,
+            providers: vec![ProviderCatalogEntry {
+                id: "fixture".into(),
+                name: "Provider".into(),
+                api_format: ApiFormat::Openai,
+                provider: None,
+                base_url: None,
+                model: None,
+                saved_models: Vec::new(),
+                has_api_key: false,
+            }],
+        });
+        manager.show_detail("fixture");
+        state.provider_manager = Some(manager);
+        // The provider list/summary owns the keyboard, even if a search is
+        // still open behind it.
+        assert_eq!(state.native_overlay_text_paste(&ctrl_v, false, now), None);
+        assert_eq!(reads.get(), 1);
+        state.apply(InputEvent::Submit, now);
+        let event = state.native_overlay_text_paste(&ctrl_v, false, now).unwrap();
+        assert_eq!(state.apply(event, now), InteractiveOutcome::Redraw);
+        assert!(matches!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::ProviderManager(provider_manager::ProviderManagerAction::Edit {
+                value,
+                ..
+            }) if value == "Provider中文"
+        ));
+        assert_eq!(reads.get(), 2);
+        state.provider_manager = None;
+
+        let upper_v = KeyEvent::new(KeyCode::Char('V'), KeyModifiers::CONTROL);
+        let event = state.native_overlay_text_paste(&upper_v, false, now).unwrap();
+        state.apply(event, now);
+        assert_eq!(state.search.as_ref().unwrap().query, "中文");
+        assert_eq!(reads.get(), 3);
+        state.search = None;
+
+        let before_global_search = reads.get();
+        let mut dialog =
+            global_search::GlobalSearchState::new(global_search::GlobalSearchOrigin::Hotkey);
+        dialog.query = "甲乙".into();
+        dialog.cursor = 1;
+        state.global_search = Some(dialog);
+        let event = state.native_overlay_text_paste(&ctrl_v, false, now).unwrap();
+        assert_eq!(reads.get(), before_global_search + 1);
+        assert_eq!(state.apply(event, now), InteractiveOutcome::Redraw);
+        let dialog = state.global_search.as_ref().expect("search remains open");
+        assert_eq!(dialog.query, "甲中文乙");
+        assert_eq!(dialog.cursor, 3);
+        assert!(state.input.is_empty());
+        assert_eq!(reads.get(), before_global_search + 1);
+    }
+
+    #[test]
+    fn global_search_paste_updates_the_query_without_submitting() {
+        let now = Instant::now();
+        let mut state = state();
+        let mut dialog =
+            global_search::GlobalSearchState::new(global_search::GlobalSearchOrigin::Hotkey);
+        dialog.query = "甲乙".into();
+        dialog.cursor = 1;
+        state.global_search = Some(dialog);
+        assert_eq!(
+            state.apply(InputEvent::Paste("\x1b[31m中文\x1b[0m".into()), now),
+            InteractiveOutcome::Redraw
+        );
+        let dialog = state.global_search.as_ref().unwrap();
+        assert_eq!(dialog.query, "甲中文乙");
+        assert_eq!(dialog.cursor, 3);
+        assert!(state.input.is_empty());
     }
 
     fn late_state() -> InteractiveState {
@@ -26892,7 +26523,11 @@ mod interactive_tests {
             ui::lines(&rendered.buffer).len(),
             "progress + 3-row input + help frame disagrees with its erase count"
         );
-        assert_eq!(usize::from(ui::viewport_height(&state, now)), 11);
+        let rows = ui::plain_rows(&rendered.buffer);
+        assert!(rows.iter().any(|row| row.contains("Bash")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("three")), "{rows:?}");
+        assert!(rows.iter().any(|row| row.contains("Shortcuts")), "{rows:?}");
+        assert!(rendered.buffer.area.height < state.size.1);
     }
 
     #[test]
@@ -27051,6 +26686,57 @@ mod interactive_tests {
     }
 
     #[test]
+    fn wrapped_prompt_motion_keeps_the_caret_on_its_selected_visual_row() {
+        let mut input = MultiLineInput::new();
+        input.set_columns(4);
+        input.insert_str("abcdefgh");
+        input.set_offset(5);
+
+        assert!(input.move_left());
+        let at_next_row_start = input.visual_layout(4);
+        assert_eq!((at_next_row_start.caret_row, at_next_row_start.caret_column), (1, 0));
+
+        assert!(input.move_left());
+        assert_eq!(input.offset(), 3);
+        assert!(input.move_right());
+        let at_previous_row_end = input.visual_layout(4);
+        assert_eq!((at_previous_row_end.caret_row, at_previous_row_end.caret_column), (0, 4));
+
+        assert!(input.move_down());
+        let at_last_row_end = input.visual_layout(4);
+        assert_eq!((at_last_row_end.caret_row, at_last_row_end.caret_column), (1, 4));
+        assert!(input.move_up());
+        let back_at_previous_row_end = input.visual_layout(4);
+        assert_eq!(
+            (back_at_previous_row_end.caret_row, back_at_previous_row_end.caret_column),
+            (0, 4)
+        );
+        assert_eq!(input.text(), "abcdefgh");
+    }
+
+    #[test]
+    fn short_tui_screens_keep_a_visible_caret_and_agree_with_the_erase_budget() {
+        let now = Instant::now();
+        for (width, height) in [(1, 1), (3, 2), (4, 4), (20, 5), (40, 6), (69, 14), (70, 22), (120, 30)] {
+            let mut state = state();
+            state.chrome = true;
+            state.show_welcome = true;
+            state.show_full_logo = true;
+            state.welcome_tips = vec!["/init · Add project instructions".to_owned()];
+            state.resize(width, height);
+            state.input.set_text("one wrapped prompt with 中文 and a second line\nlast line");
+            state.progress.begin("c-1", "Bash", now);
+            let frame = ui::render(&state, width, now);
+            let caret = frame.caret.expect("a short prompt always keeps its input caret");
+            assert!(caret.0 < width && caret.1 < frame.buffer.area.height, "{width}x{height}: {caret:?} / {:?}", frame.buffer.area);
+            assert!(frame.buffer.area.height <= height);
+            assert_eq!(ui::viewport_height(&state, now), frame.buffer.area.height);
+            assert!(ui::plain_rows(&frame.buffer).iter().all(|row| ratatui::text::Span::raw(row.as_str()).width() <= usize::from(width)));
+            assert_eq!(state.input.text(), "one wrapped prompt with 中文 and a second line\nlast line");
+        }
+    }
+
+    #[test]
     fn multiline_input_remembers_the_desired_column_across_line_moves() {
         let mut input = MultiLineInput::new();
         input.set_columns(80);
@@ -27130,15 +26816,14 @@ mod interactive_tests {
     }
 
     #[test]
-    fn pasted_text_is_normalized_like_on_text_paste() {
-        // Probe `.tmp-vim-probe/ctrl-e-and-paste.ts` runs the legacy
-        // expression (`PromptInput.tsx:1201`) under bun: strip-ansi, `\r`→`\n`,
-        // tabs → four spaces. Verbatim probe outputs, one assert each:
+    fn pasted_text_preserves_windows_lines_and_removes_terminal_controls() {
         assert_eq!(normalize_pasted_text("a\tb"), "a    b");
+        assert_eq!(normalize_pasted_text("甲\r\n\r\n乙\x07\x00"), "甲\n\n乙");
         assert_eq!(
             normalize_pasted_text("one\ntwo\r\nthree"),
-            "one\ntwo\n\nthree"
+            "one\ntwo\nthree"
         );
+        assert_eq!(normalize_pasted_text("one\r\ntwo\rthree"), "one\ntwo\nthree");
         assert_eq!(normalize_pasted_text("a\rb"), "a\nb");
         assert_eq!(normalize_pasted_text("\x1b[31mred\x1b[0m"), "red");
         assert_eq!(normalize_pasted_text("\x1b[1;31mX\x1b[0mY"), "XY");
@@ -27151,7 +26836,13 @@ mod interactive_tests {
         let now = Instant::now();
         let mut state = state();
         state.apply(InputEvent::Paste("a\tb\r\nc".into()), now);
-        assert_eq!(state.input.text(), "a    b\n\nc");
+        assert_eq!(state.input.text(), "a    b\nc");
+        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("a    b\nc".into()));
+
+        let payload = "one\r\n\r\ntwo\r\n三\x07";
+        state.apply(InputEvent::Paste(payload.into()), now);
+        assert!(state.input.text().starts_with("[Pasted text #"));
+        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("one\n\ntwo\n三".into()));
     }
 
     /// `chat:imagePaste` end to end through the seam: a fixture DIB instead of
@@ -27595,6 +27286,34 @@ mod interactive_tests {
     }
 
     #[test]
+    fn reverse_search_accepts_a_pasted_query() {
+        let now = Instant::now();
+        let mut state = state();
+        state.history.push("检查 编译结果").unwrap();
+        state.history.push("检查 日志").unwrap();
+        state.apply(InputEvent::ReverseSearch, now);
+
+        assert_eq!(
+            state.apply(
+                InputEvent::Paste("\x1b[31m检查\r\n编译\x1b[0m".into()),
+                now,
+            ),
+            InteractiveOutcome::Redraw
+        );
+        assert_eq!(state.search.as_ref().unwrap().query, "检查 编译");
+        assert_eq!(state.input.text(), "检查 编译结果");
+    }
+
+    #[test]
+    fn reverse_search_multiline_paste_is_a_single_line_query() {
+        let now = Instant::now();
+        let mut state = state();
+        state.apply(InputEvent::ReverseSearch, now);
+        state.apply(InputEvent::Paste("中文\n第二行".into()), now);
+        assert_eq!(state.search.as_ref().unwrap().query, "中文 第二行");
+    }
+
+    #[test]
     fn reverse_search_cancel_restores_the_draft_and_enter_executes() {
         // R96: `handleCancel` (Ctrl-C) restores the draft saved at Ctrl-R;
         // `handleExecute` (Enter) accepts AND submits the previewed match.
@@ -27822,7 +27541,7 @@ mod interactive_tests {
                 argument_hint: None,
             }])
         };
-        refresh_suggestions(&mut state, &commands, &|_| panic!("not an @ query")).unwrap();
+        refresh_suggestions(&mut state, &commands, |_| panic!("not an @ query")).unwrap();
         assert_eq!(state.suggestions[0].kind, SuggestionKind::Command);
         let text = strip_ansi(&ui::lines(&ui::render(&state, 80, now).buffer).join("\n"));
         assert!(text.contains("/help"), "{text}");
@@ -27831,23 +27550,71 @@ mod interactive_tests {
         assert_eq!(state.input.text(), "/help ");
     }
 
-    /// Esc closes an `@` list the same way it closes a slash list — the
-    /// dismissal path reads `suggestions`, not the query kind
-    /// (`disableEscapeDoublePress: suggestions.length > 0`).
     #[test]
-    fn escape_dismisses_an_at_list_too() {
+    fn live_file_index_escape_dismisses_the_current_query_even_while_loading() {
+        let now = Instant::now();
+        for loading in [false, true] {
+            let mut state = state();
+            state.input.set_text("@src");
+            state.input.end();
+            let no_commands = |_: &str| -> Result<Vec<crate::command_registry::DiscoveredCommand>> {
+                panic!("not a command query")
+            };
+            refresh_suggestions(&mut state, &no_commands, |_| {
+                if loading { Vec::new() } else { vec![Suggestion::file("src/tty.rs")] }
+            }).unwrap();
+            state.pending_file_suggestions = loading;
+            state.apply(InputEvent::Cancel, now);
+            refresh_suggestions(&mut state, &no_commands, |_| panic!("dismissed query reopened")).unwrap();
+            assert!(state.suggestions.is_empty());
+            assert!(!state.pending_file_suggestions);
+            assert_eq!(state.input.text(), "@src");
+
+            state.apply(InputEvent::Char('/'), now);
+            refresh_suggestions(&mut state, &no_commands, |needle| {
+                assert_eq!(needle, "src/");
+                vec![Suggestion::file("src/tty.rs")]
+            }).unwrap();
+            state.apply(InputEvent::Tab, now);
+            assert_eq!(state.input.text(), "@src/tty.rs ");
+        }
+    }
+
+    #[test]
+    fn live_file_index_enter_cannot_send_an_unresolved_reference_by_accident() {
         let now = Instant::now();
         let mut state = state();
-        state.input.set_text("@src");
+        state.chrome = true;
+        state.input.set_text("open @src");
         state.input.end();
-        refresh_suggestions(&mut state, &|_| Ok(Vec::new()), &|_| {
-            vec![Suggestion::file("src/tty.rs")]
-        })
-        .unwrap();
-        assert!(!state.suggestions.is_empty());
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("srcnotes.rs"), "").unwrap();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let mut index = file_suggestions::LiveFileIndex::new(move || {
+            wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            file_suggestions::FileIndex::scan(root.path(), &[])
+        });
+        let no_commands = |_: &str| -> Result<Vec<crate::command_registry::DiscoveredCommand>> {
+            panic!("not a slash command")
+        };
+        refresh_live_suggestions(&mut state, &no_commands, &mut index).unwrap();
+        let frame = ui::render(&state, 80, now);
+        assert!(ui::plain_rows(&frame.buffer).iter().any(|row| row.contains("Finding files…")));
+        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Redraw);
+        assert_eq!(state.input.text(), "open @src");
+        assert!(state.history.entries().is_empty());
+
         state.apply(InputEvent::Cancel, now);
-        assert!(state.suggestions.is_empty());
-        assert_eq!(state.input.text(), "@src", "the token survives");
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while index.query("src").is_empty() {
+            assert!(Instant::now() < deadline, "file index did not publish the match");
+            std::thread::yield_now();
+        }
+        refresh_live_suggestions(&mut state, &no_commands, &mut index).unwrap();
+        assert!(state.suggestions.is_empty() && !state.pending_file_suggestions);
+        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("open @src".into()));
     }
 
     #[test]
@@ -27948,32 +27715,81 @@ mod interactive_tests {
         );
         let rows = ui::lines(&rendered.buffer);
         let text = strip_ansi(&rows.join("\n"));
-        assert!(text.contains("⏺ Bash"), "{text}");
+        assert!(text.contains("◇ Bash"), "{text}");
         assert!(text.contains("claudex> hello"), "{text}");
-        // `suppressHint = input.length > 0`: a non-empty buffer hides the idle
-        // `? for shortcuts` hint.
+        assert!(text.contains("F1 for shortcuts"), "{text}");
         assert!(!text.contains("? for shortcuts"), "{text}");
         // The caret sits just after the typed text on the prompt row.
         assert_eq!(rendered.caret, Some((PROMPT_PREFIX.len() as u16 + 5, 1)));
     }
 
     #[test]
-    fn narrow_footer_stacks_effort_under_the_shortcut_hint() {
+    fn responsive_layout_footer_fits_content_instead_of_using_a_breakpoint() {
         let now = Instant::now();
         let mut state = state();
-        state.resize(60, 40);
-        let text = strip_ansi(&ui::lines(&ui::render(&state, 60, now).buffer).join("\n"));
-        let lines: Vec<&str> = text.lines().collect();
-        let hint = lines
-            .iter()
-            .position(|line| line.starts_with("  ? for shortcuts"))
-            .unwrap_or_else(|| panic!("shortcut hint row missing: {text}"));
-        assert!(
-            lines
-                .get(hint + 1)
-                .is_some_and(|line| line.starts_with("  \u{25cf} high")),
-            "effort row does not follow the hint: {text}"
-        );
+        state.chrome = true;
+        state.identity.effort = crate::api::EffortReport::Requested("high".into());
+        for width in [22, 60, 120] {
+            state.resize(width, 24);
+            let rows = ui::plain_rows(&ui::render(&state, width, now).buffer);
+            let hint = rows.iter().position(|row| row.contains("? for shortcuts")).unwrap();
+            let effort = rows.iter().position(|row| row.contains("● high")).unwrap();
+            assert_eq!(effort, hint + usize::from(width == 22), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn responsive_layout_input_window_follows_resize_and_caret() {
+        let mut state = state();
+        state.chrome = true;
+        state.show_welcome = false;
+        state.input.set_text(&(0..25).map(|i| format!("draft-{i:02}")).collect::<Vec<_>>().join("\n"));
+        let now = Instant::now();
+        for (width, height, visible) in [(40, 12, 4), (80, 24, 8), (160, 60, 16), (160, 12, 4), (40, 60, 16)] {
+            state.apply(InputEvent::Resize(width, height), now);
+            let rendered = ui::render(&state, width, now);
+            let rows = ui::plain_rows(&rendered.buffer);
+            assert_eq!(rows.iter().filter(|r| r.contains("draft-")).count(), visible);
+            let (x, y) = rendered.caret.unwrap();
+            assert!(x < width && rows[usize::from(y)].contains("draft-24"));
+            assert!(rendered.buffer.area.height < height);
+            assert_eq!(ui::viewport_height(&state, now), rendered.buffer.area.height);
+        }
+    }
+
+    #[test]
+    fn responsive_layout_tiny_chrome_preserves_wide_input_and_caret() {
+        let now = Instant::now();
+        let mut state = state();
+        state.chrome = true;
+        state.input.set_text("界a");
+        for (width, columns, caret_x) in [(4, 3, 3), (5, 2, 3), (6, 3, 5)] {
+            state.apply(InputEvent::Resize(width, 12), now);
+            assert_eq!(state.input.columns(), columns);
+            let rendered = ui::render(&state, width, now);
+            let rows = ui::plain_rows(&rendered.buffer);
+            assert!(rows.iter().any(|r| r.contains('界')), "{rows:?}");
+            let (x, y) = rendered.caret.unwrap();
+            assert_eq!(x, caret_x);
+            assert!(rows[usize::from(y)].contains('a'));
+        }
+    }
+
+    #[test]
+    fn responsive_layout_transcript_keeps_navigation_and_exact_fit_metadata() {
+        let now = Instant::now();
+        let mut state = state();
+        state.screen = Screen::Transcript;
+        state.push_transcript(TranscriptEntry::assistant("body").with_model("模型模型"));
+        for (width, footer) in [(8, "ctrl+o"), (16, "ctrl+o back"), (40, "ctrl+o back · ctrl+e show all"), (80, TRANSCRIPT_FOOTER)] {
+            state.resize(width, 12);
+            let rendered = ui::render(&state, width, now);
+            let rows = ui::plain_rows(&rendered.buffer);
+            assert!(rows[1].contains("模型模型"), "{rows:?}");
+            assert!(rows.last().unwrap().starts_with(footer), "{rows:?}");
+            assert_eq!(rendered.buffer.area.height, 11);
+            assert!(rendered.caret.is_none());
+        }
     }
 
     #[test]
@@ -28016,25 +27832,26 @@ mod interactive_tests {
         );
     }
 
-    /// A width change reflows the block, so the renderer must clear the
-    /// viewport instead of walking the caret back over rows it can no longer
-    /// locate. Measured failure: a stretched `? for shortcuts` row plus
-    /// fragments at the left margin after widening the window.
     #[test]
-    fn a_width_change_clears_the_viewport_before_repainting() {
-        let mut bytes = Vec::new();
-        {
-            let mut renderer = InlineRenderer::new(&mut bytes);
-            renderer.drawn_lines = 7;
-            renderer.cursor_row = 5;
-            renderer.reset_viewport().unwrap();
-            assert_eq!(renderer.drawn_lines, 0);
-            assert_eq!(renderer.cursor_row, 0);
+    fn resizing_erases_the_reflowed_inline_block_from_its_origin() {
+        use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+
+        for (columns, expected_up) in [(20, 2), (5, 4)] {
+            let mut buffer = Buffer::empty(Rect::new(0, 0, 10, 3));
+            buffer.set_string(0, 0, "1234中abcd", Style::default());
+            buffer.set_string(0, 1, "ok", Style::default());
+            buffer.set_string(0, 2, "输入", Style::default());
+            let rendered = ui::Rendered::new(buffer, Some((4, 2)));
+            let mut renderer = InlineRenderer::new(Vec::new());
+            renderer.draw_in_viewport(&rendered, 0, &[], (10, 12)).unwrap();
+            renderer.out.clear();
+            renderer.erase_resized_frame(columns, 12).unwrap();
+            let raw = String::from_utf8(renderer.out).unwrap();
+            assert!(raw.contains(&format!("\x1b[{expected_up}A")), "{raw:?}");
+            assert!(raw.ends_with("\x1b[J"), "{raw:?}");
+            assert!(!raw.contains("\x1b[2J"), "{raw:?}");
             assert!(renderer.previous.is_none());
         }
-        let raw = String::from_utf8(bytes).unwrap();
-        assert!(raw.contains("\u{1b}[1;1H"), "cursor home: {raw:?}");
-        assert!(raw.contains("\u{1b}[2J"), "viewport clear: {raw:?}");
     }
 
     #[test]
@@ -28043,16 +27860,8 @@ mod interactive_tests {
         let rendered = |height: u16| {
             let area = TestRect::new(0, 0, 20, height);
             let mut buffer = ratatui::buffer::Buffer::empty(area);
-            buffer.set_string(
-                0,
-                0,
-                "STATIC",
-                ratatui::style::Style::default(),
-            );
-            ui::Rendered {
-                buffer,
-                caret: Some((0, 2)),
-            }
+            buffer.set_string(0, 0, "STATIC", ratatui::style::Style::default());
+            ui::Rendered::new(buffer, Some((0, 2)))
         };
         let mut bytes = Vec::new();
         {
@@ -28072,68 +27881,82 @@ mod interactive_tests {
     }
 
     #[test]
+    fn cursor_row_tracks_extended_cursor_beyond_content_height() {
+        // Regression test for ghosting bug: when frame.cursor_y >= frame.screen.height,
+        // Ink adds newlines to position the cursor. drawn_lines must account for
+        // these extra lines so clear() doesn't leave old frames visible.
+        use ratatui::layout::Rect as TestRect;
+
+        // Frame with height=5, cursor at row 7 (beyond content)
+        let area = TestRect::new(0, 0, 20, 5);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        buffer.set_string(0, 0, "Line 1", ratatui::style::Style::default());
+        let rendered = ui::Rendered::new(buffer, Some((0, 7)));
+
+        let mut bytes = Vec::new();
+        let mut renderer = InlineRenderer::new(&mut bytes);
+        renderer.draw(&rendered).unwrap();
+
+        // After draw, cursor_row should be 7, drawn_lines should be at least 8
+        // to include the cursor position
+        assert_eq!(
+            renderer.cursor_row, 7,
+            "cursor_row should match frame.cursor_y"
+        );
+        assert!(
+            renderer.drawn_lines >= 8,
+            "drawn_lines ({}) must include cursor position (8)",
+            renderer.drawn_lines
+        );
+
+        // Now clear() should move up 7 rows and clear from there
+        renderer.out.clear();
+        renderer.clear().unwrap();
+        let raw = String::from_utf8(bytes).unwrap();
+
+        // Should move up 7 rows (not 5), then clear down
+        assert!(
+            raw.contains("\u{1b}[7A") || raw.contains("\u{1b}[0G\u{1b}[7A"),
+            "clear must move up cursor_row (7) rows, not just content height: {raw:?}"
+        );
+        assert!(
+            raw.contains("\u{1b}[J"),
+            "clear must erase from cursor down: {raw:?}"
+        );
+    }
+
+    #[test]
     fn inline_renderer_redraws_in_place_and_parks_the_caret() {
         let now = Instant::now();
         let mut state = state();
         state.apply(InputEvent::Paste("hi".into()), now);
         let rendered = ui::render(&state, 30, now);
-        let mut bytes = Vec::new();
-        {
-            let mut renderer = InlineRenderer::new(&mut bytes);
-            renderer.draw(&rendered).unwrap();
-            renderer.draw(&rendered).unwrap();
-        }
-        let raw = String::from_utf8(bytes).unwrap();
-        let visible = strip_ansi(&raw);
-        // Spaces are emitted as cursor-forward moves, not bytes (Ink's
-        // `visibleCellAtIndex` skips unstyled spaces), so a strip-ANSI view
-        // loses them; assert the words, not the spacing.
-        assert!(visible.contains("claudex>"), "{visible}");
-        assert!(visible.contains("hi"), "{visible}");
-        // Ink wraps a frame in DEC 2026 synchronized-output markers.
-        assert!(raw.contains("\u{1b}[?2026h"), "{raw:?}");
-        assert!(raw.contains("\u{1b}[?2026l"), "{raw:?}");
-        // The caret lands one column past the two typed characters, reached by a
-        // relative forward move (Ink never reprints the viewport).
-        assert!(raw.contains("\u{1b}[11C"), "{raw:?}");
-        // A steady frame emits no bytes at all. The sink is shared so its length
-        // can be read while the renderer still owns a writer handle.
-        #[derive(Clone, Default)]
-        struct SharedSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
-        impl io::Write for SharedSink {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        let idle = SharedSink::default();
-        {
-            let mut renderer = InlineRenderer::new(idle.clone());
-            renderer.draw(&rendered).unwrap();
-            let after_first = idle.0.lock().unwrap().len();
-            renderer.draw(&rendered).unwrap();
-            let bytes = idle.0.lock().unwrap();
-            // A steady frame with the caret above the last row is Ink's empty
-            // sync frame: `moveCursorTo` produces one `cursorMove(0,0)` and
-            // `optimize` keeps it (its length<=1 fast path), so the BSU/ESU
-            // markers are written around an empty patch. Verified against the
-            // real pipeline in `.loop/ink-steady.ts`.
-            assert_eq!(
-                String::from_utf8_lossy(&bytes[after_first..]),
-                "\u{1b}[?2026h\u{1b}[?2026l",
-                "a steady redraw diverged from Ink's empty sync frame"
-            );
-        }
-        // A handler hand-off erases the block and leaves the cursor at its top.
         let mut renderer = InlineRenderer::new(Vec::new());
-        renderer.draw(&rendered).unwrap();
-        renderer.clear().unwrap();
-        let cleared = String::from_utf8(renderer.out).unwrap();
-        assert!(cleared.contains("\u{1b}[J"));
+        let draw = |renderer: &mut InlineRenderer<Vec<u8>>, frame: &ui::Rendered| {
+            renderer.draw_in_viewport(frame, colour::LEVEL_TRUECOLOR, &[], (30, 24)).unwrap();
+            String::from_utf8(std::mem::take(&mut renderer.out)).unwrap()
+        };
+
+        let first = draw(&mut renderer, &rendered);
+        let visible = strip_ansi(&first);
+        assert!(visible.contains("claudex>") && visible.contains("hi"), "{visible}");
+        assert!(first.contains("\x1b[?2026h") && first.contains("\x1b[?2026l"), "{first:?}");
+        assert!(first.contains("\x1b[11C"), "{first:?}");
+        assert!(draw(&mut renderer, &rendered).is_empty(), "idle repaint wrote terminal bytes");
+
+        state.apply(InputEvent::Left, now);
+        let moved = ui::render(&state, 30, now);
+        assert_eq!(rendered.buffer, moved.buffer, "only the caret should move");
+        let delta = draw(&mut renderer, &moved);
+        assert!(delta.contains("\x1b[1D"), "caret-only movement was lost: {delta:?}");
+        assert!(strip_ansi(&delta).is_empty(), "a caret move reprinted text: {delta:?}");
+        assert!(draw(&mut renderer, &moved).is_empty());
+
+        renderer.erase_frame().unwrap();
+        assert!(std::str::from_utf8(&renderer.out).unwrap().contains("\x1b[J"));
         assert_eq!(renderer.drawn_lines, 0);
+        renderer.out.clear();
+        assert!(strip_ansi(&draw(&mut renderer, &moved)).contains("hi"), "erase left a stale frame cached");
     }
 
     #[test]
@@ -28310,7 +28133,15 @@ mod interactive_tests {
                 .key,
             "pagedown"
         );
-        assert!(keystroke_from_event(&KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE)).is_none());
+        for number in [1, 5, 6, 8, 12, 24] {
+            let key = KeyEvent::new(KeyCode::F(number), KeyModifiers::SHIFT);
+            assert_eq!(keystroke_from_event(&key), Some(parse_keystroke(&format!("shift+f{number}"))));
+        }
+        let unbound = KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE);
+        assert_eq!(state().map_key(&unbound), InputEvent::Unhandled);
+        for code in [KeyCode::Insert, KeyCode::F(0), KeyCode::F(25)] {
+            assert!(keystroke_from_event(&KeyEvent::new(code, KeyModifiers::NONE)).is_none());
+        }
 
         // Wheel events become wheelup/wheeldown.
         let mut wheel = MouseEvent {
@@ -29197,18 +29028,17 @@ mod interactive_tests {
     }
 
     #[test]
-    fn generated_template_matches_the_legacy_golden() {
-        use keybindings::*;
-
-        let template = generate_keybindings_template();
-        let golden_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("golden")
-            .join("keybindings_template_oracle.json");
-        let golden = std::fs::read_to_string(&golden_path).unwrap();
-        // Byte-for-byte: insertion order, raw key spellings, 2-space indent and
-        // the trailing newline all have to match `JSON.stringify(...) + '\n'`.
-        assert_eq!(template, golden);
+    fn generated_template_extends_the_legacy_golden_with_multiline_and_transcript_find() {
+        let golden = include_str!("../tests/golden/keybindings_template_oracle.json").replace("\r\n", "\n");
+        let expected = golden
+            .replace(r#""alt+v": "chat:imagePaste""#, "\"alt+v\": \"chat:imagePaste\",\n        \"f6\": \"chat:toggleMultiline\"")
+            .replace(r#""ctrl+e": "transcript:toggleShowAll""#, concat!(
+                "\"/\": \"transcript:find\",\n        ",
+                "\"n\": \"transcript:findNext\",\n        ",
+                "\"shift+n\": \"transcript:findPrevious\",\n        ",
+                "\"ctrl+e\": \"transcript:toggleShowAll\""
+            ));
+        assert_eq!(keybindings::generate_keybindings_template(), expected);
     }
 
     #[test]
@@ -30134,6 +29964,88 @@ mod interactive_tests {
     }
 
     #[test]
+    fn reading_keys_leave_the_draft_caret_pastes_and_history_unchanged() {
+        let now = Instant::now();
+        for mode in [None, Some(vim::VimMode::Insert), Some(vim::VimMode::Normal)] {
+            let mut state = state();
+            state.history.push("previous prompt").unwrap();
+            state.apply(InputEvent::Paste("中".repeat(810)), now);
+            state.input.insert_str(" pending");
+            state.input.set_offset(3);
+            if let Some(mode) = mode {
+                state.vim.enabled = true;
+                state.vim.mode = mode;
+            }
+            let draft = state.input_snapshot();
+            assert!(!draft.pasted_contents.is_empty());
+            state.apply(InputEvent::ToggleTranscript, now);
+            for event in [
+                InputEvent::Char('x'), InputEvent::Paste("unrelated".into()), InputEvent::Backspace,
+                InputEvent::Delete, InputEvent::Left, InputEvent::Home, InputEvent::KillToStart,
+                InputEvent::UndoInput, InputEvent::Stash, InputEvent::Newline,
+                InputEvent::ToggleMultiline, InputEvent::ImagePaste, InputEvent::Up,
+                InputEvent::Down, InputEvent::Submit,
+            ] {
+                assert_eq!(state.apply(event, now), InteractiveOutcome::Ignore);
+            }
+            for key in ['c', 'C'] {
+                let copy = KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+                assert_eq!(state.apply(state.map_key(&copy), now), InteractiveOutcome::CopySelection);
+            }
+            for (key, expected) in [(KeyCode::Up, InteractiveOutcome::ScrollUp), (KeyCode::Down, InteractiveOutcome::ScrollDown)] {
+                let key = KeyEvent::new(key, KeyModifiers::NONE);
+                assert_eq!(state.apply(state.map_key(&key), now), expected);
+            }
+            assert_eq!(state.apply(InputEvent::ToggleShowAll, now), InteractiveOutcome::ToggleShowAll);
+            assert_eq!(state.apply(InputEvent::ExitTranscript, now), InteractiveOutcome::ExitTranscript);
+            assert_eq!(state.input_snapshot(), draft);
+            assert_eq!(state.history.len(), 1);
+            assert_eq!(state.queue.len(), 0);
+        }
+    }
+
+    #[test]
+    fn reading_shortcuts_return_to_a_visible_editor_before_touching_the_draft() {
+        let mut state = state();
+        let now = Instant::now();
+        state.input.set_text("unsent draft");
+        state.input.set_offset(2);
+        let draft = state.input_snapshot();
+        state.set_screen(Screen::Transcript);
+        assert_eq!(state.apply(InputEvent::Eof, now), InteractiveOutcome::ExitTranscript);
+        assert_eq!(state.screen, Screen::Prompt);
+        assert_eq!(state.input_snapshot(), draft);
+
+        state.set_screen(Screen::Transcript);
+        state.apply(InputEvent::ReverseSearch, now);
+        assert_eq!(state.screen, Screen::Prompt);
+        assert_eq!(state.search.as_ref().unwrap().original.as_ref(), Some(&draft));
+        state.apply(InputEvent::Interrupt, now);
+        assert_eq!(state.input_snapshot(), draft);
+
+        state.set_screen(Screen::Transcript);
+        state.apply(InputEvent::GlobalSearch, now);
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for c in ['v', 'q'] {
+            assert_eq!(state.map_key(&key(KeyCode::Char(c))), InputEvent::Char(c));
+        }
+        let esc = state.map_key(&key(KeyCode::Esc));
+        state.apply(esc, now);
+        assert!(state.global_search.is_none());
+        assert_eq!(state.screen, Screen::Transcript);
+        assert_eq!(state.input_snapshot(), draft);
+
+        state.apply(InputEvent::GlobalSearch, now);
+        let dialog = state.global_search.as_mut().unwrap();
+        dialog.matches.push(global_search::Match { file: "notes.txt".into(), line: 2, text: "example".into() });
+        dialog.focused = Some(0);
+        state.apply(InputEvent::BackTab, now);
+        assert_eq!(state.screen, Screen::Prompt);
+        assert!(state.input.text().contains("notes.txt:2"));
+        assert!(state.history.is_empty());
+    }
+
+    #[test]
     fn ctrl_o_toggles_transcript_and_resets_show_all() {
         let now = Instant::now();
         let mut state = state();
@@ -30184,7 +30096,7 @@ mod interactive_tests {
         let rendered = ui::render(&state, 80, now);
         let text = strip_ansi(&ui::lines(&rendered.buffer).join("\n"));
         assert!(text.contains("\u{276f} fix the parser"), "{text}");
-        assert!(text.contains("\u{23fa} the answer is 42"), "{text}");
+        assert!(text.contains("\u{25cf} the answer is 42"), "{text}");
         assert!(!text.contains("message(s) shown"), "{text}");
         // The header reports the position in the conversation, not a bare count.
         assert!(text.contains("rows 1-2 of 2"), "{text}");
@@ -30207,13 +30119,11 @@ mod interactive_tests {
         assert_eq!(first, second, "a static transcript replay is byte-stable");
         let plain = strip_ansi(&first);
         assert!(plain.contains("\u{276f} fix the parser"), "{plain}");
-        assert!(plain.contains("\u{23fa} the answer is 42"), "{plain}");
+        assert!(plain.contains("\u{25cf} the answer is 42"), "{plain}");
     }
 
     #[test]
-    fn transcript_rows_render_tool_calls_in_the_legacy_shape() {
-        // `AssistantToolUseMessage.tsx`: BLACK_CIRCLE + user-facing tool name +
-        // "(" + getToolUseSummary + ")".
+    fn transcript_rows_label_tool_calls_but_not_system_notices() {
         let mut state = state();
         state.push_transcript(TranscriptEntry::tool_use("Bash", "ls -la"));
         state.push_transcript(TranscriptEntry::system(
@@ -30227,7 +30137,7 @@ mod interactive_tests {
                 .collect::<String>()
         };
         let text: Vec<String> = rows.iter().map(flatten).collect();
-        assert_eq!(text[0], "\u{23fa} Bash(ls -la)");
+        assert_eq!(text[0], "Tool: Bash(ls -la)");
         // A system notice has no bullet at all.
         assert_eq!(text[1], "context left until auto-compact: 80%");
     }
@@ -30252,7 +30162,7 @@ mod interactive_tests {
         assert_eq!(text[0], "  \u{23bf}  done");
         assert_eq!(text[1], "\u{2234} deep thought");
         assert_eq!(text[2], "context left: 80%");
-        assert_eq!(text[3], "\u{23fa} alpha beta gamma");
+        assert_eq!(text[3], "\u{25cf} alpha beta gamma");
         assert_eq!(text.len(), 5, "{text:?}");
         assert!(text[4].starts_with("  "), "{text:?}");
         assert_eq!(text[4].trim(), "delta epsilon");
@@ -30362,14 +30272,11 @@ mod interactive_tests {
         ));
         let rows = ui::transcript_rows(&state, 80);
         let text: Vec<String> = rows.iter().map(flatten).collect();
-        // The tool-call row itself is unchanged (`⏺ Update(notes.md)`), and the
-        // diff rows land beneath it under the marker's continuation pad (the
-        // `⏺ ` marker's width, 2 columns).
-        assert_eq!(text[0], "\u{23fa} Update(notes.md)");
+        assert_eq!(text[0], "Tool: Update(notes.md)");
         assert_eq!(
             text[1..],
-            vec!["   1  one", "   2 -two", "   2 +TWO", "   3  three"],
-            "each diff row is the 2-space pad plus the renderer's own gutter-prefixed row"
+            ["       1  one", "       2 -two", "       2 +TWO", "       3  three"],
+            "diff lines must align under the tool name"
         );
         // And the rows are exactly what the diff module produces at this width.
         assert_eq!(
@@ -30381,16 +30288,14 @@ mod interactive_tests {
                     "old_string": "one\ntwo\nthree\n",
                     "new_string": "one\nTWO\nthree\n",
                 }),
-                80,
+                80 - TOOL_LABEL.len(),
             )
             .unwrap()
             .iter()
-            .map(|row| format!("  {row}"))
+            .map(|row| format!("      {row}"))
             .collect::<Vec<_>>()
         );
 
-        // Width is the whole transcript's budget: a narrow view wraps the diff at
-        // the same column legacy would read from `columns`.
         let narrow: Vec<String> = ui::transcript_rows(&state, 20)
             .iter()
             .map(flatten)
@@ -30411,7 +30316,7 @@ mod interactive_tests {
         ));
         let write_rows = ui::transcript_rows(&write_state, 80);
         assert_eq!(write_rows.len(), 1, "Write renders one row, not a diff");
-        assert_eq!(flatten(&write_rows[0]), "\u{23fa} Write(new.txt)");
+        assert_eq!(flatten(&write_rows[0]), "Tool: Write(new.txt)");
 
         // An Edit built without its provider input (plain `tool_use`, the shape
         // the legacy host hands the transcript for every tool) has no `input` to
@@ -30420,7 +30325,7 @@ mod interactive_tests {
         bare_state.push_transcript(TranscriptEntry::tool_use("Update", "notes.md"));
         let bare_rows = ui::transcript_rows(&bare_state, 80);
         assert_eq!(bare_rows.len(), 1);
-        assert_eq!(flatten(&bare_rows[0]), "\u{23fa} Update(notes.md)");
+        assert_eq!(flatten(&bare_rows[0]), "Tool: Update(notes.md)");
     }
 
     #[test]
@@ -30445,7 +30350,7 @@ mod interactive_tests {
             .collect();
         assert_eq!(
             rendered,
-            vec![("\u{23fa} ", false), ("Bash", true), ("(ls -la)", false),]
+            vec![("Tool: ", false), ("Bash", true), ("(ls -la)", false),]
         );
     }
 
@@ -30602,46 +30507,32 @@ mod interactive_tests {
     }
 
     #[test]
-    fn tool_error_text_normalizes_the_way_the_fallback_renderer_does() {
-        // `FallbackToolUseErrorMessage.tsx`: prefix with `Error: ` when the body
-        // does not already start with one, collapse an input-schema failure, and
-        // cap the collapsed view at `MAX_RENDERED_ERROR_LINES` with the
-        // `… +N lines (ctrl+o to see all)` note.
+    fn tui_feedback_preserves_and_expands_tool_errors() {
         assert_eq!(normalize_tool_error_text("boom"), "Error: boom");
-        assert_eq!(
-            normalize_tool_error_text("Error: already prefixed"),
-            "Error: already prefixed"
-        );
-        assert_eq!(
-            normalize_tool_error_text("Cancelled: by user"),
-            "Cancelled: by user"
-        );
-        assert_eq!(
-            normalize_tool_error_text(
-                "InputValidationError: Invalid input for Read: missing file_path"
-            ),
-            "Invalid tool parameters"
-        );
-        let many = (0..14)
-            .map(|index| format!("line {index}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let clipped = normalize_tool_error_text(&many);
-        let lines: Vec<&str> = clipped.split('\n').collect();
-        assert_eq!(lines.len(), MAX_RENDERED_ERROR_LINES + 1);
-        assert_eq!(lines.first().unwrap(), &"Error: line 0");
-        assert_eq!(
-            *lines.last().unwrap(),
-            "\u{2026} +4 lines (ctrl+o to see all)"
-        );
-        // One hidden line keeps the singular.
-        let just_over = (0..=MAX_RENDERED_ERROR_LINES)
-            .map(|index| index.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            normalize_tool_error_text(&just_over).ends_with("\u{2026} +1 line (ctrl+o to see all)")
-        );
+        assert_eq!(normalize_tool_error_text("Cancelled: by user"), "Cancelled: by user");
+        assert_eq!(normalize_tool_error_text("InputValidationError: missing file_path"), "Invalid tool parameters: missing file_path");
+        let mut state = state();
+        let many = (0..14).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        state.push_transcript(TranscriptEntry::tool_result_for(&many, true));
+        let render = |state: &InteractiveState| ui::transcript_rows(state, 100).iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        let compact = render(&state);
+        assert!(compact.contains("Error: line 0") && compact.contains("+4 lines"));
+        assert!(!compact.contains("line 13"));
+        state.show_all_in_transcript = true;
+        assert!(render(&state).contains("line 13"));
+    }
+
+    #[test]
+    fn tui_feedback_network_and_slow_request() {
+        let error = anyhow::Error::new(crate::api::ProviderTransportFailure::new("connection reset".into(), Some("ECONNRESET".into())));
+        let text = interactive_failure_text(&error, true);
+        assert!(text.contains("ECONNRESET") && text.contains("Check the connection"));
+        let now = Instant::now();
+        let mut band = LiveBand::with_rows(80, STREAM_BAND_ROWS);
+        frame_installed(&mut band, 0, now);
+        assert!(!block_text(&band).contains("elapsed"));
+        band.refresh_footer(now + Duration::from_secs(5));
+        assert!(block_text(&band).contains("5s elapsed"));
     }
 
     #[test]
@@ -30653,43 +30544,19 @@ mod interactive_tests {
         state.push_transcript(TranscriptEntry::tool_result_error("Error: exit code 1"));
         state.show_all_in_transcript = true;
         let rows = ui::transcript_rows(&state, 80);
-        let styles: Vec<Vec<(String, Option<Color>)>> = rows
-            .iter()
-            .map(|row| {
-                row.spans
-                    .iter()
-                    .map(|span| (span.content.to_string(), span.style.fg))
-                    .collect()
-            })
-            .collect();
-        // Call row: the `error`-token bullet, then the bold name, then a plain
-        // summary. RETARGETED by r63-themewire: this asserted `Color::Red`, which was
-        // never legacy's answer — `ToolUseLoader.tsx` names the theme KEY `error`,
-        // and `src/utils/theme.ts` resolves `dark.error` to `rgb(255,107,128)`. The
-        // assertion now pins the resolved role, and the sibling test below walks all
-        // six palettes.
-        assert_eq!(
-            styles[0][0],
-            ("\u{23fa} ".to_owned(), Some(Color::Rgb(255, 107, 128)))
-        );
-        assert_eq!(styles[0][1].0, "Bash");
-        assert_eq!(styles[0][1].1, None);
-        // Result row: the `⎿` gutter carries the palette's `inactive`, the failure
-        // text carries `error`. Both RETARGETED by r63-themewire — the fixture state
-        // resolves to `dark`, whose `inactive` is `rgb(153,153,153)` and whose
-        // `error` is `rgb(255,107,128)`, where the port previously painted
-        // ratatui `DarkGray`/`Red` for every one of the six palettes.
-        assert_eq!(
-            styles[1][0],
-            ("  \u{23bf}  ".to_owned(), Some(Color::Rgb(153, 153, 153)))
-        );
-        assert_eq!(
-            styles[1][1],
-            (
-                "Error: exit code 1".to_owned(),
-                Some(Color::Rgb(255, 107, 128))
-            )
-        );
+        let call = &rows[0].spans;
+        let result = &rows[1].spans;
+        let error = state.theme.color("error").expect("error role");
+        let inactive = state.theme.color("inactive").expect("inactive role");
+        assert_eq!(call[0].content, "Tool: ");
+        assert_eq!(call[0].style.fg, Some(error));
+        assert_eq!(call[1].content, "Bash");
+        assert_eq!(call[1].style.fg, None);
+        assert!(call[1].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(result[0].content, "  ⎿  ");
+        assert_eq!(result[0].style.fg, Some(inactive));
+        assert_eq!(result[1].content, "Error: exit code 1");
+        assert_eq!(result[1].style.fg, Some(error));
     }
 
     /// `UserToolErrorMessage.tsx:73-82`: an auto-mode-classifier denial is not
@@ -30716,32 +30583,16 @@ mod interactive_tests {
         state.push_transcript(entry);
         state.show_all_in_transcript = true;
         let rows = ui::transcript_rows(&state, 80);
-        let styles: Vec<Vec<(String, Option<Color>)>> = rows
-            .iter()
-            .map(|row| {
-                row.spans
-                    .iter()
-                    .map(|span| (span.content.to_string(), span.style.fg))
-                    .collect()
-            })
-            .collect();
-        // The call row keeps the `error` colour.
-        assert_eq!(
-            styles[0][0],
-            ("\u{23fa} ".to_owned(), Some(Color::Rgb(255, 107, 128)))
-        );
-        // The result text is dim `inactive`, NOT `error` red.
-        assert_eq!(
-            styles[1][0],
-            ("  \u{23bf}  ".to_owned(), Some(Color::Rgb(153, 153, 153)))
-        );
-        assert_eq!(
-            styles[1][1],
-            (
-                CLASSIFIER_DENIAL_ROW.to_owned(),
-                Some(Color::Rgb(153, 153, 153))
-            )
-        );
+        let call = &rows[0].spans;
+        let result = &rows[1].spans;
+        let error = state.theme.color("error").expect("error role");
+        let inactive = state.theme.color("inactive").expect("inactive role");
+        assert_eq!(call[0].content, "Tool: ");
+        assert_eq!(call[0].style.fg, Some(error));
+        assert_eq!(result[0].content, "  ⎿  ");
+        assert_eq!(result[0].style.fg, Some(inactive));
+        assert_eq!(result[1].content, CLASSIFIER_DENIAL_ROW);
+        assert_eq!(result[1].style.fg, Some(inactive));
 
         // A success body that merely shares the words is not condensed, and an
         // ordinary error keeps the fallback renderer.
@@ -30759,10 +30610,6 @@ mod interactive_tests {
         // row up at render time, so a call drawn before it failed still turns
         // red. The port carries the provider id on the entry to do the same.
         let mut failed = state();
-        // Results are filtered out of the collapsed view, and this test reads
-        // them.
-        failed.show_all_in_transcript = true;
-
         failed.push_transcript(
             TranscriptEntry::tool_call("Bash", &serde_json::json!({"command": "false"}))
                 .with_id("toolu_1"),
@@ -30770,25 +30617,15 @@ mod interactive_tests {
         failed.push_transcript(
             TranscriptEntry::tool_result_for("exit code 1", true).with_id("toolu_1"),
         );
-        let rows = ui::transcript_rows(&failed, 80);
-        assert_eq!(
-            rows[0].spans[0].style.fg,
-            Some(Color::Rgb(255, 107, 128)),
-            "call dot: the dark palette's `error`, not ratatui Red"
-        );
-        // `isError` reaches the dot and the body only — the bold name and the
-        // `(summary)` keep their normal style, as in `AssistantToolUseMessage`.
-        assert_eq!(rows[0].spans[1].style.fg, None, "tool name stays unstyled");
-        assert_eq!(
-            rows[1].spans[0].style.fg,
-            Some(Color::Rgb(153, 153, 153)),
-            "the result gutter is dim, not red"
-        );
-        assert_eq!(
-            rows[1].spans[1].style.fg,
-            Some(Color::Rgb(255, 107, 128)),
-            "the failure body is red"
-        );
+        for expanded in [false, true] {
+            failed.show_all_in_transcript = expanded;
+            let rows = ui::transcript_rows(&failed, 80);
+            assert_eq!(rows[0].spans[0].style.fg, failed.theme.color("error"), "call dot");
+            assert_eq!(rows[0].spans[1].style.fg, None, "tool name stays unstyled");
+            assert_eq!(rows[1].spans[0].style.fg, failed.theme.color("inactive"), "result gutter");
+            assert_eq!(rows[1].spans[1].content, "Error: exit code 1");
+            assert_eq!(rows[1].spans[1].style.fg, failed.theme.color("error"), "failure body");
+        }
 
         // A success colours nothing, and an id that matches no call row colours
         // nothing either — the fallback must not guess at a neighbour's row.
@@ -30803,8 +30640,8 @@ mod interactive_tests {
         assert_eq!(rows[0].spans[0].style.fg, None);
         assert_eq!(
             rows[1].spans[1].style.fg,
-            Some(Color::Rgb(153, 153, 153)),
-            "dim gutter resolves through the palette"
+            clean.theme.color("inactive"),
+            "successful result stays muted"
         );
 
         // Same pairing through the sink, which is the route the host uses.
@@ -30825,7 +30662,7 @@ mod interactive_tests {
         let rows = ui::transcript_rows(&live, 80);
         assert_eq!(
             rows[0].spans[0].style.fg,
-            Some(Color::Rgb(255, 107, 128)),
+            live.theme.color("error"),
             "the sink path pairs the call row too"
         );
         clear_transcript();
@@ -30874,18 +30711,14 @@ mod interactive_tests {
             "## Steps\nUse `cargo test` **now**",
         ));
         state.apply(InputEvent::ToggleTranscript, now);
-        let frame = ui::lines(&ui::render(&state, 80, now).buffer);
-        let text = frame.join("\n");
-        // `ui::ansi` emits BOLD as `1`, and this file's codespan maps theme
-        // `permission` to `LightBlue` = SGR 94 — the `dark-ansi` theme's
-        // `ansi:blueBright` (`theme.ts:285`, oracle `codespan` byte `94`).
-        // A h2 heading is bold only (oracle `h2`); `**now**` is bold
-        // (oracle `strong_underscore`-family); no other row may pick a style.
-        assert!(text.contains("\u{1b}[1mSteps\u{1b}[0m"), "{text:?}");
-        assert!(text.contains("\u{1b}[94mcargo test\u{1b}[0m"), "{text:?}");
+        let frame = ui::render(&state, 80, now);
+        let text = ui::lines(&frame.buffer).join("\n");
+        let cells = frame.buffer.content();
+        assert!(cells.iter().any(|c| c.symbol() == "S" && Some(c.fg) == state.theme.color("claude") && c.modifier.contains(Modifier::BOLD)));
+        assert!(cells.iter().any(|c| c.symbol() == "c" && Some(c.fg) == state.theme.color("permission")));
         assert!(text.contains("\u{1b}[1mnow\u{1b}[0m"), "{text:?}");
         let plain = strip_ansi(&text);
-        assert!(plain.contains("⏺ Steps"), "{plain}");
+        assert!(plain.contains("● Steps"), "{plain}");
         // The codespan's backticks are consumed by the span (their styling is
         // the point), exactly like legacy's `formatToken` returns only
         // `token.text` (`markdown.ts:90`, oracle `codespan`).
@@ -30899,7 +30732,7 @@ mod interactive_tests {
         // fast path (`Markdown.tsx:31-42`) means a plain sentence was NEVER
         // styled by `<Markdown>`, and the existing suite pinned the plain
         // renderer's bytes. This test re-pins the plain row under the new
-        // code path: no SGR may appear between the `⏺ ` and the text.
+        // code path: no SGR may appear between the `● ` and the text.
         let _guard = TRANSCRIPT_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -30913,11 +30746,136 @@ mod interactive_tests {
             .iter()
             .find(|line| strip_ansi(line).contains("the answer is 42"))
             .expect("the plain row must still render");
-        assert!(
-            !row.contains('\u{1b}'),
-            "plain row picked up styling: {row:?}"
-        );
+        assert_eq!(strip_ansi(row), "● the answer is 42");
+        assert!(row.ends_with("the answer is 42"), "plain body must not gain styling: {row:?}");
         clear_transcript();
+    }
+
+    #[test]
+    fn interactive_markdown_answer_fits_the_window_and_preserves_code_indent() {
+        let answer = concat!(
+            "## 中文回答\n\n",
+            "```rust\n    fn example() {\n        call();\n    }\n```\n\n",
+            "| 名称 | 说明 |\n|---|---|\n| 示例 | 窄屏仍能显示\u{1b}[2J |\n\n",
+            "对话结束。"
+        );
+        for width in [18, 42] {
+            let mut output = Vec::new();
+            write_interactive_answer_at(answer, width, colour::LEVEL_NONE, &mut output).unwrap();
+            let output = String::from_utf8(output).unwrap();
+            assert!(!output.contains("```"), "{output}");
+            assert!(!output.contains('\u{1b}'), "{output:?}");
+            let signature = if width == 18 { "      fn example()" } else { "      fn example() {" };
+            assert!(output.lines().any(|line| line == signature), "{output:?}");
+            assert!(output.lines().any(|line| line == "          call();"), "{output:?}");
+            assert_eq!(output.lines().next(), Some("● 中文回答"));
+            let unwrapped = output.split_whitespace().collect::<String>();
+            assert!(unwrapped.contains("窄屏仍能显示"), "{output}");
+            assert!(output.contains("对话结束。"), "{output}");
+            assert!(output.lines().all(|line| band_width(line) <= usize::from(width)), "{output}");
+        }
+    }
+
+    #[test]
+    fn assistant_markdown_matches_live_commit_and_transcript_at_twenty_and_forty_two_columns() {
+        const MESSAGE: &str = concat!(
+            "**粗体** *斜体* e\u{301} twelveletters\n",
+            "```text\n    name   =  #...👩‍💻e\u{301}\n```",
+        );
+        let narrow = [
+            "● 粗体 斜体 e\u{301}",
+            "  twelveletters",
+            "      name   =  #...",
+            "  👩‍💻e\u{301}",
+        ];
+        let wide = ["● 粗体 斜体 e\u{301} twelveletters", "      name   =  #...👩‍💻e\u{301}"];
+        for (width, expected) in [(20, narrow.as_slice()), (42, wide.as_slice())] {
+            let mut state = state();
+            state.size = (width, expected.len() as u16 + 3);
+            state.set_screen(Screen::Transcript);
+            state.push_transcript(TranscriptEntry::assistant(MESSAGE));
+            let transcript_rows = ui::transcript_rows(&state, width);
+            assert_eq!(transcript_rows.len(), expected.len());
+            assert!(transcript_rows.iter().all(|row| row.width() <= usize::from(width)));
+            let frame = ui::render(&state, width, Instant::now()).buffer;
+            let plain = ui::plain_rows(&frame);
+            assert_eq!(&plain[1..plain.len() - 1], expected, "transcript, width={width}");
+            assert!(ui::row_cells(&frame, 1).any(|(x, cell, _)| {
+                x == 2 && cell.symbol() == "粗" && cell.style().add_modifier.contains(Modifier::BOLD)
+            }));
+            let code_y = expected.len() as u16;
+            assert!(ui::row_cells(&frame, code_y).any(|(_, cell, w)| cell.symbol() == "👩‍💻" && w == 2));
+            assert!(ui::row_cells(&frame, code_y).any(|(_, cell, w)| cell.symbol() == "e\u{301}" && w == 1));
+
+            let plain_bytes = format!("{}\r\n", expected.join("\r\n"));
+            for level in [colour::LEVEL_NONE, colour::LEVEL_TRUECOLOR] {
+                let transcript = ui::lines_at(&frame, level);
+                let body = &transcript[1..transcript.len() - 1];
+                let oracle = format!("{}\r\n", body.join("\r\n"));
+                assert_eq!(strip_ansi(&oracle), plain_bytes, "transcript, {width}/{level}");
+
+                let mut band = LiveBand::with_rows(width, STREAM_BAND_ROWS);
+                band.push(BandKind::Assistant, MESSAGE).unwrap();
+                let mut live = Vec::new();
+                band.repaint_at(&mut live, level).unwrap();
+                assert_eq!(live, oracle.as_bytes(), "live, {width}/{level}");
+                assert_eq!(band.visible_rows(), expected.len());
+
+                let mut handoff = Vec::new();
+                band.apply(&mut handoff, &TurnEvent::TurnFinished).unwrap();
+                let mut erase = Vec::new();
+                queue!(erase, MoveToColumn(0), MoveUp(expected.len() as u16), Clear(ClearType::FromCursorDown)).unwrap();
+                assert_eq!(handoff, erase, "finish must erase without reprinting, {width}/{level}");
+                write_interactive_answer_at(MESSAGE, width, level, &mut handoff).unwrap();
+                let committed = std::str::from_utf8(&handoff[erase.len()..]).unwrap();
+                assert_eq!(committed.as_bytes(), live, "final write, {width}/{level}");
+                assert_eq!(committed.matches('●').count(), 1);
+                if level == colour::LEVEL_NONE {
+                    assert!(!committed.contains('\x1b'));
+                } else {
+                    assert!(committed.contains("\x1b[1m粗体\x1b[0m"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn live_band_strips_terminal_control_sequences_from_streamed_text() {
+        let mut band = LiveBand::with_rows(80, 8);
+        band.apply(
+            &mut Vec::new(),
+            &TurnEvent::AssistantText("safe\u{1b}[2J\u{1b}]52;c;AAAA\u{7}\u{1b}c\u{1b}[31m text\u{1b}[0m".into()),
+        )
+        .unwrap();
+        let rows = band.block_rows();
+        assert_eq!(rows, ["● safe text"]);
+        assert!(rows.iter().all(|row| !row.contains('\u{1b}')));
+    }
+
+    #[test]
+    fn live_band_renders_streamed_markdown_without_overrunning_its_rows() {
+        let mut band = LiveBand::with_rows(20, 8);
+        let mut output = Vec::new();
+        band.apply(
+            &mut output,
+            &TurnEvent::AssistantText("步骤：\n\n```rust\n    内容正常换行。\n".into()),
+        )
+        .unwrap();
+        output.clear();
+        band.apply(
+            &mut output,
+            &TurnEvent::AssistantText("```\n\n谢谢。".into()),
+        )
+        .unwrap();
+        let frame = band.block_rows();
+        assert!(frame.iter().all(|row| band_width(row) <= 20), "{frame:?}");
+        assert_eq!(band.visible_rows(), frame.len());
+        let painted = String::from_utf8(output).unwrap();
+        assert_eq!(frame.first().map(String::as_str), Some("● 步骤："));
+        assert!(frame.iter().any(|row| row == "      内容正常换行。"), "{frame:?}");
+        assert_eq!(frame.last().map(String::as_str), Some("  谢谢。"));
+        assert!(strip_ansi(&painted).ends_with(&format!("{}\r\n", frame.join("\r\n"))));
+        assert!(!painted.contains("```"), "{painted:?}");
     }
 
     #[test]
@@ -31047,7 +31005,7 @@ mod interactive_tests {
         );
         assert_eq!(
             rows[6].description,
-            "Configure Fast / Balance / Quality model mappings (Active Sonnet 4.6 (default) · Fast Default · Balance Default · Quality Default)"
+            "Configure Fast / Balance / Quality model mappings (active model: Sonnet 4.6)"
         );
     }
 
@@ -31081,9 +31039,8 @@ mod interactive_tests {
             state.resize(columns, 30);
             let rendered = ui::render(&state, columns, Instant::now());
             let rows = ui::plain_rows(&rendered.buffer);
-            // Header is 6 rows (logo 3 + blank + Kirakira + blank), then the
-            // top rule, the prompt row, and the bottom rule.
-            for row in [6, 8] {
+            let prompt = rendered.caret.expect("editable welcome screen").1 as usize;
+            for row in [prompt - 1, prompt + 1] {
                 assert_eq!(
                     rows[row].chars().filter(|c| *c == '─').count(),
                     columns as usize,
@@ -31136,7 +31093,7 @@ mod interactive_tests {
         state.show_welcome = true;
         state.resize(100, 30);
         let welcome = ui::plain_rows(&ui::render(&state, 100, now).buffer).join("\n");
-        assert!(welcome.contains("Claude Code v"), "{welcome}");
+        assert!(welcome.contains(HELP_DIALOG_TITLE), "{welcome}");
 
         // After the first submit legacy's list has messages and the logo stays
         // in scrollback instead of being reprinted under the answer.
@@ -31144,7 +31101,7 @@ mod interactive_tests {
         let rendered = ui::render(&state, 100, now);
         let rows = ui::plain_rows(&rendered.buffer);
         let after = rows.join("\n");
-        assert!(!after.contains("Claude Code v"), "logo reprinted: {after}");
+        assert!(!after.contains(HELP_DIALOG_TITLE), "logo reprinted: {after}");
         assert!(
             after.contains('\u{276f}'),
             "prompt box still there: {after}"
@@ -31166,6 +31123,95 @@ mod interactive_tests {
         assert!(submit_starts_turn("E:\\work", "/review"));
         assert!(submit_starts_turn("E:\\work", "hello"));
         assert!(!submit_starts_turn("E:\\work", "/no-such-command"));
+    }
+
+    #[test]
+    fn local_bypass_reports_risk_and_switches_only_on_explicit_on_or_off() {
+        use permissions::PermissionMode as Mode;
+        let mut state = state();
+        for (before, text, expected) in [
+            (Mode::Default, "/bypass on", Mode::BypassPermissions),
+            (Mode::BypassPermissions, "/bypass off", Mode::Default),
+        ] {
+            assert_eq!(state.permission_mode, before);
+            for key in text.chars() {
+                state.apply(InputEvent::Char(key), Instant::now());
+            }
+            let InteractiveOutcome::LocalBypass(input) = state.apply(InputEvent::Submit, Instant::now()) else {
+                panic!("expected a local TUI command: {text}");
+            };
+            assert!(!submit_starts_turn(&state.project, &input));
+            let mut requests = Vec::new();
+            local_bypass_reply(&input, &mut state, &mut |request| {
+                requests.push(request);
+                Ok(InteractiveReply::ActionApplied {
+                    mode: Some(expected),
+                    client: ClientIdentity::fixture("claude-opus-5"),
+                })
+            }).unwrap();
+            assert_eq!(requests, [InteractiveRequest::SetBypass(expected == Mode::BypassPermissions)]);
+            assert_eq!(state.permission_mode, expected);
+            let report = local_bypass_reply("/bypass", &mut state, &mut |_| panic!("read-only query")).unwrap();
+            let status = if expected == Mode::BypassPermissions { "on" } else { "off" };
+            for part in [format!("Permission bypass: {status}"), "without asking".into(), "/bypass off".into()] {
+                assert!(report.contains(&part), "{report}");
+            }
+        }
+        for text in ["/bypass toggle", "/bypass ON", "/bypass on now", "/bypass (MCP) on", "/bypass \non"] {
+            let err = local_bypass_reply(text, &mut state, &mut |_| panic!("invalid: {text}")).unwrap_err();
+            assert!(err.to_string().contains("Usage:"));
+        }
+        let err = local_bypass_reply("/bypass on", &mut state, &mut |_| anyhow::bail!("denied by policy")).unwrap_err();
+        assert!(err.to_string().contains("policy"));
+        assert_eq!(state.permission_mode, Mode::Default);
+    }
+
+    #[test]
+    fn interactive_bypass_respects_policy_and_remote_without_widening_startup() {
+        use clap::Parser as _;
+        let resolve = |args: &[&str], settings: &serde_json::Value, disabled, remote| {
+            let argv = std::iter::once("claudex").chain(args.iter().copied());
+            let options = crate::cli_args::Options::try_parse_from(argv).unwrap();
+            crate::resolve_permission_mode_for_environment(&options, settings, disabled, remote).unwrap()
+        };
+        let empty = serde_json::json!({});
+        let normal = resolve(&[], &empty, false, false);
+        assert_eq!(normal.mode, permissions::PermissionMode::Default);
+        assert!(!normal.bypass_available);
+        assert!(normal.interactive_bypass_allowed);
+        let blocked = serde_json::json!({"permissions": {"disableBypassPermissionsMode": "disable"}});
+        let allow = &["--allow-dangerously-skip-permissions"];
+        assert!(!resolve(allow, &blocked, false, false).interactive_bypass_allowed);
+        assert!(!resolve(allow, &empty, true, false).interactive_bypass_allowed);
+        assert!(!resolve(allow, &empty, false, true).interactive_bypass_allowed);
+        assert!(!resolve(&["--remote"], &empty, false, false).interactive_bypass_allowed);
+    }
+
+    #[test]
+    fn generated_completed_and_queued_bypass_text_cannot_switch_modes() {
+        let mut state = state();
+        let now = Instant::now();
+        state.seed_prefill(Some("/bypass on"));
+        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("/bypass on".into()));
+        state.apply(InputEvent::Paste("/bypass on".into()), now);
+        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("/bypass on".into()));
+        state.input.set_text("[Pasted text #1]");
+        state.pasted_contents.insert("1".into(), serde_json::json!({"type":"text", "content":"/bypass on"}));
+        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("/bypass on".into()));
+        state.input.set_text("/by");
+        for key in "on".chars() {
+            state.apply(InputEvent::Char(key), now);
+        }
+        state.set_suggestions(vec![Suggestion::command("bypass on", "generated name")]);
+        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("/bypass on".into()));
+        state.busy = true;
+        state.input.set_text("/bypass on");
+        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Queued("/bypass on".into()));
+        assert!(state.queue.take_turn_end().is_empty());
+        let text = state.queue.snapshot()[0].value.extract_text();
+        assert_eq!(text, "/bypass on");
+        assert!(slash::dispatch(&text, None).is_err());
+        assert_eq!(state.permission_mode, permissions::PermissionMode::Default);
     }
 
     /// While a turn runs the band owns the terminal, so the prompt box rides
@@ -31192,100 +31238,57 @@ mod interactive_tests {
         assert_eq!(band.visible, 0);
     }
 
-    /// The startup chrome reproduces legacy's prompt screen: logo block,
-    /// Kirakira notice, the two `❯` rules, and the one-row status footer. It
-    /// also checks the frame height contract, since chrome adds rows the
-    /// renderer must erase.
     #[test]
-    fn chrome_paints_the_legacy_logo_rules_and_footer() {
+    fn the_welcome_header_and_status_use_the_same_session_identity() {
         let now = Instant::now();
         let mut state = state();
         state.chrome = true;
         state.show_welcome = true;
         state.resize(100, 30);
-        state.project = "C:\\work".to_owned();
-        state.identity.model = "Sonnet 4.6".to_owned();
+        state.project = r"C:\work".to_owned();
         state.identity.logged_in = false;
-        state.identity.effort = "high".to_owned();
-        state.identity.effort_explicit = true;
+        apply_mode_reply(&mut state, InteractiveReply::ActionApplied {
+            mode: None,
+            client: ClientIdentity { effort: crate::api::EffortReport::Requested("high".into()), ..ClientIdentity::fixture("claude-opus-5") },
+        }).unwrap();
         let rendered = ui::render(&state, 100, now);
         let rows = ui::plain_rows(&rendered.buffer);
+        assert_eq!(rows[0], concat!("Claudex v", env!("CARGO_PKG_VERSION")));
+        assert_eq!(rows[1], "Model   claude-opus-5 (high effort requested)");
+        assert_eq!(rows[2], r"Project C:\work");
+        let status = settings_dialog_data(&state);
+        assert_eq!(status.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(status.model, "claude-opus-5");
+        assert_eq!(status.cwd, state.project);
         let text = rows.join("\n");
-        assert!(rows[0].contains("Claude Code v"), "{text}");
-        assert!(
-            rows[1].contains("Sonnet 4.6 with high effort \u{b7} API Usage FREE!"),
-            "{text}"
-        );
-        assert!(rows[2].contains("C:\\work"), "{text}");
-        assert!(rows[3].is_empty(), "blank before the notice: {text}");
-        assert!(rows[4].contains("\u{2606} KiraKiraDokiDoki!"), "{text}");
-        assert!(rows[5].is_empty(), "blank before the prompt rule: {text}");
-        assert!(text.contains("\u{276f}"), "prompt marker: {text}");
-        assert_eq!(TUI_PROMPT_PREFIX.as_bytes(), "\u{276f}\u{a0}".as_bytes());
-        assert!(rows[9].starts_with("  ? for shortcuts"), "{text}");
-        assert!(text.contains("\u{25cf} high \u{b7} /effort"), "{text}");
-        assert!(
-            rows[10].contains("Not logged in \u{b7} Run /login"),
-            "{text}"
-        );
-        assert!(!text.contains("Buddy"), "no companion sprite: {text}");
-        assert_eq!(
-            ui::viewport_height(&state, now),
-            rendered.buffer.area.height,
-            "the erase count and the painted rows must agree"
-        );
-    }
-
-    /// `KirakiraNotice.tsx:11-15`: the notice is not unconditional. Legacy
-    /// hides it once `opus1mMergeNoticeSeenCount` reaches 6, which removes the
-    /// row from the header entirely, so the frame height must shrink with it.
-    #[test]
-    fn chrome_hides_the_kirakira_row_at_the_seen_count_cap() {
-        let now = Instant::now();
-        let mut state = state();
-        state.chrome = true;
-        state.show_welcome = true;
-        state.resize(100, 30);
-        state.identity.kirakira = false;
-        let rendered = ui::render(&state, 100, now);
-        let rows = ui::plain_rows(&rendered.buffer);
-        let text = rows.join("\n");
+        assert!(!text.contains("FREE"), "{text}");
         assert!(!text.contains("KiraKiraDokiDoki!"), "{text}");
-        // The top rule takes the freed header row.
-        assert_eq!(rows[4].chars().filter(|c| *c == '─').count(), 100, "{text}");
-        assert_eq!(
-            ui::viewport_height(&state, now),
-            rendered.buffer.area.height,
-            "the erase count must follow the hidden notice"
-        );
-
-        state.identity.kirakira = true;
-        let shown = ui::render(&state, 100, now);
-        assert!(
-            ui::plain_rows(&shown.buffer)
-                .join("\n")
-                .contains("KiraKiraDokiDoki!")
-        );
+        let caret = rendered.caret.unwrap().1 as usize;
+        assert!(rows[caret].starts_with('❯'), "{text}");
+        assert!(rows[caret + 2].contains("? for shortcuts"), "{text}");
+        assert!(text.contains("● high requested · /effort"), "{text}");
+        assert!(!text.contains("/login"), "{text}");
+        assert_eq!(ui::viewport_height(&state, now), rendered.buffer.area.height);
     }
 
     #[test]
-    fn full_logo_box_fills_the_width_and_shows_both_feeds() {
+    fn full_welcome_shows_the_project_hint_but_no_empty_activity_feed() {
         let now = Instant::now();
         for columns in [100u16, 120u16] {
             let mut state = state();
             state.chrome = true;
             state.show_welcome = true;
             state.show_full_logo = true;
+            state.welcome_tips = vec!["/init · Add project instructions to CLAUDE.md".to_owned()];
             state.resize(columns, 40);
             state.identity.model = "Sonnet 4.6".to_owned();
-            state.identity.billing = "API Usage FREE!".to_owned();
-            state.project = "C:\\work".to_owned();
+            state.project = r"C:\work".to_owned();
             let rendered = ui::render(&state, columns, now);
             let rows = ui::plain_rows(&rendered.buffer);
             let text = rows.join("\n");
-            assert!(text.contains("Welcome back!"), "{text}");
-            assert!(text.contains("Tips for getting started"), "{text}");
-            assert!(text.contains("Recent activity"), "{text}");
+            assert!(rows[0].contains(HELP_DIALOG_TITLE), "{text}");
+            assert!(text.contains("Getting started") && text.contains("/init"), "{text}");
+            assert!(!text.contains("Recent activity"), "{text}");
             assert!(
                 rows.iter()
                     .all(|row| ratatui::text::Span::raw(row.as_str()).width()
@@ -31293,8 +31296,7 @@ mod interactive_tests {
                 "width={columns}: {rows:?}"
             );
             assert!(
-                ratatui::text::Span::raw(rows[0].as_str()).width()
-                    < usize::from(columns),
+                ratatui::text::Span::raw(rows[0].as_str()).width() < usize::from(columns),
                 "LogoV2 box is content-sized, not full-width: {rows:?}"
             );
             assert_eq!(
@@ -31306,9 +31308,7 @@ mod interactive_tests {
 
         // `should_show_full_logo`: explicit force, or a project whose
         // onboarding is still pending.
-        assert!(crate::tty::logo_full::should_show_full_logo(
-            true, true, 9
-        ));
+        assert!(crate::tty::logo_full::should_show_full_logo(true, true, 9));
         assert!(!crate::tty::logo_full::should_show_full_logo(
             false, true, 9
         ));
@@ -31320,32 +31320,6 @@ mod interactive_tests {
         ));
     }
 
-    /// `isOpus1mMergeEnabled()` (`model.ts:389-406`) is the gate on top of the
-    /// seen count: a disabled 1m context, a Pro subscriber, a non-first-party
-    /// provider, or a subscriber whose tier is unknown all hide the notice.
-    #[test]
-    fn opus1m_merge_gate_matches_legacy() {
-        // Fresh non-subscriber on the first-party provider: shown.
-        assert!(super::opus1m_merge_enabled(false, false, None, true));
-        // `is1mContextDisabled()`.
-        assert!(!super::opus1m_merge_enabled(true, false, None, true));
-        // `isProSubscriber()`.
-        assert!(!super::opus1m_merge_enabled(false, true, Some("pro"), true));
-        // `getAPIProvider() !== 'firstParty'`.
-        assert!(!super::opus1m_merge_enabled(false, false, None, false));
-        // Subscriber with an unknown tier: fail closed.
-        assert!(!super::opus1m_merge_enabled(false, true, None, true));
-        // A Max subscriber still sees it (legacy blocks only `pro` here).
-        assert!(super::opus1m_merge_enabled(false, true, Some("max"), true));
-        // Seen-count cap is separate and inclusive at 6.
-        assert!(super::kirakira_visible(true, 5));
-        assert!(!super::kirakira_visible(true, 6));
-        assert!(!super::kirakira_visible(false, 0));
-    }
-
-    /// `logoV2Utils.ts:259-261`: the billing column is `getSubscriptionName()`
-    /// for a Claude.ai subscriber and `API Usage FREE!` otherwise. The footer
-    /// has no persistent account row; account identity is not printed.
     #[test]
     fn chrome_billing_follows_identity_without_a_login_row() {
         let now = Instant::now();
@@ -31353,14 +31327,14 @@ mod interactive_tests {
         state.chrome = true;
         state.show_welcome = true;
         state.identity.model = "Sonnet 4.6".to_owned();
-        state.identity.effort_explicit = true;
+        state.identity.effort = crate::api::EffortReport::Requested("high".into());
         state.identity.logged_in = true;
         state.identity.billing = "Claude Max".to_owned();
         state.identity.account = Some("user@example.com".to_owned());
         let rendered = ui::render(&state, 100, now);
         let text = ui::plain_rows(&rendered.buffer).join("\n");
         assert!(
-            text.contains("Sonnet 4.6 with high effort \u{b7} Claude Max"),
+            text.contains("Sonnet 4.6 (high effort requested) \u{b7} Claude Max"),
             "{text}"
         );
         assert!(!text.contains("Logged in as user@example.com"), "{text}");
@@ -31381,10 +31355,7 @@ mod interactive_tests {
         )
         .expect("paint to a Vec cannot fail");
         let painted = String::from_utf8(out).expect("band output is UTF-8");
-        assert!(
-            painted.contains("the answer is 42\r\n"),
-            "streamed text never reached the terminal: {painted:?}"
-        );
+        assert_eq!(painted, "● the answer is 42\r\n");
         assert_eq!(band.visible, 1, "one wrapped row on screen");
 
         // A second chunk appends, and the repaint begins by walking back over
@@ -31398,7 +31369,7 @@ mod interactive_tests {
             repaint.starts_with('\u{1b}'),
             "a repaint must erase before it prints: {repaint:?}"
         );
-        assert_eq!(erase, "the answer is 42 maybe 43\r\n", "{repaint:?}");
+        assert_eq!(erase, "● the answer is 42 maybe 43\r\n", "{repaint:?}");
         assert_eq!(band.visible, 1);
 
         // `TurnFinished` leaves nothing behind and drops the count to zero, so
@@ -31434,8 +31405,8 @@ mod interactive_tests {
         );
         let committed = strip_ansi(&String::from_utf8(out).unwrap());
         assert_eq!(
-            committed, "let me check\r\n\u{23fa} Bash(ls -la)\r\n",
-            "the streamed row must be re-printed ahead of the call"
+            committed, "● let me check\r\n◇ Bash(ls -la)\r\n",
+            "the marked streamed row must be re-printed once ahead of the call"
         );
         assert_eq!(band.visible, 0, "the band holds no rows after a commit");
         assert!(
@@ -31443,14 +31414,13 @@ mod interactive_tests {
             "committed text must not repaint below its own call"
         );
 
-        // A result row is one line even when the tool returned several, so the
-        // erase count stays true.
+        // Both result lines are scrollback, not part of the live erase budget.
         let mut out = Vec::new();
         let result = TranscriptEntry::tool_result("ok\nsecond line").with_id("call-1");
         assert!(commit_tool_activity(&mut out, &mut band, &result).unwrap());
         assert_eq!(
             strip_ansi(&String::from_utf8(out).unwrap()),
-            "  \u{23bf}  ok\r\n"
+            "  \u{23bf}  ok\r\n     second line\r\n"
         );
 
         // The next streamed delta paints under the committed rows, not over
@@ -31458,7 +31428,7 @@ mod interactive_tests {
         let mut out = Vec::new();
         band.apply(&mut out, &TurnEvent::AssistantText("done".into()))
             .unwrap();
-        assert_eq!(strip_ansi(&String::from_utf8(out).unwrap()), "done\r\n");
+        assert_eq!(String::from_utf8(out).unwrap(), "● done\r\n");
         assert_eq!(band.visible, 1);
     }
 
@@ -31534,7 +31504,7 @@ mod interactive_tests {
         let mut band = LiveBand::with_rows(80, STREAM_BAND_ROWS);
         band.push(BandKind::Reasoning, "thinking").unwrap();
         let mut out = Vec::new();
-        band.commit_rows_at(&mut out, Some("  committed"), colour::LEVEL_NONE)
+        band.commit_rows_at(&mut out, Some((TranscriptKind::System, "  committed")), colour::LEVEL_NONE)
             .expect("a Vec cannot fail");
         assert_eq!(
             String::from_utf8(out).expect("UTF-8"),
@@ -31628,12 +31598,6 @@ mod interactive_tests {
 
     #[test]
     fn an_answer_row_is_plain_at_every_level_so_the_gate_costs_it_nothing() {
-        // The other half of "preserve levels 1-3": `BandKind::Assistant` has never
-        // emitted an SGR byte, at any level — the band's answer rows are
-        // byte-identical to the pre-reasoning band (documented on
-        // [`BandKind::attributes`]), and 4,000-odd stdout-parity tests lean on that
-        // shape. If the gate ever handed an answer row an attribute, or level 0 ever
-        // leaked a reset, this fails.
         for level in [
             colour::LEVEL_NONE,
             colour::LEVEL_BASIC,
@@ -31644,24 +31608,33 @@ mod interactive_tests {
             band.push(BandKind::Assistant, "the answer").unwrap();
             let mut out = Vec::new();
             band.repaint_at(&mut out, level).unwrap();
-            assert_eq!(
-                String::from_utf8(out).expect("UTF-8"),
-                "the answer\r\n",
-                "an answer row gained bytes at level {level}"
-            );
+            let output = String::from_utf8(out).expect("UTF-8");
+            assert_eq!(strip_ansi(&output), "● the answer\r\n");
+            assert!(output.ends_with("the answer\r\n"));
+            assert_eq!(output.contains('\x1b'), level != colour::LEVEL_NONE);
         }
     }
 
     #[test]
-    fn a_committed_tool_row_is_one_sanitised_screen_row() {
+    fn committed_tool_rows_are_sanitised_and_fit_the_screen() {
+        let tool_activity_row = |entry: &TranscriptEntry, width| {
+            let mut band = LiveBand::with_rows(width, STREAM_BAND_ROWS);
+            let mut bytes = Vec::new();
+            if !commit_tool_activity(&mut bytes, &mut band, entry).unwrap() {
+                assert!(bytes.is_empty());
+                return None;
+            }
+            let text = String::from_utf8(bytes).unwrap();
+            Some(text.strip_suffix("\r\n").expect("one committed row").to_owned())
+        };
         assert_eq!(
             tool_activity_row(&TranscriptEntry::tool_use("Bash", "ls -la"), 80),
-            Some("\u{23fa} Bash(ls -la)".to_owned())
+            Some("Tool: Bash(ls -la)".to_owned())
         );
         assert_eq!(
             tool_activity_row(&TranscriptEntry::tool_result("first\nsecond"), 80),
-            Some("  \u{23bf}  first".to_owned()),
-            "a multi-line result contributes exactly one row"
+            Some("  \u{23bf}  first\r\n     second".to_owned()),
+            "later lines hang under the same result gutter"
         );
         // Tool output is untrusted: ANSI and other control characters must not
         // reach a terminal through scrollback.
@@ -31697,6 +31670,25 @@ mod interactive_tests {
     }
 
     #[test]
+    fn a_tool_commit_after_resize_measures_the_label_and_body_together() {
+        let text = "长路径".repeat(22);
+        let entry = TranscriptEntry::tool_use("Read", &text);
+        let body = entry.display_text();
+        let mut band = LiveBand::with_rows(80, STREAM_BAND_ROWS);
+        let mut bytes = Vec::new();
+        for (width, marker) in [(48, "Tool: "), (47, "◇ "), (3, ""), (80, "Tool: ")] {
+            band.resize_for(&mut bytes, width, 20).unwrap();
+            bytes.clear();
+            assert!(commit_tool_activity(&mut bytes, &mut band, &entry).unwrap());
+            let row = std::str::from_utf8(&bytes).unwrap().strip_suffix("\r\n").unwrap();
+            let expected = truncate_to_width(&body, usize::from(width) - band_width(marker));
+            assert_eq!(row, format!("{marker}{expected}"), "width {width}");
+            assert!(band_width(row) <= usize::from(width));
+            assert_eq!(band.visible_rows(), 0);
+        }
+    }
+
+    #[test]
     fn a_tool_row_reaches_the_band_only_during_a_live_turn() {
         // Serialise with the other process-global tests: this is the one test
         // that arms the real slot.
@@ -31714,7 +31706,7 @@ mod interactive_tests {
             let mut out = Vec::new();
             assert!(commit_tool_entry_to_band(&mut out, &call).unwrap());
             assert!(
-                strip_ansi(&String::from_utf8(out).unwrap()).contains("\u{23fa} Bash(ls)"),
+                strip_ansi(&String::from_utf8(out).unwrap()).contains("Tool: Bash(ls)"),
                 "a live turn must show the tool call"
             );
         }
@@ -31780,7 +31772,7 @@ mod interactive_tests {
             .expect("a Vec cannot fail");
         let printed = strip_ansi(&String::from_utf8(out).expect("UTF-8"));
         assert_eq!(
-            printed.matches('\u{23fa}').count(),
+            printed.lines().filter(|line| line.starts_with("Tool: ")).count(),
             1,
             "three reads must produce one badge row, not three: {printed:?}"
         );
@@ -31895,6 +31887,42 @@ mod interactive_tests {
     }
 
     #[test]
+    fn live_band_plain_deltas_preserve_indentation_spaces_and_empty_paragraphs() {
+        let mut band = LiveBand::with_rows(24, STREAM_BAND_ROWS);
+        let mut output = Vec::new();
+        band.apply(&mut output, &TurnEvent::AssistantText("\tif  ok:\r".into()))
+            .unwrap();
+        band.apply(&mut output, &TurnEvent::AssistantText("\n    甲  乙\n\n\nlast  ".into()))
+            .unwrap();
+        let rows = band.styled_rows();
+        let expected = ["    if  ok:", "    甲  乙", "", "", "last  "];
+        assert_eq!(rows.len(), expected.len());
+        for (i, (row, text)) in rows.iter().zip(expected).enumerate() {
+            let (gutter, body) = row.spans.split_first().expect("role gutter");
+            assert_eq!(gutter.content.as_ref(), if i == 0 { "● " } else { "  " });
+            assert_eq!(body.iter().map(|s| s.content.as_ref()).collect::<String>(), text);
+            assert!(body.iter().all(|s| s.style == Style::default()));
+            assert!(row.width() <= 24);
+        }
+        assert_eq!(band.visible_rows(), rows.len());
+    }
+
+    #[test]
+    fn plain_reply_wrap_keeps_wide_graphemes_and_fits_one_column() {
+        let text = "  甲👩‍💻e\u{301}  乙";
+        for width in [2, 3, 4, 5, 8] {
+            let rows = wrap_assistant_plain_text(text, width);
+            assert_eq!(rows.concat(), text, "width {width}: {rows:?}");
+            assert!(rows.iter().any(|row| row.contains("👩‍💻")), "{rows:?}");
+            assert!(rows.iter().any(|row| row.contains("e\u{301}")), "{rows:?}");
+            assert!(rows.iter().all(|row| band_width(row) <= usize::from(width)), "{rows:?}");
+        }
+        assert_eq!(wrap_assistant_plain_text("甲👩‍💻e\u{301}", 1), ["…", "…", "e\u{301}"]);
+        assert_eq!(wrap_assistant_plain_text("one two", 5), ["one", "two"]);
+        assert!(wrap_assistant_plain_text(" \n\t", 4).is_empty());
+    }
+
+    #[test]
     fn every_band_row_fits_its_width_so_the_erase_count_stays_true() {
         // A row the terminal soft-wraps occupies two screen rows; the next
         // erase would then walk back over the wrong count and eat scrollback.
@@ -31904,12 +31932,13 @@ mod interactive_tests {
             ("a".repeat(500), 10),
             ("SELECT * FROM tbl WHERE x=1 AND y=2".into(), 7),
             ("你好吗你好吗你好吗".into(), 5),
+            ("中文👩‍💻".into(), 1),
             ("one  two\n\nfour".into(), 4),
             ("   leading and\ttabs   ".into(), 6),
             ("x".into(), 0),
         ];
         for (text, width) in &cases {
-            let room = usize::from(*width).max(2);
+            let room = usize::from(*width).max(1);
             for row in wrap_band_text(text, *width) {
                 assert!(
                     ratatui::text::Span::raw(row.as_str()).width() <= room,
@@ -31917,6 +31946,7 @@ mod interactive_tests {
                 );
             }
         }
+        assert_eq!(wrap_band_text("👩‍💻👩‍💻", 2), ["👩‍💻", "👩‍💻"]);
         // Whitespace-only streamed text paints nothing rather than a blank row
         // that would then need erasing.
         assert!(wrap_band_text("   \n\t ", 40).is_empty());
@@ -31936,17 +31966,13 @@ mod interactive_tests {
             .unwrap();
         }
         let rows = band.rows();
-        assert!(rows.len() <= STREAM_BAND_ROWS, "{rows:?}");
-        assert!(
-            rows.iter().any(|row| row == "line 1199 padded with text"),
-            "newest text missing: {rows:?}"
-        );
-        assert!(
-            !rows.iter().any(|row| row == "line 0 padded with text"),
-            "oldest text still on screen: {rows:?}"
-        );
+        let mut expected = (1200 - (STREAM_BAND_ROWS - 1)..1200)
+            .map(|index| format!("  line {index} padded with text"))
+            .collect::<Vec<_>>();
+        expected.push("  ".to_owned());
+        assert_eq!(rows, expected, "only the newest continuation rows fit");
         // The retained text is bounded, so a long answer cannot grow the band.
-        assert!(band.text.len() <= STREAM_BAND_MAX_BYTES + 64);
+        assert!(band.text.raw().len() <= STREAM_BAND_MAX_BYTES);
 
         // A band with no free row is inert: it takes text and paints nothing,
         // because a paint that runs off the last screen row scrolls and would
@@ -32072,6 +32098,30 @@ mod interactive_tests {
             second.contains(&ui::busy_footer_text(1, "Working", "esc")),
             "tick N+1 must show frame 1, got {second:?}"
         );
+    }
+
+    #[test]
+    fn resizing_the_busy_band_keeps_one_prompt_and_preserves_its_source_rows() {
+        let now = Instant::now();
+        let mut band = LiveBand::with_rows(42, STREAM_BAND_ROWS);
+        let mut output = Vec::new();
+        frame_installed(&mut band, 0, now);
+        let footer = band.footer_rows()[0].clone();
+        let tail = vec!["─".repeat(42), "❯ ".to_owned(), "─".repeat(42)];
+        band.resize_for(&mut output, 42, 13).unwrap();
+        band.set_tail(&mut output, tail.clone()).unwrap();
+
+        band.resize_for(&mut output, 42, 4).unwrap();
+        band.repaint_at(&mut output, colour::LEVEL_NONE).unwrap();
+        let rows = band.block_rows();
+        assert_eq!(rows, [footer.as_str(), &tail[0], "❯ "]);
+        assert_eq!(band.visible_rows(), 3);
+
+        band.resize_for(&mut output, 16, 4).unwrap();
+        assert!(band.block_rows().iter().all(|row| band_width(row) <= 16));
+        band.resize_for(&mut output, 42, 13).unwrap();
+        assert_eq!(band.block_rows()[1..], tail);
+        assert!(!String::from_utf8(output).unwrap().contains("\u{1b}[3J"));
     }
 
     /// The legacy frame table, all three platform branches, in one test — the
@@ -32811,13 +32861,101 @@ mod interactive_tests {
     }
 
     #[test]
+    fn a_new_provider_request_replaces_transient_prose_and_preserves_the_prompt() {
+        let mut band = LiveBand::with_rows(80, 8);
+        let mut out = Vec::new();
+        frame_installed(&mut band, 0, Instant::now());
+        band.set_tail(&mut out, vec!["❯ ".into()]).unwrap();
+        band.set_draft(&mut out, vec!["queued draft".into()]).unwrap();
+        band.apply(&mut out, &TurnEvent::AssistantText("旧正文".into()))
+            .unwrap();
+        band.apply(&mut out, &TurnEvent::ProviderRequestStarted)
+            .unwrap();
+        assert!(band.has_frame());
+        assert!(band.footer_rows().iter().any(|row| row.contains(BUSY_ROW_HOOK)));
+        assert_eq!(band.tail, ["❯ "]);
+        assert_eq!(band.draft, ["queued draft"]);
+        assert!(band.rows().is_empty());
+        band.apply(&mut out, &TurnEvent::AssistantText("新正文".into()))
+            .unwrap();
+        assert_eq!(band.rows(), ["● 新正文"]);
+    }
+
+    #[test]
+    fn an_active_draft_replaces_the_idle_prompt_and_shares_space_with_the_reply() {
+        let now = Instant::now();
+        for budget in 2..=STREAM_BAND_ROWS {
+            let mut band = LiveBand::with_rows(40, budget);
+            let mut output = Vec::new();
+            frame_installed(&mut band, 0, now);
+            band.set_tail(&mut output, vec!["─".repeat(40), "❯ ".into(), "─".repeat(40)])
+                .unwrap();
+            band.apply(&mut output, &TurnEvent::AssistantText("实时回答".into())).unwrap();
+            band.set_draft(&mut output, vec!["> 下一条草稿".into()]).unwrap();
+            let rows = band.block_rows();
+            assert_eq!(rows.first().map(String::as_str), Some("● 实时回答"));
+            assert_eq!(rows.last().map(String::as_str), Some("> 下一条草稿"));
+            assert!(!rows.iter().any(|row| row.trim() == "❯"));
+            assert!(rows.len() <= budget);
+            assert_eq!(band.visible_rows(), rows.len());
+        }
+    }
+
+    #[test]
+    fn resize_repaints_an_unchanged_draft_and_rewraps_only_when_needed() {
+        let mut band = LiveBand::with_rows(24, STREAM_BAND_ROWS);
+        let draft = vec!["> 笔记".to_owned()];
+        let mut out = Vec::new();
+        markdown::PARSER_CALLS.set(0);
+        band.push(BandKind::Assistant, "**步骤** 甲乙丙丁戊己").unwrap();
+        band.set_draft(&mut out, draft.clone()).unwrap();
+        assert_eq!(markdown::PARSER_CALLS.get(), 1);
+        out.clear();
+        for _ in 0..20 {
+            band.tick(&mut out, Instant::now()).unwrap();
+        }
+        assert!(out.is_empty());
+        assert_eq!(markdown::PARSER_CALLS.get(), 1);
+
+        band.resize_for(&mut out, 12, 8).unwrap();
+        assert_eq!(band.visible_rows(), 0);
+        out.clear();
+        band.set_draft(&mut out, draft.clone()).unwrap();
+        let repainted = strip_ansi(&String::from_utf8(out).unwrap());
+        assert_eq!(repainted.matches("> 笔记").count(), 1, "{repainted:?}");
+        assert!(repainted.starts_with("● 步骤"), "{repainted:?}");
+        assert!(repainted.lines().all(|line| band_width(line) <= 12));
+        assert_eq!(band.visible_rows(), repainted.lines().count());
+        assert_eq!(markdown::PARSER_CALLS.get(), 2);
+
+        let mut out = Vec::new();
+        band.resize_for(&mut out, 12, 6).unwrap();
+        band.set_draft(&mut out, draft).unwrap();
+        assert_eq!(markdown::PARSER_CALLS.get(), 2);
+        band.apply(&mut out, &TurnEvent::AssistantText(" **结果**".into())).unwrap();
+        assert_eq!(markdown::PARSER_CALLS.get(), 3);
+        assert!(band.rows().join("").contains("结果"));
+    }
+
+    #[test]
+    fn first_streamed_prose_row_is_reserved_before_footer_and_prompt_chrome() {
+        let now = Instant::now();
+        for budget in [1, 2, 3] {
+            let mut band = LiveBand::with_rows(40, budget);
+            frame_installed(&mut band, 0, now);
+            band.set_tail(&mut Vec::new(), vec!["❯ ".into()]).unwrap();
+            band.refresh_footer(now);
+            band.apply(&mut Vec::new(), &TurnEvent::AssistantText("首段中文".into()))
+                .unwrap();
+            let rows = band.block_rows();
+            assert_eq!(rows.first().map(String::as_str), Some("● 首段中文"), "budget={budget}");
+            assert!(rows.len() <= budget, "budget={budget}: {rows:?}");
+        }
+    }
+
+    #[test]
     fn streaming_prose_on_a_one_row_band_keeps_its_row_and_hides_the_footer() {
-        // The trade, pinned from the other side. The band's real budget is
-        // `run_tui`'s `band_rows` = viewport height minus one, which for an
-        // ordinary one-line prompt is ONE row. The footer is paid for out of spare
-        // rows only, so with prose streaming on such a band the prose wins and the
-        // footer paints nothing -- the old frame exactly, which is why every
-        // pre-existing band test stays green.
+        // At one row the answer wins until a draft exists.
         let base = Instant::now();
         let mut band = LiveBand::with_rows(80, 1);
         band.apply(
@@ -32832,8 +32970,7 @@ mod interactive_tests {
             "the footer took the only prose row"
         );
         assert_eq!(before, band.block_rows(), "a one-row band's paint changed");
-        // With no prose it does take the row, which is the case that matters on the
-        // interactive path: no answer text streams into the band there at all.
+        // With no prose, the busy indicator gets the row.
         let mut quiet = LiveBand::with_rows(80, 1);
         frame_installed(&mut quiet, 0, base);
         assert!(
@@ -32874,11 +33011,14 @@ mod interactive_tests {
         );
         let mut out = Vec::new();
         assert!(commit_tool_activity(&mut out, &mut band, &entry).unwrap());
-        let committed = String::from_utf8(out).unwrap();
-        assert!(
-            committed.contains("Bash(ls)"),
-            "the tool row was not committed"
-        );
+        assert!(band.pending_tools.contains_key("toolu_commit"));
+        assert_eq!(strip_ansi(&String::from_utf8(std::mem::take(&mut out)).unwrap()).matches("reasoning").count(), 1);
+        let result = TranscriptEntry::tool_result("completed output").with_id("toolu_commit");
+        assert!(commit_tool_activity(&mut out, &mut band, &result).unwrap());
+        let committed = strip_ansi(&String::from_utf8(out).unwrap());
+        assert!(!band.pending_tools.contains_key("toolu_commit"));
+        assert_eq!(committed.matches("Bash(ls)").count(), 1);
+        assert!(committed.find("Bash(ls)") < committed.find("completed output"));
         // The frame comes back on screen -- but *after* the committed row, which is
         // what proves it is a repaint of the transient block and not a line of
         // scrollback. A status line printed above the tool row would sit in the
@@ -32894,13 +33034,7 @@ mod interactive_tests {
             "the busy row was committed into scrollback, not repainted under it: \
              {committed:?}"
         );
-        // The answer is not re-printed after the commit cleared it: it appears
-        // exactly once, so the scrollback keeps one copy.
-        assert_eq!(
-            committed.matches("reasoning").count(),
-            1,
-            "the committed answer was duplicated: {committed:?}"
-        );
+        assert!(!committed.contains("reasoning"), "the result repeated already committed text: {committed:?}");
     }
 
     #[test]
@@ -33179,7 +33313,7 @@ mod interactive_tests {
             .iter()
             .map(|row| {
                 flatten(row)
-                    .trim_start_matches('\u{23fa}')
+                    .trim_start_matches('\u{25cf}')
                     .trim_start()
                     .to_owned()
             })
@@ -33190,17 +33324,17 @@ mod interactive_tests {
             "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu"
         );
         assert!(
-            flatten(&rows[0]).starts_with('\u{23fa}'),
+            flatten(&rows[0]).starts_with('\u{25cf}'),
             "{}",
             flatten(&rows[0])
         );
         // Every row but the first is indented by the bullet's width, so the
         // continuation text lines up under it.
-        let bullet = ratatui::text::Span::raw("\u{23fa} ").width();
+        let bullet = ratatui::text::Span::raw("\u{25cf} ").width();
         for row in &rows[1..] {
             let text = flatten(row);
             assert!(text.starts_with(&" ".repeat(bullet)), "{text:?}");
-            assert!(!text.trim_start().starts_with('\u{23fa}'), "{text:?}");
+            assert!(!text.trim_start().starts_with('\u{25cf}'), "{text:?}");
         }
     }
 
@@ -33256,7 +33390,7 @@ mod interactive_tests {
             .iter()
             .map(flatten)
             .collect();
-        assert_eq!(collapsed[0], "\u{23fa} Read(src/a.ts)");
+        assert_eq!(collapsed[0], "Tool: Read(src/a.ts)");
         assert_eq!(collapsed[1], "\u{2234} step one");
         assert_eq!(collapsed.len(), 2, "{collapsed:?}");
         let frame = strip_ansi(&ui::lines(&ui::render(&state, 80, now).buffer).join("\n"));
@@ -33717,23 +33851,19 @@ mod interactive_tests {
     }
 
     #[test]
-    fn truncate_display_keeps_head_and_tail_like_legacy() {
-        // `UserPromptMessage.tsx:64-70`: 10 000-char cap, 2 500-char head and
-        // tail, and `… +N lines …` between them where N is the newlines after
-        // the head cut minus the newlines in the tail.
-        let short = "hello\nworld";
-        assert_eq!(truncate_display(short), short);
+    fn long_prompt_fold_counts_omitted_characters_without_splitting_graphemes() {
+        assert!(folded_prompt("hello\nworld").is_none());
+        assert!(folded_prompt(&"中".repeat(10_000)).is_none());
+        let over = folded_prompt(&"x".repeat(10_001)).unwrap();
+        assert_eq!(over, format!("{}\n… 5001 characters hidden …\n{}", "x".repeat(2_500), "x".repeat(2_500)));
 
-        let text = format!("{}\n{}", "\n".repeat(9_000), "z".repeat(2_000));
-        let clipped = truncate_display(&text);
-        assert!(clipped.starts_with('\n'));
-        assert!(clipped.ends_with('z'));
-        // head newlines 2500 - tail newlines 500 = 2000 hidden lines.
-        assert!(
-            clipped.contains("\u{2026} +2000 lines \u{2026}"),
-            "{clipped}"
-        );
-        assert!(clipped.chars().count() < text.chars().count());
+        let head = "h".repeat(2_499);
+        let tail = "t".repeat(2_499);
+        let text = format!("{head}e\u{301}{}👩‍💻{tail}", "中".repeat(6_000));
+        assert_eq!(folded_prompt(&text).unwrap(), format!("{head}\n… 6005 characters hidden …\n{tail}"));
+        let newlines = "\n".repeat(9_001) + &"z".repeat(2_000);
+        assert_eq!(folded_prompt(&newlines).unwrap(), format!("{}… 6001 characters hidden …{}{}",
+            "\n".repeat(2_500), "\n".repeat(500), "z".repeat(2_000)));
     }
 
     #[test]
@@ -33754,7 +33884,7 @@ mod interactive_tests {
                 .map(|span| span.content.as_ref())
                 .collect::<String>()
         };
-        assert_eq!(flatten(&rows[1]), "\u{23fa} Bash()");
+        assert_eq!(flatten(&rows[1]), "Tool: Bash()");
 
         // A second, unrelated state would shadow the `state()` helper here.
         state.transcript.clear();
@@ -33822,7 +33952,7 @@ mod interactive_tests {
         state.apply(InputEvent::ToggleTranscript, now);
         let text = strip_ansi(&ui::lines(&ui::render(&state, 80, now).buffer).join("\n"));
         assert!(text.contains("\u{276f} why is the build red"), "{text}");
-        assert!(text.contains("\u{23fa} the test fixture changed"), "{text}");
+        assert!(text.contains("\u{25cf} the test fixture changed"), "{text}");
         assert!(text.contains("rows 1-2 of 2"), "{text}");
         assert!(!text.contains("message(s) shown"), "{text}");
         // The pull is what `run_tui` does each pass; a second one with nothing
@@ -36452,81 +36582,44 @@ mod command_queue_submit_tests {
             .collect()
     }
 
-    /// The `/plan <description>` follow-up takes exactly the description and
-    /// leaves earlier prompts queued. `take_turn_end` merges the plain prompts
-    /// into ONE batch (`"old a\nold b\nwrite the plan"`), so a first-non-empty
-    /// rule would swallow both older prompts as the description text.
     #[test]
     fn plan_description_leaves_earlier_prompts_queued_in_order() {
         let queue = TurnQueue::new();
         queue.enqueue_user_prompt("old a");
         queue.enqueue_user_prompt("old b");
-        queue.enqueue_user_prompt("write the plan");
-        let drained = queue.take_turn_end();
-        assert_eq!(drained.len(), 1, "consecutive prompts batch together");
-        assert_eq!(
-            drained[0].command.value.extract_text(),
-            "old a\nold b\nwrite the plan"
-        );
-
-        let (description, keep) = take_plan_description(drained, "write the plan");
-        assert_eq!(description.as_deref(), Some("write the plan"));
-        for command in keep {
-            queue.enqueue_command(command);
-        }
-        assert_eq!(
-            texts(&queue),
-            vec!["old a", "old b"],
-            "both older prompts stay queued, in their original order"
-        );
+        queue.enqueue_plan_description("write the plan");
+        let query = queue.take_plan_description("write the plan").unwrap();
+        assert_eq!(query.value.extract_text(), "write the plan");
+        assert!(queue.take_plan_description("write the plan").is_none());
+        assert_eq!(texts(&queue), ["old a", "old b"]);
     }
 
-    /// An empty queue yields no description and nothing to requeue.
     #[test]
     fn plan_description_of_an_empty_queue_is_none() {
         let queue = TurnQueue::new();
-        let (description, keep) = take_plan_description(queue.take_turn_end(), "write the plan");
-        assert!(description.is_none());
-        assert!(keep.is_empty());
+        assert!(queue.take_plan_description("write the plan").is_none());
     }
 
-    /// Only an older prompt queued (the handler displayed the plan instead of
-    /// enqueueing a description): it must not be mistaken for the description.
     #[test]
     fn plan_description_does_not_consume_an_older_prompt() {
         let queue = TurnQueue::new();
-        queue.enqueue_user_prompt("old prompt");
-        let (description, keep) = take_plan_description(queue.take_turn_end(), "write the plan");
-        assert!(description.is_none(), "the older prompt is not the query");
-        for command in keep {
-            queue.enqueue_command(command);
-        }
-        assert_eq!(texts(&queue), vec!["old prompt"]);
+        queue.enqueue_user_prompt("write the plan");
+        assert!(queue.take_plan_description("write the plan").is_none());
+        queue.enqueue_plan_description("write the plan");
+        assert!(queue.take_plan_description("write the plan").is_some());
+        assert!(queue.take_plan_description("write the plan").is_none());
+        assert_eq!(texts(&queue), ["write the plan"]);
     }
 
-    /// Task notifications share the drain; they are neither the description nor
-    /// dropped, and they keep their place behind the requeued prompts.
     #[test]
     fn plan_description_leaves_task_notifications_queued() {
         let queue = TurnQueue::new();
         queue.enqueue_user_prompt("old prompt");
-        queue.enqueue_task_notification("<task-notification/>", None);
-        queue.enqueue_user_prompt("write the plan");
-        let (description, keep) = take_plan_description(queue.take_turn_end(), "write the plan");
-        assert_eq!(description.as_deref(), Some("write the plan"));
-        for command in keep {
-            queue.enqueue_command(command);
-        }
-        assert_eq!(
-            texts(&queue),
-            vec!["old prompt", "<task-notification/>"],
-            "the notification survives the requeue"
-        );
-        assert_eq!(
-            queue.snapshot()[1].effective_priority(),
-            QueuePriority::Later,
-            "requeueing must not reset the notification's priority"
-        );
+        queue.enqueue_task_notification("write the plan", None);
+        let before = queue.snapshot();
+        queue.enqueue_plan_description("write the plan");
+        assert!(queue.take_plan_description("write the plan").is_some());
+        assert_eq!(queue.snapshot(), before);
     }
 }
 
@@ -37372,7 +37465,7 @@ mod busy_interrupt_wiring_tests {
             .find("action_runs_prompt_turn(&action)")
             .expect("the predicate call is gone");
         let handler = body
-            .find("let handled = if")
+            .find("let mut handled = if")
             .expect("the handler call moved");
         assert!(
             predicate < start && start < handler,
@@ -37506,6 +37599,58 @@ mod mouse_selection_wiring_tests {
             selection::has_selection(&state.selection),
             "the highlight survives the release"
         );
+    }
+
+    #[test]
+    fn transcript_drag_copies_wrapped_paths_and_indented_code() {
+        let now = Instant::now();
+        let url = "https://example.test/docs/abcdefghij";
+        let code = "    x  =  1  \n    中文";
+        for (entry, expected) in [
+            (TranscriptEntry::assistant(url), url),
+            (TranscriptEntry::assistant("Tool: Read(资料.txt)"), "Tool: Read(资料.txt)"),
+            (TranscriptEntry::assistant(format!("```text\n{code}\n```")), code),
+            (TranscriptEntry::tool_use("Read", "资料/long/path.txt"), "Read(资料/long/path.txt)"),
+            (TranscriptEntry::tool_result("C:/work/long/path  done"), "C:/work/long/path  done"),
+        ] {
+            for width in [12, 47, 48, 70] {
+                let mut state = state();
+                state.resize(width, 20);
+                state.set_screen(Screen::Transcript);
+                state.show_all_in_transcript = true;
+                state.push_transcript(entry.clone());
+                let last = ui::transcript_rows(&state, width).len() as u16;
+                let frame = ui::plain_rows(&ui::render(&state, width, now).buffer);
+                for event in [down(0, 1), drag(width - 1, last), up(width - 1, last)] {
+                    state.handle_mouse_with_clicks_disabled(&event, &frame, now, false, true);
+                }
+                assert_eq!(state.take_clipboard_text().as_deref(), Some(expected), "width {width}: {frame:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn transcript_partial_drag_copy_survives_a_page_out_and_back() {
+        let now = Instant::now();
+        let mut state = state();
+        state.resize(8, 7);
+        state.set_screen(Screen::Transcript);
+        state.push_transcript(TranscriptEntry::assistant("abcdefghijklmnopqr\n123456\n789012\n345678\n901234"));
+        let painted = |state: &InteractiveState| ui::plain_rows(&ui::render(state, 8, now).buffer);
+        let frame = painted(&state);
+        assert_eq!(&frame[1..4], ["● abcdef", "  ghijkl", "  mnopqr"]);
+        for event in [down(4, 1), drag(6, 3), up(6, 3)] {
+            state.handle_mouse_with_clicks_disabled(&event, &frame, now, false, true);
+        }
+        let expected = Some("cdefghijklmnopq");
+        assert_eq!(state.take_clipboard_text().as_deref(), expected);
+        for (key, offset) in [(InputEvent::PageDown, 2), (InputEvent::PageUp, 0)] {
+            state.apply(key, now);
+            assert_eq!(state.scroll_offset, offset);
+            let frame = painted(&state);
+            assert!(state.copy_selection(&frame), "offset {offset}");
+            assert_eq!(state.take_clipboard_text().as_deref(), expected, "offset {offset}: {frame:?}");
+        }
     }
 
     #[test]
@@ -37676,22 +37821,24 @@ mod mouse_selection_wiring_tests {
     }
 
     #[test]
-    fn terminal_row_maps_onto_the_frame_bottom() {
-        // A 5-row frame on a 24-row terminal: top is row 19.
-        assert_eq!(mouse_frame_row(19, 24, 5), Some(0));
-        assert_eq!(mouse_frame_row(23, 24, 5), Some(4));
-        assert_eq!(
-            mouse_frame_row(18, 24, 5),
-            None,
-            "scrollback above the frame"
-        );
-        assert_eq!(mouse_frame_row(24, 24, 5), None, "past the frame");
-        assert_eq!(mouse_frame_row(0, 24, 0), None, "no frame, no selection");
-        assert_eq!(
-            mouse_frame_row(0, 3, 5),
-            Some(0),
-            "a frame taller than the terminal clamps"
-        );
+    fn mouse_frame_row_uses_the_drawn_block_and_excludes_the_parked_cursor() {
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let mut renderer = InlineRenderer::new(Vec::new());
+        assert_eq!(renderer.mouse_frame_row(0), None);
+
+        let prompt = ui::Rendered::new(Buffer::empty(Rect::new(0, 0, 32, 5)), Some((0, 2)));
+        renderer.draw_in_viewport(&prompt, 0, &[], (32, 24)).unwrap();
+        assert_eq!(renderer.mouse_frame_row(18), None);
+        assert_eq!(renderer.mouse_frame_row(19), Some(0));
+        assert_eq!(renderer.mouse_frame_row(23), Some(4));
+        assert_eq!(renderer.mouse_frame_row(24), None);
+
+        let transcript = ui::Rendered::new(Buffer::empty(Rect::new(0, 0, 32, 17)), None);
+        renderer.draw_in_viewport(&transcript, 0, &[], (32, 18)).unwrap();
+        assert_eq!(renderer.mouse_frame_row(0), Some(0));
+        assert_eq!(renderer.mouse_frame_row(16), Some(16));
+        assert_eq!(renderer.mouse_frame_row(17), None);
     }
 
     #[test]
@@ -38209,9 +38356,7 @@ mod theme_wiring_tests {
 
     #[test]
     fn a_persisted_theme_changes_the_footer_bytes_and_nothing_else() {
-        // The user-visible acceptance, measured: the idle footer hint row (and the rows
-        // above it) print the palette's `inactive`, so `light` and `dark` produce
-        // different bytes for the SAME text.
+        // The shortcut label uses the primary text colour in either theme.
         let mut dark = state();
         dark.theme = Theme::from_name("dark");
         let mut light = state();
@@ -38223,15 +38368,14 @@ mod theme_wiring_tests {
         assert!(
             dark_frame
                 .iter()
-                .any(|line| line.contains(&sgr(&dark.theme, "inactive"))),
-            "the dark frame never emits `dark.inactive` — the dim rows are not resolving \
-             through the palette: {dark_frame:?}"
+                .any(|line| line.contains(&sgr(&dark.theme, "text"))),
+            "no primary text in the dark footer: {dark_frame:?}"
         );
         assert!(
             light_frame
                 .iter()
-                .any(|line| line.contains(&sgr(&light.theme, "inactive"))),
-            "the light frame never emits `light.inactive`"
+                .any(|line| line.contains(&sgr(&light.theme, "text"))),
+            "no primary text in the light footer: {light_frame:?}"
         );
         assert_ne!(
             dark_frame, light_frame,
@@ -38247,20 +38391,15 @@ mod theme_wiring_tests {
 
     #[test]
     fn the_six_palettes_paint_six_distinguishable_frames() {
-        // A weaker claim than "all six differ" and a true one: they must not collapse to
-        // one. `dark-ansi`/`light-ansi` print basic SGR for `inactive` (`ansi:white` vs
-        // `ansi:blackBright`), so even the ANSI pair separates. Counting the distinct
-        // frames is the measurement; the assertion is that more than one exists and that
-        // every frame carries its own palette's `inactive`.
         let mut seen = std::collections::HashSet::new();
         for name in NAMES {
             let mut state = state();
             state.theme = Theme::from_name(name);
             let lines = frame(&state, 60);
-            let want = sgr(&state.theme, "inactive");
+            let want = sgr(&state.theme, "text");
             assert!(
                 lines.iter().any(|line| line.contains(&want)),
-                "{name}: no row carries its own `inactive` ({want})"
+                "{name}: no row carries its own text colour ({want})"
             );
             seen.insert(lines);
         }
@@ -38273,7 +38412,7 @@ mod theme_wiring_tests {
 
     #[test]
     fn the_transcript_roles_follow_the_palette_row_by_row() {
-        // `⏺` for a failed call is `error`, its `⎿` gutter is `inactive`, the user row is
+        // `●` for a failed call is `error`, its `⎿` gutter is `inactive`, the user row is
         // `suggestion` — three roles, three palettes, checked through the row builder
         // rather than through a literal I could have guessed.
         use ratatui::text::Line;
@@ -38290,8 +38429,8 @@ mod theme_wiring_tests {
             let fg = |row: usize, span: usize| rows[row].spans[span].style.fg;
             assert_eq!(
                 fg(0, 0),
-                theme.color("suggestion"),
-                "{name}: the user row's marker must be `suggestion`"
+                theme.color("subtle"),
+                "{name}: the prompt pointer must follow the subdued theme colour"
             );
             assert_eq!(
                 fg(1, 0),
@@ -38353,7 +38492,7 @@ mod theme_wiring_tests {
             );
             assert!(
                 full.iter()
-                    .any(|line| line.contains(&sgr(&state.theme, "inactive"))),
+                    .any(|line| line.contains(&sgr(&state.theme, "text"))),
                 "{name}: truecolor lost the palette"
             );
             assert!(
@@ -38409,7 +38548,7 @@ mod theme_wiring_tests {
     #[test]
     fn every_setting_the_picker_offers_reaches_the_renderer() {
         // `THEME_OPTIONS` is the seven-row list `/theme` advertises. Each must produce a
-        // frame whose dim row carries the token the read path resolved — including
+        // frame whose shortcut label carries the token the read path resolved — including
         // `'dark'`, which reaches its palette through `getTheme`'s `default:` arm, and
         // `'auto'`, which is not a row of the table at all. A setting that silently
         // resolved to nothing would show up here as a frame missing its own colour.
@@ -38423,7 +38562,7 @@ mod theme_wiring_tests {
             let mut state = state();
             state.theme = theme.clone();
             let lines = frame(&state, 60);
-            let want = sgr(&theme, "inactive");
+            let want = sgr(&theme, "text");
             assert!(
                 lines.iter().any(|line| line.contains(&want)),
                 "`/theme {name}` set the state's palette but no row painted it"
@@ -38594,6 +38733,25 @@ mod settings_editor_tests {
             state.apply(OverlayKey::Cancel),
             EditorOutcome::Close("Theme picker dismissed".to_owned())
         );
+    }
+
+    #[test]
+    fn theme_editor_previews_the_focused_palette_and_respects_syntax_toggle() {
+        use crate::tty::theme::Theme;
+        let dark = Theme::new("dark");
+        let light = Theme::new("light");
+        for disabled in [false, true] {
+            let mut editor = ThemeEditorState::new("dark").with_syntax_highlighting(disabled, None, None);
+            editor.apply(OverlayKey::Down);
+            let frame = editor.render(80, "Esc", &dark, &[]);
+            let (row, col) = ui::plain_rows(&frame.buffer).into_iter().enumerate()
+                .find_map(|(row, text)| text.find("function").map(|col| (row, text[..col].chars().count())))
+                .expect("preview contains the demo function");
+            let cell = frame.buffer.cell((col as u16, row as u16)).unwrap();
+            assert_eq!(Some(cell.bg), light.color("background"));
+            assert_eq!(Some(cell.fg), light.color(if disabled { "text" } else { "syntaxKeyword" }));
+            assert_eq!(dark.name, "dark");
+        }
     }
 
     #[test]
@@ -39020,6 +39178,30 @@ outputFile: x",
     }
 
     #[test]
+    fn transcript_find_refreshes_when_a_group_changes_without_a_new_message() {
+        let mut state = InteractiveState::with_history(HistoryStore::in_memory("group", None), (80, 12));
+        let input = serde_json::json!({"description": "child task"});
+        let ids = ["find-group-a", "find-group-b"];
+        for id in ids {
+            note_tool_message_id(id, Some("find-group-message"));
+            state.push_transcript(TranscriptEntry::tool_call("Agent", &input).with_id(id));
+        }
+        let now = Instant::now();
+        state.apply(InputEvent::ToggleTranscript, now);
+        state.apply(InputEvent::TranscriptFind, now);
+        state.apply(InputEvent::Paste("find-group-tool".into()), now);
+        state.apply(InputEvent::Submit, now);
+        state.apply_follow_scroll();
+        assert_eq!(state.transcript_find.result(), Some(("find-group-tool", 0, 0, false)));
+        let revision = state.transcript_revision;
+        note_agent_tool_finished(ids[1], "find-group-tool");
+        state.apply_follow_scroll();
+        assert_eq!(state.transcript_revision, revision);
+        assert_eq!(state.transcript_find.result(), Some(("find-group-tool", 1, 1, false)));
+        forget(&ids);
+    }
+
+    #[test]
     fn a_grouped_transcript_row_keeps_the_progress_tree_columns() {
         let mut state =
             InteractiveState::with_history(HistoryStore::in_memory("group", None), (80, 24));
@@ -39043,13 +39225,11 @@ outputFile: x",
                     .collect::<String>()
             })
             .collect();
-        // `⏺` + two-column pad, then `AgentProgressLine`'s `paddingLeft={3}`
-        // tree column; the status row's `⎿` sits at column 6.
-        assert_eq!(rows[0], "\u{23fa} 2 agents finished");
-        assert_eq!(rows[1], "   \u{251c}\u{2500} child task \u{b7} 0 tool uses");
-        assert_eq!(rows[2], "   \u{2502}  \u{23bf}  Done");
-        assert_eq!(rows[3], "   \u{2514}\u{2500} child task \u{b7} 0 tool uses");
-        assert_eq!(rows[4], "      \u{23bf}  Done");
+        assert_eq!(rows[0], "Tool: 2 agents finished");
+        assert_eq!(rows[1], "       ├─ child task · 0 tool uses");
+        assert_eq!(rows[2], "       │  ⎿  Done");
+        assert_eq!(rows[3], "       └─ child task · 0 tool uses");
+        assert_eq!(rows[4], "          ⎿  Done");
         assert_eq!(rows.len(), 5, "{rows:?}");
         forget(&["render-t1", "render-t2"]);
     }
@@ -39096,14 +39276,14 @@ mod w4_transcript_behaviour_tests {
     fn a_word_wider_than_the_body_hard_wraps_instead_of_spending_the_ellipsis() {
         // `wrapText` passes `hard: true` (`src/ink/wrap-text.ts:54-60`), so Ink
         // breaks a 19-column token across an 8-column body (10 columns minus
-        // the two-cell `⏺ ` gutter): 8 + 8 + 3.
+        // the two-cell `● ` gutter): 8 + 8 + 3.
         let mut state = state();
         state.push_transcript(TranscriptEntry::assistant("x".repeat(19)));
         let rows = flatten(&ui::transcript_rows(&state, 10));
         assert_eq!(
             rows,
             vec![
-                "\u{23fa} xxxxxxxx".to_owned(),
+                "\u{25cf} xxxxxxxx".to_owned(),
                 "  xxxxxxxx".to_owned(),
                 "  xxx".to_owned()
             ]
@@ -39134,26 +39314,83 @@ mod w4_transcript_behaviour_tests {
     }
 
     #[test]
-    fn a_huge_reported_prompt_is_head_tailed_inside_the_transcript_too() {
-        // `UserPromptMessage.tsx:64-70` truncates `displayText` before the
-        // transcript/main-screen split, so ctrl+e cannot re-expand it.
+    fn long_prompt_expands_from_reported_entries_and_history_without_changing_either() {
+        let prompt = format!("BEGIN\n{}\n    MIDDLE 中文  \n\n{}\nEND\n", "a".repeat(6_000), "b".repeat(6_000));
+        for history_only in [false, true] {
+            let mut state = state();
+            if history_only {
+                state.history.push(&prompt).unwrap();
+            } else {
+                state.push_transcript(TranscriptEntry::user(&prompt));
+            }
+            state.resize(160, 100);
+            state.set_screen(Screen::Transcript);
+            let now = Instant::now();
+            let compact = flatten(&ui::transcript_rows(&state, 160)).join("\n");
+            assert!(compact.contains("BEGIN") && compact.contains("END") && compact.contains("characters hidden"));
+            assert!(!compact.contains("MIDDLE"));
+            selection::start_selection(&mut state.selection, 0, 1);
+            selection::update_selection(&mut state.selection, 5, 1);
+            state.apply(InputEvent::ToggleShowAll, now);
+            assert!(!selection::has_selection(&state.selection), "old coordinates survived expansion");
+            let last = ui::transcript_rows(&state, 160).len() as i32;
+            let frame = ui::plain_rows(&ui::render(&state, 160, now).buffer);
+            assert!(frame.iter().any(|line| line.contains("    MIDDLE 中文")));
+            selection::start_selection(&mut state.selection, 0, 1);
+            selection::update_selection(&mut state.selection, 159, last);
+            selection::finish_selection(&mut state.selection);
+            assert_eq!(state.selected_text(&frame).as_deref(), Some(prompt.as_str()));
+            state.apply(InputEvent::ToggleShowAll, now);
+            assert!(!selection::has_selection(&state.selection), "old coordinates survived collapse");
+            assert_eq!(flatten(&ui::transcript_rows(&state, 160)).join("\n"), compact);
+            assert_eq!(ui::transcript_entries_with(&state, true)[0].text, prompt);
+        }
+    }
+
+    #[test]
+    fn history_expansion_uses_only_the_text_pastes_of_each_prompt() {
         let mut state = state();
-        let prompt = format!("{}MIDDLE{}", "a".repeat(6_000), "b".repeat(6_000));
-        state.push_transcript(TranscriptEntry::user(prompt));
-        let rows = flatten(&ui::transcript_rows_with(&state, 80, true)).join("\n");
-        assert!(rows.contains("\u{2026} +0 lines \u{2026}"), "{rows}");
-        assert!(
-            !rows.contains("MIDDLE"),
-            "the dropped middle must stay gone"
-        );
+        let first = "one: [Pasted text #1 +1 lines] [Image #2] [Pasted text #3] [Image #1] [Pasted text #5]";
+        let second = "two: [...Truncated text #1...]";
+        let first_pastes = serde_json::from_value(serde_json::json!({
+            "1": {"type": "text", "content": "first body\n    literal [Pasted text #4]"},
+            "2": {"type": "image", "content": "not text"},
+            "4": {"type": "text", "content": "not a nested replacement"},
+            "5": {"type": "text", "content": ""}
+        })).unwrap();
+        let second_pastes = serde_json::from_value(serde_json::json!({
+            "1": {"type": "text", "content": "second body"},
+            "3": {"type": "text", "content": "not part of the first prompt"}
+        })).unwrap();
+        state.history.push_with_pastes(first, &first_pastes).unwrap();
+        state.history.push_with_pastes(second, &second_pastes).unwrap();
+        let stored = state.history.entries().to_vec();
+        let texts = |state: &InteractiveState, expanded| {
+            ui::transcript_entries_with(state, expanded)
+                .into_iter()
+                .map(|entry| entry.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&state, false), [first, second]);
+        assert_eq!(texts(&state, true), [
+            "one: first body\n    literal [Pasted text #4] [Image #2] [Pasted text #3] [Image #1] [Pasted text #5]",
+            "two: second body",
+        ]);
+        assert_eq!(texts(&state, false), [first, second]);
+        let reported = "quoted literally: [Pasted text #1]";
+        state.push_transcript(TranscriptEntry::user(reported));
+        for expanded in [false, true] {
+            assert_eq!(texts(&state, expanded), [reported]);
+        }
+        assert_eq!(state.history.entries(), stored);
     }
 
     #[test]
     fn copying_a_transcript_row_skips_the_no_select_marker_cells() {
         // `extractRowText` skips `noSelect` cells (`selection.ts:722-731`);
-        // `⏺` lives in one (`AssistantTextMessage.tsx:232`) and the `⎿` gutter
+        // `●` lives in one (`AssistantTextMessage.tsx:232`) and the `⎿` gutter
         // in another (`MessageResponse.tsx:22`), so copy starts at the body.
-        let frame = vec!["\u{23fa} Bash(ls)".to_owned(), "  \u{23bf}  ok".to_owned()];
+        let frame = vec!["Tool: Bash(ls)".to_owned(), "  \u{23bf}  ok".to_owned()];
         let mut state = state();
         state.set_screen(Screen::Transcript);
         let now = Instant::now();
@@ -39839,7 +40076,7 @@ mod osc8_hyperlink_tests {
         // A wide glyph before the URL must not shift the span: the mouse path
         // reports cells, so the region has to as well (`ink.tsx:1293-1303`
         // reads screen cells).
-        let line: Line<'static> = Line::from(Span::raw("\u{23fa} \u{4f60}https://a.test/x tail"));
+        let line: Line<'static> = Line::from(Span::raw("\u{25cf} \u{4f60}https://a.test/x tail"));
         let runs = ui::hyperlink_runs(&line);
         assert_eq!(runs.len(), 1, "{runs:?}");
         let (start, end, url) = runs[0].clone();
@@ -40042,10 +40279,7 @@ mod osc8_hyperlink_tests {
         // the terminal writer adds the `id=` parameter (`osc.ts:400-411`).
         let mut buffer = Buffer::empty(Rect::new(0, 0, 24, 1));
         buffer.set_string(0, 0, "go https://e.test/x", Style::default());
-        let rendered = ui::Rendered {
-            buffer,
-            caret: None,
-        };
+        let rendered = ui::Rendered::new(buffer, None);
         let links = vec![ui::Hyperlink {
             row: 0,
             start: 3,
@@ -40078,10 +40312,7 @@ mod osc8_hyperlink_tests {
     fn a_frame_without_regions_paints_no_osc8() {
         let mut buffer = Buffer::empty(Rect::new(0, 0, 12, 1));
         buffer.set_string(0, 0, "go https://e", Style::default());
-        let rendered = ui::Rendered {
-            buffer,
-            caret: None,
-        };
+        let rendered = ui::Rendered::new(buffer, None);
         let mut out: Vec<u8> = Vec::new();
         {
             let mut renderer = InlineRenderer::new(&mut out);
@@ -40472,10 +40703,7 @@ mod osc8_hyperlink_tests {
         // a separate layout — the cells keep their columns either way.
         let mut buffer = Buffer::empty(Rect::new(0, 0, 24, 1));
         buffer.set_string(0, 0, "go https://e.test/x", Style::default());
-        let rendered = ui::Rendered {
-            buffer,
-            caret: None,
-        };
+        let rendered = ui::Rendered::new(buffer, None);
         let links = vec![ui::Hyperlink {
             row: 0,
             start: 3,
@@ -40537,7 +40765,8 @@ mod osc8_hyperlink_tests {
             started_at: now,
             progress: None,
         };
-        assert_eq!(tool.row(now), "⏺ Bash · 0s");
+        assert_eq!(tool.row(now, 48), "Tool: Bash · 0s");
+        assert_eq!(tool.row(now, 47), "◇ Bash · 0s");
         tool.progress = Some(Payload::Shell(Box::new(ShellProgressData {
             kind: BASH_PROGRESS.into(),
             output: "a\nb".into(),
@@ -40549,8 +40778,8 @@ mod osc8_hyperlink_tests {
             timeout_ms: Some(120_000),
         })));
         assert_eq!(
-            tool.row(now),
-            "⏺ Bash · 0s · ~42 lines · 1.5KB · local_bash-3"
+            tool.row(now, 80),
+            "Tool: Bash · 0s · ~42 lines · 1.5KB · local_bash-3"
         );
     }
 
@@ -40585,8 +40814,8 @@ mod osc8_hyperlink_tests {
         if let Some(tool) = band_tools.iter_mut().find(|tool| tool.id == "toolu_1") {
             tool.progress = Some(payload("local_bash-9"));
         }
-        assert_eq!(band_tools[0].row(now), "⏺ TaskOutput · 0s · local_bash-9");
-        assert_eq!(band_tools[1].row(now), "⏺ Read · 0s");
+        assert_eq!(band_tools[0].row(now, 80), "Tool: TaskOutput · 0s · local_bash-9");
+        assert_eq!(band_tools[1].row(now, 80), "Tool: Read · 0s");
     }
 }
 
@@ -40604,14 +40833,16 @@ mod tui_dialog_tests {
 
     fn fixture_data() -> SettingsDialogData {
         SettingsDialogData {
-            version: "0.1.0-legacy".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            compatibility_version: crate::bootstrap::legacy_version(),
             session_name: None,
             session_id: "077f7e13-75ab-4bcc-8d76-487bc9a7e084".to_owned(),
             cwd: r"E:\work\cwd".to_owned(),
-            auth_token: "none".to_owned(),
-            model: "Default (claude-sonnet-4-6)".to_owned(),
-            mcp_servers: "1 failed \u{b7} /mcp".to_owned(),
-            setting_sources: Vec::new(),
+            authentication: CredentialStatus::ApiKey,
+            wire: Some(crate::api::ProviderKind::Anthropic),
+            model: "Sonnet 4.6".to_owned(),
+            connected_mcp: Some(1),
+            setting_sources: vec!["project".to_owned()],
         }
     }
 
@@ -40626,21 +40857,22 @@ mod tui_dialog_tests {
     fn help_lines(width: u16) -> Vec<String> {
         let theme = Theme::from_name("dark");
         let dialog = HelpDialogState::new(vec!["help".into(), "config".into()], Vec::new());
-        ui::lines_at(&dialog.render(width, "Esc", &theme).buffer, 0)
+        ui::lines_at(&dialog.render(width, "Esc", &theme, &keybindings::default_bindings()).buffer, 0)
     }
 
     #[test]
     fn help_dialog_renders_the_legacy_shortcut_panel() {
         let lines = help_lines(100);
         let joined = lines.join("\n");
-        assert!(joined.contains("Claude Code v0.1.0-legacy"), "{joined}");
+        assert!(joined.contains(concat!("Claudex v", env!("CARGO_PKG_VERSION"))), "{joined}");
         assert!(
             joined.contains(
-                "Claude understands your codebase, makes edits with your permission, and executes commands \u{2014}"
+                "Claudex understands your codebase and can make edits or run approved commands"
             ),
             "{joined}"
         );
-        assert!(joined.contains("right from your terminal."), "{joined}");
+        let paragraph = joined.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(paragraph.contains("run approved commands right from your terminal."), "{joined}");
         assert!(joined.contains("Shortcuts"), "{joined}");
         // The two-column grid's three cells, exactly as the legacy frame shows
         // them (including the wrapped `newline` cell).
@@ -40715,7 +40947,8 @@ mod tui_dialog_tests {
         ] {
             assert!(joined.contains(row), "missing `{row}` in\n{joined}");
         }
-        assert!(joined.contains("\u{2193} 13 more below"), "{joined}");
+        let hidden = default_settings_rows().len() - SETTINGS_VISIBLE_ROWS;
+        assert!(joined.contains(&format!("↓ {hidden} more below")), "{joined}");
         assert!(joined.contains("Not set"), "{joined}");
         // `Config`'s search box owns the initial focus; no row marker is shown.
         assert!(
@@ -40750,6 +40983,45 @@ mod tui_dialog_tests {
         assert_eq!(
             dialog.apply(OverlayKey::Cancel),
             DialogOutcome::Close("Status dialog dismissed")
+        );
+    }
+
+    #[test]
+    fn a_narrow_config_keeps_the_search_border_and_setting_values() {
+        let endpoint = "https://example.test/模型/v1/服务端";
+        let data = fixture_data();
+        let mut dialog = SettingsDialogState::with_rows(
+            SettingsTab::Config,
+            data,
+            vec![
+                SettingsRow::boolean("autoCompactEnabled", "Auto-compact", true),
+                SettingsRow::managed("providerUrl", "API endpoint", endpoint.to_owned()),
+            ],
+        );
+        dialog.search = "这是一个很长的搜索关键字".to_owned();
+        let lines = render_lines(&dialog, 26);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("  │") && line.ends_with('│'))
+        );
+
+        dialog.search.clear();
+        assert_eq!(dialog.apply(OverlayKey::Down), DialogOutcome::Redraw);
+        let lines = render_lines(&dialog, 26);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("❯ Auto-compact  true")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .map(|line| line.trim_start())
+                .collect::<String>()
+                .contains(endpoint),
+            "{lines:?}"
         );
     }
 
@@ -40806,17 +41078,12 @@ mod tui_dialog_tests {
     fn config_theme_space_opens_a_submenu_and_saves_the_focused_theme() {
         let mut dialog = SettingsDialogState::new(SettingsTab::Config, fixture_data());
         dialog.apply(OverlayKey::Down);
-        for _ in 0..18 {
+        for _ in 0..dialog.rows.len() {
+            if dialog.focused_row().map(|row| row.key) == Some("theme") { break; }
             dialog.apply(OverlayKey::Down);
         }
-        assert_eq!(
-            dialog.focused_row().map(|row| row.key),
-            Some("theme")
-        );
-        assert_eq!(
-            dialog.apply(OverlayKey::Char(' ')),
-            DialogOutcome::Redraw
-        );
+        assert_eq!(dialog.focused_row().map(|row| row.key), Some("theme"));
+        assert_eq!(dialog.apply(OverlayKey::Char(' ')), DialogOutcome::Redraw);
         assert!(dialog.theme_submenu_focus.is_some());
         let lines = render_lines(&dialog, 100).join("\n");
         assert!(lines.contains("Theme"), "{lines}");
@@ -40846,14 +41113,8 @@ mod tui_dialog_tests {
             }
             dialog.apply(OverlayKey::Down);
         }
-        assert_eq!(
-            dialog.focused_row().map(|row| row.key),
-            Some("outputStyle")
-        );
-        assert_eq!(
-            dialog.apply(OverlayKey::Char(' ')),
-            DialogOutcome::Redraw
-        );
+        assert_eq!(dialog.focused_row().map(|row| row.key), Some("outputStyle"));
+        assert_eq!(dialog.apply(OverlayKey::Char(' ')), DialogOutcome::Redraw);
         assert!(dialog.output_style_submenu_focus.is_some());
         let lines = render_lines(&dialog, 100).join("\n");
         assert!(lines.contains("Preferred output style"), "{lines}");
@@ -40894,15 +41155,12 @@ mod tui_dialog_tests {
             dialog.apply(OverlayKey::Down);
         }
         assert_eq!(dialog.focused_row().map(|row| row.key), Some("model"));
-        assert_eq!(
-            dialog.apply(OverlayKey::Char(' ')),
-            DialogOutcome::Redraw
-        );
+        assert_eq!(dialog.apply(OverlayKey::Char(' ')), DialogOutcome::Redraw);
         assert!(dialog.model_submenu_focus.is_some());
         let lines = render_lines(&dialog, 100).join("\n");
         assert!(lines.contains("Select model"), "{lines}");
         assert!(lines.contains("Default (recommended)"), "{lines}");
-        assert!(lines.contains("High effort (default)"), "{lines}");
+        assert!(lines.contains("Change thinking effort with /effort"), "{lines}");
         assert_eq!(
             dialog.apply(OverlayKey::Submit),
             DialogOutcome::Save {
@@ -40923,10 +41181,7 @@ mod tui_dialog_tests {
             dialog.apply(OverlayKey::Down);
         }
         assert_eq!(dialog.focused_row().map(|row| row.key), Some("language"));
-        assert_eq!(
-            dialog.apply(OverlayKey::Char(' ')),
-            DialogOutcome::Redraw
-        );
+        assert_eq!(dialog.apply(OverlayKey::Char(' ')), DialogOutcome::Redraw);
         assert_eq!(dialog.language_input.as_deref(), Some(""));
         let lines = render_lines(&dialog, 100).join("\n");
         assert!(
@@ -40949,11 +41204,9 @@ mod tui_dialog_tests {
     #[test]
     fn config_auto_update_dialog_matches_the_env_reason_frame() {
         let mut dialog = SettingsDialogState::new(SettingsTab::Config, fixture_data());
-        dialog.auto_updates_dialog = Some(
-            crate::config::AutoUpdaterDisabledReason::Env(
-                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(),
-            ),
-        );
+        dialog.auto_updates_dialog = Some(crate::config::AutoUpdaterDisabledReason::Env(
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(),
+        ));
         let lines = render_lines(&dialog, 120).join("\n");
         assert!(lines.contains("Enable Auto-Updates"), "{lines}");
         assert!(
@@ -40982,10 +41235,7 @@ mod tui_dialog_tests {
             }
             dialog.apply(OverlayKey::Down);
         }
-        assert_eq!(
-            dialog.focused_row().map(|row| row.key),
-            Some("outputStyle")
-        );
+        assert_eq!(dialog.focused_row().map(|row| row.key), Some("outputStyle"));
         assert_eq!(
             dialog.apply(OverlayKey::Submit),
             DialogOutcome::Close(CONFIG_DIALOG_DISMISSED)
@@ -41107,19 +41357,22 @@ mod tui_dialog_tests {
     }
 
     #[test]
-    fn status_dialog_renders_the_legacy_field_set() {
+    fn status_dialog_reports_known_session_facts_without_token_values() {
         let dialog = SettingsDialogState::new(SettingsTab::Status, fixture_data());
         let joined = render_lines(&dialog, 100).join("\n");
         assert!(joined.contains(" Status "), "{joined}");
+        let compatibility = format!("CLI compatibility: {}", crate::bootstrap::legacy_version());
         for row in [
-            "Version: 0.1.0-legacy",
+            concat!("Rust build: ", env!("CARGO_PKG_VERSION")),
+            compatibility.as_str(),
             "Session name: /rename to add a name",
             "Session ID: 077f7e13-75ab-4bcc-8d76-487bc9a7e084",
             "cwd: E:\\work\\cwd",
-            "Auth token: none",
-            "Model: Default (claude-sonnet-4-6)",
-            "MCP servers: 1 failed \u{b7} /mcp",
-            "Setting sources:",
+            "Authentication: API key configured",
+            "Model: Sonnet 4.6",
+            "API protocol: anthropic",
+            "MCP servers: 1 connected \u{b7} /mcp",
+            "Setting sources: project",
             "Esc to cancel",
         ] {
             assert!(joined.contains(row), "missing `{row}` in\n{joined}");
@@ -41183,7 +41436,7 @@ mod frame_fit_tests {
         state.resize(width, height);
         state.identity.model = "Sonnet 4.6".to_owned();
         state.identity.logged_in = false;
-        state.identity.effort = "high".to_owned();
+        state.identity.effort = crate::api::EffortReport::Requested("high".into());
         state
     }
 
@@ -41207,5 +41460,67 @@ mod frame_fit_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_one_row_prompt_keeps_its_input_and_never_scrolls() {
+        let now = Instant::now();
+        let mut state = state(12, 1);
+        state.input.set_text("中文👩‍💻");
+        let rendered = ui::render(&state, 12, now);
+        assert_eq!(rendered.buffer.area.height, 1);
+        assert_eq!(
+            ui::plain_rows(&rendered.buffer),
+            [format!("{TUI_PROMPT_PREFIX}中文👩‍💻")]
+        );
+
+        let mut renderer = InlineRenderer::new(Vec::new());
+        renderer
+            .draw_in_viewport(&rendered, colour::LEVEL_NONE, &[], (12, 1))
+            .unwrap();
+        assert!(!renderer.out.contains(&b'\n'));
+    }
+
+    #[test]
+    fn a_paged_model_dialog_reveals_hidden_focus_before_submitting() {
+        let now = Instant::now();
+        let mut state = state(38, 7);
+        state.open_model_picker(
+            ModelPickerCatalog {
+                options: (0..12)
+                    .map(|index| model_picker::ModelPickerOption {
+                        model: Some(format!("model-{index}")),
+                        provider_id: None,
+                        label: format!("Model {index}"),
+                        description: "local catalog entry".to_owned(),
+                        effort: Default::default(),
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+            ModelPickerOrigin::Hotkey,
+        );
+        let initial = ui::render(&state, state.size.0, now);
+        assert!(initial.focus().is_some());
+        assert!(initial.buffer.area.height < state.size.1);
+        assert_eq!(initial.buffer.area.height, ui::viewport_height(&state, now));
+
+        for _ in 0..4 {
+            let page = KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT);
+            assert_eq!(
+                state.apply(state.map_key(&page), now),
+                InteractiveOutcome::Redraw
+            );
+        }
+        assert!(ui::render(&state, state.size.0, now).focus().is_none());
+        assert_eq!(
+            state.apply(InputEvent::Picker(PickerInput::Accept), now),
+            InteractiveOutcome::Redraw
+        );
+        assert!(ui::render(&state, state.size.0, now).focus().is_some());
+        assert!(matches!(
+            state.apply(InputEvent::Picker(PickerInput::Accept), now),
+            InteractiveOutcome::SelectModel(_)
+        ));
     }
 }

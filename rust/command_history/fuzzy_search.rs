@@ -5,7 +5,7 @@ use anyhow::Result;
 use super::database::CommandEntry;
 
 /// Options for fuzzy search.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct SearchOptions {
     pub limit: usize,
     pub only_success: bool,
@@ -34,34 +34,25 @@ impl Default for SearchOptions {
     }
 }
 
-/// Filter and rank entries by fuzzy match score.
+/// Filter by known exit status when requested. Empty queries keep input order;
+/// nonempty queries rank positive matches that meet the minimum score.
 pub fn filter_and_rank(
     entries: Vec<CommandEntry>,
     query: &str,
     options: SearchOptions,
 ) -> Result<Vec<CommandEntry>> {
+    let entries = entries.into_iter().filter(|entry| {
+        (!options.only_success || entry.exit_code == Some(0))
+            && (!options.only_failed || entry.exit_code.is_some_and(|code| code != 0))
+    });
     if query.is_empty() {
-        return Ok(entries.into_iter().take(options.limit).collect());
+        return Ok(entries.take(options.limit).collect());
     }
 
     let mut scored: Vec<_> = entries
-        .into_iter()
-        .filter(|entry| {
-            if options.only_success && entry.exit_code != Some(0) {
-                return false;
-            }
-            if options.only_failed && entry.exit_code == Some(0) {
-                return false;
-            }
-            true
-        })
         .filter_map(|entry| {
             let score = fuzzy_match(&entry.command, query);
-            if score >= options.min_score {
-                Some((entry, score))
-            } else {
-                None
-            }
+            (score > 0.0 && score >= options.min_score).then_some((entry, score))
         })
         .collect();
 
@@ -199,44 +190,93 @@ mod tests {
         assert!(score1 > score2); // Consecutive matches score higher
     }
 
+    fn entry(id: i64, command: &str, exit_code: Option<i32>) -> CommandEntry {
+        CommandEntry {
+            id,
+            command: command.into(),
+            timestamp: id,
+            duration_ms: None,
+            exit_code,
+            output_preview: None,
+            cwd: None,
+            session_id: None,
+        }
+    }
+
+    fn result_ids(entries: &[CommandEntry], query: &str, options: SearchOptions) -> Vec<i64> {
+        filter_and_rank(entries.to_vec(), query, options)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect()
+    }
+
     #[test]
     fn test_filter_and_rank() {
-        let entries = vec![
-            CommandEntry {
-                id: 1,
-                command: "cargo build".to_string(),
-                timestamp: 100,
-                duration_ms: None,
-                exit_code: Some(0),
-                output_preview: None,
-                cwd: None,
-                session_id: None,
-            },
-            CommandEntry {
-                id: 2,
-                command: "cargo test".to_string(),
-                timestamp: 200,
-                duration_ms: None,
-                exit_code: Some(0),
-                output_preview: None,
-                cwd: None,
-                session_id: None,
-            },
-            CommandEntry {
-                id: 3,
-                command: "git commit".to_string(),
-                timestamp: 150,
-                duration_ms: None,
-                exit_code: Some(0),
-                output_preview: None,
-                cwd: None,
-                session_id: None,
-            },
+        let entries = [
+            entry(1, "cargo build", None),
+            entry(2, "cargo test", Some(0)),
+            entry(3, "git commit", Some(1)),
+            entry(4, "cargo", None),
         ];
+        assert_eq!(
+            result_ids(&entries, "cargo", SearchOptions::default()),
+            [4, 2, 1]
+        );
+        for min_score in [0.0, -1.0] {
+            let options = SearchOptions {
+                min_score,
+                ..Default::default()
+            };
+            assert!(result_ids(&entries, "xyz", options).is_empty());
+        }
+        let exact_only = SearchOptions {
+            min_score: 100.0,
+            ..Default::default()
+        };
+        assert_eq!(result_ids(&entries, "cargo", exact_only), [4]);
+    }
 
-        let results = filter_and_rank(entries, "cargo", SearchOptions::default()).unwrap();
-        assert_eq!(results.len(), 2);
-        assert!(results[0].command.contains("cargo"));
-        assert!(results[1].command.contains("cargo"));
+    #[test]
+    fn exit_code_filters_are_identical_for_empty_and_matching_queries() {
+        let entries = [
+            entry(1, "/run", None),
+            entry(2, "/run", Some(0)),
+            entry(3, "/run", Some(-1)),
+        ];
+        for query in ["", "/run"] {
+            let success = SearchOptions {
+                only_success: true,
+                ..Default::default()
+            };
+            let failure = SearchOptions {
+                only_failed: true,
+                ..Default::default()
+            };
+            assert_eq!(result_ids(&entries, query, success), [2]);
+            assert_eq!(result_ids(&entries, query, failure), [3]);
+        }
+        assert_eq!(
+            result_ids(&entries, "", SearchOptions::with_limit(2)),
+            [1, 2]
+        );
+        assert_eq!(
+            result_ids(&entries, "/run", SearchOptions::default()),
+            [3, 2, 1]
+        );
+    }
+
+    #[test]
+    fn empty_query_filters_before_limit_and_preserves_input_order() {
+        let entries = [
+            entry(1, "/run", None),
+            entry(2, "git", Some(1)),
+            entry(3, "ls", Some(2)),
+        ];
+        let only_failed = SearchOptions {
+            only_failed: true,
+            ..SearchOptions::with_limit(1)
+        };
+        assert_eq!(result_ids(&entries, "", only_failed), [2]);
     }
 }

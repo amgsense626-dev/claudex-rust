@@ -66,8 +66,9 @@
 //! `settings.agent` is read from, `rust/main.rs:2235-2246`, is built with
 //! `None` as the plugin layer).
 //!
-//! Scratch lives under the crate's own `target/`, never `%TEMP%` (this host
-//! denies `tempfile::tempdir()` there — see `tests/cli_lane_r80.rs:64-74`).
+//! Each project and its synthetic user/config homes are removed after the run.
+
+mod support;
 
 use std::{
     io::{Read, Write},
@@ -93,22 +94,7 @@ const SKILL_DESCRIPTION: &str = "PINWIRING live listing probe";
 const LISTING_HEADER: &str = "The following skills are available for use with the Skill tool:";
 /// The turn's own prompt, so the request is identifiably this run's.
 const PROMPT: &str = "PINWIRING_LISTING_PROMPT";
-/// A model whose context window is known, so the listing budget is the large
-/// one and nothing is truncated (`rust/attachments.rs:6793` needs
-/// `context_window` from `compact::model_context_window`, fed by
-/// `rust/main.rs:16924-16962`).
-const MODEL: &str = "claude-sonnet-4-6";
-
-/// Scratch under the crate's own `target/`, never `%TEMP%`.
-fn scratch(tag: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("lane-pinwiring-listing")
-        .join(tag);
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("scratch under target/");
-    path
-}
+const MODEL: &str = "Lab/Listing-v1";
 
 /// One non-streaming Chat Completions reply.
 fn reply() -> String {
@@ -304,30 +290,38 @@ struct Run {
     stderr: String,
 }
 
-/// One isolated `-p` run against the loopback mock.
-///
-/// Every credential-like variable is removed rather than blanked, so a key in
-/// the operator's own environment can never reach this child.
 fn run(cwd: &Path, homes: &Homes, url: &str) -> Run {
     let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    command.env_clear();
     for name in [
-        "ANTHROPIC_API_KEY",
-        "ANTHROPIC_AUTH_TOKEN",
-        "ANTHROPIC_BASE_URL",
-        "CLAUDEX_BASE_URL",
-        "CLAUDE_CODE_OAUTH_TOKEN",
-        "OPENAI_API_KEY",
-        "DOGE_API_KEY",
-        "CLAUDE_CODE_USE_BEDROCK",
-        "CLAUDE_CODE_USE_VERTEX",
-        // The listing producer answers `None` under NODE_ENV=test
-        // (`rust/attachments.rs:6768-6770`); a live binary must not inherit it.
-        "NODE_ENV",
+        "PATH",
+        "SystemRoot",
+        "WINDIR",
+        "SystemDrive",
+        "ComSpec",
+        "PATHEXT",
+        "OS",
     ] {
-        command.env_remove(name);
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
     }
+    let temp = homes.rust.join("tmp");
+    std::fs::create_dir_all(&temp).unwrap();
     command
         .current_dir(cwd)
+        .env("APPDATA", &homes.home)
+        .env("LOCALAPPDATA", &homes.home)
+        .env("TEMP", &temp)
+        .env("TMP", &temp)
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("CLAUDE_CODE_DISABLE_POLICY_SKILLS", "1")
+        .env("CLAUDEX_MAX_RETRIES", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "http://127.0.0.1:1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
         .env("CLAUDEX_CONFIG_DIR", &homes.rust)
         .env("CLAUDE_CONFIG_DIR", &homes.legacy)
         .env("HOME", &homes.home)
@@ -369,12 +363,14 @@ fn run(cwd: &Path, homes: &Homes, url: &str) -> Run {
 /// the skill exists — which is what this test measures.
 #[test]
 fn a_live_turn_lists_the_project_skill_on_the_wire() {
-    let root = scratch("skill-present");
-    let homes = homes(&root);
-    write_project_skill(&root);
+    let scratch = support::tempdir();
+    let root = scratch.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let homes = homes(root);
+    write_project_skill(root);
 
     let mock = Mock::start();
-    let result = run(&root, &homes, &mock.address);
+    let result = run(root, &homes, &mock.address);
     assert_eq!(
         result.code,
         Some(0),
@@ -399,6 +395,73 @@ fn a_live_turn_lists_the_project_skill_on_the_wire() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn a_home_junction_does_not_expose_higher_ancestor_skills_or_commands() {
+    let root = tempfile::tempdir().unwrap();
+    let mut homes = homes(root.path());
+    let home = homes.home.clone();
+    let project = home.join("work/project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir(root.path().join(".git")).unwrap();
+    write_project_skill(&project);
+    for (folder, marker) in [
+        (root.path().join(".claudex/skills"), "outside-home-skill"),
+        (homes.rust.join("skills"), "explicit-user-skill"),
+    ] {
+        let skill = folder.join(marker);
+        std::fs::create_dir_all(&skill).unwrap();
+        std::fs::write(
+            skill.join("SKILL.md"),
+            format!("---\ndescription: {marker}\n---\nBody\n"),
+        )
+        .unwrap();
+    }
+    for (base, name) in [
+        (root.path(), "outside-home-command"),
+        (&project, "inside-project-command"),
+    ] {
+        let commands = base.join(".claudex/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(
+            commands.join(format!("{name}.md")),
+            format!("---\ndescription: {name}\n---\nBody\n"),
+        )
+        .unwrap();
+    }
+    let link = Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J", "linked-profile", "home"])
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{link:?}");
+    for spelling in [home, root.path().join("linked-profile")] {
+        homes.home = spelling;
+        let mock = Mock::start();
+        let result = run(&project, &homes, &mock.address);
+        assert_eq!(result.code, Some(0), "{}", result.stderr);
+        let requests = mock.expect_turns(1);
+        let listing = requests[0]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "user")
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter_map(|part| part["text"].as_str())
+            .find(|text| text.contains(LISTING_HEADER))
+            .unwrap();
+        for allowed in [SKILL_NAME, "explicit-user-skill", "inside-project-command"] {
+            assert!(
+                listing.contains(allowed),
+                "{allowed} missing from {listing}"
+            );
+        }
+        assert!(!listing.contains("outside-home-skill"), "{listing}");
+        assert!(!listing.contains("outside-home-command"), "{listing}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // (b) No skill on disk: no listing
 // ---------------------------------------------------------------------------
@@ -416,11 +479,13 @@ fn a_live_turn_lists_the_project_skill_on_the_wire() {
 /// walked the project root, which is the argument under test.
 #[test]
 fn without_a_fixture_skill_the_listing_does_not_name_it() {
-    let root = scratch("skill-absent");
-    let homes = homes(&root);
+    let scratch = support::tempdir();
+    let root = scratch.path();
+    std::fs::create_dir(root.join(".git")).unwrap();
+    let homes = homes(root);
 
     let mock = Mock::start();
-    let result = run(&root, &homes, &mock.address);
+    let result = run(root, &homes, &mock.address);
     assert_eq!(
         result.code,
         Some(0),

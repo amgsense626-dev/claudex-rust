@@ -1,52 +1,6 @@
-//! # r60-mcpplan — the MCP large-output cap, measured from outside `rust/mcp.rs`
-//!
-//! Lane `r60-mcpplan-lane`, base `f11736e`. Every assertion here is black-box: the
-//! real `claudex` binary, a real stdio MCP server, a loopback mock of the Anthropic
-//! HTTP surface. No module internals, no `#[path]` include.
-//!
-//! ## Why not `#[path = "../rust/mcp.rs"] mod mcp;`
-//!
-//! That is the in-tree precedent for reaching module code from `tests/`
-//! (`tests/command_queue_e2e.rs:56`, `tests/diagnostics_panic.rs:1`), and it does not
-//! work here: `rust/mcp.rs` contains 136 `crate::` paths across 11 sibling modules
-//! (`bootstrap`, `chrome`, `command_registry`, `computer_use`, `config`, `hooks`,
-//! `image_resizer`, `prompt_memory`, `sandbox`, `session`, `session_memory`, `tools`),
-//! and the two precedents carry 1 and 0 such paths respectively. Compiled into a
-//! separate test crate, none of them resolve. There is also no `[lib]` target
-//! (`Cargo.toml` declares `[[bin]]` only), so `claudex::mcp` does not exist either.
-//! Which is the honest answer to the brief's "construct via `pub(crate)` if possible":
-//! an out-of-module test cannot construct anything from this module at all, and
-//! `McpLargeOutput`'s fields are already `pub`, so more visibility would not move the
-//! goalpost — a caller would, and a caller lives in `main.rs`.
-//!
-//! ## Premise, re-verified at this base (not trusted from the brief)
-//!
-//! * `McpLargeOutput`: 25 references in `rust/`, ALL inside `mcp.rs`; 4 of them are
-//!   constructions, all 4 inside `#[cfg(test)] mod tests` (`:22401`, `:22430`).
-//!   `grep -rn McpLargeOutput rust/ --include=*.rs | grep -v ^rust/mcp.rs:` → 0 lines.
-//! * `McpLargeOutputPolicy::from_env()`: **zero** callers, in tests or anywhere else
-//!   (the policy tests all use the pure `from_env_values` sibling).
-//! * Not one function of the ladder — `process_mcp_result`, `mcp_content_needs_truncation`,
-//!   `content_size_estimate`, `truncate_mcp_content`, `max_mcp_output_chars`,
-//!   `mcp_large_result_message`, `large_output_instructions` — is referenced outside
-//!   `mcp.rs`. The cap is a closed island.
-//! * The routing is NOT dead: `apply_large_output` is called by `McpRegistry::call`
-//!   (`:7153`) and `call_cancelable` (`:7189`), and `call_cancelable` is the live tool
-//!   path (`main.rs:4937`). It bails on line 1 (`self.large_output.as_ref()?`).
-//!
-//! ## What this file pins, and what it must become
-//!
-//! Today an over-cap MCP result reaches the model whole, the counting API is never
-//! asked, and nothing is written to legacy's `tool-results` directory. Three tests
-//! pin exactly that, and each carries a `REPLACE WHEN` clause naming the hunk in
-//! `.loop/r60-lanes/MCPPLAN-NEXT-SITE.md` that makes it wrong — same convention as
-//! `tests/read_image_fixture.rs:18-30`, which documented its own replacement and was
-//! replaced when r58-wire landed.
-//!
-//! This is the `read_image_fixture` lesson applied honestly rather than optimistically:
-//! a *red-by-design* test would put a line in the lane's zero-red gate that the next
-//! merge has to explain away. The pin is green, specific, and self-destructing on
-//! purpose.
+//! The real CLI, a synthetic stdio MCP server, and a loopback counting API.
+//! Confirmed over-cap replies have a readable file for the live turn; only
+//! persistent sessions keep that file after exit.
 
 use std::{
     fs,
@@ -54,10 +8,7 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::Command,
-    sync::{
-        Arc,
-        mpsc::{self, Receiver},
-    },
+    sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, Instant},
 };
@@ -93,8 +44,8 @@ struct MockApi {
     handle: thread::JoinHandle<()>,
 }
 
-/// Serve `message_replies` in order for `POST /v1/messages`; answer every
-/// `POST /count_tokens` with `count_answer` under `count_status`. Captures
+/// Answer model turns through `reply_to_model` and counting requests with
+/// `count_answer` under `count_status`. Captures
 /// `(path, body)` per request. `count_status` is what lets a test pin the
 /// counting API's failure arm: a non-2xx answer is legacy's `null`, i.e. "do
 /// not truncate" (`mcpValidation.ts:173-177`).
@@ -105,20 +56,20 @@ struct MockApi {
 /// never connected, usually because it failed at startup — would stay hidden. Going
 /// quiet lets `drive` assert the CLI's own status and print its stderr first.
 fn mock_api(
-    message_replies: Vec<Value>,
+    model_turns: usize,
     count_answer: Option<Value>,
     count_status: &'static str,
+    reply_to_model: impl Fn(usize, &[(String, Value)]) -> Value + Send + 'static,
 ) -> MockApi {
     let listener = TcpListener::bind("127.0.0.1:0").expect("mock binds an ephemeral port");
     listener.set_nonblocking(true).expect("nonblocking accept");
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (sender, receiver) = mpsc::channel();
-    let replies = Arc::new(message_replies);
     let handle = thread::spawn(move || {
         let mut captured: Vec<(String, Value)> = Vec::new();
         let mut served = 0usize;
         let deadline = Instant::now() + Duration::from_secs(45);
-        while served < replies.len() && Instant::now() < deadline {
+        while served < model_turns && Instant::now() < deadline {
             let (mut socket, _) = match accept_or_timeout(&listener, deadline) {
                 Some(connection) => connection,
                 None => break,
@@ -163,7 +114,7 @@ fn mock_api(
             let reply = if is_count {
                 count_answer.clone().unwrap_or(json!({"input_tokens": 0}))
             } else {
-                let reply = replies[served].clone();
+                let reply = reply_to_model(served, &captured);
                 served += 1;
                 reply
             };
@@ -248,11 +199,6 @@ for line in sys.stdin:
     script
 }
 
-/// The shipped fixture: `payload_text()` is over the default cap on both halves.
-fn write_server(dir: &Path) -> PathBuf {
-    write_server_with_payload(dir, payload_text().len())
-}
-
 fn mcp_config_with_payload(dir: &Path, payload_chars: usize) -> PathBuf {
     let config = dir.join("mcp.json");
     fs::write(
@@ -265,10 +211,6 @@ fn mcp_config_with_payload(dir: &Path, payload_chars: usize) -> PathBuf {
     )
     .expect("the mcp config is written");
     config
-}
-
-fn mcp_config(dir: &Path) -> PathBuf {
-    mcp_config_with_payload(dir, payload_text().len())
 }
 
 fn assistant_tool_use(id: &str, name: &str) -> Value {
@@ -289,88 +231,132 @@ fn final_message(text: &str) -> Value {
     })
 }
 
-/// One turn: the model asks for the big tool once, then answers.
-fn turn_replies() -> Vec<Value> {
-    vec![assistant_tool_use("tu-1", MCP_TOOL), final_message("done")]
-}
-
-/// Drive the real binary. Env is controlled the way `read_image_wire_fixture` and
-/// `mcp_content_normalization_fixture` control it and for the same reasons: `NODE_ENV`
-/// removed because `rust/context.rs:31-33` suppresses meta context under it (an
-/// inherited value changes the `-p` wire shape), and the base contained under BOTH
-/// names because `CLAUDEX_BASE_URL` containment is what survives the settings
-/// deletion.
-///
-/// The two config homes are set APART, which the sibling fixture never had to do
-/// because it never set `CLAUDE_CONFIG_DIR` at all. This file must set it: the pin
-/// below scans for legacy's `tool-results` directory, and that lives under
-/// `session::legacy_config_home()` (`rust/session.rs:99-107` reads this exact
-/// variable). Pointing both names at ONE directory makes the CLI exit 1 with
-/// "auto-memory directory resolves inside the read-only legacy home" —
-/// `prompt_memory.rs:540-558` walks every ancestor of the auto-memory dir and
-/// refuses any that sits inside the legacy home, and the Rust-native memory dir is
-/// under `CLAUDEX_CONFIG_DIR`. Measured at base `f11736e`, not inferred. Nothing is
-/// ever written to the user's real `~/.doge` or `~/.claudex`.
 fn cli(
     work_dir: &Path,
-    native_config_dir: &Path,
-    legacy_config_dir: &Path,
+    homes: &Homes,
+    mode: Retention,
     api: &str,
     mcp: &Path,
+    read_back: bool,
 ) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .current_dir(work_dir)
-        .env("CLAUDE_CONFIG_DIR", legacy_config_dir)
-        .env("CLAUDEX_CONFIG_DIR", native_config_dir)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    cmd.env_clear();
+    for key in ["PATH", "SystemRoot", "WINDIR"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    for key in [
+        "HOME",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+    ] {
+        cmd.env(key, &homes.home);
+    }
+    for key in ["TEMP", "TMP", "TMPDIR"] {
+        cmd.env(key, &homes.temp);
+    }
+    cmd.current_dir(work_dir)
+        .env("CLAUDE_CONFIG_DIR", &homes.legacy)
+        .env("CLAUDEX_CONFIG_DIR", &homes.native)
         .env("CLAUDEX_API_KEY", "mcpcap-fixture-key")
-        .env(
-            "CLAUDEX_MCP_OUTPUT_DIR",
-            native_config_dir.join("mcp-blobs"),
-        )
-        .env_remove("NODE_ENV")
-        .env_remove("CLAUDE_CODE_MAX_RETRIES")
+        .env("CLAUDEX_MCP_OUTPUT_DIR", homes.native.join("mcp-blobs"))
         .env("CLAUDEX_MAX_RETRIES", "0")
         .env("CLAUDEX_BASE_URL", api)
         .env("ANTHROPIC_BASE_URL", api)
-        // Both knobs left UNSET: this measures the shipped default, legacy's
-        // `DEFAULT_MAX_MCP_OUTPUT_TOKENS = 25000` with large-output files enabled.
-        .env_remove("MAX_MCP_OUTPUT_TOKENS")
-        .env_remove("ENABLE_MCP_LARGE_OUTPUT_FILES")
-        .args([
-            "--api-format",
-            "anthropic",
-            "--model",
-            "claude-opus-5",
-            "--output-format",
-            "json",
-            "--no-session-persistence",
-            "--mcp-config",
-            mcp.to_str().unwrap(),
-            "--strict-mcp-config",
-            "-p",
-            "read the big tool",
-            "--tools",
-            MCP_TOOL,
-            "--allowed-tools",
-            MCP_TOOL,
-        ])
-        .output()
-        .expect("the claudex binary runs")
+        .env("ENABLE_TOOL_SEARCH", "false")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("NO_PROXY", "127.0.0.1,localhost");
+    if mode == Retention::NoPersistence {
+        cmd.arg("--no-session-persistence");
+    }
+    let tools = if read_back {
+        format!("{MCP_TOOL},Read")
+    } else {
+        MCP_TOOL.to_owned()
+    };
+    if read_back {
+        cmd.arg("--add-dir").arg(if mode == Retention::Persistent {
+            &homes.legacy
+        } else {
+            &homes.temp
+        });
+    }
+    cmd.args([
+        "--api-format",
+        "anthropic",
+        "--model",
+        "claude-opus-5",
+        "--output-format",
+        "json",
+    ])
+    .arg("--mcp-config")
+    .arg(mcp)
+    .args([
+        "--strict-mcp-config",
+        "-p",
+        "read the big tool",
+        "--tools",
+        &tools,
+        "--allowed-tools",
+        &tools,
+    ])
+    .output()
+    .expect("the claudex binary runs")
 }
 
-/// The two fixture homes, created.
+#[derive(Clone)]
 struct Homes {
     native: PathBuf,
     legacy: PathBuf,
+    temp: PathBuf,
+    home: PathBuf,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Retention {
+    Persistent,
+    NoPersistence,
+    CleanupZero,
+}
+
+const MODES: [Retention; 3] = [
+    Retention::Persistent,
+    Retention::NoPersistence,
+    Retention::CleanupZero,
+];
+
 impl Homes {
-    fn new(dir: &Path) -> Self {
-        let native = dir.join("claudex-home");
-        let legacy = dir.join("legacy-home");
-        fs::create_dir_all(&native).unwrap();
-        fs::create_dir_all(&legacy).unwrap();
-        Self { native, legacy }
+    fn new(dir: &Path, mode: Retention) -> Self {
+        let homes = Self {
+            native: dir.join("claudex-home"),
+            legacy: dir.join("legacy-home"),
+            temp: dir.join("temp"),
+            home: dir.join("home"),
+        };
+        for path in [&homes.native, &homes.legacy, &homes.temp, &homes.home] {
+            fs::create_dir_all(path).unwrap();
+        }
+        if mode == Retention::CleanupZero {
+            fs::write(
+                homes.native.join("settings.json"),
+                r#"{"cleanupPeriodDays":0}"#,
+            )
+            .unwrap();
+        }
+        homes
+    }
+
+    fn assert_no_result_dirs(&self) {
+        for path in [&self.native, &self.legacy, &self.home, &self.temp] {
+            assert!(
+                walk_for_tool_results(path).is_none(),
+                "unexpected result directory in {path:?}"
+            );
+        }
     }
 }
 
@@ -381,7 +367,20 @@ impl Homes {
 /// The CLI's own status is asserted BEFORE anything is read from the mock, so a
 /// startup failure reports its stderr instead of surfacing as a channel error.
 fn drive(dir: &Path, count_answer: Option<Value>) -> (Vec<(String, Value)>, Homes) {
-    drive_with(dir, count_answer, "200 OK", payload_text().len())
+    drive_with(
+        dir,
+        Retention::Persistent,
+        count_answer,
+        "200 OK",
+        payload_text().len(),
+        false,
+    )
+}
+
+fn saved_path(result: &Value) -> Option<PathBuf> {
+    let text = result["content"].as_str()?;
+    let (_, tail) = text.split_once("Output has been saved to ")?;
+    Some(PathBuf::from(tail.split_once(".\nFormat:")?.0))
 }
 
 /// [`drive`] with the two knobs the gate tests need: the HTTP status the mock
@@ -389,16 +388,75 @@ fn drive(dir: &Path, count_answer: Option<Value>) -> (Vec<(String, Value)>, Home
 /// payload size (small enough to stay under the estimate floor, or over the cap).
 fn drive_with(
     dir: &Path,
+    mode: Retention,
     count_answer: Option<Value>,
     count_status: &'static str,
     payload_chars: usize,
+    read_back: bool,
 ) -> (Vec<(String, Value)>, Homes) {
-    let homes = Homes::new(dir);
-    let api = mock_api(turn_replies(), count_answer, count_status);
+    let homes = Homes::new(dir, mode);
+    let live = homes.clone();
+    let model_turns = if read_back { 3 } else { 2 };
+    let api = mock_api(
+        model_turns,
+        count_answer,
+        count_status,
+        move |turn, requests| match turn {
+            0 => assistant_tool_use("tu-1", MCP_TOOL),
+            1 => {
+                let block = tool_result(requests, "tu-1");
+                if let Some(path) = saved_path(&block) {
+                    let file = path
+                        .canonicalize()
+                        .expect("the advertised file exists during the turn");
+                    let base = if mode == Retention::Persistent {
+                        &live.legacy
+                    } else {
+                        &live.temp
+                    };
+                    assert!(
+                        file.starts_with(base.canonicalize().unwrap()),
+                        "{mode:?}: {file:?}"
+                    );
+                    assert_eq!(file.parent().unwrap().file_name().unwrap(), "tool-results");
+                    if mode != Retention::Persistent {
+                        assert!(walk_for_tool_results(&live.legacy).is_none());
+                        assert!(walk_for_tool_results(&live.native).is_none());
+                        assert!(
+                            file.parent()
+                                .unwrap()
+                                .parent()
+                                .unwrap()
+                                .file_name()
+                                .unwrap()
+                                .to_string_lossy()
+                                .starts_with("claudex-agent-session-")
+                        );
+                    }
+                    let content: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+                    assert_eq!(
+                        content,
+                        json!([{"type":"text", "text":"x".repeat(payload_chars)}])
+                    );
+                    if read_back {
+                        let mut read = assistant_tool_use("read-copy", "Read");
+                        read["content"][0]["input"] =
+                            json!({"file_path":path, "offset":1, "limit":3});
+                        return read;
+                    }
+                } else {
+                    live.assert_no_result_dirs();
+                    assert!(!read_back, "missing saved file instructions");
+                }
+                final_message("done")
+            }
+            _ => final_message("done"),
+        },
+    );
     let config = mcp_config_with_payload(dir, payload_chars);
     let work = dir.join("work");
     fs::create_dir_all(&work).unwrap();
-    let output = cli(&work, &homes.native, &homes.legacy, &api.url, &config);
+    let output = cli(&work, &homes, mode, &api.url, &config, read_back);
     assert!(
         output.status.success(),
         "cli failed: {}\n{}",
@@ -613,7 +671,7 @@ fn the_counting_api_is_asked_exactly_once_about_an_over_cap_mcp_result() {
 #[test]
 fn the_over_cap_result_is_persisted_to_legacy_s_tool_results_file() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let (_requests, homes) = drive(dir.path(), Some(json!({"input_tokens": 300_000})));
+    let (requests, homes) = drive(dir.path(), Some(json!({"input_tokens": 300_000})));
     let directory = walk_for_tool_results(&homes.legacy).expect(
         "an over-cap result must be persisted under getProjectDir(getOriginalCwd())/\
          <sessionId>/tool-results (toolResultStorage.ts:97-106) — the legacy home, not the \
@@ -664,7 +722,37 @@ fn the_over_cap_result_is_persisted_to_legacy_s_tool_results_file() {
         "the file name is exactly `<persistId>.txt`, got {name}"
     );
 
-    let written = fs::read_to_string(directory.join(name)).expect("the file is readable");
+    let path = directory.join(name);
+    assert_eq!(
+        path.canonicalize().unwrap(),
+        saved_path(&tool_result(&requests, "tu-1"))
+            .unwrap()
+            .canonicalize()
+            .unwrap()
+    );
+    let relative = directory
+        .strip_prefix(homes.legacy.join("projects"))
+        .unwrap();
+    assert_eq!(
+        relative.components().count(),
+        3,
+        "<project>/<session>/tool-results"
+    );
+    let session_id = relative
+        .parent()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        homes
+            .native
+            .join("data/sessions")
+            .join(format!("{session_id}.json"))
+            .is_file()
+    );
+    let written = fs::read_to_string(path).expect("the file is readable");
     assert!(
         written.contains(&payload_text()),
         "the persisted file must hold the WHOLE payload, got {} chars",
@@ -707,43 +795,28 @@ fn walk_for_tool_results(root: &Path) -> Option<PathBuf> {
 /// the result shape — is what proves the short-circuit ran.
 #[test]
 fn an_under_cap_mcp_result_makes_no_counting_request() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    // The stdio server always emits `x` repeated to this length.
-    let payload_chars = 16;
-    let payload = "x".repeat(payload_chars);
-    let (requests, homes) = drive_with(
-        dir.path(),
-        Some(json!({"input_tokens": 300_000})),
-        "200 OK",
-        payload_chars,
-    );
-    let counts: Vec<&Value> = requests
-        .iter()
-        .filter(|(path, _)| path.contains("count_tokens"))
-        .map(|(_, body)| body)
-        .collect();
-    assert!(
-        counts.is_empty(),
-        "an under-cap result must never reach the counting API, got {counts:?}"
-    );
-    let block = tool_result(&requests, "tu-1");
-    assert!(
-        block["content"].is_array(),
-        "under the floor the transformed blocks reach the model unchanged, got {block}"
-    );
-    assert_eq!(
-        block["content"][0]["text"],
-        json!(payload),
-        "the small result must arrive whole: {block}"
-    );
-    assert!(
-        !format!("{block}").contains("exceeds maximum allowed tokens"),
-        "the truncation ladder must not run: {block}"
-    );
-    assert!(
-        walk_for_tool_results(&homes.legacy).is_none(),
-        "an under-cap result must not create legacy's tool-results directory"
-    );
+    assert_uncapped(16, json!({"input_tokens":300_000}), "200 OK", 0);
+}
+
+fn assert_uncapped(chars: usize, answer: Value, status: &'static str, expected_counts: usize) {
+    for mode in MODES {
+        let dir = tempfile::tempdir().unwrap();
+        let (requests, homes) =
+            drive_with(dir.path(), mode, Some(answer.clone()), status, chars, false);
+        let counts = requests
+            .iter()
+            .filter(|(path, _)| path.contains("count_tokens"))
+            .count();
+        assert_eq!(counts, expected_counts, "{mode:?}");
+        assert_eq!(requests.len() - counts, 2, "{mode:?}");
+        let block = tool_result(&requests, "tu-1");
+        assert_eq!(
+            block["content"],
+            json!([{"type":"text", "text":"x".repeat(chars)}]),
+            "{mode:?}"
+        );
+        homes.assert_no_result_dirs();
+    }
 }
 
 /// `mcpValidation.ts:173-177`: a counting failure is `null`, and `null` means
@@ -752,33 +825,64 @@ fn an_under_cap_mcp_result_makes_no_counting_request() {
 /// (`tokenEstimation.ts:161-165`) shows up as exactly two attempts.
 #[test]
 fn a_failed_counting_request_leaves_the_over_cap_result_whole() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let (requests, homes) = drive_with(
-        dir.path(),
-        Some(json!({"input_tokens": 300_000})),
-        "500 Server Error",
+    assert_uncapped(
         payload_text().len(),
+        json!({"input_tokens":300_000}),
+        "500 Server Error",
+        2,
     );
-    let counts = requests
-        .iter()
-        .filter(|(path, _)| path.contains("count_tokens"))
-        .count();
-    assert_eq!(
-        counts, 2,
-        "a 500 is retried once, the counting client's own `maxRetries: 1`"
-    );
-    let block = tool_result(&requests, "tu-1");
-    let rendered = format!("{block}");
-    assert!(
-        rendered.contains(&payload_text()),
-        "a failed count must leave the payload in context, not truncate it"
-    );
-    assert!(
-        !rendered.contains("exceeds maximum allowed tokens"),
-        "the ladder must not take the truncate or persist branch on a null count: {block}"
-    );
-    assert!(
-        walk_for_tool_results(&homes.legacy).is_none(),
-        "a failed count must not persist a file"
-    );
+}
+
+#[test]
+fn a_count_response_without_a_token_count_does_not_offload() {
+    assert_uncapped(payload_text().len(), json!({}), "200 OK", 1);
+}
+
+#[test]
+fn the_announced_copy_is_readable_in_the_turn_and_only_retained_in_persistent_mode() {
+    for mode in MODES {
+        let dir = tempfile::tempdir().unwrap();
+        let (requests, homes) = drive_with(
+            dir.path(),
+            mode,
+            Some(json!({"input_tokens":300_000})),
+            "200 OK",
+            payload_text().len(),
+            true,
+        );
+        let counts: Vec<_> = requests
+            .iter()
+            .filter(|(path, _)| path.contains("count_tokens"))
+            .collect();
+        assert_eq!(counts.len(), 1, "{mode:?}");
+        assert_eq!(
+            counts[0].1["messages"][0]["content"][0]["text"],
+            payload_text()
+        );
+        assert_eq!(
+            requests.len() - counts.len(),
+            3,
+            "MCP, Read, then final answer ({mode:?})"
+        );
+        let read = tool_result(&requests, "read-copy");
+        assert_ne!(read["is_error"], true, "{mode:?}: {read}");
+        assert!(
+            read["content"]
+                .as_str()
+                .unwrap()
+                .contains("\"type\": \"text\""),
+            "{mode:?}: {read}"
+        );
+        let path = saved_path(&tool_result(&requests, "tu-1")).unwrap();
+        if mode == Retention::Persistent {
+            assert!(path.is_file());
+        } else {
+            assert!(!path.exists(), "{mode:?}: stale MCP file {path:?}");
+            assert!(
+                !path.parent().unwrap().parent().unwrap().exists(),
+                "private root survived exit"
+            );
+            homes.assert_no_result_dirs();
+        }
+    }
 }

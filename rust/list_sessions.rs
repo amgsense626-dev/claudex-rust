@@ -776,10 +776,41 @@ mod tests {
         assert_eq!(info.last_modified, 1_700_000_100_000);
         assert_eq!(info.file_path, path);
         assert_eq!(info.file_size, fs::metadata(&path).unwrap().len());
-        let expected_created = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05Z")
+        let expected_created = time::OffsetDateTime::parse(
+            "2026-01-02T03:04:05Z",
+            &time::format_description::well_known::Rfc3339,
+        )
             .unwrap()
-            .timestamp_millis() as u64;
+            .unix_timestamp_nanos()
+            .div_euclid(1_000_000) as u64;
         assert_eq!(info.created_at, Some(expected_created));
+    }
+
+    #[test]
+    fn lists_the_first_visible_prompt_and_omits_a_purely_hidden_session() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("repo");
+        fs::create_dir(&project).unwrap();
+        let mixed = json!({"type":"user", "message":{"content":[
+            {"type":"text", "text":"<ide_sel"},
+            {"type":"text", "text":"ection>private context"},
+            {"type":"text", "text":" and a private tail</ide_selection>\n公开问题 🦀"},
+            {"type":"text", "text":"another visible block"}
+        ]}}).to_string();
+        let private = session_line("<system-reminder><command-name>/private</command-name></system-reminder>");
+        let named = format!("{private}{}\n", json!({"type":"custom-title", "customTitle":"Explicit title"}));
+        let public_path = write_session(home.path(), &project, ID_1, 100, &mixed);
+        let hidden_path = write_session(home.path(), &project, ID_2, 300, &private);
+        write_session(home.path(), &project, ID_3, 200, &named);
+
+        let rows = list_sessions_in_home(home.path(), &options_for(&project));
+        assert_eq!(rows.len(), 2);
+        assert_eq!((rows[0].session_id.as_str(), rows[0].summary.as_str()), (ID_3, "Explicit title"));
+        assert_eq!(rows[0].first_prompt, None);
+        assert_eq!((rows[1].session_id.as_str(), rows[1].summary.as_str()), (ID_1, "公开问题 🦀"));
+        assert_eq!(rows[1].first_prompt.as_deref(), Some("公开问题 🦀"));
+        assert_eq!(fs::read_to_string(public_path).unwrap(), mixed);
+        assert_eq!(fs::read_to_string(hidden_path).unwrap(), private);
     }
 
     #[test]

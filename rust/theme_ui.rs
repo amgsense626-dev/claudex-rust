@@ -2,9 +2,9 @@
 //!
 //! Adapts the theme system to work with existing UI components and renderers
 
-use crate::tty::theme::Theme;
 use crate::themes::current;
-use ratatui::style::{Color, Modifier, Style};
+use crate::tty::theme::Theme;
+use ratatui::style::{Color, Style};
 
 /// Apply theme to a UI component's rendering
 pub fn apply_theme_style(theme: &Theme, token: &str) -> Style {
@@ -61,8 +61,8 @@ fn parse_ansi_color(name: &str) -> Option<Color> {
         "blueBright" => Some(Color::LightBlue),
         "magentaBright" => Some(Color::LightMagenta),
         "cyanBright" => Some(Color::LightCyan),
-        "whiteBright" => Some(Color::LightGray),
-        "blackBright" => Some(Color::LightGray),
+        "whiteBright" => Some(Color::White),
+        "blackBright" => Some(Color::DarkGray),
         _ => None,
     }
 }

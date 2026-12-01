@@ -318,16 +318,14 @@ impl HooksDialogState {
                 self.render_matchers(&mut lines, subtle, highlight, selected, normal)
             }
             Screen::Hooks => self.render_hooks(&mut lines, subtle, highlight, selected, normal),
-            Screen::HookDetail => {
-                self.render_hook_detail(
-                    &mut lines,
-                    width_usize,
-                    subtle,
-                    highlight,
-                    selected,
-                    normal,
-                )
-            }
+            Screen::HookDetail => self.render_hook_detail(
+                &mut lines,
+                width_usize,
+                subtle,
+                highlight,
+                selected,
+                normal,
+            ),
         }
 
         if !matches!(self.screen, Screen::HookDetail) {
@@ -433,10 +431,7 @@ impl HooksDialogState {
                 "  "
             };
             lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{marker}{}.  ", start + offset + 1),
-                    selected,
-                ),
+                Span::styled(format!("{marker}{}.  ", start + offset + 1), selected),
                 Span::styled(
                     format!("{label:<20}"),
                     if focused { selected } else { normal },
@@ -594,10 +589,7 @@ impl HooksDialogState {
         }
         lines.push(Line::from(vec![
             Span::styled("Type: ".to_owned(), subtle),
-            Span::styled(
-                hook.hook_type.clone(),
-                normal.add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(hook.hook_type.clone(), normal.add_modifier(Modifier::BOLD)),
         ]));
         lines.push(Line::from(vec![
             Span::styled("Source: ".to_owned(), subtle),
@@ -764,8 +756,7 @@ impl HooksDialogState {
         self.entries
             .iter()
             .filter(|entry| {
-                entry.event == event
-                    && (!event_supports_matcher(event) || entry.matcher == matcher)
+                entry.event == event && (!event_supports_matcher(event) || entry.matcher == matcher)
             })
             .collect()
     }
@@ -980,10 +971,7 @@ mod tests {
                 .any(|line| line == "To add hooks, edit settings.json directly or ask Claude."),
             "{text}"
         );
-        assert_eq!(
-            lines.last().map(String::as_str),
-            Some("Esc to go back")
-        );
+        assert_eq!(lines.last().map(String::as_str), Some("Esc to go back"));
     }
 
     #[test]
@@ -1043,7 +1031,11 @@ mod tests {
             "{hooks_text}"
         );
         assert!(
-            hooks.iter().filter(|line| *line == "  Project Settings").count() == 1,
+            hooks
+                .iter()
+                .filter(|line| *line == "  Project Settings")
+                .count()
+                == 1,
             "{hooks_text}"
         );
         assert_eq!(hooks.last().map(String::as_str), Some("Esc to go back"));
@@ -1117,7 +1109,10 @@ mod tests {
             detail_text.contains("Source: Plugin hooks (~/.doge/plugins/*/hooks/hooks.json)"),
             "{detail_text}"
         );
-        assert!(detail_text.contains("Plugin: review-plugin"), "{detail_text}");
+        assert!(
+            detail_text.contains("Plugin: review-plugin"),
+            "{detail_text}"
+        );
         assert!(detail_text.contains("Prompt:"), "{detail_text}");
         assert!(
             detail_text.contains("Review the final response"),

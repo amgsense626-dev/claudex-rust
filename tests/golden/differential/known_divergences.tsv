@@ -10,4 +10,6 @@
 #
 # Captured 2026-11-21 with bun 1.4.0 on src/bootstrap-entry.ts and
 # target/debug/claudex.exe.
-help	stdout	Usage: claudex-legacy [options] [command] [prompt]	Usage: claudex [options] [command] [prompt]	Legacy's commander page hardcodes the program name `claudex-legacy`; the Rust port advertises its own name. This is the disclosed shape already pinned by tests/cli_acceptance_r120.rs ("help/--help is legacy's static 8-command page" expects `Usage: claudex ...`). Every other byte of the 67-line page matches.
+help	stdout	Usage: claudex-legacy [options] [command] [prompt]	Usage: claudex [options] [command] [prompt]	The Rust binary advertises its own executable name.
+help	stdout	  --effort <level>                                  Effort level for the current session (low, medium, high, max)	  --effort <level>                                  Effort for this session: low, medium, high, max, none, auto. Use none to request thinking off; auto leaves the level to the provider.	The Rust parser also accepts none and auto.
+help	stdout	  --model <model>                                   Model for the current session. Provide an alias for the latest model (e.g. 'sonnet' or 'opus') or a model's full name (e.g. 'claude-sonnet-4-6').	  --model <model>                                   Model or deployment ID accepted by your endpoint (e.g. Lab/Chat.v2).	The Rust CLI also accepts private deployment IDs on the configured endpoint.

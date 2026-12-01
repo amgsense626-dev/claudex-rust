@@ -41,7 +41,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -155,6 +155,7 @@ pub struct RunningTask {
     pub output_file: Option<PathBuf>,
     /// The child this process owns. Only an owned task can be stopped.
     child: Option<Child>,
+    agent_cancellation: Option<Arc<AtomicBool>>,
     /// The stdout/stderr pumps copying the child's pipes into `output_file`.
     /// Joined (bounded) by [`refresh_task`] once the child exits: the exit code
     /// is observable strictly BEFORE the last bytes reach the file, so a task
@@ -174,6 +175,8 @@ pub struct RunningTask {
     /// `TaskState.evictAfter` on a retained local agent: the grace deadline
     /// (`framework.ts:124-133`) before eviction, in epoch milliseconds.
     pub evict_after: Option<u64>,
+    resume_generation: u64,
+    resume_pending: bool,
 }
 
 impl std::fmt::Debug for RunningTask {
@@ -188,7 +191,10 @@ impl std::fmt::Debug for RunningTask {
             .field("exit_code", &self.exit_code)
             .field("error", &self.error)
             .field("output_file", &self.output_file)
-            .field("owned", &self.child.is_some())
+            .field(
+                "owned",
+                &(self.child.is_some() || self.agent_cancellation.is_some()),
+            )
             .finish()
     }
 }
@@ -209,12 +215,15 @@ impl Clone for RunningTask {
             result: self.result.clone(),
             output_file: self.output_file.clone(),
             child: None,
+            agent_cancellation: None,
             pumps: Vec::new(),
             started: self.started,
             ended: self.ended,
             output_offset: self.output_offset,
             notified: self.notified,
             evict_after: self.evict_after,
+            resume_generation: self.resume_generation,
+            resume_pending: false,
         }
     }
 }
@@ -233,12 +242,15 @@ impl RunningTask {
             result: None,
             output_file: None,
             child: None,
+            agent_cancellation: None,
             pumps: Vec::new(),
             started: Instant::now(),
             ended: None,
             output_offset: 0,
             notified: false,
             evict_after: None,
+            resume_generation: 0,
+            resume_pending: false,
         }
     }
 
@@ -262,6 +274,7 @@ impl RunningTask {
 pub struct TaskOutputDelta {
     pub task_id: String,
     pub new_offset: u64,
+    resume_generation: u64,
 }
 
 /// `generateTaskAttachments`'s three return values (`framework.ts:158-208`).
@@ -333,13 +346,171 @@ pub fn now_millis() -> u64 {
 #[derive(Clone)]
 pub struct BackgroundTasks {
     inner: Arc<Mutex<Vec<RunningTask>>>,
-    agent_cancellations:
-        Arc<Mutex<std::collections::HashMap<String, Arc<std::sync::atomic::AtomicBool>>>>,
+    next_resume_reservation: Arc<AtomicU64>,
+    ephemeral: Option<Arc<EphemeralWorkers>>,
     tasks_dir: PathBuf,
     /// `MAX_TASK_OUTPUT_BYTES` in production; tests inject a small cap.
     output_limit: u64,
     /// `SIZE_WATCHDOG_INTERVAL_MS` in production; tests shorten it.
     watchdog_interval: Duration,
+}
+
+#[derive(Default)]
+struct EphemeralWorkers {
+    closing: AtomicBool,
+    released: Condvar,
+}
+
+/// Held by the parent run, never by its detached workers. The last worker may
+/// still be writing when the parent returns; dropping a TempDir on that worker
+/// instead would leave the files behind when the process exits.
+pub(crate) struct EphemeralAgentSession {
+    root: Option<tempfile::TempDir>,
+    tasks: BackgroundTasks,
+}
+
+impl EphemeralAgentSession {
+    pub(crate) fn path(&self) -> &Path {
+        self.root.as_ref().expect("live agent session").path()
+    }
+}
+
+impl Drop for EphemeralAgentSession {
+    fn drop(&mut self) {
+        let workers = self.tasks.ephemeral.as_ref().expect("private registry");
+        let tasks = self.tasks.inner.lock().unwrap_or_else(|e| e.into_inner());
+        workers.closing.store(true, Ordering::Release);
+        for task in tasks.iter() {
+            if let Some(flag) = &task.agent_cancellation {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        let tasks = workers.released.wait_while(tasks, |tasks| {
+            tasks.iter().any(|task| task.agent_cancellation.is_some())
+        }).unwrap_or_else(|e| e.into_inner());
+        drop(tasks);
+        if let Some(root) = self.root.take() && let Err(error) = root.close() {
+            eprintln!("claudex: could not remove private Agent files: {error}");
+        }
+    }
+}
+
+/// Rolls back a relaunch unless the worker starts successfully.
+#[must_use]
+pub struct AgentResumeReservation {
+    tasks: BackgroundTasks,
+    task_id: String,
+    generation: u64,
+    previous: Option<RunningTask>,
+    active: bool,
+}
+
+impl AgentResumeReservation {
+    fn owns(&self, task: &RunningTask) -> bool {
+        task.id == self.task_id && task.resume_pending && task.resume_generation == self.generation
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        let mut tasks = self.tasks.lock()?;
+        if let Some(task) = tasks.iter_mut().find(|task| self.owns(task)) {
+            task.resume_pending = false;
+            self.active = false;
+            Ok(())
+        } else {
+            bail!("Agent resume reservation was lost: {}", self.task_id)
+        }
+    }
+}
+
+impl Drop for AgentResumeReservation {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut tasks) = self.tasks.lock()
+            && let Some(index) = tasks.iter().position(|task| self.owns(task))
+        {
+            if tasks[index].agent_cancellation.is_some() {
+                tasks[index].resume_pending = false;
+            } else if let Some(previous) = self.previous.take() {
+                tasks[index] = previous;
+            } else {
+                tasks.remove(index);
+            }
+        }
+    }
+}
+
+/// Owns an agent registration until its worker finishes cleanup.
+pub struct AgentTaskLease {
+    tasks: BackgroundTasks,
+    task_id: String,
+    flag: Arc<AtomicBool>,
+    finished: bool,
+}
+
+impl AgentTaskLease {
+    pub(crate) fn session_closing(&self) -> bool {
+        self.tasks.ephemeral.as_ref().is_some_and(|workers| workers.closing.load(Ordering::Acquire))
+    }
+
+    fn owns(&self, task: &RunningTask) -> bool {
+        task.id == self.task_id
+            && task
+                .agent_cancellation
+                .as_ref()
+                .is_some_and(|flag| Arc::ptr_eq(flag, &self.flag))
+    }
+
+    /// Returns the status to notify once. TaskStop may already have settled
+    /// the task; its record stays immutable while the worker finishes cleanup.
+    pub fn finish(
+        &mut self,
+        status: &'static str,
+        result: Option<String>,
+        error: Option<String>,
+    ) -> Result<Option<&'static str>> {
+        if self.finished {
+            return Ok(None);
+        }
+        if !is_terminal(status) {
+            bail!("Not a terminal agent status: {status}");
+        }
+        let mut tasks = self.tasks.lock()?;
+        let Some(task) = tasks.iter_mut().find(|task| self.owns(task)) else {
+            return Ok(None);
+        };
+        self.finished = true;
+        if task.status == "killed" {
+            return Ok(Some("killed"));
+        }
+        if is_terminal(&task.status) {
+            return Ok(None);
+        }
+        task.status = status.to_owned();
+        task.result = result;
+        task.error = error;
+        task.ended = Some(Instant::now());
+        Ok(Some(status))
+    }
+}
+
+impl Drop for AgentTaskLease {
+    fn drop(&mut self) {
+        let mut tasks = self.tasks.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(task) = tasks.iter_mut().find(|task| self.owns(task)) {
+            if !is_terminal(&task.status) {
+                task.status = "failed".to_owned();
+                task.error = Some("background agent worker exited without settling its task".to_owned());
+                task.result = None;
+                task.ended = Some(Instant::now());
+            }
+            task.agent_cancellation = None;
+            if let Some(workers) = &self.tasks.ephemeral {
+                workers.released.notify_all();
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for BackgroundTasks {
@@ -360,11 +531,55 @@ impl BackgroundTasks {
             .with_context(|| format!("could not create {}", tasks_dir.display()))?;
         Ok(Self {
             inner: Arc::new(Mutex::new(Vec::new())),
-            agent_cancellations: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            next_resume_reservation: Arc::new(AtomicU64::new(1)),
+            ephemeral: None,
             tasks_dir,
             output_limit: MAX_TASK_OUTPUT_BYTES,
             watchdog_interval: SIZE_WATCHDOG_INTERVAL,
         })
+    }
+
+    pub(crate) fn new_ephemeral(task_list: &str) -> Result<(Self, EphemeralAgentSession)> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("claudex-agent-session-").rand_bytes(20);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let root = builder.tempdir().context("could not create private Agent directory")?;
+        #[cfg(windows)]
+        {
+            // Apply the DACL to the empty directory before writing any conversation.
+            // Owner Rights and SYSTEM are SIDs, not localized account names.
+            use std::ffi::OsString;
+            use std::os::windows::ffi::OsStringExt;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+            }
+            let mut buf = [0u16; 32768];
+            let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+            if len == 0 || len >= buf.len() {
+                bail!("could not locate Windows system directory");
+            }
+            let system = PathBuf::from(OsString::from_wide(&buf[..len]));
+            let output = Command::new(system.join("icacls.exe"))
+                .arg(root.path())
+                .args([
+                    "/inheritance:r", "/grant:r", "*S-1-3-4:(OI)(CI)F",
+                    "/grant:r", "*S-1-5-18:(OI)(CI)F",
+                ])
+                .output()
+                .context("could not restrict private Agent directory")?;
+            if !output.status.success() {
+                bail!("could not restrict private Agent directory ({})", output.status);
+            }
+        }
+        let mut tasks = Self::new(root.path().join("tasks").join(sanitize_path_component(task_list)))?;
+        tasks.ephemeral = Some(Arc::new(EphemeralWorkers::default()));
+        let session = EphemeralAgentSession { root: Some(root), tasks: tasks.clone() };
+        Ok((tasks, session))
     }
 
     /// Test seam for the size watchdog: a tiny cap and a short poll interval
@@ -478,15 +693,44 @@ impl BackgroundTasks {
     /// wait until its timeout.
     pub fn remove(&self, task_id: &str) -> Result<bool> {
         let mut tasks = self.lock()?;
-        let before = tasks.len();
-        tasks.retain(|task| task.id != task_id);
-        let removed = tasks.len() != before;
-        if removed {
-            if let Ok(mut flags) = self.agent_cancellations.lock() {
-                flags.remove(task_id);
-            }
+        let Some(index) = tasks.iter().position(|task| task.id == task_id) else {
+            return Ok(false);
+        };
+        if tasks[index].agent_cancellation.is_some() {
+            bail!("background task still has an active worker: {task_id}");
         }
-        Ok(removed)
+        if tasks[index].resume_pending {
+            bail!("background task is resuming: {task_id}");
+        }
+        tasks.remove(index);
+        Ok(true)
+    }
+
+    pub fn reserve_agent_resume(&self, mut task: RunningTask) -> Result<AgentResumeReservation> {
+        let mut tasks = self.lock()?;
+        let id = task.id.clone();
+        let generation = self.next_resume_reservation.fetch_add(1, Ordering::Relaxed);
+        task.resume_generation = generation;
+        task.resume_pending = true;
+        let previous = if let Some(index) = tasks.iter().position(|existing| existing.id == id) {
+            if tasks[index].task_type != "local_agent" || !is_terminal(&tasks[index].status) {
+                bail!("background task already exists: {id}");
+            }
+            if tasks[index].agent_cancellation.is_some() || tasks[index].resume_pending {
+                bail!("the previous run is still finalizing; try again shortly");
+            }
+            Some(std::mem::replace(&mut tasks[index], task))
+        } else {
+            tasks.push(task);
+            None
+        };
+        Ok(AgentResumeReservation {
+            tasks: self.clone(),
+            task_id: id,
+            generation,
+            previous,
+            active: true,
+        })
     }
 
     /// Spawn `command` in the same host shell `Bash` uses, appending its
@@ -698,21 +942,32 @@ impl BackgroundTasks {
     pub fn register_agent_cancellation(
         &self,
         id: &str,
-        flag: Arc<std::sync::atomic::AtomicBool>,
-    ) -> Result<()> {
-        if self.get(id).is_none() {
-            bail!("No task found with ID: {id}");
+        flag: Arc<AtomicBool>,
+    ) -> Result<AgentTaskLease> {
+        let mut tasks = self.lock()?;
+        if self.ephemeral.as_ref().is_some_and(|workers| workers.closing.load(Ordering::Acquire)) {
+            bail!("the private Agent session is closing");
         }
-        self.agent_cancellations
-            .lock()
-            .map_err(|_| anyhow::anyhow!("agent cancellation registry is poisoned"))?
-            .insert(id.to_owned(), flag);
-        Ok(())
-    }
-    pub fn unregister_agent_cancellation(&self, id: &str) {
-        if let Ok(mut flags) = self.agent_cancellations.lock() {
-            flags.remove(id);
+        let task = tasks
+            .iter_mut()
+            .find(|task| task.id == id)
+            .with_context(|| format!("No task found with ID: {id}"))?;
+        if task.agent_cancellation.is_some() {
+            bail!("Agent task already has an active worker: {id}");
         }
+        if task.task_type != "local_agent" || task.status != "running" {
+            bail!(
+                "Cannot register an agent worker for {} task {id} (status: {})",
+                task.task_type, task.status
+            );
+        }
+        task.agent_cancellation = Some(flag.clone());
+        Ok(AgentTaskLease {
+            tasks: self.clone(),
+            task_id: id.to_owned(),
+            flag,
+            finished: false,
+        })
     }
 
     /// `stopTask`: kill a running task and mark it `killed`. Error texts match
@@ -728,19 +983,13 @@ impl BackgroundTasks {
         if task.status != "running" {
             bail!("Task {task_id} is not running (status: {})", task.status);
         }
-        if task.task_type == "local_agent" {
-            let flag = self
-                .agent_cancellations
-                .lock()
-                .map_err(|_| anyhow::anyhow!("agent cancellation registry is poisoned"))?
-                .get(task_id)
-                .cloned();
-            if let Some(flag) = flag {
-                flag.store(true, std::sync::atomic::Ordering::Release);
-                task.status = "killed".to_owned();
-                task.ended = Some(Instant::now());
-                return Ok(task.clone());
-            }
+        if task.task_type == "local_agent"
+            && let Some(flag) = &task.agent_cancellation
+        {
+            flag.store(true, Ordering::Release);
+            task.status = "killed".to_owned();
+            task.ended = Some(Instant::now());
+            return Ok(task.clone());
         }
         let Some(child) = task.child.as_mut() else {
             bail!(
@@ -765,32 +1014,12 @@ impl BackgroundTasks {
             .iter_mut()
             .find(|task| task.id == task_id)
             .with_context(|| format!("No task found with ID: {task_id}"))?;
-        task.status = status.to_owned();
-        task.error = error;
-        task.ended = Some(Instant::now());
-        Ok(())
-    }
-
-    /// Update an attached agent task's reported fields (prompt/result/status).
-    pub fn update_agent_result(
-        &self,
-        task_id: &str,
-        status: &str,
-        result: Option<String>,
-        error: Option<String>,
-    ) -> Result<()> {
-        let mut tasks = self.lock()?;
-        let task = tasks
-            .iter_mut()
-            .find(|task| task.id == task_id)
-            .with_context(|| format!("No task found with ID: {task_id}"))?;
-        // A cancellation that won before completion is terminal; a late
-        // provider response must not resurrect the task as completed.
-        if task.status == "killed" && status != "killed" {
-            return Ok(());
+        if task.task_type == "local_agent"
+            && (task.agent_cancellation.is_some() || is_terminal(&task.status))
+        {
+            bail!("Cannot replace the status of owned or settled agent task {task_id}");
         }
         task.status = status.to_owned();
-        task.result = result;
         task.error = error;
         task.ended = Some(Instant::now());
         Ok(())
@@ -847,7 +1076,7 @@ impl BackgroundTasks {
     /// stored offset, and report the new offset only when there were bytes.
     fn output_delta_for(&self, task: &mut RunningTask) -> Option<TaskOutputDelta> {
         refresh_task(task);
-        if task.status != "running" {
+        if task.status != "running" || task.resume_pending {
             return None;
         }
         let path = task
@@ -865,6 +1094,7 @@ impl BackgroundTasks {
         (!content.is_empty()).then(|| TaskOutputDelta {
             task_id: task.id.clone(),
             new_offset,
+            resume_generation: task.resume_generation,
         })
     }
 
@@ -943,6 +1173,9 @@ impl BackgroundTasks {
         };
         let mut result = TaskAttachments::default();
         for task in tasks.iter_mut() {
+            if task.resume_pending {
+                continue;
+            }
             refresh_task(task);
             if task.notified {
                 match task.status.as_str() {
@@ -980,8 +1213,11 @@ impl BackgroundTasks {
                 continue;
             };
             refresh_task(task);
-            if task.status == "running" {
-                task.output_offset = delta.new_offset;
+            if task.status == "running"
+                && !task.resume_pending
+                && task.resume_generation == delta.resume_generation
+            {
+                task.output_offset = task.output_offset.max(delta.new_offset);
             }
         }
         let mut index = 0;
@@ -1000,7 +1236,11 @@ impl BackgroundTasks {
                         Some(deadline) => deadline <= now,
                         None => true,
                     };
-                    is_terminal(&task.status) && task.notified && deadline_passed
+                    is_terminal(&task.status)
+                        && task.notified
+                        && deadline_passed
+                        && task.agent_cancellation.is_none()
+                        && !task.resume_pending
                 }
             };
             if evict {
@@ -1027,7 +1267,12 @@ impl BackgroundTasks {
             Some(deadline) => deadline <= now_millis(),
             None => true,
         };
-        if !is_terminal(&task.status) || !task.notified || !deadline_passed {
+        if !is_terminal(&task.status)
+            || !task.notified
+            || !deadline_passed
+            || task.agent_cancellation.is_some()
+            || task.resume_pending
+        {
             return false;
         }
         tasks.remove(index);
@@ -1741,16 +1986,113 @@ mod tests {
             ))
             .unwrap();
         let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        tasks
+        let mut lease = tasks
             .register_agent_cancellation("agent-stop", cancel.clone())
             .unwrap();
         assert_eq!(tasks.stop("agent-stop").unwrap().status, "killed");
         assert!(cancel.load(std::sync::atomic::Ordering::Acquire));
-        tasks
-            .update_agent_result("agent-stop", "completed", Some("late".into()), None)
-            .unwrap();
+        assert_eq!(
+            lease
+                .finish("completed", Some("late".into()), None)
+                .unwrap(),
+            Some("killed")
+        );
         assert_eq!(tasks.get("agent-stop").unwrap().status, "killed");
-        tasks.unregister_agent_cancellation("agent-stop");
+    }
+
+    #[test]
+    fn a_late_worker_result_cannot_replace_an_agents_first_terminal_record() {
+        let (_dir, tasks) = registry();
+        let id = "agent-already-failed";
+        tasks.attach(RunningTask::new(id.into(), "local_agent", "report", "prompt")).unwrap();
+        let mut lease = tasks
+            .register_agent_cancellation(id, Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        assert_eq!(
+            lease.finish("failed", None, Some("provider failed".into())).unwrap(),
+            Some("failed")
+        );
+        let failed = tasks.get(id).unwrap();
+        assert_eq!(lease.finish("completed", Some("late".into()), None).unwrap(), None);
+        assert!(tasks.set_status(id, "completed", None).is_err());
+        drop(lease);
+        assert!(tasks.set_status(id, "completed", None).is_err());
+        let task = tasks.get(id).unwrap();
+        assert_eq!(task.status, "failed");
+        assert_eq!(task.ended, failed.ended);
+        assert_eq!(task.error.as_deref(), Some("provider failed"));
+        assert!(task.result.is_none());
+        assert!(tasks.register_agent_cancellation(id, Arc::new(AtomicBool::new(false))).is_err());
+        assert!(tasks.remove(id).unwrap());
+    }
+
+    #[test]
+    fn an_agent_worker_exiting_without_finish_does_not_leave_a_running_record() {
+        let (_dir, tasks) = registry();
+        let id = "agent-early-exit";
+        tasks.attach(RunningTask::new(id.into(), "local_agent", "worker", "start")).unwrap();
+        let lease = tasks
+            .register_agent_cancellation(id, Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        thread::spawn(move || drop(lease)).join().unwrap();
+
+        let task = tasks.wait(id, Duration::ZERO, &|| false).unwrap().unwrap();
+        assert_eq!(task.status, "failed");
+        assert!(task.error.unwrap().contains("without settling"));
+        assert!(task.result.is_none());
+        assert!(task.ended.is_some());
+        assert!(tasks.remove(id).unwrap());
+    }
+
+    #[test]
+    fn resume_and_eviction_wait_until_the_previous_agent_finishes_cleanup() {
+        let (_dir, tasks) = registry();
+        let task_id = "agent-resume";
+        let replacement =
+            || RunningTask::new(task_id.into(), "local_agent", "replacement", "continue");
+        tasks
+            .attach(RunningTask::new(
+                task_id.into(),
+                "local_agent",
+                "original",
+                "start",
+            ))
+            .unwrap();
+        let previous_cancel = Arc::new(AtomicBool::new(false));
+        let mut previous = tasks
+            .register_agent_cancellation(task_id, previous_cancel.clone())
+            .unwrap();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let previous_worker = thread::spawn(move || {
+            finish_rx.recv().unwrap();
+            previous
+                .finish("completed", Some("late".into()), None)
+                .unwrap()
+        });
+
+        assert_eq!(tasks.stop(task_id).unwrap().status, "killed");
+        assert!(previous_cancel.load(Ordering::Acquire));
+        tasks.mark_notified(task_id).unwrap();
+        assert!(!tasks.evict_terminal_task(task_id));
+        tasks.poll_tasks();
+        assert!(tasks.reserve_agent_resume(replacement()).is_err());
+        assert_eq!(tasks.get(task_id).unwrap().description, "original");
+
+        finish_tx.send(()).unwrap();
+        assert_eq!(previous_worker.join().unwrap(), Some("killed"));
+        let reservation = tasks.reserve_agent_resume(replacement()).unwrap();
+        let replacement_cancel = Arc::new(AtomicBool::new(false));
+        let _replacement = tasks
+            .register_agent_cancellation(task_id, replacement_cancel.clone())
+            .unwrap();
+        let current = tasks.get(task_id).unwrap();
+        assert_eq!(current.status, "running");
+        assert!(current.result.is_none());
+        assert!(!replacement_cancel.load(Ordering::Acquire));
+        assert_eq!(tasks.stop(task_id).unwrap().status, "killed");
+        assert!(replacement_cancel.load(Ordering::Acquire));
+        reservation.commit().unwrap();
+        assert_eq!(tasks.get(task_id).unwrap().status, "killed");
     }
 
     #[test]
@@ -1843,8 +2185,11 @@ mod tests {
             tasks.stop("agent1234").unwrap_err().to_string(),
             "Unsupported task type: local_agent (this process does not own the task)"
         );
-        tasks
-            .update_agent_result("agent1234", "completed", Some("the answer".into()), None)
+        let mut lease = tasks
+            .register_agent_cancellation("agent1234", Arc::new(AtomicBool::new(false)))
+            .unwrap();
+        lease
+            .finish("completed", Some("the answer".into()), None)
             .unwrap();
         let done = tasks.get("agent1234").unwrap();
         assert_eq!(done.status, "completed");
@@ -2541,7 +2886,8 @@ mod tests {
             deltas,
             vec![TaskOutputDelta {
                 task_id: "b-settle".into(),
-                new_offset: 8
+                new_offset: 8,
+                resume_generation: 0,
             }]
         );
         // Settle the task before the apply half runs, as a completion callback
@@ -2549,6 +2895,37 @@ mod tests {
         tasks.set_status("b-settle", "completed", None).unwrap();
         tasks.apply_output_offsets(&deltas);
         assert_eq!(tasks.get("b-settle").unwrap().output_offset, 0);
+    }
+
+    #[test]
+    fn stale_output_offsets_cannot_advance_a_reserved_or_resumed_agent() {
+        let (dir, tasks) = registry();
+        let task_id = "agent-resume-offset";
+        let output = dir.path().join("resume.output");
+        fs::write(&output, b"prior output\n").unwrap();
+        let mut prior = RunningTask::new(task_id.into(), "local_agent", "old", "old");
+        prior.output_file = Some(output.clone());
+        tasks.attach(prior).unwrap();
+        let prior_offsets = tasks.collect_output_offsets();
+        assert_eq!(prior_offsets.len(), 1);
+        tasks.set_status(task_id, "completed", None).unwrap();
+
+        let mut resumed = RunningTask::new(task_id.into(), "local_agent", "new", "continue");
+        resumed.output_file = Some(output);
+        let reservation = tasks.reserve_agent_resume(resumed).unwrap();
+        assert!(tasks.remove(task_id).is_err());
+        assert!(tasks.collect_output_offsets().is_empty());
+        tasks.apply_output_offsets(&prior_offsets);
+        assert_eq!(tasks.get(task_id).unwrap().output_offset, 0);
+
+        reservation.commit().unwrap();
+        tasks.apply_output_offsets(&prior_offsets);
+        assert_eq!(tasks.get(task_id).unwrap().output_offset, 0);
+
+        let resumed_offsets = tasks.collect_output_offsets();
+        assert_eq!(resumed_offsets.len(), 1);
+        tasks.apply_output_offsets(&resumed_offsets);
+        assert_eq!(tasks.get(task_id).unwrap().output_offset, 13);
     }
 
     fn attach_status(tasks: &BackgroundTasks, id: &str, status: &str) -> RunningTask {
@@ -2592,7 +2969,8 @@ mod tests {
             result.updated_offsets,
             vec![TaskOutputDelta {
                 task_id: "b-running".into(),
-                new_offset: 5
+                new_offset: 5,
+                resume_generation: 0,
             }]
         );
 

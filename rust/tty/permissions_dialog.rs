@@ -436,7 +436,11 @@ impl PermissionsDialogState {
     /// hide the row and stop using the directory for validation, but leave the
     /// user/project/local settings untouched.
     pub fn remove_workspace_directory(&mut self, path: &Path) {
-        if !self.session_removed_dirs.iter().any(|existing| existing == path) {
+        if !self
+            .session_removed_dirs
+            .iter()
+            .any(|existing| existing == path)
+        {
             self.session_removed_dirs.push(path.to_path_buf());
         }
         self.directory_removal = None;
@@ -449,9 +453,9 @@ impl PermissionsDialogState {
     fn apply_rule_source(&mut self, key: OverlayKey) -> PermissionsDialogOutcome {
         match key {
             OverlayKey::Up | OverlayKey::Char('k') => {
-                self.rule_source_focus =
-                    (self.rule_source_focus + RULE_SAVE_DESTINATIONS.len() - 1)
-                        % RULE_SAVE_DESTINATIONS.len();
+                self.rule_source_focus = (self.rule_source_focus + RULE_SAVE_DESTINATIONS.len()
+                    - 1)
+                    % RULE_SAVE_DESTINATIONS.len();
                 PermissionsDialogOutcome::Redraw
             }
             OverlayKey::Down | OverlayKey::Char('j') => {
@@ -971,9 +975,10 @@ impl PermissionsDialogState {
         let width_usize = usize::from(width.max(1));
         let mut lines: Vec<Line<'static>> = Vec::new();
 
-        lines.push(self.header_line(highlight, selected_style));
+        lines.push(self.header_line(width_usize, highlight, selected_style));
         lines.push(Line::default());
 
+        let mut input_row = (self.focus == PermissionsFocus::Header).then_some(0);
         let rows = self.visible_rows();
         match self.tab {
             PermissionsTab::RecentlyDenied => {
@@ -1003,6 +1008,9 @@ impl PermissionsDialogState {
                     );
                 }
                 let box_width = self.search_box_width(&rows, width_usize);
+                if self.focus == PermissionsFocus::Search {
+                    input_row = Some(lines.len() + usize::from(box_width >= 5));
+                }
                 lines.extend(search_box_lines(
                     box_width,
                     &self.query,
@@ -1011,6 +1019,7 @@ impl PermissionsDialogState {
                     selected_style,
                 ));
                 if let Some(input) = &self.rule_input {
+                    input_row = Some(lines.len());
                     lines.push(Line::from(vec![
                         Span::raw("  "),
                         Span::styled(
@@ -1034,7 +1043,7 @@ impl PermissionsDialogState {
             format!(" {}", self.footer()),
             subtle.add_modifier(Modifier::ITALIC),
         )));
-        picker_frame(lines, width)
+        ui::dialog_frame_with_focus(lines, width, input_row)
     }
 
     fn render_rule_source(
@@ -1187,7 +1196,7 @@ impl PermissionsDialogState {
             format!(" {ADD_DIRECTORY_FOOTER}"),
             subtle.add_modifier(Modifier::ITALIC),
         )));
-        picker_frame(lines, width)
+        ui::dialog_frame_with_focus(lines, width, Some(3))
     }
 
     fn render_directory_removal(
@@ -1225,7 +1234,7 @@ impl PermissionsDialogState {
         picker_frame(lines, width)
     }
 
-    fn header_line(&self, highlight: Style, selected: Style) -> Line<'static> {
+    fn header_line(&self, width: usize, highlight: Style, selected: Style) -> Line<'static> {
         let mut spans = vec![Span::styled(TITLE.to_owned(), highlight)];
         for tab in PermissionsTab::ALL {
             spans.push(Span::raw(" "));
@@ -1236,7 +1245,27 @@ impl PermissionsDialogState {
             };
             spans.push(Span::styled(format!(" {} ", tab.label()), style));
         }
-        Line::from(spans)
+        let full = Line::from(spans);
+        if full.width() <= width {
+            return full;
+        }
+        let label = self.tab.label();
+        let active = selected.add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        let compact = Line::from(vec![
+            Span::styled(TITLE.to_owned(), highlight),
+            Span::styled(format!(" {label}"), active),
+            Span::raw("  ←/→"),
+        ]);
+        if compact.width() <= width {
+            compact
+        } else if TITLE.len() + 1 + label.len() <= width {
+            Line::from(vec![
+                Span::styled(TITLE.to_owned(), highlight),
+                Span::styled(format!(" {label}"), active),
+            ])
+        } else {
+            Line::from(Span::styled(super::truncate_to_width(label, width), active))
+        }
     }
 
     fn footer(&self) -> &'static str {
@@ -1393,7 +1422,17 @@ fn search_box_lines(
     subtle: Style,
     selected: Style,
 ) -> Vec<Line<'static>> {
-    let width = width.max(4);
+    if width < 5 {
+        let text = if query.is_empty() {
+            SEARCH_PLACEHOLDER
+        } else {
+            query
+        };
+        return vec![Line::from(Span::styled(
+            truncate_to_width(text, width),
+            if focused { selected } else { subtle },
+        ))];
+    }
     let text_area = width.saturating_sub(4);
     let text = if query.is_empty() {
         SEARCH_PLACEHOLDER.to_owned()
@@ -1507,6 +1546,20 @@ mod tests {
             text.contains(HEADER_FOOTER),
             "header owns the footer at mount"
         );
+    }
+
+    #[test]
+    fn narrow_headers_keep_the_active_tab_on_the_focused_row() {
+        let mut state = state(Vec::new());
+        for tab in PermissionsTab::ALL {
+            state.select_tab(tab);
+            for width in [20, 30, 48] {
+                let frame = state.render(width, &Theme::default());
+                let lines = ui::plain_rows(&frame.buffer);
+                assert_eq!(frame.focus(), Some(0));
+                assert!(lines[0].contains(tab.label()), "{width}: {lines:?}");
+            }
+        }
     }
 
     #[test]
@@ -1636,7 +1689,10 @@ mod tests {
         for character in "Bash(echo hi)".chars() {
             state.apply(OverlayKey::Char(character));
         }
-        assert_eq!(state.apply(OverlayKey::Submit), PermissionsDialogOutcome::Redraw);
+        assert_eq!(
+            state.apply(OverlayKey::Submit),
+            PermissionsDialogOutcome::Redraw
+        );
         let text = joined(&state, 80);
         assert!(text.contains(RULE_SAVE_PROMPT), "{text}");
         assert!(text.contains("Project settings (local)"), "{text}");
@@ -1660,8 +1716,14 @@ mod tests {
         for character in "Bash(make test)".chars() {
             state.apply(OverlayKey::Char(character));
         }
-        assert_eq!(state.apply(OverlayKey::Submit), PermissionsDialogOutcome::Redraw);
-        assert_eq!(state.apply(OverlayKey::Down), PermissionsDialogOutcome::Redraw);
+        assert_eq!(
+            state.apply(OverlayKey::Submit),
+            PermissionsDialogOutcome::Redraw
+        );
+        assert_eq!(
+            state.apply(OverlayKey::Down),
+            PermissionsDialogOutcome::Redraw
+        );
         assert_eq!(
             state.apply(OverlayKey::Submit),
             PermissionsDialogOutcome::SaveRule {

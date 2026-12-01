@@ -14,12 +14,11 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as IoWrite};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Utc, SecondsFormat};
+use time::OffsetDateTime;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 /// Maximum log entries in memory before rotation.
 pub const MAX_MEMORY_LOG_ENTRIES: usize = 10_000;
@@ -225,7 +224,12 @@ impl LoggingSystem {
         fs::create_dir_all(log_dir)?;
 
         // Generate log file name with timestamp
-        let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
+        let now = OffsetDateTime::now_utc();
+        let timestamp = format!(
+            "{:04}{:02}{:02}_{:02}{:02}{:02}",
+            now.year(), now.month() as u8, now.day(),
+            now.hour(), now.minute(), now.second()
+        );
         let log_file_path = log_dir.join(format!("claudex_{}.jsonl", timestamp));
 
         // Open log file in append mode
@@ -272,7 +276,7 @@ impl LoggingSystem {
         state.next_seq += 1;
         let entry = LogEntry {
             seq: state.next_seq,
-            timestamp: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            timestamp: crate::attachments::now_iso8601(),
             level,
             message,
             module,
@@ -287,26 +291,22 @@ impl LoggingSystem {
         state.entries.push_back(entry.clone());
 
         // Write to file if configured
-        if let Some(ref mut file) = state.log_file {
-            if let Ok(jsonl) = entry.to_jsonl() {
-                let _ = file.write_all(jsonl.as_bytes());
-                state.current_file_size += jsonl.len() as u64;
+        if let Some(file) = state.log_file.as_mut()
+            && let Ok(jsonl) = entry.to_jsonl()
+        {
+            let _ = file.write_all(jsonl.as_bytes());
+            state.current_file_size += jsonl.len() as u64;
 
-                // Check if rotation is needed
-                if state.current_file_size >= MAX_LOG_FILE_SIZE {
-                    drop(file);
-                    if let Some(ref log_path) = state.log_file_path {
-                        let _ = Self::rotate_log_file_internal(log_path);
-                        // Reopen file
-                        if let Ok(new_file) = OpenOptions::new()
-                            .create(true)
-                            .append(true)
-                            .open(log_path)
-                        {
-                            state.log_file = Some(new_file);
-                            state.current_file_size = 0;
-                        }
-                    }
+            // Check if rotation is needed
+            if state.current_file_size >= MAX_LOG_FILE_SIZE
+                && let Some(log_path) = state.log_file_path.clone()
+            {
+                state.log_file = None;
+                let _ = Self::rotate_log_file_internal(&log_path);
+                // Reopen file
+                if let Ok(new_file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                    state.log_file = Some(new_file);
+                    state.current_file_size = 0;
                 }
             }
         }
@@ -424,15 +424,15 @@ impl LoggingSystem {
     pub fn rotate_log_file(&self) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
 
-        if let Some(ref log_path) = state.log_file_path {
+        if let Some(log_path) = state.log_file_path.clone() {
             state.log_file = None;
-            Self::rotate_log_file_internal(log_path)?;
+            Self::rotate_log_file_internal(&log_path)?;
 
             // Reopen file
             let new_file = OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(log_path)?;
+                .open(&log_path)?;
 
             state.log_file = Some(new_file);
             state.current_file_size = 0;
@@ -443,14 +443,22 @@ impl LoggingSystem {
 
     /// Internal log rotation implementation.
     fn rotate_log_file_internal(log_path: &Path) -> io::Result<()> {
-        let log_dir = log_path.parent().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidInput, "Invalid log path")
-        })?;
+        let log_dir = log_path
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid log path"))?;
 
-        let file_stem = log_path.file_stem().and_then(|s| s.to_str()).unwrap_or("claudex");
+        let file_stem = log_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("claudex");
 
         // Archive current log file
-        let timestamp = Utc::now().format("%Y%m%d_%H%M%S");
+        let now = OffsetDateTime::now_utc();
+        let timestamp = format!(
+            "{:04}{:02}{:02}_{:02}{:02}{:02}",
+            now.year(), now.month() as u8, now.day(),
+            now.hour(), now.minute(), now.second()
+        );
         let archive_name = format!("{}_{}.jsonl.gz", file_stem, timestamp);
         let archive_path = log_dir.join("archive").join(archive_name);
 
@@ -460,7 +468,9 @@ impl LoggingSystem {
         }
 
         // Compress and move log file (simple rename for now, compression optional)
-        let archive_uncompressed = log_dir.join("archive").join(format!("{}_{}.jsonl", file_stem, timestamp));
+        let archive_uncompressed = log_dir
+            .join("archive")
+            .join(format!("{}_{}.jsonl", file_stem, timestamp));
         fs::rename(log_path, &archive_uncompressed)?;
 
         // Clean up old archives
@@ -484,9 +494,7 @@ impl LoggingSystem {
             .collect();
 
         // Sort by modification time (oldest first)
-        archives.sort_by_key(|entry| {
-            entry.metadata().and_then(|m| m.modified()).ok()
-        });
+        archives.sort_by_key(|entry| entry.metadata().and_then(|m| m.modified()).ok());
 
         // Remove oldest archives if exceeding limit
         if archives.len() > MAX_ARCHIVED_LOGS {
@@ -562,7 +570,9 @@ mod tests {
     fn test_log_entry_creation() {
         let entry = LogEntry {
             seq: 1,
-            timestamp: Utc::now().to_rfc3339(),
+            timestamp: OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_else(|_| String::from("1970-01-01T00:00:00Z")),
             level: LogLevel::Info,
             message: "Test message".to_string(),
             module: Some("test".to_string()),

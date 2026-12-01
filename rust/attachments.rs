@@ -1186,10 +1186,11 @@ pub fn new_uuid() -> String {
 
 /// `new Date().toISOString()` — UTC, millisecond precision, `Z` suffix.
 pub fn now_iso8601() -> String {
-    let now = chrono::Utc::now();
-    let millis = now.timestamp_subsec_millis();
-    let base = now.format("%Y-%m-%dT%H:%M:%S");
-    format!("{base}.{millis:03}Z")
+    time::OffsetDateTime::now_utc()
+        .format(&time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+        ))
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------
@@ -8125,7 +8126,7 @@ pub fn plan_mode_instructions(
 /// the sentence followed by a blank line rather than a bare sentence — pinned
 /// by the oracle's `empty` case.
 const TASK_REMINDER_BASE: &str = concat!(
-    "The task tools haven't been used recently. If you're working on tasks that would benefit from {TASK_CREATE_TOOL_NAME} to add new tasks and {TASK_UPDATE_TOOL_NAME} to update task status (set to in_progress when starting, completed when done). Also consider cleaning the task list if it has become stale. Only use these if relevant to the current work. This is just a gentle reminder - ignore if not applicable. Make sure that you NEVER mention this reminder to the user\n",
+    "The task tools haven't been used recently. If you're working on tasks that would benefit from tracking progress, consider using {TASK_CREATE_TOOL_NAME} to add new tasks and {TASK_UPDATE_TOOL_NAME} to update task status (set to in_progress when starting, completed when done). Also consider cleaning up the task list if it has become stale. Only use these if relevant to the current work. This is just a gentle reminder - ignore if not applicable. Make sure that you NEVER mention this reminder to the user\n",
     "",
 );
 

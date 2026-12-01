@@ -14,15 +14,14 @@
 //! caller already holds. The buffer is a plain `Buffer`, so both are
 //! testable without a terminal ([`Buffer::empty`]).
 //!
-//! The one legacy input with no counterpart here is the screen's `softWrap`
-//! bitmap: plain rows carry no continuation flag, so every captured row is
-//! recorded as "starts a logical line" (`false`). The copy path joins rows
-//! with `\n` either way, so the difference only shows for text that
-//! word-wrapped — reported, not silently assumed away.
+//! Row layout supplies the non-copyable gutter and the logical break before
+//! each screen row. Scroll capture retains that break with the selected text.
 
+use crate::tty::copy_layout::{CopyLayout, RowBreak};
 use ratatui::{
     buffer::Buffer,
     style::{Color, Modifier, Style},
+    text::Span,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,8 +44,12 @@ pub struct SelectionState {
     pub anchor_span: Option<(Point, Point, SpanKind)>,
     pub scrolled_off_above: Vec<String>,
     pub scrolled_off_below: Vec<String>,
-    pub scrolled_off_above_sw: Vec<bool>,
-    pub scrolled_off_below_sw: Vec<bool>,
+    scrolled_off_above_before: Vec<RowBreak>,
+    scrolled_off_below_before: Vec<RowBreak>,
+    // Scrolling clamps the highlight's columns to screen edges. Keep the
+    // original copy endpoints for when their partially selected rows return.
+    copy_anchor_col: Option<i32>,
+    copy_focus_col: Option<i32>,
     pub virtual_anchor_row: Option<i32>,
     pub virtual_focus_row: Option<i32>,
     pub last_press_had_alt: bool,
@@ -61,8 +64,10 @@ impl Default for SelectionState {
             anchor_span: None,
             scrolled_off_above: Vec::new(),
             scrolled_off_below: Vec::new(),
-            scrolled_off_above_sw: Vec::new(),
-            scrolled_off_below_sw: Vec::new(),
+            scrolled_off_above_before: Vec::new(),
+            scrolled_off_below_before: Vec::new(),
+            copy_anchor_col: None,
+            copy_focus_col: None,
             virtual_anchor_row: None,
             virtual_focus_row: None,
             last_press_had_alt: false,
@@ -82,10 +87,7 @@ pub fn start_selection(state: &mut SelectionState, col: i32, row: i32) {
     state.focus = None;
     state.is_dragging = true;
     state.anchor_span = None;
-    state.scrolled_off_above.clear();
-    state.scrolled_off_below.clear();
-    state.scrolled_off_above_sw.clear();
-    state.scrolled_off_below_sw.clear();
+    reset_scroll_captures(state);
     state.virtual_anchor_row = None;
     state.virtual_focus_row = None;
     state.last_press_had_alt = false;
@@ -104,6 +106,7 @@ pub fn update_selection(state: &mut SelectionState, col: i32, row: i32) {
     {
         return;
     }
+    reset_focus_capture(state);
     state.focus = Some(Point { col, row });
 }
 
@@ -131,6 +134,31 @@ fn point_cmp(a: Point, b: Point) -> std::cmp::Ordering {
     a.row.cmp(&b.row).then(a.col.cmp(&b.col))
 }
 
+// Order the logical endpoints before projecting them to the window. Once an
+// endpoint leaves, its clamped screen cell stands for an entire edge row.
+fn visible_copy_bounds(state: &SelectionState) -> Option<(Point, Point)> {
+    let (anchor, focus) = (state.anchor?, state.focus?);
+    let first_row = anchor.row.min(focus.row);
+    let last_row = anchor.row.max(focus.row);
+    let logical = |at: Point, virtual_row: Option<i32>, copy_col: Option<i32>| Point {
+        row: match virtual_row {
+            Some(r) if r < at.row && !state.scrolled_off_above.is_empty() => r,
+            Some(r) if r > at.row && !state.scrolled_off_below.is_empty() => r,
+            _ => at.row,
+        },
+        col: copy_col.unwrap_or(at.col),
+    };
+    let a = logical(anchor, state.virtual_anchor_row, state.copy_anchor_col);
+    let f = logical(focus, state.virtual_focus_row, state.copy_focus_col);
+    let (start, end) = if point_cmp(a, f).is_gt() { (f, a) } else { (a, f) };
+    let first_row = first_row.max(start.row);
+    let last_row = last_row.min(end.row);
+    (first_row <= last_row).then_some((
+        Point { row: first_row, col: if first_row == start.row { start.col } else { 0 } },
+        Point { row: last_row, col: if last_row == end.row { end.col } else { i32::MAX } },
+    ))
+}
+
 /// `isCellSelected`.
 pub fn is_cell_selected(state: &SelectionState, col: i32, row: i32) -> bool {
     let Some((start, end)) = selection_bounds(state) else {
@@ -154,9 +182,23 @@ pub fn move_focus(state: &mut SelectionState, col: i32, row: i32) {
     if state.focus.is_none() {
         return;
     }
+    reset_focus_capture(state);
     state.anchor_span = None;
     state.focus = Some(Point { col, row });
     state.virtual_focus_row = None;
+}
+
+fn reset_focus_capture(state: &mut SelectionState) {
+    state.copy_focus_col = None;
+    if let (Some(raw), Some(focus)) = (state.virtual_focus_row, state.focus) {
+        if raw < focus.row {
+            state.scrolled_off_above.clear();
+            state.scrolled_off_above_before.clear();
+        } else if raw > focus.row {
+            state.scrolled_off_below.clear();
+            state.scrolled_off_below_before.clear();
+        }
+    }
 }
 
 fn clamp(value: i32, min: i32, max: i32) -> i32 {
@@ -184,6 +226,33 @@ pub fn shift_anchor(state: &mut SelectionState, d_row: i32, min_row: i32, max_ro
     }
 }
 
+fn capture_debt(state: &SelectionState, top: i32, bottom: i32) -> (usize, usize) {
+    let mut above = 0;
+    let mut below = 0;
+    for row in [state.virtual_anchor_row, state.virtual_focus_row].into_iter().flatten() {
+        above = above.max(top.saturating_sub(row).max(0) as usize);
+        below = below.max(row.saturating_sub(bottom).max(0) as usize);
+    }
+    (above, below)
+}
+
+fn reconcile_captures(state: &mut SelectionState, old: (usize, usize), top: i32, bottom: i32) {
+    let (above, below) = capture_debt(state, top, bottom);
+    // Returning rows are nearest the window: the tail above, the head below.
+    let keep = state.scrolled_off_above.len().saturating_sub(old.0.saturating_sub(above));
+    state.scrolled_off_above.truncate(keep);
+    state.scrolled_off_above_before.truncate(keep);
+    let excess = keep.saturating_sub(above);
+    state.scrolled_off_above.drain(..excess);
+    state.scrolled_off_above_before.drain(..excess);
+
+    let returned = old.1.saturating_sub(below).min(state.scrolled_off_below.len());
+    state.scrolled_off_below.drain(..returned);
+    state.scrolled_off_below_before.drain(..returned);
+    state.scrolled_off_below.truncate(below);
+    state.scrolled_off_below_before.truncate(below);
+}
+
 /// `shiftSelection`: keyboard scroll — anchor AND focus track the content.
 /// Overshoot on both ends past one edge clears (no ghost highlight);
 /// shrinking debt pops the off-screen accumulators.
@@ -203,51 +272,7 @@ pub fn shift_selection(
         clear_selection(state);
         return;
     }
-    let old_min = (state.virtual_anchor_row.unwrap_or(anchor.row))
-        .min(state.virtual_focus_row.unwrap_or(focus.row));
-    let old_max = (state.virtual_anchor_row.unwrap_or(anchor.row))
-        .max(state.virtual_focus_row.unwrap_or(focus.row));
-    let old_above_debt = (min_row - old_min).max(0);
-    let old_below_debt = (old_max - max_row).max(0);
-    let new_above_debt = (min_row - v_anchor.min(v_focus)).max(0);
-    let new_below_debt = (v_anchor.max(v_focus) - max_row).max(0);
-    if new_above_debt < old_above_debt {
-        let drop = (old_above_debt - new_above_debt) as usize;
-        state
-            .scrolled_off_above
-            .truncate(state.scrolled_off_above.len().saturating_sub(drop));
-        state
-            .scrolled_off_above_sw
-            .truncate(state.scrolled_off_above_sw.len().saturating_sub(drop));
-    }
-    if new_below_debt < old_below_debt {
-        let drop = (old_below_debt - new_below_debt) as usize;
-        state
-            .scrolled_off_below
-            .drain(0..drop.min(state.scrolled_off_below.len()));
-        state
-            .scrolled_off_below_sw
-            .drain(0..drop.min(state.scrolled_off_below_sw.len()));
-    }
-    // Accumulator length never exceeds debt; excess is stale.
-    if state.scrolled_off_above.len() > new_above_debt as usize {
-        let keep = new_above_debt as usize;
-        state.scrolled_off_above = if keep == 0 {
-            Vec::new()
-        } else {
-            state.scrolled_off_above[state.scrolled_off_above.len() - keep..].to_vec()
-        };
-        state.scrolled_off_above_sw = if keep == 0 {
-            Vec::new()
-        } else {
-            state.scrolled_off_above_sw[state.scrolled_off_above_sw.len() - keep..].to_vec()
-        };
-    }
-    if state.scrolled_off_below.len() > new_below_debt as usize {
-        let keep = new_below_debt as usize;
-        state.scrolled_off_below.truncate(keep);
-        state.scrolled_off_below_sw.truncate(keep);
-    }
+    let old_debt = capture_debt(state, min_row, max_row);
     let shift = |point: Point, v_row: i32| {
         if v_row < min_row {
             Point {
@@ -270,6 +295,7 @@ pub fn shift_selection(
     state.focus = Some(shift(focus, v_focus));
     state.virtual_anchor_row = (v_anchor < min_row || v_anchor > max_row).then_some(v_anchor);
     state.virtual_focus_row = (v_focus < min_row || v_focus > max_row).then_some(v_focus);
+    reconcile_captures(state, old_debt, min_row, max_row);
     if let Some((lo, hi, kind)) = state.anchor_span {
         let shift_span = |point: Point| {
             let row = point.row + d_row;
@@ -354,25 +380,56 @@ fn char_class(character: char) -> u8 {
     }
 }
 
-/// Bounds of the same-class run at (`col`, `row`) over plain-text rows
-/// (columns are char indices; iTerm2's path/URL corpus this mirrors is
-/// ASCII-exact).
+struct RowGlyph<'a> {
+    start: usize,
+    end: usize,
+    char_offset: usize,
+    symbol: &'a str,
+}
+
+fn row_glyphs(line: &str) -> impl Iterator<Item = RowGlyph<'_>> {
+    let boundaries = super::cursor::grapheme_boundaries(line);
+    let mut characters = line
+        .char_indices()
+        .chain(std::iter::once((line.len(), '\0')));
+    let mut column = 0;
+    let mut char_offset = 0;
+    let mut byte = characters.next().map_or(0, |(index, _)| index);
+    boundaries.into_iter().skip(1).filter_map(move |next| {
+        let (end_byte, _) = characters.nth(next - char_offset - 1)?;
+        let symbol = &line[byte..end_byte];
+        let width = Span::raw(symbol).width();
+        let glyph = RowGlyph {
+            start: column,
+            end: column + width,
+            char_offset,
+            symbol,
+        };
+        char_offset = next;
+        byte = end_byte;
+        column += width;
+        (width > 0).then_some(glyph)
+    })
+}
+
+/// Bounds of the same-class run at (`col`, `row`) in terminal columns.
 pub fn word_bounds_at(rows: &[String], col: usize, row: usize) -> Option<(usize, usize)> {
     let line = rows.get(row)?;
-    let chars: Vec<char> = line.chars().collect();
-    if col >= chars.len() {
-        return None;
-    }
-    let class = char_class(chars[col]);
-    let mut lo = col;
-    while lo > 0 && char_class(chars[lo - 1]) == class {
+    let glyphs: Vec<_> = row_glyphs(line).collect();
+    let index = glyphs
+        .iter()
+        .position(|glyph| (glyph.start..glyph.end).contains(&col))?;
+    let class = |index: usize| glyphs[index].symbol.chars().next().map(char_class);
+    let selected_class = class(index);
+    let mut lo = index;
+    while lo > 0 && class(lo - 1) == selected_class {
         lo -= 1;
     }
-    let mut hi = col;
-    while hi + 1 < chars.len() && char_class(chars[hi + 1]) == class {
+    let mut hi = index;
+    while hi + 1 < glyphs.len() && class(hi + 1) == selected_class {
         hi += 1;
     }
-    Some((lo, hi))
+    Some((glyphs[lo].start, glyphs[hi].end - 1))
 }
 
 /// Select the word at (`col`, `row`): sets anchor/focus and the word
@@ -390,6 +447,7 @@ pub fn select_word_at(state: &mut SelectionState, rows: &[String], col: usize, r
         col: hi as i32,
         row: row as i32,
     };
+    reset_scroll_captures(state);
     state.anchor = Some(lo_point);
     state.focus = Some(hi_point);
     state.is_dragging = true;
@@ -513,10 +571,8 @@ pub fn is_url_char(character: char) -> bool {
 /// intercepts. `tty`'s OSC 8 producer runs the same run grammar, so the
 /// painted span and the clickable span cannot disagree.
 ///
-/// Columns are character indices (as in [`word_bounds_at`]); the
-/// noSelect/wide-cell guards of the cell-buffer version collapse to the
-/// ASCII shape here: a non-ASCII or delimiter char is a run boundary,
-/// and out-of-bounds columns are `None`.
+/// The click is measured in terminal columns; non-ASCII glyphs and
+/// delimiters separate URL runs.
 ///
 /// Returns the URL only when a `(?:https?|file)://` scheme anchor sits
 /// at or before the click and the click lands inside the trimmed URL:
@@ -527,6 +583,11 @@ pub fn is_url_char(character: char) -> bool {
 /// the greedy match of both.
 pub fn find_plain_text_url_at(rows: &[String], col: usize, row: usize) -> Option<String> {
     let line = rows.get(row)?;
+    let glyph = row_glyphs(line).find(|glyph| (glyph.start..glyph.end).contains(&col))?;
+    if !glyph.symbol.is_ascii() || glyph.symbol.len() != 1 {
+        return None;
+    }
+    let col = glyph.char_offset;
     let chars: Vec<char> = line.chars().collect();
     if col >= chars.len() || !is_url_char(chars[col]) {
         return None;
@@ -602,7 +663,7 @@ fn find_scheme_anchor(haystack: &str) -> Option<usize> {
 /// not exist. An empty row has lo = hi = col 0.
 pub fn line_bounds(rows: &[String], row: usize) -> Option<(Point, Point)> {
     let line = rows.get(row)?;
-    let len = line.chars().count();
+    let len = Span::raw(line).width();
     let last = len.saturating_sub(1) as i32;
     Some((
         Point {
@@ -910,24 +971,8 @@ pub fn url_at_point(rows: &[String], col: i32, row: i32) -> Option<String> {
 // needs one call site instead of three coordinated ones.
 // ---------------------------------------------------------------------------
 
-/// `getSelectedText`'s per-row extraction (`selection.ts:716-744`
-/// `extractRowText`) over ONE plain-text row, restricted to cols
-/// [`lo`, `hi`] inclusive. Columns are character indices, the same
-/// convention [`word_bounds_at`] and [`url_at_point`] use, and the
-/// documented ASCII-exact caveat applies.
-///
-/// Fidelity notes, each a legacy behaviour that has a plain-row form:
-/// * a row this frame does not have yields `""` (legacy's `cellAt`
-///   returning null), so a capture range that runs past the rendered
-///   frame records blanks rather than aborting the capture;
-/// * wide-char spacer tails have no plain-row form — the row string is the
-///   grapheme sequence, so a wide char occupies one char index, not two.
-///   Legacy skips the spacer cell it never emitted; here there is nothing
-///   to skip;
-/// * `lo > hi`, `lo` past the row end, or a negative bound is `""`.
-///
-/// The `softWrap`-driven trailing-trim difference is documented on
-/// [`capture_scrolled_rows`].
+/// Extract a row in inclusive screen columns. Missing rows and nonsensical
+/// ranges contribute no glyphs; a wide glyph is included from either cell.
 fn row_text(rows: &[String], row: i32, lo: i32, hi: i32) -> String {
     if row < 0 || lo > hi || lo < 0 {
         return String::new();
@@ -935,13 +980,66 @@ fn row_text(rows: &[String], row: i32, lo: i32, hi: i32) -> String {
     let Some(line) = rows.get(row as usize) else {
         return String::new();
     };
-    let characters: Vec<char> = line.chars().collect();
-    let hi = (hi as usize).min(characters.len().saturating_sub(1));
-    let lo = lo as usize;
-    if characters.is_empty() || lo > hi || lo >= characters.len() {
+    text_in_columns(line, lo as usize, hi as usize)
+}
+
+pub(super) fn text_in_columns(line: &str, lo: usize, hi: usize) -> String {
+    if lo > hi {
         return String::new();
     }
-    characters[lo..=hi].iter().collect()
+    row_glyphs(line)
+        .skip_while(|glyph| glyph.end <= lo)
+        .take_while(|glyph| glyph.start <= hi)
+        .map(|glyph| glyph.symbol)
+        .collect()
+}
+
+fn copy_fragment(
+    rows: &[String],
+    layouts: &[CopyLayout],
+    row: i32,
+    (start, end): (Point, Point),
+    last_col: i32,
+) -> (RowBreak, String) {
+    let layout = layouts.get(row as usize).copied().unwrap_or_default();
+    let lo = if row == start.row { start.col } else { 0 };
+    let hi = if row == end.row { end.col.min(last_col) } else { last_col };
+    let prefix = i32::try_from(layout.prefix).unwrap_or(i32::MAX);
+    (layout.before, row_text(rows, row, lo.max(prefix), hi))
+}
+
+pub(super) fn selected_text_with_layout(
+    state: &SelectionState,
+    rows: &[String],
+    layouts: &[CopyLayout],
+) -> Option<String> {
+    selection_bounds(state)?;
+    let mut text = String::new();
+    let mut first = true;
+    let mut append = |before: RowBreak, part: &str| {
+        if !first {
+            match before {
+                RowBreak::Hard => text.push('\n'),
+                RowBreak::Soft(spaces) => text.extend(std::iter::repeat_n(' ', spaces)),
+            }
+        }
+        first = false;
+        text.push_str(part);
+    };
+    for (i, part) in state.scrolled_off_above.iter().enumerate() {
+        append(state.scrolled_off_above_before.get(i).copied().unwrap_or_default(), part);
+    }
+    if let Some((start, end)) = visible_copy_bounds(state) {
+        let end_row = i32::try_from(rows.len()).unwrap_or(i32::MAX).saturating_sub(1);
+        for row in start.row.max(0)..=end.row.min(end_row) {
+            let (before, part) = copy_fragment(rows, layouts, row, (start, end), i32::MAX);
+            append(before, &part);
+        }
+    }
+    for (i, part) in state.scrolled_off_below.iter().enumerate() {
+        append(state.scrolled_off_below_before.get(i).copied().unwrap_or_default(), part);
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 /// `captureScrolledRows` (`selection.ts:813-875`) over plain rows: record the
@@ -966,11 +1064,7 @@ fn row_text(rows: &[String], row: i32, lo: i32, hi: i32) -> String {
 ///   just the near one) because a blocked reversal can flip the drag
 ///   direction, and `extendSelection` would then read the opposite side.
 ///
-/// The one intentional difference: every captured row is recorded with
-/// `soft_wrap = false`, because plain rows carry no continuation bitmap. The
-/// copy path joins rows with `\n` (see `InteractiveState::selected_text`), so
-/// this only differs from legacy for text that was WORD-WRAPPED at capture
-/// time — legacy would have re-joined those into one logical line.
+/// Without layout metadata, rows have no gutter and start a hard line.
 ///
 /// No-op when nothing is selected or the range is empty/the wrong way round,
 /// which is legacy's `!b || firstRow > lastRow` guard.
@@ -982,31 +1076,45 @@ pub fn capture_scrolled_rows(
     side: ScrollSide,
     viewport: Viewport,
 ) {
+    capture_scrolled_rows_with_layout(state, rows, &[], first_row, last_row, side, viewport);
+}
+
+fn capture_scrolled_rows_with_layout(
+    state: &mut SelectionState,
+    rows: &[String],
+    layouts: &[CopyLayout],
+    first_row: i32,
+    last_row: i32,
+    side: ScrollSide,
+    viewport: Viewport,
+) {
     let Some((start, end)) = selection_bounds(state) else {
         return;
     };
-    if first_row > last_row {
+    let Some(bounds) = visible_copy_bounds(state) else {
         return;
-    }
-    let lo = first_row.max(start.row);
-    let hi = last_row.min(end.row);
+    };
+    let lo = first_row.max(bounds.0.row);
+    let hi = last_row.min(bounds.1.row);
     if lo > hi {
         return;
     }
     let width = viewport.width;
-    let mut captured: Vec<String> = Vec::new();
-    for row in lo..=hi {
-        let col_start = if row == start.row { start.col } else { 0 };
-        let col_end = if row == end.row { end.col } else { width - 1 };
-        captured.push(row_text(rows, row, col_start, col_end));
+    let (mut breaks, mut captured): (Vec<_>, Vec<_>) = (lo..=hi)
+        .map(|row| copy_fragment(rows, layouts, row, bounds, width - 1))
+        .unzip();
+    if !layouts.is_empty() {
+        if let Some(p) = state.anchor.filter(|p| (lo..=hi).contains(&p.row)) {
+            state.copy_anchor_col.get_or_insert(p.col);
+        }
+        if let Some(p) = state.focus.filter(|p| (lo..=hi).contains(&p.row)) {
+            state.copy_focus_col.get_or_insert(p.col);
+        }
     }
     match side {
         ScrollSide::Above => {
-            let count = captured.len();
-            state.scrolled_off_above.extend(captured);
-            state
-                .scrolled_off_above_sw
-                .extend(std::iter::repeat_n(false, count));
+            state.scrolled_off_above.append(&mut captured);
+            state.scrolled_off_above_before.append(&mut breaks);
             if state.anchor.is_some_and(|anchor| anchor.row == start.row) && lo == start.row {
                 if let Some(mut anchor) = state.anchor {
                     anchor.col = 0;
@@ -1028,13 +1136,10 @@ pub fn capture_scrolled_rows(
             }
         }
         ScrollSide::Below => {
-            let count = captured.len();
-            let mut below: Vec<String> = captured;
-            below.extend(state.scrolled_off_below.iter().cloned());
-            state.scrolled_off_below = below;
-            let mut below_sw = vec![false; count];
-            below_sw.extend(state.scrolled_off_below_sw.iter().copied());
-            state.scrolled_off_below_sw = below_sw;
+            captured.append(&mut state.scrolled_off_below);
+            breaks.append(&mut state.scrolled_off_below_before);
+            state.scrolled_off_below = captured;
+            state.scrolled_off_below_before = breaks;
             if state.anchor.is_some_and(|anchor| anchor.row == end.row) && hi == end.row {
                 if let Some(mut anchor) = state.anchor {
                     anchor.col = width - 1;
@@ -1090,6 +1195,7 @@ pub enum ScrollSide {
 fn capture_for_scroll(
     state: &mut SelectionState,
     rows: &[String],
+    layouts: &[CopyLayout],
     d_row: i32,
     viewport: Viewport,
 ) -> bool {
@@ -1110,19 +1216,21 @@ fn capture_for_scroll(
     }
     if d_row < 0 {
         let count = d_row.saturating_neg();
-        capture_scrolled_rows(
+        capture_scrolled_rows_with_layout(
             state,
             rows,
+            layouts,
             viewport.top,
-            viewport.top + count - 1,
+            viewport.top.saturating_add(count - 1).min(viewport.bottom),
             ScrollSide::Above,
             viewport,
         );
     } else {
-        capture_scrolled_rows(
+        capture_scrolled_rows_with_layout(
             state,
             rows,
-            viewport.bottom - d_row + 1,
+            layouts,
+            viewport.bottom.saturating_sub(d_row - 1).max(viewport.top),
             viewport.bottom,
             ScrollSide::Below,
             viewport,
@@ -1147,10 +1255,23 @@ pub fn scroll_selection(
     d_row: i32,
     viewport: Viewport,
 ) -> ScrollShift {
-    if !capture_for_scroll(state, rows, d_row, viewport) {
+    scroll_selection_with_layout(state, rows, &[], d_row, viewport)
+}
+
+pub(super) fn scroll_selection_with_layout(
+    state: &mut SelectionState,
+    rows: &[String],
+    layouts: &[CopyLayout],
+    d_row: i32,
+    viewport: Viewport,
+) -> ScrollShift {
+    if !capture_for_scroll(state, rows, layouts, d_row, viewport) {
         return ScrollShift::Nothing;
     }
-    shift_selection_on_scroll(state, d_row, viewport)
+    let old_debt = capture_debt(state, viewport.top, viewport.bottom);
+    let shift = shift_selection_on_scroll(state, d_row, viewport);
+    reconcile_captures(state, old_debt, viewport.top, viewport.bottom);
+    shift
 }
 
 /// The keyboard-scroll seam: capture, then [`shift_selection_on_key_scroll`]
@@ -1166,7 +1287,20 @@ pub fn scroll_selection_on_key_scroll(
     d_row: i32,
     viewport: Viewport,
 ) -> ScrollShift {
-    if !capture_for_scroll(state, rows, d_row, viewport) {
+    scroll_selection_on_key_scroll_with_layout(state, rows, &[], d_row, viewport)
+}
+
+pub(super) fn scroll_selection_on_key_scroll_with_layout(
+    state: &mut SelectionState,
+    rows: &[String],
+    layouts: &[CopyLayout],
+    d_row: i32,
+    viewport: Viewport,
+) -> ScrollShift {
+    if !has_selection(state)
+        || !state.focus.is_some_and(|focus| viewport.contains_row(focus.row))
+        || !capture_for_scroll(state, rows, layouts, d_row, viewport)
+    {
         return ScrollShift::Nothing;
     }
     shift_selection_on_key_scroll(state, d_row, viewport)
@@ -1632,6 +1766,10 @@ impl TranscriptFollow {
     /// (`:787`), so the rows the frame drains are never handed to the selection
     /// seam as a follow.
     pub fn observe(&mut self, frame: FollowFrame) -> FollowScroll {
+        self.observe_position(frame, true)
+    }
+
+    pub(super) fn observe_position(&mut self, frame: FollowFrame, allow_positional_follow: bool) -> FollowScroll {
         let pending = std::mem::take(&mut self.pending_delta);
         let before = self.pending_base.take().unwrap_or(frame.scroll_offset);
         let prev_max = if self.primed {
@@ -1640,7 +1778,7 @@ impl TranscriptFollow {
             frame.max_scroll()
         };
         let grew = frame.content_rows >= self.prev_content_rows;
-        let at_bottom = self.sticky.pinned() || (grew && before >= prev_max);
+        let at_bottom = self.sticky.pinned() || (allow_positional_follow && grew && before >= prev_max);
         let max = frame.max_scroll();
         let mut followed = before;
         let offset = if at_bottom && pending >= 0 {
@@ -1993,9 +2131,11 @@ pub fn drag_scroll_direction(
 /// particular not `anchor`/`focus`: the highlight is still what the user sees.
 pub fn reset_scroll_captures(state: &mut SelectionState) {
     state.scrolled_off_above.clear();
-    state.scrolled_off_above_sw.clear();
+    state.scrolled_off_above_before.clear();
     state.scrolled_off_below.clear();
-    state.scrolled_off_below_sw.clear();
+    state.scrolled_off_below_before.clear();
+    state.copy_anchor_col = None;
+    state.copy_focus_col = None;
 }
 
 // ---------------------------------------------------------------------------
@@ -2050,7 +2190,7 @@ impl SelectionStyle {
 /// plain-row form of legacy's `screen.noSelect` bitmap.
 ///
 /// Legacy marks the message markers `NoSelect` (`AssistantTextMessage.tsx:232`
-/// renders `⏺` inside one, `MessageResponse.tsx:22` renders `⎿`), and both
+/// renders `●` inside one, `MessageResponse.tsx:22` renders `⎿`), and both
 /// `extractRowText` and `applySelectionOverlay` skip those cells so the copy
 /// and the highlight agree. The port's frame is plain text with no cell bitmap,
 /// so the caller supplies the count of leading unselectable chars — the
@@ -2073,12 +2213,6 @@ pub type NoSelectPrefixes = [usize];
 /// `Screen`); the count is what a caller can assert on and is the honest
 /// measure of "the overlay did something".
 ///
-/// Columns are char indices, the same ASCII-exact convention as the rest of
-/// this module: a wide (CJK/emoji) cell occupies one buffer cell per grapheme
-/// but two display columns, so a selection over a row containing wide text
-/// highlights one column short after it. Disclosed, not hidden — the frame the
-/// mouse handler measures is [`crate::tty::ui::plain_rows`], which is char
-/// indexed too, so highlight and copy still agree with each other.
 pub fn apply_selection_overlay(
     buffer: &mut Buffer,
     state: &SelectionState,
@@ -2091,10 +2225,7 @@ pub fn apply_selection_overlay(
     let width = buffer.area.width;
     let height = buffer.area.height;
     let mut painted = 0usize;
-    for row in start.row..=end.row {
-        if row < 0 || row >= i32::from(height) {
-            continue;
-        }
+    for row in start.row.max(0)..=end.row.min(i32::from(height) - 1) {
         let col_start = if row == start.row { start.col } else { 0 };
         let col_end = if row == end.row {
             end.col.min(i32::from(width) - 1)
@@ -2107,16 +2238,23 @@ pub fn apply_selection_overlay(
             .unwrap_or(0)
             .try_into()
             .unwrap_or(i32::MAX);
-        for col in col_start.max(0)..=col_end {
-            if col < skip {
-                continue;
+        let lo = col_start.max(skip).max(0);
+        if col_end < lo {
+            continue;
+        }
+        let columns = super::ui::row_cells(buffer, row as u16)
+            .filter_map(|(column, _, width)| {
+                let end = i32::from(column) + width as i32;
+                (i32::from(column) <= col_end && end > lo).then_some(column..end as u16)
+            })
+            .collect::<Vec<_>>();
+        for column in columns.into_iter().flatten() {
+            if let Some(cell) =
+                buffer.cell_mut((buffer.area.x + column, buffer.area.y + row as u16))
+            {
+                cell.set_style(style.apply(cell.style()));
+                painted += 1;
             }
-            let Some(cell) = buffer.cell_mut((col as u16, row as u16)) else {
-                continue;
-            };
-            let base = cell.style();
-            cell.set_style(style.apply(base));
-            painted += 1;
         }
     }
     painted
@@ -2135,6 +2273,132 @@ pub fn selection_style(selection_bg: Option<Color>) -> SelectionStyle {
     match selection_bg {
         Some(color) => SelectionStyle::Background(color),
         None => SelectionStyle::Inverse,
+    }
+}
+
+#[cfg(test)]
+mod logical_copy_tests {
+    use super::*;
+    use RowBreak::{Hard, Soft};
+
+    fn layout(before: RowBreak) -> CopyLayout {
+        CopyLayout { prefix: 2, before }
+    }
+
+    fn selection(anchor: (i32, i32), focus: (i32, i32)) -> SelectionState {
+        let mut s = create_selection_state();
+        start_selection(&mut s, anchor.0, anchor.1);
+        update_selection(&mut s, focus.0, focus.1);
+        finish_selection(&mut s);
+        s
+    }
+
+    #[test]
+    fn identical_screen_rows_preserve_only_crossed_breaks() {
+        let rows = ["● abc", "  def"].map(str::to_owned);
+        for (before, whole, partial) in [
+            (Soft(0), "abcdef", "cde"),
+            (Soft(1), "abc def", "c de"),
+            (Soft(3), "abc   def", "c   de"),
+            (Hard, "abc\ndef", "c\nde"),
+        ] {
+            let layouts = [layout(Soft(7)), layout(before)];
+            for (anchor, focus, expected) in [
+                ((0, 0), (4, 1), whole),
+                ((4, 1), (0, 0), whole),
+                ((3, 1), (4, 0), partial),
+                ((3, 1), (4, 1), "ef"),
+            ] {
+                let s = selection(anchor, focus);
+                assert_eq!(selected_text_with_layout(&s, &rows, &layouts).as_deref(), Some(expected));
+            }
+            assert_eq!(selected_text_with_layout(&selection((0, 1), (1, 1)), &rows, &layouts), None);
+        }
+    }
+
+    #[test]
+    fn wide_glyphs_code_indent_and_real_trailing_spaces_survive() {
+        let rows = ["文 e\u{301}👩‍💻  ", "  ", "      x  "].map(str::to_owned);
+        let layouts = [CopyLayout { prefix: 3, before: Soft(1) }, layout(Hard), layout(Hard)];
+        for (anchor, focus, expected) in [
+            ((5, 0), (8, 2), "👩‍💻  \n\n    x  "),
+            ((0, 0), (3, 0), "e\u{301}"),
+            ((2, 2), (5, 2), "    "),
+        ] {
+            assert_eq!(selected_text_with_layout(&selection(anchor, focus), &rows, &layouts).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn above_capture_rejoins_and_releases_partial_endpoint() {
+        let rows = ["● abc ", "  def", "  ghi", "  jkl", "  mno", "  pqr"].map(str::to_owned);
+        let layouts = [Hard, Soft(2), Soft(0), Hard, Hard, Hard].map(layout);
+        let viewport = Viewport::new(0, 3, 8);
+        let mut s = selection((3, 0), (3, 3));
+        let check = |s: &SelectionState, top: usize| {
+            assert_eq!(selected_text_with_layout(s, &rows[top..top + 4], &layouts[top..top + 4]).as_deref(), Some("bc   defghi\njk"));
+        };
+        check(&s, 0);
+        for top in [0, 1] {
+            assert_eq!(scroll_selection_with_layout(&mut s, &rows[top..top + 4], &layouts[top..top + 4], -1, viewport), ScrollShift::Followed);
+            check(&s, top + 1);
+        }
+        assert_eq!(s.scrolled_off_above, ["bc ", "def"]);
+        assert_eq!(s.scrolled_off_above_before, [Hard, Soft(2)]);
+        for top in [2, 1] {
+            assert_eq!(scroll_selection_on_key_scroll_with_layout(&mut s, &rows[top..top + 4], &layouts[top..top + 4], 1, viewport), ScrollShift::Followed);
+            check(&s, top - 1);
+        }
+        assert!(s.scrolled_off_above.is_empty() && s.scrolled_off_above_before.is_empty());
+        start_selection(&mut s, 0, 1);
+        update_selection(&mut s, 2, 1);
+        assert_eq!(selected_text_with_layout(&s, &rows, &layouts).as_deref(), Some("d"));
+    }
+
+    #[test]
+    fn drag_reversal_drops_returned_fragments_without_moving_the_mouse_focus() {
+        let rows = ["● abc", "  def", "  ghi", "  jkl"].map(str::to_owned);
+        let layouts = [Hard, Soft(1), Soft(0), Hard].map(layout);
+        let viewport = Viewport::new(0, 2, 5);
+        let mut s = create_selection_state();
+        start_selection(&mut s, 3, 0);
+        update_selection(&mut s, 2, 2);
+        let copied = |s: &SelectionState, top: usize| {
+            selected_text_with_layout(s, &rows[top..top + 3], &layouts[top..top + 3])
+        };
+        assert_eq!(copied(&s, 0).as_deref(), Some("bc defg"));
+        assert_eq!(scroll_selection_with_layout(&mut s, &rows[..3], &layouts[..3], -1, viewport), ScrollShift::Dragged);
+        assert_eq!(copied(&s, 1).as_deref(), Some("bc defghi\nj"));
+        assert_eq!(scroll_selection_with_layout(&mut s, &rows[1..], &layouts[1..], 1, viewport), ScrollShift::Dragged);
+        assert_eq!(s.focus, Some(Point { col: 2, row: 2 }));
+        assert_eq!(copied(&s, 0).as_deref(), Some("bc defg"));
+        assert!(s.scrolled_off_above.is_empty() && s.scrolled_off_below.is_empty());
+    }
+
+    #[test]
+    fn below_capture_prepends_breaks_and_releases_partial_endpoint() {
+        let rows = ["other", "other", "  ghi", "  jkl", "  mno", "  pqr"].map(str::to_owned);
+        let layouts = [Hard, Hard, Soft(2), Hard, Soft(1), Soft(0)].map(layout);
+        let viewport = Viewport::new(0, 3, 8);
+        let mut s = selection((3, 3), (4, 0));
+        let check = |s: &SelectionState, top: usize| {
+            assert_eq!(selected_text_with_layout(s, &rows[top..top + 4], &layouts[top..top + 4]).as_deref(), Some("i\njkl mnopq"));
+        };
+        check(&s, 2);
+        for top in [2, 1] {
+            assert_eq!(scroll_selection_on_key_scroll_with_layout(&mut s, &rows[top..top + 4], &layouts[top..top + 4], 1, viewport), ScrollShift::Followed);
+            check(&s, top - 1);
+        }
+        assert_eq!(s.scrolled_off_below, ["mno", "pq"]);
+        assert_eq!(s.scrolled_off_below_before, [Soft(1), Soft(0)]);
+        for top in [0, 1] {
+            assert_eq!(scroll_selection_with_layout(&mut s, &rows[top..top + 4], &layouts[top..top + 4], -1, viewport), ScrollShift::Followed);
+            check(&s, top + 1);
+        }
+        assert!(s.scrolled_off_below.is_empty() && s.scrolled_off_below_before.is_empty());
+        assert_eq!(scroll_selection_on_key_scroll_with_layout(&mut s, &rows[2..], &layouts[2..], -4, viewport), ScrollShift::Cleared);
+        assert_eq!(s, create_selection_state());
+        assert_eq!(selected_text_with_layout(&s, &rows, &layouts), None);
     }
 }
 
@@ -2269,6 +2533,19 @@ mod tests {
         // Out of bounds is None.
         assert_eq!(word_bounds_at(&rows, 99, 0), None);
         assert_eq!(word_bounds_at(&rows, 0, 9), None);
+    }
+
+    #[test]
+    fn selection_and_links_use_display_columns_for_cjk_and_emoji() {
+        let rows = ["中文 👩‍💻 https://example.test".to_owned()];
+        assert_eq!(word_bounds_at(&rows, 3, 0), Some((0, 3)));
+        assert_eq!(text_in_columns(&rows[0], 1, 2), "中文");
+        assert_eq!(text_in_columns(&rows[0], 6, 6), "👩‍💻");
+        assert_eq!(
+            find_plain_text_url_at(&rows, 8, 0).as_deref(),
+            Some("https://example.test")
+        );
+        assert_eq!(find_plain_text_url_at(&rows, 7, 0), None);
     }
 
     #[test]
@@ -2848,9 +3125,8 @@ mod tests {
             state.scrolled_off_above,
             vec!["aaa".to_owned(), "bbbb".to_owned()]
         );
-        // Parallel soft-wrap flags: plain rows carry no bitmap, so every
-        // captured row is recorded as starting a logical line.
-        assert_eq!(state.scrolled_off_above_sw, vec![false, false]);
+        // Legacy callers without layout metadata treat each screen row as a hard line.
+        assert_eq!(state.scrolled_off_above_before, [RowBreak::Hard; 2]);
         // `selection.ts:849-858`: the anchor's col constraint was consumed by
         // the capture, so it resets to the full-width edge…
         assert_eq!(state.anchor.unwrap(), Point { col: 0, row: 0 });
@@ -3667,7 +3943,7 @@ mod tests {
         );
         // The rows that left the top are the ones the selection covered.
         assert_eq!(state.scrolled_off_above, vec!["w2".to_owned()]);
-        assert_eq!(state.scrolled_off_above_sw, vec![false]);
+        assert_eq!(state.scrolled_off_above_before, [RowBreak::Hard]);
         // Both ends walked up by two and clamped into the box (row 0 is the
         // header, outside the scrollbox), so the highlight now starts at the
         // box's top row — legacy's `shiftSelectionForFollow` clamps to
@@ -4748,14 +5024,18 @@ mod tests {
         start_selection(&mut state, 1, 2);
         update_selection(&mut state, 4, 5);
         state.scrolled_off_above = vec!["above".to_owned()];
-        state.scrolled_off_above_sw = vec![false];
+        state.scrolled_off_above_before = vec![RowBreak::Soft(2)];
         state.scrolled_off_below = vec!["below".to_owned()];
-        state.scrolled_off_below_sw = vec![false];
+        state.scrolled_off_below_before = vec![RowBreak::Hard];
+        state.copy_anchor_col = Some(1);
+        state.copy_focus_col = Some(4);
         reset_scroll_captures(&mut state);
         assert!(state.scrolled_off_above.is_empty());
-        assert!(state.scrolled_off_above_sw.is_empty());
+        assert!(state.scrolled_off_above_before.is_empty());
         assert!(state.scrolled_off_below.is_empty());
-        assert!(state.scrolled_off_below_sw.is_empty());
+        assert!(state.scrolled_off_below_before.is_empty());
+        assert_eq!(state.copy_anchor_col, None);
+        assert_eq!(state.copy_focus_col, None);
         assert_eq!(state.anchor, Some(Point { col: 1, row: 2 }));
         assert_eq!(state.focus, Some(Point { col: 4, row: 5 }));
         assert!(state.is_dragging);

@@ -71,7 +71,7 @@
 use std::io::IsTerminal;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use chrono::Local;
+use time::OffsetDateTime;
 
 // ---------------------------------------------------------------------------
 // Constants (`src/constants/figures.ts:38-45`, `bridgeStatusUtil.ts:18`)
@@ -499,17 +499,30 @@ pub fn truncate_to_width(text: &str, max_width: usize) -> String {
     if max_width <= 1 {
         return "\u{2026}".to_string();
     }
+
+    // Fix: 只在真正截断时添加省略号，避免不必要的截断
+    let ellipsis_width = 1;
+    let available = max_width.saturating_sub(ellipsis_width);
+
     let mut width = 0;
     let mut result = String::new();
+    let mut was_truncated = false;
+
     for segment in grapheme_slices(text) {
         let seg_width = string_width(segment);
-        if width + seg_width > max_width - 1 {
+        if width + seg_width > available {
+            was_truncated = true;
             break;
         }
         result.push_str(segment);
         width += seg_width;
     }
-    result.push('\u{2026}');
+
+    // 仅在实际发生截断时添加省略号
+    if was_truncated {
+        result.push('\u{2026}');
+    }
+
     result
 }
 
@@ -539,7 +552,7 @@ pub fn count_visual_lines(text: &str, columns: usize) -> i64 {
 
 /// `timestamp()` (`bridgeStatusUtil.ts:23-29`), local time `HH:MM:SS`.
 pub fn timestamp() -> String {
-    Local::now().format("%H:%M:%S").to_string()
+    OffsetDateTime::now_utc().format(&time::macros::format_description!("[hour]:[minute]:[second]")).unwrap()
 }
 
 // ---------------------------------------------------------------------------

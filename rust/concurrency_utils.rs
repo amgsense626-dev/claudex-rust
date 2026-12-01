@@ -34,7 +34,7 @@
 //! - No poisoning means simpler error handling
 
 use std::fmt;
-use std::sync::{Arc, Mutex, RwLock, PoisonError};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 /// Error type for lock acquisition failures.
 #[derive(Debug)]
@@ -51,7 +51,11 @@ pub enum LockErrorKind {
 
 impl fmt::Display for LockError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Failed to acquire lock '{}': {:?}", self.context, self.kind)
+        write!(
+            f,
+            "Failed to acquire lock '{}': {:?}",
+            self.context, self.kind
+        )
     }
 }
 
@@ -71,10 +75,10 @@ impl From<LockError> for std::io::Error {
 /// let mut items = lock_or_err(&data, "message queue")?;
 /// items.push("item");
 /// ```
-pub fn lock_or_err<T>(
-    mutex: &Mutex<T>,
+pub fn lock_or_err<'a, T>(
+    mutex: &'a Mutex<T>,
     context: &str,
-) -> Result<std::sync::MutexGuard<'_, T>, LockError> {
+) -> Result<std::sync::MutexGuard<'a, T>, LockError> {
     mutex.lock().map_err(|_| LockError {
         context: context.to_string(),
         kind: LockErrorKind::Poisoned,
@@ -82,10 +86,10 @@ pub fn lock_or_err<T>(
 }
 
 /// Safely acquire a read lock on `std::sync::RwLock`, converting poison errors to `LockError`.
-pub fn read_or_err<T>(
-    rwlock: &RwLock<T>,
+pub fn read_or_err<'a, T>(
+    rwlock: &'a RwLock<T>,
     context: &str,
-) -> Result<std::sync::RwLockReadGuard<'_, T>, LockError> {
+) -> Result<std::sync::RwLockReadGuard<'a, T>, LockError> {
     rwlock.read().map_err(|_| LockError {
         context: context.to_string(),
         kind: LockErrorKind::Poisoned,
@@ -93,10 +97,10 @@ pub fn read_or_err<T>(
 }
 
 /// Safely acquire a write lock on `std::sync::RwLock`, converting poison errors to `LockError`.
-pub fn write_or_err<T>(
-    rwlock: &RwLock<T>,
-    context: &str,
-) -> Result<std::sync::RwLockWriteGuard<'_, T>, LockError> {
+pub fn write_or_err<'a, T>(
+    rwlock: &'a RwLock<T>,
+    context: &'a str,
+) -> Result<std::sync::RwLockWriteGuard<'a, T>, LockError> {
     rwlock.write().map_err(|_| LockError {
         context: context.to_string(),
         kind: LockErrorKind::Poisoned,
@@ -108,9 +112,9 @@ pub fn write_or_err<T>(
 /// **Warning**: Only use this when you're certain the data is in a consistent state.
 /// Poison indicates a panic occurred while the lock was held, which may have left
 /// the data corrupted.
-pub fn recover_poisoned<T>(
-    result: Result<std::sync::MutexGuard<'_, T>, PoisonError<std::sync::MutexGuard<'_, T>>>,
-) -> std::sync::MutexGuard<'_, T> {
+pub fn recover_poisoned<'a, T>(
+    result: Result<std::sync::MutexGuard<'a, T>, PoisonError<std::sync::MutexGuard<'a, T>>>,
+) -> std::sync::MutexGuard<'a, T> {
     match result {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
@@ -121,8 +125,8 @@ pub fn recover_poisoned<T>(
 ///
 /// Use `AtomicBool` instead of `Arc<Mutex<bool>>` for simple flags.
 pub mod atomic_flags {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Create a new shared atomic boolean flag.
     pub fn new_flag(initial: bool) -> Arc<AtomicBool> {

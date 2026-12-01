@@ -19,9 +19,8 @@
 //!   script sees them in some invocations.
 //!
 //! The bytes quoted beside each case were measured that way on 2026-11-11.
-//! Legacy's program name is `claudex-legacy` (`src/main.tsx:974`); where a
-//! whole page is compared it is always port-vs-port, so that 7-byte token never
-//! enters an assertion.
+//! The historical help capture keeps legacy's program name (`claudex-legacy`).
+//! `support/native_help.rs` applies the explicit native differences for comparison.
 //!
 //! ## The three recorded divergences
 //!
@@ -38,9 +37,8 @@
 //!
 //! ## Oracle and deliberate omissions
 //!
-//! * Legacy's help BYTES on the top-level page are now asserted directly: the
-//!   port prints the runnable build's 67-line page byte for byte (8,491 B with
-//!   `claudex-legacy`, 8,484 B with this CLI's program token). The expanded
+//! * The compact help page is compared byte-for-byte with the legacy capture
+//!   after applying the declared native wording changes. The expanded
 //!   clap page that adds the other 25 declared verbs moved to the hidden
 //!   `--help-all`, so this file pins both surfaces instead of accepting the
 //!   old 24,516 B superset on `--help`.
@@ -107,17 +105,8 @@ fn run_in(cwd: &std::path::Path, args: &[&str]) -> Observed {
     }
 }
 
-/// The runnable legacy build's own top-level page (`tests/golden/fast100/
-/// legacy_help.txt`, 8,491 B / 67 lines), with its program token normalized to
-/// this CLI's. `--help` and `-h` must print this byte for byte; no clap-rendered
-/// page may leak into those spellings.
-const LEGACY_TOP_LEVEL_HELP: &str = include_str!("golden/fast100/legacy_help.txt");
-
-fn legacy_top_level_help() -> String {
-    LEGACY_TOP_LEVEL_HELP
-        .replace("\r\n", "\n")
-        .replace("claudex-legacy", "claudex")
-}
+#[path = "support/native_help.rs"]
+mod native_help;
 
 fn assert_top_level_help_page(page: &Observed, context: &str) {
     assert_eq!(page.code, Some(0), "{context}: expected rc 0");
@@ -126,15 +115,10 @@ fn assert_top_level_help_page(page: &Observed, context: &str) {
         "{context}: stderr was {:?}",
         page.stderr
     );
-    let expected = legacy_top_level_help();
+    let expected = native_help::top_level();
     assert_eq!(
         page.stdout, expected,
-        "{context}: not legacy's captured top-level page"
-    );
-    assert_eq!(
-        page.stdout.len(),
-        8_484,
-        "{context}: legacy is 8,491 B; after the 7-byte program token this is 8,484 B"
+        "{context}: undeclared difference from the captured top-level help"
     );
 }
 
@@ -218,12 +202,18 @@ fn help_request_wins_over_an_unrecognised_token() {
 #[test]
 fn failed_value_parsers_print_their_reason_once() {
     let cases: &[(&str, &str)] = &[
-        ("--permission-mode", "unsupported permission mode bogus"),
+        (
+            "--permission-mode",
+            "Allowed choices are acceptEdits, bypassPermissions, default, dontAsk, plan.",
+        ),
         (
             "--thinking",
             "Allowed choices are enabled, adaptive, disabled",
         ),
-        ("--effort", "It must be one of: low, medium, high, max"),
+        (
+            "--effort",
+            "It must be one of: low, medium, high, max, none, auto",
+        ),
         (
             "--max-budget-usd",
             "must be a positive number greater than 0",
@@ -504,7 +494,7 @@ fn help_all_is_the_expanded_clap_page() {
     );
     assert_ne!(
         page.stdout,
-        legacy_top_level_help(),
+        native_help::top_level(),
         "--help-all must not degrade to the legacy page"
     );
     let (legacy, _dir) = run(&["--help"]);
@@ -554,7 +544,7 @@ fn mcp_help_keeps_its_own_page() {
     );
     assert_ne!(
         page.stdout,
-        legacy_top_level_help(),
+        native_help::top_level(),
         "mcp --help leaked to the top-level page"
     );
 }

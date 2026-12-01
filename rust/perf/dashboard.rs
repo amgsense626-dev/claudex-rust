@@ -38,29 +38,53 @@ impl Dashboard {
         let avg = store.average();
         let peak = store.peak();
 
-        writeln!(writer, "╔═══════════════════════════════════════════════════════════════════════════════╗")?;
-        writeln!(writer, "║               CLAUDEX PERFORMANCE MONITORING DASHBOARD                        ║")?;
-        writeln!(writer, "╠═══════════════════════════════════════════════════════════════════════════════╣")?;
+        writeln!(
+            writer,
+            "╔═══════════════════════════════════════════════════════════════════════════════╗"
+        )?;
+        writeln!(
+            writer,
+            "║               CLAUDEX PERFORMANCE MONITORING DASHBOARD                        ║"
+        )?;
+        writeln!(
+            writer,
+            "╠═══════════════════════════════════════════════════════════════════════════════╣"
+        )?;
 
         if let Some(latest_metrics) = latest {
             self.render_metrics_section(writer, "CURRENT METRICS", &latest_metrics.metrics)?;
         } else {
-            writeln!(writer, "║  No metrics available                                                         ║")?;
+            writeln!(
+                writer,
+                "║  No metrics available                                                         ║"
+            )?;
         }
 
         if let Some(avg_metrics) = avg {
-            writeln!(writer, "╠═══════════════════════════════════════════════════════════════════════════════╣")?;
+            writeln!(
+                writer,
+                "╠═══════════════════════════════════════════════════════════════════════════════╣"
+            )?;
             self.render_metrics_section(writer, "AVERAGE (RETENTION WINDOW)", &avg_metrics)?;
         }
 
         if let Some(peak_metrics) = peak {
-            writeln!(writer, "╠═══════════════════════════════════════════════════════════════════════════════╣")?;
+            writeln!(
+                writer,
+                "╠═══════════════════════════════════════════════════════════════════════════════╣"
+            )?;
             self.render_metrics_section(writer, "PEAK VALUES", &peak_metrics)?;
         }
 
-        writeln!(writer, "╠═══════════════════════════════════════════════════════════════════════════════╣")?;
+        writeln!(
+            writer,
+            "╠═══════════════════════════════════════════════════════════════════════════════╣"
+        )?;
         self.render_charts(writer, store)?;
-        writeln!(writer, "╚═══════════════════════════════════════════════════════════════════════════════╝")?;
+        writeln!(
+            writer,
+            "╚═══════════════════════════════════════════════════════════════════════════════╝"
+        )?;
 
         Ok(())
     }
@@ -72,7 +96,10 @@ impl Dashboard {
         metrics: &PerformanceMetrics,
     ) -> io::Result<()> {
         writeln!(writer, "║  {:<76} ║", title)?;
-        writeln!(writer, "║  ────────────────────────────────────────────────────────────────────────────  ║")?;
+        writeln!(
+            writer,
+            "║  ────────────────────────────────────────────────────────────────────────────  ║"
+        )?;
 
         writeln!(
             writer,
@@ -118,16 +145,43 @@ impl Dashboard {
     fn render_charts<W: Write>(&self, writer: &mut W, store: &MetricsStore) -> io::Result<()> {
         let samples = store.last_n(60); // Last 60 samples
 
-        writeln!(writer, "║  CPU USAGE (Last 60 samples)                                                  ║")?;
-        writeln!(writer, "║  {:<76}  ║", self.sparkline(&samples, |m| m.metrics.cpu_usage, 100.0))?;
+        writeln!(
+            writer,
+            "║  CPU USAGE (Last 60 samples)                                                  ║"
+        )?;
+        writeln!(
+            writer,
+            "║  {:<76}  ║",
+            self.sparkline(&samples, |m| m.metrics.cpu_usage, 100.0)
+        )?;
 
-        writeln!(writer, "║                                                                               ║")?;
-        writeln!(writer, "║  MEMORY USAGE (Last 60 samples)                                               ║")?;
-        writeln!(writer, "║  {:<76}  ║", self.sparkline(&samples, |m| m.metrics.memory_percent, 100.0))?;
+        writeln!(
+            writer,
+            "║                                                                               ║"
+        )?;
+        writeln!(
+            writer,
+            "║  MEMORY USAGE (Last 60 samples)                                               ║"
+        )?;
+        writeln!(
+            writer,
+            "║  {:<76}  ║",
+            self.sparkline(&samples, |m| m.metrics.memory_percent, 100.0)
+        )?;
 
-        writeln!(writer, "║                                                                               ║")?;
-        writeln!(writer, "║  RESPONSE TIME (Last 60 samples)                                              ║")?;
-        writeln!(writer, "║  {:<76}  ║", self.sparkline_response_time(&samples))?;
+        writeln!(
+            writer,
+            "║                                                                               ║"
+        )?;
+        writeln!(
+            writer,
+            "║  RESPONSE TIME (Last 60 samples)                                              ║"
+        )?;
+        writeln!(
+            writer,
+            "║  {:<76}  ║",
+            self.sparkline_response_time(&samples)
+        )?;
 
         Ok(())
     }

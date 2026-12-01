@@ -554,31 +554,58 @@ pub fn truncate_path_middle(path: &str, max_width: usize) -> String {
 /// of `query` in `text` becomes inverse video. Split into `(text, inverse)`
 /// spans so tests can assert the segmentation without a terminal.
 pub fn highlight_spans(text: &str, query: &str) -> Vec<(String, bool)> {
-    if query.is_empty() || query.len() > text.len() {
+    if query.is_empty() {
         return vec![(text.to_owned(), false)];
     }
     let lowered_text = text.to_lowercase();
     let lowered_query = query.to_lowercase();
-    let mut spans = Vec::new();
-    let mut offset = 0usize;
-    // Byte-wise search mirrors `textLower.indexOf(queryLower)`; all
-    // indexes stay on char boundaries because `query`/`text` are Rust
-    // strings and the highlight is constructed from their own slices.
-    let mut search_from = 0usize;
-    while let Some(found) = lowered_text[search_from..].find(&lowered_query) {
-        let idx = search_from + found;
-        if idx > offset {
-            spans.push((text[offset..idx].to_owned(), false));
+    if !lowered_text.contains(&lowered_query) {
+        return vec![(text.to_owned(), false)];
+    }
+
+    // Each entry pairs the start byte of a source scalar with the start byte
+    // of its lowercased spelling. For example, `İ` expands to `i\u{307}`.
+    // Keep str::to_lowercase above to match the search's contextual Greek
+    // sigma handling; both lowercase forms of sigma have the same byte width.
+    let mut lowered_offset = 0;
+    let mut boundaries: Vec<_> = text
+        .char_indices()
+        .map(|(source, character)| {
+            let start = lowered_offset;
+            lowered_offset += character.to_lowercase().map(char::len_utf8).sum::<usize>();
+            (start, source)
+        })
+        .collect();
+    boundaries.push((lowered_text.len(), text.len()));
+
+    let mut matches: Vec<(usize, usize)> = Vec::new();
+    for (start, matched) in lowered_text.match_indices(&lowered_query) {
+        let end = start + matched.len();
+        // If a hit covers only part of an expansion, highlight the whole
+        // source scalar. Merge overlapping or adjacent source ranges.
+        let first = boundaries.partition_point(|&(lower, _)| lower <= start) - 1;
+        let last = boundaries.partition_point(|&(lower, _)| lower < end);
+        let (source_start, source_end) = (boundaries[first].1, boundaries[last].1);
+        if let Some(previous) = matches.last_mut()
+            && source_start <= previous.1
+        {
+            previous.1 = previous.1.max(source_end);
+        } else {
+            matches.push((source_start, source_end));
         }
-        spans.push((text[idx..idx + query.len()].to_owned(), true));
-        offset = idx + query.len();
-        search_from = offset;
+    }
+
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for (start, end) in matches {
+        if offset < start {
+            spans.push((text[offset..start].to_owned(), false));
+        }
+        spans.push((text[start..end].to_owned(), true));
+        offset = end;
     }
     if offset < text.len() {
         spans.push((text[offset..].to_owned(), false));
-    }
-    if spans.is_empty() {
-        spans.push((text.to_owned(), false));
     }
     spans
 }
@@ -674,15 +701,23 @@ impl GlobalSearchState {
     /// Type one char at the cursor like `useSearchInput` does, reporting
     /// that the host must re-run the search.
     pub fn insert_char(&mut self, character: char) -> SearchOutcome {
+        let mut text = [0; 4];
+        self.insert_text(character.encode_utf8(&mut text))
+    }
+
+    pub(super) fn insert_text(&mut self, text: &str) -> SearchOutcome {
+        if text.is_empty() {
+            return SearchOutcome::Redraw;
+        }
         let offset = self.cursor.min(self.query.chars().count());
-        self.query.insert(
+        self.query.insert_str(
             self.query
                 .char_indices()
                 .nth(offset)
                 .map_or(self.query.len(), |(index, _)| index),
-            character,
+            text,
         );
-        self.cursor = offset + 1;
+        self.cursor = offset + text.chars().count();
         // Focus resets to the top of the new list (`setFocusedIndex(0)`).
         self.focused = None;
         self.preview = None;
@@ -1070,13 +1105,7 @@ impl GlobalSearchState {
         let height = lines.len() as u16;
         let mut buffer = Buffer::empty(Rect::new(0, 0, width.max(1), height));
         Paragraph::new(lines).render(Rect::new(0, 0, width.max(1), height), &mut buffer);
-        super::ui::Rendered {
-            buffer,
-            // `SearchBox.tsx` draws its caret at `cursorOffset`; the frame is
-            // the whole viewport when the host mounts the dialog, so the box
-            // row is the only place a caret can go.
-            caret: Some((self.caret_column(budget, w), search_row)),
-        }
+        super::ui::Rendered::new(buffer, Some((self.caret_column(budget, w), search_row)))
     }
 
     /// [`Self::render`] with an explicit palette (see
@@ -1365,6 +1394,36 @@ mod tests {
         assert_eq!(spans[4], ("HELLO".to_owned(), true));
         assert_eq!(highlight_spans("abc", ""), vec![("abc".to_owned(), false)]);
         assert_eq!(highlight_spans("abc", "z"), vec![("abc".to_owned(), false)]);
+    }
+
+    #[test]
+    fn highlight_spans_maps_unicode_lowercase_offsets_to_original_characters() {
+        assert_eq!(
+            highlight_spans("İA", "a"),
+            vec![("İ".to_owned(), false), ("A".to_owned(), true)]
+        );
+        // A hit on part of an expansion still highlights the entire source
+        // character. Adjacent source hits form one continuous highlight.
+        assert_eq!(
+            highlight_spans("İ", "\u{307}"),
+            vec![("İ".to_owned(), true)]
+        );
+        assert_eq!(highlight_spans("İİ", "i"), vec![("İİ".to_owned(), true)]);
+        // Kelvin sign lowercases to a one-byte ASCII letter. It also makes a
+        // longer original query match a shorter original source string.
+        assert_eq!(
+            highlight_spans("Kx", "x"),
+            vec![("K".to_owned(), false), ("x".to_owned(), true)]
+        );
+        assert_eq!(highlight_spans("k", "K"), vec![("k".to_owned(), true)]);
+        assert_eq!(
+            highlight_spans("ΟΣ", "ς"),
+            vec![("Ο".to_owned(), false), ("Σ".to_owned(), true)]
+        );
+        assert_eq!(
+            highlight_spans("你好ＡＢ", "ｂ"),
+            vec![("你好Ａ".to_owned(), false), ("Ｂ".to_owned(), true)]
+        );
     }
 
     #[test]

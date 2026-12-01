@@ -120,8 +120,8 @@ use std::{
     sync::OnceLock,
 };
 
-use chrono::{SecondsFormat, Utc};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 
 use crate::settings_sync::normalize_git_remote_url;
 
@@ -252,10 +252,10 @@ pub fn find_canonical_git_root(start: &Path) -> Option<PathBuf> {
 /// `resolveCanonicalRoot` (`src/utils/git.ts:123-183`). Any read or validation
 /// failure returns the input root, exactly the legacy `catch` arm.
 fn resolve_canonical_root(git_root: &Path) -> PathBuf {
-    resolve_canonical_root_checked(git_root).unwrap_or_else(|| git_root.to_owned())
+    linked_worktree_main_root(git_root).unwrap_or_else(|| git_root.to_owned())
 }
 
-fn resolve_canonical_root_checked(git_root: &Path) -> Option<PathBuf> {
+pub(crate) fn linked_worktree_main_root(git_root: &Path) -> Option<PathBuf> {
     // A regular repository's `.git` is a directory; `read_to_string` fails and
     // the legacy `try` falls back to the input root.
     let marker = fs::read_to_string(git_root.join(".git")).ok()?;
@@ -1157,7 +1157,9 @@ pub fn stash_to_clean_state(cwd: &Path, message: Option<&str>) -> bool {
         .unwrap_or_else(|| {
             format!(
                 "Claude Code auto-stash - {}",
-                Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
+                OffsetDateTime::now_utc()
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap()
             )
         });
 

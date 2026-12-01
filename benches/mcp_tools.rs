@@ -1,4 +1,4 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion, BenchmarkId};
+use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use serde_json::json;
 use std::time::Duration;
 
@@ -7,33 +7,44 @@ fn bench_mcp_tool_parsing(c: &mut Criterion) {
     let mut group = c.benchmark_group("mcp_tool_parsing");
 
     let tool_calls = vec![
-        ("read", json!({
-            "name": "Read",
-            "input": {"file_path": "/path/to/file.rs"}
-        })),
-        ("edit", json!({
-            "name": "Edit",
-            "input": {
-                "file_path": "/path/to/file.rs",
-                "old_string": "old code",
-                "new_string": "new code"
-            }
-        })),
-        ("bash", json!({
-            "name": "Bash",
-            "input": {
-                "command": "ls -la",
-                "description": "List files"
-            }
-        })),
+        (
+            "read",
+            json!({
+                "name": "Read",
+                "input": {"file_path": "/path/to/file.rs"}
+            }),
+        ),
+        (
+            "edit",
+            json!({
+                "name": "Edit",
+                "input": {
+                    "file_path": "/path/to/file.rs",
+                    "old_string": "old code",
+                    "new_string": "new code"
+                }
+            }),
+        ),
+        (
+            "bash",
+            json!({
+                "name": "Bash",
+                "input": {
+                    "command": "ls -la",
+                    "description": "List files"
+                }
+            }),
+        ),
     ];
 
     for (name, tool_call) in tool_calls {
-        group.bench_with_input(BenchmarkId::from_parameter(name), &tool_call, |b, tool_call| {
-            b.iter(|| {
-                black_box(serde_json::to_string(tool_call).unwrap())
-            });
-        });
+        group.bench_with_input(
+            BenchmarkId::from_parameter(name),
+            &tool_call,
+            |b, tool_call| {
+                b.iter(|| black_box(serde_json::to_string(tool_call).unwrap()));
+            },
+        );
     }
 
     group.finish();
@@ -44,24 +55,35 @@ fn bench_mcp_tool_response(c: &mut Criterion) {
     let mut group = c.benchmark_group("mcp_tool_response");
 
     let responses = vec![
-        ("success_small", json!({
-            "content": [{"type": "text", "text": "File read successfully"}]
-        })),
-        ("success_large", json!({
-            "content": [{"type": "text", "text": "x".repeat(10000)}]
-        })),
-        ("error", json!({
-            "content": [{"type": "text", "text": "Error: file not found"}],
-            "isError": true
-        })),
+        (
+            "success_small",
+            json!({
+                "content": [{"type": "text", "text": "File read successfully"}]
+            }),
+        ),
+        (
+            "success_large",
+            json!({
+                "content": [{"type": "text", "text": "x".repeat(10000)}]
+            }),
+        ),
+        (
+            "error",
+            json!({
+                "content": [{"type": "text", "text": "Error: file not found"}],
+                "isError": true
+            }),
+        ),
     ];
 
     for (name, response) in responses {
-        group.bench_with_input(BenchmarkId::from_parameter(name), &response, |b, response| {
-            b.iter(|| {
-                black_box(serde_json::to_string(response).unwrap())
-            });
-        });
+        group.bench_with_input(
+            BenchmarkId::from_parameter(name),
+            &response,
+            |b, response| {
+                b.iter(|| black_box(serde_json::to_string(response).unwrap()));
+            },
+        );
     }
 
     group.finish();

@@ -1,7 +1,7 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use std::sync::{Arc, Mutex as StdMutex};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use parking_lot::Mutex as ParkingLotMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 fn bench_std_mutex_contention(c: &mut Criterion) {
     c.bench_function("std_mutex_10k_ops", |b| {

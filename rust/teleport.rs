@@ -68,7 +68,6 @@ use crate::api::{ContentBlock, Message, RichMessage};
 use crate::session;
 use crate::tools::{ToolCall, ToolResult};
 
-
 /// `environments.ts:53-56,89-117` and `api.ts` GET call sites — the axios
 /// timeout on every teleport request is 15s. `remote_trigger`'s 20s is its
 /// own tool's, taken from `RemoteTriggerTool.ts:140`.
@@ -3164,8 +3163,7 @@ fn create_session_request_body(
     session_branch: &str,
     seed_bundle_file_id: Option<&str>,
 ) -> Value {
-    let session_context =
-        build_session_context(ctx, options, session_branch, seed_bundle_file_id);
+    let session_context = build_session_context(ctx, options, session_branch, seed_bundle_file_id);
     let mut events = Vec::new();
     if let Some(mode) = &options.permission_mode {
         events.push(json!({

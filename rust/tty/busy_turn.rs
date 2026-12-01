@@ -17,7 +17,8 @@
 //! * `src/utils/handlePromptSubmit.ts:314-351` - while `queryGuard.isActive`,
 //!   Enter routes the trimmed buffer to `enqueue({value, mode:'prompt'})`
 //!   (default priority `next`, `messageQueueManager.ts:128-135`), clears the
-//!   buffer, and starts no nested query.
+//!   buffer, and starts no nested query. An explicit single-line `/effort`
+//!   and the thinking shortcut are local controls for the next request, not prompts.
 //! * `src/hooks/useCancelRequest.ts:87-167` - while a task runs, Esc
 //!   (`chat:cancel`) and Ctrl+C (`app:interrupt`) abort *only* the task; the
 //!   queue and the draft survive (`handleCancel` priority 1, `:95-102`). The
@@ -26,7 +27,9 @@
 //!   double-press exit: neither is reachable from here by design.
 //! * The prompt stays visible during the turn (`REPL.tsx` keeps `PromptInput`
 //!   mounted while `isLoading`); this port paints the draft as rows under
-//!   the live stream band.
+//!   the live stream band. In explicit multiline mode Enter edits and Esc
+//!   leaves the editor without cancelling. Only ordinary mode enqueues and
+//!   lets bare PgUp/PgDn page the stream preview without editing the draft.
 //!
 //! ## Shape: a pure state machine plus one reader thread
 //!
@@ -37,10 +40,9 @@
 //! process-wide input source behind a mutex, so while the pump runs, no other
 //! code may read events - the permission dialog path therefore pauses the
 //! pump (joining the reader, [`DialogPause`]) around itself and resumes it
-//! after. The pump's only screen writes go through
-//! [`super::publish_busy_draft`], which takes the band's own lock, so its
-//! paints serialize with [`super::report_turn_event`] and can never
-//! interleave an erase-and-reprint pair.
+//! after. Draft paints, preview paging and spinner ticks use the band's lock,
+//! serializing with [`super::report_turn_event`]. The reader releases the
+//! keyboard lock before requesting any of these paints.
 //!
 //! ## The raw-mode platform split
 //!
@@ -79,8 +81,8 @@
 //! * The pump starts only for prompt turns. A slash turn's handler owns its
 //!   own event-reading UX (pickers, confirmations) and crossterm serves one
 //!   reader, so slash turns keep the pre-existing behaviour.
-//! * On a terminal too short to arm the live band there is no geometry for
-//!   the draft, and the pump does not start.
+//! * With no spare display row the reader still captures the draft; it becomes
+//!   visible again when the idle prompt takes over.
 //! * A provider request that has parked in a blocking call between two
 //!   `cancel.check()` boundaries only unwinds once it reaches the next one
 //!   (`api.rs`'s transport workers poll the flag between reads; `reqwest`'s
@@ -96,10 +98,13 @@ use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 #[cfg(windows)]
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
-use super::{BandRow, InputEvent, InteractiveState, MultiLineInput, map_key, prompt_editor};
+use super::{
+    InputEvent, InteractiveState, MultiLineInput, cursor::MeasuredText, keybindings, map_key,
+    live_review::Direction, multiline, prompt_editor,
+};
 use crate::command_queue::TurnQueue;
 
-/// Rows the busy draft block asks for at most (prompt line + status line).
+/// Maximum visual rows the busy draft asks for, including a status row.
 /// The band trims the request to the rows its answer leaves free, so answer
 /// + draft never scroll the last screen row.
 pub(crate) const BUSY_DRAFT_MAX_ROWS: usize = 3;
@@ -117,6 +122,8 @@ const PUMP_JOIN: Duration = Duration::from_millis(400);
 pub(crate) enum BusyKeyAction {
     /// Ordinary editing (or a dropped key): the draft block may have changed.
     Redraw,
+    ModeChanged(crate::permissions::PermissionMode),
+    PageStreamPreview(Direction),
     /// Enter committed the draft; it is already in the shared queue.
     Queued(String),
     /// Esc/Ctrl+C with a live task: abort it. The draft and the queue stay
@@ -149,7 +156,7 @@ pub(crate) fn busy_key_route(event: InputEvent) -> BusyRoute {
     match event {
         // Global screen handlers register alongside the prompt in legacy
         // (`useGlobalKeybindings.tsx`, `useCancelRequest.ts:156-220`) - the
-        // prompt never claims ctrl+O / ctrl+T / shift+tab / ctrl+L.
+        // prompt never claims ctrl+O / ctrl+T / ctrl+L.
         InputEvent::ToggleTranscript
         | InputEvent::ToggleTodos
         | InputEvent::Redraw
@@ -159,12 +166,13 @@ pub(crate) fn busy_key_route(event: InputEvent) -> BusyRoute {
         | InputEvent::ScrollToTop
         | InputEvent::ScrollToBottom
         | InputEvent::CopySelection
-        | InputEvent::CycleMode
         | InputEvent::ModelPicker
         | InputEvent::FastMode
-        | InputEvent::ThinkingToggle
         | InputEvent::Picker(_)
         | InputEvent::ToggleShowAll
+        | InputEvent::TranscriptFind
+        | InputEvent::TranscriptFindNext
+        | InputEvent::TranscriptFindPrevious
         | InputEvent::ExitTranscript => BusyRoute::NonPrompt,
         // Ctrl+D during a turn is an exit gesture the pump may not eat; the
         // double-press quit logic lives in the idle loop.
@@ -181,7 +189,13 @@ pub(crate) fn busy_key_route(event: InputEvent) -> BusyRoute {
 #[derive(Debug)]
 pub(crate) struct BusyKeyboard {
     input: MultiLineInput,
+    multiline: multiline::DraftMode,
+    // Keep an explicitly edited draft literal at handoff, even after Esc.
+    literal_draft: bool,
+    pasted_draft: bool,
+    user_bindings: Vec<keybindings::Binding>,
     status: Option<String>,
+    live: Option<super::LiveControls>,
     /// Enter commits, in submission order. Replayed into the real history
     /// store at the fold (the pump's in-memory pushes would race the main
     /// loop's writer for `history.jsonl`).
@@ -199,7 +213,12 @@ impl BusyKeyboard {
     pub fn new(queue: TurnQueue) -> Self {
         Self {
             input: MultiLineInput::new(),
+            multiline: multiline::DraftMode::default(),
+            literal_draft: false,
+            pasted_draft: false,
+            user_bindings: Vec::new(),
             status: None,
+            live: None,
             commits: Vec::new(),
             queue,
             version: 0,
@@ -232,57 +251,112 @@ impl BusyKeyboard {
         self.version != self.painted_version
     }
 
-    /// The draft rows to paint under the band's answer text: the prompt line
-    /// (always, so the human sees the draft line exists) and the status line
-    /// (a commit or a cancel notice).
-    pub fn draft_rows(&self, width: u16) -> Vec<BandRow> {
-        let mut rows: Vec<BandRow> = Vec::new();
-        let draft = self.input.text();
-        // The `>` gutter marks the busy draft as *not* the idle prompt line,
-        // the way legacy separates the queued-commands surface.
-        let body = if draft.is_empty() {
-            "> ".to_owned()
-        } else {
-            format!("> {draft}")
+    fn draft_snapshot(&self) -> DraftSnapshot {
+        DraftSnapshot {
+            text: self.input.text(),
+            caret: self.input.offset(),
+            status: self.status.clone(),
+            multiline: self.multiline.active(),
+        }
+    }
+
+    fn map_key(&self, key: &KeyEvent) -> InputEvent {
+        let mut mapped = map_key(key);
+        let page = matches!(mapped, InputEvent::PageUp | InputEvent::PageDown);
+        if page && !key.modifiers.is_empty() {
+            mapped = InputEvent::Unhandled;
+        }
+        if !self.user_bindings.is_empty()
+            && let Some(stroke) = keybindings::keystroke_from_event(key)
+        {
+            match keybindings::resolve_key(&stroke, &["Global", "Chat"], &self.user_bindings) {
+                keybindings::ResolveResult::Match(action) if action == "chat:cycleMode" => {
+                    mapped = InputEvent::CycleMode;
+                }
+                keybindings::ResolveResult::Match(action) if action == "chat:thinkingToggle" => {
+                    mapped = InputEvent::ThinkingToggle;
+                }
+                keybindings::ResolveResult::Match(action) if action == "chat:toggleMultiline" => {
+                    mapped = InputEvent::ToggleMultiline;
+                }
+                keybindings::ResolveResult::Match(_) | keybindings::ResolveResult::Unbound
+                    if page || matches!(mapped, InputEvent::ToggleMultiline | InputEvent::CycleMode | InputEvent::ThinkingToggle) =>
+                {
+                    return InputEvent::Unhandled;
+                }
+                _ => {}
+            }
+        }
+        if mapped == InputEvent::CycleMode && key.kind != KeyEventKind::Press {
+            return InputEvent::Unhandled;
+        }
+        self.multiline.map_key(key, mapped)
+    }
+
+    fn pump_event(&mut self, event: Event, task_live: bool) -> Option<BusyKeyAction> {
+        let input = match event {
+            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                self.map_key(&key)
+            }
+            Event::Paste(text) => InputEvent::Paste(text),
+            Event::Resize(width, height) => InputEvent::Resize(width, height),
+            _ => return None,
         };
-        push_wrapped(&mut rows, &body, width);
-        if let Some(status) = &self.status {
-            push_wrapped(&mut rows, status, width);
-        }
-        if rows.len() > BUSY_DRAFT_MAX_ROWS {
-            let skip = rows.len() - BUSY_DRAFT_MAX_ROWS;
-            rows.drain(..skip);
-        }
-        rows
+        Some(self.handle(input, task_live))
     }
 
     /// Apply one mapped input event while the turn is busy.
     ///
     /// `task_live` is the `abortSignal` answer of
-    /// `useCancelRequest.ts:129-153`: while true, Esc/Ctrl+C abort the task
-    /// and keep the queue; the pop-queue branch is the idle loop's.
+    /// `useCancelRequest.ts:129-153`: Ctrl+C and ordinary-mode Esc abort a live
+    /// task without touching the queue. In multiline mode Esc finishes editing.
     pub fn handle(&mut self, event: InputEvent, task_live: bool) -> BusyKeyAction {
+        if self.input.is_empty() { self.pasted_draft = false; }
+        if matches!(&event, InputEvent::Paste(_)) { self.pasted_draft = true; }
+        let event = if self.multiline.active() && matches!(event, InputEvent::PageUp | InputEvent::PageDown) {
+            InputEvent::Unhandled
+        } else {
+            event
+        };
+        if event != InputEvent::ThinkingToggle && self.multiline.handle(&event, &mut self.input) {
+            if event == InputEvent::Unhandled {
+                return BusyKeyAction::Redraw;
+            }
+            self.literal_draft = self.multiline.active() || self.input.row_count() != 1 || !self.input.is_empty();
+            self.status = None;
+            return self.bump();
+        }
+        if self.literal_draft && !self.multiline.active() && self.input.row_count() == 1 && self.input.is_empty() {
+            // The old literal was erased. A new ordinary draft can contain a control again.
+            self.literal_draft = false;
+        }
         match busy_key_route(event) {
             BusyRoute::NonPrompt => BusyKeyAction::Redraw,
             BusyRoute::Prompt(event) => match event {
+                InputEvent::CycleMode => {
+                    let Some(live) = self.live.as_ref() else { return BusyKeyAction::Redraw };
+                    let mode = live.cycle();
+                    self.status = None;
+                    self.bump();
+                    BusyKeyAction::ModeChanged(mode)
+                }
+                InputEvent::ThinkingToggle => {
+                    self.status = Some(self.live.as_ref().map_or_else(
+                        || "Busy effort controls unavailable".into(),
+                        |live| live.effort.toggle(),
+                    ));
+                    self.bump()
+                }
+                InputEvent::PageUp => BusyKeyAction::PageStreamPreview(Direction::Older),
+                InputEvent::PageDown => BusyKeyAction::PageStreamPreview(Direction::Newer),
+                InputEvent::Unhandled => BusyKeyAction::Redraw,
                 InputEvent::Char(character) => {
                     self.input.insert_char(character);
                     self.status = None;
                     self.bump()
                 }
                 InputEvent::Paste(text) => {
-                    // Strip control characters EXCEPT the line-editor ones:
-                    // the busy draft is multiline (a pasted paragraph is
-                    // normal, `handlePromptSubmit` carries newlines straight
-                    // into the queued value), unlike the approval dialog's
-                    // single-line feedback field that filters `is_control()`
-                    // wholesale. `\r` drops (line endings arrive as `\n` on
-                    // the wire), `\t` stays and renders as spaces at paint.
-                    let clean: String = text
-                        .chars()
-                        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-                        .collect();
-                    self.input.insert_str(&clean);
+                    self.input.insert_str(&super::clean_multiline_text(&text));
                     self.status = None;
                     self.bump()
                 }
@@ -315,9 +389,32 @@ impl BusyKeyboard {
                     self.bump()
                 }
                 InputEvent::Up | InputEvent::Down => {
-                    // History recall while busy is a deliberate no-op: the
-                    // busy draft is queue-entry material, not the session
-                    // prompt, and the idle navigator must not double-consume.
+                    if event == InputEvent::Up { self.input.move_up(); } else { self.input.move_down(); }
+                    self.bump()
+                }
+                InputEvent::WordLeft | InputEvent::WordRight => {
+                    if event == InputEvent::WordLeft { self.input.word_left(); } else { self.input.word_right(); }
+                    self.bump()
+                }
+                InputEvent::KillToStart | InputEvent::KillToEnd | InputEvent::KillWordBefore => {
+                    match event {
+                        InputEvent::KillToStart => self.input.kill_to_start(),
+                        InputEvent::KillToEnd => self.input.kill_to_end(),
+                        _ => self.input.kill_word_before(),
+                    };
+                    self.bump()
+                }
+                InputEvent::DeleteWordAfter => {
+                    self.input.delete_word_after();
+                    self.bump()
+                }
+                InputEvent::BackspaceToken => {
+                    if self.input.delete_token_before().is_none() { self.input.backspace(); }
+                    self.bump()
+                }
+                InputEvent::Resize(width, _) => {
+                    self.input
+                        .set_columns(super::input_body_columns_for(width, true));
                     self.bump()
                 }
                 InputEvent::Tab | InputEvent::BackTab => self.bump(),
@@ -340,9 +437,48 @@ impl BusyKeyboard {
                     if trimmed.is_empty() || trimmed == "/" {
                         return self.bump();
                     }
+                    if !self.literal_draft && !raw.contains(['\n', '\r'])
+                        && let Some(command) = crate::slash::parse(trimmed)
+                        && command.name == "bypass" && !command.is_mcp
+                    {
+                        self.input.clear();
+                        let Some(live) = &self.live else {
+                            self.status = Some("Bypass requires a local interactive session.".into());
+                            return self.bump();
+                        };
+                        let change = match command.arguments.trim() { "on" => Some(true), "off" => Some(false), _ => None };
+                        if !live.slash_enabled || (self.pasted_draft && change == Some(true)) {
+                            self.status = Some("Bypass not changed. Type /bypass on in a local prompt to opt in.".into());
+                        } else if let Some(on) = change {
+                            match live.set_bypass(on) {
+                                Ok(mode) => {
+                                    self.status = None;
+                                    self.bump();
+                                    return BusyKeyAction::ModeChanged(mode);
+                                }
+                                Err(error) => self.status = Some(error.to_string()),
+                            }
+                        } else {
+                            self.status = Some(format!("Permission: {}. Usage: /bypass on | /bypass off", live.mode().as_str()));
+                        }
+                        return self.bump();
+                    }
+                    if !self.literal_draft && !raw.contains(['\n', '\r'])
+                        && self.live.as_ref().is_none_or(|live| live.slash_enabled)
+                        && let Some(command) = crate::slash::parse(trimmed)
+                        && command.name == "effort" && !command.is_mcp
+                    {
+                        self.status = Some(self.live.as_ref().map_or_else(
+                            || "Busy effort controls unavailable".into(),
+                            |live| live.effort.command(command.arguments),
+                        ));
+                        self.input.clear();
+                        return self.bump();
+                    }
                     let submitted = prompt_editor::expand_pasted_text(trimmed, &Default::default());
                     if self.queue.enqueue_user_prompt(&submitted).is_some() {
                         self.input.clear();
+                        self.literal_draft = false;
                         self.status = Some("queued for next turn".into());
                         self.commits.push(submitted.clone());
                         self.bump();
@@ -375,6 +511,9 @@ impl BusyKeyboard {
     fn into_fold(self) -> BusyFold {
         BusyFold {
             draft: self.input.text(),
+            caret: self.input.offset(),
+            multiline: self.multiline,
+            literal_draft: self.literal_draft,
             commits: self.commits,
             status: self.status,
             interrupted: self.interrupted,
@@ -387,21 +526,33 @@ impl BusyKeyboard {
     }
 }
 
+struct DraftSnapshot {
+    text: String,
+    caret: usize,
+    status: Option<String>,
+    multiline: bool,
+}
+
+pub(super) fn next_turn_draft(width: u16) -> (Vec<String>, bool, Option<(u16, usize)>) {
+    with_keyboard(|kb| {
+        kb.status = None;
+        let snapshot = kb.draft_snapshot();
+        kb.painted_version = kb.version;
+        let (rows, caret) = snapshot.layout(width);
+        (rows, snapshot.multiline, caret)
+    }).unwrap_or_default()
+}
+
 /// What a finished turn hands back to the main loop.
+#[derive(Default)]
 pub(crate) struct BusyFold {
     pub draft: String,
+    caret: usize,
+    multiline: multiline::DraftMode,
+    literal_draft: bool,
     pub commits: Vec<String>,
     pub status: Option<String>,
     pub interrupted: bool,
-}
-
-fn push_wrapped(rows: &mut Vec<BandRow>, text: &str, width: u16) {
-    for row in super::wrap_band_text(text, width) {
-        rows.push(BandRow {
-            prefix: String::new(),
-            text: row,
-        });
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -484,24 +635,20 @@ static KEYBOARD_CANCELLED: AtomicBool = AtomicBool::new(false);
 /// actually aborted (the draft and the queue are never touched here -
 /// `useCancelRequest.ts` keeps both).
 pub(crate) fn cancel_registered_turn() -> bool {
-    let cancelled = {
-        let Ok(slot) = interrupt_slot().lock() else {
-            return false;
-        };
-        let Some(registered) = slot.as_ref() else {
-            return false;
-        };
-        if registered.token.is_cancelled() {
-            false
-        } else {
-            registered.token.cancel();
-            true
-        }
+    let Ok(slot) = interrupt_slot().lock() else {
+        return false;
     };
-    if cancelled {
-        KEYBOARD_CANCELLED.store(true, Ordering::SeqCst);
+    let Some(registered) = slot.as_ref() else {
+        return false;
+    };
+    if registered.token.is_cancelled() {
+        return false;
     }
-    cancelled
+    // Publish the source before waking the host. Once it sees the cancelled
+    // token it can return from ask and consume the marker immediately.
+    KEYBOARD_CANCELLED.store(true, Ordering::SeqCst);
+    registered.token.cancel();
+    true
 }
 
 /// Take the keyboard-cancel flag (read + reset). True only if the *last*
@@ -525,7 +672,34 @@ fn reader_slot() -> &'static Mutex<Option<JoinHandle<()>>> {
     READER.get_or_init(|| Mutex::new(None))
 }
 
+/// Result of a bounded reader handoff.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandoffError {
+    TimedOut,
+}
+
+impl std::fmt::Display for HandoffError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut => formatter.write_str("busy keyboard reader did not stop in time"),
+        }
+    }
+}
+
+impl std::error::Error for HandoffError {}
+
 static PUMP_RUNNING: AtomicBool = AtomicBool::new(false);
+// A dialog's caller may translate the failure into a tool result or MCP
+// Cancel. Keep it latched so run_tui still exits even if cleanup later joins.
+static HANDOFF_FAILED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn check_handoff() -> Result<(), HandoffError> {
+    if HANDOFF_FAILED.load(Ordering::SeqCst) {
+        Err(HandoffError::TimedOut)
+    } else {
+        Ok(())
+    }
+}
 
 /// Whether the busy pump owns the keyboard.
 pub(crate) fn pump_is_running() -> bool {
@@ -534,25 +708,41 @@ pub(crate) fn pump_is_running() -> bool {
 
 /// Start the busy keyboard pump for the turn that just armed the live band.
 ///
-/// Only `run_tui` calls it, and only when [`super::stream_band_live`] is
-/// true and the action is a plain prompt turn. Installs a fresh
+/// `run_tui` starts this for prompt-bearing actions on Windows. Installs a fresh
 /// [`BusyKeyboard`] sharing the host's [`TurnQueue`], then spawns the reader.
-pub(crate) fn start(queue: TurnQueue) {
-    install(queue);
+pub(crate) fn start(
+    queue: TurnQueue,
+    user_bindings: &[keybindings::Binding],
+    live: Option<super::LiveControls>,
+) -> Result<(), HandoffError> {
+    install_with_bindings(queue, user_bindings, live)?;
     spawn_reader();
+    check_handoff()
 }
 
-/// Install a fresh keyboard for the turn and stop any leaked previous
-/// reader, without spawning. Split out so the lifecycle tests exercise the
-/// slot protocol without ever touching a console.
-fn install(queue: TurnQueue) {
-    stop_and_join();
+#[cfg(test)]
+fn install(queue: TurnQueue) -> Result<(), HandoffError> {
+    install_with_bindings(queue, &[], None)
+}
+
+/// Stop and join any previous reader before replacing the turn's keyboard.
+fn install_with_bindings(
+    queue: TurnQueue,
+    user_bindings: &[keybindings::Binding],
+    live: Option<super::LiveControls>,
+) -> Result<(), HandoffError> {
+    stop_and_join()?;
+    check_handoff()?;
     // A cancel that was never folded (a handler that returned early with `?`)
     // must not mislabel the next turn's outcome.
     KEYBOARD_CANCELLED.store(false, Ordering::SeqCst);
     if let Ok(mut slot) = keyboard_slot().lock() {
-        *slot = Some(BusyKeyboard::new(queue));
+        let mut keyboard = BusyKeyboard::new(queue);
+        keyboard.user_bindings = user_bindings.to_vec();
+        keyboard.live = live;
+        *slot = Some(keyboard);
     }
+    Ok(())
 }
 
 /// Whether a busy keyboard is installed for the current turn (pump running
@@ -565,12 +755,10 @@ pub(crate) fn busy_turn_active() -> bool {
 }
 
 fn spawn_reader() {
-    // Platform split, deliberate - see the module docs. On Windows the pump
-    // holds raw mode (input flags only; host output is unaffected) and owns
-    // the keyboard per key. On Unix the console stays cooked so the host's
-    // bare-`\n` stdout writes are never exposed to `cfmakeraw`; input then
-    // arrives line-buffered and the pump still queues whole typed lines at
-    // their Enter, with Ctrl+C flowing through the existing SIGINT bridge.
+    let mut slot = reader_slot().lock().unwrap_or_else(|err| err.into_inner());
+    if slot.is_some() || check_handoff().is_err() {
+        return;
+    }
     #[cfg(windows)]
     if enable_raw_mode().is_err() {
         return;
@@ -580,11 +768,7 @@ fn spawn_reader() {
         .name("claudex-busy-keyboard".into())
         .spawn(pump_loop)
     {
-        Ok(handle) => {
-            if let Ok(mut slot) = reader_slot().lock() {
-                *slot = Some(handle);
-            }
-        }
+        Ok(handle) => *slot = Some(handle),
         Err(_) => {
             PUMP_RUNNING.store(false, Ordering::SeqCst);
             #[cfg(windows)]
@@ -594,38 +778,49 @@ fn spawn_reader() {
 }
 
 /// Stop the pump (leaving the keyboard installed so a dialog can resume it).
-fn stop_and_join() {
-    if !PUMP_RUNNING.swap(false, Ordering::SeqCst) {
-        return;
-    }
-    let handle = reader_slot().lock().ok().and_then(|mut slot| slot.take());
-    // The reader notices the flag within one poll ([`PUMP_POLL`]); the join
-    // bound tolerates a terminal that answers nothing by giving up - the
-    // abandoned thread holds no lock at that point (paints go through the
-    // band lock, which it only ever takes for one keystroke).
-    if let Some(handle) = handle {
-        let deadline = Instant::now() + PUMP_JOIN;
-        while Instant::now() < deadline {
-            if handle.is_finished() {
-                let _ = handle.join();
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
+fn stop_and_join() -> Result<(), HandoffError> {
+    let mut slot = reader_slot().lock().unwrap_or_else(|err| err.into_inner());
+    PUMP_RUNNING.store(false, Ordering::SeqCst);
+    match join_reader(&mut slot, PUMP_JOIN) {
+        Ok(false) => {}
+        Ok(true) => {
+            // Only a pump that had a handle owned raw mode. An idempotent
+            // second fold must not take it away from the idle loop.
+            #[cfg(windows)]
+            let _ = disable_raw_mode();
+        }
+        Err(error) => {
+            HANDOFF_FAILED.store(true, Ordering::SeqCst);
+            return Err(error);
         }
     }
-    // The pump owned raw mode on Windows (input flags only); give the cooked
-    // console back so the dialog's own enable-drive-restore sequence sees
-    // the handoff contract it documents. On Unix the pump never touched the
-    // mode, and there is nothing to restore.
-    #[cfg(windows)]
-    let _ = disable_raw_mode();
+    Ok(())
+}
+
+fn join_reader(slot: &mut Option<JoinHandle<()>>, timeout: Duration) -> Result<bool, HandoffError> {
+    let Some(handle) = slot.as_ref() else {
+        return Ok(false);
+    };
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            // Keep the handle in the slot; never detach a reader on timeout.
+            return Err(HandoffError::TimedOut);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(5)));
+    }
+    let _ = slot.take().unwrap().join();
+    Ok(true)
 }
 
 /// Fold the pump result. Stops the reader, releases raw mode, and takes the
 /// [`BusyKeyboard`] out so the main loop owns the draft again. Returns `None`
 /// when no pump ran this turn, so the caller can fold unconditionally.
 pub(crate) fn fold() -> Option<BusyFold> {
-    stop_and_join();
+    if stop_and_join().is_err() {
+        return None;
+    }
     let keyboard = keyboard_slot()
         .lock()
         .ok()
@@ -662,18 +857,15 @@ pub(crate) struct DialogPause {
 }
 
 impl DialogPause {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new() -> Result<Self, HandoffError> {
+        if HANDOFF_FAILED.load(Ordering::SeqCst) {
+            return Err(HandoffError::TimedOut);
+        }
         let was_running = pump_is_running();
         if was_running {
-            stop_and_join();
+            stop_and_join()?;
         }
-        Self { was_running }
-    }
-}
-
-impl Default for DialogPause {
-    fn default() -> Self {
-        Self::new()
+        Ok(Self { was_running })
     }
 }
 
@@ -694,9 +886,8 @@ impl Drop for DialogPause {
 
 /// The reader loop: own the terminal's events while the main thread is parked
 /// in the host handler, route them through the pure [`BusyKeyboard`] state
-/// machine, and repaint the draft through [`super::publish_busy_draft`] -
-/// the band lock, the only paint path that is safe against
-/// `report_turn_event`'s erase-and-reprint pairs.
+/// machine, and dispatch preview paging and draft repaints after releasing
+/// the keyboard lock. Both paint paths serialize with `report_turn_event`.
 ///
 /// The poll timeout doubles as the busy frame's clock ([`super::publish_turn_tick`]).
 /// This thread is the only thing in the program that runs on a timer while a turn
@@ -724,36 +915,18 @@ fn pump_loop() {
         let Ok(ev) = event::read() else {
             return;
         };
-        let changed = match &ev {
-            Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
-                route_key(key)
+        let live = turn_is_live();
+        if let Some(action) = with_keyboard(|kb| kb.pump_event(ev, live)).flatten() {
+            match action {
+                BusyKeyAction::ModeChanged(mode) => super::publish_busy_mode(mode),
+                BusyKeyAction::PageStreamPreview(direction) => super::page_stream_preview(direction),
+                BusyKeyAction::Interrupt => {
+                    cancel_registered_turn();
+                }
+                BusyKeyAction::Queued(_) | BusyKeyAction::Redraw => {}
             }
-            Event::Paste(text) => {
-                let text = text.clone();
-                with_keyboard(|kb| kb.handle(InputEvent::Paste(text), turn_is_live())).is_some()
-            }
-            _ => false,
-        };
-        if changed {
             refresh_draft();
         }
-    }
-}
-
-/// Route one key through the state machine. The interrupt fires outside the
-/// keyboard lock (the provider token slot is a different lock; holding both
-/// would invite an order the band lock could deadlock against).
-fn route_key(key: &KeyEvent) -> bool {
-    let event = map_key(key);
-    let Some(action) = with_keyboard(|kb| kb.handle(event, turn_is_live())) else {
-        return false;
-    };
-    match action {
-        BusyKeyAction::Interrupt => {
-            cancel_registered_turn();
-            true
-        }
-        BusyKeyAction::Queued(_) | BusyKeyAction::Redraw => true,
     }
 }
 
@@ -769,26 +942,85 @@ fn with_keyboard<R>(f: impl FnOnce(&mut BusyKeyboard) -> R) -> Option<R> {
 /// the pump would otherwise not notice until the next keystroke. Forces a
 /// snapshot of the current rows and publishes them.
 pub(crate) fn republish_draft() {
-    if !pump_is_running() && !busy_turn_active() {
-        return;
-    }
-    // `TurnFinished` clears both the frame and the draft. A tool result that is
-    // committed right after it (a local slash-command result goes through the
-    // same path) must not resurrect the empty `>` prompt line into scrollback.
-    if !super::band_frame_live() {
+    if (!pump_is_running() && !busy_turn_active()) || !super::band_frame_live() {
         return;
     }
     super::publish_busy_draft(&|width| {
-        with_keyboard(|kb| {
-            let rows = kb.draft_rows(width);
+        let snapshot = with_keyboard(|kb| {
             kb.painted_version = kb.version;
-            rows
+            kb.draft_snapshot()
+        });
+        snapshot.map_or_else(Default::default, |draft| {
+            let (rows, caret) = draft.layout(width);
+            (rows, draft.multiline, caret)
         })
-        .unwrap_or_default()
-        .into_iter()
-        .map(|row| format!("{}{}", row.prefix, row.text))
-        .collect()
     });
+}
+
+impl DraftSnapshot {
+    #[cfg(test)]
+    fn rows(&self, width: u16) -> Vec<String> {
+        self.layout(width).0
+    }
+
+    fn layout(&self, width: u16) -> (Vec<String>, Option<(u16, usize)>) {
+        if self.text.is_empty() && self.status.is_none() && !self.multiline {
+            return (Vec::new(), None);
+        }
+        let mut cursor = None;
+        let status = self
+            .status
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| MeasuredText::without_normalization(s, usize::from(width.max(1))));
+        let room = BUSY_DRAFT_MAX_ROWS - usize::from(self.multiline);
+        let status_rows = status.as_ref().map_or(0, |s| s.line_count().min(room - 1));
+        let mut rows = Vec::new();
+        if self.multiline && width > 0 {
+            rows.push(multiline::hint(usize::from(width)).to_owned());
+        }
+        if let Some(status) = status {
+            for index in status.line_count() - status_rows..status.line_count() {
+                rows.push(status.line_text(index).to_owned());
+            }
+        }
+        if self.text.is_empty() {
+            let prefix = if super::input_prefix(width, true).is_empty() { "" } else { "> " };
+            cursor = Some((prefix.len() as u16, rows.len()));
+            rows.push(prefix.to_owned());
+        } else {
+            let caret = self.caret
+                + 3 * self
+                    .text
+                    .chars()
+                    .take(self.caret)
+                    .filter(|&c| c == '\t')
+                    .count();
+            let measured = MeasuredText::without_normalization(
+                &self.text.replace('\t', "    "),
+                super::input_body_columns_for(width, true),
+            );
+            let room = room - status_rows;
+            // The band can trim this window from the head again on a short screen.
+            let (caret_row, caret_col) = measured.position(caret);
+            let end = caret_row + 1;
+            for index in end.saturating_sub(room)..end {
+                let prefix = if super::input_prefix(width, true).is_empty() {
+                    ""
+                } else if index == 0 {
+                    "> "
+                } else {
+                    "  "
+                };
+                if index == caret_row {
+                    let column = (prefix.len() + caret_col).min(usize::from(width.saturating_sub(1)));
+                    cursor = Some((column as u16, rows.len()));
+                }
+                rows.push(format!("{prefix}{}", measured.line_text(index)));
+            }
+        }
+        (rows, cursor)
+    }
 }
 
 /// Repaint the draft block if the state machine moved since the last paint.
@@ -810,6 +1042,9 @@ fn refresh_draft() {
 pub(crate) fn apply_fold(state: &mut InteractiveState, folded: BusyFold) {
     let BusyFold {
         draft,
+        caret,
+        multiline,
+        literal_draft,
         commits,
         status,
         interrupted,
@@ -827,11 +1062,16 @@ pub(crate) fn apply_fold(state: &mut InteractiveState, folded: BusyFold) {
     if interrupted && state.status.is_none() {
         state.status = Some("turn interrupted - queued prompts kept".into());
     }
-    let trimmed = draft.trim();
-    if !trimmed.is_empty() && state.input.is_empty() {
+    if state.multiline.active() || state.input.row_count() != 1 || !state.input.is_empty() {
+        return;
+    }
+    if multiline.active() || !draft.is_empty() {
         state.input.set_text(&draft);
-        state.maybe_truncate_input_to_placeholder();
-        state.input.end();
+        state.input.set_offset(caret);
+        state.multiline = multiline;
+        if !literal_draft {
+            state.maybe_truncate_input_to_placeholder();
+        }
     }
 }
 
@@ -885,21 +1125,228 @@ mod tests {
     fn drive(kb: &mut BusyKeyboard, events: Vec<Event>, task_live: bool) -> Vec<BusyKeyAction> {
         events
             .into_iter()
-            .filter_map(|ev| match ev {
-                Event::Key(key)
-                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                {
-                    Some(kb.handle(map_key(&key), task_live))
-                }
-                Event::Paste(text) => Some(kb.handle(InputEvent::Paste(text), task_live)),
-                _ => None,
-            })
+            .filter_map(|event| kb.pump_event(event, task_live))
             .collect()
     }
 
     // -----------------------------------------------------------------
     // The producer: typing while busy, Enter enqueues
     // -----------------------------------------------------------------
+
+    fn key_record(code: KeyCode, kind: KeyEventKind) -> Event {
+        Event::Key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind))
+    }
+
+    #[test]
+    fn busy_multiline_coalesces_windows_enters_and_esc_keeps_the_draft() {
+        let (mut kb, queue) = keyboard();
+        let toggle = KeyCode::F(6);
+        let ctrl_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
+        drive(&mut kb, vec![press(toggle)], true);
+        assert_eq!(kb.draft_snapshot().rows(80), [multiline::HINT, "> "]);
+        assert!(kb.draft_snapshot().rows(12)[0].contains("Esc"));
+        let events = vec![
+            key_record(toggle, KeyEventKind::Repeat),
+            key_record(toggle, KeyEventKind::Release),
+            press(KeyCode::Char('甲')),
+            press(KeyCode::Enter),
+            Event::Key(ctrl_enter),
+            press(KeyCode::Enter),
+            Event::Key(ctrl_enter),
+            press(KeyCode::Char('?')),
+        ];
+        drive(&mut kb, events, true);
+        assert!(kb.multiline.active());
+        assert_eq!(kb.input.text(), "甲\n\n?");
+        assert_eq!(kb.draft_snapshot().rows(80).len(), BUSY_DRAFT_MAX_ROWS);
+        assert!(queue.is_empty());
+        assert_eq!(
+            kb.pump_event(press(KeyCode::Esc), true),
+            Some(BusyKeyAction::Redraw)
+        );
+        assert!(!kb.multiline.active());
+        assert!(!kb.interrupted());
+        assert_eq!(kb.input.text(), "甲\n\n?");
+        assert!(
+            !kb.draft_snapshot()
+                .rows(80)
+                .iter()
+                .any(|row| row == multiline::HINT)
+        );
+        drive(&mut kb, vec![press(KeyCode::Enter)], true);
+        assert_eq!(queued_texts(&queue), ["甲\n\n?"]);
+    }
+
+    #[test]
+    fn busy_multiline_only_binds_the_winning_toggle_and_respects_f6_overrides() {
+        let binding = |context: &str, key: &str, action: Option<&str>| keybindings::Binding {
+            context: Some(context.to_owned()),
+            chord: keybindings::parse_chord(key),
+            action: action.map(str::to_owned),
+        };
+        let (mut kb, queue) = keyboard();
+        let toggle = Some("chat:toggleMultiline");
+        kb.user_bindings = vec![
+            binding("Chat", "f6", None),
+            binding("Chat", "?", toggle),
+            binding("Transcript", "f7", toggle),
+            binding("Chat", "x", Some("chat:submit")),
+        ];
+        let keys = [KeyCode::F(6), KeyCode::F(7), KeyCode::Char('x')];
+        drive(&mut kb, keys.map(press).to_vec(), true);
+        assert!(!kb.multiline.active());
+        assert_eq!(kb.input.text(), "x");
+        assert!(queue.is_empty());
+        let rebound = KeyCode::Char('?');
+        drive(
+            &mut kb,
+            vec![
+                press(rebound),
+                key_record(rebound, KeyEventKind::Repeat),
+                key_record(rebound, KeyEventKind::Release),
+            ],
+            true,
+        );
+        assert!(kb.multiline.active());
+        assert_eq!(kb.input.text(), "x");
+        drive(&mut kb, vec![press(rebound)], true);
+        assert!(!kb.multiline.active());
+        for action in [None, Some("unknown:action"), Some("chat:stash")] {
+            kb.user_bindings = vec![
+                binding("Chat", "f6", toggle),
+                binding("Global", "f6", action),
+            ];
+            drive(&mut kb, vec![press(KeyCode::F(6))], true);
+            assert!(!kb.multiline.active(), "F6 override: {action:?}");
+        }
+    }
+
+    #[test]
+    fn busy_page_records_review_without_editing_or_queuing() {
+        let (mut kb, queue) = keyboard();
+        drive(&mut kb, typed("ab"), true);
+        kb.pump_event(press(KeyCode::Left), true);
+        kb.status = Some("keep".into());
+        let version = kb.version;
+        for (key, direction) in [(KeyCode::PageUp, Direction::Older), (KeyCode::PageDown, Direction::Newer)] {
+            for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
+                assert_eq!(kb.pump_event(key_record(key, kind), true), Some(BusyKeyAction::PageStreamPreview(direction)));
+                for mods in [KeyModifiers::SHIFT, KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::SUPER] {
+                    let ev = Event::Key(KeyEvent::new_with_kind(key, mods, kind));
+                    assert_eq!(kb.pump_event(ev, true), Some(BusyKeyAction::Redraw));
+                }
+            }
+            assert_eq!(kb.pump_event(key_record(key, KeyEventKind::Release), true), None);
+        }
+        assert_eq!(kb.version, version);
+        assert_eq!(kb.input.offset(), 1);
+        assert_eq!(kb.input.text(), "ab");
+        assert_eq!(kb.status.as_deref(), Some("keep"));
+        assert!(queue.is_empty() && kb.commits.is_empty() && !kb.interrupted());
+        kb.pump_event(press(KeyCode::Char('x')), true);
+        assert_eq!(kb.pump_event(press(KeyCode::Enter), true), Some(BusyKeyAction::Queued("axb".into())));
+        let interrupt = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(kb.pump_event(interrupt, true), Some(BusyKeyAction::Interrupt));
+        assert_eq!(queued_texts(&queue), ["axb"]);
+    }
+
+    #[test]
+    fn busy_page_respects_overrides_and_the_focused_multiline_editor() {
+        let (mut kb, queue) = keyboard();
+        let binding = |context: &str, action: Option<&str>| keybindings::Binding {
+            context: Some(context.into()),
+            chord: keybindings::parse_chord("pageup"),
+            action: action.map(str::to_owned),
+        };
+        for context in ["Chat", "Global"] {
+            for action in [None, Some("chat:stash"), Some("unknown:action")] {
+                kb.user_bindings = vec![binding(context, action)];
+                assert_eq!(kb.pump_event(press(KeyCode::PageUp), true), Some(BusyKeyAction::Redraw));
+                assert_eq!(kb.version, 0);
+            }
+        }
+        kb.user_bindings = vec![binding("Transcript", None)];
+        assert_eq!(kb.pump_event(press(KeyCode::PageUp), true), Some(BusyKeyAction::PageStreamPreview(Direction::Older)));
+        kb.user_bindings.push(binding("Chat", Some("chat:toggleMultiline")));
+        kb.pump_event(press(KeyCode::PageUp), true);
+        assert!(kb.multiline.active());
+        kb.user_bindings.clear();
+        drive(&mut kb, vec![press(KeyCode::Char('x')), press(KeyCode::Enter)], true);
+        let version = kb.version;
+        for key in [KeyCode::PageUp, KeyCode::PageDown] {
+            assert_eq!(kb.pump_event(press(key), true), Some(BusyKeyAction::Redraw));
+        }
+        assert_eq!(kb.version, version);
+        kb.pump_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)), true);
+        assert_eq!(kb.input.text(), "x\n");
+        assert!(kb.multiline.active() && queue.is_empty());
+        assert_eq!(kb.pump_event(press(KeyCode::Esc), true), Some(BusyKeyAction::Redraw));
+        assert!(!kb.multiline.active() && !kb.interrupted());
+        assert_eq!(kb.pump_event(press(KeyCode::PageUp), true), Some(BusyKeyAction::PageStreamPreview(Direction::Older)));
+        assert_eq!(kb.pump_event(press(KeyCode::Esc), true), Some(BusyKeyAction::Interrupt));
+    }
+
+    #[test]
+    fn busy_effort_is_a_control_not_a_queued_prompt() {
+        let (mut kb, queue) = keyboard();
+        let live = super::super::LiveControls::new(crate::permissions::PermissionMode::Default, false, true);
+        kb.live = Some(live.clone());
+        for arg in ["high", "low", "medium", "max", "none", "auto", "status", "bad argument"] {
+            drive(&mut kb, typed(&format!("/effort {arg}")), true);
+            assert_eq!(kb.pump_event(press(KeyCode::Enter), true), Some(BusyKeyAction::Redraw));
+            assert!(kb.input().is_empty());
+            assert!(kb.status.as_deref().unwrap().contains("next request"));
+        }
+        let mut saved = Vec::new();
+        live.effort.commit(|level| { saved.push(level.map(str::to_owned)); Ok::<_, ()>(()) }).unwrap();
+        assert_eq!(saved.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [Some("high"), Some("low"), Some("medium"), Some("max"), Some("none"), None]);
+        assert!(queue.is_empty() && kb.commits().is_empty() && !kb.interrupted());
+
+        drive(&mut kb, typed("keep draft"), true);
+        kb.pump_event(press(KeyCode::Left), true);
+        let caret = kb.input().offset();
+        let alt_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT);
+        kb.pump_event(Event::Key(alt_t), true);
+        assert!(kb.status.as_deref().unwrap().contains("thinking switch off"));
+        assert_eq!(kb.input().text(), "keep draft");
+        assert_eq!(kb.input().offset(), caret);
+        assert!(queue.is_empty() && kb.commits().is_empty() && !kb.interrupted());
+    }
+
+    #[test]
+    fn busy_effort_preserves_f6_literals_multiline_and_lookalikes() {
+        let (mut kb, queue) = keyboard();
+        drive(&mut kb, vec![press(KeyCode::F(6)), Event::Paste("/effort high".into()),
+            press(KeyCode::Esc), press(KeyCode::Enter)], true);
+        for raw in ["/effort high\ncontext", "/effort medium\n", "//effort auto", "/effortful low"] {
+            drive(&mut kb, vec![Event::Paste(raw.into()), press(KeyCode::Enter)], true);
+        }
+        assert_eq!(queued_texts(&queue), ["/effort high", "/effort high\ncontext", "/effort medium", "//effort auto", "/effortful low"]);
+        let before = kb.commits().len();
+        // Erasing the previous literal starts a new ordinary draft. Even a host
+        // without live controls must never submit that control as model input.
+        drive(&mut kb, vec![press(KeyCode::F(6)), press(KeyCode::Char('x')),
+            press(KeyCode::Esc), press(KeyCode::Backspace),
+            Event::Paste("/effort high".into()), press(KeyCode::Enter)], true);
+        assert_eq!(kb.commits().len(), before);
+        assert!(kb.status.as_deref().unwrap().contains("unavailable"));
+    }
+
+    #[test]
+    fn ordinary_busy_key_records_can_queue_two_prompts_back_to_back() {
+        let (mut kb, queue) = keyboard();
+        let keys = [
+            KeyCode::Char('a'),
+            KeyCode::Enter,
+            KeyCode::Char('b'),
+            KeyCode::Enter,
+        ];
+        let actions = drive(&mut kb, keys.map(press).to_vec(), true);
+        assert_eq!(actions[1], BusyKeyAction::Queued("a".into()));
+        assert_eq!(actions[3], BusyKeyAction::Queued("b".into()));
+        assert_eq!(queued_texts(&queue), ["a", "b"]);
+    }
 
     #[test]
     fn characters_edit_the_draft_and_enter_enqueues_a_next_priority_prompt() {
@@ -982,12 +1429,16 @@ mod tests {
     }
 
     #[test]
-    fn paste_while_busy_folds_into_the_draft_and_commits_like_typing() {
+    fn busy_paste_preserves_tabs_and_normalizes_line_endings_before_queueing() {
         let (mut kb, queue) = keyboard();
-        kb.handle(InputEvent::Paste("line one\nline two\r".into()), true);
-        assert_eq!(kb.input().text(), "line one\nline two");
+        kb.handle(
+            InputEvent::Paste("line\tone\r\n\x1b[31mred\x1b[0m\x07 two\r\r\n尾".into()),
+            true,
+        );
+        let expected = "line\tone\nred two\n\n尾";
+        assert_eq!(kb.input().text(), expected);
         kb.handle(InputEvent::Submit, true);
-        assert_eq!(queued_texts(&queue), vec!["line one\nline two"]);
+        assert_eq!(queued_texts(&queue), [expected]);
     }
 
     // -----------------------------------------------------------------
@@ -1065,6 +1516,43 @@ mod tests {
     }
 
     #[test]
+    fn busy_mode_key_handles_both_windows_encodings_once_and_preserves_draft() {
+        use crate::permissions::PermissionMode as Mode;
+        let (mut kb, queue) = keyboard();
+        let live = super::super::LiveControls::new(Mode::Plan, true, true);
+        kb.live = Some(live.clone());
+        drive(&mut kb, typed("next"), true);
+        let mut key = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
+        assert_eq!(kb.pump_event(Event::Key(key), true), Some(BusyKeyAction::ModeChanged(Mode::BypassPermissions)));
+        key.kind = KeyEventKind::Repeat;
+        assert_eq!(kb.pump_event(Event::Key(key), true), Some(BusyKeyAction::Redraw));
+        assert_eq!(live.mode(), Mode::BypassPermissions);
+        key.kind = KeyEventKind::Release;
+        assert_eq!(kb.pump_event(Event::Key(key), true), None);
+        assert_eq!(kb.pump_event(press(KeyCode::BackTab), true), Some(BusyKeyAction::ModeChanged(Mode::Default)));
+        assert_eq!(kb.input().text(), "next");
+        assert!(queue.is_empty());
+        drive(&mut kb, vec![press(KeyCode::F(6)), Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT))], true);
+        assert_eq!(live.mode(), Mode::Default);
+    }
+
+    #[test]
+    fn busy_bypass_only_accepts_a_deliberate_local_input() {
+        use crate::permissions::PermissionMode as Mode;
+        let (mut kb, queue) = keyboard();
+        let live = super::super::LiveControls::new(Mode::Default, false, true);
+        kb.live = Some(live.clone());
+        kb.handle(InputEvent::Paste("/bypass on".into()), true);
+        kb.handle(InputEvent::Submit, true);
+        assert_eq!(live.mode(), Mode::Default);
+        drive(&mut kb, typed("/bypass on"), true);
+        assert_eq!(kb.handle(InputEvent::Submit, true), BusyKeyAction::ModeChanged(Mode::BypassPermissions));
+        drive(&mut kb, typed("/bypass off"), true);
+        assert_eq!(kb.handle(InputEvent::Submit, true), BusyKeyAction::ModeChanged(Mode::Default));
+        assert!(queue.is_empty());
+    }
+
+    #[test]
     fn non_prompt_keys_never_reach_the_queue() {
         let (mut kb, queue) = keyboard();
         for c in "text".chars() {
@@ -1082,28 +1570,101 @@ mod tests {
     // -----------------------------------------------------------------
 
     #[test]
-    fn draft_rows_always_show_the_prompt_line_and_stay_inside_the_budget() {
+    fn draft_rows_leave_an_empty_editor_to_the_idle_prompt_and_stay_inside_budget() {
         let (mut kb, _) = keyboard();
-        let empty = kb.draft_rows(40);
-        assert_eq!(empty.len(), 1);
-        // The wrap collapses the trailing space (`wrap_band_text` drops runs
-        // of whitespace), so the caret line reads as a bare `>`.
-        assert_eq!(empty[0].text, ">");
+        assert!(kb.draft_snapshot().rows(40).is_empty());
+        kb.handle(InputEvent::Cancel, true);
+        assert_eq!(kb.draft_snapshot().rows(40), ["interrupting...", "> "]);
+
+        kb.status = None;
         for c in "a long queued note with several words that will wrap around".chars() {
             kb.handle(InputEvent::Char(c), true);
         }
-        let rows = kb.draft_rows(40);
-        assert!(
-            rows.len() <= BUSY_DRAFT_MAX_ROWS,
-            "the draft asks for at most its own budget: {rows:?}"
-        );
+        let rows = kb.draft_snapshot().rows(40);
+        assert!(!rows.is_empty());
+        assert!(rows.len() <= BUSY_DRAFT_MAX_ROWS, "{rows:?}");
         for row in &rows {
             assert!(
-                ratatui::text::Span::raw(&row.text).width() <= 40,
-                "row {:?} overflows the width",
-                row.text
+                ratatui::text::Span::raw(row.as_str()).width() <= 40,
+                "row {row:?} overflows the width"
             );
         }
+    }
+
+    #[test]
+    fn busy_draft_cursor_uses_terminal_columns_after_an_edit_or_queue() {
+        let (mut kb, _) = keyboard();
+        kb.handle(InputEvent::Paste("A中C".into()), true);
+        assert_eq!(kb.draft_snapshot().layout(40).1, Some((6, 0)));
+        kb.handle(InputEvent::Left, true);
+        kb.handle(InputEvent::Char('B'), true);
+        let (rows, cursor) = kb.draft_snapshot().layout(40);
+        assert_eq!(rows, ["> A中BC"]);
+        assert_eq!(cursor, Some((6, 0)));
+        kb.handle(InputEvent::Submit, true);
+        let (rows, cursor) = kb.draft_snapshot().layout(40);
+        assert_eq!(rows, ["queued for next turn", "> "]);
+        assert_eq!(cursor, Some((2, 1)));
+    }
+
+    #[test]
+    fn draft_rows_preserve_empty_lines_spaces_and_unicode_on_resize() {
+        let (mut kb, _) = keyboard();
+        let text = "if  ok:\n\n\te\u{301}👩‍💻  中文";
+        kb.handle(InputEvent::Paste(text.into()), true);
+        let snapshot = kb.draft_snapshot();
+        for width in [1, 2, 3, 8, 12, 24] {
+            let rows = snapshot.rows(width);
+            assert!(rows.len() <= BUSY_DRAFT_MAX_ROWS, "width {width}: {rows:?}");
+            assert!(
+                rows.iter()
+                    .all(|row| ratatui::text::Span::raw(row.as_str()).width() <= usize::from(width)),
+                "width {width}: {rows:?}"
+            );
+        }
+        assert_eq!(
+            snapshot.rows(24),
+            ["> if  ok:", "  ", "      e\u{301}👩‍💻  中文"]
+        );
+        assert_eq!(kb.input().text(), text);
+
+        let (mut short, _) = keyboard();
+        short.handle(InputEvent::Paste("e\u{301}👩‍💻".into()), true);
+        assert_eq!(short.draft_snapshot().rows(2), ["e\u{301}", "👩‍💻"]);
+        assert_eq!(short.draft_snapshot().rows(1), ["e\u{301}", "…"]);
+    }
+
+    #[test]
+    fn draft_rows_follow_the_caret_and_resize_events_request_a_repaint() {
+        let (mut kb, _) = keyboard();
+        kb.handle(
+            InputEvent::Paste("first editing area\nsecond editing area\nthird area".into()),
+            true,
+        );
+        for _ in 0..kb.input().offset() {
+            kb.handle(InputEvent::Left, true);
+        }
+        let rows = kb.draft_snapshot().rows(24);
+        assert_eq!(rows, ["> first editing area"]);
+
+        kb.painted_version = kb.version;
+        assert_eq!(
+            kb.pump_event(Event::Resize(10, 18), true),
+            Some(BusyKeyAction::Redraw)
+        );
+        assert!(kb.draft_dirty(), "resize must trigger a new measured paint");
+        assert_eq!(
+            kb.input.columns(),
+            super::super::input_body_columns_for(10, true)
+        );
+        let resized = kb.draft_snapshot().rows(10);
+        assert_ne!(rows, resized);
+        assert!(resized[0].contains("first"), "{resized:?}");
+        assert!(
+            resized
+                .iter()
+                .all(|row| ratatui::text::Span::raw(row.as_str()).width() <= 10)
+        );
     }
 
     #[test]
@@ -1144,6 +1705,30 @@ mod tests {
         drop(_guard);
         assert!(!turn_is_live(), "the guard released the slot");
         assert!(!cancel_registered_turn(), "nothing to cancel after release");
+    }
+
+    #[test]
+    fn host_can_read_keyboard_cancel_as_soon_as_the_token_is_cancelled() {
+        let _slots = slots();
+        let token = crate::api::CancellationToken::new();
+        let guard = register_turn_interrupt(&token);
+        thread::scope(|scope| {
+            let pump = scope.spawn(cancel_registered_turn);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !token.is_cancelled() {
+                assert!(
+                    Instant::now() < deadline,
+                    "busy pump never cancelled the turn"
+                );
+                thread::yield_now();
+            }
+            drop(guard);
+            // Do not join the pump first: run_tui consumes the marker before
+            // fold() joins it. Joining here would hide late publication.
+            assert!(take_keyboard_cancel());
+            assert!(!take_keyboard_cancel());
+            assert!(pump.join().unwrap());
+        });
     }
 
     #[test]
@@ -1192,6 +1777,69 @@ mod tests {
     }
 
     #[test]
+    fn busy_multiline_fold_carries_caret_and_crlf_state_into_the_idle_editor() {
+        let (mut kb, queue) = keyboard();
+        drive(
+            &mut kb,
+            vec![
+                press(KeyCode::F(6)),
+                Event::Paste("  甲\n\n乙丙".into()),
+                press(KeyCode::Left),
+                press(KeyCode::Enter),
+            ],
+            true,
+        );
+        let mut state = fixture_state();
+        apply_fold(&mut state, kb.into_fold());
+        assert!(state.multiline.active());
+        assert_eq!(state.input.text(), "  甲\n\n乙\n丙");
+        assert_eq!(state.input.offset(), 7);
+        let lf = state.map_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL));
+        state.apply(lf, Instant::now());
+        assert_eq!(state.input.text(), "  甲\n\n乙\n丙");
+        assert_eq!(state.input.offset(), 7);
+        assert!(queue.is_empty());
+        assert!(state.history.entries().is_empty());
+    }
+
+    #[test]
+    fn busy_multiline_fold_keeps_blank_lines_and_does_not_replace_an_idle_draft() {
+        let blank_draft = || {
+            let (mut kb, _) = keyboard();
+            drive(
+                &mut kb,
+                vec![
+                    press(KeyCode::F(6)),
+                    press(KeyCode::Enter),
+                    press(KeyCode::Enter),
+                    press(KeyCode::Esc),
+                ],
+                true,
+            );
+            kb.into_fold()
+        };
+        let mut state = fixture_state();
+        apply_fold(&mut state, blank_draft());
+        assert!(!state.multiline.active());
+        assert_eq!(state.input.text(), "\n\n");
+        assert_eq!(state.input.offset(), 2);
+
+        state.input.set_text("\n");
+        state.input.set_offset(0);
+        apply_fold(&mut state, blank_draft());
+        assert_eq!(state.input.text(), "\n");
+        assert_eq!(state.input.offset(), 0);
+
+        state.input.clear();
+        state
+            .multiline
+            .handle(&InputEvent::ToggleMultiline, &mut state.input);
+        apply_fold(&mut state, blank_draft());
+        assert!(state.input.text().is_empty());
+        assert!(state.multiline.active());
+    }
+
+    #[test]
     fn fold_restores_the_draft_and_records_commits_like_a_busy_submit() {
         let (mut kb, queue) = keyboard();
         for c in "note one".chars() {
@@ -1235,9 +1883,8 @@ mod tests {
             &mut state,
             BusyFold {
                 draft: "a".repeat(10_001),
-                commits: Vec::new(),
-                status: None,
-                interrupted: false,
+                caret: 10_001,
+                ..BusyFold::default()
             },
         );
         let text = state.input.text();
@@ -1265,9 +1912,7 @@ mod tests {
             &mut state,
             BusyFold {
                 draft: "stale busy draft".into(),
-                commits: Vec::new(),
-                status: None,
-                interrupted: false,
+                ..BusyFold::default()
             },
         );
         assert_eq!(
@@ -1283,10 +1928,9 @@ mod tests {
         apply_fold(
             &mut state,
             BusyFold {
-                draft: String::new(),
-                commits: Vec::new(),
                 status: Some("queued for next turn".into()),
                 interrupted: true,
+                ..BusyFold::default()
             },
         );
         assert_eq!(state.status.as_deref(), Some("queued for next turn"));
@@ -1294,10 +1938,8 @@ mod tests {
         apply_fold(
             &mut second,
             BusyFold {
-                draft: String::new(),
-                commits: Vec::new(),
-                status: None,
                 interrupted: true,
+                ..BusyFold::default()
             },
         );
         assert_eq!(
@@ -1312,6 +1954,27 @@ mod tests {
     // -----------------------------------------------------------------
 
     #[test]
+    fn reader_handoff_timeout_retains_handle_for_later_join() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || blocked.recv().unwrap());
+        let reader_id = reader.thread().id();
+        let mut slot = Some(reader);
+
+        // The reader cannot finish while the channel is open and empty.
+        // A zero deadline exercises the real timeout without a sleep or TTY.
+        assert_eq!(
+            join_reader(&mut slot, Duration::ZERO),
+            Err(HandoffError::TimedOut)
+        );
+        assert_eq!(slot.as_ref().unwrap().thread().id(), reader_id);
+
+        release.send(()).unwrap();
+        assert_eq!(join_reader(&mut slot, Duration::from_secs(2)), Ok(true));
+        assert!(slot.is_none());
+        assert_eq!(join_reader(&mut slot, Duration::ZERO), Ok(false));
+    }
+
+    #[test]
     fn install_fold_round_trip_the_keyboard_without_a_terminal() {
         let _slots = slots();
         let queue = TurnQueue::new();
@@ -1319,7 +1982,7 @@ mod tests {
         // No console in a test process: exercise the slot protocol through
         // `install` directly (the spawn half of `start` is guarded on raw
         // mode by the platform and on the join bound by `stop_and_join`).
-        install(queue.clone());
+        install(queue.clone()).unwrap();
         assert!(busy_turn_active());
         // Simulate what the reader thread would have written.
         with_keyboard(|kb| {
@@ -1339,8 +2002,8 @@ mod tests {
         let _slots = slots();
         let first = TurnQueue::new();
         let second = TurnQueue::new();
-        install(first.clone());
-        install(second.clone());
+        install(first.clone()).unwrap();
+        install(second.clone()).unwrap();
         with_keyboard(|kb| {
             kb.handle(InputEvent::Char('q'), true);
             kb.handle(InputEvent::Submit, true);
@@ -1358,7 +2021,7 @@ mod tests {
         // The approval dialog path runs in plain `-p` and test processes too;
         // a pause with no pump must not spawn or join anything.
         assert!(!pump_is_running());
-        let pause = DialogPause::new();
+        let pause = DialogPause::new().unwrap();
         assert!(!pump_is_running());
         drop(pause);
         assert!(!pump_is_running());

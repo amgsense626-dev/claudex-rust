@@ -146,10 +146,7 @@ impl AlertingSystem {
             new_alerts.push(Alert {
                 level: AlertLevel::Critical,
                 metric: "response_time".to_string(),
-                message: format!(
-                    "Response time critical: {:.2}ms",
-                    metrics.response_time_ms
-                ),
+                message: format!("Response time critical: {:.2}ms", metrics.response_time_ms),
                 current_value: metrics.response_time_ms,
                 threshold: self.config.response_time_critical_ms,
                 timestamp: now,
@@ -158,10 +155,7 @@ impl AlertingSystem {
             new_alerts.push(Alert {
                 level: AlertLevel::Warning,
                 metric: "response_time".to_string(),
-                message: format!(
-                    "Response time warning: {:.2}ms",
-                    metrics.response_time_ms
-                ),
+                message: format!("Response time warning: {:.2}ms", metrics.response_time_ms),
                 current_value: metrics.response_time_ms,
                 threshold: self.config.response_time_warning_ms,
                 timestamp: now,
@@ -179,11 +173,7 @@ impl AlertingSystem {
         }
 
         // Clear resolved alerts
-        for key in last_alerts.keys().collect::<Vec<_>>() {
-            if !new_alerts.iter().any(|a| a.metric == *key) {
-                last_alerts.remove(key);
-            }
-        }
+        last_alerts.retain(|key, _| new_alerts.iter().any(|alert| alert.metric == *key));
 
         new_alerts
     }

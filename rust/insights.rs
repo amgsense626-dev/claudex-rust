@@ -1700,9 +1700,9 @@ fn date_prefix(timestamp: &str) -> &str {
 }
 
 fn timestamp_millis(value: &str) -> Option<i64> {
-    chrono::DateTime::parse_from_rfc3339(value)
+    time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
         .ok()
-        .map(|timestamp| timestamp.timestamp_millis())
+        .and_then(|timestamp| i64::try_from(timestamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok())
 }
 
 fn local_hour(value: &str) -> Option<u32> {
@@ -1713,8 +1713,11 @@ fn local_hour(value: &str) -> Option<u32> {
 }
 
 fn timestamp_string(milliseconds: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(milliseconds)
-        .map(|timestamp| timestamp.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    time::OffsetDateTime::from_unix_timestamp_nanos(milliseconds as i128 * 1_000_000)
+        .ok()
+        .and_then(|timestamp| timestamp.format(&time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+        )).ok())
         .unwrap_or_default()
 }
 

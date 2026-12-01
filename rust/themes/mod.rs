@@ -9,17 +9,22 @@
 //! The original color token system (69 tokens per palette) is preserved
 //! for compatibility with existing UI code.
 
-use std::sync::{Arc, RwLock, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-pub mod palettes;
 pub mod config;
+pub(crate) mod default_colors;
+pub mod palettes;
 pub mod switcher;
 
 #[cfg(test)]
 mod tests;
 
-pub use config::{ThemeConfig, FontConfig, SpacingConfig};
+pub use config::ThemeConfig;
+#[cfg(test)]
+pub use config::{FontConfig, SpacingConfig};
 pub use switcher::ThemeSwitcher;
+
+use parking_lot::RwLock;
 
 /// Global theme instance for runtime switching
 static THEME: OnceLock<Arc<RwLock<ThemeConfig>>> = OnceLock::new();
@@ -36,15 +41,12 @@ fn theme() -> &'static Arc<RwLock<ThemeConfig>> {
 
 /// Get current theme configuration (read lock)
 pub fn current() -> ThemeConfig {
-    theme().read().unwrap_or_else(|e| {
-        eprintln!("Theme lock poisoned: {}", e);
-        e.into_inner()
-    }).clone()
+    theme().read().clone()
 }
 
 /// Switch to a new theme at runtime
 pub fn switch_to(name: &str) -> Result<(), String> {
-    let mut theme_lock = theme().write().map_err(|e| format!("Lock poisoned: {}", e))?;
+    let mut theme_lock = theme().write();
     *theme_lock = ThemeConfig::from_name(name)?;
     Ok(())
 }

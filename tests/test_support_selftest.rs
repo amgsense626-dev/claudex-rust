@@ -35,39 +35,40 @@ fn the_shared_root_is_writable_for_a_git_child_and_outside_every_repo() {
 
     // (1) no `.git` on the ancestor chain of the root or of a scratch dir.
     assert!(
-        !support::inside_git_repository(&root),
+        !support::inside_git_repository(&root).unwrap(),
         "the shared root {root:?} is inside a git repository"
     );
-    let scratch = support::unique_dir("selftest");
+    let scratch_dir = support::tempdir();
+    let scratch = scratch_dir.path();
     assert!(
-        !support::inside_git_repository(&scratch),
+        !support::inside_git_repository(scratch).unwrap(),
         "a scratch dir {scratch:?} is inside a git repository"
     );
-    assert_ne!(scratch, root, "unique_dir must be a fresh child of root()");
+    assert_eq!(scratch.parent(), Some(root.as_path()));
 
     // (2) a real git child can write a bundle here. This is the exact
     // operation the teleport real-git tests perform and the one `%TEMP%`
     // refused on this host.
-    let init = git(&scratch, &["init", "--quiet", "--initial-branch=main"]).expect("spawn git");
+    let init = git(scratch, &["init", "--quiet", "--initial-branch=main"]).expect("spawn git");
     assert!(
         init.status.success(),
         "git init failed in the shared root: {}",
         String::from_utf8_lossy(&init.stderr)
     );
     assert!(
-        git(&scratch, &["config", "user.email", "support@test"])
+        git(scratch, &["config", "user.email", "support@test"])
             .unwrap()
             .status
             .success()
     );
     assert!(
-        git(&scratch, &["config", "user.name", "support"])
+        git(scratch, &["config", "user.name", "support"])
             .unwrap()
             .status
             .success()
     );
     let commit = git(
-        &scratch,
+        scratch,
         &["commit", "--quiet", "--allow-empty", "-m", "seed"],
     )
     .unwrap();
@@ -78,7 +79,7 @@ fn the_shared_root_is_writable_for_a_git_child_and_outside_every_repo() {
     );
     let bundle = scratch.join("probe.bundle");
     let create = git(
-        &scratch,
+        scratch,
         &["bundle", "create", bundle.to_str().unwrap(), "--all"],
     )
     .unwrap();
@@ -87,10 +88,7 @@ fn the_shared_root_is_writable_for_a_git_child_and_outside_every_repo() {
         "git bundle create failed in the shared root (the trap this helper closes): {}",
         String::from_utf8_lossy(&create.stderr)
     );
-    assert!(bundle.exists(), "the bundle file was created");
-
-    let _ = std::fs::remove_dir_all(&scratch);
-    let _ = std::fs::remove_dir_all(&bundle);
+    assert!(bundle.is_file(), "the bundle file was created");
 }
 
 #[test]
@@ -98,10 +96,62 @@ fn inside_git_repository_reports_the_checkout_and_not_a_bare_dir() {
     // The helper's own classifier must agree with `teleport::find_git_root`'s
     // walk, so a root it accepts is genuinely outside the repo.
     assert!(
-        support::inside_git_repository(Path::new(env!("CARGO_MANIFEST_DIR"))),
+        support::inside_git_repository(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap(),
         "the checkout itself must read as inside a repository"
     );
-    let scratch = support::unique_dir("classify");
-    assert!(!support::inside_git_repository(&scratch));
-    let _ = std::fs::remove_dir_all(&scratch);
+    let scratch = support::tempdir();
+    assert!(!support::inside_git_repository(scratch.path()).unwrap());
+}
+
+#[test]
+fn a_relative_or_junction_root_cannot_create_files_in_a_repository() {
+    let scratch = support::tempdir();
+    let workspace = scratch.path();
+    let repo = workspace.join("repo");
+    let nested = repo.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(repo.join(".git"), b"gitdir: synthetic-worktree\n").unwrap();
+    let junction = workspace.join("project-link");
+    let link = Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J", "project-link", "repo\\nested"])
+        .current_dir(workspace)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "mklink /J: {link:?}");
+    for (name, cwd, proposed) in [
+        (
+            "relative",
+            nested.as_path(),
+            Path::new("new-scratch").to_owned(),
+        ),
+        (
+            "junction",
+            workspace,
+            junction.join("missing").join("scratch"),
+        ),
+    ] {
+        let fallback = workspace.join(name);
+        std::fs::create_dir(&fallback).unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "support::tests::fixture_root_is_writable_outside_the_checkout_and_any_repository",
+            ])
+            .current_dir(cwd)
+            .env("CLAUDEX_TEST_ROOT", &proposed)
+            .env("TEMP", &fallback)
+            .env("TMP", &fallback)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}: {output:?}");
+        assert!(
+            fallback.join("claudex-tests").is_dir(),
+            "{name}: fallback was not used"
+        );
+        assert!(
+            !cwd.join(proposed).exists(),
+            "{name}: fixture wrote into the repository"
+        );
+    }
+    assert!(!nested.join("missing").exists());
 }

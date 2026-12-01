@@ -31,12 +31,12 @@
 pub mod alerting;
 pub mod dashboard;
 pub mod diagnostic;
+mod examples;
 pub mod metrics;
 pub mod storage;
 pub mod system_collector;
-mod examples;
 
-pub use alerting::{Alert, AlertingConfig, AlertingSystem};
+pub use alerting::{AlertingConfig, AlertingSystem};
 pub use dashboard::Dashboard;
 pub use diagnostic::DiagnosticEngine;
 pub use metrics::{MetricsCollector, PerformanceMetrics};
@@ -46,7 +46,7 @@ pub use system_collector::SystemCollector;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Represents a snapshot of system performance at a point in time.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct PerformanceSnapshot {
     pub timestamp: u64,
     pub metrics: PerformanceMetrics,

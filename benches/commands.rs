@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion, BenchmarkId};
+use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use std::time::Duration;
 
 // Benchmark command parsing and validation
@@ -53,18 +53,16 @@ fn bench_response_formatting(c: &mut Criterion) {
     let medium = "Command executed successfully.\n".repeat(10);
     let long = "Command executed successfully.\n".repeat(100);
 
-    let responses = vec![
-        ("short", short),
-        ("medium", medium),
-        ("long", long),
-    ];
+    let responses = vec![("short", short), ("medium", medium), ("long", long)];
 
     for (name, response) in responses.iter() {
-        group.bench_with_input(BenchmarkId::from_parameter(name), response, |b, response| {
-            b.iter(|| {
-                black_box(format!("Response: {}", response))
-            });
-        });
+        group.bench_with_input(
+            BenchmarkId::from_parameter(name),
+            response,
+            |b, response| {
+                b.iter(|| black_box(format!("Response: {}", response)));
+            },
+        );
     }
 
     group.finish();

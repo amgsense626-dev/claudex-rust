@@ -1,7 +1,7 @@
 use std::process::Command;
 
 /// R7 L7-D: real-binary acceptance for cli-GEN-2/3, cli-034/048/087/089.
-/// Byte expectations were re-captured from bare and preload legacy bun runs.
+/// Commander wording with the Rust-only none/auto choices appended for effort.
 #[test]
 fn commander_option_value_diagnostics_are_exact_on_the_real_binary() {
     let cases = [
@@ -15,7 +15,7 @@ fn commander_option_value_diagnostics_are_exact_on_the_real_binary() {
         ),
         (
             &["--effort", "bogus"][..],
-            "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max\n",
+            "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max, none, auto\n",
         ),
         (
             &["--input-format", "bogus"][..],

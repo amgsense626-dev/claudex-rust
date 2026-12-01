@@ -156,7 +156,7 @@ pub fn json_stringify(value: &Value) -> String {
 
 /// `new Date().toISOString()` — e.g. `2026-11-04T12:00:00.000Z`.
 pub fn now_iso() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()
 }
 
 /// `crypto.randomUUID()` (`SessionsWebSocket.ts:349`, `remotePermissionBridge.ts:18`).

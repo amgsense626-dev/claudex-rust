@@ -181,7 +181,7 @@ pub fn filter_sessions_by_branch(
 /// legacy's `undefined === currentCwd`.
 ///
 /// The comparison normalizes both sides to NFC and, on Windows, lowercases
-/// them. Legacy compares JS strings byte-for-byte, but on Windows `git
+/// them and unifies path separators. Legacy compares JS strings byte-for-byte, but on Windows `git
 /// worktree list` and a transcript's recorded `cwd` can disagree on
 /// drive-letter case and separator while naming the same directory; the
 /// picker's default view must not hide every row over that spelling.
@@ -210,7 +210,7 @@ fn worktree_path_key(path: &str) -> String {
         .to_string_lossy()
         .into_owned();
     if cfg!(windows) {
-        normalized.to_lowercase()
+        normalized.replace('/', "\\").to_lowercase()
     } else {
         normalized
     }
@@ -1987,6 +1987,40 @@ mod tests {
             assert!(
                 filtered.is_empty(),
                 "legacy's string equality is case-sensitive on POSIX"
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_filter_unifies_git_and_native_separators_on_windows() {
+        let mut git_path = entry("git", 300, "git path", None, None, None);
+        git_path.project_path = Some(
+            "E:/claudex/claudex rust/target/lane-r120-tuipty/resume-worktree-linked".into(),
+        );
+        let mut native_path = entry("native", 200, "native path", None, None, None);
+        native_path.project_path = Some(
+            r"E:\claudex\claudex rust\target\lane-r120-tuipty\resume-worktree-linked".into(),
+        );
+        let sessions = [git_path, native_path];
+        let cwd = r"E:\claudex\claudex rust\target\lane-r120-tuipty\resume-worktree-linked";
+        let filtered = filter_sessions_by_worktree(&sessions, cwd);
+
+        if cfg!(windows) {
+            assert_eq!(
+                filtered
+                    .iter()
+                    .map(|entry| entry.session_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["git", "native"]
+            );
+        } else {
+            assert_eq!(
+                filtered
+                    .iter()
+                    .map(|entry| entry.session_id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["native"],
+                "POSIX keeps the legacy separator-sensitive equality"
             );
         }
     }

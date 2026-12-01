@@ -9,9 +9,11 @@
 //! over a real temp home/cwd/ancestor tree. The two loaders that consume it are
 //! exercised through the shipped binary:
 //!
-//! - commands — `claudex -p "/?"`, which routes through `slash::dispatch` to
-//!   `command_registry::catalog_with_plugins` (`rust/slash.rs:617-661`), the
-//!   same catalog `/help` prints;
+//! - commands — the real `initialize` control response to a piped
+//!   `--input-format stream-json` session, which returns
+//!   `SDKControlInitializeResponse.commands` from the complete interactive
+//!   command catalog (`rust/main.rs` `SystemInitFacts::collect`); headless `-p`
+//!   intentionally advertises only `HEADLESS_SLASH_COMMANDS`.
 //! - agents — `claudex agents`, the listing `rust/agents.rs::print_agents`
 //!   renders from `load_agents_from`.
 //!
@@ -120,8 +122,9 @@ use markdown_config::{
     project_subdir_groups, resolve_stop_boundary_in,
 };
 use std::collections::HashSet;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// One temp root plus the fixture tree described in the module docs.
 struct WalkTree {
@@ -244,46 +247,95 @@ impl WalkTree {
         std::fs::write(path, body).unwrap();
     }
 
-    /// `claudex` with the fixture's home and config roots, run from `cwd`.
-    ///
-    /// A placeholder API key is required: print mode refuses to start without
-    /// one (the same gate `tests/cli_fixture.rs` passes with a mock provider),
-    /// but `/?` is answered by `slash::dispatch` before any request is made.
-    fn run(&self, cwd: &Path, args: &[&str]) -> std::process::Output {
-        run_claudex(
+    fn claudex(&self, cwd: &Path) -> Command {
+        claudex(
             &self.home,
             &self.path("home/.doge"),
             &self.path("home/.claudex"),
             cwd,
-            args,
-            &[],
         )
     }
 }
 
-/// `claudex` with an explicit home, legacy config home, Rust config home, and
-/// any extra environment (the managed-settings override is ant-only in legacy,
-/// `src/utils/settings/managedPath.ts:8-13`).
-fn run_claudex(
-    home: &Path,
-    legacy_home: &Path,
-    rust_home: &Path,
-    cwd: &Path,
-    args: &[&str],
-    extra_env: &[(&str, &str)],
-) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_claudex"))
+fn claudex(home: &Path, legacy_home: &Path, rust_home: &Path, cwd: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
+    command.env_clear();
+    for key in ["PATH", "PATHEXT", "SystemRoot", "WINDIR", "ComSpec"] {
+        if let Some(value) = std::env::var_os(key) {
+            command.env(key, value);
+        }
+    }
+    let temp = home.join("Temp");
+    std::fs::create_dir_all(&temp).unwrap();
+    command
         .current_dir(cwd)
         .env("USERPROFILE", home)
         .env("HOME", home)
+        .env("APPDATA", home.join("AppData/Roaming"))
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("TEMP", &temp)
+        .env("TMP", &temp)
         .env("CLAUDE_CONFIG_DIR", legacy_home)
         .env("CLAUDEX_CONFIG_DIR", rust_home)
         .env("CLAUDE_CODE_DISABLE_POLICY_SKILLS", "1")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "http://127.0.0.1:1")
+        .env("NO_PROXY", "localhost,127.0.0.1,::1");
+    command
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct CatalogCommand {
+    name: String,
+    description: String,
+}
+
+/// The SDK's stdin initialization returns the full catalog when `-p` is absent.
+/// The control frame is the only input and EOF ends the session without a turn.
+fn command_catalog(command: &mut Command) -> Vec<CatalogCommand> {
+    let mut child = command
         .env("CLAUDEX_API_KEY", "markdown-walk-fixture")
-        .envs(extra_env.iter().copied())
-        .args(args)
-        .output()
-        .unwrap()
+        .args([
+            "--api-format",
+            "openai",
+            "--model",
+            "fixture",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+            "--input-format=stream-json",
+            "--output-format=stream-json",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = serde_json::json!({
+        "type": "control_request", "request_id": "markdown-walk", "request": {"subtype": "initialize"}
+    });
+    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut response = stdout
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|frame| {
+            frame["type"] == "control_response"
+                && frame["response"]["request_id"] == request["request_id"]
+        })
+        .unwrap_or_else(|| panic!("missing initialize response: {stdout}"));
+    assert_eq!(response["response"]["subtype"], "success", "{response}");
+    serde_json::from_value(response["response"]["response"]["commands"].take())
+        .expect("initialize must return command names and descriptions")
 }
 
 fn write_file(root: &Path, relative: &str, body: &str) -> PathBuf {
@@ -333,12 +385,8 @@ fn agent_with_model(name: &str, description: &str, model: &str) -> String {
     )
 }
 
-/// The line `claudex -p "/?"` prints for a command, so an assertion names the
-/// description rather than any occurrence of the name.
-fn listing_line<'a>(stdout: &'a str, name: &str) -> Option<&'a str> {
-    stdout
-        .lines()
-        .find(|line| line.trim_start().starts_with(&format!("/{name} ")))
+fn catalog_command<'a>(commands: &'a [CatalogCommand], name: &str) -> Option<&'a CatalogCommand> {
+    commands.iter().find(|command| command.name == name)
 }
 
 #[test]
@@ -549,67 +597,66 @@ fn descriptions_match_the_legacy_extractor() {
 #[test]
 fn ancestor_commands_reach_the_shipped_slash_listing() {
     let tree = WalkTree::new();
-    let output = tree.run(&tree.deeper, &["-p", "/?"]);
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
+    let commands = command_catalog(&mut tree.claudex(&tree.deeper));
     for (name, description) in [
         ("deep", "Deep command"),
         ("ancestor", "Ancestor command"),
         ("repo", "Repo command"),
         ("repo-rust", "Rust generation command"),
     ] {
-        let line = listing_line(&stdout, name)
-            .unwrap_or_else(|| panic!("/{name} is missing from the listing:\n{stdout}"));
-        assert!(
-            line.contains(description),
-            "/{name} must carry its frontmatter description: {line:?}"
-        );
+        let command = catalog_command(&commands, name)
+            .unwrap_or_else(|| panic!("/{name} is missing from the listing: {commands:?}"));
+        assert_eq!(command.description, description, "/{name}");
     }
 
     // Name dedupe: the deepest project directory wins (legacy first-wins over
     // the most-specific-first list, `src/commands.ts:700`).
-    let dup_lines: Vec<&str> = stdout
-        .lines()
-        .filter(|line| line.trim_start().starts_with("/dup "))
+    let duplicates: Vec<_> = commands
+        .iter()
+        .filter(|entry| entry.name == "dup")
+        .map(|entry| entry.description.as_str())
         .collect();
-    assert_eq!(dup_lines.len(), 1, "{stdout}");
-    assert!(dup_lines[0].contains("Deep duplicate"), "{dup_lines:?}");
-    assert!(!stdout.contains("Shallow duplicate"), "{stdout}");
-
+    assert_eq!(duplicates, ["Deep duplicate"], "{commands:?}");
     assert!(
-        !stdout.contains("/above"),
-        "a command above the git root leaked in:\n{stdout}"
+        commands
+            .iter()
+            .all(|entry| entry.description != "Shallow duplicate"),
+        "{commands:?}"
+    );
+    assert!(
+        catalog_command(&commands, "above").is_none(),
+        "a command above the git root leaked in: {commands:?}"
     );
     // `home/.claude/commands` is a USER root in this port (the same `~/.claude`
     // compatibility generation the agent loader reads), so it appears while the
     // user source is enabled. It is not a project directory: with the project
     // source alone it must disappear.
     assert!(
-        stdout.contains("/home-only"),
-        "the user root is enabled by default and must load home-only:\n{stdout}"
+        catalog_command(&commands, "home-only").is_some(),
+        "the user root is enabled by default and must load home-only: {commands:?}"
     );
-    let project_only = tree.run(&tree.deeper, &["-p", "/?", "--setting-sources", "project"]);
-    assert!(
-        project_only.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&project_only.stderr)
+    let project_only = command_catalog(
+        tree.claudex(&tree.deeper)
+            .args(["--setting-sources", "project"]),
     );
-    let project_only = String::from_utf8_lossy(&project_only.stdout);
     assert!(
-        !project_only.contains("/home-only"),
-        "--setting-sources project must withhold the user root:\n{project_only}"
+        catalog_command(&project_only, "deep").is_some(),
+        "{project_only:?}"
+    );
+    assert!(
+        catalog_command(&project_only, "home-only").is_none(),
+        "--setting-sources project must withhold the user root: {project_only:?}"
     );
 }
 
 #[test]
 fn ancestor_agents_reach_the_shipped_agents_listing() {
     let tree = WalkTree::new();
-    let output = tree.run(&tree.deeper, &["agents", "--setting-sources", "project"]);
+    let output = tree
+        .claudex(&tree.deeper)
+        .args(["agents", "--setting-sources", "project"])
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "stderr={}",
@@ -802,37 +849,32 @@ fn user_and_managed_command_roots_reach_the_shipped_listing() {
     // `CLAUDE_CODE_MANAGED_SETTINGS_PATH` is honoured only for `USER_TYPE=ant`
     // (legacy `managedPath.ts:8-13`), and that is the only way a test can point
     // the admin-owned managed root at a temp directory.
-    let output = run_claudex(
-        &home,
-        &legacy_home,
-        &rust_home,
-        &repo,
-        &["-p", "/?"],
-        &[
-            ("USER_TYPE", "ant"),
-            (
-                "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
-                managed.to_str().unwrap(),
-            ),
-        ],
-    );
-    assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let fixture_cli = || {
+        let mut cli = claudex(&home, &legacy_home, &rust_home, &repo);
+        cli.env("USER_TYPE", "ant")
+            .env("CLAUDE_CODE_MANAGED_SETTINGS_PATH", &managed);
+        cli
+    };
+    let commands = command_catalog(&mut fixture_cli());
     for (name, description) in [
         ("project", "Project command"),
         ("legacy-user", "Legacy user command"),
         ("rust-user", "Rust user command"),
         ("managed", "Managed command"),
     ] {
-        let line = listing_line(&stdout, name)
-            .unwrap_or_else(|| panic!("/{name} is missing from the listing:\n{stdout}"));
+        let entry = catalog_command(&commands, name)
+            .unwrap_or_else(|| panic!("/{name} is missing from the listing: {commands:?}"));
+        assert_eq!(entry.description, description, "/{name}");
+    }
+    let policy_only = command_catalog(fixture_cli().args(["--setting-sources", ""]));
+    assert!(
+        catalog_command(&policy_only, "managed").is_some(),
+        "{policy_only:?}"
+    );
+    for name in ["project", "rust-user", "legacy-user"] {
         assert!(
-            line.contains(description),
-            "/{name} must carry its frontmatter description: {line:?}"
+            catalog_command(&policy_only, name).is_none(),
+            "/{name}: {policy_only:?}"
         );
     }
 }
@@ -859,19 +901,16 @@ fn hardlinked_duplicate_command_loads_once_from_the_first_root() {
     std::fs::hard_link(&shared, &project_copy).unwrap();
     assert_eq!(file_identity(&shared), file_identity(&project_copy));
 
-    let output = run_claudex(&home, &legacy_home, &rust_home, &repo, &["-p", "/?"], &[]);
+    let commands = command_catalog(&mut claudex(&home, &legacy_home, &rust_home, &repo));
+    let shared_rows: Vec<_> = commands
+        .iter()
+        .filter(|entry| entry.name == "team:shared")
+        .map(|entry| entry.description.as_str())
+        .collect();
+    assert_eq!(shared_rows, ["Shared by identity"], "{commands:?}");
     assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = listing_line(&stdout, "team:shared")
-        .unwrap_or_else(|| panic!("/team:shared is missing:\n{stdout}"));
-    assert!(line.contains("Shared by identity"), "{line:?}");
-    assert!(
-        listing_line(&stdout, "shared").is_none(),
-        "the hard-linked project copy must not become a second command:\n{stdout}"
+        catalog_command(&commands, "shared").is_none(),
+        "the hard-linked project copy must not become a second command: {commands:?}"
     );
 }
 
@@ -893,7 +932,10 @@ fn hardlinked_duplicate_agent_is_listed_once() {
     std::fs::create_dir_all(project_copy.parent().unwrap()).unwrap();
     std::fs::hard_link(&shared, &project_copy).unwrap();
 
-    let output = run_claudex(&home, &legacy_home, &rust_home, &repo, &["agents"], &[]);
+    let output = claudex(&home, &legacy_home, &rust_home, &repo)
+        .arg("agents")
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "stderr={}",
@@ -957,31 +999,21 @@ fn linked_worktree_reads_the_main_repository_fallback() {
         "the main `.claude/commands` fallback is missing: {port_dirs:?}"
     );
 
-    let output = run_claudex(
-        &home,
-        &home.join(".doge"),
-        &home.join(".claudex"),
-        &worktree,
-        &["-p", "/?"],
-        &[],
+    let fixture_cli = |cwd: &Path| claudex(&home, &home.join(".doge"), &home.join(".claudex"), cwd);
+    let commands = command_catalog(&mut fixture_cli(&worktree));
+    assert!(
+        catalog_command(&commands, "main-only").is_some(),
+        "{commands:?}"
     );
     assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
+        catalog_command(&commands, "main-rust").is_some(),
+        "{commands:?}"
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("/main-only"), "{stdout}");
-    assert!(stdout.contains("/main-rust"), "{stdout}");
 
-    let agents = run_claudex(
-        &home,
-        &home.join(".doge"),
-        &home.join(".claudex"),
-        &worktree,
-        &["agents", "--setting-sources", "project"],
-        &[],
-    );
+    let agents = fixture_cli(&worktree)
+        .args(["agents", "--setting-sources", "project"])
+        .output()
+        .unwrap();
     assert!(
         agents.status.success(),
         "stderr={}",
@@ -1003,24 +1035,14 @@ fn linked_worktree_reads_the_main_repository_fallback() {
         ".claude/commands/worktree-only.md",
         &command("Worktree command"),
     );
-    let output = run_claudex(
-        &home,
-        &home.join(".doge"),
-        &home.join(".claudex"),
-        &full,
-        &["-p", "/?"],
-        &[],
+    let commands = command_catalog(&mut fixture_cli(&full));
+    assert!(
+        catalog_command(&commands, "worktree-only").is_some(),
+        "{commands:?}"
     );
     assert!(
-        output.status.success(),
-        "stderr={}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("/worktree-only"), "{stdout}");
-    assert!(
-        !stdout.contains("/main-only"),
-        "a worktree with its own commands must not duplicate the main copy:\n{stdout}"
+        catalog_command(&commands, "main-only").is_none(),
+        "a worktree with its own commands must not duplicate the main copy: {commands:?}"
     );
 }
 

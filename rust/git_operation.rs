@@ -904,7 +904,7 @@ fn append_pr_link_entry(
     let entry = TranscriptWrite::new(
         EntryKind::PrLink,
         crate::api::new_uuid(),
-        chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
     )
     .field(
         "sessionId",

@@ -840,9 +840,7 @@ pub fn coalesce_patches(
 
 /// `new Date(exp * 1000).toISOString()` (`ccrClient.ts:597`).
 pub fn js_iso_string(exp_seconds: f64) -> String {
-    let millis = (exp_seconds * 1000.0) as i64;
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis)
-        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
+    crate::timestamps::checked_iso_millis((exp_seconds * 1000.0) as i64)
         .unwrap_or_else(|| exp_seconds.to_string())
 }
 

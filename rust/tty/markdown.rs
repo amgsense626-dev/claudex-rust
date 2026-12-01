@@ -43,16 +43,14 @@
 //!   NOT compared: ANSI bytes. Geometry is what this module's logic decides; the
 //!   styles come from the lexer paths `format_token`'s own tests cover.
 //!   Two limits, each measured:
-//!   * **Terminal width.** `tty.rs` calls [`styled_rows`] with no viewport, so
-//!     the grid is built at [`TABLE_ASSUMED_TERMINAL_WIDTH`]. Every non-table
-//!     row is width-independent, so only a table's geometry moves; a caller
-//!     holding the real room uses [`styled_rows_at_width`].
+//!   * **Terminal width.** The message renderer passes its body width to
+//!     [`styled_rows_at_width`]. Only [`styled_rows`], for callers without a
+//!     viewport, assumes [`TABLE_ASSUMED_TERMINAL_WIDTH`].
 //!   * **Cell wrapping is npm `wrap-ansi`, not `Bun.wrapAnsi`.** The pinned bun
 //!     (`.loop/tools/bun-v1.3.5`) reports no `Bun.wrapAnsi`, so `wrapAnsi.ts:18`
-//!     always selects the npm implementation — the one [`wrap_ansi_exec`]
-//!     ports. Grapheme clustering is per `char`; `wrap-ansi` clusters by
-//!     `Intl.Segmenter`, which agrees for the oracle corpus (ASCII plus CJK)
-//!     and would differ only for combining marks or ZWJ sequences.
+//!     always selects the npm implementation — the one [`TableCell::wrap`]
+//!     ports. It uses ratatui's extended grapheme clusters for the cell widths
+//!     and break positions, including clusters that cross inline style runs.
 //!
 //! ### Which renderer a table token gets
 //!
@@ -102,7 +100,11 @@
 //! run/looseness model; the test `a_table_in_a_list_item_still_draws_a_grid` pins
 //! what the port does today, so the gap cannot be silently widened.
 //!
-//! What deliberately does NOT port, and why:
+//! The oracle paths below describe the preview/compatibility renderer. Chat rows
+//! use [`message_rows`]: fenced code additionally receives per-language coloring,
+//! loose items keep their markers and rules do not join the next paragraph.
+//!
+//! What the compatibility renderer deliberately does NOT port, and why:
 //! - Syntax highlighting of fenced code — with `highlight = null` (the
 //!   fallback `<Markdown>` uses until cli-highlight resolves, `Markdown.tsx:94`,
 //!   and the only shape this port can reach) legacy emits the code text
@@ -141,16 +143,30 @@
 //!   ([`styled_rows`]); depth is `marked`'s list-nesting depth (`(source indent
 //!   ÷ 2)`, floored and capped at 3 by [`list_item`]).
 
+mod code_ink;
+pub(in crate::tty) mod stream_fence;
+mod table_cell;
+
+use code_ink::CodeInk;
+use stream_fence::{FirstLine, Lead};
+
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
+use table_cell::{Cell as TableCell, CellLine};
+
+pub(in crate::tty) fn file_code_line(ext: &str, line: &str, theme: &super::theme::Theme) -> Vec<Span<'static>> {
+    CodeInk::new(ext, theme).map_or_else(|| vec![Span::raw(line.to_owned())], |ink| ink.line(line))
+}
 
 /// The block-level shapes `formatToken` branches on, as far as this port
 /// distinguishes them: everything ends as a row of styled spans, and the
 /// enum carries only the block facts that change a row's chrome.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Block {
-    /// Paragraph, text, or code: no block chrome.
+    /// Paragraph or text with no block chrome.
     Plain,
+    /// Literal fenced code; retain whitespace when wrapping.
+    Code,
     /// ATX or setext heading. `depth` is marked's own 1..=6. Legacy renders
     /// h1 `bold.italic.underline` (`markdown.ts:107-115`) and h2..h6 `bold`
     /// (`:116-135`) — the style is already baked into the spans; the kind is
@@ -172,7 +188,7 @@ pub(crate) enum Block {
 /// One block row: the block kind plus the styled spans of its body, with
 /// heading/quote/emphasis styling already resolved but no list/quote chrome
 /// prefix. `spans` never contains a `\n` — one row is one terminal row
-/// before wrapping; the row builder wraps it with [`wrap_styled`].
+/// before the message renderer fits it to the available columns.
 #[derive(Clone, Debug)]
 pub(crate) struct StyledRow {
     pub block: Block,
@@ -197,6 +213,15 @@ pub(crate) struct StyledRow {
 ///   500 characters (`Markdown.tsx:35`). The full scan is a strict superset,
 ///   so it only ever routes MORE text through the lexer, never less; the
 ///   paragraph output is identical for both, so the superset is safe.
+pub(crate) fn message_has_syntax(text: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim();
+        has_markdown_syntax(line)
+            || trimmed.starts_with("+ ")
+            || trimmed.starts_with('=') && trimmed.bytes().all(|b| b == b'=')
+    })
+}
+
 pub(crate) fn has_markdown_syntax(text: &str) -> bool {
     if text.contains(['#', '*', '`', '|', '[', '>', '-', '_', '~']) {
         return true;
@@ -583,13 +608,50 @@ pub(crate) fn styled_rows(text: &str) -> Vec<StyledRow> {
     styled_rows_at_width(text, TABLE_ASSUMED_TERMINAL_WIDTH)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PARSER_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`styled_rows`] with the terminal width a table's column geometry is
 /// computed against — `MarkdownTable.tsx:81` reads it from `useTerminalSize()`.
 /// Every non-table row is width-independent, so the width only changes where a
 /// table's cells wrap and whether it falls back to the vertical format.
 pub(crate) fn styled_rows_at_width(text: &str, terminal_width: usize) -> Vec<StyledRow> {
+    parse_rows(text, terminal_width, None, Lead::default())
+}
+
+/// Chat presentation shares the block scanner with previews, but uses theme colors
+/// and keeps list and rule boundaries intact instead of emulating ANSI token glue.
+pub(crate) fn message_rows(
+    text: &str,
+    terminal_width: usize,
+    theme: &super::theme::Theme,
+) -> Vec<StyledRow> {
+    message_tail_rows(text, terminal_width, theme, Lead::default())
+}
+
+pub(in crate::tty) fn message_tail_rows(
+    text: &str,
+    terminal_width: usize,
+    theme: &super::theme::Theme,
+    lead: Lead,
+) -> Vec<StyledRow> {
+    parse_rows(text, terminal_width, Some(theme), lead)
+}
+
+fn parse_rows(
+    text: &str,
+    terminal_width: usize,
+    theme: Option<&super::theme::Theme>,
+    lead: Lead,
+) -> Vec<StyledRow> {
     let mut rows: Vec<StyledRow> = Vec::new();
-    if !has_markdown_syntax(text) {
+    if lead.first.is_none()
+        && lead.fence.is_none()
+        && !has_markdown_syntax(text)
+        && !(theme.is_some() && message_has_syntax(text))
+    {
         // Legacy fast path (`Markdown.tsx:42-53`): a single plain paragraph,
         // zero inline scanning — which is also what keeps every existing
         // plain-text transcript assertion byte-identical through this module.
@@ -610,9 +672,34 @@ pub(crate) fn styled_rows_at_width(text: &str, terminal_width: usize) -> Vec<Sty
         trim_edge_blanks(&mut rows);
         return rows;
     }
+    #[cfg(test)]
+    PARSER_CALLS.with(|calls| calls.set(calls.get() + 1));
     let lines: Vec<&str> = text.split('\n').collect();
     let mut index = 0usize;
     let mut previous_blank = true;
+    // A cut inside a source line must not turn its retained suffix into a new block marker.
+    if let (Some(first), Some(&fragment)) = (lead.first, lines.first()) {
+        index = 1;
+        match first {
+            FirstLine::Plain if !fragment.is_empty() => {
+                rows.push(StyledRow {
+                    block: Block::Plain,
+                    spans: style_inline(fragment),
+                });
+                previous_blank = false;
+            }
+            FirstLine::Code(fence) if !fragment.is_empty() => {
+                let ink = theme.and_then(|t| CodeInk::new(fence.lang, t));
+                rows.push(fenced_row(fragment, ink.as_ref()));
+            }
+            _ => {}
+        }
+    }
+    if let Some(fence) = lead.fence {
+        let ink = theme.and_then(|t| CodeInk::new(fence.lang, t));
+        index = fenced_body(&lines, index, fence.marker, fence.len, ink.as_ref(), &mut rows);
+        previous_blank = true;
+    }
     // An `hr` emitted its `---` without a terminating EOL, so the next
     // paragraph's text glues onto the hr row and a blank run after the hr is
     // consumed as its terminator (`markdown.ts:137-138`; oracles
@@ -660,54 +747,14 @@ pub(crate) fn styled_rows_at_width(text: &str, terminal_width: usize) -> Vec<Sty
             }
             hr_open = false;
         }
-        // Fenced code: verbatim until a closing fence of the same character;
+        // Fenced code: verbatim until a matching fence at least as long;
         // an unclosed fence runs to the block's end (`Markdown.tsx:179`,
         // oracle `fence_unclosed`, `code_fenced` — no SGR bytes, and
         // `code_no_lang` pins the two-space hard-break trailing whitespace
         // surviving inside code).
-        if let Some(marker) = fence_marker(line) {
-            // Whether this fence is the message's FIRST block decides the
-            // dedent below: legacy's `applyMarkdown` (`markdown.ts:36-47`) is
-            // `tokens.map(formatToken).join('').trim()`, and `formatToken`'s
-            // `code` branch (`:72-87`) emits `token.text + EOL` with NO dedent.
-            // The only whitespace that disappears is what the OUTER `.trim()`
-            // reaches — the leading run of the joined string — so a fence that
-            // is the first content loses its first line's indent, and a fence
-            // after a paragraph keeps it. A per-token port that always dedents
-            // the first line drops the indentation of `x `y`\n```\n  a` (legacy
-            // `x y` / `  a`, measured by `tests/tty_fence_probe.ts`).
-            let fence_is_leading = rows.is_empty();
-            let mut body = Vec::new();
-            index += 1;
-            while index < lines.len() {
-                if closes_fence(lines[index], marker) {
-                    index += 1;
-                    break;
-                }
-                body.push(lines[index]);
-                index += 1;
-            }
-            // Verbatim body, matching `markdown.ts:72-87` with `highlight =
-            // null` (no SGR anywhere inside). The FIRST line loses its leading
-            // whitespace only when the fence leads the message, because that is
-            // where `applyMarkdown`'s `.trim()` bites.
-            let mut leading_line = fence_is_leading;
-            for code_line in body {
-                let text = if leading_line {
-                    leading_line = false;
-                    code_line.trim_start().to_owned()
-                } else {
-                    code_line.to_owned()
-                };
-                rows.push(StyledRow {
-                    block: Block::Plain,
-                    spans: if text.is_empty() {
-                        Vec::new()
-                    } else {
-                        vec![Span::styled(text, Style::default())]
-                    },
-                });
-            }
+        if let Some((marker, length)) = fence_marker(line) {
+            let ink = theme.and_then(|t| CodeInk::new(&line.trim_start()[length..], t));
+            index = fenced_body(&lines, index + 1, marker, length, ink.as_ref(), &mut rows);
             previous_blank = true;
             continue;
         }
@@ -762,11 +809,20 @@ pub(crate) fn styled_rows_at_width(text: &str, terminal_width: usize) -> Vec<Sty
             // (`---` + `- a` → `---- a`), and replicating the glue for
             // block-level successors is recorded as a simplification in the
             // module header, not hidden.
+            let (rule, style) = theme.map_or_else(
+                || ("---".to_owned(), Style::default()),
+                |theme| {
+                    (
+                        "─".repeat(terminal_width.clamp(1, 32)),
+                        theme.style("subtle").unwrap_or_default(),
+                    )
+                },
+            );
             rows.push(StyledRow {
                 block: Block::Plain,
-                spans: vec![Span::styled("---".to_owned(), Style::default())],
+                spans: vec![Span::styled(rule, style)],
             });
-            hr_open = true;
+            hr_open = theme.is_none();
             index += 1;
             previous_blank = false;
             continue;
@@ -886,11 +942,11 @@ pub(crate) fn styled_rows_at_width(text: &str, terminal_width: usize) -> Vec<Sty
             }
             let mut counters: Vec<u32> = Vec::new();
             for (indent, marker, body, gap_before) in block.iter() {
-                if *gap_before >= 2 {
+                if *gap_before >= 2 || (theme.is_some() && *gap_before != 0) {
                     rows.push(blank_row());
                 }
                 let depth = (indent / 2).min(3);
-                let marker_text = if loose {
+                let marker_text = if loose && theme.is_none() {
                     None
                 } else {
                     let shown = match marker {
@@ -928,7 +984,10 @@ pub(crate) fn styled_rows_at_width(text: &str, terminal_width: usize) -> Vec<Sty
                     // (`tests/tty_residual_indent_probe.ts`: `four_deep` =
                     // `0,2,6,10,14`, and `multi_d2` shows the depth-2 sibling
                     // back at 4 when the depth-3 item is gone).
-                    let lead = "  ".repeat(depth) + &"  ".repeat(depth.saturating_sub(1));
+                    let mut lead = "  ".repeat(depth);
+                    if theme.is_none() {
+                        lead.push_str(&"  ".repeat(depth.saturating_sub(1)));
+                    }
                     Some(format!("{lead}{shown}"))
                 };
                 rows.push(StyledRow {
@@ -1032,6 +1091,37 @@ pub(crate) fn styled_rows_at_width(text: &str, terminal_width: usize) -> Vec<Sty
     }
     trim_edge_blanks(&mut rows);
     rows
+}
+
+fn fenced_body(
+    lines: &[&str],
+    mut index: usize,
+    marker: u8,
+    length: usize,
+    ink: Option<&CodeInk<'_>>,
+    rows: &mut Vec<StyledRow>,
+) -> usize {
+    while let Some(&line) = lines.get(index) {
+        index += 1;
+        if closes_fence(line, marker, length) || (line.is_empty() && index == lines.len()) {
+            break;
+        }
+        rows.push(fenced_row(line, ink));
+    }
+    index
+}
+
+fn fenced_row(line: &str, ink: Option<&CodeInk<'_>>) -> StyledRow {
+    StyledRow {
+        block: Block::Code,
+        spans: if let Some(ink) = ink {
+            ink.line(line)
+        } else if line.is_empty() {
+            Vec::new()
+        } else {
+            vec![Span::raw(line.to_owned())]
+        },
+    }
 }
 
 fn blank_row() -> StyledRow {
@@ -1179,21 +1269,27 @@ fn atx_heading(line: &str) -> Option<usize> {
     }
 }
 
-fn fence_marker(line: &str) -> Option<char> {
-    let trimmed = line.trim_start();
-    let first = trimmed.chars().next()?;
-    (first == '`' || first == '~')
-        .then(|| {
-            trimmed
-                .starts_with(&format!("{first}{first}{first}"))
-                .then_some(first)
-        })
-        .flatten()
+fn fence_line(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start_matches(' ');
+    (line.len() - trimmed.len() <= 3).then_some(trimmed)
 }
 
-fn closes_fence(line: &str, marker: char) -> bool {
-    let trimmed = line.trim();
-    trimmed.len() >= 3 && trimmed.chars().all(|c| c == marker)
+fn fence_marker(line: &str) -> Option<(u8, usize)> {
+    let trimmed = fence_line(line)?;
+    let marker = *trimmed.as_bytes().first()?;
+    if !matches!(marker, b'`' | b'~') {
+        return None;
+    }
+    let length = trimmed.bytes().take_while(|byte| *byte == marker).count();
+    (length >= 3 && (marker != b'`' || !trimmed[length..].contains('`')))
+        .then_some((marker, length))
+}
+
+fn closes_fence(line: &str, marker: u8, minimum_length: usize) -> bool {
+    fence_line(line).is_some_and(|line| {
+        let fence = line.trim_end_matches([' ', '\t']);
+        fence.len() >= minimum_length && fence.bytes().all(|byte| byte == marker)
+    })
 }
 
 /// A `===`/`---` underline converts the paragraph row built directly above
@@ -1287,13 +1383,8 @@ fn is_hr(line: &str) -> bool {
 /// (`ink/wrap-text.ts:46-49`). The previous model emitted such a word whole on
 /// its own line and left `trim_line` to cut it — which is `truncate`, not
 /// `wrap`, and is measurably wrong: against the table oracle it produced one
-/// 47-character row where legacy's composed screen has rows of 30 and 17. The
-/// break itself is `wrap_ansi_exec`'s hard branch, reached by the same
-/// `this_line`/`next_line` test and handing the word to the same `wrap_word`.
-/// One difference from that function, stated rather than implied: it writes the
-/// separating space unconditionally for a non-first word, while the gap here is
-/// only written when it still fits — and when it does not, the row is full, so
-/// `wrap_word` opens a new row on the word's first character anyway.
+/// 47-character row where legacy's composed screen has rows of 30 and 17.
+/// The band uses Ink's ANSI wrapper; table cells use [`TableCell::wrap`].
 ///
 /// A row's LEADING indent (the gap before its first token) is CONTENT, not a
 /// separator, and is kept. Legacy proves it: `applyMarkdown` only `.trim()`s the
@@ -1693,10 +1784,7 @@ fn cut_chars_to_columns(chars: &[StyledChar], room: usize) -> Vec<Vec<StyledChar
 /// matching what [`styled_rows`] treats as a blank line. The one thing this
 /// does NOT reproduce from `wrap_band_text` is the space-collapse and the
 /// long-word placement: markdown's own wrap is `wrap_styled`, whose `trim:
-/// false` rule keeps a separator and fills the current row's remainder. Text
-/// that reaches here has already been lexed, and `wrap_styled` is the shape the
-/// transcript path uses — see the module header for why the two wrappers differ
-/// and why neither may be fed a string that carries escapes.
+/// false` rule keeps a separator and fills the current row's remainder.
 #[allow(dead_code)]
 pub(crate) fn band_styled_rows_from(
     rows: &[StyledRow],
@@ -1797,11 +1885,7 @@ const MIN_COLUMN_WIDTH: usize = 3;
 /// renders in the vertical key-value format instead of a grid (`:184`).
 const TABLE_MAX_ROW_LINES: usize = 4;
 
-/// The terminal width [`styled_rows`] lays a table out against. `tty.rs` calls
-/// [`styled_rows`] without a viewport, so this module cannot see the real room;
-/// a caller that has one calls [`styled_rows_at_width`]. Every non-table row is
-/// width-independent, so the width only moves a table's column geometry,
-/// whether its cells wrap, and whether it falls back to the vertical format.
+/// Default table width for [`styled_rows`] when no viewport is available.
 const TABLE_ASSUMED_TERMINAL_WIDTH: usize = 80;
 
 /// `renderBorderLine` (`:227-231`): `(left, mid, cross, right)` per border kind.
@@ -2009,9 +2093,7 @@ pub(crate) fn parse_table(lines: &[&str], start: usize) -> Option<(TableToken, u
     ))
 }
 
-/// A styled character run: the flat form every wrapper in this section works
-/// on, so a style can travel across a line break the way `wrap-ansi` carries
-/// its SGR codes (it re-opens each active style at the head of the new row).
+/// Flat styled scalars used by the band's character and ANSI helpers.
 type StyledChar = (char, Style);
 
 fn flatten_spans(spans: &[Span<'static>]) -> Vec<StyledChar> {
@@ -2030,9 +2112,7 @@ fn styled_spans(flat: &[StyledChar]) -> Vec<Span<'static>> {
     spans_from_flat(flat, &[(0, flat.len())])
 }
 
-/// The visible width of one styled run. `stringWidth` (the legacy measure) is
-/// unicode-width based, and so is ratatui's; summing per character is what
-/// `wrap-ansi`'s own per-grapheme accounting does.
+/// The band's legacy scalar-by-scalar width; table geometry uses `TableCell`.
 fn styled_width(flat: &[StyledChar]) -> usize {
     flat.iter()
         .map(|(character, _)| char_width(*character))
@@ -2054,22 +2134,6 @@ fn plain_text(spans: &[Span<'static>]) -> String {
     spans.iter().map(|span| span.content.as_ref()).collect()
 }
 
-/// `getMinWidth` (`:94-99`): the longest whitespace-separated word, floored at
-/// `MIN_COLUMN_WIDTH`; a cell with no words is exactly the minimum.
-fn cell_min_width(spans: &[Span<'static>]) -> usize {
-    plain_text(spans)
-        .split_whitespace()
-        .map(display_width)
-        .max()
-        .unwrap_or(0)
-        .max(MIN_COLUMN_WIDTH)
-}
-
-/// `getIdealWidth` (`:102-104`): the whole content unwrapped, floored.
-fn cell_ideal_width(spans: &[Span<'static>]) -> usize {
-    display_width(&plain_text(spans)).max(MIN_COLUMN_WIDTH)
-}
-
 /// `padAligned` (`src/utils/markdown.ts:366-381`): the center case rounds its
 /// left pad DOWN (`Math.floor`), so an odd remainder leaves the extra column on
 /// the right; a null alignment pads right.
@@ -2084,159 +2148,6 @@ fn pad_left(padding: usize, align: Option<TableAlign>) -> usize {
 /// `expandTabs` (`node_modules/wrap-ansi/index.js:321-342`): each tab becomes
 /// `TAB_SIZE - (visible % TAB_SIZE)` spaces, measured from the line start.
 const TAB_SIZE: usize = 8;
-
-fn expand_tabs(line: &[StyledChar]) -> Vec<StyledChar> {
-    if !line.iter().any(|(character, _)| *character == '\t') {
-        return line.to_vec();
-    }
-    let mut expanded: Vec<StyledChar> = Vec::new();
-    let mut visible = 0usize;
-    let mut index = 0usize;
-    loop {
-        let start = index;
-        while index < line.len() && line[index].0 != '\t' {
-            index += 1;
-        }
-        for (character, style) in &line[start..index] {
-            expanded.push((*character, *style));
-            visible += char_width(*character);
-        }
-        if index >= line.len() {
-            return expanded;
-        }
-        let spaces = TAB_SIZE - (visible % TAB_SIZE);
-        for _ in 0..spaces {
-            expanded.push((' ', Style::default()));
-        }
-        visible += spaces;
-        index += 1;
-    }
-}
-
-/// `wrapWord` (`wrap-ansi/index.js:246-299`): fill the current row until the
-/// column budget is spent, open a new row at each overflow, break once a row is
-/// exactly full and characters remain, and fold a trailing zero-width row back
-/// onto the previous one.
-fn wrap_word(rows: &mut Vec<Vec<StyledChar>>, word: &[StyledChar], columns: usize) {
-    let mut visible = rows.last().map(|row| styled_width(row)).unwrap_or(0);
-    for (offset, (character, style)) in word.iter().enumerate() {
-        let length = char_width(*character);
-        if visible + length <= columns {
-            rows.last_mut().unwrap().push((*character, *style));
-        } else {
-            rows.push(vec![(*character, *style)]);
-            visible = 0;
-        }
-        visible += length;
-        if visible == columns && offset + 1 < word.len() {
-            rows.push(Vec::new());
-            visible = 0;
-        }
-    }
-    if visible == 0 && rows.len() > 1 && !rows.last().unwrap().is_empty() {
-        let tail = rows.pop().unwrap();
-        rows.last_mut().unwrap().extend(tail);
-    }
-}
-
-/// `wrap-ansi`'s `exec` with the option set `wrapText` fixes — `trim: false`,
-/// `wordWrap: true`, and `hard` from the column-sizing branch. Words split on
-/// `' '` alone; with `trim: false` the separator space is always written, and a
-/// row that is already full opens a new row *before* it, giving that
-/// continuation a leading space.
-fn wrap_ansi_exec(line: &[StyledChar], columns: usize, hard: bool) -> Vec<Vec<StyledChar>> {
-    // `string.split(' ')`, preserving empty words for consecutive spaces.
-    let mut words: Vec<(usize, usize)> = Vec::new();
-    let mut cursor = 0usize;
-    loop {
-        let stop = line[cursor..]
-            .iter()
-            .position(|(character, _)| *character == ' ')
-            .map_or(line.len(), |offset| cursor + offset);
-        words.push((cursor, stop));
-        if stop >= line.len() {
-            break;
-        }
-        cursor = stop + 1;
-    }
-    let lengths: Vec<usize> = words
-        .iter()
-        .map(|(from, to)| styled_width(&line[*from..*to]))
-        .collect();
-    let mut rows: Vec<Vec<StyledChar>> = vec![Vec::new()];
-    for (index, (from, to)) in words.iter().copied().enumerate() {
-        let mut row_length = rows.last().map(|row| styled_width(row)).unwrap_or(0);
-        if index != 0 {
-            if row_length >= columns {
-                rows.push(Vec::new());
-                row_length = 0;
-            }
-            // `trim === false`, so the separator is written even on an empty
-            // row; it takes the style of the last character written, which is
-            // how the trailing space stays inside a bold or codespan run.
-            let style = rows
-                .last()
-                .and_then(|row| row.last())
-                .map(|(_, style)| *style)
-                .unwrap_or_default();
-            rows.last_mut().unwrap().push((' ', style));
-            row_length += 1;
-        }
-        if hard && lengths[index] > columns {
-            let remaining = columns.saturating_sub(row_length);
-            let this_line =
-                1 + lengths[index].saturating_sub(remaining).saturating_sub(1) / columns;
-            let next_line = lengths[index].saturating_sub(1) / columns;
-            if next_line < this_line {
-                rows.push(Vec::new());
-            }
-            wrap_word(&mut rows, &line[from..to], columns);
-            continue;
-        }
-        if row_length + lengths[index] > columns && row_length > 0 && lengths[index] > 0 {
-            rows.push(Vec::new());
-        }
-        let word = line[from..to].to_vec();
-        rows.last_mut().unwrap().extend(word);
-    }
-    rows
-}
-
-/// `wrapText` (`MarkdownTable.tsx:44-62`): `text.trimEnd()` through `wrap-ansi`
-/// at `width`, then `split('\n').filter(line => line.length > 0)`, with one
-/// empty line as the floor (an empty cell is one blank line, `:61`).
-fn wrap_cell(spans: &[Span<'static>], width: usize, hard: bool) -> Vec<Vec<Span<'static>>> {
-    if width == 0 {
-        return vec![spans.to_vec()];
-    }
-    let flat = flatten_spans(spans);
-    let end = flat
-        .iter()
-        .rposition(|(character, _)| !character.is_whitespace())
-        .map_or(0, |index| index + 1);
-    // `wrapAnsi` runs once per `\n`-delimited line and joins the results.
-    let mut lines: Vec<Vec<StyledChar>> = Vec::new();
-    let mut segment: Vec<StyledChar> = Vec::new();
-    for (character, style) in flat[..end].iter().copied() {
-        if character == '\n' {
-            lines.extend(wrap_ansi_exec(&expand_tabs(&segment), width, hard));
-            segment = Vec::new();
-        } else {
-            segment.push((character, style));
-        }
-    }
-    lines.extend(wrap_ansi_exec(&expand_tabs(&segment), width, hard));
-    let lines: Vec<Vec<Span<'static>>> = lines
-        .into_iter()
-        .filter(|line| !line.is_empty())
-        .map(|line| styled_spans(&line))
-        .collect();
-    if lines.is_empty() {
-        vec![Vec::new()]
-    } else {
-        lines
-    }
-}
 
 /// `MarkdownTable`'s column sizing (`:108-156`) plus the hard-wrap flag: the
 /// ideal widths when they fit, else each column keeps its longest-word minimum
@@ -2315,33 +2226,24 @@ fn render_border_line(widths: &[usize], kind: (char, char, char, char)) -> Strin
 /// `│ <padded> │<padded> │`. Headers are always centred (`:217`); data follows
 /// the column's alignment, defaulting to left.
 fn render_row_lines(
-    cells: &[Vec<Span<'static>>],
+    wrapped: Vec<Vec<CellLine>>,
     widths: &[usize],
     align: &[Option<TableAlign>],
-    hard: bool,
     is_header: bool,
 ) -> Vec<Vec<Span<'static>>> {
-    let wrapped: Vec<Vec<Vec<Span<'static>>>> = cells
-        .iter()
-        .zip(widths)
-        .map(|(cell, width)| wrap_cell(cell, *width, hard))
-        .collect();
-    let tallest = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
-    let offsets: Vec<usize> = wrapped
-        .iter()
-        .map(|lines| (tallest - lines.len()) / 2)
+    let tallest = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+    let mut cells: Vec<_> = wrapped
+        .into_iter()
+        .map(|lines| ((tallest - lines.len()) / 2, lines.into_iter()))
         .collect();
     let mut result: Vec<Vec<Span<'static>>> = Vec::new();
     for line_index in 0..tallest {
         let mut line: Vec<Span<'static>> = vec![Span::raw(CELL_BORDER.to_string())];
-        for (column, lines) in wrapped.iter().enumerate() {
-            // `contentLineIdx = lineIdx - offset`, blank above and below.
-            let content: &[Span<'static>] = if line_index >= offsets[column] {
-                lines
-                    .get(line_index - offsets[column])
-                    .map_or(&[][..], |line| &line[..])
+        for (column, (offset, lines)) in cells.iter_mut().enumerate() {
+            let content = if line_index >= *offset {
+                lines.next().unwrap_or_default()
             } else {
-                &[]
+                CellLine::default()
             };
             let width = widths[column];
             let alignment = if is_header {
@@ -2349,13 +2251,18 @@ fn render_row_lines(
             } else {
                 align.get(column).copied().flatten()
             };
-            let padding = width.saturating_sub(styled_width(&flatten_spans(content)));
+            let padding = width.saturating_sub(content.width);
             let left = pad_left(padding, alignment);
             line.push(Span::raw(" "));
             if left > 0 {
                 line.push(Span::raw(" ".repeat(left)));
             }
-            line.extend(content.iter().cloned());
+            line.extend(content.spans.into_iter().map(|mut span| {
+                if is_header {
+                    span.style = span.style.add_modifier(Modifier::BOLD);
+                }
+                span
+            }));
             if padding > left {
                 line.push(Span::raw(" ".repeat(padding - left)));
             }
@@ -2366,79 +2273,15 @@ fn render_row_lines(
     result
 }
 
-/// `formatCell`'s value cleaned for the vertical format (`:255-256`):
-/// `trimEnd`, then `\n+` → `' '`, then `\s+` → `' '`, then `trim`. The collapse
-/// keeps each surviving character's style and gives the single replacement space
-/// the style that was active where the run started — the position the JS
-/// regex's own replacement lands on.
-fn collapse_whitespace(spans: &[Span<'static>]) -> Vec<Span<'static>> {
-    let flat = flatten_spans(spans);
-    let end = flat
-        .iter()
-        .rposition(|(character, _)| !character.is_whitespace())
-        .map_or(0, |index| index + 1);
-    let mut out: Vec<StyledChar> = Vec::new();
-    let mut pending: Option<Style> = None;
-    for (character, style) in flat[..end].iter().copied() {
-        if character.is_whitespace() {
-            if pending.is_none() {
-                pending = Some(style);
-            }
-            continue;
-        }
-        if let Some(style) = pending.take() {
-            out.push((' ', style));
-        }
-        out.push((character, style));
-    }
-    while out.first().is_some_and(|(character, _)| *character == ' ') {
-        out.remove(0);
-    }
-    while out.last().is_some_and(|(character, _)| *character == ' ') {
-        out.pop();
-    }
-    styled_spans(&out)
-}
-
-/// `firstPassLines.slice(1).map(l => l.trim()).join(' ')` (`:271`).
-fn rejoin_trimmed(lines: &[Vec<Span<'static>>]) -> Vec<Span<'static>> {
-    let mut flat: Vec<StyledChar> = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let mut chars = flatten_spans(line);
-        while chars
-            .first()
-            .is_some_and(|(character, _)| character.is_whitespace())
-        {
-            chars.remove(0);
-        }
-        while chars
-            .last()
-            .is_some_and(|(character, _)| character.is_whitespace())
-        {
-            chars.pop();
-        }
-        if index > 0 {
-            flat.push((' ', Style::default()));
-        }
-        flat.extend(chars);
-    }
-    styled_spans(&flat)
-}
-
 /// `renderVerticalFormat` (`:241-288`): each data row becomes one
 /// `label: value` run per cell, rows separated by a `min(terminal - 1, 40)`
 /// rule, and a value that overflows its first line re-wraps to the wider
 /// continuation width behind a two-space indent.
 fn render_vertical_format(
-    token: &TableToken,
-    cells: &[Vec<Vec<Span<'static>>>],
+    header: &[TableCell],
+    cells: &[Vec<TableCell>],
     terminal_width: usize,
 ) -> Vec<Vec<Span<'static>>> {
-    let headers: Vec<String> = token
-        .header
-        .iter()
-        .map(|cell| plain_text(&style_inline(cell)))
-        .collect();
     let separator_width = terminal_width.saturating_sub(1).min(40);
     let separator: String = std::iter::repeat_n(VERTICAL_SEPARATOR, separator_width).collect();
     let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
@@ -2447,46 +2290,38 @@ fn render_vertical_format(
             lines.push(vec![Span::raw(separator.clone())]);
         }
         for (column, cell) in row.iter().enumerate() {
-            let label = headers
-                .get(column)
-                .filter(|label| !label.is_empty())
-                .cloned()
-                .unwrap_or_else(|| format!("Column {}", column + 1));
-            let value = collapse_whitespace(cell);
-            let first_line_width = terminal_width
-                .saturating_sub(display_width(&label))
-                .saturating_sub(3);
+            let label = if header[column].text.is_empty() {
+                format!("Column {}", column + 1)
+            } else {
+                header[column].text.clone()
+            };
+            let first_line_width = terminal_width.saturating_sub(Span::raw(&label).width() + 3);
             let subsequent_width = terminal_width.saturating_sub(3);
-            let first_pass = wrap_cell(&value, first_line_width.max(10), false);
-            let wrapped: Vec<Vec<Span<'static>>> =
-                if first_pass.len() <= 1 || subsequent_width <= first_line_width {
-                    first_pass
-                } else {
-                    let joined = rejoin_trimmed(&first_pass[1..]);
-                    let mut merged = vec![first_pass[0].clone()];
-                    merged.extend(wrap_cell(&joined, subsequent_width, false));
-                    merged
-                };
-            let mut line: Vec<Span<'static>> = vec![
+            let value = cell.collapsed();
+            let mut first_pass = value.wrap(first_line_width.max(10), false).into_iter();
+            let mut line = vec![
                 Span::styled(
                     format!("{label}:"),
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" "),
             ];
-            if let Some(first) = wrapped.first() {
-                line.extend(first.iter().cloned());
-            }
+            line.extend(first_pass.next().unwrap().spans);
             lines.push(line);
-            for continuation in &wrapped[1..] {
+            if !first_pass.as_slice().is_empty() && subsequent_width > first_line_width {
+                let joined = TableCell::rejoin_trimmed(first_pass.as_slice());
+                first_pass = joined.wrap(subsequent_width, false).into_iter();
+            }
+            for continuation in first_pass {
                 if continuation
+                    .spans
                     .iter()
                     .all(|span| span.content.trim().is_empty())
                 {
                     continue;
                 }
-                let mut line: Vec<Span<'static>> = vec![Span::raw("  ")];
-                line.extend(continuation.iter().cloned());
+                let mut line = vec![Span::raw("  ")];
+                line.extend(continuation.spans);
                 lines.push(line);
             }
         }
@@ -2503,73 +2338,49 @@ pub(crate) fn table_lines(token: &TableToken, terminal_width: usize) -> Vec<Vec<
     if columns == 0 {
         return Vec::new();
     }
-    let header_cells: Vec<Vec<Span<'static>>> =
-        token.header.iter().map(|cell| style_inline(cell)).collect();
-    let data_cells: Vec<Vec<Vec<Span<'static>>>> = token
-        .rows
-        .iter()
+    let cells: Vec<Vec<TableCell>> = std::iter::once(&token.header)
+        .chain(&token.rows)
         .map(|row| {
             (0..columns)
-                .map(|column| {
-                    row.get(column)
-                        .map_or_else(Vec::new, |cell| style_inline(cell))
-                })
+                .map(|col| TableCell::new(&style_inline(row.get(col).map_or("", String::as_str))))
                 .collect()
         })
         .collect();
-    // `minWidths`/`idealWidths` (`:108-121`) take the column-wide maximum over
-    // the header and every row's cell in that column.
     let mut min = vec![MIN_COLUMN_WIDTH; columns];
     let mut ideal = vec![MIN_COLUMN_WIDTH; columns];
-    for (column, cell) in header_cells.iter().enumerate() {
-        min[column] = cell_min_width(cell);
-        ideal[column] = cell_ideal_width(cell);
-    }
-    for row in &data_cells {
+    for row in &cells {
         for (column, cell) in row.iter().enumerate() {
-            min[column] = min[column].max(cell_min_width(cell));
-            ideal[column] = ideal[column].max(cell_ideal_width(cell));
+            min[column] = min[column].max(cell.min);
+            ideal[column] = ideal[column].max(cell.ideal);
         }
     }
     let (widths, hard) = column_widths(&min, &ideal, columns, terminal_width);
-    // `calculateMaxRowLines` (`:159-184`).
-    let mut max_row_lines = 1usize;
-    for (column, cell) in header_cells.iter().enumerate() {
-        max_row_lines = max_row_lines.max(wrap_cell(cell, widths[column], hard).len());
-    }
-    for row in &data_cells {
-        for (column, cell) in row.iter().enumerate() {
-            max_row_lines = max_row_lines.max(wrap_cell(cell, widths[column], hard).len());
+    let vertical = || render_vertical_format(&cells[0], &cells[1..], terminal_width);
+    let mut lines = vec![vec![Span::raw(render_border_line(&widths, BORDER_TOP))]];
+    for (index, row) in cells.iter().enumerate() {
+        let wrapped: Vec<_> = row
+            .iter()
+            .zip(&widths)
+            .map(|(cell, &w)| cell.wrap(w, hard))
+            .collect();
+        if wrapped
+            .iter()
+            .any(|lines| lines.len() > TABLE_MAX_ROW_LINES)
+        {
+            return vertical();
         }
-    }
-    if max_row_lines > TABLE_MAX_ROW_LINES {
-        return render_vertical_format(token, &data_cells, terminal_width);
-    }
-    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
-    lines.push(vec![Span::raw(render_border_line(&widths, BORDER_TOP))]);
-    lines.extend(render_row_lines(
-        &header_cells,
-        &widths,
-        &token.align,
-        hard,
-        true,
-    ));
-    lines.push(vec![Span::raw(render_border_line(&widths, BORDER_MIDDLE))]);
-    for (index, row) in data_cells.iter().enumerate() {
-        lines.extend(render_row_lines(row, &widths, &token.align, hard, false));
-        if index + 1 < data_cells.len() {
+        lines.extend(render_row_lines(wrapped, &widths, &token.align, index == 0));
+        if index == 0 || index + 1 < cells.len() {
             lines.push(vec![Span::raw(render_border_line(&widths, BORDER_MIDDLE))]);
         }
     }
     lines.push(vec![Span::raw(render_border_line(&widths, BORDER_BOTTOM))]);
-    let widest = lines
+    let budget = terminal_width.saturating_sub(TABLE_SAFETY_MARGIN);
+    if lines
         .iter()
-        .map(|line| plain_text(line))
-        .map(|text| display_width(&text))
-        .max()
-        .unwrap_or(0);
-    if widest > terminal_width.saturating_sub(TABLE_SAFETY_MARGIN) {
-        return render_vertical_format(token, &data_cells, terminal_width);
+        .any(|line| line.iter().map(Span::width).sum::<usize>() > budget)
+    {
+        return vertical();
     }
     lines
 }
@@ -2685,6 +2496,180 @@ mod tests {
 
     fn flatten(spans: &[Span<'static>]) -> String {
         spans.iter().map(|span| span.content.as_ref()).collect()
+    }
+
+    fn check_cell_grid(md: &str, width: usize, expected: &[&str]) -> Vec<StyledRow> {
+        let (token, _) = parse_table(&md.lines().collect::<Vec<_>>(), 0).unwrap();
+        let grid = table_lines(&token, width);
+        let rows = message_rows(
+            md,
+            width,
+            &super::super::theme::Theme::from_name("dark-ansi"),
+        );
+        assert_eq!(
+            rows.iter().map(|row| &row.spans).collect::<Vec<_>>(),
+            grid.iter().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            grid.iter().map(|row| flatten(row)).collect::<Vec<_>>(),
+            expected
+        );
+        for row in &grid {
+            assert_eq!(
+                row.iter().map(Span::width).sum::<usize>(),
+                Span::raw(expected[0]).width()
+            );
+        }
+        rows
+    }
+
+    #[test]
+    fn table_grapheme_accent_at_the_last_column_inherits_its_base_style() {
+        let rows = check_cell_grid(
+            "| h |\n|---|\n| abc**e**\u{301}Z |",
+            12,
+            &[
+                "┌──────┐",
+                "│  h   │",
+                "├──────┤",
+                "│ abce\u{301} │",
+                "│ Z    │",
+                "└──────┘",
+            ],
+        );
+        assert!(
+            rows[3]
+                .spans
+                .iter()
+                .any(|s| s.content == "e\u{301}" && s.style.add_modifier.contains(Modifier::BOLD))
+        );
+        assert!(
+            rows[4]
+                .spans
+                .iter()
+                .any(|s| s.content == "Z" && s.style == Style::default())
+        );
+    }
+
+    #[test]
+    fn table_grapheme_zwj_family_fits_at_the_right_edge() {
+        let rows = check_cell_grid(
+            "| h |\n|---|\n| ab`👨`‍👩‍👧‍👦Z |",
+            12,
+            &[
+                "┌──────┐",
+                "│  h   │",
+                "├──────┤",
+                "│ ab👨‍👩‍👧‍👦 │",
+                "│ Z    │",
+                "└──────┘",
+            ],
+        );
+        assert!(
+            rows[3]
+                .spans
+                .iter()
+                .any(|s| s.content == "👨‍👩‍👧‍👦" && s.style == codespan_style())
+        );
+    }
+
+    #[test]
+    fn table_grapheme_regional_indicator_pair_moves_to_the_next_line_together() {
+        check_cell_grid(
+            "| h |\n|---|\n| abc🇹🇼Z |",
+            12,
+            &[
+                "┌──────┐",
+                "│  h   │",
+                "├──────┤",
+                "│ abc  │",
+                "│ 🇹🇼Z  │",
+                "└──────┘",
+            ],
+        );
+    }
+
+    #[test]
+    fn table_grapheme_repeated_cells_keep_their_own_padding_and_style() {
+        let rows = check_cell_grid(
+            "| left | rite |\n|:---|---:|\n| **👨‍👩‍👧‍👦** | `👨‍👩‍👧‍👦` |\n| `👨‍👩‍👧‍👦` | **👨‍👩‍👧‍👦** |",
+            40,
+            &[
+                "┌──────┬──────┐",
+                "│ left │ rite │",
+                "├──────┼──────┤",
+                "│ 👨‍👩‍👧‍👦   │   👨‍👩‍👧‍👦 │",
+                "├──────┼──────┤",
+                "│ 👨‍👩‍👧‍👦   │   👨‍👩‍👧‍👦 │",
+                "└──────┴──────┘",
+            ],
+        );
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        for (index, styles) in [(3, [bold, codespan_style()]), (5, [codespan_style(), bold])] {
+            assert_eq!(
+                rows[index]
+                    .spans
+                    .iter()
+                    .filter(|s| s.content == "👨‍👩‍👧‍👦")
+                    .map(|s| s.style)
+                    .collect::<Vec<_>>(),
+                styles
+            );
+        }
+    }
+
+    #[test]
+    fn table_grapheme_repetitions_in_a_narrow_grid_do_not_force_vertical_layout() {
+        check_cell_grid(
+            "| a | b |\n|---|---|\n| 👨‍👩‍👧‍👦👨‍👩‍👧‍👦👨‍👩‍👧‍👦 | 🇹🇼🇹🇼🇹🇼 |",
+            17,
+            &[
+                "┌─────┬─────┐",
+                "│  a  │  b  │",
+                "├─────┼─────┤",
+                "│ 👨‍👩‍👧‍👦  │ 🇹🇼  │",
+                "│ 👨‍👩‍👧‍👦  │ 🇹🇼  │",
+                "│ 👨‍👩‍👧‍👦  │ 🇹🇼  │",
+                "└─────┴─────┘",
+            ],
+        );
+    }
+
+    #[test]
+    fn table_grapheme_vertical_continuation_keeps_inline_glyphs_and_tab_gap() {
+        let rows = message_rows(
+            "| long label |\n|---|\n| one    two abc**e**\u{301}\t👨‍👩‍👧‍👦 |",
+            12,
+            &super::super::theme::Theme::from_name("dark-ansi"),
+        );
+        assert_eq!(
+            rows.iter().map(|r| flatten(&r.spans)).collect::<Vec<_>>(),
+            ["long label: one two ", "  abce\u{301} 👨‍👩‍👧‍👦"]
+        );
+        assert!(
+            rows[1]
+                .spans
+                .iter()
+                .any(|s| s.content.starts_with("e\u{301}")
+                    && s.style.add_modifier.contains(Modifier::BOLD))
+        );
+    }
+
+    #[test]
+    fn table_grapheme_tab_expands_from_cell_display_columns_before_sizing() {
+        check_cell_grid(
+            "| h |\n|---|\n| 👨‍👩‍👧‍👦\tZ |\n| 12345678\tZ |",
+            40,
+            &[
+                "┌───────────────────┐",
+                "│         h         │",
+                "├───────────────────┤",
+                "│ 👨‍👩‍👧‍👦      Z         │",
+                "├───────────────────┤",
+                "│ 12345678        Z │",
+                "└───────────────────┘",
+            ],
+        );
     }
 
     /// The `{name, width, md}` cases from the oracle driver
@@ -2863,10 +2848,9 @@ mod tests {
             // component through Ink, so a row the table emits wider than the box
             // has already been wrapped by Ink's own `<Text>` by the time it is
             // captured. `table_lines` returns the row before that, so the same
-            // outer wrap the transcript applies (`tty.rs` calls `wrap_styled`
-            // with the body room) is applied here -- otherwise the comparison
-            // mixes two different layers. A grid row is exactly `width` wide, so
-            // this is a no-op for the cases that fit.
+            // legacy outer wrap (`wrap_styled` with the body room) is applied
+            // here -- otherwise the comparison mixes two different layers. This
+            // is a no-op for grid rows that fit.
             let actual: Vec<String> = table_lines(&token, *width)
                 .iter()
                 .flat_map(|row| {
@@ -3678,12 +3662,6 @@ mod tests {
 
     #[test]
     fn fenced_code_is_verbatim_until_its_closing_fence() {
-        // Oracle `code_fenced` + `fence_unclosed` + oracle6 `fence_tab`: a
-        // fence that LEADS the message loses its first body line's leading
-        // whitespace, because `applyMarkdown`'s `.trim()` (`markdown.ts:46`)
-        // reaches the joined string's leading run; later lines keep it
-        // verbatim; zero escapes anywhere inside (`markdown.ts:72-87` with
-        // `highlight = null`).
         let rows = styled_rows("```js\nconst x = 1;\n```");
         assert_eq!(rows.len(), 1);
         assert_eq!(flatten(&rows[0].spans), "const x = 1;");
@@ -3692,17 +3670,42 @@ mod tests {
         assert_eq!(flatten(&rows[0].spans), "**not bold in code**");
         assert_eq!(rows[0].spans[0].style, Style::default());
         let rows = styled_rows("```\n\tindented\n```\nafter **x**");
-        assert_eq!(flatten(&rows[0].spans), "indented");
-        // A fence AFTER a paragraph keeps line 1's indent — the `.trim()` never
-        // reaches it. Legacy truth (probe `tests/tty_fence_probe.ts`):
-        // `'x `y`\n```\n  a\n    b\n```'` → `x y` / `  a` / `    b`, i.e. the
-        // `  a` indent survives. (An earlier version of this test asserted the
-        // dedent here and cited `fence_nested_indent`; that read the leading-fence
-        // case's result and mis-applied it to a mid-message fence — a real port
-        // bug this lane's composed comparison caught.)
+        assert_eq!(flatten(&rows[0].spans), "\tindented");
+        assert_eq!(rows[0].block, Block::Code);
         let rows = styled_rows("x `y`\n```\n  a\n    b\n```");
         assert_eq!(flatten(&rows[1].spans), "  a");
         assert_eq!(flatten(&rows[2].spans), "    b");
+    }
+
+    #[test]
+    fn long_fences_only_close_on_a_matching_run_at_the_block_boundary() {
+        for (open, short, other, close) in [
+            ("````md", "```", "~~~~", "`````"),
+            ("~~~~md", "~~~", "````", "~~~~~"),
+        ] {
+            let source = format!(
+                "{open}\n    第一行\n{short}\n{other}\n    {close}\n{close} extra\n\n**仍是代码**\n  {close}\t\n**正文**"
+            );
+            let rows = styled_rows(&source);
+            let body = [
+                "    第一行".to_owned(),
+                short.to_owned(),
+                other.to_owned(),
+                format!("    {close}"),
+                format!("{close} extra"),
+                String::new(),
+                "**仍是代码**".to_owned(),
+            ];
+            assert_eq!(rows.len(), body.len() + 1);
+            for (row, expected) in rows.iter().zip(body) {
+                assert_eq!(row.block, Block::Code);
+                assert_eq!(flatten(&row.spans), expected);
+                assert!(row.spans.iter().all(|span| span.style == Style::default()));
+            }
+            let prose = rows.last().unwrap();
+            assert_eq!(flatten(&prose.spans), "正文");
+            assert_eq!(prose.spans[0].style, bold());
+        }
     }
 
     #[test]

@@ -1116,6 +1116,7 @@ fn escape_json(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result;
 
     fn aggregate() -> AggregatedData {
         let mut data = AggregatedData {

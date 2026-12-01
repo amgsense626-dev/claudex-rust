@@ -1,6 +1,6 @@
 use crate::i18n::locale::Locale;
-use anyhow::{Context, Result};
-use serde_json::{json, Value};
+use anyhow::Result;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -25,21 +25,19 @@ impl TranslationData {
 
     fn get(&self, locale: Locale, key: &str) -> Option<String> {
         let locale_key = locale.code();
-        self.data
-            .get(locale_key)
-            .and_then(|locale_data| {
-                let parts: Vec<&str> = key.split('.').collect();
-                let mut current = locale_data;
+        self.data.get(locale_key).and_then(|locale_data| {
+            let parts: Vec<&str> = key.split('.').collect();
+            let mut current = locale_data;
 
-                for part in parts {
-                    current = &current[part];
-                    if current.is_null() {
-                        return None;
-                    }
+            for part in parts {
+                current = &current[part];
+                if current.is_null() {
+                    return None;
                 }
+            }
 
-                current.as_str().map(|s| s.to_string())
-            })
+            current.as_str().map(|s| s.to_string())
+        })
     }
 }
 
@@ -52,7 +50,7 @@ impl TranslationLoader {
     }
 
     fn load_all_translations() -> Result<()> {
-        TRANSLATIONS.get_or_try_init(|| {
+        let _ = TRANSLATIONS.get_or_init(|| {
             let mut data = TranslationData::new();
 
             data.insert_locale(Locale::English, Self::english_translations());
@@ -60,16 +58,14 @@ impl TranslationLoader {
             data.insert_locale(Locale::Japanese, Self::japanese_translations());
             data.insert_locale(Locale::Spanish, Self::spanish_translations());
 
-            Ok(data)
-        })?;
+            data
+        });
 
         Ok(())
     }
 
     pub fn get(&self, locale: Locale, key: &str) -> Option<String> {
-        TRANSLATIONS
-            .get()
-            .and_then(|trans| trans.get(locale, key))
+        TRANSLATIONS.get().and_then(|trans| trans.get(locale, key))
     }
 
     fn english_translations() -> Value {

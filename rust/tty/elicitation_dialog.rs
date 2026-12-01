@@ -67,27 +67,17 @@
 //! crossterm codes to answers, not that a real console delivers those codes.
 //! No PTY test is run for this dialog; `crate::pty` covers the shell's turn
 //! loop, not this responder.
-use std::io::{self, Write};
-use std::time::Duration;
-
-use crossterm::{
-    cursor::MoveToColumn,
-    event::{Event, KeyEvent, KeyEventKind, poll, read},
-    queue,
-    style::Print,
-    terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size as terminal_size},
-};
+use crossterm::event::{Event, KeyEvent, KeyEventKind};
 use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Widget},
 };
 use serde_json::{Map, Value};
+use std::io::{self, Write};
 
+use super::question_dialog::{ModalEvent, ModalLayout, drive_modal, editable_spans, run_modal};
 use super::{
-    InputEvent, busy_turn::DialogPause, colour, interactive_terminal_available, map_key, theme, ui,
+    InputEvent, busy_turn::DialogPause, interactive_terminal_available, map_key, theme, ui,
 };
 use crate::mcp::{
     ElicitationAction, ElicitationPrompt, ElicitationRequest, ElicitationResponder,
@@ -256,24 +246,21 @@ impl ElicitationDialog {
 
     /// The dialog's rows. Everything the frame shows is built here once, so the
     /// printed and erased row counts always agree.
-    fn lines(&self, width: u16) -> Vec<Line<'static>> {
+    fn layout(&self, width: u16) -> ModalLayout {
         match &self.kind {
             DialogKind::Form(form) => form.lines(&self.server, &self.message, width),
-            DialogKind::Url(url) => url.lines(&self.server, &self.message),
+            DialogKind::Url(url) => url.lines(&self.server, &self.message, width),
         }
     }
 
     /// The rendered frame. Its buffer height *is* the row count the painter
     /// prints and later erases.
     pub fn render(&self, width: u16) -> ui::Rendered {
-        let lines = self.lines(width);
-        let area = Rect::new(0, 0, width.max(1), lines.len() as u16);
-        let mut buffer = Buffer::empty(area);
-        Paragraph::new(lines).render(area, &mut buffer);
-        ui::Rendered {
-            buffer,
-            caret: None,
-        }
+        self.render_in(width, u16::MAX)
+    }
+
+    fn render_in(&self, width: u16, height: u16) -> ui::Rendered {
+        self.layout(width).render(width, height)
     }
 }
 
@@ -1078,7 +1065,7 @@ impl FormState {
 
     // -- rendering ---------------------------------------------------------
 
-    fn lines(&self, server: &str, message: &str, width: u16) -> Vec<Line<'static>> {
+    fn lines(&self, server: &str, message: &str, width: u16) -> ModalLayout {
         let theme = theme::current();
         let inactive = theme
             .style("inactive")
@@ -1108,10 +1095,15 @@ impl FormState {
             )));
         }
         lines.push(Line::default());
+        let context = if message.is_empty() { 0..1 } else { 1..2 };
+        let mut focused_row = lines.len();
 
         for (index, field) in self.fields.iter().enumerate() {
             let state = &self.states[index];
             let focused = self.focus == Focus::Field(index);
+            if focused {
+                focused_row = lines.len();
+            }
             let set = state.value.is_some()
                 && !matches!(&state.value, Some(Value::String(text)) if text.is_empty())
                 && !matches!(&state.value, Some(Value::Array(values)) if values.is_empty());
@@ -1150,7 +1142,25 @@ impl FormState {
                 ),
                 Span::styled(": ".to_owned(), Style::default()),
             ];
-            spans.extend(self.value_spans(field, state, focused, suggestion, inactive));
+            let available = usize::from(width);
+            let label_width = spans.iter().map(Span::width).sum::<usize>();
+            if focused && available.saturating_sub(label_width) < 6 {
+                let value_space = available.div_ceil(2).clamp(5, 24);
+                let label_space = available.saturating_sub(value_space + 4);
+                spans.truncate(1);
+                if label_space > 0 {
+                    let label = super::truncate_to_width(field.label(), label_space);
+                    spans.push(Span::raw(format!("{label}: ")));
+                } else if available < 5 {
+                    spans.clear();
+                }
+            }
+            let room = available.saturating_sub(spans.iter().map(Span::width).sum::<usize>());
+            if focused && matches!(field.kind, FieldKind::Text { .. }) && !state.text.is_empty() {
+                spans.extend(editable_spans(&state.text, state.caret, room, suggestion));
+            } else {
+                spans.extend(self.value_spans(field, state, inactive));
+            }
             lines.push(Line::from(spans));
             if let Some(description) = &field.description {
                 lines.push(Line::from(Span::styled(
@@ -1183,7 +1193,11 @@ impl FormState {
                             }),
                         _ => false,
                     };
-                    let option_focused = state.option == option_index;
+                    let option_focused = focused && state.option == option_index;
+                    if option_focused {
+                        focused_row = lines.len();
+                    }
+                    let indent = if width < 20 { "" } else { "      " };
                     let marker = match &field.kind {
                         FieldKind::Enum if selected => "(o)",
                         FieldKind::Enum => "( )",
@@ -1192,12 +1206,7 @@ impl FormState {
                     };
                     lines.push(Line::from(vec![
                         Span::styled(
-                            if option_focused {
-                                "      > "
-                            } else {
-                                "        "
-                            }
-                            .to_owned(),
+                            format!("{indent}{}", if option_focused { "> " } else { "  " }),
                             if option_focused { suggestion } else { inactive },
                         ),
                         Span::styled(
@@ -1218,67 +1227,40 @@ impl FormState {
         }
 
         lines.push(Line::default());
-        let focused = |focus: Focus| self.focus == focus;
-        lines.push(Line::from(vec![
-            Span::styled(
-                if focused(Focus::Accept) { "> " } else { "  " }.to_owned(),
-                if focused(Focus::Accept) {
-                    success
-                } else {
-                    inactive
-                },
-            ),
-            Span::styled(
-                "Accept".to_owned(),
-                if focused(Focus::Accept) {
-                    success.add_modifier(Modifier::BOLD)
-                } else {
-                    inactive
-                },
-            ),
-            Span::styled("    ".to_owned(), Style::default()),
-            Span::styled(
-                if focused(Focus::Decline) { "> " } else { "  " }.to_owned(),
-                if focused(Focus::Decline) {
-                    error_style
-                } else {
-                    inactive
-                },
-            ),
-            Span::styled(
-                "Decline".to_owned(),
-                if focused(Focus::Decline) {
-                    error_style.add_modifier(Modifier::BOLD)
-                } else {
-                    inactive
-                },
-            ),
-        ]));
+        if !matches!(self.focus, Focus::Field(_)) {
+            focused_row = lines.len();
+        }
+        lines.push(action_line(
+            self.focus == Focus::Accept,
+            self.focus == Focus::Decline,
+            width,
+            inactive,
+            success,
+            error_style,
+        ));
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
             "Enter to confirm \u{00b7} \u{2191}/\u{2193} navigate \u{00b7} Esc cancel".to_owned(),
             inactive,
         )));
-        let _ = width;
-        lines
+        ModalLayout {
+            lines,
+            focused_row,
+            context,
+            compact_focus: None,
+        }
     }
 
     fn value_spans(
         &self,
         field: &Field,
         state: &FieldState,
-        focused: bool,
-        suggestion: Style,
         inactive: Style,
     ) -> Vec<Span<'static>> {
         match &field.kind {
             FieldKind::Text { .. } => {
                 if !state.text.is_empty() {
-                    let mut spans = vec![Span::styled(state.text.clone(), Style::default())];
-                    if focused {
-                        spans.push(Span::styled("\u{258f}".to_owned(), suggestion));
-                    }
-                    spans
+                    vec![Span::raw(state.text.clone())]
                 } else {
                     vec![Span::styled(
                         NOT_SET.to_owned(),
@@ -1373,7 +1355,7 @@ impl UrlState {
         }
     }
 
-    fn lines(&self, server: &str, message: &str) -> Vec<Line<'static>> {
+    fn lines(&self, server: &str, message: &str, width: u16) -> ModalLayout {
         let theme = theme::current();
         let inactive = theme
             .style("inactive")
@@ -1397,54 +1379,94 @@ impl UrlState {
             Line::default(),
         ];
         let (before, domain, after) = split_url(&self.url);
-        lines.push(Line::from(vec![
-            Span::styled(before, Style::default()),
-            Span::styled(domain, Style::default().add_modifier(Modifier::BOLD)),
-            Span::styled(after, Style::default()),
-        ]));
+        let domain_style = Style::default().add_modifier(Modifier::BOLD);
+        let destination = if Span::raw(self.url.as_str()).width() <= usize::from(width) {
+            Line::from(vec![
+                Span::raw(before),
+                Span::styled(domain.clone(), domain_style),
+                Span::raw(after),
+            ])
+        } else {
+            Line::from(Span::styled(
+                super::truncate_to_width(&domain, usize::from(width)),
+                domain_style,
+            ))
+        };
+        lines.push(destination);
         lines.push(Line::default());
-        lines.push(Line::from(vec![
-            Span::styled(
-                if self.accept_focused { "> " } else { "  " }.to_owned(),
-                if self.accept_focused {
-                    success
-                } else {
-                    inactive
-                },
-            ),
-            Span::styled(
-                "Accept".to_owned(),
-                if self.accept_focused {
-                    success.add_modifier(Modifier::BOLD)
-                } else {
-                    inactive
-                },
-            ),
-            Span::styled("    ".to_owned(), Style::default()),
-            Span::styled(
-                if self.accept_focused { "  " } else { "> " }.to_owned(),
-                if self.accept_focused {
-                    inactive
-                } else {
-                    error_style
-                },
-            ),
-            Span::styled(
-                "Decline".to_owned(),
-                if self.accept_focused {
-                    inactive
-                } else {
-                    error_style.add_modifier(Modifier::BOLD)
-                },
-            ),
-        ]));
+        let focused_row = lines.len();
+        lines.push(action_line(
+            self.accept_focused,
+            !self.accept_focused,
+            width,
+            inactive,
+            success,
+            error_style,
+        ));
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
             "Enter to confirm \u{00b7} \u{2190}/\u{2192} switch \u{00b7} Esc cancel".to_owned(),
             inactive,
         )));
-        lines
+        let (action, action_style) = if self.accept_focused {
+            ("Accept", success)
+        } else {
+            ("Decline", error_style)
+        };
+        let compact_focus = Line::from(vec![
+            Span::styled(
+                format!("> {action} "),
+                action_style.add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(domain, domain_style),
+        ]);
+        ModalLayout {
+            lines,
+            focused_row,
+            context: 3..4,
+            compact_focus: Some(compact_focus),
+        }
     }
+}
+
+fn action_line(
+    accept: bool,
+    decline: bool,
+    width: u16,
+    inactive: Style,
+    success: Style,
+    error: Style,
+) -> Line<'static> {
+    let button = |label, focused, style: Style| {
+        let color = if focused { style } else { inactive };
+        [
+            Span::styled(if focused { "> " } else { "  " }, color),
+            Span::styled(
+                label,
+                if focused {
+                    color.add_modifier(Modifier::BOLD)
+                } else {
+                    color
+                },
+            ),
+        ]
+    };
+    let accept_button = button("Accept", accept, success);
+    let decline_button = button("Decline", decline, error);
+    if width < 21 {
+        return Line::from(if decline {
+            decline_button.to_vec()
+        } else {
+            accept_button.to_vec()
+        });
+    }
+    Line::from(
+        accept_button
+            .into_iter()
+            .chain([Span::raw("    ")])
+            .chain(decline_button)
+            .collect::<Vec<_>>(),
+    )
 }
 
 /// Split a URL into the text before its host, the host, and the rest, so the
@@ -1483,38 +1505,15 @@ pub fn drive<W: Write, I: Iterator<Item = Event>>(
     width: u16,
     mut events: I,
 ) -> io::Result<ElicitationOutcome> {
-    let mut painted = 0usize;
-    let outcome = loop {
-        repaint(out, dialog, width, &mut painted)?;
-        let Some(event) = events.next() else {
-            break ElicitationOutcome::Answered(ElicitationResult {
-                action: ElicitationAction::Cancel,
-                content: None,
-            });
-        };
-        match event {
-            Event::Key(key) => match dialog.handle_key_event(&key) {
-                ElicitationOutcome::Pending => {}
-                outcome => break outcome,
-            },
-            Event::Paste(text) => {
-                for character in text.chars().filter(|character| !character.is_control()) {
-                    let key = KeyEvent::new(
-                        crossterm::event::KeyCode::Char(character),
-                        crossterm::event::KeyModifiers::NONE,
-                    );
-                    if let ElicitationOutcome::Answered(outcome) = dialog.handle_key_event(&key) {
-                        erase(out, painted)?;
-                        return Ok(ElicitationOutcome::Answered(outcome));
-                    }
-                }
-            }
-            Event::Resize(..) => {}
-            _ => {}
-        }
-    };
-    erase(out, painted)?;
-    Ok(outcome)
+    drive_modal(
+        out,
+        dialog,
+        (width, 24),
+        ElicitationDialog::render_in,
+        handle_event,
+        || Ok(events.next().map_or(ModalEvent::Closed, ModalEvent::Input)),
+        cancelled(),
+    )
 }
 
 /// Paint the dialog and drive it from the terminal's own events. Raw mode is
@@ -1523,75 +1522,43 @@ pub fn run<W: Write>(
     out: &mut W,
     dialog: &mut ElicitationDialog,
 ) -> io::Result<ElicitationOutcome> {
-    let mut width = terminal_size().map(|(width, _)| width).unwrap_or(80);
-    enable_raw_mode()?;
-    let _raw = RawRestore;
-    let mut painted = 0usize;
-    let outcome = loop {
-        repaint(out, dialog, width, &mut painted)?;
-        if !poll(Duration::from_millis(200))? {
-            continue;
-        }
-        match read()? {
-            Event::Key(key) => match dialog.handle_key_event(&key) {
-                ElicitationOutcome::Pending => {}
-                outcome => break outcome,
-            },
-            Event::Paste(text) => {
-                for character in text.chars().filter(|character| !character.is_control()) {
-                    let key = KeyEvent::new(
-                        crossterm::event::KeyCode::Char(character),
-                        crossterm::event::KeyModifiers::NONE,
-                    );
-                    if let ElicitationOutcome::Answered(outcome) = dialog.handle_key_event(&key) {
-                        erase(out, painted)?;
-                        return Ok(ElicitationOutcome::Answered(outcome));
-                    }
+    run_modal(
+        out,
+        dialog,
+        ElicitationDialog::render_in,
+        handle_event,
+        cancelled(),
+    )
+}
+
+fn cancelled() -> ElicitationOutcome {
+    ElicitationOutcome::Answered(ElicitationResult {
+        action: ElicitationAction::Cancel,
+        content: None,
+    })
+}
+
+fn handle_event(dialog: &mut ElicitationDialog, event: Event) -> Option<ElicitationOutcome> {
+    let outcome = match event {
+        Event::Key(key) => dialog.handle_key_event(&key),
+        Event::Paste(text) => {
+            for character in text.chars().filter(|character| !character.is_control()) {
+                let key = KeyEvent::new(
+                    crossterm::event::KeyCode::Char(character),
+                    crossterm::event::KeyModifiers::NONE,
+                );
+                if let outcome @ ElicitationOutcome::Answered(_) = dialog.handle_key_event(&key) {
+                    return Some(outcome);
                 }
             }
-            // Ink reflows on resize; the next repaint must use the new width.
-            Event::Resize(new_width, _) => width = new_width,
-            _ => {}
+            return None;
         }
+        _ => return None,
     };
-    erase(out, painted)?;
-    Ok(outcome)
-}
-
-fn repaint<W: Write>(
-    out: &mut W,
-    dialog: &ElicitationDialog,
-    width: u16,
-    painted: &mut usize,
-) -> io::Result<()> {
-    erase(out, *painted)?;
-    *painted = 0;
-    let rendered = dialog.render(width);
-    for line in ui::lines_at(&rendered.buffer, colour::level()) {
-        queue!(out, Print(line.as_str()), Print("\r\n"))?;
-        *painted += 1;
-    }
-    out.flush()
-}
-
-fn erase<W: Write>(out: &mut W, rows: usize) -> io::Result<()> {
-    if rows == 0 {
-        return Ok(());
-    }
-    queue!(
-        out,
-        MoveToColumn(0),
-        crossterm::cursor::MoveUp(rows as u16),
-        Clear(ClearType::FromCursorDown)
-    )?;
-    out.flush()
-}
-
-struct RawRestore;
-
-impl Drop for RawRestore {
-    fn drop(&mut self) {
-        let _ = disable_raw_mode();
+    if matches!(outcome, ElicitationOutcome::Pending) {
+        None
+    } else {
+        Some(outcome)
     }
 }
 
@@ -1625,7 +1592,12 @@ pub fn ask(server: &str, request: &ElicitationRequest) -> ElicitationResult {
             content: None,
         };
     }
-    let _pause = DialogPause::new();
+    let Ok(_pause) = DialogPause::new() else {
+        return ElicitationResult {
+            action: ElicitationAction::Cancel,
+            content: None,
+        };
+    };
     let mut dialog = ElicitationDialog::new(server, request);
     let mut out = io::stdout();
     match run(&mut out, &mut dialog) {
@@ -2110,6 +2082,94 @@ mod tests {
             printed.contains(&format!("\u{1b}[{}A", rows)),
             "{printed:?}"
         );
+    }
+
+    #[test]
+    fn a_short_form_keeps_the_expanded_option_and_accept_in_view() {
+        let options: Vec<_> = (1..=12).map(|index| format!("Choice {index}")).collect();
+        let mut dialog = ElicitationDialog::new(
+            "fixture",
+            &form(json!({
+                "type": "object",
+                "properties": {"choice": {"type": "string", "enum": options}},
+            })),
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Right),
+            ElicitationOutcome::Pending
+        );
+        for _ in 1..12 {
+            assert_eq!(
+                press(&mut dialog, KeyCode::Down),
+                ElicitationOutcome::Pending
+            );
+        }
+        let frame = dialog.render_in(18, 4);
+        let rows = ui::lines_at(&frame.buffer, 0);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().any(|row| row == "> ( ) Choice 12"), "{rows:?}");
+
+        assert_eq!(
+            press(&mut dialog, KeyCode::Enter),
+            ElicitationOutcome::Pending
+        );
+        let frame = dialog.render_in(18, 3);
+        let rows = ui::lines_at(&frame.buffer, 0);
+        assert!(rows.iter().any(|row| row == "> Accept"), "{rows:?}");
+        let ElicitationOutcome::Answered(response) = press(&mut dialog, KeyCode::Enter) else {
+            panic!("Accept must submit the chosen option");
+        };
+        assert_eq!(
+            response.to_value(),
+            json!({"action": "accept", "content": {"choice": "Choice 12"}})
+        );
+    }
+
+    #[test]
+    fn a_narrow_text_field_scrolls_to_its_caret_by_display_columns() {
+        let mut dialog = ElicitationDialog::new(
+            "fixture",
+            &form(json!({
+                "type": "object",
+                "properties": {"name": {
+                    "type": "string",
+                    "title": "Project display name goes here",
+                    "default": "abcdefghijklmn你好",
+                }},
+            })),
+        );
+        let frame = dialog.render_in(16, 3);
+        let rows = ui::lines_at(&frame.buffer, 0);
+        assert!(
+            rows.iter().any(|row| row.ends_with("你好\u{258f}")),
+            "{rows:?}"
+        );
+        assert_eq!(
+            press(&mut dialog, KeyCode::Home),
+            ElicitationOutcome::Pending
+        );
+        let frame = dialog.render_in(16, 3);
+        let rows = ui::lines_at(&frame.buffer, 0);
+        assert!(
+            rows.iter().any(|row| row.contains("\u{258f}abc")),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn compact_url_consent_shows_both_the_host_and_focused_action() {
+        let mut dialog = url_dialog();
+        assert_eq!(
+            press(&mut dialog, KeyCode::Right),
+            ElicitationOutcome::Pending
+        );
+        let frame = dialog.render_in(16, 3);
+        let rows = ui::lines_at(&frame.buffer, 0);
+        assert_eq!(rows, ["example.test", "> Decline"]);
+
+        let frame = dialog.render_in(25, 1);
+        let rows = ui::lines_at(&frame.buffer, 0);
+        assert_eq!(rows, ["> Decline example.test"]);
     }
 
     /// A required multi-select with no `minItems` must still block Accept.

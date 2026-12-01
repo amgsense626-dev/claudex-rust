@@ -142,6 +142,7 @@ pub use ask_user::{
     QUESTION_PREVIEW_FORMAT_ENV, Question, QuestionAnswers, QuestionOption, QuestionResponder,
     format_answers, outcome_json, set_session_preview_format,
 };
+pub(crate) use background_tasks::EphemeralAgentSession;
 #[allow(unused_imports)]
 pub use background_tasks::{
     BackgroundTasks, RunningTask, TASK_OUTPUT_TOOL_NAME, TASK_STOP_TOOL_NAME,
@@ -3147,9 +3148,11 @@ pub struct LocalTools {
     /// executor creates no directories. Its task map is shared by clones, so a
     /// backgrounded shell survives the batch that started it.
     background: Option<BackgroundTasks>,
+    ephemeral_agent_root: Option<PathBuf>,
     /// Live team binding shared with child host templates, without sharing
     /// agent-local workspace observations or locking the parent executor.
     team_context: Arc<Mutex<TeamContext>>,
+    team_lead_model: Option<String>,
     team_identity: TeamIdentity,
     config_validator: Option<Arc<dyn ConfigValidator>>,
     task_context: TaskToolsContext,
@@ -3262,6 +3265,7 @@ impl LocalTools {
             search,
             last_skill: None,
             background: None,
+            ephemeral_agent_root: None,
             config_home,
             session_id: None,
             tool_results_dir: None,
@@ -3269,6 +3273,7 @@ impl LocalTools {
             pending_result_data: None,
             pending_meta_notes: Vec::new(),
             team_context: Arc::new(Mutex::new(TeamContext::default())),
+            team_lead_model: None,
             team_identity: TeamIdentity::from_env(),
             config_validator: None,
             task_context: TaskToolsContext::default(),
@@ -3391,13 +3396,33 @@ impl LocalTools {
         Ok(TeamStore::new(self.config_home()?))
     }
 
+    pub(crate) fn begin_ephemeral_agent_session(
+        &mut self,
+    ) -> Result<background_tasks::EphemeralAgentSession> {
+        if self.background.is_some() && self.ephemeral_agent_root.is_none() {
+            anyhow::bail!("Agent storage must be bound before initializing background tasks");
+        }
+        let (tasks, session) = BackgroundTasks::new_ephemeral(&self.task_list_id())?;
+        self.set_tool_results_dir(session.path().join("tool-results"));
+        self.ephemeral_agent_root = Some(session.path().to_owned());
+        self.background = Some(tasks);
+        Ok(session)
+    }
+
+    pub(crate) fn agent_transcript_root<'a>(&'a self, persistent: &'a Path) -> &'a Path {
+        self.ephemeral_agent_root.as_deref().unwrap_or(persistent)
+    }
+
     /// The background-task registry, created on first use so building an
     /// executor touches no files. Its directory tracks the current task-list id,
     /// which is how a `TeamCreate` re-bind lands new output in the team's list;
     /// the task map itself is preserved across that move.
     pub fn background_tasks(&mut self) -> Result<BackgroundTasks> {
-        let wanted = self
-            .config_home()?
+        let home = match &self.ephemeral_agent_root {
+            Some(root) => root.clone(),
+            None => self.config_home()?,
+        };
+        let wanted = home
             .join("tasks")
             .join(task_store::sanitize_path_component(&self.task_list_id()));
         match &mut self.background {
@@ -3662,6 +3687,11 @@ impl LocalTools {
         self.agent_swarms_enabled = enabled;
     }
 
+    /// Deployment of the client executing this tool run, not its CLI selection.
+    pub(crate) fn set_team_lead_model(&mut self, model: String) {
+        self.team_lead_model = Some(model);
+    }
+
     /// Per-run child state starts from a session snapshot, never the mutable
     /// state left by another child. The root session, task registry and skill
     /// project roots stay shared; only agent-local observations are reset.
@@ -3670,6 +3700,7 @@ impl LocalTools {
         let additional: Vec<_> = self.workspace.roots().iter().cloned().collect();
         child.workspace = Workspace::new(cwd, &additional)?;
         child.workspace.set_cwd_updates_enabled(false);
+        child.team_lead_model = None;
         child.todos = TodoStore::default();
         child.last_skill = None;
         child.worktree = None;
@@ -3715,7 +3746,11 @@ impl LocalTools {
 
     /// The `Agent` tool's dispatch: rebuild legacy's call-time context from this
     /// executor's state, then run it.
-    fn execute_agent(&mut self, call: &ToolCall) -> Result<String> {
+    fn execute_agent(
+        &mut self,
+        call: &ToolCall,
+        cancel: Option<&crate::api::CancellationToken>,
+    ) -> Result<String> {
         let roster = match &self.agent_roster {
             Some(roster) => roster.clone(),
             None => {
@@ -3756,19 +3791,19 @@ impl LocalTools {
             permission_mode: Some(self.plan_mode().as_str().to_owned()),
             swarms_enabled: self.agent_swarms_enabled,
         };
-        // `Arc<dyn ... + Send + Sync>` has to relax to the bare trait object
-        // `run_agent_tool` takes, which is an unsize coercion and needs the
-        // explicit binding.
+        // `Arc<dyn ... + Send + Sync>` relaxes to the bare trait object the
+        // Agent tool takes through an explicit unsize coercion.
         let runner: Option<&dyn crate::agents::SubagentRunner> = match &self.subagent_runner {
             Some(handle) => Some(&**handle),
             None => None,
         };
-        match agent_tool::run_agent_tool(
+        match agent_tool::run_agent_tool_with_cancel(
             &call.input,
             &context,
             &roster,
             runner,
             self.agent_hooks.as_deref(),
+            cancel,
         ) {
             Ok(agent_tool::AgentRun::Completed(result)) => {
                 self.pending_content_blocks =
@@ -3776,6 +3811,12 @@ impl LocalTools {
                 Ok(result.tool_result_text())
             }
             Ok(agent_tool::AgentRun::Background(mut handle)) => {
+                let Some(spawner) = self.background_spawner.clone() else {
+                    if let Some(worktree) = &handle.worktree {
+                        let _ = crate::agents::keep_or_remove_agent_worktree(worktree);
+                    }
+                    bail!("background agent spawner is not configured");
+                };
                 let background = self.background_tasks()?;
                 // The Agent builder has no task-list context and starts with a
                 // process-temp output placeholder. TaskOutput and the legacy
@@ -3793,14 +3834,11 @@ impl LocalTools {
                 background.attach(task).with_context(|| {
                     format!("could not register background agent {}", handle.agent_id)
                 })?;
-                if let Some(spawner) = &self.background_spawner {
-                    if let Err(error) = spawner.spawn_background(&handle, &background) {
-                        // Registration precedes launch to match legacy
-                        // lifecycle; remove it when launch fails so callers can
-                        // retry cleanly.
-                        let _ = background.remove(&handle.agent_id);
-                        return Err(error.context("could not launch background agent"));
-                    }
+                if let Err(error) = spawner.spawn_background(&handle, &background) {
+                    // Registration precedes launch to match legacy lifecycle;
+                    // remove it when launch fails so callers can retry cleanly.
+                    let _ = background.remove(&handle.agent_id);
+                    return Err(error.context("could not launch background agent"));
                 }
                 let can_read = agent_tool::can_read_output_file(&advertised);
                 Ok(agent_tool::async_launched_text(
@@ -3871,7 +3909,26 @@ impl LocalTools {
         cancelled: impl Fn() -> bool,
         progress: &mut dyn FnMut(),
     ) -> ToolResult {
-        let result = self.execute_with_cancel_text(call, cancelled, Some(progress));
+        self.execute_with_progress_inner(call, cancelled, None, Some(progress))
+    }
+
+    pub fn execute_with_turn_cancellation(
+        &mut self,
+        call: &ToolCall,
+        cancel: &crate::api::CancellationToken,
+        progress: Option<&mut dyn FnMut()>,
+    ) -> ToolResult {
+        self.execute_with_progress_inner(call, || cancel.is_cancelled(), Some(cancel), progress)
+    }
+
+    fn execute_with_progress_inner(
+        &mut self,
+        call: &ToolCall,
+        cancelled: impl Fn() -> bool,
+        api_cancel: Option<&crate::api::CancellationToken>,
+        progress: Option<&mut dyn FnMut()>,
+    ) -> ToolResult {
+        let result = self.execute_with_cancel_text(call, cancelled, api_cancel, progress);
         let result = match self.pending_content_blocks.take() {
             // The image arm produced blocks: rebuild the same result with the
             // array content attached. `is_error` is false by construction for the
@@ -3974,6 +4031,7 @@ impl LocalTools {
         &mut self,
         call: &ToolCall,
         cancelled: impl Fn() -> bool,
+        api_cancel: Option<&crate::api::CancellationToken>,
         progress: Option<&mut dyn FnMut()>,
     ) -> ToolResult {
         // One-call lifetime for the side channel: whatever the previous execution
@@ -3991,7 +4049,7 @@ impl LocalTools {
         if cancelled() {
             return ToolResult::failure(&call.id, "tool execution cancelled");
         }
-        match self.try_execute(call, &cancelled, progress) {
+        match self.try_execute(call, &cancelled, api_cancel, progress) {
             // Legacy's Bash/PowerShell mappers return `is_error: interrupted`
             // (`src/tools/BashTool/BashTool.tsx:621`,
             // `src/tools/PowerShellTool/PowerShellTool.tsx:434`), so a shell
@@ -4048,6 +4106,7 @@ impl LocalTools {
         &mut self,
         call: &ToolCall,
         cancelled: &impl Fn() -> bool,
+        api_cancel: Option<&crate::api::CancellationToken>,
         mut progress: Option<&mut dyn FnMut()>,
     ) -> Result<String> {
         // Legacy matches a call to a tool through `toolMatchesName`, which
@@ -4180,7 +4239,7 @@ impl LocalTools {
             }
             // The Agent tool: roster + runner come from the injected state, and
             // a missing runner is an error, never an empty success.
-            AGENT_TOOL_NAME => self.execute_agent(call),
+            AGENT_TOOL_NAME => self.execute_agent(call, api_cancel),
             TASK_CREATE_TOOL_NAME => task_store::create_with_context(
                 &self.task_store()?,
                 &call.input,
@@ -4250,6 +4309,7 @@ impl LocalTools {
                     &call.input,
                     &session_id,
                     &cwd,
+                    self.team_lead_model.as_deref(),
                 )?;
                 *shared = context;
                 Ok(message)
@@ -5999,6 +6059,70 @@ mod tests {
             }
         }
 
+        fn project_agent_schema_to_legacy(schema: &mut Value) {
+            assert_eq!(
+                schema.as_object_mut().unwrap().remove("not"),
+                Some(json!({"required": ["model", "model_tier"]}))
+            );
+            let fields = schema["properties"].as_object_mut().unwrap();
+            let legacy_model = json!({
+                "type": "string",
+                "description": "Optional model override for this agent. Takes precedence over the agent definition's model frontmatter. If omitted, uses the agent definition's model, or inherits from the parent.",
+                "enum": ["sonnet", "opus", "haiku"]
+            });
+            assert_eq!(
+                fields.insert("model".into(), legacy_model),
+                Some(json!({
+                    "type": "string",
+                    "description": "Optional exact model ID on the current provider, instead of model_tier. Use 'inherit' to select the parent explicitly. Use model_tier for a configured tier, even if a model ID has the same spelling.",
+                    "minLength": 1,
+                    "pattern": r"^[^\s\u0000-\u001f\u007f-\u009f]+$"
+                }))
+            );
+            assert_eq!(
+                fields.remove("model_tier"),
+                Some(json!({
+                    "type": "string",
+                    "description": "Optional configured model tier on the current provider, instead of an exact model. Do not combine with model. Omit both to use the definition or parent selection.",
+                    "enum": ["fast", "balance", "quality"]
+                }))
+            );
+            assert_eq!(
+                fields.remove("effort"),
+                Some(json!({
+                    "type": "string",
+                    "description": "Optional reasoning effort for this run. Omit to use the agent definition's effort or the parent's selection. Cannot enable thinking when the parent has turned it off.",
+                    "enum": ["none", "low", "medium", "high", "max"]
+                }))
+            );
+        }
+
+        fn web_search_description_at_capture() -> String {
+            use chrono::{Datelike, Local, NaiveDate};
+
+            let (_, capture) = super::legacy_description_rows()
+                .into_iter()
+                .find(|(name, _)| name == "WebSearch")
+                .expect("WebSearch description in the October wire capture");
+            let (prefix, suffix) = capture.split_once("October 2026").unwrap();
+            assert!(!suffix.contains("October 2026"));
+            let current_month = || {
+                let date = std::env::var("CLAUDE_CODE_OVERRIDE_DATE")
+                    .ok()
+                    .and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
+                    .unwrap_or_else(|| Local::now().date_naive());
+                format!("{} {}", date.format("%B"), date.year())
+            };
+            let before = current_month();
+            let text = definition("WebSearch", false).description;
+            let month = text
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(suffix))
+                .expect("WebSearch changed outside the legacy month/year slot");
+            assert!(month == before || month == current_month(), "unexpected WebSearch month: {month}");
+            format!("{prefix}November 2026{suffix}")
+        }
+
         /// Non-vacuity: the table covers every name in the registry.
         #[test]
         fn the_tables_cover_the_whole_registry() {
@@ -6029,8 +6153,11 @@ mod tests {
         #[test]
         fn every_advertised_schema_matches_the_legacy_wire_shape() {
             for (name, want) in LEGACY_SCHEMA_SHA256 {
-                let definition = definition(name, true);
-                let got = digest(&canonical(&definition.input_schema).to_string());
+                let mut schema = definition(name, true).input_schema;
+                if name == "Agent" {
+                    project_agent_schema_to_legacy(&mut schema);
+                }
+                let got = digest(&canonical(&schema).to_string());
                 assert_eq!(
                     got, want,
                     "{name}: input schema diverged from the captured legacy wire schema. Property descriptions, enums, bounds and the `required`/`additionalProperties` pair are all in this digest; re-derive against .tmp-r89-wire.json rather than editing the digest."
@@ -6050,8 +6177,13 @@ mod tests {
             );
             for (name, want) in LEGACY_DESCRIPTION_SHA256 {
                 let definition = definition(name, false);
+                let description = if name == "WebSearch" {
+                    web_search_description_at_capture()
+                } else {
+                    definition.description
+                };
                 assert_eq!(
-                    digest(&definition.description),
+                    digest(&description),
                     want,
                     "{name}: the advertised text is legacy's `prompt()`, and this is not it. The `description()`-getter defect this guards is silent on the wire (`src/utils/api.ts:169-178` sends the prompt body)."
                 );
@@ -7117,6 +7249,31 @@ mod tests {
         assert!(result.content.contains("<usage>"), "{}", result.content);
     }
 
+    #[test]
+    fn ephemeral_agent_roots_are_shared_only_within_one_live_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let data = dir.path().join("data");
+        let mut parent = LocalTools::new_with_config_home(dir.path(), &[], &config).unwrap();
+        let mut other = parent.clone();
+        assert_eq!(parent.agent_transcript_root(&data), data);
+        let one = parent.begin_ephemeral_agent_session().unwrap();
+        let two = other.begin_ephemeral_agent_session().unwrap();
+        let child = parent.for_subagent(dir.path(), "child").unwrap();
+        assert_eq!(child.config_home().unwrap(), config);
+        assert_eq!(child.agent_transcript_root(&data), one.path());
+        assert_eq!(child.tool_results_directory(), Some(one.path().join("tool-results")));
+        assert_ne!(one.path(), two.path());
+        let path = parent.background_tasks().unwrap().output_path("agent");
+        assert!(path.starts_with(one.path()));
+        std::fs::write(&path, "private output").unwrap();
+        assert_eq!(other.background_tasks().unwrap().read_output("agent"), "");
+        drop(two);
+        assert!(path.is_file());
+        drop(one);
+        assert!(!path.exists());
+    }
+
     /// A wrong `subagent_type` through the executor is legacy's throw, and the
     /// injected roster is the one consulted.
     #[test]
@@ -7398,8 +7555,41 @@ mod tests {
         assert_eq!(parent.task_list_id(), "root-session");
     }
 
-    /// `run_in_background` through the executor registers the task so TaskStop /
-    /// TaskList see it, and answers legacy's launch text.
+    struct CompletingBackgroundSpawner;
+
+    impl crate::api::subagent_runner::BackgroundAgentSpawner for CompletingBackgroundSpawner {
+        fn spawn_background(
+            &self,
+            handle: &crate::agents::BackgroundAgentHandle,
+            tasks: &BackgroundTasks,
+        ) -> Result<crate::api::subagent_runner::BackgroundAgentRun> {
+            tasks.set_status(&handle.agent_id, "completed", None)?;
+            Ok(crate::api::subagent_runner::BackgroundAgentRun::completed_for_test(
+                &handle.agent_id,
+                handle.output_file.clone(),
+            ))
+        }
+    }
+
+    #[test]
+    fn background_agent_call_without_spawner_does_not_register_a_task() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut tools = LocalTools::new_with_config_home(root.path(), &[], home.path()).unwrap();
+        tools.set_agent_roster(crate::agents::built_in_agents());
+        tools.set_subagent_runner(Arc::new(StaticRunner));
+        let result = tools.execute(&call(
+            "a7-no-spawner",
+            AGENT_TOOL_NAME,
+            json!({"description": "d", "prompt": "p", "subagent_type": "general-purpose", "run_in_background": true}),
+        ));
+        assert!(result.is_error, "{}", result.content);
+        assert!(result.content.contains("background agent spawner is not configured"));
+        assert!(tools.background_tasks().unwrap().ids().is_empty());
+    }
+
+    /// `run_in_background` registers the task before invoking the spawner and
+    /// reports the launch only after the spawner accepts it.
     #[test]
     fn background_agent_call_registers_a_task_and_reports_the_launch() {
         let root = tempfile::tempdir().unwrap();
@@ -7407,10 +7597,11 @@ mod tests {
         let mut tools = LocalTools::new_with_config_home(root.path(), &[], home.path()).unwrap();
         tools.set_agent_roster(crate::agents::built_in_agents());
         tools.set_subagent_runner(Arc::new(StaticRunner));
+        tools.set_background_spawner(Arc::new(CompletingBackgroundSpawner));
         let result = tools.execute(&call(
             "a7",
             AGENT_TOOL_NAME,
-            json!({"description": "d", "prompt": "p", "subagent_type": "Explore", "run_in_background": true}),
+            json!({"description": "d", "prompt": "p", "subagent_type": "general-purpose", "run_in_background": true}),
         ));
         assert!(!result.is_error, "{}", result.content);
         assert!(
@@ -7425,7 +7616,7 @@ mod tests {
         assert_eq!(background.ids().len(), 1, "{:?}", background.ids());
         let task = background.get(&background.ids()[0]).expect("task");
         assert_eq!(task.task_type, "local_agent");
-        assert_eq!(task.status, "running");
+        assert_eq!(task.status, "completed");
         assert_eq!(task.prompt.as_deref(), Some("p"));
     }
 

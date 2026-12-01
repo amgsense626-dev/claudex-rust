@@ -51,22 +51,19 @@ pub fn export_history(entries: &[CommandEntry], path: impl AsRef<Path>) -> Resul
         commands: entries.iter().cloned().map(ExportedCommand::from).collect(),
     };
 
-    let json = serde_json::to_string_pretty(&export)
-        .context("Failed to serialize history")?;
+    let json = serde_json::to_string_pretty(&export).context("Failed to serialize history")?;
 
-    fs::write(path.as_ref(), json)
-        .context("Failed to write export file")?;
+    fs::write(path.as_ref(), json).context("Failed to write export file")?;
 
     Ok(())
 }
 
 /// Import command history from JSON file.
 pub fn import_history(path: impl AsRef<Path>) -> Result<Vec<ExportedCommand>> {
-    let json = fs::read_to_string(path.as_ref())
-        .context("Failed to read import file")?;
+    let json = fs::read_to_string(path.as_ref()).context("Failed to read import file")?;
 
-    let export: HistoryExport = serde_json::from_str(&json)
-        .context("Failed to parse history JSON")?;
+    let export: HistoryExport =
+        serde_json::from_str(&json).context("Failed to parse history JSON")?;
 
     Ok(export.commands)
 }

@@ -302,6 +302,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Result;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     const SESSION_ID: &str = "11111111-1111-4111-8111-111111111111";

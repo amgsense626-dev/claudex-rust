@@ -9,10 +9,10 @@
 //! file hits with MCP resources and agent names, each scored separately with
 //! `fuse.js`.
 //!
-//! None of that is here. This module is the **honest increment**: a bounded
-//! directory walk plus a two-bucket matcher — whole-path prefix, then substring
-//! — with no relevance score, no index, no `.gitignore` parsing and no ranking
-//! beyond a lexicographic sort inside each bucket. The reasons to stop there:
+//! The TUI builds a bounded path index off the input thread on the first `@`
+//! query. It keeps the last index available while refreshing and filters the
+//! current token by whole-path prefix, then substring, in alphabetical order.
+//! There is no fuzzy relevance score or `.gitignore` parsing. The reasons to stop there:
 //!
 //! * `nucleo` is a new dependency, and adding one to this tree is a decision
 //!   that belongs to the whole project, not to a TUI gap lane;
@@ -27,13 +27,12 @@
 //!
 //! ## Why a walk and not `git ls-files`
 //!
-//! The port has no git dependency on the render path and must work in a
-//! directory that is not a repository at all. A walk is slower on a huge tree;
-//! [`MAX_VISITED`] bounds it, and the caller caches the answer for the frame
-//! budget rather than per keystroke (`refresh_suggestions` runs once per loop
-//! pass).
+//! Completion also works outside a repository. [`MAX_VISITED`] bounds each
+//! project walk, and [`LiveFileIndex`] shares it across successive queries.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 /// `MAX_SUGGESTIONS` (`fileSuggestions.ts:617`). Legacy caps the *displayed*
 /// file hits at fifteen; `unifiedSuggestions.ts` caps the merged list at the
@@ -46,9 +45,7 @@ pub const MAX_SUGGESTIONS: usize = 15;
 /// dominate the budget.
 const MAX_DEPTH: usize = 8;
 
-/// Entries examined before the walk gives up. A directory the size of this
-/// repository (~50k files) is well under it; a `node_modules` that slipped past
-/// the skip list is not.
+/// Maximum number of directory entries examined per project scan.
 const MAX_VISITED: usize = 20_000;
 
 /// Directories never descended into. Legacy gets this from `.gitignore` and
@@ -79,12 +76,9 @@ pub struct FileCandidate {
 /// Candidate file and directory paths under `root`, best-first, at most
 /// `limit`.
 ///
-/// `query` is the text after the `@`. An empty query lists the root's own
-/// entries, which is what legacy's `partialPath === ''` branch does
-/// (`fileSuggestions.ts:736-740`). A query containing `/` is matched against
-/// the whole relative path, so `src/ti` finds `src/tty.rs`; a bare query is
-/// also matched against basenames through the substring bucket, so `tty` finds
-/// it too.
+/// `query` is the text after the `@`. An empty query lists indexed project
+/// paths alphabetically. A non-empty query matches anywhere in the relative
+/// path: both `src/tt` and `tty` find `src/tty.rs`.
 ///
 /// Ordering is two buckets and then lexicographic:
 /// 1. paths whose full relative path starts with the query (case-insensitive);
@@ -94,10 +88,7 @@ pub struct FileCandidate {
 /// `src/T` prefers `src/Tty…` over `src/thing…`; that is the whole of the
 /// "ranking" here.
 pub fn candidates(root: &Path, query: &str, limit: usize) -> Vec<FileCandidate> {
-    let mut found = Vec::new();
-    let mut visited = 0usize;
-    walk(root, "", 0, &mut visited, &mut found);
-    rank(found, query, limit)
+    FileIndex::scan(root, &[]).query(query, limit)
 }
 
 /// [`candidates`] plus the Markdown files legacy adds from the Claude config
@@ -116,27 +107,138 @@ pub fn candidates_with_config_files(
     limit: usize,
     config_files: &[PathBuf],
 ) -> Vec<FileCandidate> {
-    let mut found = Vec::new();
-    let mut visited = 0usize;
-    walk(root, "", 0, &mut visited, &mut found);
-    if !query.is_empty() {
-        let mut seen: Vec<String> = found
-            .iter()
-            .map(|candidate| candidate.path.clone())
-            .collect();
-        for file in config_files {
-            let display = file.to_string_lossy().replace('\\', "/");
-            if seen.contains(&display) {
-                continue;
-            }
-            seen.push(display.clone());
-            found.push(FileCandidate {
-                path: display,
-                directory: false,
-            });
+    FileIndex::scan(root, config_files).query(query, limit)
+}
+
+const INDEX_TTL: Duration = Duration::from_secs(5);
+
+type IndexDelivery = mpsc::Receiver<(Instant, FileIndex)>;
+
+pub(super) struct LiveFileIndex {
+    scan: Arc<dyn Fn() -> FileIndex + Send + Sync>,
+    cached: Option<FileIndex>,
+    delivery: Option<IndexDelivery>,
+    refresh_after: Option<Instant>,
+}
+
+impl LiveFileIndex {
+    pub(super) fn new(scan: impl Fn() -> FileIndex + Send + Sync + 'static) -> Self {
+        Self {
+            scan: Arc::new(scan),
+            cached: None,
+            delivery: None,
+            refresh_after: None,
         }
     }
-    rank(found, query, limit)
+
+    pub(super) fn is_building(&self) -> bool {
+        self.delivery.is_some()
+    }
+
+    pub(super) fn query(&mut self, needle: &str) -> Vec<FileCandidate> {
+        let now = Instant::now();
+        if let Some(rx) = &self.delivery {
+            match rx.try_recv() {
+                Ok((built, index)) => {
+                    self.cached = Some(index);
+                    self.refresh_after = Some(built + INDEX_TTL);
+                    self.delivery = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.refresh_after = Some(now + INDEX_TTL);
+                    self.delivery = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if self.delivery.is_none() && self.refresh_after.is_none_or(|at| at <= now) {
+            let scan = Arc::clone(&self.scan);
+            let (tx, rx) = mpsc::channel();
+            self.refresh_after = Some(now + INDEX_TTL);
+            // The worker owns no UI or terminal handles. Dropping the receiver on exit
+            // lets the bounded scan finish without delaying terminal restoration.
+            if std::thread::Builder::new()
+                .name("file-suggestion-index".into())
+                .spawn(move || {
+                    let index = scan();
+                    let _ = tx.send((Instant::now(), index));
+                })
+                .is_ok()
+            {
+                self.delivery = Some(rx);
+            }
+        }
+        self.cached
+            .as_ref()
+            .map_or_else(Vec::new, |index| index.query(needle, MAX_SUGGESTIONS))
+    }
+}
+
+pub(super) struct FileIndex {
+    // Sorted once: filtering preserves alphabetical order inside each match bucket.
+    entries: Vec<(FileCandidate, String, bool)>,
+}
+
+impl FileIndex {
+    pub(super) fn scan(root: &Path, config_files: &[PathBuf]) -> Self {
+        let mut project = Vec::new();
+        let mut visited = 0;
+        walk(root, "", 0, &mut visited, &mut project);
+        Self::from_project(project, config_files)
+    }
+
+    fn from_project(project: Vec<FileCandidate>, config_files: &[PathBuf]) -> Self {
+        let mut entries: Vec<_> = project.into_iter().map(|file| (file, false)).collect();
+        entries.extend(config_files.iter().map(|path| {
+            (
+                FileCandidate {
+                    path: path.to_string_lossy().replace('\\', "/"),
+                    directory: false,
+                },
+                true,
+            )
+        }));
+        entries.sort_unstable_by(|(a, ac), (b, bc)| a.path.cmp(&b.path).then(ac.cmp(bc)));
+        entries.dedup_by(|a, b| a.0.path == b.0.path);
+        Self {
+            entries: entries
+                .into_iter()
+                .map(|(file, config)| {
+                    let folded = file.path.to_lowercase();
+                    (file, folded, config)
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn query(&self, query: &str, limit: usize) -> Vec<FileCandidate> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let needle = query.to_lowercase();
+        let mut buckets = [Vec::new(), Vec::new(), Vec::new()];
+        for (file, folded, config) in &self.entries {
+            if query.is_empty() && *config {
+                continue;
+            }
+            let bucket = if file.path.starts_with(query) {
+                0
+            } else if folded.starts_with(&needle) {
+                1
+            } else if folded.contains(&needle) {
+                2
+            } else {
+                continue;
+            };
+            if buckets[bucket].len() < limit {
+                buckets[bucket].push(file);
+            }
+            if buckets[0].len() == limit {
+                break;
+            }
+        }
+        buckets.into_iter().flatten().take(limit).cloned().collect()
+    }
 }
 
 /// [`candidates_with_config_files`] with the config files resolved by the
@@ -144,10 +246,8 @@ pub fn candidates_with_config_files(
 /// consumer of `CLAUDE_CONFIG_DIRECTORIES` legacy wires in
 /// `fileSuggestions.ts:445-455`.
 ///
-/// This is the live TUI entry point: `rust/tty.rs`'s `@` search hands it the
-/// same managed/user/project inputs its command registry is built from, so a
-/// config-directory command, agent, output style, skill or workflow file is
-/// offered alongside the project tree without a second root rule.
+/// Synchronous lookup for callers without a live index. The TUI worker uses
+/// the same config-root resolver and caches the resulting project and config paths.
 pub fn candidates_with_config_roots(
     root: &Path,
     query: &str,
@@ -158,39 +258,9 @@ pub fn candidates_with_config_roots(
     candidates_with_config_files(root, query, limit, &config_files)
 }
 
-/// Apply the two-bucket match and the cap.
-fn rank(mut found: Vec<FileCandidate>, query: &str, limit: usize) -> Vec<FileCandidate> {
-    if limit == 0 {
-        return Vec::new();
-    }
-    if query.is_empty() {
-        found.sort_by(|left, right| left.path.cmp(&right.path));
-        found.truncate(limit);
-        return found;
-    }
-    let needle = query.to_lowercase();
-    let mut exact_prefix = Vec::new();
-    let mut folded_prefix = Vec::new();
-    let mut contains = Vec::new();
-    for candidate in found {
-        let path = &candidate.path;
-        let folded = path.to_lowercase();
-        if path.starts_with(query) {
-            exact_prefix.push(candidate);
-        } else if folded.starts_with(&needle) {
-            folded_prefix.push(candidate);
-        } else if folded.contains(&needle) {
-            contains.push(candidate);
-        }
-    }
-    for bucket in [&mut exact_prefix, &mut folded_prefix, &mut contains] {
-        bucket.sort_by(|left, right| left.path.cmp(&right.path));
-    }
-    let mut out = exact_prefix;
-    out.append(&mut folded_prefix);
-    out.append(&mut contains);
-    out.truncate(limit);
-    out
+#[cfg(test)]
+fn rank(found: Vec<FileCandidate>, query: &str, limit: usize) -> Vec<FileCandidate> {
+    FileIndex::from_project(found, &[]).query(query, limit)
 }
 
 /// Depth-first walk, collecting relative paths.
@@ -216,7 +286,7 @@ fn walk(
     let Ok(entries) = std::fs::read_dir(&directory) else {
         return;
     };
-    let mut children: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut children: Vec<(String, bool)> = Vec::new();
     for entry in entries.flatten() {
         if *visited >= MAX_VISITED {
             break;
@@ -233,10 +303,10 @@ fn walk(
         if is_dir && SKIPPED_DIRECTORIES.contains(&name.as_str()) {
             continue;
         }
-        children.push((name, entry.path(), is_dir));
+        children.push((name, is_dir));
     }
     children.sort_by(|left, right| left.0.cmp(&right.0));
-    for (name, _path, is_dir) in children {
+    for (name, is_dir) in children {
         let relative = if prefix.is_empty() {
             name
         } else {
@@ -378,6 +448,86 @@ mod tests {
                 .map(|c| c.path.as_str())
                 .collect::<Vec<_>>(),
             ["Src/one.rs"]
+        );
+    }
+
+    #[test]
+    fn file_index_reuses_candidates_across_queries_and_keeps_each_bucket_sorted() {
+        let tree = Tree::new("index", &["src/tty.rs", "src/main.rs", "docs/tty.md"]);
+        let config = [PathBuf::from("/config/tty-agent.md")];
+        let index = FileIndex::scan(&tree.root, &config);
+
+        assert_eq!(
+            paths(&index.query("src/", MAX_SUGGESTIONS)),
+            ["src/main.rs", "src/tty.rs"]
+        );
+        assert_eq!(
+            paths(&index.query("tty", MAX_SUGGESTIONS)),
+            ["/config/tty-agent.md", "docs/tty.md", "src/tty.rs",]
+        );
+        assert_eq!(
+            paths(&index.query("", MAX_SUGGESTIONS)),
+            ["docs", "docs/tty.md", "src", "src/main.rs", "src/tty.rs",]
+        );
+        assert!(index.query("tty", 0).is_empty());
+    }
+
+    #[test]
+    fn live_file_index_keeps_typing_and_cached_matches_available_during_scans() {
+        use std::sync::Mutex;
+        use std::thread;
+
+        let (started, starts) = mpsc::channel();
+        let (release, releases) = mpsc::channel::<Vec<&'static str>>();
+        let releases = Mutex::new(releases);
+        let input_thread = thread::current().id();
+        let mut live = LiveFileIndex::new(move || {
+            assert_ne!(thread::current().id(), input_thread);
+            started.send(()).unwrap();
+            let paths = releases
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            let files = paths
+                .into_iter()
+                .map(|path| FileCandidate {
+                    path: path.into(),
+                    directory: false,
+                })
+                .collect();
+            FileIndex::from_project(files, &[])
+        });
+        let settle = |live: &mut LiveFileIndex, needle| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let matches = live.query(needle);
+                if !live.is_building() {
+                    break matches;
+                }
+                assert!(Instant::now() < deadline, "file index did not arrive");
+                thread::yield_now();
+            }
+        };
+
+        assert!(!live.is_building());
+        assert!(live.query("a").is_empty());
+        starts.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(live.query("z").is_empty());
+        assert!(live.is_building());
+        release.send(vec!["alpha.rs", "zeta.rs"]).unwrap();
+        assert_eq!(paths(&settle(&mut live, "z")), ["zeta.rs"]);
+        assert_eq!(paths(&live.query("a")), ["alpha.rs", "zeta.rs"]);
+
+        live.refresh_after = Some(Instant::now());
+        assert_eq!(paths(&live.query("z")), ["zeta.rs"]);
+        starts.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(paths(&live.query("alpha")), ["alpha.rs"]);
+        release.send(vec!["new-zeta.rs", "new-alpha.rs"]).unwrap();
+        assert_eq!(paths(&settle(&mut live, "alpha")), ["new-alpha.rs"]);
+        assert!(
+            starts.try_recv().is_err(),
+            "started more than one worker per refresh"
         );
     }
 

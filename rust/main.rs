@@ -11,8 +11,6 @@ mod api;
 mod attachments;
 mod attribution;
 mod auth;
-mod env_guard;
-mod security;
 mod auto_dream;
 mod auto_mode;
 mod bootstrap;
@@ -21,6 +19,8 @@ mod bridge_api;
 mod bridge_init;
 mod bridge_main;
 mod bridge_repl;
+mod env_guard;
+mod security;
 // `bridge_ui` is compiled and deliberately not wired, and this is a measured
 // decision (lane r98-ccrclient), not an unfinished one. It is the terminal
 // logger for `claude remote-control` (`bridgeUI.ts`), whose only legacy
@@ -57,6 +57,7 @@ mod ccr_client;
 mod chrome;
 mod cli_args;
 mod collapse_read_search;
+mod command_history;
 mod command_queue;
 mod command_registry;
 mod commands;
@@ -90,14 +91,14 @@ mod git_operation;
 // HEAD/refs/config/worktrees plus the `git` subprocess helpers, ported in
 // `git_state.rs`. `context::git_snapshot` is the production consumer.
 mod git_state;
+mod github_oauth;
 mod hooks;
+mod i18n;
 mod ide;
 mod image_paste;
 mod image_resizer;
-mod github_oauth;
 mod install_github_app;
 mod instruction_context;
-mod i18n;
 mod json;
 mod logging;
 mod logging_ui;
@@ -119,6 +120,7 @@ mod mcp_registry;
 mod memory_file_detection;
 mod messages;
 mod model_runtime;
+mod model_tiers;
 mod native_installer;
 mod output;
 mod output_styles;
@@ -261,6 +263,10 @@ mod team_secret_scanner;
 // honest signal.
 mod telemetry;
 mod teleport;
+mod timestamps;
+mod theme_commands;
+mod theme_ui;
+mod themes;
 mod tips;
 mod token_budget;
 mod tokens;
@@ -270,9 +276,6 @@ mod tool_pairing;
 mod tool_use_summary;
 mod tools;
 mod trusted_device;
-mod theme_commands;
-mod theme_ui;
-mod themes;
 mod tty;
 // `claudex update` — the real self-update path (`src/cli/update.ts`,
 // `src/main.tsx:4368`). Reached from `commands.rs::service_notice`'s `"update"`
@@ -306,8 +309,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 
 use api::{
-    ApiClient, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT, Message, OUTPUT_TOKEN_LIMIT_RECOVERY_MESSAGE,
-    RichMessage, RichOptions, TurnStatus, is_output_limit_stop, output_limit_error,
+    ApiClient, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT, Message, RichMessage, RichOptions, TurnStatus,
 };
 use bootstrap::{DispatchTarget, apply_rewrites, classify};
 use cli_args::{InputFormat, Options, OutputFormat, PermissionMode};
@@ -331,6 +333,40 @@ fn refusal_line(line: &str, red: bool) -> String {
     } else {
         format!("{line}\n")
     }
+}
+
+fn busy_effort_mirror(client: &ApiClient, registry: &ToolRegistry) -> tty::pending_effort::EffortMirror {
+    tty::pending_effort::EffortMirror::capture(tty::pending_effort::RequestEffort {
+        level: registry.effort.clone(),
+        thinking: registry.thinking_mode.clone(),
+        budget: registry.thinking_budget_tokens,
+    }, |options| client.effort_report(options))
+}
+
+fn refresh_busy_effort(client: &ApiClient, registry: &ToolRegistry) {
+    if let Some(live) = &registry.live_controls {
+        live.effort.refresh(busy_effort_mirror(client, registry));
+    }
+}
+
+fn sync_busy_effort(
+    options: &mut Options,
+    models: &mut model_runtime::ModelRuntime,
+    client: &ApiClient,
+    registry: &mut ToolRegistry,
+) -> Result<()> {
+    let Some(live) = registry.live_controls.clone() else { return Ok(()) };
+    let mode = live.effort.commit(|level| -> Result<()> {
+        models.set_effort_level(options, level)?;
+        registry.effort = models.request_effort();
+        registry.rich |= level.is_some();
+        Ok(())
+    })?;
+    if let Some(mode) = mode {
+        registry.thinking_mode = Some(mode);
+    }
+    refresh_busy_effort(client, registry);
+    Ok(())
 }
 
 fn main() {
@@ -2077,11 +2113,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     }
     let interactive_flow = !options.print
         && !(options.input_format == InputFormat::StreamJson && !io::stdin().is_terminal());
-    let settings = if interactive_flow {
-        Settings::load_for_interactive(&options)?
-    } else {
-        Settings::load(&options)?
-    };
+    let (mut settings, model_catalog) = Settings::load_for_session(&options, interactive_flow)?;
     // `updateGithubRepoPathMapping` (`src/interactiveHelpers.tsx:175`): the
     // interactive host records the current clone as the repo's most-recent
     // path so teleport/deep-link can offer it first. Print mode skips it, as
@@ -2145,6 +2177,11 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         // cascade, which is why this is not `None` any more.
         plugins::plugin_settings_base().as_ref(),
     );
+    let persist_session = !options.no_session_persistence
+        && !config::session_persistence_disabled_by_cleanup_period(&sandbox_merged);
+    if !persist_session {
+        validation::validate_without_session_store(&options)?;
+    }
     let sandbox_detected = commands::SandboxHost::detect();
     tools::shell_tools::install_sandbox_session(
         &sandbox::SettingsView::new(sandbox_merged.clone()),
@@ -2236,21 +2273,6 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         headers_helper,
         chrome_startup.as_ref().map(|startup| startup.entry.clone()),
     )?;
-    // The model-backed hook kinds (`prompt`, `agent`) need a transport that
-    // owns provider credentials. `ApiClient` is not `Clone`, so each turn
-    // rebuilds a client from the same session `Settings`; installing here,
-    // before any lifecycle event runs, keeps `SessionStart`/`UserPromptSubmit`/
-    // `Stop` hooks on one execution path.
-    registry
-        .hooks
-        .set_prompt_hook_runner(std::sync::Arc::new(ApiPromptHookRunner {
-            settings: settings.clone(),
-        }));
-    registry
-        .hooks
-        .set_agent_hook_runner(std::sync::Arc::new(ApiAgentHookRunner {
-            settings: settings.clone(),
-        }));
     let chrome_allowed_tools = chrome_startup
         .as_ref()
         .map(|startup| startup.allowed_tools.clone())
@@ -2262,6 +2284,9 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // the live tasks directory once; a foreground Bash/PowerShell call writes
     // `<tasks>/<task id>.output` and removes it after the copy, exactly where
     // legacy's file mode puts it.
+    if !persist_session {
+        bind_private_agent_files(&mut registry, api::process_session_id())?;
+    }
     if let Ok(tasks) = registry.local.background_tasks() {
         tools::shell_tools::install_task_output_dir(Some(tasks.tasks_dir().to_path_buf()));
     }
@@ -2291,10 +2316,6 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         .local
         .set_team_identity(tools::TeamIdentity::from_env());
     registry.local.plan_state_mut().set_mode(resolved_mode.mode);
-    // `preconnectAnthropicApi()` (`src/utils/apiPreconnect.ts`): settings and
-    // provider env are resolved by this point, so this warms the same endpoint
-    // the first real request will use. A no-op for cloud providers/proxies.
-    api::preconnect_anthropic_api();
     // CCR upstreamproxy (`src/entrypoints/init.ts:161-182`): start the local
     // CONNECT relay so agent subprocesses can reach org-configured upstreams
     // with credential injection. Legacy gates the *call* on
@@ -2306,34 +2327,12 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // reason and returns a disabled state, exactly like legacy's `try`/`catch`
     // at `:177-181` ("continuing without proxy").
     //
-    // Placed here, not beside `plugins::active_plugin_dirs`: legacy's call runs
-    // inside `init()`, after `configureGlobalAgents()` and
-    // `preconnectAnthropicApi()`, and this is the port's `preconnect` line. It
-    // must also run BEFORE `ToolRegistry::open` below, which is the first thing
-    // that spawns children (MCP/LSP) needing the env map.
-    //
     // The result is discarded because the state is process-global
     // (`upstream_proxy::state()` / `get_upstream_proxy_env()`), which is how
     // legacy's module-level `state` (`upstreamproxy.ts:71`) behaves.
     if config::env_truthy("CLAUDE_CODE_REMOTE") {
         let _ = upstream_proxy::init_upstream_proxy();
     }
-    let mut client = match settings.provider {
-        Some(kind) => ApiClient::new_for_provider(settings.clone(), kind)?,
-        None => ApiClient::new(settings.clone())?,
-    }
-    // Legacy `options.fallbackModel` (`withRetry.ts:337`): hand the fallback
-    // the counted third consecutive 529 switches to, so the retry loop can
-    // raise the switch in a live run; `None` is legacy's default.
-    .with_fallback_model(options.fallback_model.clone())
-    // Legacy `options.fastMode` (`claude.ts:1404-1409`): the persisted
-    // `settings.fastMode === true` intent (`fastMode.ts:164`), gated per
-    // request inside `api.rs` on env + cooldown + Opus 4.6 model support.
-    .with_fast_mode(Some(persisted_fast_mode));
-    // One credential refresher for the session: the parent client installs it
-    // and subagent runs share it, matching legacy's refresh-on-401.
-    let credential_refresher = api::oauth_refresher_for(&settings.config_dir);
-    client.enable_oauth_refresh_with(credential_refresher.clone());
     // `fresh_worktree.clone()`: the `--no-session-persistence` shape keeps no
     // session to read the record back from, but legacy's record is process
     // state and exists there too (`createWorktreeForSession`,
@@ -2347,7 +2346,41 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // daemon workers, the `update` verb) never take it — legacy's `setup()` is
     // not on those paths either.
     let _running_version_lock = RunningVersionLock::acquire();
-    let mut session_state = SessionState::open(&options, &settings, fresh_worktree.clone())?;
+    let mut session_state =
+        SessionState::open(&options, &settings, fresh_worktree.clone(), persist_session)?;
+    let mut roster = agents::load_agents_with_plugins(&agents::default_setting_sources(), &plugin_dirs).all;
+    if let Some(raw) = &options.agents_json {
+        match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(value) if value.is_object() => roster.extend(agents::parse_agents_json(
+                &serde_json::json!({"agents":value}), agents::AgentSource::Flag,
+            )?),
+            _ => eprintln!("claudex: ignored invalid --agents JSON object"),
+        }
+    }
+    let active_agents = agents::active_agents(&roster);
+    let agent_selection = resolve_main_thread_agent(
+        options.agent.as_deref().or_else(|| sandbox_merged["agent"].as_str()),
+        options.model.as_deref(),
+        session_state.session.as_ref().and_then(|session| session.metadata.agent_setting.as_deref()),
+        &active_agents,
+    );
+    let model_was_missing = settings.model.is_empty();
+    if model_was_missing {
+        let snapshot = model_tiers::AgentModelRoutes::catalog_settings(&sandbox_merged, &settings, &model_catalog);
+        settings.model = model_tiers::AgentModelRoutes::from_settings(&snapshot, &settings)
+            .without_parent(agent_selection.model_tier, agent_selection.model_override.as_deref(), &settings)?;
+    }
+    let mut client = match settings.provider {
+        Some(kind) => ApiClient::new_for_provider(settings.clone(), kind)?,
+        None => ApiClient::new(settings.clone())?,
+    }
+    .with_fast_mode(Some(persisted_fast_mode));
+    let credential_refresher = api::oauth_refresher_for(&settings.config_dir);
+    client.enable_oauth_refresh_with(credential_refresher.clone());
+    if interactive_flow && session_state.locator.is_some() {
+        let db_path = sandbox_paths.claudex_home.join("command_history.db");
+        registry.command_history = command_history::CommandHistory::open(db_path).ok().map(Arc::new);
+    }
     // The flag disables the resumable transcript, NOT legacy's independent
     // process-liveness registry (`main.tsx:2532-2548`). Keep the guard in this
     // stack frame so normal return and every subsequent error remove the file;
@@ -2405,6 +2438,9 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             .and_then(|session| session.metadata.permission_mode.as_deref())
             .and_then(permissions::PermissionMode::parse)
     {
+        let mode = if mode == permissions::PermissionMode::BypassPermissions && !resolved_mode.bypass_available {
+            resolved_mode.mode
+        } else { mode };
         resolved_mode.mode = mode;
         registry.local.plan_state_mut().set_mode(mode);
     }
@@ -2542,47 +2578,12 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // credential, unsupported provider) leaves the slot empty and `/btw` keeps
     // its honest "no runner is wired" refusal instead of faking an answer.
     let _ = commands::install_api_side_question_runner(&client);
-    // THE MCP LARGE-OUTPUT INSTALLER. Until this block the cap was a closed
-    // island: `rust/mcp.rs` carries the whole ladder and `McpRegistry::call` /
-    // `call_cancelable` already route through `apply_large_output`, but nothing
-    // ever called `set_large_output(Some(..))`, so it bailed on its first line
-    // (`self.large_output.as_ref()?`) and an over-cap MCP result reached the
-    // model whole -- no counting request, no `tool-results` file.
-    //
-    // WHY HERE AND NOT IN `ToolRegistry::discover` (`:4499`, the only production
-    // `McpRegistry::new()`): `discover` runs before the `ApiClient` exists
-    // (`:440`) and before the session id is bound (`:448`), and
-    // `McpLargeOutput::new` needs both. `:8686` is `#[cfg(test)]`, not a site --
-    // which is what dissolves the briefed "two registry sites" landmine: one
-    // production registry, one installer call.
+    // Install the MCP counter only after the client and the session's output root exist.
     {
-        // legacy `getProjectDir(getOriginalCwd())` (`toolResultStorage.ts:97-100`,
-        // `sessionStoragePortable.ts:329-331`): the LEGACY home (`CLAUDE_CONFIG_DIR`
-        // or `~/.doge`), not the Rust `~/.claudex` home and not the bare cwd.
-        // The cwd is the realpath spelling for the reason `legacy_resolved_cwd`
-        // documents -- an 8.3-short `current_dir()` would name a different
-        // project directory than the one the tools see.
-        let project_dir = match (session::legacy_config_home().ok(), legacy_resolved_cwd()) {
-            (Some(home), Some(cwd)) => Some(session::legacy_project_dir(&home, &cwd)),
-            // No legacy home (no home directory and `CLAUDE_CONFIG_DIR` unset) or no
-            // readable cwd: do not invent either half of the path. The cap stays
-            // inert, which is legacy's answer when it has nowhere to write.
-            _ => None,
+        let directory = match &registry.private_agent_files {
+            Some((_, files)) => Some(files.path().join(mcp::TOOL_RESULTS_SUBDIR)),
+            None => tool_result_budget_dir(),
         };
-        // legacy `getSessionId()` is the PROCESS id, minted independently of
-        // persistence (`state.ts:331`, `api::process_session_id`'s lazy slot) --
-        // which is exactly why `--no-session-persistence`, the shape the
-        // acceptance fixture drives, still has one. `SessionState::open` has
-        // already bound the real session here (`:8541`) or left the slot to mint.
-        let session_id = api::process_session_id();
-        // The env knobs are resolved ONCE, here, and captured. `McpLargeOutput::new`
-        // reads the same two variables for its own `policy` field at the same
-        // instant, so the floor this closure applies and the floor
-        // `process_mcp_result` applies cannot disagree. This is also the moment
-        // `MAX_MCP_OUTPUT_TOKENS` / `ENABLE_MCP_LARGE_OUTPUT_FILES` stop being
-        // inert: `McpLargeOutputPolicy::from_env` had ZERO callers before this
-        // block, so an operator who set them was getting the default.
-        let policy = mcp::McpLargeOutputPolicy::from_env();
         // An OWNED second client, not the run's `&mut client`: the seam is
         // `Arc<dyn Fn + Send + Sync>` inside a `Mutex<McpRegistry>`, so it needs
         // `'static`, and `ApiClient` is not `Clone`. Rebuilding from
@@ -2592,35 +2593,13 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         // counter is a token-counting seam, not the turn loop, so it stays
         // `None` (the `with_fast_mode` default); the `run()` client above
         // and every child factory below carry `Some(persisted_fast_mode)`.
-        let counter_client = match (
-            api::ApiClient::new_for_provider(client.settings_snapshot(), client.provider()).ok(),
-            project_dir,
+        if let (Some(directory), Ok(counter_client)) = (
+            directory,
+            api::ApiClient::new_for_provider(client.settings_snapshot(), client.provider()),
         ) {
-            (Some(counter_client), Some(project_dir)) => Some((counter_client, project_dir)),
-            _ => None,
-        };
-        if let Some((counter_client, project_dir)) = counter_client {
-            let counter_client = std::sync::Arc::new(counter_client);
-            let max_output_tokens = policy.max_output_tokens;
-            let large = mcp::McpLargeOutput::new(
-                &project_dir,
-                &session_id,
+            let large = mcp::McpLargeOutput::in_directory(
+                directory,
                 move |content: &serde_json::Value| {
-                    // legacy's cheap first half (`mcpValidation.ts:156-163`): an
-                    // estimate under `cap * MCP_TOKEN_COUNT_THRESHOLD_FACTOR`
-                    // returns false WITHOUT touching the API. `apply_large_output`
-                    // asks this seam BEFORE the floor is checked (it hands the
-                    // answer to `mcp_content_needs_truncation`, which then applies
-                    // the floor), so the short-circuit has to live HERE or the
-                    // port would make a network call legacy never makes. `None` is
-                    // legacy's `null` -> "assume no truncation needed"
-                    // (`:173-177`), so it is also the correct inert answer.
-                    if !mcp::estimate_clears_truncation_floor(
-                        mcp::content_size_estimate(content),
-                        max_output_tokens,
-                    ) {
-                        return None;
-                    }
                     // `countMessagesTokensWithAPI(messages, [])`
                     // (`mcpValidation.ts:165-172`) -- one `user` message whose
                     // `content` IS the MCP result (a string or a block array,
@@ -2646,40 +2625,6 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // Registering the bundled skills is idempotent and must happen before any
     // `/skills` listing or `Skill` invocation reads the registry.
     skills::init_bundled_skills();
-    let mut roster =
-        agents::load_agents_with_plugins(&agents::default_setting_sources(), &plugin_dirs).all;
-    if let Some(raw) = &options.agents_json {
-        // Legacy logs malformed --agents input and continues with other sources.
-        match serde_json::from_str::<serde_json::Value>(raw) {
-            Ok(value) if value.is_object() => {
-                roster.extend(agents::parse_agents_json(
-                    &serde_json::json!({"agents":value}),
-                    agents::AgentSource::Flag,
-                )?);
-            }
-            _ => eprintln!("claudex: ignored invalid --agents JSON object"),
-        }
-    }
-    let active_agents = agents::active_agents(&roster);
-    // Legacy's main-thread agent selection (`src/main.tsx:2059-2121`):
-    // `agentSetting = options.agent ?? getInitialSettings().agent`; a name that
-    // does not resolve falls back to default behavior, and a selected agent's
-    // model is the effective model only when the user supplied none. When no
-    // CLI/settings agent exists, the resumed session's `agentSetting` is the
-    // fallback (`processResumedConversation`, `sessionRestore.ts:505-511`).
-    let settings_agent = sandbox_merged
-        .get("agent")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let agent_selection = resolve_main_thread_agent(
-        options.agent.as_deref().or(settings_agent.as_deref()),
-        options.model.as_deref(),
-        session_state
-            .session
-            .as_ref()
-            .and_then(|session| session.metadata.agent_setting.as_deref()),
-        &active_agents,
-    );
     registry.local.set_agent_roster(active_agents.clone());
     // ToolRegistry::open builds definitions before `--agents` is merged. Refresh
     // the already-built Agent description with the same live roster used for
@@ -2710,14 +2655,13 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     {
         options.system_prompt = Some(prompt.clone());
     }
-    let main_thread_model_override = agent_selection.model_override.clone();
+    if options.effort.is_none() {
+        options.effort = agent_selection.effort.clone();
+    }
     let agent_initial_prompt = agent_selection.initial_prompt.clone();
     if agent_selection.agent_type.is_some() {
         session_state.save()?;
     }
-    registry
-        .local
-        .set_agent_hooks(Arc::new(registry.hooks.clone()));
     let denied_agent_types = options
         .disallowed_tool_rules()
         .iter()
@@ -2746,30 +2690,6 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             session_transcript_path(&session_state, &session.id).unwrap_or_default(),
         );
     }
-    // Hand the Agent tool a real runner: subagent turns run through
-    // `api::subagent_runner` against the same provider stack. The host executes
-    // subagent tool calls on its own clone of this registry's `LocalTools`, so a
-    // child's execution can never deadlock against the parent's borrow.
-    // DIVERGENCE (W3-1): the `queue` arg at these two early sites is a fresh
-    // `TurnQueue::new()`, NOT the session queue created below
-    // (`messageQueueManager.ts:53`). The session queue does not exist yet here
-    // (it is created after `init_facts`), and moving its creation earlier
-    // would reshape the startup block this lane must not touch. The
-    // notification sink installed at these sites therefore points at a queue
-    // nothing drains; the correctly wired sink lands at the post-queue
-    // reinstall site below, which overwrites the runner before any turn runs.
-    // A background task completing in the window between these two installs
-    // would enqueue to the dead queue: the runner is rebuilt per install, so
-    // no task can hold the stale runner yet (the registry has not been
-    // published to the tool loop). Recorded, not silent.
-    install_child_runner(
-        &mut registry,
-        &client,
-        &permissions,
-        &session_state,
-        &shutdown,
-        &TurnQueue::new(),
-    )?;
     // S1/S3 already wrote the fresh record inside `open`, including
     // `metadata.cwd` (the `WorktreeResume::Fresh` arm of
     // `Session::restore_worktree_for_resume`). Persist it before the first turn
@@ -2837,28 +2757,36 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         };
     }
     // Persisted system messages are replaced, not prepended, on resume.
-    let mut models = model_runtime::ModelRuntime::new(&options, &client.settings_snapshot())?;
-    if models.reconcile_client(&options, &mut client)? {
-        if let Some(session) = session_state.session.as_ref() {
-            client.set_session_id(session.id.clone());
-        }
-        install_child_runner(
-            &mut registry,
+    let mut models = model_runtime::ModelRuntime::with_catalog(
+        &options, &client.settings_snapshot(), sandbox_paths.clone(), model_catalog,
+    )?;
+    if !model_was_missing && models.reconcile_client(&options, &mut client)?
+        && let Some(session) = session_state.session.as_ref()
+    {
+        client.set_session_id(session.id.clone());
+    }
+    let model_settings = models.agent_model_settings(&sandbox_merged, &client.settings_snapshot());
+    if model_was_missing {
+        models.apply_agent_model(&mut client, settings.model.clone())?;
+    } else if agent_selection.model_tier.is_some() || agent_selection.model_override.is_some() {
+        let model = api::subagent_runner::resolve_main_agent_model(
+            &model_settings,
             &client,
-            &permissions,
-            &session_state,
-            &shutdown,
-            &TurnQueue::new(),
+            agent_selection.model_tier,
+            agent_selection.model_override.as_deref(),
         )?;
+        models.apply_agent_model(&mut client, model)?;
     }
+    if model_was_missing {
+        models.configure_fallback(&options, &mut client)?;
+    }
+    registry.fallback_policy = models.fallback_policy(&options);
     registry.effort = models.request_effort();
-    // Legacy `setMainLoopModelOverride(effectiveModel)`: an agent's model wins
-    // only when the user supplied none, and `/model` remains free to swap it
-    // later. Applying it after `reconcile_client` keeps the swap on the client
-    // that pass left in place.
-    if let Some(model) = &main_thread_model_override {
-        client.set_model(model.clone())?;
-    }
+    registry.model_hooks = Some(ApiModelHookRunner::install(
+        &mut registry.hooks,
+        HookModelEndpoint::new(&client, &model_settings),
+    ));
+    client.preconnect();
     configure_session_prompt(
         &options,
         &client,
@@ -2868,7 +2796,12 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         &plugin_dirs,
         &api::CancellationToken::from_shutdown(&shutdown.cancellation_token()),
     )?;
-    let mut writer = OutputWriter::new(&options).with_run_clock(std::time::Instant::now());
+    let mut writer = OutputWriter::new(&options)
+        .with_run_clock(std::time::Instant::now())
+        .with_run_stats(output::RunStats {
+            session_id: Some(session_state.runtime_id()),
+            ..Default::default()
+        });
     let prompt = options.prompt_text();
     let mut prompt = if prompt.trim().is_empty() && !stdin_data.is_empty() {
         stdin_data.clone()
@@ -2894,6 +2827,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     {
         registry.hooks.set_session_id(id);
     }
+    registry.local.set_agent_hooks(Arc::new(registry.hooks.clone()));
     emit_loaded_instructions(&mut registry, &session_state, &lifecycle_cancel)?;
     run_session_start_hook(&registry, &session_state, &lifecycle_cancel)?;
 
@@ -2929,19 +2863,9 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         None
     };
 
-    // The unified command queue legacy keeps as a module-level singleton
-    // (`src/utils/messageQueueManager.ts:53`). One instance per process, shared
-    // by the interactive submit handler and by the turn loop's drains: the TUI
-    // enqueues while a turn is busy, the loop consumes between tool rounds and
-    // at turn end. A headless run gets the same object with no producers, so
-    // every drain is an empty-queue no-op.
+    // Both child completions and busy TUI submissions wake the same turn queue.
+    // Bind the runner only after the parent model, effort and hooks are final.
     let queue = TurnQueue::new();
-    // Install the child runner's queue arg: `install_child_runner` clones
-    // this same `TurnQueue` into the background-completion notification
-    // sink, so the queue the turn loop drains between rounds and at turn end
-    // (`take_between_rounds`, `take_turn_end`) is the queue the sink
-    // enqueues to -- main-thread notifications cannot strand on a second
-    // queue. Reinstall preserves the sink when the client is rebuilt.
     install_child_runner(
         &mut registry,
         &client,
@@ -2949,6 +2873,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         &session_state,
         &shutdown,
         &queue,
+        &models,
     )?;
     // Install the per-dispatch slash facts the loop owns. `SlashRuntime` is a
     // thread-local on purpose (a test redirects one config home per dispatch),
@@ -3130,7 +3055,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                         // handlers. The general catalog allowlist controls
                         // advertised skills; it must not preempt their direct
                         // `-p` execution with `Unknown skill`.
-                        && !matches!(name, "sandbox" | "doctor")
+                        && !matches!(name, "sandbox" | "doctor" | "permissions")
                     {
                         return emit_unknown_skill(
                             &writer,
@@ -3190,7 +3115,6 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                     }
                 };
                 if action != slash::Action::NotSlash {
-                    apply_action_policy(&action, &mut permissions);
                     return handle_action(
                         action,
                         &mut options,
@@ -3261,7 +3185,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         // resolved (and, when needed, prompted for) trust before the registry
         // opened. `None` here would mean a headless shape that should have
         // returned above, so failing loudly is better than inventing an answer.
-        let trust = trust.expect("the interactive flow resolves trust before the registry opens");
+        let trust = trust.context("the interactive flow must resolve trust before the registry opens")?;
         // The gate flips to the ANSWERED state for the one case the pre-hook
         // lookup could not see: a home-directory acceptance, which legacy keeps
         // in session memory (`TrustDialog.tsx:174-178`) and this port represents
@@ -3373,6 +3297,12 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                 }
             }
         }
+        if tty::interactive_terminal_available() {
+            writer.set_text_renderer(tty::write_interactive_answer);
+            if let Some(session) = &session_state.session {
+                tty::restore_transcript(session);
+            }
+        }
         if !prompt.trim().is_empty() {
             let action = slash::dispatch_with_plugins(
                 prompt.trim(),
@@ -3387,7 +3317,6 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             } else {
                 action
             };
-            apply_action_policy(&action, &mut permissions);
             handle_action(
                 action,
                 &mut options,
@@ -3407,15 +3336,23 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             .session
             .as_ref()
             .map(|session| session.id.clone());
-        // `chat:cycleMode` needs the mode the run is actually in: the policy
-        // holds it as decision tables, so the interactive loop is seeded with
-        // the resolved mode and the host advances it per request (legacy keeps
-        // a single `toolPermissionContext.mode`). Both halves come from the one
-        // `resolve_permission_mode` call above — the old comment here claimed
-        // the CLI "has no --dangerously-skip-permissions and no settings/gate
-        // disable"; that was true at the time and is what this replaced.
-        let mut permission_mode = resolved_mode.mode;
-        let bypass_available = resolved_mode.bypass_available;
+        // An initial `/plan` runs before the TUI installs its shared controls.
+        let mut permission_mode = if permissions.plan_mode() {
+            permissions::PermissionMode::Plan
+        } else {
+            resolved_mode.mode
+        };
+        let mut live_controls = tty::LiveControls::new(
+            permission_mode, resolved_mode.bypass_available, resolved_mode.interactive_bypass_allowed,
+        );
+        live_controls.slash_enabled = !options.disable_slash_commands;
+        if tty::interactive_terminal_available() {
+            permission_mode = live_controls.mode();
+            registry.live_controls = Some(live_controls.clone());
+            sync_live_permission(&mut registry, &mut permissions, permission_mode);
+            install_child_runner(&mut registry, &client, &permissions, &session_state, &shutdown, &queue, &models)?;
+            refresh_busy_effort(&client, &registry);
+        }
         let initial_permission_mode = permission_mode;
         // `--prefill` (`src/main.tsx:1115`): copied out of `options` first
         // because the handler closure below holds `options` mutably for the
@@ -3484,8 +3421,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             } else {
                 options.no_chrome.then_some(false)
             },
-            session_bypass_permissions: resolved_mode.mode
-                == permissions::PermissionMode::BypassPermissions,
+            session_bypass_permissions: permission_mode == permissions::PermissionMode::BypassPermissions,
         });
         // Hand the session's hook snapshot to the MCP elicitation surface for
         // the lifetime of the interactive loop. Legacy passes the session
@@ -3508,11 +3444,13 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             )
         });
         mark_explicit_provider_onboarding_complete(&client.settings_snapshot());
+        let mut display_routes = tui_profile_routes(&sandbox_merged);
+        let initial_client = tui_client_identity(&client, &options, &display_routes, &registry);
+        let registry_controls_for_tui = registry.live_controls.clone();
         let interactive = tty::run_with_plugins_and_models(
             |request| match request {
                 tty::InteractiveRequest::Action(action) => {
-                    let entering_plan = matches!(action, slash::Action::Plan(_));
-                    apply_action_policy(&action, &mut permissions);
+                    let follows_saved_mode = matches!(action, slash::Action::Rewind(_));
                     handle_action(
                         action,
                         &mut options,
@@ -3535,12 +3473,45 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                         .or_else(|| session_id.clone());
                     runtime.model = options.model.clone();
                     commands::install_slash_runtime(runtime);
-                    if entering_plan {
-                        permission_mode = permissions::PermissionMode::Plan;
-                        registry.local.plan_state_mut().set_mode(permission_mode);
-                        return Ok(tty::InteractiveReply::Mode(Some(permission_mode)));
+                    if follows_saved_mode {
+                        live_controls.set_host_mode(permissions.mode());
                     }
-                    Ok(tty::InteractiveReply::Mode(None))
+                    permission_mode = live_controls.mode();
+                    refresh_busy_effort(&client, &registry);
+                    Ok(tty::InteractiveReply::ActionApplied {
+                        mode: Some(permission_mode),
+                        client: tui_client_identity(&client, &options, &display_routes, &registry),
+                    })
+                }
+                tty::InteractiveRequest::ThinkingMode { toggle } => {
+                    if toggle {
+                        let mode = match registry.thinking_mode.as_deref() {
+                            Some("disabled") if registry.thinking_budget_tokens.is_some() => "enabled",
+                            Some("disabled") => "adaptive",
+                            _ => "disabled",
+                        };
+                        registry.thinking_mode = Some(mode.into());
+                    } else {
+                        (registry.thinking_mode, registry.thinking_budget_tokens) = session_thinking(&options)?;
+                    }
+                    refresh_busy_effort(&client, &registry);
+                    Ok(tty::InteractiveReply::ActionApplied {
+                        mode: None, client: tui_client_identity(&client, &options, &display_routes, &registry),
+                    })
+                }
+                tty::InteractiveRequest::SetBypass(enabled) => {
+                    if !resolved_mode.interactive_bypass_allowed {
+                        bail!("/bypass is disabled by policy or for remote sessions");
+                    }
+                    if !tty::interactive_terminal_available() {
+                        bail!("/bypass requires a local interactive terminal");
+                    }
+                    permission_mode = live_controls.set_bypass(enabled)?;
+                    sync_live_permission(&mut registry, &mut permissions, permission_mode);
+                    Ok(tty::InteractiveReply::ActionApplied {
+                        mode: Some(permission_mode),
+                        client: tui_client_identity(&client, &options, &display_routes, &registry),
+                    })
                 }
                 tty::InteractiveRequest::RecordLocalCommand { command, output } => {
                     record_local_command(
@@ -3558,23 +3529,23 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                 // this arm, so the policy's `plan_mode` wins over the tracked
                 // value when it is set.
                 tty::InteractiveRequest::CycleMode => {
-                    let current = if permissions.plan_mode() {
-                        permissions::PermissionMode::Plan
-                    } else {
-                        permission_mode
-                    };
-                    let next =
-                        tty::InteractiveState::next_permission_mode(current, bypass_available);
-                    if next != current {
-                        if current == permissions::PermissionMode::Plan {
-                            permissions.exit_plan_mode(next);
-                        } else {
-                            permissions.apply_mode(next);
-                        }
-                        permission_mode = next;
-                        registry.local.plan_state_mut().set_mode(next);
+                    permission_mode = live_controls.cycle();
+                    sync_live_permission(&mut registry, &mut permissions, permission_mode);
+                    Ok(tty::InteractiveReply::Mode(Some(permission_mode)))
+                }
+                tty::InteractiveRequest::RefreshLive => {
+                    permission_mode = live_controls.mode();
+                    let updated = permissions.mode() != permission_mode || permissions.plan_mode() != permission_mode.is_plan();
+                    sync_live_permission(&mut registry, &mut permissions, permission_mode);
+                    sync_busy_effort(&mut options, &mut models, &client, &mut registry)?;
+                    refresh_busy_effort(&client, &registry);
+                    if updated {
+                        install_child_runner(&mut registry, &client, &permissions, &session_state, &shutdown, &queue, &models)?;
                     }
-                    Ok(tty::InteractiveReply::Mode(Some(next)))
+                    Ok(tty::InteractiveReply::ActionApplied {
+                        mode: Some(permission_mode),
+                        client: tui_client_identity(&client, &options, &display_routes, &registry),
+                    })
                 }
                 tty::InteractiveRequest::AddDir { path, remember } => {
                     let project = std::env::current_dir()?;
@@ -3607,9 +3578,20 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                     Ok(tty::InteractiveReply::AddDir { message })
                 }
                 tty::InteractiveRequest::LoadProviderManager => {
-                    Ok(tty::InteractiveReply::ProviderManagerCatalog(
-                        Settings::provider_catalog(&options)?,
-                    ))
+                    let catalog = Settings::provider_catalog(&options)?;
+                    display_routes = tui_catalog_routes(&catalog);
+                    Ok(tty::InteractiveReply::ProviderManagerCatalog(catalog))
+                }
+                tty::InteractiveRequest::LoadStatus => {
+                    let connected_mcp = registry.mcp.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .server_names().len();
+                    Ok(tty::InteractiveReply::Status {
+                        client: tui_client_identity(&client, &options, &display_routes, &registry),
+                        session: session_state.session.as_ref()
+                            .map(|session| (session.id.clone(), session.name.clone())),
+                        connected_mcp,
+                    })
                 }
                 tty::InteractiveRequest::ProviderManager(action) => {
                     let (catalog, selected_provider_id) = apply_provider_manager_action(
@@ -3623,42 +3605,29 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                         &queue,
                         action,
                     )?;
+                    display_routes = tui_catalog_routes(&catalog);
                     Ok(tty::InteractiveReply::ProviderManagerApplied {
                         catalog,
                         selected_provider_id,
+                        client: tui_client_identity(&client, &options, &display_routes, &registry),
                     })
                 }
-                tty::InteractiveRequest::ModelTier(tier) => {
-                    let mut catalog = models.catalog(&options, &client)?;
+                tty::InteractiveRequest::ModelTier(tier)
+                | tty::InteractiveRequest::LoadModelPicker(tty::model_picker::ModelPickerOrigin::Tier(tier)) => {
                     let state = slash::wave_state(session_id.as_deref())?;
-                    let tier_map = state.tier_map();
-                    let empty = serde_json::Value::Null;
-                    let value = tier_map.get(tier.as_str()).unwrap_or(&empty);
-                    catalog.initial = value
-                        .as_str()
-                        .or_else(|| value.get("model").and_then(serde_json::Value::as_str))
-                        .map(str::to_owned);
-                    Ok(tty::InteractiveReply::ModelCatalog(catalog))
+                    Ok(tty::model_tier::picker_catalog(
+                        models.catalog(&options, &client)?, state.tier_map().get(tier.as_str()),
+                    ))
                 }
                 tty::InteractiveRequest::LoadModelTier => {
-                    let state = slash::wave_state(session_id.as_deref())?;
+                    let mut state = slash::wave_state(session_id.as_deref())?;
+                    state.model_override = Some(client.model());
                     Ok(tty::InteractiveReply::ModelTierSummary(
                         commands::model_tier_summary(&state),
                     ))
                 }
-                tty::InteractiveRequest::LoadModelPicker(origin) => {
-                    let mut catalog = models.catalog(&options, &client)?;
-                    if let tty::model_picker::ModelPickerOrigin::Tier(tier) = origin {
-                        let state = slash::wave_state(session_id.as_deref())?;
-                        let tier_map = state.tier_map();
-                        let empty = serde_json::Value::Null;
-                        let value = tier_map.get(tier.as_str()).unwrap_or(&empty);
-                        catalog.initial = value
-                            .as_str()
-                            .or_else(|| value.get("model").and_then(serde_json::Value::as_str))
-                            .map(str::to_owned);
-                    }
-                    Ok(tty::InteractiveReply::ModelCatalog(catalog))
+                tty::InteractiveRequest::LoadModelPicker(_) => {
+                    Ok(tty::InteractiveReply::ModelCatalog(models.catalog(&options, &client)?))
                 }
                 tty::InteractiveRequest::LoadExport => {
                     let session = session_state
@@ -3684,23 +3653,23 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                         .map(|(width, _)| width)
                         .unwrap_or(80);
                     let theme = crate::tty::theme::Theme::from_settings();
-                    let rendered =
-                        crate::tty::context_panel::render(&data, width, &theme);
+                    let rendered = crate::tty::context_panel::render(&data, width, &theme);
                     Ok(tty::InteractiveReply::ContextPanel(
                         crate::tty::ui::lines(&rendered.buffer).join("\n"),
                     ))
                 }
                 tty::InteractiveRequest::SelectModel(selection) => {
                     if let tty::model_picker::ModelPickerOrigin::Tier(tier) = selection.origin {
-                        let state = slash::wave_state(session_id.as_deref())?;
-                        let model = selection.model.as_deref().unwrap_or("default");
-                        let argument = format!("tier {} {}", tier.as_str(), model);
-                        let summary = commands::model_selection_text_with_provider(
-                            &state,
-                            &argument,
-                            selection.provider_id.as_deref(),
+                        let mut state = slash::wave_state(session_id.as_deref())?;
+                        state.model_override = Some(client.model());
+                        let summary = commands::save_model_tier(
+                            &state, tier, selection.model.as_deref(), selection.provider_id.as_deref(),
                         )?;
+                        commands::refresh_model_selection(|| {
+                            install_child_runner(&mut registry, &client, &permissions, &session_state, &shutdown, &queue, &models)
+                        })?;
                         return Ok(tty::InteractiveReply::ModelSelected {
+                            client: tui_client_identity(&client, &options, &display_routes, &registry),
                             notice: Some(summary),
                         });
                     }
@@ -3719,8 +3688,12 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                         &session_state,
                         &shutdown,
                         &queue,
+                        &models,
                     )?;
-                    Ok(tty::InteractiveReply::ModelSelected { notice })
+                    Ok(tty::InteractiveReply::ModelSelected {
+                        client: tui_client_identity(&client, &options, &display_routes, &registry),
+                        notice,
+                    })
                 }
                 // `/resume` rename (`LogSelector.tsx:739-762`): persist the
                 // custom title through the same session store the
@@ -3795,6 +3768,8 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                         request,
                         &shutdown,
                     )?;
+                    let mode = live_controls.set_host_mode(permissions.mode());
+                    sync_live_permission(&mut registry, &mut permissions, mode);
                     Ok(tty::InteractiveReply::RewindDone { status })
                 }
                 tty::InteractiveRequest::LoadTasks => {
@@ -3914,19 +3889,22 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             initial_permission_mode,
             session_id.as_deref(),
             prefill.as_deref(),
+            Some(initial_client),
             &shutdown,
             &plugin_dirs,
             &queue,
+            registry_controls_for_tui,
         );
         commands::install_slash_runtime(previous_slash_runtime);
         interactive
     })();
+    registry.sync_model_hooks(&client);
     let stop_hook = run_lifecycle_hook(
         &registry,
         hooks::HookEvent::Stop,
         serde_json::json!({
             "event": "Stop",
-            "session_id": session_state.session.as_ref().map(|session| session.id.clone()),
+            "session_id": session_state.runtime_id(),
             "success": outcome.is_ok(),
         }),
         &lifecycle_cancel,
@@ -3946,7 +3924,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         hooks::HookEvent::SessionEnd,
         serde_json::json!({
             "event": "SessionEnd",
-            "session_id": session_state.session.as_ref().map(|session| session.id.clone()),
+            "session_id": session_state.runtime_id(),
             "success": outcome.is_ok(),
         }),
         &lifecycle_cancel,
@@ -4005,6 +3983,37 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     }
 }
 
+fn rebind_mcp_results(registry: &ToolRegistry, directory: Option<std::path::PathBuf>) {
+    registry
+        .mcp
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .rebind_large_output_directory(directory);
+}
+
+fn bind_private_agent_files(registry: &mut ToolRegistry, session_id: String) -> Result<bool> {
+    if registry.private_agent_files.as_ref().is_some_and(|(id, _)| id == &session_id) {
+        return Ok(false);
+    }
+    let files = registry.local.begin_ephemeral_agent_session()?;
+    let directory = files.path().join(mcp::TOOL_RESULTS_SUBDIR);
+    // Serialize the switch with in-flight MCP calls before dropping the old root.
+    rebind_mcp_results(registry, Some(directory.clone()));
+    registry.budget.tool_results_dir = Some(directory);
+    registry.budget.state = None;
+    registry.private_agent_files = Some((session_id, files));
+    Ok(true)
+}
+
+fn bind_session_task_outputs(registry: &mut ToolRegistry, state: &SessionState) -> Result<()> {
+    let rebound = state.locator.is_none() && bind_private_agent_files(registry, state.runtime_id())?;
+    let tasks = registry.local.background_tasks()?;
+    if rebound {
+        tools::shell_tools::install_task_output_dir(Some(tasks.tasks_dir().to_owned()));
+    }
+    Ok(())
+}
+
 fn install_child_runner(
     registry: &mut ToolRegistry,
     client: &ApiClient,
@@ -4012,7 +4021,9 @@ fn install_child_runner(
     state: &SessionState,
     shutdown: &lifecycle::ShutdownController,
     queue: &TurnQueue,
+    models: &model_runtime::ModelRuntime,
 ) -> Result<()> {
+    bind_session_task_outputs(registry, state)?;
     registry.local.set_advertised_tools(
         registry
             .definitions
@@ -4021,7 +4032,6 @@ fn install_child_runner(
             .map(|tool| tool.name.clone())
             .collect(),
     );
-    registry.local.background_tasks()?;
     let settings = client.settings_snapshot();
     // Child fast-mode intent AND the main client's fast-mode intent are one
     // rule (legacy `getInitialFastModeSetting`, `src/utils/fastMode.ts:149-165`):
@@ -4049,7 +4059,30 @@ fn install_child_runner(
         let client = child_factory()?;
         Ok(client.with_fast_mode(Some(fast_mode)))
     });
+    let paths = config::SettingsPaths::resolve_with_settings(
+        commands::settings_override_argument().as_deref(),
+    )?;
+    let sources = if config::env_truthy("CLAUDE_CODE_SIMPLE") {
+        config::get_enabled_setting_sources(&[])
+    } else {
+        config::enabled_setting_sources()
+    };
+    let routes = config::load_settings_with_errors(
+        &paths,
+        &sources,
+        &config::local_policy_sources(&paths),
+        plugins::plugin_settings_base().as_ref(),
+    );
     let mut template = registry.local.clone();
+    let model_settings = models.agent_model_settings(&routes.settings, &settings);
+    let mut child_hooks = registry.hooks.clone();
+    if let Some(live) = &registry.model_hooks {
+        let endpoint = HookModelEndpoint::new(client, &model_settings);
+        live.replace(endpoint.clone());
+        // A running child on the old endpoint must not send its hooks to a new provider.
+        ApiModelHookRunner::install(&mut child_hooks, endpoint);
+        template.set_agent_hooks(Arc::new(child_hooks.clone()));
+    }
     template.clear_subagent_runner();
     let host = Arc::new(
         api::subagent_runner::LocalToolsHost::new(Arc::new(std::sync::Mutex::new(template)))
@@ -4059,14 +4092,16 @@ fn install_child_runner(
             // parent's advertisement gate so `definitions_for` can rebuild the
             // LSP definition on the child's wire.
             .with_lsp_enabled(tools::lsp_tool::enabled_from_env())
+            .with_live_mode(registry.live_controls.clone())
             .with_permissions(Arc::new(permissions.clone()), PermissionContext::default()),
     );
     let runner = Arc::new(
         api::subagent_runner::SubagentRunnerImpl::new(
             settings.clone(),
             host,
-            settings.data_dir.clone(),
+            registry.local.agent_transcript_root(&settings.data_dir).to_owned(),
         )
+        .with_model_routes(model_tiers::AgentModelRoutes::from_settings(&model_settings, &settings))
         .with_mcp_servers(registry.mcp_entries.clone())
         .with_headers_helper_context(registry.headers_helper)
         // The session's hook set. Legacy's child shares
@@ -4074,7 +4109,7 @@ fn install_child_runner(
         // every `execute*Hooks` reads the process-global session store, so a
         // subagent's `PreToolUse`/`PostToolUse` are the parent's hooks; the
         // background executor used to clone a runner with no hook set at all.
-        .with_process_hooks(registry.hooks.clone())
+        .with_process_hooks(child_hooks)
         .with_cancel({
             let token = shutdown.cancellation_token();
             Arc::new(move || token.is_cancelled())
@@ -4104,10 +4139,20 @@ fn install_child_runner(
         })
         .with_client_factory(child_factory),
     );
+    registry.summary_state.model_settings = model_settings;
     let handle: Arc<dyn agents::SubagentRunner + Send + Sync> = runner.clone();
     let background: Arc<dyn api::subagent_runner::BackgroundAgentSpawner> = runner;
     registry.local.set_subagent_runner(handle);
     registry.local.set_background_spawner(background);
+    registry.local.set_subagent_parent_turn(
+        client.model(),
+        &RichOptions {
+            reasoning_effort: registry.effort.clone(),
+            thinking_mode: registry.thinking_mode.clone(),
+            thinking_budget_tokens: registry.thinking_budget_tokens,
+            ..RichOptions::default()
+        },
+    );
     Ok(())
 }
 
@@ -4198,6 +4243,7 @@ impl auto_dream::DreamExecutor for DreamChildExecutor {
                 "Bash".to_owned(),
             ],
             model: None,
+            model_tier: None,
             effort: None,
             // `acceptEdits`: writes pre-approved but still workspace-bound to
             // the memory dir.
@@ -4507,9 +4553,8 @@ fn context_breakdown_panel(
     // sit on retries with the inline frame cleared. Fall back to the
     // deterministic estimates, which are what doge paints in that state.
     let api_count: Option<&dyn Fn(&context_breakdown::ApiCountRequest) -> Option<i64>> =
-        (turn_credentials_present(options, client)
-            && resolved_key_is_present(&client.api_key()))
-        .then_some(&counter);
+        (turn_credentials_present(options, client) && resolved_key_is_present(&client.api_key()))
+            .then_some(&counter);
 
     let cwd = std::env::current_dir()?;
     context_breakdown_data(
@@ -5025,10 +5070,22 @@ fn agent_source_display(source: &str) -> &str {
     }
 }
 
-fn apply_action_policy(action: &slash::Action, permissions: &mut Permissions) {
-    if matches!(action, slash::Action::Plan(_)) {
-        permissions.enable_plan_mode();
-    }
+fn sync_live_permission(registry: &mut ToolRegistry, permissions: &mut Permissions, mode: permissions::PermissionMode) {
+    permissions.apply_mode(mode);
+    registry.local.plan_state_mut().set_mode(mode);
+    registry.approvals.lock().unwrap_or_else(|e| e.into_inner()).mode = None;
+    let mut runtime = commands::slash_runtime();
+    runtime.session_bypass_permissions = mode == permissions::PermissionMode::BypassPermissions;
+    commands::install_slash_runtime(runtime);
+}
+
+fn enter_plan_for_action(registry: &mut ToolRegistry, permissions: &mut Permissions) -> bool {
+    let entering = match &registry.live_controls {
+        Some(live) => live.enter_plan(),
+        None => !registry.local.plan_state().mode().is_plan(),
+    };
+    sync_live_permission(registry, permissions, permissions::PermissionMode::Plan);
+    entering
 }
 
 /// The report `/status` prints for the process's own conversation.
@@ -5083,6 +5140,7 @@ fn refresh_after_plugin_reload(
     queue: &TurnQueue,
     options: &Options,
     plugin_dirs: &[std::path::PathBuf],
+    models: &model_runtime::ModelRuntime,
 ) -> bool {
     if !registry.plugin_reload_pending() {
         return false;
@@ -5115,7 +5173,7 @@ fn refresh_after_plugin_reload(
     // gated off and `refresh_lsp_after_plugin_reload` answered `false`
     // (`manager.ts:226-231`).
     registry.refresh_plugin_hooks();
-    if let Err(error) = install_child_runner(registry, client, permissions, state, shutdown, queue)
+    if let Err(error) = install_child_runner(registry, client, permissions, state, shutdown, queue, models)
     {
         eprintln!("claudex: subagent tool host refresh after plugin reload failed: {error:#}");
     }
@@ -5138,11 +5196,7 @@ fn refresh_after_plugin_reload(
 /// (whose user arm always wraps blocks in an array and has no `isReplay`).
 fn write_local_command_stderr(state: &SessionState, message: &str) -> Result<()> {
     use std::io::Write as _;
-    let session_id = state
-        .session
-        .as_ref()
-        .map(|session| session.id.clone())
-        .unwrap_or_else(api::new_uuid);
+    let session_id = state.runtime_id();
     let frame = local_command_stderr_frame(&session_id, message);
     let encoded = crate::json::stringify_js(&frame)
         .replace('\u{2028}', "\\u2028")
@@ -5244,11 +5298,7 @@ fn emit_unauthenticated_skill(state: &SessionState, format: OutputFormat) -> Res
         println!("{text}");
         return Ok(HeadlessUnauthenticated.into());
     }
-    let session_id = state
-        .session
-        .as_ref()
-        .map(|session| session.id.clone())
-        .unwrap_or_else(api::new_uuid);
+    let session_id = state.runtime_id();
     write_synthetic_assistant(&session_id, text)?;
     let accounting = api::ProviderAccounting::current();
     let envelope = serde_json::json!({
@@ -5318,11 +5368,7 @@ fn emit_local_slash_answer(
         println!("{result_text}");
         return Ok(());
     }
-    let session_id = state
-        .session
-        .as_ref()
-        .map(|session| session.id.clone())
-        .unwrap_or_else(api::new_uuid);
+    let session_id = state.runtime_id();
     if let Some(text) = assistant_text {
         write_synthetic_assistant(&session_id, text)?;
     }
@@ -5334,7 +5380,7 @@ fn emit_local_slash_answer(
     stats.stop_reason = Some(None);
     stats.permission_denials = Some(Vec::new());
     stats.fast_mode_state = Some("off".to_owned());
-    stats.session_id = state.session.as_ref().map(|session| session.id.clone());
+    stats.session_id = Some(session_id);
     writer.write_final_result_with_stats(result_text, &stats, &mut io::stdout())?;
     Ok(())
 }
@@ -5382,6 +5428,71 @@ fn turn_credentials_present(options: &Options, client: &ApiClient) -> bool {
         .unwrap_or(false)
         || config::Settings::has_explicit_provider_route(options);
     auth::turn_has_credential(false, false, &paths, &config_dir, custom_provider)
+}
+
+struct TuiProfileRoute {
+    name: String,
+    base: String,
+    wire: api::ProviderKind,
+}
+
+fn tui_profile_routes(config: &serde_json::Value) -> Vec<TuiProfileRoute> {
+    config["providers"].as_array().into_iter().flatten().filter_map(|row| {
+        let name = row["name"].as_str()?.trim();
+        let base = row["base_url"].as_str().or_else(|| config["base_url"].as_str())?;
+        let format = row["api_format"].as_str().unwrap_or("anthropic");
+        let raw = row["provider"].as_str().or_else(|| config["provider"].as_str()).unwrap_or(format);
+        let mut wire = api::ProviderKind::from_name(raw)?;
+        if wire == api::ProviderKind::OpenAiChat && format == "openai_responses" {
+            wire = api::ProviderKind::OpenAiResponses;
+        }
+        (!name.is_empty() && !base.is_empty()).then(|| TuiProfileRoute { name: name.to_owned(), base: base.to_owned(), wire })
+    }).collect()
+}
+
+fn tui_catalog_routes(catalog: &config::ProviderCatalog) -> Vec<TuiProfileRoute> {
+    catalog.providers.iter().filter_map(|row| {
+        Some(TuiProfileRoute {
+            name: row.name.clone(),
+            base: row.base_url.clone()?,
+            wire: row.provider.unwrap_or_else(|| api::ProviderKind::from_format(row.api_format)),
+        })
+    }).collect()
+}
+
+fn session_effort_report(client: &ApiClient, registry: &ToolRegistry) -> api::EffortReport {
+    client.effort_report(&RichOptions {
+        reasoning_effort: registry.effort.clone(), thinking_mode: registry.thinking_mode.clone(),
+        thinking_budget_tokens: registry.thinking_budget_tokens, ..Default::default()
+    })
+}
+
+fn tui_client_identity(client: &ApiClient, options: &Options, routes: &[TuiProfileRoute], registry: &ToolRegistry) -> tty::ClientIdentity {
+    let settings = client.settings_snapshot();
+    let wire = client.provider();
+    let scheme = api::adapter_for(wire).auth_scheme();
+    let credential = match scheme {
+        api::AuthScheme::Signed if client.request_signer().is_some() => tty::CredentialStatus::Signer,
+        api::AuthScheme::Signed => tty::CredentialStatus::NotConfigured,
+        _ if !resolved_key_is_present(&settings.api_key) => tty::CredentialStatus::NotConfigured,
+        api::AuthScheme::Bearer | api::AuthScheme::AnthropicBearer => tty::CredentialStatus::Bearer,
+        api::AuthScheme::AnthropicApiKey if settings.bearer_auth => tty::CredentialStatus::Bearer,
+        _ => tty::CredentialStatus::ApiKey,
+    };
+    let mut matching = routes.iter().filter(|route| route.wire == wire && route.base.trim_end_matches('/') == settings.base_url.trim_end_matches('/'));
+    let profile = if options.base_url.is_some() || options.provider.is_some() || options.api_format.is_some() {
+        None
+    } else {
+        matching.next().filter(|_| matching.next().is_none()).map(|route| route.name.clone())
+    };
+    tty::ClientIdentity {
+        model: settings.model,
+        effort: session_effort_report(client, registry),
+        wire,
+        credential,
+        profile,
+        account_route: wire == api::ProviderKind::Anthropic && client.is_first_party_endpoint() && settings.bearer_auth,
+    }
 }
 
 fn resolved_key_is_present(api_key: &str) -> bool {
@@ -5541,8 +5652,7 @@ mod turn_credential_tests {
             std::env::remove_var("NODE_ENV");
             std::env::set_var("CLAUDEX_API_KEY", "dummy-generic-key");
         }
-        let options =
-            super::Options::try_parse_from(["claudex", "--settings", "{}"]).unwrap();
+        let options = super::Options::try_parse_from(["claudex", "--settings", "{}"]).unwrap();
         let settings = super::Settings::load_for_interactive(&options).unwrap();
         assert_eq!(settings.api_key, "dummy-generic-key");
         let client = super::ApiClient::new(settings).unwrap();
@@ -5623,6 +5733,8 @@ mod turn_credential_tests {
             "{}",
             "--base-url",
             "http://127.0.0.1:9",
+            "--model",
+            "Lab/Credential-Probe",
         ])
         .unwrap();
         let settings = super::Settings::load_for_interactive(&options).unwrap();
@@ -5832,19 +5944,22 @@ fn apply_provider_manager_action(
     };
     let catalog = Settings::provider_catalog(options)?;
     let settings = Settings::load_for_interactive(options)?;
-    *client = match settings.provider {
+    let mut candidate = match settings.provider {
         Some(kind) => ApiClient::new_for_provider(settings, kind)?,
         None => ApiClient::new(settings)?,
     }
-    .with_fallback_model(options.fallback_model.clone())
     .with_fast_mode(Some(persisted_fast_mode_intent()));
-    client.enable_oauth_refresh();
-    *models = model_runtime::ModelRuntime::new(options, &client.settings_snapshot())?;
-    models.reconcile_client(options, client)?;
+    candidate.enable_oauth_refresh();
+    let mut next_models = model_runtime::ModelRuntime::new(options, &candidate.settings_snapshot())?;
+    next_models.reconcile_client(options, &mut candidate)?;
+    registry.fallback_policy = next_models.fallback_policy(options);
+    *client = candidate;
+    *models = next_models;
+    registry.effort = models.request_effort();
     if let Some(session) = state.session.as_ref() {
         client.set_session_id(session.id.clone());
     }
-    install_child_runner(registry, client, permissions, state, shutdown, queue)?;
+    install_child_runner(registry, client, permissions, state, shutdown, queue, models)?;
     Ok((catalog, selected_provider_id))
 }
 
@@ -5862,6 +5977,10 @@ fn handle_action(
     plugin_dirs: &[std::path::PathBuf],
     queue: &TurnQueue,
 ) -> Result<()> {
+    // Publish the restrictive policy before any handler work, but branch on
+    // whether this command actually changed the mode, not the new mode.
+    let entering_plan = matches!(&action, slash::Action::Plan(_))
+        && enter_plan_for_action(registry, permissions);
     // A reload raised by an earlier dispatch (the TUI's, or a print run in the
     // same process) is consumed before this action, so an action that reuses
     // the pool — `/permissions`, a child spawn — never sees the stale one. The
@@ -5875,7 +5994,11 @@ fn handle_action(
         queue,
         options,
         plugin_dirs,
+        models,
     );
+    commands::refresh_model_selection(|| {
+        install_child_runner(registry, client, permissions, state, shutdown, queue, models)
+    })?;
     let result = match action {
         slash::Action::SetModel(model) => {
             if let Some(notice) = models.apply_model_name(options, client, &model)? {
@@ -5885,7 +6008,7 @@ fn handle_action(
                 client.set_session_id(session.id.clone());
             }
             registry.effort = models.request_effort();
-            install_child_runner(registry, client, permissions, state, shutdown, queue)?;
+            install_child_runner(registry, client, permissions, state, shutdown, queue, models)?;
             Ok(())
         }
         slash::Action::Resume(None) => {
@@ -6045,6 +6168,7 @@ fn handle_action(
             // `STATE.sessionId` is replaced here too (`state.ts:476` via the
             // resume path), so `metadata.user_id.session_id` follows.
             api::set_process_session_id(&session.id);
+            rebind_mcp_results(registry, tool_result_budget_dir());
             state.session = Some(session);
             install_file_history(
                 registry,
@@ -6105,8 +6229,13 @@ fn handle_action(
                     .plan_state_mut()
                     .set_plan_slug(Some(plan_slug));
             }
-            install_child_runner(registry, client, permissions, state, shutdown, queue)?;
+            install_child_runner(registry, client, permissions, state, shutdown, queue, models)?;
             emit_loaded_instructions(registry, state, &cancel)?;
+            if !options.print && tty::interactive_terminal_available() {
+                if let Some(session) = &state.session {
+                    tty::restore_transcript(session);
+                }
+            }
             println!("Resumed session: {id}");
             Ok(())
         }
@@ -6160,6 +6289,7 @@ fn handle_action(
             // (`state.ts:476`); legacy replaces STATE.sessionId on branch too.
             // BEFORE the move into `state.session`, which owns it afterwards.
             api::set_process_session_id(&fork.session.id);
+            rebind_mcp_results(registry, tool_result_budget_dir());
             state.session = Some(fork.session);
             // `REPL.tsx:1918-1923`: the `'fork'` resume arm re-saves the
             // process's live worktree after `clearSessionMetadata` wiped it,
@@ -6237,26 +6367,31 @@ fn handle_action(
                     .collect::<Vec<_>>()
             };
             let args = cli_args::GenericArgs { args };
+            if let [verb, selector] = args.args.as_slice() && verb == "use" {
+                models.check_provider_fallback(options, selector)?;
+            }
             commands::provider_command_with_options(&args, options)?;
             if args.args.first().map(String::as_str) == Some("use") {
                 let settings = Settings::load(options)?;
-                *client = match settings.provider {
+                let mut candidate = match settings.provider {
                     Some(kind) => ApiClient::new_for_provider(settings, kind)?,
                     None => ApiClient::new(settings)?,
                 }
-                .with_fallback_model(options.fallback_model.clone())
                 // Same persisted intent as the `run()` client above
                 // (`with_fast_mode(Some(persisted_fast_mode))`,
                 // `persisted_fast_mode_intent()`); a provider swap rebuilds
                 // the main client and must not lose the wire-level intent.
                 .with_fast_mode(Some(persisted_fast_mode_intent()));
-                client.enable_oauth_refresh();
-                *models = model_runtime::ModelRuntime::new(options, &client.settings_snapshot())?;
-                models.reconcile_client(options, client)?;
+                candidate.enable_oauth_refresh();
+                let mut next_models = model_runtime::ModelRuntime::new(options, &candidate.settings_snapshot())?;
+                next_models.reconcile_client(options, &mut candidate)?;
+                registry.fallback_policy = next_models.fallback_policy(options);
+                *client = candidate;
+                *models = next_models;
                 if let Some(session) = state.session.as_ref() {
                     client.set_session_id(session.id.clone());
                 }
-                install_child_runner(registry, client, permissions, state, shutdown, queue)?;
+                install_child_runner(registry, client, permissions, state, shutdown, queue, models)?;
             }
             Ok(())
         }
@@ -6307,16 +6442,8 @@ fn handle_action(
             Ok(())
         }
         slash::Action::Plan(argument) => {
-            if !permissions.plan_mode() {
-                unreachable!("plan action policy must be applied before dispatch");
-            }
             let plan_state = registry.local.plan_state();
-            // `plan.tsx:73` branches on `currentMode !== 'plan'`; the action
-            // policy enables plan mode before dispatch, but the TUI's plan
-            // state is updated only after the handler, so its mode still
-            // records the pre-policy answer here.
-            let entering = plan_state.mode() != permissions::PermissionMode::Plan;
-            match plan_file::request(plan_state, entering, &argument) {
+            match plan_file::request(plan_state, entering_plan, &argument) {
                 plan_file::PlanRequest::Open { .. } => {
                     match plan_file::open_in_editor(plan_state) {
                         plan_file::OpenOutcome::NoPlan { .. } => {
@@ -6360,7 +6487,11 @@ fn handle_action(
                         print_tui_system_message("Enabled plan mode");
                     }
                     if query {
-                        queue.enqueue_user_prompt(argument.as_str());
+                        if registry.live_controls.is_some() {
+                            queue.enqueue_plan_description(&argument);
+                        } else {
+                            queue.enqueue_user_prompt(&argument);
+                        }
                     }
                 }
                 request => {
@@ -6449,6 +6580,7 @@ fn handle_action(
                     prompt: request.prompt,
                     tools: vec!["Edit".into()],
                     model: None,
+                    model_tier: None,
                     effort: None,
                     permission_mode: Some("acceptEdits".into()),
                     max_turns: Some(8),
@@ -6596,7 +6728,7 @@ fn handle_action(
                 serde_json::json!({
                     "event": "PostCompact",
                     "trigger": "manual",
-                    "session_id": state.session.as_ref().map(|session| session.id.clone()),
+                    "session_id": state.runtime_id(),
                     "messages_summarized": prefix_count - system_count,
                 }),
                 &cancel,
@@ -6619,108 +6751,47 @@ fn handle_action(
                 Ok(())
             }
         }
-        // `src/commands/effort/effort.tsx` — the messages, the persistence and
-        // the env-override arbitration are legacy's, not an approximation: this
-        // arm used to change the session value only, so a restart lost it and
-        // `max` was silently rewritten to `high`.
         slash::Action::Effort(argument) => {
             let argument = argument.trim();
-            const USAGE: &str = "Usage: /effort [low|medium|high|max|auto]\n\nEffort levels:\n- low: Quick, straightforward implementation\n- medium: Balanced approach with standard testing\n- high: Comprehensive implementation with extensive testing\n- max: Maximum capability with deepest reasoning (Opus 4.6 only)\n- auto: Use the default effort level for your model";
-            let description = |level: &str| -> &'static str {
-                match level {
-                    "none" => "Respond without extended thinking",
-                    "low" => "Quick, straightforward implementation with minimal overhead",
-                    "medium" => "Balanced approach with standard implementation and testing",
-                    "high" => {
-                        "Comprehensive implementation with extensive testing and documentation"
-                    }
-                    "max" => "Maximum capability with deepest reasoning (Opus 4.6 only)",
-                    _ => "",
-                }
-            };
-            // `getEffortEnvOverride()` (`src/utils/effort.ts:145-151`): `auto`
-            // and `unset` clear the level, a recognized level overrides the
-            // session, and anything else defers to app state.
-            let env_raw = std::env::var("CLAUDE_CODE_EFFORT_LEVEL").ok();
-            let env_lower = env_raw
-                .as_deref()
-                .map(|raw| raw.trim().to_ascii_lowercase());
-            let env_clears = matches!(env_lower.as_deref(), Some("auto" | "unset"));
-            let env_level = match env_lower.as_deref() {
-                Some(level @ ("none" | "low" | "medium" | "high" | "max")) => Some(level),
-                _ => None,
-            };
-            if matches!(argument, "help" | "-h" | "--help") {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            if argument.is_empty() || matches!(argument, "current" | "status") {
-                let effective = match env_level {
-                    Some(level) => Some(level.to_owned()),
-                    None if env_clears => None,
-                    None => models.app_effort_level(),
-                };
-                match effective {
-                    Some(level) => {
-                        println!("Current effort level: {level} ({})", description(&level))
-                    }
-                    None => {
-                        let mut displayed =
-                            models.request_effort().unwrap_or_else(|| "high".to_owned());
-                        if displayed == "none" {
-                            displayed = "low".to_owned();
-                        }
-                        println!("Effort level: auto (currently {displayed})");
-                    }
-                }
-                return Ok(());
-            }
+            const USAGE: &str = "Usage: /effort [none|low|medium|high|max|auto]\nUse /effort status to see the request setting for the active model and protocol. OpenAI Chat maps max to high; auto omits the level.";
             let lower = argument.to_ascii_lowercase();
-            if matches!(lower.as_str(), "auto" | "unset") {
-                models.set_effort_level(options, None)?;
-                registry.effort = models.request_effort();
-                match env_level {
-                    Some(_) => println!(
-                        "Cleared effort from settings, but CLAUDE_CODE_EFFORT_LEVEL={} still controls this session",
-                        env_raw.as_deref().unwrap_or_default()
-                    ),
-                    None => println!("Effort level set to auto"),
+            let env = model_runtime::EffortEnv::from_env();
+            let describe = |registry: &ToolRegistry| {
+                let wire = session_effort_report(client, registry).description();
+                match &env {
+                    Some(env) => format!("CLAUDE_CODE_EFFORT_LEVEL={} controls this session.\n{wire}", env.label()),
+                    None => wire,
                 }
-                return Ok(());
-            }
-            if !matches!(lower.as_str(), "none" | "low" | "medium" | "high" | "max") {
-                println!(
-                    "Invalid argument: {argument}. Valid options are: low, medium, high, max, auto"
-                );
-                return Ok(());
-            }
-            let persisted = models.set_effort_level(options, Some(&lower))?;
-            registry.effort = models.request_effort();
-            registry.rich = true;
-            if let Some(env_level) = env_level
-                && env_level != lower.as_str()
-            {
-                let raw = env_raw.as_deref().unwrap_or_default();
-                if persisted {
-                    println!(
-                        "CLAUDE_CODE_EFFORT_LEVEL={raw} overrides this session — clear it and {lower} takes over"
-                    );
-                } else {
-                    println!(
-                        "Not applied: CLAUDE_CODE_EFFORT_LEVEL={raw} overrides effort this session, and {lower} is session-only (nothing saved)"
-                    );
-                }
-                return Ok(());
-            }
-            let suffix = if persisted {
-                ""
-            } else {
-                " (this session only)"
             };
-            println!(
-                "Set effort level to {lower}{suffix}: {}",
-                description(&lower)
-            );
+            match lower.as_str() {
+                "help" | "-h" | "--help" => println!("{USAGE}"),
+                "" | "current" | "status" => println!(
+                    "Effort setting: {} (session preference).\n{}",
+                    models.app_effort_level().as_deref().unwrap_or("auto"), describe(registry)
+                ),
+                "auto" | "unset" => {
+                    models.set_effort_level(options, None)?;
+                    registry.effort = models.request_effort();
+                    if env.is_some() {
+                        println!("Cleared the session effort setting. {}", describe(registry));
+                    } else {
+                        println!("Effort level set to auto. {}", describe(registry));
+                    }
+                }
+                "none" | "low" | "medium" | "high" | "max" => {
+                    let saved = models.set_effort_level(options, Some(&lower))?;
+                    registry.effort = models.request_effort();
+                    registry.rich = true;
+                    if env.is_some() {
+                        let action = if saved { "Saved" } else { "Session-only" };
+                        println!("{action} effort setting: {lower}. {}", describe(registry));
+                    } else {
+                        let suffix = if saved { "" } else { " (this session only)" };
+                        println!("Set effort level to {lower}{suffix}. {}", describe(registry));
+                    }
+                }
+                _ => println!("Invalid argument: {argument}. Valid options are: none, low, medium, high, max, auto"),
+            }
             Ok(())
         }
         slash::Action::Permissions => {
@@ -6981,6 +7052,11 @@ fn handle_action(
         }
         slash::Action::Clear => {
             state.clear_conversation(messages, &mut registry.history)?;
+            if state.locator.is_none() {
+                bind_session_task_outputs(registry, state)?;
+            } else {
+                rebind_mcp_results(registry, tool_result_budget_dir());
+            }
             install_file_history(
                 registry,
                 state,
@@ -7019,7 +7095,7 @@ fn handle_action(
                 &cancel,
                 Some(agents::InstructionsLoadReason::SessionStart),
             )?;
-            install_child_runner(registry, client, permissions, state, shutdown, queue)?;
+            install_child_runner(registry, client, permissions, state, shutdown, queue, models)?;
             if options.print {
                 println!("Conversation cleared.");
             } else {
@@ -7204,6 +7280,7 @@ fn handle_action(
         queue,
         options,
         plugin_dirs,
+        models,
     );
     result
 }
@@ -8018,9 +8095,10 @@ fn dispatch_fast_path(target: DispatchTarget, argv: &[String]) -> Result<()> {
                 return Ok(());
             }
             Some("kill") if argv.len() == 3 => {
+                let id = id.context("daemon kill requires a task ID")?;
                 println!(
                     "{}",
-                    serde_json::to_string(&registry.stop(id.unwrap(), Duration::from_secs(2))?)?
+                    serde_json::to_string(&registry.stop(id, Duration::from_secs(2))?)?
                 );
                 return Ok(());
             }
@@ -9019,9 +9097,23 @@ mod fast_path_tests {
 
     #[test]
     fn plan_action_changes_the_active_policy_before_handling() {
+        use permissions::PermissionMode as Mode;
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = crate::command_queue_turn_tests::test_registry(dir.path());
         let mut policy = Permissions::default();
-        apply_action_policy(&slash::Action::Plan(String::new()), &mut policy);
+        let live = tty::LiveControls::new(Mode::BypassPermissions, true, true);
+        registry.live_controls = Some(live.clone());
+        // A busy mode change can reach the live control before the local mirror.
+        registry.local.plan_state_mut().set_mode(Mode::Plan);
+        policy.apply_mode(Mode::BypassPermissions);
+        registry.approvals.lock().unwrap().mode = Some(Mode::AcceptEdits);
+        assert!(enter_plan_for_action(&mut registry, &mut policy));
+        assert_eq!(live.mode(), Mode::Plan);
+        assert_eq!(registry.local.plan_state().mode(), Mode::Plan);
+        assert_eq!(policy.mode(), Mode::Plan);
         assert!(policy.plan_mode());
+        assert!(registry.approvals.lock().unwrap().mode.is_none());
+        assert!(!enter_plan_for_action(&mut registry, &mut policy));
         assert_eq!(
             policy.decide("Read", &permissions::PermissionContext::default()),
             permissions::PermissionDecision::Allow
@@ -9895,8 +9987,10 @@ fn capture_default_prompt(
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct MainThreadAgentSelection {
     agent_type: Option<String>,
-    /// The agent's model, applied only when the user supplied no `--model`.
+    /// A model or capability tier applies only when the user supplied no `--model`.
     model_override: Option<String>,
+    model_tier: Option<model_tiers::ModelTier>,
+    effort: Option<String>,
     /// A custom agent's prompt; built-in agents keep the generated prompt, like
     /// legacy's `!isBuiltInAgent` guard.
     system_prompt: Option<String>,
@@ -9936,6 +10030,8 @@ fn resolve_main_thread_agent(
                 .flatten()
                 .filter(|model| *model != "inherit")
                 .map(ToOwned::to_owned),
+            model_tier: agent.model_tier.filter(|_| user_model.is_none()),
+            effort: agent.effort.clone(),
             system_prompt: (!agent.is_built_in()).then(|| agent.effective_system_prompt()),
             initial_prompt: agent.initial_prompt.clone(),
         };
@@ -9958,6 +10054,8 @@ fn resolve_main_thread_agent(
     MainThreadAgentSelection {
         agent_type: Some(agent_type),
         model_override: restored.model_override,
+        model_tier: agent.and_then(|definition| definition.model_tier).filter(|_| user_model.is_none()),
+        effort: agent.and_then(|definition| definition.effort.clone()),
         system_prompt: agent
             .filter(|agent| !agent.is_built_in())
             .map(agents::AgentDefinition::effective_system_prompt),
@@ -10091,7 +10189,7 @@ fn emit_loaded_instructions(
         .commit_eager(&registry.context.files, false)
     {
         let mut fields = event.hook_fields();
-        fields["session_id"] = serde_json::json!(state.session.as_ref().map(|session| &session.id));
+        fields["session_id"] = serde_json::Value::String(state.runtime_id());
         fields["cwd"] = serde_json::json!(std::env::current_dir()?);
         if let Some(session) = state.session.as_ref() {
             fields["transcript_path"] =
@@ -10661,14 +10759,7 @@ impl SystemInitFacts {
         // calls it synchronously, so propagating is faithful.
         let api_key_source =
             auth::anthropic_api_key_with_source(bare, options.print, sandbox_paths)?.source;
-        // session_id: legacy getSessionId() is a process-level randomUUID
-        // (state.ts:331) independent of persistence; --no-session-persistence
-        // still yields an id, so mint one rather than omit the required key.
-        let session_id = session_state
-            .session
-            .as_ref()
-            .map(|session| session.id.clone())
-            .unwrap_or_else(api::new_uuid);
+        let session_id = session_state.runtime_id();
         // PROTO-010: `system/init.tools` must be the same list the request
         // carries. `definitions` is the optimistic advertisement —
         // `isToolSearchEnabledOptimistic()` appends `ToolSearch`
@@ -10972,16 +11063,34 @@ fn render_provider_failure(error: anyhow::Error) -> anyhow::Error {
 #[cfg(test)]
 mod hook_runner_wiring_tests {
     #[test]
-    fn the_turn_loop_installs_both_model_hook_runners() {
-        let source = include_str!("main.rs").replace("\r\n", "\n");
-        assert!(
-            source.contains("set_prompt_hook_runner(std::sync::Arc::new(ApiPromptHookRunner"),
-            "prompt hooks need a production runner reachable from the turn loop"
-        );
-        assert!(
-            source.contains("set_agent_hook_runner(std::sync::Arc::new(ApiAgentHookRunner"),
-            "agent hooks need a production runner reachable from the turn loop"
-        );
+    fn both_runners_share_the_updated_endpoint_without_redirecting_captured_work() {
+        use super::*;
+        let parent = |url: &str, model: &str, key: &str| ApiClient::new(Settings {
+            api_format: ApiFormat::Openai, provider: None, model: model.into(),
+            base_url: url.into(), api_key: key.into(), bearer_auth: false,
+            max_tokens: None, headers: Default::default(), config_dir: Default::default(), data_dir: Default::default(),
+        }).unwrap();
+        let first = parent("http://127.0.0.1:1/v1", "Lab/Original", "first-key");
+        let mut hooks = hooks::ProcessHooks::new();
+        let live = ApiModelHookRunner::install(&mut hooks, HookModelEndpoint::new(&first, &serde_json::Value::Null));
+        assert!(hooks.prompt_hook_runner().is_some() && hooks.agent_hook_runner().is_some());
+        let captured = live.snapshot();
+        first.set_model("Lab/Fallback").unwrap();
+        first.set_credentials("refreshed-key", true);
+        live.sync_parent(&first);
+        let next = live.snapshot().client(None, Duration::from_secs(3), "hook_prompt").unwrap();
+        assert_eq!(next.model(), "Lab/Fallback");
+        assert_eq!(next.api_key(), "refreshed-key");
+        let second = parent("http://127.0.0.1:2/v1", "Other/Current", "other-key");
+        live.replace(HookModelEndpoint::new(&second, &serde_json::json!({"modelSelection":{"fast":"Other/Quick"}})));
+        let current = live.snapshot().client(None, Duration::from_secs(3), "hook_agent").unwrap();
+        assert_eq!(current.model(), "Other/Quick");
+        assert_eq!(current.api_key(), "other-key");
+        let old = captured.client(None, Duration::from_secs(3), "hook_prompt").unwrap();
+        assert_eq!(old.model(), "Lab/Original");
+        assert_eq!(old.api_key(), "first-key");
+        assert_ne!(old.settings_snapshot().base_url, current.settings_snapshot().base_url);
+        assert_eq!(second.model(), "Other/Current");
     }
 
     #[test]
@@ -11308,7 +11417,7 @@ fn run_sdk_remote(
                 if replay_user_messages {
                     writer.write_message_stdout(&StructuredMessage::User {
                         content: vec![serde_json::json!({"type": "text", "text": prompt})],
-                        metadata: OutputMetadata::default(),
+                        metadata: output_metadata(state, None),
                     })?;
                 }
                 ask_with_cancel_and_sdk_permission(
@@ -11462,7 +11571,7 @@ fn run_stream_input(
         if replay_user_messages {
             writer.write_message_stdout(&StructuredMessage::User {
                 content: vec![serde_json::json!({"type": "text", "text": prompt})],
-                metadata: OutputMetadata::default(),
+                metadata: output_metadata(state, None),
             })?;
         }
         ask(
@@ -11569,14 +11678,16 @@ fn record_local_command(
     // Record command to enhanced history database
     if let Some(cmd_history) = &registry.command_history {
         let session_id = state.session.as_ref().map(|s| s.id.clone());
-        let cwd = std::env::current_dir().ok().and_then(|p| p.to_str().map(String::from));
+        let cwd = std::env::current_dir()
+            .ok()
+            .and_then(|p| p.to_str().map(String::from));
         let output_preview = output.map(|s| s.chars().take(500).collect());
 
         // Record with basic metadata - no timing/exit code for local commands
         let _ = cmd_history.record(
             command.to_string(),
-            None,  // duration_ms
-            None,  // exit_code (local commands don't have exit codes)
+            None, // duration_ms
+            None, // exit_code (local commands don't have exit codes)
             output_preview,
             cwd,
             session_id,
@@ -11646,11 +11757,7 @@ fn new_headless_prompt_api_error(
 ) -> Option<HeadlessPromptApiError> {
     (enabled && options.print && options.output_format == OutputFormat::StreamJson).then(|| {
         HeadlessPromptApiError {
-            session_id: state
-                .session
-                .as_ref()
-                .map(|session| session.id.clone())
-                .unwrap_or_else(api::new_uuid),
+            session_id: state.runtime_id(),
             started: std::time::Instant::now(),
         }
     })
@@ -11866,12 +11973,21 @@ fn ask_with_cancel_and_sdk_permission(
     // TUI's `useQueueProcessor` → `handlePromptSubmit` path: a queued prompt is
     // not a different kind of turn.
     let mut pending = std::collections::VecDeque::new();
-    pending.push_back(prompt.to_owned());
-    while let Some(raw_prompt) = pending.pop_front() {
+    pending.push_back((prompt.to_owned(), None::<bool>));
+    while let Some((raw_prompt, queued_visible)) = pending.pop_front() {
+        let live_policy = registry.live_controls.as_ref().map(|control| {
+            let mut policy = permissions.clone();
+            policy.apply_mode(control.mode());
+            policy
+        });
+        let permissions = live_policy.as_ref().unwrap_or(permissions);
         // A block-valued follow-up can extract to nothing; it contributes no
         // user turn, same as an empty prompt never reaching this path.
         if raw_prompt.is_empty() {
             continue;
+        }
+        if let Some(visible) = queued_visible {
+            tty::start_queued_prompt(visible.then_some(raw_prompt.as_str()))?;
         }
         // `processUserInput.ts:516-529`: `!` input is shell mode, not a model
         // turn. Legacy executes it before the UserPromptSubmit hook and returns
@@ -11884,10 +12000,11 @@ fn ask_with_cancel_and_sdk_permission(
             })?;
             continue;
         }
+        registry.sync_model_hooks(client);
         let prompt = match run_lifecycle_hook(
             registry,
             HookEvent::UserPromptSubmit,
-            serde_json::json!({"event":"UserPromptSubmit","prompt":raw_prompt}),
+            serde_json::json!({"event":"UserPromptSubmit", "prompt":raw_prompt, "session_id":state.runtime_id()}),
             &cancel,
         )? {
             HookOutcome::Allow | HookOutcome::Diagnostic { .. } => raw_prompt,
@@ -11973,6 +12090,7 @@ fn ask_with_cancel_and_sdk_permission(
                         return Err(error);
                     }
                     registry.history = history;
+                    tty::report_turn_event(tty::TurnEvent::TurnFinished);
                     writer.write_answer(&answer)?;
                     Ok(())
                 })
@@ -12115,7 +12233,7 @@ fn ask_with_cancel_and_sdk_permission(
         for batch in queue.take_turn_end() {
             let text = batch.command.value.extract_text();
             if !text.is_empty() {
-                pending.push_back(text);
+                pending.push_back((text, Some(command_queue::is_queued_command_visible(&batch.command))));
             }
         }
     }
@@ -12123,6 +12241,7 @@ fn ask_with_cancel_and_sdk_permission(
 }
 
 struct ToolRegistry {
+    live_controls: Option<tty::LiveControls>,
     definitions: Vec<ToolDefinition>,
     /// Tools that `--tools` denied as preset members left unnamed
     /// (`permissionSetup.ts:902-909`). Kept so `tool_permissions` can put them
@@ -12134,6 +12253,7 @@ struct ToolRegistry {
     search_enabled: bool,
     references: std::collections::HashMap<String, Vec<String>>,
     local: LocalTools,
+    private_agent_files: Option<(String, tools::EphemeralAgentSession)>,
     mcp: Arc<std::sync::Mutex<mcp::McpRegistry>>,
     mcp_entries: Vec<mcp::McpServerEntry>,
     rich: bool,
@@ -12254,7 +12374,7 @@ struct ToolRegistry {
     /// switches to when the transport reports the counted third 529
     /// (`src/query.ts:894-946`). `None` is legacy's default — a third
     /// consecutive 529 surfaces the repeated-overload error instead.
-    fallback_model: Option<String>,
+    fallback_policy: Option<model_runtime::FallbackModelPolicy>,
     /// `--permission-prompt-tool` (`src/main.tsx:994`). `None`/`"stdio"`/`""`
     /// mean "no MCP prompt tool"; any other name is resolved on the first
     /// would-ask call (`print.ts:4294-4324`) by
@@ -12383,9 +12503,10 @@ struct ToolRegistry {
     /// `nextPendingToolUseSummary` slot threaded through the query-loop state
     /// (`src/query.ts:211,318,1469`). Written after a dispatched tool batch
     /// when `CLAUDE_CODE_EMIT_TOOL_USE_SUMMARIES` is on, and resolved at the
-    /// end of that same batch (awaiting what the PREVIOUS round's generation
-    /// produced, which is where legacy awaits it — `src/query.ts:1054-1060`).
+    /// start of the next provider round (`src/query.ts:1054-1060`). It shares
+    /// the session's model-routing settings snapshot with the child runner.
     summary_state: tool_use_summary::SummaryTurnState,
+    model_hooks: Option<Arc<ApiModelHookRunner>>,
     /// The auto-dream turn-end runner — legacy's closure-scoped state inside
     /// `initAutoDream` (`autoDream.ts:123`), i.e. the session scan clock. The
     /// gates read live settings per turn (the executor is rebuilt per turn the
@@ -12490,6 +12611,29 @@ mod session_approval_tests {
         permissions
             .decide_call(&call(tool, input), &PermissionContext::default())
             .outcome()
+    }
+
+    #[test]
+    fn live_mode_preserves_explicit_denials_and_replaces_an_old_session_grant() {
+        use permissions::PermissionMode as Mode;
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = crate::command_queue_turn_tests::test_registry(dir.path());
+        let live = tty::LiveControls::new(Mode::Default, false, true);
+        registry.live_controls = Some(live.clone());
+        let mut approvals = SessionApprovals::default();
+        record_approval_persist(&mut approvals, &tty::ApprovalPersist::AllEdits);
+        let base = Permissions::with_tool_filters(None::<[&str; 0]>, ["Edit"]);
+        let write = serde_json::json!({"file_path":"preview.html","content":"ok"});
+        live.set_bypass(true).unwrap();
+        let policy = registry.live_call_policy(&base, &approvals);
+        assert_eq!(outcome(&policy, "Write", write.clone()), PermissionOutcome::Allow);
+        assert_eq!(outcome(&policy, "Edit", write.clone()), PermissionOutcome::Deny);
+        live.set_bypass(false).unwrap();
+        let policy = registry.live_call_policy(&base, &approvals);
+        assert_eq!(outcome(&policy, "Write", write.clone()), PermissionOutcome::NeedsApproval);
+        live.set_host_mode(Mode::Plan);
+        let policy = registry.live_call_policy(&base, &approvals);
+        assert_eq!(outcome(&policy, "Write", write), PermissionOutcome::Deny);
     }
 
     #[test]
@@ -13001,6 +13145,17 @@ impl ToolRegistry {
     }
     /// Layer the current skill's grants onto `permissions`.
     ///
+    fn live_call_policy(&self, base: &Permissions, session: &SessionApprovals) -> Permissions {
+        let mut policy = fold_session_grants(&self.turn_permissions(base), session);
+        if let Some(control) = &self.live_controls {
+            let mode = control.mode();
+            if policy.mode() != mode || policy.plan_mode() != mode.is_plan() {
+                policy.apply_mode(mode);
+            }
+        }
+        policy
+    }
+
     /// Legacy unions a skill's `allowed-tools` into
     /// `toolPermissionContext.alwaysAllowRules.command`, so the grant applies on
     /// top of the session policy instead of replacing it.
@@ -13113,9 +13268,7 @@ impl ToolRegistry {
     ///
     /// Legacy clears only what plugins registered (`state.ts:1446-1461`), so
     /// this replays the startup merge over [`Self::plugin_hook_base`] and then
-    /// re-attaches the two model transports the registry installs right after
-    /// construction (`main.rs:1892-1901`), which a rebuilt set would otherwise
-    /// drop.
+    /// re-attaches the model transports bound after startup model selection.
     fn refresh_plugin_hooks(&mut self) {
         let prompt_runner = self.hooks.prompt_hook_runner();
         let agent_runner = self.hooks.agent_hook_runner();
@@ -13798,7 +13951,7 @@ impl ToolRegistry {
         // A settings load failure is not fatal: `discover` already tolerates
         // unusable settings elsewhere, and `None` here is legacy's `undefined`,
         // which the producer folds to "default" and then emits nothing for.
-        let (output_style_setting, budget_enabled, budget_limit_override, session_memory) = {
+        let (output_style_setting, budget_enabled, budget_limit_override, session_memory, thinking) = {
             let paths = config::SettingsPaths::resolve_with_settings(options.settings.as_deref())?;
             let enabled = config::enabled_setting_sources();
             let policy = config::local_policy_sources(&paths);
@@ -13845,48 +13998,10 @@ impl ToolRegistry {
                 budget_enabled,
                 budget_limit_override,
                 session_memory,
+                session_thinking_with_settings(options, &merged),
             )
         };
-        let (thinking_mode, thinking_budget_tokens) = {
-            let always_thinking_enabled = {
-                let paths =
-                    config::SettingsPaths::resolve_with_settings(options.settings.as_deref())?;
-                let enabled = config::enabled_setting_sources();
-                let policy = config::local_policy_sources(&paths);
-                config::load_settings_with_errors(
-                    &paths,
-                    &enabled,
-                    &policy,
-                    plugins::plugin_settings_base().as_ref(),
-                )
-                .settings
-                .get("alwaysThinkingEnabled")
-                .and_then(serde_json::Value::as_bool)
-            };
-            let env_raw = std::env::var("MAX_THINKING_TOKENS")
-                .ok()
-                .filter(|value| !value.is_empty());
-            let (selected, from_env) = match env_raw.as_deref() {
-                Some(raw) => (
-                    crate::compact::js_parse_int_radix10(raw).map(|value| value as f64),
-                    true,
-                ),
-                None => (options.max_thinking_tokens, false),
-            };
-            let (mut mode, mut budget) = resolve_session_thinking(
-                options.thinking.as_deref(),
-                selected,
-                always_thinking_enabled,
-            )
-            .unwrap_or_else(|| ("adaptive".into(), None));
-            // Legacy's `shouldEnableThinkingByDefault()` is skipped when the env
-            // is truthy; its `NaN > 0` therefore answers false (disabled).
-            if from_env && options.thinking.is_none() && selected.is_some_and(f64::is_nan) {
-                mode = "disabled".into();
-                budget = None;
-            }
-            (Some(mode), budget)
-        };
+        let (thinking_mode, thinking_budget_tokens) = thinking;
         // IDE consumer state. The startup loop connected the `ide` entry only
         // when the gate was open and detection found exactly one IDE; without a
         // client there is nothing to track, so both fields stay empty and the
@@ -13902,16 +14017,6 @@ impl ToolRegistry {
             Some(std::sync::Arc::new(std::sync::Mutex::new(
                 ide::IdeDiagnosticSession::new(std::sync::Arc::clone(&mcp), "ide", cfg!(windows)),
             )))
-        } else {
-            None
-        };
-
-        // Initialize command history database
-        let command_history = if let Ok(paths) = config::SettingsPaths::resolve_with_settings(options.settings.as_deref()) {
-            let db_path = paths.claudex_home.join("command_history.db");
-            command_history::CommandHistory::open(&db_path)
-                .map(Arc::new)
-                .ok()
         } else {
             None
         };
@@ -13956,7 +14061,9 @@ impl ToolRegistry {
             plugin_reload_generation: commands::plugin_reload_generation(),
             plugin_dirs: plugin_dirs.to_vec(),
             file_history: None,
-            command_history,
+            command_history: None,
+            private_agent_files: None,
+            live_controls: None,
             approvals: Arc::new(std::sync::Mutex::new(SessionApprovals::default())),
             history: Vec::new(),
             schema: options.json_schema.clone(),
@@ -13982,7 +14089,7 @@ impl ToolRegistry {
                 total,
                 remaining: None,
             }),
-            fallback_model: options.fallback_model.clone(),
+            fallback_policy: None,
             permission_prompt_tool: options.permission_prompt_tool.clone(),
             sdk_url: options.sdk_url_enabled(),
             last_input_tokens: None,
@@ -14028,6 +14135,7 @@ impl ToolRegistry {
                 instruction_context::LazySettings::resolve(&paths, &options.add_dir, options.bare)?
             },
             summary_state: tool_use_summary::SummaryTurnState::default(),
+            model_hooks: None,
             auto_dream: auto_dream::AutoDreamRunner::default(),
             extract_memories: extract_memories::init_extract_memories(),
             session_memory,
@@ -14363,16 +14471,7 @@ impl ToolRegistry {
                 // failures are non-fatal, like the legacy trigger.
                 let _ = history.track_shell_mutation(dialect, command);
             }
-            match progress {
-                Some(progress) => self.local.execute_with_cancel_progress(
-                    call,
-                    || cancel.check().is_err(),
-                    progress,
-                ),
-                None => self
-                    .local
-                    .execute_with_cancel(call, || cancel.check().is_err()),
-            }
+            self.local.execute_with_turn_cancellation(call, cancel, progress)
         }
     }
 }
@@ -15856,14 +15955,9 @@ fn budget_gates_from_settings(merged: &serde_json::Value) -> (bool, Option<f64>)
 /// `getToolResultsDir()` (`toolResultStorage.ts:104-106`) for this process:
 /// `legacy getProjectDir(getOriginalCwd())/getSessionId()/tool-results`.
 ///
-/// The same inputs the MCP large-output installer resolves in `run()`
-/// (`legacy_config_home` + the realpath-spelled cwd + the process session id).
-/// It is resolved lazily from `ask_rich` rather than at registry open because
-/// `api::process_session_id()` is only bound to the real session after the
-/// registry exists; reading it earlier would persist under the lazily-minted
-/// id instead of the session's. `None` when either half of the path is
-/// unavailable, which makes every persist fail the way an unwritable
-/// directory does and leaves the original results in place.
+/// Resolve the persistent destination after the session id is bound. Private
+/// sessions supply their own destination instead; computing either path does
+/// not create the directory.
 fn tool_result_budget_dir() -> Option<std::path::PathBuf> {
     let home = session::legacy_config_home().ok()?;
     let cwd = legacy_resolved_cwd()?;
@@ -15927,6 +16021,8 @@ struct ResolvedPermissionMode {
     /// disabled`. Gates whether shift-tab can REACH bypass interactively —
     /// distinct from the resolved mode itself.
     bypass_available: bool,
+    /// Separate from Shift+Tab availability: a local human may explicitly opt in.
+    interactive_bypass_allowed: bool,
     /// Legacy `permissionModeNotification` (main.tsx:2888-2894). The TUI has no
     /// notification queue ported yet, so `run()` prints it to stderr; headless
     /// `-p` keeps it computed-but-unshown, matching a REPL that never renders.
@@ -15938,6 +16034,20 @@ fn resolve_permission_mode(
     merged_settings: &serde_json::Value,
     // Injectable GrowthBook half; `false` until a gates client exists.
     growthbook_disable_bypass: bool,
+) -> Result<ResolvedPermissionMode> {
+    resolve_permission_mode_for_environment(
+        options,
+        merged_settings,
+        growthbook_disable_bypass,
+        tty::bypass_remote_environment(),
+    )
+}
+
+fn resolve_permission_mode_for_environment(
+    options: &Options,
+    merged_settings: &serde_json::Value,
+    growthbook_disable_bypass: bool,
+    remote_environment: bool,
 ) -> Result<ResolvedPermissionMode> {
     let permissions_block = merged_settings.get("permissions");
     let settings_disable_bypass = permissions_block
@@ -16004,9 +16114,11 @@ fn resolve_permission_mode(
     let bypass_available = (mode == permissions::PermissionMode::BypassPermissions
         || options.allow_dangerously_skip_permissions)
         && !bypass_disabled;
+    let remote = options.remote.is_some() || options.sdk_url_enabled() || remote_environment;
     Ok(ResolvedPermissionMode {
         mode,
         bypass_available,
+        interactive_bypass_allowed: !bypass_disabled && !remote,
         notification,
     })
 }
@@ -16513,14 +16625,9 @@ fn tool_permissions(
 }
 
 fn output_metadata(state: &SessionState, parent: Option<&str>) -> OutputMetadata {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     OutputMetadata {
-        session_id: state.session.as_ref().map(|session| session.id.clone()),
-        uuid: Some(format!(
-            "claudex-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        )),
+        session_id: Some(state.runtime_id()),
+        uuid: Some(api::new_uuid()),
         parent_tool_use_id: parent.map(str::to_owned),
         ..Default::default()
     }
@@ -16690,30 +16797,63 @@ enum HookModelFailure {
     Failed(String),
 }
 
-fn hook_model_client(
-    settings: &Settings,
-    model: &str,
-    timeout: Duration,
-    query_source: &'static str,
-) -> Result<ApiClient> {
-    let mut settings = settings.clone();
-    settings.model = model.to_owned();
-    let client = match settings.provider {
-        Some(kind) => ApiClient::new_for_provider(settings.clone(), kind)?,
-        None => ApiClient::new(settings.clone())?,
-    };
-    Ok(client
-        .with_timeout(timeout)?
-        .with_query_source(query_source))
+struct HookModelEndpoint {
+    settings: Settings,
+    kind: api::ProviderKind,
+    native_policy: bool,
+    signer: Option<Arc<dyn api::RequestSigner>>,
+    config: Arc<serde_json::Value>,
 }
 
-/// One non-streaming, tool-less hook-model turn. The worker owns the client,
+impl HookModelEndpoint {
+    fn new(parent: &ApiClient, config: &serde_json::Value) -> Arc<Self> {
+        Self::capture(parent, Arc::new(config.clone()))
+    }
+
+    fn capture(parent: &ApiClient, config: Arc<serde_json::Value>) -> Arc<Self> {
+        use api::ProviderKind::{Anthropic, Bedrock, Vertex};
+        let kind = parent.provider();
+        let mut settings = parent.settings_snapshot();
+        settings.provider = Some(kind);
+        Arc::new(Self {
+            settings, kind, config, signer: parent.request_signer(),
+            native_policy: matches!(kind, Bedrock | Vertex) || (kind == Anthropic && parent.is_first_party_endpoint()),
+        })
+    }
+
+    fn client(&self, explicit: Option<&str>, timeout: Duration, source: &'static str) -> Result<ApiClient> {
+        let mut settings = self.settings.clone();
+        let model = match explicit {
+            Some(id) => id.to_owned(),
+            None => model_tiers::AgentModelRoutes::from_settings(&self.config, &settings)
+                .resolve_tier(model_tiers::ModelTier::Fast, &settings.model)?,
+        };
+        if model.is_empty() || model.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bail!("invalid hook deployment ID");
+        }
+        let allowed = if self.native_policy {
+            model_runtime::user_model_allowed(&model, &self.config, self.kind, &settings.config_dir)
+        } else {
+            model_runtime::compat_deployment_allowed(&model, &self.config)
+        };
+        if !allowed { bail!("hook model '{model}' is not allowed by the session's model policy"); }
+        if api::adapter_for(self.kind).auth_scheme() == api::AuthScheme::Signed && self.signer.is_none() {
+            bail!("hook endpoint has no request signer");
+        }
+        settings.model = model;
+        let mut client = ApiClient::new_for_provider(settings, self.kind)?;
+        if let Some(signer) = &self.signer { client.set_request_signer(signer.clone()); }
+        Ok(client.with_timeout(timeout)?.with_query_source(source))
+    }
+}
+
+/// One tool-less hook-model turn. The worker owns the client,
 /// so `recv_timeout` enforces `execPromptHook.ts`'s combined signal without
 /// waiting on a wedged provider; a timed-out worker is detached and bounded by
 /// its own client timeout.
 fn send_hook_turn(
-    settings: Settings,
-    model: String,
+    endpoint: Arc<HookModelEndpoint>,
+    model: Option<String>,
     history: Vec<RichMessage>,
     timeout: Duration,
     query_source: &'static str,
@@ -16721,7 +16861,7 @@ fn send_hook_turn(
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let result = (|| -> Result<String> {
-            let client = hook_model_client(&settings, &model, timeout, query_source)?;
+            let client = endpoint.client(model.as_deref(), timeout, query_source)?;
             let options = RichOptions {
                 tools: Vec::new(),
                 tool_choice: None,
@@ -16766,26 +16906,48 @@ fn hook_system_message(system_prompt: String) -> RichMessage {
     }
 }
 
-/// Production transport for `type: "prompt"` hooks (`execPromptHook.ts`).
-struct ApiPromptHookRunner {
-    settings: Settings,
+struct ApiModelHookRunner(std::sync::Mutex<Arc<HookModelEndpoint>>);
+
+impl ToolRegistry {
+    fn sync_model_hooks(&self, client: &ApiClient) {
+        if let Some(runner) = &self.model_hooks {
+            runner.sync_parent(client);
+        }
+    }
 }
 
-impl hooks::PromptHookModelRunner for ApiPromptHookRunner {
+impl ApiModelHookRunner {
+    fn install(hooks: &mut hooks::ProcessHooks, endpoint: Arc<HookModelEndpoint>) -> Arc<Self> {
+        let runner = Arc::new(Self(std::sync::Mutex::new(endpoint)));
+        hooks.set_prompt_hook_runner(runner.clone());
+        hooks.set_agent_hook_runner(runner.clone());
+        runner
+    }
+
+    fn snapshot(&self) -> Arc<HookModelEndpoint> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn replace(&self, endpoint: Arc<HookModelEndpoint>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = endpoint;
+    }
+
+    fn sync_parent(&self, client: &ApiClient) {
+        self.replace(HookModelEndpoint::capture(client, self.snapshot().config.clone()));
+    }
+}
+
+impl hooks::PromptHookModelRunner for ApiModelHookRunner {
     fn run_prompt_hook(
         &self,
         request: &hooks::PromptHookRequest,
     ) -> std::result::Result<String, hooks::PromptHookModelError> {
-        let model = request
-            .model
-            .clone()
-            .unwrap_or_else(tool_use_summary::small_fast_model);
         let mut history = vec![hook_system_message(request.system_prompt.clone())];
         history.extend(request.conversation.iter().filter_map(hook_history_message));
         history.push(RichMessage::user(request.prompt.clone()));
         send_hook_turn(
-            self.settings.clone(),
-            model,
+            self.snapshot(),
+            request.model.clone(),
             history,
             request.timeout,
             "hook_prompt",
@@ -16802,25 +16964,17 @@ impl hooks::PromptHookModelRunner for ApiPromptHookRunner {
 /// mapping live in `hooks::execute_agent_hook`; a reply that does not match the
 /// hook schema asks for another turn, matching the legacy loop's
 /// "no structured output yet" path.
-struct ApiAgentHookRunner {
-    settings: Settings,
-}
-
-impl hooks::AgentHookModelRunner for ApiAgentHookRunner {
+impl hooks::AgentHookModelRunner for ApiModelHookRunner {
     fn run_agent_hook_turn(
         &self,
         request: &hooks::AgentHookRequest,
     ) -> std::result::Result<hooks::AgentHookTurn, hooks::AgentHookModelError> {
-        let model = request
-            .model
-            .clone()
-            .unwrap_or_else(tool_use_summary::small_fast_model);
         let mut history = vec![hook_system_message(request.system_prompt.clone())];
         history.push(RichMessage::user(request.prompt.clone()));
         history.extend(request.conversation.iter().filter_map(hook_history_message));
         let text = send_hook_turn(
-            self.settings.clone(),
-            model,
+            self.snapshot(),
+            request.model.clone(),
             history,
             request.timeout,
             "hook_agent",
@@ -16950,7 +17104,8 @@ fn run_tool_hook(
             thread::sleep(Duration::from_millis(20));
         }
     });
-    let hook_payload = hooks::payload(event, &call.name, &call.id, value);
+    let mut hook_payload = hooks::payload(event, &call.name, &call.id, value);
+    hook_payload["session_id"] = serde_json::Value::String(state.runtime_id());
     let progress_enabled = registry.stream
         && (registry.emit_hooks
             || matches!(
@@ -17042,7 +17197,7 @@ fn run_session_start_hook(
         serde_json::json!({
             "event": "SessionStart",
             "source": "startup",
-            "session_id": session_state.session.as_ref().map(|session| session.id.clone()),
+            "session_id": session_state.runtime_id(),
         }),
         cancel,
     )? {
@@ -17217,12 +17372,7 @@ fn structured_output_retry_exhausted(attempts: usize) -> String {
 /// here is that text, i.e. "this turn is the api-error answer"; `None` is an
 /// ordinary completed turn. A cancelled run stays a failure (`:1104-1117`).
 fn api_error_answer(turn: &api::ProviderTurn) -> Option<String> {
-    match &turn.status {
-        api::TurnStatus::Failed(reason) | api::TurnStatus::Incomplete(reason) => {
-            Some(api::legacy_api_error_text(reason))
-        }
-        api::TurnStatus::Completed | api::TurnStatus::Cancelled => None,
-    }
+    turn.status.failure_reason().map(api::legacy_api_error_text)
 }
 
 #[cfg(test)]
@@ -17376,29 +17526,31 @@ mod print_envelope_tests {
         );
     }
 
-    /// `--json-schema` never re-prompts a prose answer: legacy validates only
-    /// the synthetic tool's own call (`QueryEngine.ts:1004-1048`), so the
-    /// "return valid JSON" follow-up turn this port used to push must not come
-    /// back.
     #[test]
-    fn a_prose_answer_is_not_re_prompted_under_json_schema() {
-        let source = include_str!("main.rs").replace("\r\n", "\n");
-        // The needles are assembled rather than written out, because this test
-        // module is itself part of `main.rs`: a verbatim needle would match its
-        // own assertion text.
-        let re_prompt = format!(
-            "Structured output validation failed: {{error}}. Return{} JSON",
-            " valid"
-        );
-        assert!(
-            !source.contains(&re_prompt),
-            "a prose answer must not be re-prompted for JSON"
-        );
-        let carve_out = format!("Legacy never validates a {} answer", "prose");
-        assert!(
-            source.contains(&carve_out),
-            "the prose-answer carve-out must stay documented where the re-prompt was"
-        );
+    fn invalid_plain_answers_end_in_a_single_execution_error_not_tool_retry_exhaustion() {
+        let options = Options::try_parse_from([
+            "claudex", "-p", "--output-format", "json", "--json-schema", r#"{"type":"object"}"#,
+        ])
+        .unwrap();
+        let writer = OutputWriter::new(&options);
+        for (answer, diagnostic) in [
+            ("not JSON", "structured output is not valid JSON (schema mismatch)"),
+            ("42", "Output does not match required schema: root: must be object"),
+        ] {
+            let mut bytes = Vec::new();
+            let turn = completed(answer, Some("end_turn"));
+            let mut tx = OutputTransaction::new(&writer, &mut bytes);
+            let error = tx.finish_success(&turn).unwrap_err();
+            assert_eq!(output::classify_failure(&error), FailureKind::Execution);
+            let root = tx.finish_failure(error);
+            assert!(tx.finish_success(&completed("{}", Some("end_turn"))).is_err());
+            let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(envelope["subtype"], "error_during_execution");
+            assert_eq!(envelope["is_error"], true);
+            assert!(envelope.get("structured_output").is_none());
+            assert_eq!(root.to_string(), diagnostic);
+            assert!(envelope["errors"][0].as_str().unwrap().contains(diagnostic));
+        }
     }
 }
 
@@ -19054,7 +19206,7 @@ fn try_auto_compact_in_turn(
                 serde_json::json!({
                     "event": "PostCompact",
                     "trigger": "auto",
-                    "session_id": state.session.as_ref().map(|session| session.id.clone()),
+                    "session_id": state.runtime_id(),
                     "messages_summarized": prefix_count - system_count,
                 }),
                 cancel,
@@ -19152,15 +19304,49 @@ fn output_style_setting(merged: &serde_json::Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The session's resolved `(thinkingConfig.type, budgetTokens)` from
-/// `main.tsx:2462-2494`.
-///
-/// Explicit `--thinking` wins. Otherwise legacy reads a truthy
-/// `MAX_THINKING_TOKENS` with `parseInt`; only when that env is absent does it
-/// fall back to `--max-thinking-tokens`, already parsed as a JS Number. `> 0`
-/// selects the budget form, exactly `0` disables, and negative/NaN leaves the
-/// config default. The caller layers the env-NaN special case: the env makes
-/// `shouldEnableThinkingByDefault()` return false before its settings arm.
+fn session_thinking(options: &Options) -> Result<(Option<String>, Option<u64>)> {
+    let paths = config::SettingsPaths::resolve_with_settings(options.settings.as_deref())?;
+    let settings = config::load_settings_with_errors(
+        &paths,
+        &config::enabled_setting_sources(),
+        &config::local_policy_sources(&paths),
+        plugins::plugin_settings_base().as_ref(),
+    );
+    Ok(session_thinking_with_settings(options, &settings.settings))
+}
+
+fn session_thinking_with_settings(
+    options: &Options,
+    settings: &serde_json::Value,
+) -> (Option<String>, Option<u64>) {
+    let (mode, budget) = thinking_from_sources(
+        options.thinking.as_deref(),
+        std::env::var("MAX_THINKING_TOKENS").ok().as_deref(),
+        options.max_thinking_tokens,
+        settings.get("alwaysThinkingEnabled").and_then(serde_json::Value::as_bool),
+    );
+    (Some(mode), budget)
+}
+
+fn thinking_from_sources(
+    explicit: Option<&str>,
+    env_budget: Option<&str>,
+    cli_budget: Option<f64>,
+    enabled: Option<bool>,
+) -> (String, Option<u64>) {
+    let tokens = match env_budget.filter(|raw| !raw.is_empty()) {
+        Some(raw) => {
+            let parsed = crate::compact::js_parse_int_radix10(raw);
+            if explicit.is_none() && parsed.is_none_or(|value| value <= 0) {
+                return ("disabled".into(), None);
+            }
+            parsed.map(|value| value as f64)
+        }
+        None => cli_budget,
+    };
+    resolve_session_thinking(explicit, tokens, enabled).unwrap_or_else(|| ("adaptive".into(), None))
+}
+
 fn resolve_session_thinking(
     explicit: Option<&str>,
     max_thinking_tokens: Option<f64>,
@@ -19202,15 +19388,7 @@ fn resolve_session_thinking_mode(
     max_thinking_tokens: Option<&str>,
     always_thinking_enabled: Option<bool>,
 ) -> Option<String> {
-    resolve_session_thinking(
-        explicit,
-        max_thinking_tokens
-            .filter(|value| !value.is_empty())
-            .and_then(crate::compact::js_parse_int_radix10)
-            .map(|value| value as f64),
-        always_thinking_enabled,
-    )
-    .map(|(mode, _)| mode)
+    Some(thinking_from_sources(explicit, max_thinking_tokens, None, always_thinking_enabled).0)
 }
 
 /// `getLocalISODate()` (`src/constants/common.ts:4-15`) — the LIVE clock, as
@@ -19479,6 +19657,7 @@ struct ToolWorkerAttachment {
     fork: Option<LocalTools>,
     meta_notes: Vec<Vec<api::ContentBlock>>,
     worktree_change: Option<tools::WorktreeStateChange>,
+    created_file: Option<tty::CreatedFilePreview>,
 }
 
 /// Report exactly one completion for a worker, even if its body panics.
@@ -19537,6 +19716,7 @@ fn tool_requires_interaction(tool_name: &str) -> bool {
 /// dispatcher. Shared by the post-turn driver and the mid-stream pump so the
 /// two paths cannot drift.
 fn run_executor_start<W: io::Write>(
+    client: &ApiClient,
     start: streaming_tool_executor::ToolStart,
     registry: &mut ToolRegistry,
     state: &SessionState,
@@ -19547,6 +19727,24 @@ fn run_executor_start<W: io::Write>(
     executor: &mut streaming_tool_executor::StreamingToolExecutor<ToolWorkerAttachment>,
 ) -> Result<()> {
     let call = &start.call;
+    let name = tools::canonical_tool_name(&call.name);
+    if name == tools::TEAM_CREATE_TOOL_NAME {
+        registry.local.set_team_lead_model(client.model());
+    } else if matches!(name, "Agent" | "SendMessage") {
+        let mut child_options = RichOptions {
+            reasoning_effort: registry.effort.clone(),
+            thinking_mode: registry.thinking_mode.clone(),
+            thinking_budget_tokens: registry.thinking_budget_tokens,
+            ..RichOptions::default()
+        };
+        if let Some(live) = &registry.live_controls {
+            live.effort.apply_to_new_child(&mut child_options);
+        }
+        registry.local.set_subagent_parent_turn(client.model(), &child_options);
+    }
+    if let Some(control) = &registry.live_controls {
+        registry.local.plan_state_mut().set_mode(control.mode());
+    }
     let mut actual = call.clone();
     // Ctrl+O transcript row for this call, drawn when it starts --
     // legacy draws the bullet immediately, and the row turns red later
@@ -19605,6 +19803,7 @@ fn run_executor_start<W: io::Write>(
     // the black-box pin for that distinction.
     let can_prompt = tty::interactive_terminal_available();
     let approvals = registry.approvals.clone();
+    let live_for_approval = registry.live_controls.clone();
     let roots: Vec<std::path::PathBuf> = registry.local.workspace().roots().to_vec();
     // `--permission-prompt-tool` (`print.ts:4294-4324`): the name is
     // resolved once per turn on the first would-ask call and cached
@@ -19623,13 +19822,13 @@ fn run_executor_start<W: io::Write>(
     let pending_denial = std::cell::RefCell::new(None);
     let pending_denial_ref = &pending_denial;
     let scoped = move |call: &tools::ToolCall,
-                           registry: &mut ToolRegistry,
-                           progress: &mut dyn FnMut()| {
+                       registry: &mut ToolRegistry,
+                       progress: &mut dyn FnMut()| {
         let snapshot = approvals
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let policy = fold_session_grants(&registry.turn_permissions(permissions), &snapshot);
+        let policy = registry.live_call_policy(permissions, &snapshot);
         // `--sdk-url` forces the `'stdio'` strategy
         // (`src/cli/print.ts:802-805`): a would-ask call is answered by the
         // SDK host over the same socket that carries the turn frames. The
@@ -19779,6 +19978,11 @@ fn run_executor_start<W: io::Write>(
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             record_approval_persist(&mut slot, persist);
+                            if let Some(mode) = slot.mode
+                                && let Some(control) = &live_for_approval
+                            {
+                                control.set_host_mode(mode);
+                            }
                         }
                         answer.outcome()
                     }
@@ -19845,7 +20049,7 @@ fn run_executor_start<W: io::Write>(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone();
-    let policy = fold_session_grants(&registry.turn_permissions(permissions), &snapshot);
+    let policy = registry.live_call_policy(permissions, &snapshot);
     // The PreToolUse composition (`toolHooks.ts:332-433`): the hook's
     // permission answer plus the settings deny/ask rules over the input it
     // rewrote. Until this wiring `run_tool_hook` computed the answer and this
@@ -19892,6 +20096,7 @@ fn run_executor_start<W: io::Write>(
                     progress: Vec::new(),
                     attachment: Some(ToolWorkerAttachment {
                         fork: Some(fork),
+                        created_file: None,
                         meta_notes,
                         worktree_change,
                     }),
@@ -19953,12 +20158,22 @@ fn run_executor_start<W: io::Write>(
         let meta_notes = registry.local.take_meta_notes();
         let worktree_change = registry.local.take_worktree_change();
         let progress = registry.take_mcp_progress();
+        let created_file = if actual.name == "Write" && !result.is_error && tty::stream_band_live() {
+            result.content.strip_prefix("File created successfully at: ").and_then(|name| {
+                let workspace = registry.local.workspace();
+                let path = workspace.root().join(name);
+                let content = workspace.snapshot(&path)?;
+                let display = path.strip_prefix(workspace.root()).unwrap_or(&path).to_string_lossy();
+                Some(tty::CreatedFilePreview::new(&display, content))
+            })
+        } else { None };
         executor.complete(streaming_tool_executor::Completion {
             id: start.id.clone(),
             result,
             progress,
             attachment: Some(ToolWorkerAttachment {
                 fork: None,
+                created_file,
                 meta_notes,
                 worktree_change,
             }),
@@ -20112,6 +20327,7 @@ fn maybe_run_session_memory(
             // seam on `SubagentRequest` (documented in the lane notes).
             tools: vec![session_memory::FILE_EDIT_TOOL_NAME.to_owned()],
             model: None,
+            model_tier: None,
             effort: None,
             permission_mode: Some("acceptEdits".to_owned()),
             max_turns: Some(8),
@@ -20626,7 +20842,7 @@ fn ask_rich(
     let mut has_attempted_model_fallback = false;
     let mut stdout = writer.output_handle();
     let mut initial_stats = output::RunStats::default();
-    initial_stats.session_id = state.session.as_ref().map(|session| session.id.clone());
+    initial_stats.session_id = Some(state.runtime_id());
     // Legacy `fast_mode_state: getFastModeState(mainLoopModel,
     // initialAppState.fastMode)` (`QueryEngine.ts:1147-1150`), read off the
     // client that will actually send this run's requests: every leg — the
@@ -20692,7 +20908,7 @@ fn ask_rich(
                             &summary,
                             &ids,
                             &api::new_uuid(),
-                            state.session.as_ref().map(|session| session.id.as_str()),
+                            &state.runtime_id(),
                         );
                         let _ = tx.emit_raw_value(&envelope);
                     }
@@ -20773,6 +20989,12 @@ fn ask_rich(
             // request (`notifications/tools/list_changed`, auth reconnect);
             // legacy advertises the live set on every request.
             registry.refresh_mcp_definitions();
+            let round_policy = registry.live_controls.as_ref().map(|control| {
+                let mut policy = permissions.clone();
+                policy.apply_mode(control.mode());
+                policy
+            });
+            let permissions = round_policy.as_ref().unwrap_or(permissions);
             options.tools = tool_discovery::request_tools(
                 &registry.definitions,
                 &registry.deferred_tools,
@@ -20813,6 +21035,9 @@ fn ask_rich(
             // await the write, so a failure must not fail the turn.
             if !budget_report.newly_replaced.is_empty() {
                 state.record_content_replacements(&budget_report.newly_replaced);
+            }
+            if client.provider().is_anthropic_messages() && let Some(session) = &state.session {
+                request_history = session.resume_wire_history(request_history, prior_history_len);
             }
             request_history = registry.request_history(&request_history);
             if registry.search_enabled {
@@ -20855,6 +21080,9 @@ fn ask_rich(
             // Ids queued from streamed `ToolUse` events. The authoritative turn
             // is reconciled against this set once the request returns.
             let mut streamed_calls = std::collections::HashSet::new();
+            if let Some(live) = &registry.live_controls {
+                live.effort.begin_request(busy_effort_mirror(client, registry), &mut options);
+            }
             let turn = if registry.stream {
                 let response = client.stream_rich(&request_history, &options, cancel, |event| {
                     // Legacy's streaming fallback (`query.ts:712-736`): tombstone
@@ -20913,6 +21141,7 @@ fn ask_rich(
                                     break;
                                 };
                                 if let Err(error) = run_executor_start(
+                                    client,
                                     start,
                                     registry,
                                     state,
@@ -20950,6 +21179,8 @@ fn ask_rich(
                         // arm was the only missing link, and without it lane R's
                         // `TurnEvent::ReasoningText` had no constructor.
                         tty::report_turn_event(tty::TurnEvent::ReasoningText(delta.clone()));
+                    } else if let api::RichEvent::Usage(ref value) = event {
+                        tty::report_turn_event(tty::TurnEvent::Usage(value.clone()));
                     }
                     if event_error.is_none() {
                         if let Err(error) = tx.emit_event(&event, metadata.clone()) {
@@ -20965,6 +21196,20 @@ fn ask_rich(
                     (Ok(_), Some(output)) => Err(output),
                     (Ok(turn), None) => Ok(turn),
                 }
+            } else if tty::stream_band_live() {
+                tty::report_turn_event(tty::TurnEvent::ProviderRequestStarted);
+                client.send_rich_observing(&request_history, &options, cancel, |event| {
+                    match event {
+                        api::RichEvent::Text(delta) => {
+                            tty::report_turn_event(tty::TurnEvent::AssistantText(delta));
+                        }
+                        api::RichEvent::Reasoning(delta) => {
+                            tty::report_turn_event(tty::TurnEvent::ReasoningText(delta));
+                        }
+                        api::RichEvent::Usage(value) => tty::report_turn_event(tty::TurnEvent::Usage(value)),
+                        _ => {}
+                    }
+                })
             } else {
                 client.send_rich(&request_history, &options, cancel)
             };
@@ -21031,7 +21276,10 @@ fn ask_rich(
                     {
                         if !has_attempted_model_fallback {
                             has_attempted_model_fallback = true;
+                            registry.fallback_policy.as_ref().context("No fallback model is configured for this session")?
+                                .check_switch(client, &switch.fallback_model)?;
                             client.set_model(switch.fallback_model.clone())?;
+                            registry.sync_model_hooks(client);
                             let notice = api::render_model_fallback_notice(&switch);
                             tty::report_turn_event(tty::TurnEvent::SystemNotice(notice.clone()));
                             tty::record_transcript(tty::TranscriptEntry::system(notice.clone()));
@@ -21048,6 +21296,7 @@ fn ask_rich(
                 }
             };
             let mut turn = turn;
+            registry.sync_model_hooks(client);
             // A 529/model fallback can swap the client mid-turn; legacy's
             // assistant message reports the model the API actually answered
             // with, so take the resolved name at emit time.
@@ -21073,7 +21322,7 @@ fn ask_rich(
             // (`src/query.ts:820-822`, `:1185-1256`). The cut response's blocks
             // are kept as ordinary assistant content, so:
             //
-            // * with tool calls, the tools run and the loop continues
+            // * with a complete batch of tool calls, the tools run and the loop continues
             //   (`needsFollowUp`, `:832-834`) — the withheld error never
             //   surfaces;
             // * without, the partial answer plus a meta resume message are
@@ -21084,18 +21333,17 @@ fn ask_rich(
             // The `tengu_otk_slot_v1` escalation retry at 64k (`:1188-1221`) only
             // runs when the 8k cap is on, which is GrowthBook-default off (see
             // `compact::model_max_output_tokens`), so it is not modelled.
-            let output_limit_stop = matches!(
-                &turn.status,
-                TurnStatus::Incomplete(reason) if is_output_limit_stop(reason)
-            );
-            if output_limit_stop {
+            if let Some(resume) = turn.status.output_limit_recovery() {
+                if turn.tool_calls.is_empty() && output_limit_recoveries >= MAX_OUTPUT_TOKENS_RECOVERY_LIMIT {
+                    bail!(turn.status.exhausted_recovery_message(client.settings_snapshot().effective_max_tokens()));
+                }
+                if turn.status == TurnStatus::TruncatedToolBatch && tty::stream_band_live() {
+                    let notice = format!("{} Retrying ({}/{}).", api::TRUNCATED_TOOL_BATCH, output_limit_recoveries + 1, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT);
+                    tty::report_turn_event(tty::TurnEvent::SystemNotice(notice.clone()));
+                    tty::record_transcript(tty::TranscriptEntry::system(notice));
+                }
                 turn.status = TurnStatus::Completed;
                 if turn.tool_calls.is_empty() {
-                    if output_limit_recoveries >= MAX_OUTPUT_TOKENS_RECOVERY_LIMIT {
-                        bail!(output_limit_error(
-                            client.settings_snapshot().effective_max_tokens()
-                        ));
-                    }
                     output_limit_recoveries += 1;
                     // An empty cut (nothing rendered before the limit) has no
                     // assistant content to replay, and an empty assistant turn
@@ -21106,9 +21354,7 @@ fn ask_rich(
                         }
                         conversation.push(turn.assistant_message());
                     }
-                    conversation.push(RichMessage::user(
-                        OUTPUT_TOKEN_LIMIT_RECOVERY_MESSAGE.to_owned(),
-                    ));
+                    conversation.push(RichMessage::user(resume));
                     registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
                     registry.last_usage = turn.usage.clone();
                     // A recovery transition carries `turnCount` over unchanged
@@ -21142,8 +21388,16 @@ fn ask_rich(
                 turn.status = TurnStatus::Completed;
                 turn.content = vec![api::ContentBlock::Text(text)];
                 turn.tool_calls.clear();
+                tty::report_turn_event(tty::TurnEvent::TurnFinished);
                 tx.finish_success(&turn)?;
                 return Ok(());
+            }
+            if tty::stream_band_live() {
+                for block in &turn.content {
+                    if let api::ContentBlock::Reasoning(text) | api::ContentBlock::Thinking { thinking: text, .. } = block {
+                        tty::record_transcript(tty::TranscriptEntry::thinking(text.clone()));
+                    }
+                }
             }
             registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
             registry.last_usage = turn.usage.clone();
@@ -21155,22 +21409,10 @@ fn ask_rich(
             // `maybe_run_session_memory` owns the gate and never fails a turn.
             maybe_run_session_memory(registry, state, &conversation, &turn);
             if turn.tool_calls.is_empty() {
+                // A final answer has no tool_result to retry. Check the same contract
+                // as finish_success before publishing the turn or committing the session.
+                writer.validate_completed_turn(&turn)?;
                 let answer = turn.text();
-                // `isResultSuccessful`'s completed-end_turn carve-out
-                // (`queryHelpers.ts:83-94`): an API turn that chose to emit no
-                // content is a legitimate success, not a missing answer.
-                if !query_helpers::is_result_successful(&turn) {
-                    bail!("completed provider turn has no final text");
-                }
-                // Legacy never validates a prose answer against `--json-schema`.
-                // `structured_output` comes only from the synthetic tool's own
-                // attachment (`QueryEngine.ts:1004-1048`, `:1149`), so a turn
-                // that ends without a `StructuredOutput` call is a plain
-                // `result: <text>` success with no `structured_output` key.
-                // Re-prompting the model here for a JSON answer was this port's
-                // invention: it re-asked up to `MAX_STRUCTURED_OUTPUT_RETRIES`
-                // times for output legacy never asked for, and the retry budget
-                // belongs to the synthetic tool alone.
                 if registry.stream {
                     tx.emit_turn(&turn, metadata.clone())?;
                 }
@@ -21386,6 +21628,7 @@ fn ask_rich(
                 match executor.next_action() {
                     streaming_tool_executor::ExecutorAction::Start(start) => {
                         run_executor_start(
+                            client,
                             start,
                             registry,
                             state,
@@ -21411,7 +21654,9 @@ fn ask_rich(
                         // is actually yielded: legacy's executor can yield a
                         // later safe result before an earlier one, and a
                         // discarded batch must not touch the parent at all.
+                        let mut created_file = None;
                         if let Some(attachment) = attachment {
+                            created_file = attachment.created_file;
                             if let Some(fork) = attachment.fork.as_ref() {
                                 registry.local.merge_from(fork);
                             }
@@ -21429,10 +21674,10 @@ fn ask_rich(
                             .with_context(|| {
                                 format!("yielded result for unknown tool_use {}", result.id)
                             })?;
-                        tty::record_transcript(
-                            tty::TranscriptEntry::tool_result_for(&result.content, result.is_error)
-                                .with_id(&result.id),
-                        );
+                        let mut entry = tty::TranscriptEntry::tool_result_for(&result.content, result.is_error)
+                            .with_id(&result.id);
+                        entry.created_file = created_file;
+                        tty::record_transcript(entry);
                         let event = if result.is_error {
                             HookEvent::PostToolUseFailure
                         } else {
@@ -21573,7 +21818,7 @@ fn ask_rich(
                 results.extend(attachments::queued_command_blocks(&drained));
             }
             // `src/query.ts:1407-1481` — after a dispatched tool batch, fire this
-            // round's Haiku label generation. Fire-and-forget on its worker
+            // round's optional label generation. Fire-and-forget on its worker
             // thread: legacy assigns the promise and keeps going without
             // awaiting it before the next API call (`:1468`); the result is
             // drained at the top of the next round. Main-thread only: legacy
@@ -21589,11 +21834,16 @@ fn ask_rich(
                 aborted: cancel.is_cancelled(),
                 agent_id: None,
             };
-            // Legacy pairs each tool_use with the tool_result answering its id
-            // (`:1438-1466`). ToolSearch reference blocks are not part of the
-            // pairing set, so results are collected from real tool_results only
-            // and a missing result serializes as legacy's `null`.
-            let result_blocks: Vec<serde_json::Value> = if gate.should_generate() {
+            let summary_target = if gate.should_generate() {
+                tool_use_summary::SummaryTarget::resolve(
+                    &registry.summary_state.model_settings,
+                    client,
+                )
+            } else {
+                None
+            };
+            // ToolSearch reference blocks are not results; pair only real tool_results by ID.
+            let result_blocks: Vec<serde_json::Value> = if summary_target.is_some() {
                 results
                     .iter()
                     .filter_map(|block| match block {
@@ -21625,7 +21875,7 @@ fn ask_rich(
             for blocks in meta_notes {
                 conversation.push(RichMessage::meta_blocks(blocks));
             }
-            if gate.should_generate() {
+            if let Some(target) = summary_target {
                 let blocks: Vec<(&str, &str, &serde_json::Value)> = turn
                     .tool_calls
                     .iter()
@@ -21667,7 +21917,7 @@ fn ask_rich(
                         turn.tool_calls.iter().map(|call| call.id.clone()).collect();
                     registry.summary_state.set(
                         tool_use_summary::spawn_generation(
-                            client.settings_snapshot(),
+                            target,
                             request,
                             tool_use_summary::GENERATION_TIMEOUT,
                         ),
@@ -21684,6 +21934,11 @@ fn ask_rich(
     // `handle_action`; without this the tool path would leak them into later
     // turns of a streamed or interactive session.
     registry.skill_grants = None;
+    if outcome.is_err() && !registry.stream {
+        // Remove any transient text before the error writer takes stdout.
+        // Outside an armed TUI this is a no-op.
+        tty::report_turn_event(tty::TurnEvent::TurnFinished);
+    }
     match outcome {
         Ok(()) => Ok(()),
         Err(error)
@@ -21692,13 +21947,9 @@ fn ask_rich(
         {
             Err(error)
         }
-        Err(error) if tty::busy_turn::busy_turn_active() => {
-            if let Some(text) = api::legacy_api_error_text_from_error(&error) {
-                tty::report_system_result(&text);
-                return Ok(());
-            }
-            Err(tx.finish_failure(render_provider_failure(error)))
-        }
+        // The interactive submitter owns presentation. Propagate the typed error
+        // so the caller rolls back the failed turn before returning to the prompt.
+        Err(error) if tty::stream_band_live() => Err(error),
         Err(error) => Err(tx.finish_failure(render_provider_failure(error))),
     }
 }
@@ -21817,12 +22068,20 @@ fn resume_from_legacy(
 }
 
 impl SessionState {
+    fn runtime_id(&self) -> String {
+        self.session
+            .as_ref()
+            .map(|session| session.id.clone())
+            .unwrap_or_else(api::process_session_id)
+    }
+
     fn open(
         options: &Options,
         settings: &Settings,
         fresh_worktree: Option<session::PersistedWorktreeSession>,
+        persist_session: bool,
     ) -> Result<Self> {
-        if options.no_session_persistence {
+        if !persist_session {
             return Ok(Self {
                 locator: None,
                 session: None,
@@ -22482,6 +22741,8 @@ mod command_queue_turn_tests {
             plugin_dirs: Vec::new(),
             file_history: None,
             command_history: None,
+            private_agent_files: None,
+            live_controls: None,
             approvals: Arc::new(std::sync::Mutex::new(SessionApprovals::default())),
             history: Vec::new(),
             schema: None,
@@ -22491,7 +22752,7 @@ mod command_queue_turn_tests {
             max_turns: None,
             max_budget_usd: None,
             task_budget: None,
-            fallback_model: None,
+            fallback_policy: None,
             permission_prompt_tool: None,
             sdk_url: false,
             last_input_tokens: None,
@@ -22522,6 +22783,7 @@ mod command_queue_turn_tests {
             instructions_tracker: agents::InstructionsLoadTracker::default(),
             lazy_settings: None,
             summary_state: tool_use_summary::SummaryTurnState::default(),
+            model_hooks: None,
             auto_dream: auto_dream::AutoDreamRunner::default(),
             extract_memories: extract_memories::init_extract_memories(),
             // The turn-loop fixture must never reach a provider fork, and
@@ -22608,10 +22870,12 @@ mod command_queue_turn_tests {
                 if text.contains("<command-name>/stats</command-name>")
         ));
 
-        let path =
-            crate::session_jsonl::legacy_transcript_path(&legacy_home, &cwd, &session_id);
+        let path = crate::session_jsonl::legacy_transcript_path(&legacy_home, &cwd, &session_id);
         let body = std::fs::read_to_string(&path).unwrap();
-        assert!(body.contains("<command-name>/stats</command-name>"), "{body}");
+        assert!(
+            body.contains("<command-name>/stats</command-name>"),
+            "{body}"
+        );
         assert!(
             body.contains("<local-command-stdout>Stats: 12 sessions</local-command-stdout>"),
             "{body}"
@@ -22937,6 +23201,71 @@ mod command_queue_turn_tests {
         );
         assert_eq!(messages.len(), 2, "one user turn, one assistant answer");
         assert_eq!(messages[1].content, "done");
+    }
+
+    #[test]
+    fn busy_effort_reaches_tool_round_and_followup_and_persists_in_order() {
+        let _serial = crate::test_support::process_env_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("config");
+        let _restore = crate::test_support::EnvGuard::remove(&[
+            "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CODE_DISABLE_THINKING", "CLAUDE_CODE_EXTRA_BODY",
+            "CLAUDEX_CHAT_EFFORT_MODE", "USER_TYPE", "CLAUDEX_CONFIG_DIR", "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_USE_COWORK_PLUGINS", "HOME", "USERPROFILE",
+        ]);
+        unsafe {
+            std::env::set_var("HOME", dir.path());
+            std::env::set_var("USERPROFILE", dir.path());
+            std::env::set_var("CLAUDEX_CONFIG_DIR", &home);
+            std::env::set_var("CLAUDE_CONFIG_DIR", dir.path().join("legacy"));
+        }
+        std::fs::write(dir.path().join("note.txt"), "file body").unwrap();
+        let live = tty::LiveControls::new(permissions::PermissionMode::Default, false, true);
+        let keyboard = live.effort.clone();
+        let queue = TurnQueue::new();
+        let producer = queue.clone();
+        let (url, requests, handle) = provider(vec![
+            call("Read", "read-1", json!({"file_path": "note.txt"})),
+            response("first answer"), response("followup answer"),
+        ], move |index| match index {
+            0 => { keyboard.command("low"); }
+            1 => { producer.enqueue_user_prompt("followup"); }
+            2 => { keyboard.command("max"); } // No subsequent request before the fold.
+            _ => unreachable!(),
+        });
+        let mut settings = settings(&url, dir.path());
+        settings.model = "custom/budget-probe".into();
+        let mut options = parse_options(&["claudex", "--bare", "--effort", "medium"]);
+        let mut models = model_runtime::ModelRuntime::new(&options, &settings).unwrap();
+        let client = ApiClient::new(settings).unwrap();
+        let writer = OutputWriter::new(&options);
+        let mut registry = test_registry(dir.path());
+        registry.thinking_mode = Some("enabled".into());
+        registry.thinking_budget_tokens = Some(32);
+        registry.effort = models.request_effort();
+        registry.live_controls = Some(live);
+        refresh_busy_effort(&client, &registry);
+        let mut messages = Vec::new();
+        let mut session = SessionState { locator: None, session: None };
+        ask_with_cancel(&client, &mut messages, &mut session, &writer, &mut registry,
+            &Permissions::default(), "start", None, &queue).unwrap();
+        handle.join().unwrap();
+        let sent = requests.lock().unwrap();
+        assert_eq!(sent.len(), 3, "the busy controls never generate requests");
+        for (request, level) in sent.iter().zip(["medium", "low", "low"]) {
+            assert_eq!(request["reasoning_effort"], level, "{request}");
+            assert_eq!(request["enable_thinking"], true);
+            assert_eq!(request["thinking_budget"], 32);
+            assert!(!request["messages"].to_string().contains("/effort"));
+        }
+        assert!(sent[1]["messages"].to_string().contains("file body"));
+        assert!(sent[2]["messages"].to_string().contains("followup"));
+        assert!(!home.join("settings.json").exists());
+        sync_busy_effort(&mut options, &mut models, &client, &mut registry).unwrap();
+        assert_eq!(options.effort.as_deref(), Some("max"));
+        assert_eq!(models.app_effort_level().as_deref(), Some("max"));
+        let stored: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(stored["effortLevel"], "low", "external max is session-only");
     }
 
     /// One Anthropic turn with the session thinking state set below, returning

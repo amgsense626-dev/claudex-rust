@@ -116,14 +116,21 @@ const PACKAGE_JSON: &str = include_str!("../package.json");
 /// crate's own JSON reader keeps this a faithful reading of the same file
 /// rather than a second copy that can drift.
 pub fn legacy_version() -> String {
-    let pkg: serde_json::Value = serde_json::from_str(PACKAGE_JSON)
-        .expect("package.json must parse; it is the source of the --version label");
-    let version = pkg
-        .get("legacyVersion")
-        .or_else(|| pkg.get("version"))
-        .and_then(serde_json::Value::as_str)
-        .expect("package.json needs a string `legacyVersion` or `version` field");
-    version.to_owned()
+    static VERSION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let pkg: serde_json::Value = serde_json::from_str(PACKAGE_JSON)
+            .expect("package.json must parse; it is the source of the --version label");
+        package_version(&pkg)
+            .expect("package.json needs a string `legacyVersion` or `version` field")
+            .to_owned()
+    });
+    VERSION.clone()
+}
+
+fn package_version(pkg: &serde_json::Value) -> Option<&str> {
+    pkg.get("legacyVersion")
+        .filter(|value| !value.is_null())
+        .unwrap_or(&pkg["version"])
+        .as_str()
 }
 
 /// Paths shared by daemon and background-session implementations.
@@ -138,15 +145,8 @@ pub struct LifecyclePaths {
 
 impl LifecyclePaths {
     pub fn resolve() -> Result<Self> {
-        let config_dir = env::var_os("CLAUDEX_CONFIG_DIR")
-            .map(PathBuf::from)
-            .or_else(crate::config::home_dir)
-            .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?
-            .join(if env::var_os("CLAUDEX_CONFIG_DIR").is_some() {
-                ""
-            } else {
-                ".claudex"
-            });
+        let config_dir = crate::config::claudex_home()
+            .context("cannot locate the home directory; set CLAUDEX_CONFIG_DIR")?;
         Self::from_config_dir(config_dir)
     }
 
@@ -1238,12 +1238,9 @@ mod tests {
 
     #[test]
     fn version_line_matches_the_legacy_shape() {
-        let line = version_line();
-        assert!(line.ends_with(" (Claudex Legacy)"), "{line}");
-        assert!(line.starts_with(legacy_version().as_str()), "{line}");
-        // Legacy's fast path (entrypoints/cli.tsx:40) prints the
-        // `legacyVersion` field, not the npm/Cargo package version.
-        assert_eq!(line, "0.1.0-legacy (Claudex Legacy)");
+        let version = legacy_version();
+        assert_eq!(version_line(), format!("{version} (Claudex Legacy)"));
+        assert_eq!(commander_version_line(), format!("{version} (Claude Code)"));
     }
 
     #[test]
@@ -1258,17 +1255,34 @@ mod tests {
             "the embedded manifest differs from package.json on disk"
         );
         let doc: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
-        assert_eq!(legacy_version(), doc["legacyVersion"].as_str().unwrap());
-        assert!(!legacy_version().contains("cargo"), "{}", legacy_version());
+        let expected = doc["legacyVersion"]
+            .as_str()
+            .or_else(|| doc["version"].as_str());
+        assert_eq!(Some(legacy_version().as_str()), expected);
     }
 
     #[test]
     fn package_json_is_authoritative_not_cargo_toml() {
-        // Cargo.toml and package.json diverge on purpose mid-migration; the
-        // `--version` label follows legacy, which reads package.json.
-        assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0");
-        assert_eq!(legacy_version(), "0.1.0-legacy");
-        assert_ne!(legacy_version(), env!("CARGO_PKG_VERSION"));
+        use serde_json::json;
+        for (manifest, expected) in [
+            (
+                json!({"legacyVersion":"wire-7", "version":"build-2"}),
+                Some("wire-7"),
+            ),
+            (json!({"legacyVersion":"", "version":"build-2"}), Some("")),
+            (
+                json!({"legacyVersion":null, "version":"build-2"}),
+                Some("build-2"),
+            ),
+            (
+                json!({"version":"build-2", "scripts":{"version":"not a version"}}),
+                Some("build-2"),
+            ),
+            (json!({"legacyVersion":false, "version":"build-2"}), None),
+            (json!({"scripts":{"version":"not a version"}}), None),
+        ] {
+            assert_eq!(package_version(&manifest), expected, "{manifest}");
+        }
     }
 
     #[test]

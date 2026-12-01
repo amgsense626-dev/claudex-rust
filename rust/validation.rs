@@ -70,6 +70,21 @@ fn invalid(message: impl Into<String>) -> ValidationError {
     ValidationError::plain(message)
 }
 
+pub(crate) fn validate_without_session_store(options: &Options) -> Result<(), ValidationError> {
+    for (used, name) in [
+        (options.resume.is_some(), "--resume"),
+        (options.continue_session, "--continue"),
+        (options.fork_session, "--fork-session"),
+        (options.session_id.is_some(), "--session-id"),
+        (options.rewind_to.is_some(), "--rewind-to"),
+    ] {
+        if used {
+            return Err(invalid(format!("{name} requires session persistence")));
+        }
+    }
+    Ok(())
+}
+
 /// The reserved name declared by an `--mcp-config` document, ignoring `sdk`
 /// entries because legacy exempts hosts that own their own server naming
 /// (`src/main.tsx:1476-1497`).
@@ -128,28 +143,11 @@ pub fn validate(options: &Options) -> Result<(), ValidationError> {
     }
     validate_mcp_config_reserved_names(options)?;
     if let Some(effort) = options.effort.as_deref()
-        // Legacy's argParser (`src/main.tsx:999-1006`) lowercases FIRST and only
-        // then tests membership, and its allowed list is
-        // `['low','medium','high','max']` — `auto` is NOT in it. Measured against
-        // commander 13.1.0 with that exact declaration: `--effort HIGH` and
-        // `--effort Max` arrive as `high`/`max`, while `--effort auto` fails with
-        // `argument 'auto' is invalid. It must be one of: low, medium, high, max`.
-        // Previously this comparison was case-SENSITIVE (so `HIGH` failed here and
-        // succeeded in legacy) and included `auto` (so it succeeded here and
-        // failed in legacy) — wrong in both directions at once.
-        //
-        // `cli_args::parse_effort_value` already lowercases the argv value, so the
-        // `to_lowercase()` here is not redundant with it: `main.rs:2108` assigns
-        // this same field from the `/effort` slash command, which never passes
-        // through the parser, so the check must be robust to raw input.
-        //
-        // DIVERGENCE KEPT ELSEWHERE ON PURPOSE: `auto` remains a valid `/effort`
-        // and settings value (`commands::normalize_effort`,
-        // `rust/commands.rs:3690` maps `auto|none` to "no override"). Only the CLI
-        // flag adopts legacy's four-name domain.
-        && !matches!(effort.to_lowercase().as_str(), "low" | "medium" | "high" | "max")
+        && crate::cli_args::cli_effort_level(effort).is_none()
     {
-        return Err(invalid("--effort must be low, medium, high, or max"));
+        return Err(invalid(
+            "--effort must be low, medium, high, max, none, or auto",
+        ));
     }
     if let Some(provider) = options.provider.as_deref() {
         if crate::api::ProviderKind::from_name(provider).is_none() {
@@ -297,17 +295,7 @@ pub fn validate(options: &Options) -> Result<(), ValidationError> {
         }
     }
     if options.no_session_persistence {
-        for (used, name) in [
-            (options.resume.is_some(), "--resume"),
-            (options.continue_session, "--continue"),
-            (options.fork_session, "--fork-session"),
-            (options.session_id.is_some(), "--session-id"),
-            (options.rewind_to.is_some(), "--rewind-to"),
-        ] {
-            if used {
-                return Err(invalid(format!("{name} requires session persistence")));
-            }
-        }
+        validate_without_session_store(options)?;
     }
     // Legacy declares `--fork-session` as a plain boolean with no dependency
     // check (`src/main.tsx:982`), so `--fork-session -p hi` parses and proceeds
@@ -905,75 +893,21 @@ mod tests {
         );
     }
 
-    /// Legacy's argParser (`src/main.tsx:999-1006`) lowercases FIRST and only
-    /// then tests membership, and its allowed list is
-    /// `['low','medium','high','max']` — `auto` is NOT in it. Measured against
-    /// commander 13.1.0 with that exact declaration: `--effort HIGH` and
-    /// `--effort Max` arrive as `high`/`max`, while `--effort auto` fails with
-    /// `argument 'auto' is invalid. It must be one of: low, medium, high, max`
-    /// (`.loop/r51-lanes/r51-legacy-parser-oracle.txt`). Before this lane the
-    /// comparison here was case-SENSITIVE (so `HIGH` failed here and worked in
-    /// legacy) and included `auto` (so it worked here and failed in legacy) —
-    /// wrong in both directions at once.
-    ///
-    /// The argv half of that now lives one layer down, in
-    /// `cli_args::parse_effort_value`, because commander runs its argParser per
-    /// OCCURRENCE and that is the only seam which still rejects an overridden
-    /// bad value (`--effort bogus --effort high`, see
-    /// `.loop/r51-lanes/r51-lastwins-oracle.txt`). What this check guards is the
-    /// route that bypasses the parser entirely: `main.rs:2108` assigns this same
-    /// field from the `/effort` slash command. Hence direct assignment below —
-    /// `parse()` can no longer produce an invalid effort at all.
     #[test]
-    fn effort_accepts_the_four_legacy_levels_in_any_case() {
-        for argv in [
-            vec!["--effort", "low"],
-            vec!["--effort", "medium"],
-            vec!["--effort", "high"],
-            vec!["--effort", "max"],
-            vec!["--effort", "HIGH"],
-            vec!["--effort", "Max"],
-            vec!["--effort", "HiGh"],
-        ] {
-            assert!(validate(&parse(&argv)).is_ok(), "{argv:?} must be accepted");
-        }
-        // The /effort route: raw, unnormalised, never through a value_parser.
-        let mut options = parse(&["--effort", "low"]);
-        for raw in ["HIGH", "Max", "MEDIUM", "high"] {
+    fn effort_validation_accepts_cli_levels_and_rejects_invalid_direct_assignments() {
+        let mut options = parse(&[]);
+        for raw in ["low", "MEDIUM", "HiGh", "Max", "NoNe", "AUTO"] {
             options.effort = Some(raw.to_owned());
-            assert!(
-                validate(&options).is_ok(),
-                "the /effort route must accept {raw} (--effort is not involved)"
-            );
+            assert!(validate(&options).is_ok(), "{raw:?} must be accepted");
         }
-    }
-
-    /// The backstop's rejection half, on the same non-parser route. The argv
-    /// equivalents (`--effort auto`, `--effort bogus`, `--effort "  high  "`) are
-    /// now refused by `cli_args::parse_effort_value` and asserted there, because
-    /// `parse()` in this module `unwrap`s and would panic rather than reach here.
-    #[test]
-    fn effort_rejects_auto_which_legacy_never_admitted() {
-        let mut options = parse(&["--effort", "low"]);
-        for raw in ["auto", "AUTO", "none", "bogus", "", "  high  ", "highest"] {
+        for raw in ["bogus", "", "  high  ", "highest", "auto ", "unset"] {
             options.effort = Some(raw.to_owned());
-            let error =
-                validate(&options).expect_err(&format!("`{raw}` is not a legacy --effort value"));
             assert_eq!(
-                error.to_string(),
-                "--effort must be low, medium, high, or max",
-                "the message must not keep advertising a fifth value legacy rejects"
+                validate(&options).unwrap_err().to_string(),
+                "--effort must be low, medium, high, max, none, or auto",
+                "invalid direct assignment: {raw:?}"
             );
         }
-        // `auto` stays valid for the /effort COMMAND — a different surface, in a
-        // file this lane does not own. Pinned so nobody "fixes" the command too.
-        assert_eq!(
-            crate::commands::normalize_effort("auto")
-                .expect("/effort auto is a valid command argument")
-                .as_deref(),
-            None,
-            "`auto` must stay valid for /effort while being invalid for --effort"
-        );
     }
 
     #[test]

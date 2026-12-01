@@ -325,12 +325,12 @@ impl<'a> SettingsResolver<'a> {
     }
 
     pub fn resolve(&self) -> Result<Settings> {
-        self.resolve_selection(None, None, false)
+        self.resolve_selection(None, None, false, None)
     }
 
     pub fn resolve_for_interactive(&self) -> Result<Settings> {
         // Allow missing credentials for interactive mode - user can configure later
-        self.resolve_selection(None, None, true)
+        self.resolve_selection(None, None, true, None)
     }
 
     /// Resolve the selected row using its own route and credential source.
@@ -339,7 +339,7 @@ impl<'a> SettingsResolver<'a> {
     /// Native profiles without a named credential retain explicit generic and
     /// provider-family environment sources.
     pub fn resolve_provider(&self, id: &str, model: Option<&str>) -> Result<Settings> {
-        self.resolve_selection(Some(id), model, false)
+        self.resolve_selection(Some(id), model, false, None)
     }
 
     fn resolve_selection(
@@ -347,6 +347,7 @@ impl<'a> SettingsResolver<'a> {
         selected_id: Option<&str>,
         model_override: Option<&str>,
         allow_missing_credentials: bool,
+        session_profile: Option<&mut Option<String>>,
     ) -> Result<Settings> {
         let source = SettingsSource::from_options(self.options)?;
         let config_dir = source.config_dir()?;
@@ -723,46 +724,18 @@ impl<'a> SettingsResolver<'a> {
         // `settings.model`, and the stored endpoint's model, which legacy
         // publishes AS `ANTHROPIC_MODEL` at `managedEnv.ts:219-221`) is
         // user-specified in that sense.
-        let model = specified_model
-            .filter(|model| {
-                crate::model_runtime::user_model_allowed(
-                    model,
-                    &settings_chain_document,
-                    provider.unwrap_or_else(|| ProviderKind::from_format(api_format)),
-                    &config_dir,
-                )
-            })
-            // NOTHING usable supplied a model. Legacy has no error here:
-            // `getMainLoopModel()` (`src/utils/model/model.ts:109-115`) returns
-            // `parseUserSpecifiedModel(model)` when one survived, and otherwise
-            // `getDefaultMainLoopModel()`, whose setting ladder
-            // (`model.ts:195-217`) ends in a built-in default for EVERY tier —
-            // `grep -rn "set --model" src/` is 0 hits. This port used to bail with
-            // `set --model, CLAUDEX_MODEL, or model in the Claudex settings file`,
-            // which bricked a bare `claudex -p "hi"` on a machine with no model
-            // configured: a hard failure in the one path legacy always answers.
-            //
-            // `default_model_for` does NOT re-check the fallback against the
-            // allowlist, and that is legacy's shape too: only
-            // `resolveConfiguredTierModel` (`:237`, `:267`) allowlist-checks, per
-            // configured tier, while `getDefaultMainLoopModel()` is never
-            // filtered.
-            //
-            // The ladder itself lives in `model_runtime` because it needs the
-            // concrete per-provider ids and the subscription tier — the layers
-            // that already answer "what is the default" for the picker. Passing
-            // the wire family and the already-loaded chain keeps this call free
-            // of new I/O beyond the one credential read the tier needs.
-            .unwrap_or_else(|| {
-                crate::model_runtime::default_model_for(
-                    provider.unwrap_or_else(|| ProviderKind::from_format(api_format)),
-                    &settings_chain_document,
-                    &config_dir,
-                )
-            });
-        if model.trim().is_empty() {
-            bail!("model cannot be empty");
-        }
+        let kind = provider.unwrap_or_else(|| ProviderKind::from_format(api_format));
+        let model = specified_model.filter(|model| {
+            crate::model_runtime::user_model_allowed(model, &settings_chain_document, kind, &config_dir)
+        });
+        let model = match model {
+            Some(model) if model.trim().is_empty() => bail!("model cannot be empty"),
+            Some(model) => model,
+            None if Settings::has_native_model_defaults(kind, &base_url) => {
+                crate::model_runtime::default_model_for(kind, &settings_chain_document, &config_dir)
+            }
+            None => String::new(),
+        };
         // Explicit sources only. Without one the request uses legacy's per-model
         // default (`Settings::effective_max_tokens`); this used to fall back to a
         // flat 4096, which cut any large Write/Edit off mid-call and — since an
@@ -1103,7 +1076,7 @@ impl<'a> SettingsResolver<'a> {
             let bearer = helper_bearer_override.unwrap_or(token);
             headers.insert("Authorization".to_owned(), format!("Bearer {bearer}"));
         }
-        Ok(Settings {
+        let mut resolved = Settings {
             api_format,
             provider,
             base_url,
@@ -1114,7 +1087,20 @@ impl<'a> SettingsResolver<'a> {
             headers,
             data_dir,
             config_dir,
-        })
+        };
+        let profile_id = doge.as_ref().map(|entry| entry.id.clone()).or_else(|| native_id.map(str::to_owned));
+        if let Some(session_profile) = session_profile {
+            *session_profile = profile_id;
+        } else if resolved.model.is_empty() {
+            let paths = SettingsPaths::resolve_with_settings(self.options.settings.as_deref())?;
+            let policy = load_settings_with_errors(&paths, &enabled_setting_sources(), &local_policy_sources(&paths), None);
+            let mut catalog = self.provider_catalog()?;
+            catalog.current_provider_id = profile_id;
+            let snapshot = crate::model_tiers::AgentModelRoutes::catalog_settings(&policy.settings, &resolved, &catalog);
+            resolved.model = crate::model_tiers::AgentModelRoutes::from_settings(&snapshot, &resolved)
+                .without_parent(None, None, &resolved)?;
+        }
+        Ok(resolved)
     }
 
     fn model_override(&self, model: Option<&str>) -> Option<String> {
@@ -1393,6 +1379,22 @@ fn oauth_expired(expires_at: Option<u64>) -> bool {
 }
 
 impl Settings {
+    pub(crate) fn has_native_model_defaults(kind: ProviderKind, base_url: &str) -> bool {
+        matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex)
+            || (kind == ProviderKind::Anthropic
+                && reqwest::Url::parse(base_url).is_ok_and(|base| crate::api::is_first_party_base_url(&base)))
+    }
+
+    /// Only session startup may defer selection until its CLI/settings/resumed Agent is known.
+    pub(crate) fn load_for_session(options: &Options, interactive: bool) -> Result<(Self, ProviderCatalog)> {
+        let resolver = SettingsResolver::new(options);
+        let mut active_id = None;
+        let settings = resolver.resolve_selection(None, None, interactive, Some(&mut active_id))?;
+        let mut catalog = resolver.provider_catalog()?;
+        catalog.current_provider_id = active_id;
+        Ok((settings, catalog))
+    }
+
     pub fn load(options: &Options) -> Result<Self> {
         SettingsResolver::new(options).resolve()
     }
@@ -1547,10 +1549,9 @@ impl SettingsSource {
     fn data_dir(&self) -> Result<PathBuf> {
         match self {
             Self::DefaultDir(dir) | Self::Bare(dir) => Ok(dir.join("data")),
-            Self::File(_) | Self::Json(_) => dirs::data_local_dir()
-                .or_else(home_dir)
-                .context("cannot locate a data directory")
-                .map(|dir| dir.join(".claudex")),
+            Self::File(_) | Self::Json(_) => {
+                crate::bootstrap::LifecyclePaths::resolve().map(|paths| paths.data_dir)
+            }
         }
     }
 }
@@ -6039,10 +6040,13 @@ pub fn configured_cleanup_period_days(
     enabled: &[SettingSource],
     policy: &PolicySources,
 ) -> Option<i64> {
-    load_settings_with_errors(paths, enabled, policy, None)
-        .settings
-        .get("cleanupPeriodDays")
-        .and_then(serde_json::Value::as_i64)
+    cleanup_period_days(&load_settings_with_errors(paths, enabled, policy, None).settings)
+}
+
+fn cleanup_period_days(settings: &serde_json::Value) -> Option<i64> {
+    settings
+        .get("cleanupPeriodDays")?
+        .as_i64()
         .filter(|days| *days >= 0)
 }
 
@@ -6073,17 +6077,9 @@ pub fn cleanup_cutoff_date_ms(
     now_ms.saturating_sub(period_ms)
 }
 
-/// `sessionStorage.ts:1008-1018`'s `cleanupPeriodDays === 0` term, and only that
-/// term: the test-env / `--no-session-persistence` / skip-prompt-history terms
-/// already live in `main.rs` and `cli_args::Options::no_session_persistence`,
-/// which this function does not own. `0` disables persistence entirely
-/// (`settings/types.ts:331` — "no transcripts are written").
-pub fn session_persistence_disabled_by_cleanup_period(
-    paths: &SettingsPaths,
-    enabled: &[SettingSource],
-    policy: &PolicySources,
-) -> bool {
-    configured_cleanup_period_days(paths, enabled, policy) == Some(0)
+/// Use the same merged settings snapshot for the whole session.
+pub fn session_persistence_disabled_by_cleanup_period(settings: &serde_json::Value) -> bool {
+    cleanup_period_days(settings) == Some(0)
 }
 
 /// `cleanup.ts:576-585` — "If settings have validation errors but the user
@@ -15047,9 +15043,21 @@ mod tests {
         // `feature()`-gated files are §7 non-work and are the only two allowed
         // to have no port: `migrateFennecToOpus` (`'ant'`) and
         // `resetAutoModeOptInForDefaultOffer` (`TRANSCRIPT_CLASSIFIER`).
-        let migrations = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("migrations");
+        // This checkout keeps only the Rust tree; a full legacy checkout (the
+        // optional `CLAUDEX_LEGACY_ROOT`) is the only place `src/migrations`
+        // exists. Skip the source-pairing half when it is absent rather than
+        // failing on a directory this repository does not ship.
+        let legacy_root = std::env::var_os("CLAUDEX_LEGACY_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let migrations = legacy_root.join("src").join("migrations");
+        if !migrations.is_dir() {
+            eprintln!(
+                "skipping legacy migrator pairing: {} is absent (set CLAUDEX_LEGACY_ROOT)",
+                migrations.display()
+            );
+            return;
+        }
         let gated = ["migrateFennecToOpus", "resetAutoModeOptInForDefaultOffer"];
         // legacy stem -> Rust fn. Spelled out rather than derived: the ports do
         // not all follow a mechanical camelCase->snake_case rule
@@ -15352,9 +15360,7 @@ mod tests {
             now - 7 * ONE_DAY_MS
         );
         assert!(!session_persistence_disabled_by_cleanup_period(
-            &paths,
-            &all_sources(),
-            &policy
+            &load_settings_with_errors(&paths, &all_sources(), &policy, None).settings,
         ));
 
         // 0 is the documented "disable persistence entirely" value
@@ -15364,9 +15370,7 @@ mod tests {
             serde_json::json!({"cleanupPeriodDays": 0}),
         );
         assert!(session_persistence_disabled_by_cleanup_period(
-            &paths,
-            &all_sources(),
-            &policy
+            &load_settings_with_errors(&paths, &all_sources(), &policy, None).settings,
         ));
         assert_eq!(
             cleanup_cutoff_date_ms(&paths, &all_sources(), &policy, now),

@@ -2262,12 +2262,11 @@ fn git_root_upwards(start: &Path) -> Option<PathBuf> {
 /// stays checkable without creating directories to disprove a negative.
 fn project_skill_dirs(ctx: &SkillRootContext<'_>) -> Vec<PathBuf> {
     let mut directories = Vec::new();
+    let home = ctx.home.map(crate::markdown_config::DirectoryBoundary::new);
     let mut current: Option<&Path> = ctx.project;
     while let Some(directory) = current {
-        if let Some(home) = ctx.home {
-            if paths_agree(directory, home) {
-                break;
-            }
+        if home.as_ref().is_some_and(|home| home.matches(directory)) {
+            break;
         }
         directories.push(directory.to_path_buf());
         if let Some(stop) = ctx.git_root {

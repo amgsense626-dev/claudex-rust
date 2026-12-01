@@ -1,4 +1,4 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion, BenchmarkId};
+use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
 use serde_json::json;
 use std::time::Duration;
 
@@ -34,21 +34,15 @@ fn bench_api_request_serialization(c: &mut Criterion) {
     });
 
     group.bench_function("small", |b| {
-        b.iter(|| {
-            black_box(serde_json::to_string(&small_request).unwrap())
-        });
+        b.iter(|| black_box(serde_json::to_string(&small_request).unwrap()));
     });
 
     group.bench_function("medium", |b| {
-        b.iter(|| {
-            black_box(serde_json::to_string(&medium_request).unwrap())
-        });
+        b.iter(|| black_box(serde_json::to_string(&medium_request).unwrap()));
     });
 
     group.bench_function("large", |b| {
-        b.iter(|| {
-            black_box(serde_json::to_string(&large_request).unwrap())
-        });
+        b.iter(|| black_box(serde_json::to_string(&large_request).unwrap()));
     });
 
     group.finish();
@@ -63,15 +57,11 @@ fn bench_api_response_deserialization(c: &mut Criterion) {
     let medium_response = r#"{"id":"msg_456","type":"message","role":"assistant","content":[{"type":"text","text":"This is a longer response that contains more text and would be typical of a real conversation."}],"model":"claude-opus-5-5","usage":{"input_tokens":50,"output_tokens":30}}"#;
 
     group.bench_function("small", |b| {
-        b.iter(|| {
-            black_box(serde_json::from_str::<serde_json::Value>(small_response).unwrap())
-        });
+        b.iter(|| black_box(serde_json::from_str::<serde_json::Value>(small_response).unwrap()));
     });
 
     group.bench_function("medium", |b| {
-        b.iter(|| {
-            black_box(serde_json::from_str::<serde_json::Value>(medium_response).unwrap())
-        });
+        b.iter(|| black_box(serde_json::from_str::<serde_json::Value>(medium_response).unwrap()));
     });
 
     group.finish();
@@ -82,29 +72,33 @@ fn bench_tool_schema_validation(c: &mut Criterion) {
     let mut group = c.benchmark_group("tool_schema_validation");
 
     let tool_schemas = vec![
-        ("simple", json!({
-            "type": "object",
-            "properties": {
-                "name": {"type": "string"}
-            }
-        })),
-        ("complex", json!({
-            "type": "object",
-            "properties": {
-                "file_path": {"type": "string"},
-                "old_string": {"type": "string"},
-                "new_string": {"type": "string"},
-                "replace_all": {"type": "boolean", "default": false}
-            },
-            "required": ["file_path", "old_string", "new_string"]
-        })),
+        (
+            "simple",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"}
+                }
+            }),
+        ),
+        (
+            "complex",
+            json!({
+                "type": "object",
+                "properties": {
+                    "file_path": {"type": "string"},
+                    "old_string": {"type": "string"},
+                    "new_string": {"type": "string"},
+                    "replace_all": {"type": "boolean", "default": false}
+                },
+                "required": ["file_path", "old_string", "new_string"]
+            }),
+        ),
     ];
 
     for (name, schema) in tool_schemas {
         group.bench_with_input(BenchmarkId::from_parameter(name), &schema, |b, schema| {
-            b.iter(|| {
-                black_box(schema.to_string())
-            });
+            b.iter(|| black_box(schema.to_string()));
         });
     }
 

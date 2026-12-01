@@ -82,8 +82,12 @@ impl ThemeConfig {
     /// Create theme from name
     pub fn from_name(name: &str) -> Result<Self, String> {
         let palette = match name {
-            "solarized-dark" | "solarized-light" | "nord" |
-            "eye-care" | "high-contrast-dark" | "high-contrast-light" => name.to_string(),
+            "solarized-dark"
+            | "solarized-light"
+            | "nord"
+            | "eye-care"
+            | "high-contrast-dark"
+            | "high-contrast-light" => name.to_string(),
             // Map to existing palettes
             other => other.to_string(),
         };
@@ -98,8 +102,7 @@ impl ThemeConfig {
     /// Load from config file
     fn load_from_config() -> Result<Self, String> {
         // Read from ~/.claudex/theme.json
-        let home = dirs::home_dir()
-            .ok_or("Cannot find home directory")?;
+        let home = dirs::home_dir().ok_or("Cannot find home directory")?;
         let config_dir = home.join(".claudex");
         let theme_path = config_dir.join("theme.json");
 
@@ -110,14 +113,12 @@ impl ThemeConfig {
         let content = std::fs::read_to_string(&theme_path)
             .map_err(|e| format!("Cannot read theme config: {}", e))?;
 
-        serde_json::from_str(&content)
-            .map_err(|e| format!("Invalid theme config: {}", e))
+        serde_json::from_str(&content).map_err(|e| format!("Invalid theme config: {}", e))
     }
 
     /// Save to config file
     pub fn save_to_config(&self) -> Result<(), String> {
-        let home = dirs::home_dir()
-            .ok_or("Cannot find home directory")?;
+        let home = dirs::home_dir().ok_or("Cannot find home directory")?;
         let config_dir = home.join(".claudex");
 
         std::fs::create_dir_all(&config_dir)
@@ -142,4 +143,3 @@ impl Default for ThemeConfig {
         }
     }
 }
-

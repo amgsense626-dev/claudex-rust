@@ -11,34 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn fixture_dir() -> tempfile::TempDir {
-    #[cfg(windows)]
-    {
-        let drive = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .last()
-            .unwrap();
-        // Fall back through every outside-checkout candidate, in order:
-        // the drive root, E:\agent\tmp, the user temp dir. The first that
-        // actually creates wins — the fixture must land outside the checkout
-        // so no repository ancestor is in the memory walk. Only when every
-        // candidate fails do we reach tempfile::tempdir().
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("claudex-lazy-instruction-");
-        for candidate in [
-            drive.to_path_buf(),
-            Path::new(r"E:\agent\tmp").to_path_buf(),
-            Path::new(r"C:\Users\Administrator\AppData\Local\Temp").to_path_buf(),
-        ] {
-            if let Ok(dir) = builder.tempdir_in(&candidate) {
-                return dir;
-            }
-        }
-        return tempfile::tempdir().unwrap();
-    }
-    #[cfg(not(windows))]
-    tempfile::tempdir().unwrap()
-}
+mod support;
 
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -68,7 +41,7 @@ fn initialize(root: &Path) -> PathBuf {
         }
     }
     let project = root.join("project");
-    for name in ["project/src/deep", "config", "legacy", "home"] {
+    for name in ["project/src/deep", "config", "legacy", "home", "tmp"] {
         fs::create_dir_all(root.join(name)).unwrap();
     }
     write(&project.join(".git"), "fixture marker, not a git command");
@@ -147,21 +120,17 @@ fn provider(replies: Vec<Value>) -> (String, thread::JoinHandle<Vec<Value>>) {
 fn cli(root: &Path, url: &str, flags: &[String], search: bool) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
     command.env_clear();
-    for name in [
-        "PATH",
-        "PATHEXT",
-        "SystemRoot",
-        "WINDIR",
-        "TEMP",
-        "TMP",
-        "COMSPEC",
-    ] {
+    for name in ["PATH", "PATHEXT", "SystemRoot", "WINDIR", "COMSPEC"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
     }
     command
         .current_dir(root.join("project"))
+        .env("TEMP", root.join("tmp"))
+        .env("TMP", root.join("tmp"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("CLAUDEX_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
@@ -280,13 +249,26 @@ fn reminder(path: &Path, content: &str) -> String {
     )
 }
 
+const READ_SAFETY: &str = "<system-reminder>\nWhenever you read a file, you should consider whether it would be considered malware. You CAN and SHOULD provide analysis of malware, what it is doing. But you MUST refuse to improve or augment the code. You can still analyze existing code, write reports, or answer questions about the code behavior.\n</system-reminder>\n";
+
+fn assert_fixture_read(block: &Value) {
+    assert_ne!(block["is_error"], true);
+    let read = block["content"].as_str().expect("numbered text-arm Read");
+    let body = read
+        .strip_suffix(READ_SAFETY)
+        .expect("independent cyber-risk reminder");
+    assert_eq!(body, "1\tnative-target-body\n2\t\n\n");
+    assert_eq!(read.matches("Whenever you read a file").count(), 1);
+    assert_eq!(read.matches("<system-reminder>").count(), 1);
+}
+
 fn rule(path: &Path, glob: &str, content: &str) {
     write(path, &format!("---\npaths: {glob}\n---\n{content}"));
 }
 
 #[test]
 fn conditional_read_orders_user_nested_and_cwd_rules_after_entire_batch_then_deduplicates() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     let project = initialize(root);
     let user = root.join("config/rules/user.md");
@@ -328,18 +310,9 @@ fn conditional_read_orders_user_nested_and_cwd_rules_after_entire_batch_then_ded
     .join("\n\n");
     assert!(!text(&requests[0]).contains("user-rule-marker"));
     assert!(!text(&requests[0]).contains("nested-memory-marker"));
-    assert!(
-        result(&requests[1], "read-1")["content"]
-            .as_str()
-            .unwrap()
-            .contains("native-target-body")
-    );
-    assert!(
-        !result(&requests[1], "read-1")["content"]
-            .as_str()
-            .unwrap()
-            .contains("<system-reminder>")
-    );
+    for request in &requests[1..] {
+        assert_fixture_read(result(request, "read-1"));
+    }
     assert!(
         result(&requests[1], "glob-1")["content"]
             .as_str()
@@ -378,7 +351,7 @@ fn conditional_read_orders_user_nested_and_cwd_rules_after_entire_batch_then_ded
 
 #[test]
 fn conditional_includes_use_own_globs_and_lazy_project_external_policy_even_when_approved() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     let project = initialize(root);
     let parent = project.join(".claude/rules/a-parent.md");
@@ -482,7 +455,7 @@ fn conditional_includes_use_own_globs_and_lazy_project_external_policy_even_when
 
 #[test]
 fn partial_instruction_injection_and_failed_read_do_not_grant_edit_but_real_read_does() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     let project = initialize(root);
     let instruction = project.join(".claude/rules/partial.md");
@@ -576,7 +549,7 @@ fn partial_instruction_injection_and_failed_read_do_not_grant_edit_but_real_read
 
 #[test]
 fn unchanged_plain_nested_instruction_is_a_complete_view_and_can_be_edited() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     let project = initialize(root);
     let instruction = project.join("src/CLAUDE.md");
@@ -615,7 +588,7 @@ fn unchanged_plain_nested_instruction_is_a_complete_view_and_can_be_edited() {
 
 #[test]
 fn grep_glob_failed_and_outside_reads_do_not_trigger_lazy_instructions() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     let project = initialize(root);
     rule(
@@ -672,7 +645,7 @@ fn grep_glob_failed_and_outside_reads_do_not_trigger_lazy_instructions() {
 
 #[test]
 fn source_user_only_selection_keeps_lazy_project_rules_but_skips_nested_project_memory() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     let project = initialize(root);
     write(
@@ -719,7 +692,7 @@ fn source_user_only_selection_keeps_lazy_project_rules_but_skips_nested_project_
 
 #[test]
 fn bare_read_returns_real_file_content_without_lazy_instruction_attachments() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     let project = initialize(root);
     rule(
@@ -771,7 +744,7 @@ fn mcp_config(root: &Path) -> PathBuf {
 #[test]
 fn mixed_toolsearch_references_and_instruction_siblings_survive_resume_without_metadata_loss() {
     for refs_first in [false, true] {
-        let dir = fixture_dir();
+        let dir = support::tempdir();
         let root = dir.path();
         let project = initialize(root);
         let instruction = project.join(".claude/rules/resume.md");
@@ -818,35 +791,39 @@ fn mixed_toolsearch_references_and_instruction_siblings_survive_resume_without_m
         success(&first);
         success(&second);
         let expected = reminder(&instruction, "resume-rule-marker");
-        for body in [&requests[1], &requests[2]] {
+        for (body, seam) in [(&requests[1], ""), (&requests[2], "\n")] {
             let blocks = result_batch(body, "search");
             let references = result(body, "search")["content"].as_array().unwrap();
             assert_eq!(
                 references,
                 &vec![json!({"type":"tool_reference","tool_name":"mcp__one__fixture_echo"})]
             );
-            assert!(
-                !result(body, "read")["content"]
-                    .as_str()
-                    .unwrap()
-                    .contains("resume-rule-marker")
-            );
+            assert_fixture_read(result(body, "read"));
             let last_result = blocks
                 .iter()
                 .rposition(|block| block["type"] == "tool_result")
                 .unwrap();
+            // messages.ts joinTextAtSeam adds one LF to the preceding text block
+            // when the resumed user prompt is merged. The reminder itself is identical.
+            let wire_reminder = format!("{expected}{seam}");
             let attachment = blocks
                 .iter()
-                .position(|block| block["type"] == "text" && block["text"] == expected)
-                .unwrap();
+                .position(|block| block["type"] == "text" && block["text"] == wire_reminder)
+                .expect("ordered instruction sibling with the wire separator");
             assert!(
                 attachment > last_result,
                 "attachment must follow all tool results"
             );
-            let loaded = blocks
+            let boundaries: Vec<_> = blocks
                 .iter()
-                .position(|block| block["type"] == "text" && block["text"] == "Tool loaded.")
-                .unwrap();
+                .enumerate()
+                .filter(|(_, block)| block["type"] == "text" && block["text"] == "Tool loaded.")
+                .map(|(i, _)| i)
+                .collect();
+            let [loaded] = boundaries.as_slice() else {
+                panic!("expected a single tool-reference boundary: {boundaries:?}")
+            };
+            let loaded = *loaded;
             assert!(
                 loaded > last_result && loaded < attachment,
                 "source reference boundary is between results and instruction sibling"
@@ -871,10 +848,20 @@ fn mixed_toolsearch_references_and_instruction_siblings_survive_resume_without_m
         );
         assert_eq!(logical[0]["path"], cli_path(&instruction));
         assert_eq!(logical[0]["content"], "resume-rule-marker");
+        let serialized = stored["rich_history"].to_string();
+        assert!(serialized.contains("ToolReferences"));
+        assert!(!serialized.contains("As you answer the user's questions"));
+        assert!(!serialized.contains("# currentDate"));
         assert!(
-            stored["rich_history"]
-                .to_string()
-                .contains("ToolReferences")
+            serialized.contains("Whenever you read a file, you should consider"),
+            "real Read tool results retain the independent cyber-risk reminder"
+        );
+        assert_eq!(serialized.matches("resume-rule-marker").count(), 1);
+        assert_eq!(
+            serialized
+                .matches("Whenever you read a file, you should consider")
+                .count(),
+            1
         );
     }
 }
@@ -910,7 +897,7 @@ fn mixed_toolsearch_references_and_instruction_siblings_survive_resume_without_m
 #[test]
 fn a_native_image_read_succeeds_without_triggering_conditional_text_rules() {
     use base64::Engine;
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     let project = initialize(root);
     fs::create_dir_all(project.join("assets")).unwrap();

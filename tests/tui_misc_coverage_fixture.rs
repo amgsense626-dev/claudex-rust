@@ -2,7 +2,7 @@
 //! uncovered, driven through a REAL pseudo-console:
 //!
 //! * `/config` mounts the settings editor and Esc returns to the prompt;
-//! * `/stats` renders an empty store and a seeded one;
+//! * `/stats` reports the current session in a fresh store and Esc restores the prompt;
 //! * Ctrl+O toggles the transcript screen and back.
 //!
 //! The driver is deliberately a trimmed copy of `tests/tui_pty_acceptance.rs`
@@ -400,35 +400,6 @@ fn trusted_tui_scratch(tag: &str) -> (PathBuf, PathBuf) {
     (cwd, config)
 }
 
-/// Write one Rust-native session into `<config>/data/sessions`, the store
-/// `/stats` and `SessionLocator` read.
-fn seed_native_session(
-    config: &Path,
-    cwd: &Path,
-    id: &str,
-    name: &str,
-    created_at: u64,
-    updated_at: u64,
-    messages: serde_json::Value,
-) {
-    let sessions = config.join("data").join("sessions");
-    std::fs::create_dir_all(&sessions).expect("session store directory");
-    std::fs::write(
-        sessions.join(format!("{id}.json")),
-        serde_json::json!({
-            "version": 2,
-            "id": id,
-            "name": name,
-            "created_at": created_at,
-            "updated_at": updated_at,
-            "messages": messages,
-            "metadata": {"cwd": cwd.to_string_lossy()},
-        })
-        .to_string(),
-    )
-    .expect("session JSON written");
-}
-
 /// Spawn the shipped binary inside the isolated fixture environment.
 fn spawn_tui(cwd: &Path, config: &Path) -> PtySession {
     let env_block = isolated_env_with(
@@ -509,163 +480,193 @@ fn quit_with_double_ctrl_c(session: &mut PtySession, collected: Vec<u8>) -> (Vec
     (all, code)
 }
 
-/// `/config` on an isolated config mounts the settings editor: the `Settings`
-/// title, both compiled rows and the key legend paint; Esc closes it with
-/// `Status dialog dismissed` and returns the keyboard to the prompt.
+fn wait_for_screen(
+    session: &mut PtySession,
+    bytes: &mut Vec<u8>,
+    phase: &str,
+    ready: impl Fn(&str) -> bool,
+) -> String {
+    assert!(
+        pump_until(session, bytes, Duration::from_secs(30), |b| ready(
+            &screen_view(b)
+        )),
+        "{phase}; current screen:\n{}",
+        screen_view(&*bytes)
+    );
+    screen_view(&*bytes)
+}
+
+fn row_is(view: &str, expected: &str) -> bool {
+    view.lines()
+        .any(|row| row.split_whitespace().eq(expected.split_whitespace()))
+}
+
+fn cancel_to_prompt(session: &mut PtySession, bytes: &mut Vec<u8>, status: &str) {
+    session.write_input(b"\x1b").expect("dismiss the dialog");
+    wait_for_screen(session, bytes, "Esc must restore the composer", |view| {
+        row_is(view, "❯") && view.lines().any(|row| row.trim_start().starts_with(status))
+    });
+    session.write_input(b"draft-probe").unwrap();
+    wait_for_screen(
+        session,
+        bytes,
+        "restored composer must accept input",
+        |view| row_is(view, "❯ draft-probe"),
+    );
+    session.write_input(b"\x15").unwrap();
+    wait_for_screen(session, bytes, "Ctrl+U clears the draft", |view| {
+        row_is(view, "❯") && !view.contains("draft-probe")
+    });
+}
+
 #[test]
 fn config_editor_opens_and_esc_returns_to_the_prompt() {
     let (cwd, config) = trusted_tui_scratch("config-editor");
     let mut session = spawn_tui(&cwd, &config);
     let mut relayed = Vec::new();
-    assert!(
-        pump_until(
-            &mut session,
-            &mut relayed,
-            Duration::from_secs(30),
-            |bytes| { screen_text(bytes).contains(PROMPT_FOOTER) }
-        ),
-        "the prompt footer never painted, so the TUI never owned the console; relayed={}",
-        sample(&relayed)
-    );
-
-    session
-        .write_input(b"/config\r")
-        .expect("type the config command");
-    assert!(
-        pump_until(
-            &mut session,
-            &mut relayed,
-            Duration::from_secs(30),
-            |bytes| {
-                let text = screen_view(bytes);
-                text.contains("Settings")
-                    && text.contains("Theme: auto")
-                    && text.contains("Editor mode: normal")
-                    && text.contains("Enter save")
+    wait_for_screen(&mut session, &mut relayed, "initial prompt", |view| {
+        row_is(view, "❯") && view.contains(PROMPT_FOOTER)
+    });
+    let snapshot = || {
+        [
+            config.join("config.json"),
+            config.join("settings.json"),
+            config.join("legacy/settings.json"),
+        ]
+        .map(|path| match std::fs::read(&path) {
+            Ok(bytes) => {
+                let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if path == config.join("config.json") {
+                    // The first command also records startup/tip usage, not user settings.
+                    let object = value.as_object_mut().unwrap();
+                    object.remove("numStartups");
+                    object.remove("tipsHistory");
+                }
+                Some(value)
             }
-        ),
-        "the /config editor never painted its title, rows and legend; relayed={}",
-        sample(&relayed)
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => panic!("{}: {e}", path.display()),
+        })
+    };
+    let before = snapshot();
+    assert!(before[0].is_some());
+    session.write_input(b"/config\r").unwrap();
+    wait_for_screen(
+        &mut session,
+        &mut relayed,
+        "readable Config tab and settings",
+        |view| {
+            row_is(view, "Status Config Usage")
+                && view.contains("Search settings…")
+                && row_is(view, "Auto-compact true")
+                && row_is(view, "Reduce motion false")
+                && view.contains("Enter/↓ to select")
+        },
     );
-    // The first row is the focused one (`ConfigEditorState::new` starts at 0).
-    assert!(
-        screen_view(&relayed)
-            .lines()
-            .any(|line| line.trim() == "\u{276f}Theme: auto"),
-        "the editor did not mark its first row as focused; relayed={}",
-        sample(&relayed)
+    session.write_input(b"\x1b[B").unwrap();
+    wait_for_screen(
+        &mut session,
+        &mut relayed,
+        "focus a setting without changing it",
+        |view| {
+            row_is(view, "❯ Current provider: Not set Not set") && view.contains("Esc to cancel")
+        },
     );
-
-    session.write_input(b"\x1b").expect("Esc closes the editor");
-    assert!(
-        pump_until(
-            &mut session,
-            &mut relayed,
-            Duration::from_secs(30),
-            |bytes| { screen_view(bytes).contains("Status dialog dismissed") }
-        ),
-        "Esc never closed the editor with its dismissal status; relayed={}",
-        sample(&relayed)
+    cancel_to_prompt(&mut session, &mut relayed, "Status dialog dismissed");
+    assert_eq!(
+        snapshot(),
+        before,
+        "browsing and cancelling must not save settings"
     );
-
     let (all, code) = quit_with_double_ctrl_c(&mut session, relayed);
-    let text = screen_text(&all);
     assert_eq!(code, 0, "relayed={}", sample(&all));
-    assert!(
-        text.contains("Settings"),
-        "the /config frame is missing from the relay; relayed={}",
-        sample(&all)
-    );
-    assert!(
-        text.contains("Status dialog dismissed"),
-        "the Esc arm never reported the dismissal; relayed={}",
-        sample(&all)
-    );
-    // The saved config keeps the unrelated `projects` trust map.
-    let saved: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(config.join("config.json")).expect("config.json is readable"),
-    )
-    .expect("the config stays valid JSON");
-    assert!(
-        saved.get("projects").is_some(),
-        "closing the editor must not drop unrelated config keys; config={saved}"
-    );
 }
 
-/// `/stats` prints the Rust-native store summary. An isolated config has no
-/// sessions; a seeded one reports the same project and its activity window.
-/// Both go through `Action::Message` -> `println!`, the same host path the
-/// `/agents` PTY test already exercises.
 #[test]
 fn stats_render_empty_report() {
     let (cwd, config) = trusted_tui_scratch("stats-empty");
     let mut session = spawn_tui(&cwd, &config);
     let mut relayed = Vec::new();
-    assert!(
-        pump_until(
-            &mut session,
-            &mut relayed,
-            Duration::from_secs(30),
-            |bytes| { screen_text(bytes).contains(PROMPT_FOOTER) }
-        ),
-        "the prompt footer never painted; relayed={}",
-        sample(&relayed)
-    );
-    session
-        .write_input(b"/stats\r")
-        .expect("type the stats command");
-    // The TUI creates its working session at launch (`data/sessions` already
-    // holds one empty record), so even this "empty" fixture reports one
-    // session, zero messages and an activity window.
-    assert!(
-        pump_until(
-            &mut session,
-            &mut relayed,
-            Duration::from_secs(30),
-            |bytes| {
-                let text = screen_text(bytes);
-                text.contains("Claudex usage statistics")
-                    && text.contains("sessions:")
-                    && text.contains("messages: 0")
-                    && text.contains("tool calls: none recorded in this project")
-            }
-        ),
-        "the empty /stats report never painted; relayed={}",
-        sample(&relayed)
-    );
-    // The report is printed by the host while the terminal is handed back and
-    // raw mode is off; keystrokes written into that window are eaten by the
-    // cooked console. Wait for the prompt frame to repaint (raw mode back on)
-    // before sending the exit keys.
-    //
-    // Seed the buffer at the report frame: the repaint can arrive in the same
-    // read as the report completion, and a fresh buffer would then wait for a
-    // second repaint that never comes (measured flake: 1 in 3 runs).
-    let report_marker = b"Claudex usage statistics";
-    let report_at = relayed
-        .windows(report_marker.len())
-        .rposition(|window| window == report_marker)
-        .unwrap_or(relayed.len());
-    let mut after = relayed[report_at..].to_vec();
-    assert!(
-        pump_until(&mut session, &mut after, Duration::from_secs(30), |bytes| {
-            screen_text(bytes).contains(PROMPT_FOOTER)
-        }),
-        "the prompt never repainted after the empty /stats report; relayed={}",
-        sample(&relayed)
-    );
-    let (tail, code) = quit_with_double_ctrl_c(&mut session, after);
-    let empty_bytes = {
-        let mut all = relayed;
-        all.extend_from_slice(&tail);
-        all
+    wait_for_screen(&mut session, &mut relayed, "initial prompt", |view| {
+        row_is(view, "❯") && view.contains(PROMPT_FOOTER)
+    });
+    session.write_input(b"/stats\r").unwrap();
+    let metric = |view: &str, field: &str, value: &str| {
+        view.lines().any(|row| {
+            row.split_once(field)
+                .is_some_and(|(_, rest)| rest.split_whitespace().next() == Some(value))
+        })
     };
-    assert_eq!(code, 0, "relayed={}", sample(&empty_bytes));
+    let report = wait_for_screen(&mut session, &mut relayed, "stats overview", |view| {
+        row_is(view, "No stats available yet. Start using Claude Code!")
+            || (view.contains("Sessions:")
+                && view.contains("Total tokens:")
+                && view.contains("Esc to cancel"))
+    });
+    cancel_to_prompt(&mut session, &mut relayed, "Stats dialog dismissed");
+    let (all, code) = quit_with_double_ctrl_c(&mut session, relayed);
+    assert_eq!(code, 0, "relayed={}", sample(&all));
     assert!(
-        screen_text(&empty_bytes).contains("Claudex usage statistics"),
-        "the empty report was not relayed before exit; relayed={}",
-        sample(&empty_bytes)
+        metric(&report, "Sessions:", "1") && metric(&report, "Total tokens:", "0"),
+        "fresh project has one current session with no model usage; /stats must display both values:\n{report}"
     );
+}
+
+#[test]
+fn stats_source_and_date_switches_keep_native_totals_separate_from_legacy() {
+    use std::fs;
+
+    let (cwd, config) = trusted_tui_scratch("stats-sources");
+    let sessions = config.join("data/sessions");
+    let logs = config.join("legacy/projects/example");
+    fs::create_dir_all(&sessions).unwrap();
+    fs::create_dir_all(&logs).unwrap();
+    let now = chrono::Utc::now();
+    let then = (now - chrono::Duration::days(14)).timestamp_millis();
+    let id = "e1234567-0000-4000-8000-000000000095";
+    let session = serde_json::json!({
+        "version": 2, "id": id, "created_at": then, "updated_at": then,
+        "messages": [{"role":"user", "content":"some earlier work"}, {"role":"assistant", "content":"done"}],
+        "metadata": {"cwd": cwd, "last_usage": {"output_tokens": 999}, "cost_state": {
+            "total_cost_usd":0.0, "total_api_duration_ms":0, "total_api_duration_without_retries_ms":0,
+            "model_usage": {"native-fixture": {"input_tokens":11, "output_tokens":6,
+                "cache_read_input_tokens":0, "cache_creation_input_tokens":0, "web_search_requests":0, "cost_usd":0.0}}
+        }}
+    });
+    fs::write(sessions.join(format!("{id}.json")), session.to_string()).unwrap();
+    for (filename, model, tokens) in [(id, "mirror-fixture", 777), ("legacy-only", "old-fixture", 32)] {
+        let row = serde_json::json!({"type":"assistant", "timestamp":now.to_rfc3339(),
+            "message":{"role":"assistant", "model":model, "content":[], "usage":{"output_tokens":tokens}}});
+        fs::write(logs.join(format!("{filename}.jsonl")), row.to_string()).unwrap();
+    }
+
+    let mut session = spawn_tui(&cwd, &config);
+    let mut bytes = Vec::new();
+    wait_for_screen(&mut session, &mut bytes, "initial prompt", |view| view.contains(PROMPT_FOOTER));
+    session.write_input(b"/stats\r").unwrap();
+    wait_for_screen(&mut session, &mut bytes, "all Rust sessions", |view| {
+        view.contains("Rust sessions · All time") && row_is(view, "Sessions: 2")
+            && row_is(view, "Messages: 2") && row_is(view, "Total tokens: 17 (input + output)")
+    });
+    session.write_input(b"r").unwrap();
+    wait_for_screen(&mut session, &mut bytes, "recent Rust sessions", |view| {
+        view.contains("Rust sessions · Last 7 days") && row_is(view, "Sessions: 1")
+            && row_is(view, "Total tokens: 0 (input + output)")
+    });
+    session.write_input(b"s\t").unwrap();
+    wait_for_screen(&mut session, &mut bytes, "legacy models without native mirrors", |view| {
+        view.contains("Legacy logs · Last 7 days") && view.contains("old-fixture")
+            && view.contains("In: 0 · Out: 32") && !view.contains("mirror-fixture")
+            && !view.contains("native-fixture")
+    });
+    session.write_input(b"sr").unwrap();
+    wait_for_screen(&mut session, &mut bytes, "metered native model in 30-day range", |view| {
+        view.contains("Rust sessions · Last 30 days") && row_is(view, "native-fixture: In: 11 · Out: 6")
+            && !view.contains("old-fixture")
+    });
+    cancel_to_prompt(&mut session, &mut bytes, "Stats dialog dismissed");
+    let (all, code) = quit_with_double_ctrl_c(&mut session, bytes);
+    assert_eq!(code, 0, "{}", sample(&all));
 }
 
 /// Ctrl+O swaps the prompt for the transcript screen and back. The isolated

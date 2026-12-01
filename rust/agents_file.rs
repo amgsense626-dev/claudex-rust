@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 use crate::agents::{AgentDefinition, AgentSource};
+use crate::model_tiers::ModelTier;
 
 /// `formatAgentAsMarkdown` (`agentFileUtils.ts:30-65`): field order and
 /// escaping are byte-visible, so they follow the legacy writer literally.
@@ -25,6 +26,7 @@ pub fn format_agent_as_markdown(
     system_prompt: &str,
     color: Option<&str>,
     model: Option<&str>,
+    model_tier: Option<ModelTier>,
     memory: Option<&str>,
     effort: Option<&str>,
 ) -> String {
@@ -39,7 +41,23 @@ pub fn format_agent_as_markdown(
         }
     }
     if let Some(model) = model.filter(|value| !value.is_empty()) {
-        output.push_str(&format!("model: {model}\n"));
+        // Keep ordinary IDs byte-compatible with the old writer. A number, YAML
+        // keyword or punctuation-led deployment name needs to be a quoted string.
+        let plain = model.starts_with(|c: char| c.is_ascii_alphabetic())
+            && model.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
+            && !model.ends_with(':')
+            && !matches!(
+                model.to_ascii_lowercase().as_str(),
+                "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "y" | "n"
+            )
+            && model.parse::<f64>().is_err();
+        if plain {
+            output.push_str(&format!("model: {model}\n"));
+        } else {
+            output.push_str(&format!("model: {}\n", serde_json::Value::from(model)));
+        }
+    } else if let Some(tier) = model_tier {
+        output.push_str(&format!("modelTier: {}\n", tier.as_str()));
     }
     if let Some(effort) = effort.filter(|value| !value.is_empty()) {
         output.push_str(&format!("effort: {effort}\n"));
@@ -116,11 +134,13 @@ pub fn save_agent_to_file(
     system_prompt: &str,
     color: Option<&str>,
     model: Option<&str>,
+    model_tier: Option<ModelTier>,
     memory: Option<&str>,
     effort: Option<&str>,
     force: bool,
 ) -> Result<PathBuf> {
     validate_agent_type(agent_type)?;
+    validate_selector(model, model_tier)?;
     if when_to_use.trim().is_empty() {
         bail!("Description is required");
     }
@@ -138,6 +158,7 @@ pub fn save_agent_to_file(
         system_prompt,
         color,
         model,
+        model_tier,
         memory,
         effort,
     );
@@ -172,6 +193,7 @@ pub fn update_agent_file(
     system_prompt: &str,
     color: Option<&str>,
     model: Option<&str>,
+    model_tier: Option<ModelTier>,
     memory: Option<&str>,
     effort: Option<&str>,
 ) -> Result<PathBuf> {
@@ -181,6 +203,7 @@ pub fn update_agent_file(
     ) {
         bail!("cannot edit {} agents", agent.source.label());
     }
+    validate_selector(model, model_tier)?;
     let directory = agent
         .base_dir
         .as_ref()
@@ -198,6 +221,7 @@ pub fn update_agent_file(
         system_prompt,
         color,
         model,
+        model_tier,
         memory,
         effort,
     );
@@ -209,6 +233,16 @@ pub fn update_agent_file(
     )
     .map_err(anyhow::Error::from)?;
     Ok(path)
+}
+
+fn validate_selector(model: Option<&str>, tier: Option<ModelTier>) -> Result<()> {
+    if model.is_some() && tier.is_some() {
+        bail!("Choose either --model or --model-tier, not both");
+    }
+    if model.is_some_and(|id| id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control())) {
+        bail!("Agent model must be a non-empty ID without whitespace or control characters");
+    }
+    Ok(())
 }
 
 /// `deleteAgentFromFile` (`agentFileUtils.ts:258-275`): an absent file is not
@@ -249,6 +283,7 @@ mod tests {
             "You review code.",
             Some("blue"),
             Some("sonnet"),
+            None,
             Some("project"),
             Some("high"),
         );
@@ -259,12 +294,32 @@ mod tests {
     }
 
     #[test]
+    fn opaque_deployment_ids_survive_create_and_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = save_agent_to_file(
+            AgentSource::Project, root.path(), "reviewer", "desc", None, "prompt", None,
+            Some("0007"), None, None, None, false,
+        )
+        .unwrap();
+        let read = || crate::agents::parse_agent_markdown(&path, AgentSource::Project).unwrap();
+        assert_eq!(read().model.as_deref(), Some("0007"));
+        for id in ["true", "null", "~", "#Prod", "[private]", "\"quoted\"", "Org/V2:7", "sonnet", "fast"] {
+            update_agent_file(&read(), "desc", None, "prompt", None, Some(id), None, None, None)
+                .unwrap();
+            let agent = read();
+            assert_eq!(agent.model.as_deref(), Some(id));
+            assert_eq!(agent.model_tier, None);
+        }
+    }
+
+    #[test]
     fn escapes_backslashes_quotes_and_newlines() {
         let markdown = format_agent_as_markdown(
             "reviewer",
             "a\\b \"c\"\nd",
             None,
             "prompt",
+            None,
             None,
             None,
             None,
@@ -284,6 +339,7 @@ mod tests {
             "desc",
             Some(&all),
             "prompt",
+            None,
             None,
             None,
             None,

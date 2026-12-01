@@ -15,12 +15,13 @@ pub struct CommandStats {
 }
 
 impl CommandStats {
-    /// Calculate success rate as percentage.
+    /// Percentage of known exit codes that were zero; 0.0 if none were recorded.
     pub fn success_rate(&self) -> f64 {
-        if self.total_runs == 0 {
+        let known_outcomes = self.success_runs + self.failed_runs;
+        if known_outcomes == 0 {
             0.0
         } else {
-            (self.success_runs as f64 / self.total_runs as f64) * 100.0
+            (self.success_runs as f64 / known_outcomes as f64) * 100.0
         }
     }
 
@@ -37,8 +38,7 @@ impl CommandStats {
     /// Format timestamp for display.
     pub fn format_last_run(&self) -> String {
         use chrono::{DateTime, Local, Utc};
-        let dt = DateTime::<Utc>::from_timestamp_millis(self.last_run)
-            .unwrap_or_default();
+        let dt = DateTime::<Utc>::from_timestamp_millis(self.last_run).unwrap_or_default();
         let local: DateTime<Local> = dt.into();
         local.format("%Y-%m-%d %H:%M").to_string()
     }
@@ -90,7 +90,7 @@ mod tests {
 
         let stats2 = CommandStats {
             avg_duration_ms: Some(5500),
-            ..stats
+            ..stats.clone()
         };
         assert_eq!(stats2.format_duration(), "5.5s");
 

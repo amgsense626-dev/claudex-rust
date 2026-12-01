@@ -475,20 +475,36 @@ pub fn referenced_ids(text: &str) -> Vec<String> {
 }
 
 pub fn expand_pasted_text(text: &str, pasted: &PastedContents) -> String {
-    // Replace only references found in the original input. Content inserted
-    // for one paste may itself contain reference-looking text.
+    expand_paste_refs(text, pasted, |_, _| true)
+}
+
+pub(super) fn expand_history_text(text: &str, pasted: &PastedContents) -> String {
+    expand_paste_refs(text, pasted, |chip, body| {
+        !chip.starts_with("[Image #") && !body.is_empty()
+    })
+}
+
+fn expand_paste_refs(
+    text: &str,
+    pasted: &PastedContents,
+    allow: impl Fn(&str, &str) -> bool,
+) -> String {
+    if pasted.is_empty() {
+        return text.to_owned();
+    }
+    // Scan only the original input: a paste may itself quote another reference.
     references()
         .replace_all(text, |capture: &regex::Captures<'_>| {
-            let content = capture[1]
+            let chip = &text[capture.get(0).unwrap().range()];
+            capture[1]
                 .parse::<u64>()
                 .ok()
                 .filter(|id| *id > 0)
-                .and_then(|id| pasted.get(&id.to_string()));
-            content
+                .and_then(|id| pasted.get(&id.to_string()))
                 .filter(|value| value["type"] == "text")
                 .and_then(|value| value["content"].as_str())
-                .unwrap_or(capture.get(0).unwrap().as_str())
-                .to_owned()
+                .filter(|body| allow(chip, body))
+                .unwrap_or(chip)
         })
         .into_owned()
 }

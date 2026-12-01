@@ -75,6 +75,12 @@ fn provider_with(
                 data.extend_from_slice(&buffer[..count]);
             }
             let request: Value = serde_json::from_slice(&data[end..end + length]).unwrap();
+            if reply["error"]["type"] == "overloaded_error" {
+                requests.push(request);
+                let body = reply.to_string();
+                write!(socket, "HTTP/1.1 529 Overloaded\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                continue;
+            }
             let (body, kind) = if request["stream"] == true {
                 let mut events = vec![json!({"type":"message_start","message":{
                     "id":"live-team-fixture","role":"assistant","content":[],
@@ -148,7 +154,13 @@ fn done() -> Value {
     json!({"content":[{"type":"text","text":"done"}],"stop_reason":"end_turn"})
 }
 
+const PARENT_MODEL: &str = "Lab/Team.Parent-v1";
+
 fn cli(dir: &Path, url: &str, session: &str) -> Output {
+    cli_with_args(dir, url, session, &[])
+}
+
+fn cli_with_args(dir: &Path, url: &str, session: &str, extra: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
@@ -165,6 +177,11 @@ fn cli(dir: &Path, url: &str, session: &str) -> Output {
         .env("LOCALAPPDATA", dir.join("home"))
         .env("APPDATA", dir.join("home"))
         .env("CLAUDEX_API_KEY", "fixture")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "http://127.0.0.1:1")
+        .env("NO_PROXY", "127.0.0.1,localhost")
         .env("ENABLE_TOOL_SEARCH", "false")
         .env("CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS", "1")
         // This fixture drives `-p` AND calls the four Task tools, so it needs the
@@ -183,8 +200,9 @@ fn cli(dir: &Path, url: &str, session: &str) -> Output {
             "--base-url",
             url,
             "--model",
-            "claude-sonnet-4-6",
+            PARENT_MODEL,
         ])
+        .args(extra)
         .args([
             // Prompt before the variadic tool flags: legacy `--tools
             // <tools...>` consumes every following bare word as a tool name.
@@ -365,6 +383,119 @@ fn parent_team_changes_reach_later_children_without_changing_root_or_cwd_identit
     assert_eq!(inbox[0]["from"], "team-lead");
     assert_eq!(inbox[0]["text"], "child-root-message");
     assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "done");
+}
+
+#[test]
+fn a_child_that_creates_a_team_records_its_own_deployment_without_changing_the_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let child_model = "Lab/Team.Child-v2";
+    let (url, rx, handle) = provider(vec![
+        tool(
+            "delegate",
+            "Agent",
+            json!({"description":"create a team","prompt":"create a team","subagent_type":"general-purpose","model":child_model}),
+        ),
+        tool("create", "TeamCreate", json!({"team_name":"child-owned"})),
+        done(),
+        done(),
+    ]);
+    let output = cli(dir.path(), &url, "49bc4418-4b40-4eb9-b25c-e4328910b29a");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bodies = rx.recv_timeout(Duration::from_secs(8)).unwrap();
+    handle.join().unwrap();
+    let models: Vec<_> = bodies
+        .iter()
+        .map(|body| body["model"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        models,
+        [PARENT_MODEL, child_model, child_model, PARENT_MODEL]
+    );
+    assert_eq!(team_member_model(&bodies[2], "create"), child_model);
+}
+
+fn team_member_model(request: &Value, call_id: &str) -> String {
+    let receipt: Value = serde_json::from_str(result(request, call_id)).unwrap();
+    let bytes = std::fs::read(receipt["team_file_path"].as_str().unwrap()).unwrap();
+    let team: Value = serde_json::from_slice(&bytes).unwrap();
+    team["members"][0]["model"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn a_team_created_after_overload_records_the_deployment_that_answered() {
+    let backup = "Lab/Capacity-v3";
+    let session = "2f38a7d4-3b1c-48d6-8633-2e022e28f614";
+    let notice = format!("Switched to {backup} due to high demand for {PARENT_MODEL}");
+    for (format, verbose) in [
+        ("text", false),
+        ("json", false),
+        ("json", true),
+        ("stream-json", true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let overloaded =
+            json!({"type":"error","error":{"type":"overloaded_error","message":"capacity"}});
+        let (url, rx, handle) = provider(vec![
+            overloaded.clone(),
+            overloaded.clone(),
+            overloaded,
+            tool(
+                "fallback-create",
+                "TeamCreate",
+                json!({"team_name":"after-overload"}),
+            ),
+            done(),
+        ]);
+        let mut flags = vec!["--fallback-model", backup, "--output-format", format];
+        if verbose {
+            flags.push("--verbose");
+        }
+        let output = cli_with_args(dir.path(), &url, session, &flags);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{flags:?}: {stderr}");
+        let bodies = rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        handle.join().unwrap();
+        let models: Vec<_> = bodies
+            .iter()
+            .map(|body| body["model"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            models,
+            [PARENT_MODEL, PARENT_MODEL, PARENT_MODEL, backup, backup]
+        );
+        assert_eq!(team_member_model(&bodies[4], "fallback-create"), backup);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if format == "text" {
+            assert_eq!(stdout.trim(), "done");
+            assert_eq!(stderr.matches(&notice).count(), 1, "{stderr}");
+            continue;
+        }
+        let frames: Vec<Value> = match (format, verbose) {
+            ("stream-json", _) => stdout
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect(),
+            ("json", true) => serde_json::from_str(&stdout).unwrap(),
+            _ => vec![serde_json::from_str(&stdout).unwrap()],
+        };
+        let notices: Vec<_> = frames
+            .iter()
+            .filter(|f| f["subtype"] == "informational")
+            .collect();
+        assert_eq!(notices.len(), usize::from(verbose), "{frames:?}");
+        if let Some(event) = notices.first() {
+            assert_eq!(event["level"], "warning");
+            assert_eq!(event["content"], notice);
+            assert_eq!(event["session_id"], session);
+        }
+        assert_eq!(frames.iter().filter(|f| f["type"] == "result").count(), 1);
+        assert_eq!(frames.last().unwrap()["result"], "done");
+        assert!(!stderr.contains(&notice));
+    }
 }
 
 #[test]

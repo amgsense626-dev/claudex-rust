@@ -416,40 +416,6 @@ impl TeamContext {
     }
 }
 
-/// `TeamCreate.call`. `session_id` is `leadSessionId`, `cwd` the member's
-/// working directory.
-pub fn create_team(
-    store: &TeamStore,
-    context: &TeamContext,
-    input: &Value,
-    session_id: &str,
-    cwd: &Path,
-) -> Result<TeamCreateOutcome> {
-    let lead_model = resolved_lead_model();
-    create_team_with_model(store, context, input, session_id, cwd, &lead_model)
-}
-
-/// The lead member's `model`. Legacy reads
-/// `appState.mainLoopModelForSession ?? appState.mainLoopModel ??
-/// getDefaultMainLoopModel()` and runs it through `parseUserSpecifiedModel`
-/// (`TeamCreateTool.ts:158-162`). The Rust session stamps `options.model` at
-/// startup (`tools::set_session_model`), so that is the equivalent source;
-/// `ANTHROPIC_MODEL` and the Sonnet default sit behind it for callers that
-/// never stamped one.
-fn resolve_lead_model(session: Option<&str>, environment: Option<&str>) -> String {
-    let raw = session
-        .filter(|model| !model.trim().is_empty())
-        .or_else(|| environment.filter(|model| !model.trim().is_empty()))
-        .unwrap_or("sonnet");
-    crate::swarm::teammate::parse_user_specified_model(raw)
-}
-
-fn resolved_lead_model() -> String {
-    let session = super::bash_prompt::session_model();
-    let environment = std::env::var("ANTHROPIC_MODEL").ok();
-    resolve_lead_model(session.as_deref(), environment.as_deref())
-}
-
 /// Node's spelling of a path on this platform: no Windows verbatim `\\?\`
 /// prefix, and native separators. Legacy gets both from `path.join`/`getCwd()`,
 /// which never canonicalize; the team file path and the member `cwd` are
@@ -485,7 +451,7 @@ fn create_team_with_model(
     input: &Value,
     session_id: &str,
     cwd: &Path,
-    lead_model: &str,
+    lead_model: Option<&str>,
 ) -> Result<TeamCreateOutcome> {
     use super::workspace::Workspace;
     let map = Workspace::validate_input(input, &["team_name"], &["description", "agent_type"])?;
@@ -529,7 +495,7 @@ fn create_team_with_model(
         .set("agentId", lead_agent_id.as_str())
         .set("name", TEAM_LEAD_NAME)
         .set("agentType", lead_agent_type.as_str())
-        .set("model", lead_model)
+        .set_some("model", lead_model.filter(|id| !id.trim().is_empty()))
         .set("joinedAt", now)
         .set("tmuxPaneId", "")
         .set("cwd", cwd_text.as_str())
@@ -890,8 +856,9 @@ pub fn create(
     input: &Value,
     session_id: &str,
     cwd: &Path,
+    lead_model: Option<&str>,
 ) -> Result<String> {
-    let outcome = create_team(store, context, input, session_id, cwd)?;
+    let outcome = create_team_with_model(store, context, input, session_id, cwd, lead_model)?;
     *context = outcome.context.clone();
     // `setLeaderTeamName(sanitizeName(teamName))` is what makes later TaskCreate
     // calls land in the team's list; the store binding is the Rust equivalent.
@@ -1484,35 +1451,40 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
     }
 
-    #[test]
-    fn lead_model_resolution_prefers_session_then_environment_then_default() {
-        assert_eq!(
-            resolve_lead_model(Some("opus"), Some("environment-model")),
-            "claude-opus-4-6"
-        );
-        assert_eq!(
-            resolve_lead_model(None, Some("environment-model")),
-            "environment-model"
-        );
-        assert_eq!(resolve_lead_model(Some("  "), None), "claude-sonnet-4-6");
-        assert_eq!(resolve_lead_model(None, Some("\t")), "claude-sonnet-4-6");
-        assert_eq!(resolve_lead_model(None, None), "claude-sonnet-4-6");
+    fn create_team(
+        store: &TeamStore,
+        context: &TeamContext,
+        input: &Value,
+        session_id: &str,
+        cwd: &Path,
+    ) -> Result<TeamCreateOutcome> {
+        create_team_with_model(store, context, input, session_id, cwd, None)
     }
 
     #[test]
-    fn default_lead_model_matches_the_legacy_sonnet_alias() {
-        let (_dir, store) = store();
-        create_team_with_model(
-            &store,
-            &TeamContext::default(),
-            &json!({"team_name": "default-model"}),
-            "s",
-            &cwd(),
-            &crate::swarm::teammate::parse_user_specified_model("sonnet"),
-        )
-        .unwrap();
-        let written = store.read_team_file("default-model").unwrap();
-        assert_eq!(written["members"][0]["model"], "claude-sonnet-4-6");
+    fn team_create_records_only_the_executing_tools_resolved_deployment() {
+        for id in [None, Some(" \t"), Some("sonnet"), Some("Lab/QA-v2")] {
+            let (dir, store) = store();
+            let mut tools =
+                crate::tools::LocalTools::new_with_config_home(dir.path(), &[], store.home())
+                    .unwrap();
+            if let Some(id) = id {
+                tools.set_team_lead_model(id.to_owned());
+            }
+            let result = tools.execute(&crate::tools::ToolCall {
+                id: "create".into(),
+                name: TEAM_CREATE_TOOL_NAME.into(),
+                input: json!({"team_name": "team"}),
+            });
+            assert!(!result.is_error, "{}", result.content);
+            let written = store.read_team_file("team").unwrap();
+            assert_eq!(
+                written["members"][0].get("model"),
+                id.filter(|id| !id.trim().is_empty())
+                    .map(Value::from)
+                    .as_ref()
+            );
+        }
     }
 
     #[test]
@@ -1546,12 +1518,13 @@ mod tests {
     #[test]
     fn team_file_lands_at_the_legacy_path_and_shape() {
         let (dir, store) = store();
-        let outcome = create_team(
+        let outcome = create_team_with_model(
             &store,
             &TeamContext::default(),
             &json!({"team_name": "My Team", "description": "d", "agent_type": "researcher"}),
             "sess-1",
             &cwd(),
+            Some("Lab/QA-v2"),
         )
         .unwrap();
         let path = dir.path().join("teams").join("my-team").join("config.json");
@@ -1616,10 +1589,9 @@ mod tests {
                 "subscriptions"
             ]
         );
-        // Legacy leads with the resolved session model (`TeamCreateTool.ts:158`).
         assert_eq!(
             member.get("model").and_then(Json::as_str),
-            Some(resolved_lead_model().as_str())
+            Some("Lab/QA-v2")
         );
         assert_eq!(member.get("name").and_then(Json::as_str), Some("team-lead"));
         assert_eq!(
@@ -1684,7 +1656,7 @@ mod tests {
                 &json!({"team_name": "windows-paths"}),
                 "s",
                 Path::new(input),
-                "explicit-session-model",
+                Some("explicit-session-model"),
             )
             .unwrap();
             let written = store.read_team_file("windows-paths").unwrap();
@@ -1724,7 +1696,7 @@ mod tests {
             &json!({"team_name": "probe-team"}),
             "a072b227-f5a1-453b-8e93-667e9caebc7e",
             Path::new(r"\\?\E:\agent\doge-code-main"),
-            "raccoon/sn-deepseek-v4-1-flash-1017[1m]",
+            Some("raccoon/sn-deepseek-v4-1-flash-1017[1m]"),
         )
         .unwrap();
         let path = dir

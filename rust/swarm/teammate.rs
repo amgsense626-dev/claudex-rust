@@ -379,110 +379,32 @@ pub(crate) fn colour_guard() -> std::sync::MutexGuard<'static, ()> {
 // teammateModel.ts + spawnMultiAgent.ts model resolution
 // ---------------------------------------------------------------------------
 
-/// `CLAUDE_OPUS_4_6_CONFIG` (`src/utils/model/configs.ts`), provider-aware.
-pub const CLAUDE_OPUS_4_6_CONFIG: [(&str, &str); 4] = [
-    ("firstParty", "claude-opus-4-6"),
-    ("bedrock", "us.anthropic.claude-opus-4-6-v1"),
-    ("vertex", "claude-opus-4-6"),
-    ("foundry", "claude-opus-4-6"),
-];
-
-/// `getAPIProvider()` (`src/utils/model/providers.ts`), in legacy's check order:
-/// bedrock, vertex, foundry, else firstParty.
-pub fn get_api_provider() -> &'static str {
-    let truthy = |name: &str| is_env_truthy(std::env::var(name).ok().as_deref());
-    if truthy("CLAUDE_CODE_USE_BEDROCK") {
-        "bedrock"
-    } else if truthy("CLAUDE_CODE_USE_VERTEX") {
-        "vertex"
-    } else if truthy("CLAUDE_CODE_USE_FOUNDRY") {
-        "foundry"
-    } else {
-        "firstParty"
-    }
-}
-
-/// `getHardcodedTeammateModelFallback()` (`teammateModel.ts:8-10`).
-pub fn get_hardcoded_teammate_model_fallback() -> String {
-    get_hardcoded_teammate_model_fallback_for(get_api_provider())
-}
-
-/// The provider-injected form, so a test can pin the mapping without mutating
-/// the process environment.
-pub fn get_hardcoded_teammate_model_fallback_for(provider: &str) -> String {
-    CLAUDE_OPUS_4_6_CONFIG
-        .iter()
-        .find(|(name, _)| *name == provider)
-        .map(|(_, model)| (*model).to_owned())
-        .unwrap_or_else(|| CLAUDE_OPUS_4_6_CONFIG[0].1.to_owned())
-}
-
-/// The three-state value of `getGlobalConfig().teammateDefaultModel`.
-///
-/// `getDefaultTeammateModel` (`spawnMultiAgent.ts:72-82`) distinguishes
-/// `null` (the user picked "Default" — follow the leader) from `undefined`
-/// (never configured — use the hardcoded fallback), and JS `===` makes those
-/// different branches. A plain `Option<String>` cannot express that.
+/// Stored forms of `teammateDefaultModel`. Missing and null both inherit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TeammateDefaultModel {
-    /// `undefined` — no `teammateDefaultModel` key in config.
     Unset,
-    /// `null` — explicitly "Default" in the /config picker.
     FollowLeader,
-    /// A configured model name or alias.
     Configured(String),
 }
 
-/// `parseUserSpecifiedModel` for the alias values a config can hold
-/// (`src/utils/model/model.ts`). Concrete ids pass through verbatim; the three
-/// family aliases resolve to the same ids `subagent_runner::resolve_agent_model`
-/// uses for agent definitions, so a teammate and a subagent configured `opus`
-/// reach the provider identically.
-pub fn parse_user_specified_model(model: &str) -> String {
-    match model.trim().to_ascii_lowercase().as_str() {
-        "opus" | "best" | "opusplan" => "claude-opus-4-6".to_owned(),
-        "sonnet" => "claude-sonnet-4-6".to_owned(),
-        "haiku" => "claude-haiku-4-5".to_owned(),
-        _other => model.trim().to_owned(),
-    }
-}
-
-/// `getDefaultTeammateModel(leaderModel)` (`spawnMultiAgent.ts:72-82`).
-pub fn get_default_teammate_model(
-    configured: &TeammateDefaultModel,
-    leader_model: Option<&str>,
-) -> String {
-    match configured {
-        TeammateDefaultModel::FollowLeader => leader_model
-            .filter(|model| !model.is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(get_hardcoded_teammate_model_fallback),
-        TeammateDefaultModel::Configured(model) => parse_user_specified_model(model),
-        TeammateDefaultModel::Unset => get_hardcoded_teammate_model_fallback(),
-    }
-}
-
-/// `resolveTeammateModel(inputModel, leaderModel)`
-/// (`spawnMultiAgent.ts:93-101`, exported by legacy "for testing").
-///
-/// `'inherit'` (agent frontmatter) becomes the leader's model; gh-31069 is the
-/// reason — the literal string used to reach `--model` and the provider answered
-/// "It may not exist or you may not have access".
+/// `inherit` refers to the leader's resolved deployment, not its CLI selection.
+/// All other explicit deployment IDs are opaque to the team subsystem.
 pub fn resolve_teammate_model(
     input_model: Option<&str>,
     leader_model: Option<&str>,
     configured: &TeammateDefaultModel,
-) -> String {
-    let leader = leader_model.filter(|model| !model.is_empty());
-    if input_model == Some("inherit") {
-        return leader
-            .map(str::to_owned)
-            .unwrap_or_else(|| get_default_teammate_model(configured, leader));
+) -> Option<String> {
+    let selection = input_model
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| match configured {
+            TeammateDefaultModel::Configured(id) if !id.trim().is_empty() => Some(id.as_str()),
+            _ => None,
+        });
+    match selection {
+        None | Some("inherit") => leader_model.filter(|id| !id.trim().is_empty()),
+        id => id,
     }
-    input_model
-        .filter(|model| !model.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| get_default_teammate_model(configured, leader))
+    .map(str::to_owned)
 }
 
 // ---------------------------------------------------------------------------
@@ -497,8 +419,6 @@ pub fn resolve_teammate_model(
 pub struct SpawnInheritance {
     /// `getSessionBypassPermissionsMode()`.
     pub session_bypass_permissions: bool,
-    /// `getMainLoopModelOverride()` — `--model` on the leader's own command line.
-    pub model_override: Option<String>,
     /// `getFlagSettingsPath()` — `--settings`.
     pub settings_path: Option<String>,
     /// `getInlinePlugins()` — every `--plugin-dir`.
@@ -520,7 +440,6 @@ impl Default for SpawnInheritance {
     fn default() -> Self {
         Self {
             session_bypass_permissions: false,
-            model_override: None,
             settings_path: None,
             inline_plugins: Vec::new(),
             chrome_override: None,
@@ -548,10 +467,13 @@ fn push_permission_mode_flags(flags: &mut Vec<String>, inheritance: &SpawnInheri
     }
 }
 
-fn push_common_flags(flags: &mut Vec<String>, inheritance: &SpawnInheritance) {
-    if let Some(model) = inheritance.model_override.as_deref() {
-        flags.push(format!("--model {}", shell_quote_arg(model)));
+fn push_model_flag(flags: &mut Vec<String>, model: Option<&str>) {
+    if let Some(id) = model.filter(|id| !id.trim().is_empty()) {
+        flags.push(format!("--model {}", shell_quote_arg(id)));
     }
+}
+
+fn push_common_flags(flags: &mut Vec<String>, inheritance: &SpawnInheritance) {
     if let Some(path) = inheritance.settings_path.as_deref() {
         flags.push(format!("--settings {}", shell_quote_arg(path)));
     }
@@ -570,9 +492,10 @@ fn push_chrome_flag(flags: &mut Vec<String>, inheritance: &SpawnInheritance) {
 
 /// `buildInheritedCliFlags` from `spawnUtils.ts:38-89`: includes
 /// `--teammate-mode`, excludes the `auto` permission branch.
-pub fn build_inherited_cli_flags(inheritance: &SpawnInheritance) -> String {
+pub fn build_inherited_cli_flags(inheritance: &SpawnInheritance, model: Option<&str>) -> String {
     let mut flags = Vec::new();
     push_permission_mode_flags(&mut flags, inheritance, false);
+    push_model_flag(&mut flags, model);
     push_common_flags(&mut flags, inheritance);
     // `:76-78` — unconditional, unlike every other flag here.
     flags.push(format!(
@@ -590,11 +513,15 @@ pub fn build_inherited_cli_flags(inheritance: &SpawnInheritance) -> String {
 /// `buildInheritedCliFlags` from `spawnMultiAgent.ts:208-260`: includes the
 /// `auto` permission branch, excludes `--teammate-mode`. This is the one the
 /// pane spawn handlers use.
-pub fn build_spawn_inherited_cli_flags(inheritance: &SpawnInheritance) -> String {
+pub fn build_spawn_inherited_cli_flags(
+    inheritance: &SpawnInheritance,
+    model: Option<&str>,
+) -> String {
     let mut flags = Vec::new();
     push_permission_mode_flags(&mut flags, inheritance, true);
     push_common_flags(&mut flags, inheritance);
     push_chrome_flag(&mut flags, inheritance);
+    push_model_flag(&mut flags, model);
     flags.join(" ")
 }
 
@@ -667,41 +594,6 @@ pub fn get_teammate_command(
         return exec_path.to_owned();
     }
     argv1.unwrap_or(exec_path).to_owned()
-}
-
-/// `buildInheritedCliFlags`' caller-side `--model` surgery
-/// (`spawnMultiAgent.ts:424-434`): drop any inherited `--model` *and its value*
-/// by splitting on spaces, then append the teammate's own model.
-///
-/// The filter is positional (`arr[i - 1] !== '--model'`), so this operates on the
-/// space-separated string exactly as legacy does — including the pre-existing
-/// quirk that a quoted multi-word model value leaves a stray token behind.
-/// Reproducing it is safer than "fixing" it: a different string means a
-/// different teammate command line.
-pub fn override_model_flag(inherited_flags: &str, model: Option<&str>) -> String {
-    let Some(model) = model.filter(|value| !value.is_empty()) else {
-        return inherited_flags.to_owned();
-    };
-    let tokens: Vec<&str> = inherited_flags.split(' ').collect();
-    let kept: Vec<&str> = tokens
-        .iter()
-        .enumerate()
-        .filter_map(|(index, token)| {
-            if *token == "--model" {
-                return None;
-            }
-            if index > 0 && tokens[index - 1] == "--model" {
-                return None;
-            }
-            Some(*token)
-        })
-        .collect();
-    let kept = kept.join(" ");
-    if kept.is_empty() {
-        format!("--model {}", shell_quote_arg(model))
-    } else {
-        format!("{kept} --model {}", shell_quote_arg(model))
-    }
 }
 
 /// `handleSpawnSeparateWindow`'s window name (`spawnMultiAgent.ts:577`).
@@ -1186,93 +1078,63 @@ mod tests {
     }
 
     #[test]
-    fn model_fallback_is_provider_aware() {
+    fn no_selection_or_explicit_inherit_follows_only_the_resolved_leader() {
+        use TeammateDefaultModel::{Configured, FollowLeader, Unset};
+        for config in [
+            Unset,
+            FollowLeader,
+            Configured("inherit".into()),
+            Configured(" \t".into()),
+        ] {
+            for input in [None, Some("inherit"), Some("\t")] {
+                assert_eq!(
+                    resolve_teammate_model(input, Some("Lab/QA-v2"), &config).as_deref(),
+                    Some("Lab/QA-v2")
+                );
+                for leader in [None, Some(" \t")] {
+                    assert_eq!(resolve_teammate_model(input, leader, &config), None);
+                }
+            }
+        }
+        let configured = Configured("override".into());
         assert_eq!(
-            get_hardcoded_teammate_model_fallback_for("firstParty"),
-            "claude-opus-4-6"
+            resolve_teammate_model(Some("inherit"), None, &configured),
+            None
         );
         assert_eq!(
-            get_hardcoded_teammate_model_fallback_for("bedrock"),
-            "us.anthropic.claude-opus-4-6-v1"
-        );
-        assert_eq!(
-            get_hardcoded_teammate_model_fallback_for("vertex"),
-            "claude-opus-4-6"
-        );
-        assert_eq!(
-            get_hardcoded_teammate_model_fallback_for("foundry"),
-            "claude-opus-4-6"
-        );
-        // An unknown provider must not panic; it takes the first-party id.
-        assert_eq!(
-            get_hardcoded_teammate_model_fallback_for("openai"),
-            "claude-opus-4-6"
-        );
-    }
-
-    #[test]
-    fn resolve_teammate_model_covers_every_legacy_branch() {
-        let unset = TeammateDefaultModel::Unset;
-        let follow = TeammateDefaultModel::FollowLeader;
-        let configured = TeammateDefaultModel::Configured("sonnet".to_owned());
-
-        // inputModel === 'inherit' -> leader's model, else the default.
-        assert_eq!(
-            resolve_teammate_model(Some("inherit"), Some("leader-model"), &unset),
-            "leader-model"
-        );
-        assert_eq!(
-            resolve_teammate_model(Some("inherit"), None, &unset),
-            get_hardcoded_teammate_model_fallback_for("firstParty")
-        );
-        // explicit input wins and is NOT parsed (legacy returns it as-is).
-        assert_eq!(
-            resolve_teammate_model(Some("my-model"), Some("leader-model"), &unset),
-            "my-model"
-        );
-        // undefined input -> default: configured wins over leader.
-        assert_eq!(
-            resolve_teammate_model(None, Some("leader-model"), &configured),
-            "claude-sonnet-4-6",
-            "teammateDefaultModel goes through parseUserSpecifiedModel"
-        );
-        // null config -> follow the leader.
-        assert_eq!(
-            resolve_teammate_model(None, Some("leader-model"), &follow),
-            "leader-model"
-        );
-        assert_eq!(
-            resolve_teammate_model(None, None, &follow),
-            get_hardcoded_teammate_model_fallback_for("firstParty")
-        );
-        // unset config -> hardcoded.
-        assert_eq!(
-            resolve_teammate_model(None, Some("leader-model"), &unset),
-            get_hardcoded_teammate_model_fallback_for("firstParty"),
-            "undefined config ignores the leader"
+            resolve_teammate_model(Some("inherit"), Some("leader"), &configured).as_deref(),
+            Some("leader")
         );
     }
 
     #[test]
-    fn alias_parsing_matches_the_subagent_runner_mapping() {
-        assert_eq!(parse_user_specified_model("opus"), "claude-opus-4-6");
-        assert_eq!(parse_user_specified_model(" Opus "), "claude-opus-4-6");
-        assert_eq!(parse_user_specified_model("opusplan"), "claude-opus-4-6");
-        assert_eq!(parse_user_specified_model("best"), "claude-opus-4-6");
-        assert_eq!(parse_user_specified_model("sonnet"), "claude-sonnet-4-6");
-        assert_eq!(parse_user_specified_model("haiku"), "claude-haiku-4-5");
-        assert_eq!(
-            parse_user_specified_model("claude-opus-4-7"),
-            "claude-opus-4-7"
-        );
-        assert_eq!(parse_user_specified_model("  spaced  "), "spaced");
+    fn explicit_requests_and_configured_ids_stay_literal() {
+        for id in [
+            "opus",
+            "sonnet",
+            "haiku",
+            "fable",
+            "best",
+            "OpusPlan",
+            "Lab/V2:blue",
+        ] {
+            let configured = TeammateDefaultModel::Configured(id.into());
+            assert_eq!(
+                resolve_teammate_model(None, Some("leader"), &configured).as_deref(),
+                Some(id)
+            );
+            let other = TeammateDefaultModel::Configured("different deployment".into());
+            assert_eq!(
+                resolve_teammate_model(Some(id), Some("leader"), &other).as_deref(),
+                Some(id)
+            );
+        }
     }
 
     #[test]
     fn spawn_utils_flags_include_teammate_mode_only() {
         let inheritance = SpawnInheritance {
             session_bypass_permissions: false,
-            model_override: Some("leader model".to_owned()),
             settings_path: Some("C:\\cfg\\s.json".to_owned()),
             inline_plugins: vec!["/plugins/a".to_owned()],
             chrome_override: Some(true),
@@ -1280,7 +1142,7 @@ mod tests {
             permission_mode: Some("acceptEdits".to_owned()),
             plan_mode_required: false,
         };
-        let flags = build_inherited_cli_flags(&inheritance);
+        let flags = build_inherited_cli_flags(&inheritance, Some("leader model"));
         assert!(
             flags.starts_with("--permission-mode acceptEdits "),
             "{flags}"
@@ -1298,10 +1160,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            build_spawn_inherited_cli_flags(&auto),
+            build_spawn_inherited_cli_flags(&auto, None),
             "--permission-mode auto"
         );
-        assert_eq!(build_inherited_cli_flags(&auto), "--teammate-mode auto");
+        assert_eq!(
+            build_inherited_cli_flags(&auto, None),
+            "--teammate-mode auto"
+        );
     }
 
     #[test]
@@ -1315,10 +1180,10 @@ mod tests {
         };
         // No permission flag at all (`spawnUtils.ts:47-48`).
         assert_eq!(
-            build_inherited_cli_flags(&inheritance),
+            build_inherited_cli_flags(&inheritance, None),
             "--teammate-mode in-process"
         );
-        assert_eq!(build_spawn_inherited_cli_flags(&inheritance), "");
+        assert_eq!(build_spawn_inherited_cli_flags(&inheritance, None), "");
     }
 
     #[test]
@@ -1329,7 +1194,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            build_spawn_inherited_cli_flags(&both),
+            build_spawn_inherited_cli_flags(&both, None),
             "--dangerously-skip-permissions",
             "the session-level bypass branch comes first"
         );
@@ -1338,7 +1203,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            build_spawn_inherited_cli_flags(&explicit),
+            build_spawn_inherited_cli_flags(&explicit, None),
             "--dangerously-skip-permissions"
         );
         // `auto` is NOT a bypass branch in the spawnUtils copy.
@@ -1347,7 +1212,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            build_inherited_cli_flags(&auto_only),
+            build_inherited_cli_flags(&auto_only, None),
             "--teammate-mode auto"
         );
     }
@@ -1363,7 +1228,10 @@ mod tests {
                 chrome_override: override_value,
                 ..Default::default()
             };
-            assert_eq!(build_spawn_inherited_cli_flags(&inheritance), expected);
+            assert_eq!(
+                build_spawn_inherited_cli_flags(&inheritance, None),
+                expected
+            );
         }
     }
 
@@ -1424,22 +1292,19 @@ mod tests {
     }
 
     #[test]
-    fn model_flag_override_drops_the_inherited_pair() {
-        // spawnUtils-style flags carry a --model and its value.
-        let inherited = "--model leader-model --teammate-mode tmux";
+    fn pane_flags_quote_only_the_resolved_deployment_and_preserve_other_args() {
+        let inheritance = SpawnInheritance {
+            settings_path: Some("/team config".into()),
+            ..Default::default()
+        };
         assert_eq!(
-            override_model_flag(inherited, Some("team model")),
-            "--teammate-mode tmux --model 'team model'"
+            build_spawn_inherited_cli_flags(&inheritance, Some("team model")),
+            "--settings '/team config' --model 'team model'"
         );
-        // Empty inherited flags yield just the teammate's model.
         assert_eq!(
-            override_model_flag("", Some("m1")),
-            "--model m1",
-            "legacy's ternary avoids a leading space"
+            build_spawn_inherited_cli_flags(&inheritance, None),
+            "--settings '/team config'"
         );
-        // No model -> inherited untouched.
-        assert_eq!(override_model_flag(inherited, None), inherited);
-        assert_eq!(override_model_flag(inherited, Some("")), inherited);
     }
 
     #[test]

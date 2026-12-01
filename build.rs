@@ -6,6 +6,7 @@
 // runs 30/30; the same flag is safe for release builds and does not change
 // behaviour.
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if os != "windows" {
         return;

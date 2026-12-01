@@ -17,6 +17,10 @@ impl AddDirState {
         state
     }
 
+    pub(super) fn insert_text(&mut self, text: &str) {
+        self.input.insert_str(text);
+    }
+
     pub fn apply(&mut self, key: OverlayKey) -> Option<Option<(String, bool)>> {
         match key {
             OverlayKey::Char(character) => {

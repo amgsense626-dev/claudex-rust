@@ -8,9 +8,8 @@
 //!   [`is_in_process_enabled`] and the pane-backend pre-flight
 //!   (`spawnMultiAgent.ts:1040-1078`).
 //! * [`handle_spawn_in_process`] — registers the teammate and returns the runner
-//!   config in [`SpawnOutcome::runner_config`]; no terminal involved. Nothing
-//!   starts that config yet — the in-process turn loop is unported (see the note
-//!   at the top of [`crate::swarm::runner`]).
+//!   config in [`SpawnOutcome::runner_config`]; starting the turn loop is the
+//!   caller's responsibility. No terminal is involved.
 //! * [`handle_spawn_splitpane`] / [`handle_spawn_separate_window`] — the two
 //!   tmux/iTerm2 shapes, which build the *exact* command line legacy pastes into
 //!   a pane and then ask a [`PaneBackend`] to run it.
@@ -30,7 +29,7 @@ use super::state::{Clock, MailboxEntry, SwarmStore, TeamMember, iso_from_millis,
 use super::teammate::{
     ColorPool, SpawnInheritance, build_pane_spawn_command, build_spawn_inherited_cli_flags,
     build_teammate_identity_args, clear_teammate_colors, get_assigned_teammate_color,
-    override_model_flag, resolve_teammate_model, teammate_window_name,
+    resolve_teammate_model, teammate_window_name,
 };
 use super::{SWARM_SESSION_NAME, TEAM_LEAD_NAME, shell_quote_arg};
 use anyhow::Result;
@@ -424,7 +423,7 @@ pub struct SpawnContext {
     pub session_id: String,
     /// `getCwd()`.
     pub cwd: String,
-    /// `getAppState().mainLoopModel`.
+    /// Effective deployment of the leader that requested this spawn.
     pub leader_model: Option<String>,
     /// `getGlobalConfig().teammateDefaultModel`.
     pub teammate_default_model: super::teammate::TeammateDefaultModel,
@@ -714,9 +713,7 @@ impl std::error::Error for SpawnError {}
 pub struct SpawnOutcome {
     pub output: SpawnOutput,
     pub context: TeamContextState,
-    /// `Some` only for the in-process handler. There is no runner entry point
-    /// to hand it to yet — see the note at the top of
-    /// [`crate::swarm::runner`]; the turn loop is unported.
+    /// `Some` only for the in-process handler, for [`super::runner::run_in_process_teammate`].
     pub runner_config: Option<RunnerConfig>,
     /// The task-registration side effect for a pane teammate
     /// (`registerOutOfProcessTeammateTask`). `Some` only for the pane handlers.
@@ -790,7 +787,7 @@ pub fn handle_spawn_splitpane(
     }
 
     // 8. the spawn command (401-440).
-    let command = build_splitpane_command(
+    let command = build_teammate_command(
         input,
         context,
         &teammate_id,
@@ -798,7 +795,8 @@ pub fn handle_spawn_splitpane(
         &team_name,
         &teammate_color,
         &working_dir,
-        state,
+        model.as_deref(),
+        state.permission_mode(),
     );
 
     // 9. send it (444). Outside tmux the external swarm socket is used.
@@ -859,7 +857,7 @@ pub fn handle_spawn_splitpane(
     //     does send the command before checking the team exists.
     let member = build_member(
         input,
-        &model,
+        model.as_deref(),
         &teammate_id,
         &sanitized_name,
         &teammate_color,
@@ -892,7 +890,7 @@ pub fn handle_spawn_splitpane(
             teammate_id: teammate_id.clone(),
             agent_id: teammate_id,
             agent_type: input.agent_type.clone(),
-            model: Some(model),
+            model,
             name: sanitized_name,
             color: Some(teammate_color),
             tmux_session_name: session_name.to_owned(),
@@ -908,9 +906,8 @@ pub fn handle_spawn_splitpane(
     })
 }
 
-/// The command `handleSpawnSplitPane` pastes into the pane
-/// (`spawnMultiAgent.ts:401-440`).
-fn build_splitpane_command(
+/// Command shared by split-pane and separate-window launches.
+fn build_teammate_command(
     input: &SpawnInput,
     context: &SpawnContext,
     teammate_id: &str,
@@ -918,7 +915,8 @@ fn build_splitpane_command(
     team_name: &str,
     color: &str,
     working_dir: &str,
-    state: &TeamContextState,
+    model: Option<&str>,
+    permission_mode: Option<String>,
 ) -> String {
     let binary = super::teammate::get_teammate_command(
         std::env::var(super::TEAMMATE_COMMAND_ENV_VAR)
@@ -941,25 +939,12 @@ fn build_splitpane_command(
     );
     let inheritance = SpawnInheritance {
         plan_mode_required: input.plan_mode_required.unwrap_or(false),
-        permission_mode: state.permission_mode(),
+        permission_mode,
         ..context.inheritance.clone()
     };
-    let flags = build_spawn_inherited_cli_flags(&inheritance);
-    // `:424-434` — the teammate's own model replaces an inherited --model.
-    let flags = override_model_flag(&flags, Some(&model_or_none(input, context)));
+    let flags = build_spawn_inherited_cli_flags(&inheritance, model);
     let env_str = super::teammate::build_inherited_env_vars();
     build_pane_spawn_command(working_dir, &env_str, &binary, &identity, &flags)
-}
-
-/// The `model` a caller with no explicit request still gets resolved for; an
-/// empty result means "no --model flag", which legacy can produce when
-/// `resolveTeammateModel` is handed `''` — but not in the normal path.
-fn model_or_none(input: &SpawnInput, context: &SpawnContext) -> String {
-    resolve_teammate_model(
-        input.model.as_deref(),
-        context.leader_model.as_deref(),
-        &context.teammate_default_model,
-    )
 }
 
 impl TeamContextState {
@@ -973,7 +958,7 @@ impl TeamContextState {
 
 fn build_member(
     input: &SpawnInput,
-    model: &str,
+    model: Option<&str>,
     teammate_id: &str,
     sanitized_name: &str,
     color: &str,
@@ -986,7 +971,7 @@ fn build_member(
         agent_id: teammate_id.to_owned(),
         name: sanitized_name.to_owned(),
         agent_type: input.agent_type.clone(),
-        model: Some(model.to_owned()),
+        model: model.map(str::to_owned),
         prompt: Some(input.prompt.clone()),
         color: Some(color.to_owned()),
         plan_mode_required: input.plan_mode_required,
@@ -1035,36 +1020,16 @@ pub fn handle_spawn_separate_window(
         .map_err(|error| SpawnError(error.to_string()))?
         .map_err(|stderr| SpawnError(format!("Failed to create tmux window: {stderr}")))?;
 
-    let binary = super::teammate::get_teammate_command(
-        std::env::var(super::TEAMMATE_COMMAND_ENV_VAR)
-            .ok()
-            .as_deref(),
-        false,
-        &std::env::current_exe()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| "claudex".to_owned()),
-        Some("claudex"),
-    );
-    let identity = build_teammate_identity_args(
+    let command = build_teammate_command(
+        input,
+        context,
         &teammate_id,
         &sanitized_name,
         &team_name,
         &color,
-        &context.session_id,
-        input.plan_mode_required.unwrap_or(false),
-        input.agent_type.as_deref(),
-    );
-    let inheritance = SpawnInheritance {
-        plan_mode_required: input.plan_mode_required.unwrap_or(false),
-        ..context.inheritance.clone()
-    };
-    let flags = override_model_flag(&build_spawn_inherited_cli_flags(&inheritance), Some(&model));
-    let command = build_pane_spawn_command(
         &working_dir,
-        &super::teammate::build_inherited_env_vars(),
-        &binary,
-        &identity,
-        &flags,
+        model.as_deref(),
+        context.inheritance.permission_mode.clone(),
     );
 
     // send-keys -t <session>:<window> ... Enter (`:650-662`).
@@ -1114,7 +1079,7 @@ pub fn handle_spawn_separate_window(
 
     let member = build_member(
         input,
-        &model,
+        model.as_deref(),
         &teammate_id,
         &sanitized_name,
         &color,
@@ -1146,7 +1111,7 @@ pub fn handle_spawn_separate_window(
             teammate_id: teammate_id.clone(),
             agent_id: teammate_id,
             agent_type: input.agent_type.clone(),
-            model: Some(model),
+            model,
             name: sanitized_name,
             color: Some(color),
             tmux_session_name: SWARM_SESSION_NAME.to_owned(),
@@ -1214,7 +1179,7 @@ pub fn handle_spawn_in_process(
         &input.prompt,
         Some(&color),
         input.plan_mode_required.unwrap_or(false),
-        Some(&model),
+        model.as_deref(),
         &context.session_id,
         None,
     )?;
@@ -1226,7 +1191,7 @@ pub fn handle_spawn_in_process(
         task_id: runtime.task_id.clone(),
         prompt: input.prompt.clone(),
         description: input.description.clone(),
-        model: Some(model.clone()),
+        model: model.clone(),
         agent_tools: context.agent_tools.clone(),
         // `agentDefinition` is narrowed at the boundary to what the loop reads:
         // `tools` (`inProcessRunner.ts:982`), `getSystemPrompt()` (`:941-945`),
@@ -1294,7 +1259,7 @@ pub fn handle_spawn_in_process(
 
     let member = build_member(
         input,
-        &model,
+        model.as_deref(),
         &teammate_id,
         &sanitized_name,
         &color,
@@ -1315,7 +1280,7 @@ pub fn handle_spawn_in_process(
             teammate_id: teammate_id.clone(),
             agent_id: teammate_id,
             agent_type: input.agent_type.clone(),
-            model: Some(model),
+            model,
             name: sanitized_name,
             color: Some(color),
             tmux_session_name: "in-process".to_owned(),
@@ -2486,8 +2451,10 @@ mod tests {
         assert!(command.contains("--team-name alpha"), "{command}");
         assert!(command.contains("--agent-color red"), "{command}");
         assert!(command.contains("--parent-session-id sess-1"), "{command}");
-        // The teammate model always lands, replacing any inherited --model.
-        assert!(command.contains("--model claude-opus-4-6"), "{command}");
+        assert!(
+            !command.contains("--model"),
+            "no known deployment: {command}"
+        );
         assert!(
             !command.contains("--teammate-mode"),
             "the spawnMultiAgent flag builder is the one used here: {command}"
@@ -2499,7 +2466,7 @@ mod tests {
         assert_eq!(file.members[1].agent_id, "tester@alpha");
         assert_eq!(file.members[1].tmux_pane_id, "%1");
         assert_eq!(file.members[1].backend_type.as_deref(), Some("tmux"));
-        assert_eq!(file.members[1].model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(file.members[1].model, None);
         // `joinedAt` is the injected instant, exactly. Before the clock seam this
         // field could only be asserted as "non-zero", so a regression that wrote
         // seconds, or wrote it from a different call than `spawnedAt`, passed.
@@ -2531,6 +2498,105 @@ mod tests {
         assert_eq!(task.description, "tester: write the tests");
         assert_eq!(task.permission_mode, "default");
         assert!(!task.is_idle);
+    }
+
+    #[test]
+    fn resolved_deployment_reaches_every_runner_and_member_or_is_omitted() {
+        use super::super::Json;
+        use super::super::runner::{
+            TurnExecutor, TurnLoopOptions, TurnRequest, run_in_process_teammate,
+        };
+        use super::super::teammate::TeammateDefaultModel::{Configured, Unset};
+
+        struct OneTurn(Vec<Option<String>>);
+        impl TurnExecutor for OneTurn {
+            fn run_turn(&mut self, request: &TurnRequest<'_>) -> Result<Vec<Json>, String> {
+                self.0.push(request.model.map(str::to_owned));
+                request.lifecycle_abort.abort();
+                Ok(Vec::new())
+            }
+        }
+
+        for (split, availability) in [
+            (
+                None,
+                BackendAvailability {
+                    is_non_interactive: true,
+                    ..Default::default()
+                },
+            ),
+            (Some(true), pane_availability()),
+            (Some(false), pane_availability()),
+        ] {
+            for (requested, configured, leader, expected) in [
+                (None, Unset, None, None),
+                (None, Unset, Some("Lab/QA.v2"), Some("Lab/QA.v2")),
+                (Some("inherit"), Configured("other".into()), None, None),
+                (
+                    None,
+                    Configured("haiku".into()),
+                    Some("leader"),
+                    Some("haiku"),
+                ),
+                (
+                    Some("opus"),
+                    Configured("other".into()),
+                    Some("leader"),
+                    Some("opus"),
+                ),
+            ] {
+                let (_dir, store) = store();
+                seed_team(&store, "alpha");
+                let backend = Arc::new(RecordingBackend::new("tmux", true));
+                let mut context = isolated_context(store.clone(), backend.clone(), "s", "/repo");
+                context.leader_model = leader.map(str::to_owned);
+                context.teammate_default_model = configured;
+                let input = SpawnInput {
+                    model: requested.map(str::to_owned),
+                    use_splitpane: split,
+                    ..input()
+                };
+                let spawn = spawn_teammate(
+                    &input,
+                    &context,
+                    &TeamContextState::default(),
+                    &availability,
+                )
+                .expect("spawn");
+                let value = expected.map(|id| Json::String(id.to_owned()));
+                assert_eq!(spawn.output.to_json().get("model"), value.as_ref());
+                let file = store.read_team_file_json("alpha").expect("team");
+                let members = file.get("members").unwrap().as_array().unwrap();
+                assert_eq!(members[1].get("model"), value.as_ref());
+
+                if split.is_none() {
+                    assert!(backend.calls().is_empty());
+                    assert_eq!(spawn.registered_task.unwrap().model.as_deref(), expected);
+                    let mut capture = OneTurn(Vec::new());
+                    let result = run_in_process_teammate(
+                        &store,
+                        &spawn.runner_config.unwrap(),
+                        &mut capture,
+                        &mut TurnLoopOptions::default(),
+                        &mut |_| {},
+                    );
+                    assert!(result.success);
+                    assert_eq!(capture.0, [expected.map(str::to_owned)]);
+                } else {
+                    let command = sent_command(&backend);
+                    assert_eq!(
+                        command.matches(" --model ").count(),
+                        usize::from(expected.is_some())
+                    );
+                    if let Some(id) = expected {
+                        assert!(
+                            command.ends_with(&format!(" --model {}", shell_quote_arg(id))),
+                            "{command}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2819,7 +2885,7 @@ mod tests {
             outcome.registered_task.expect("task").task_id
         );
         assert_eq!(config.prompt, "write the tests");
-        assert_eq!(config.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(config.model, None);
         assert!(config.task_id.starts_with('t'));
 
         // The leader is auto-registered because there was no leadAgentId.
@@ -2878,8 +2944,8 @@ mod tests {
         let command = sent_command(&backend);
         assert!(command.contains("--plan-mode-required"), "{command}");
         assert!(command.contains("--agent-type researcher"), "{command}");
-        // 'inherit' -> leader model, and the leader here is unset so the default.
-        assert_eq!(outcome.output.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(outcome.output.model, None);
+        assert!(!command.contains("--model"), "{command}");
         assert!(command.starts_with("cd /tmp && "), "{command}");
         assert_eq!(outcome.output.plan_mode_required, Some(true));
         let task = outcome.registered_task.expect("task");
@@ -3135,10 +3201,7 @@ mod tests {
         let context = isolated_context(store.clone(), backend.clone(), "sess-1", "/repo");
 
         let mut request = agent_request("tester");
-        // An explicit model keeps the byte-exact expectation below independent of
-        // the host's API provider: `resolve_teammate_model` passes a non-empty
-        // `input.model` through verbatim (`spawnMultiAgent.ts:93-101`), while an
-        // absent one resolves to the provider's hardcoded fallback.
+        // A literal deployment is part of the serialized spawn receipt.
         request.model = Some("claude-test-model".to_owned());
         let spawned = super::spawn_teammate_for_agent_tool(
             &request,

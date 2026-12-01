@@ -158,8 +158,27 @@ impl ProviderManagerState {
         self.catalog.provider(id)
     }
 
+    pub(super) fn text_input_active(&self) -> bool {
+        matches!(self.screen, ProviderManagerScreen::EditText { .. })
+    }
+
+    pub(super) fn insert_text(&mut self, text: &str) -> ProviderManagerOutcome {
+        if self.text_input_active() {
+            self.input.insert_str(text);
+            ProviderManagerOutcome::Redraw
+        } else {
+            ProviderManagerOutcome::Ignore
+        }
+    }
+
     pub fn apply(&mut self, key: OverlayKey) -> ProviderManagerOutcome {
         match key {
+            OverlayKey::Char(character)
+                if matches!(self.screen, ProviderManagerScreen::EditText { .. }) =>
+            {
+                self.input.insert_char(character);
+                ProviderManagerOutcome::Redraw
+            }
             OverlayKey::Up | OverlayKey::Char('k') => {
                 self.move_focus(-1);
                 ProviderManagerOutcome::Redraw
@@ -202,14 +221,6 @@ impl ProviderManagerState {
             OverlayKey::Right => {
                 if matches!(self.screen, ProviderManagerScreen::EditText { .. }) {
                     self.input.move_right();
-                    ProviderManagerOutcome::Redraw
-                } else {
-                    ProviderManagerOutcome::Ignore
-                }
-            }
-            OverlayKey::Char(character) => {
-                if matches!(self.screen, ProviderManagerScreen::EditText { .. }) {
-                    self.input.insert_char(character);
                     ProviderManagerOutcome::Redraw
                 } else {
                     ProviderManagerOutcome::Ignore
@@ -724,6 +735,74 @@ mod tests {
     }
 
     #[test]
+    fn provider_text_editor_accepts_pasted_text_and_treats_jk_as_text() {
+        let mut state = ProviderManagerState::new(catalog());
+        assert_eq!(state.insert_text("ignored"), ProviderManagerOutcome::Ignore);
+        state.show_detail("one");
+        state.apply(OverlayKey::Down);
+        state.apply(OverlayKey::Down);
+        state.apply(OverlayKey::Submit);
+        state.input.set_text("/v1/");
+        state.input.end();
+        state.input.move_left();
+        assert_eq!(state.insert_text("界jk"), ProviderManagerOutcome::Redraw);
+        assert_eq!(state.input.text(), "/v1界jk/");
+        assert_eq!(
+            state.apply(OverlayKey::Char('k')),
+            ProviderManagerOutcome::Redraw
+        );
+        assert_eq!(state.input.text(), "/v1界jkk/");
+        assert_eq!(
+            state.apply(OverlayKey::Char('j')),
+            ProviderManagerOutcome::Redraw
+        );
+        assert_eq!(state.input.text(), "/v1界jkkj/");
+    }
+
+    #[test]
+    fn host_routes_paste_only_to_the_active_provider_text_editor() {
+        use super::super::{HistoryStore, InputEvent, InteractiveOutcome, InteractiveState};
+
+        let now = std::time::Instant::now();
+        let mut catalog = catalog();
+        catalog.providers[0].base_url = None;
+        let mut state = InteractiveState::with_history(
+            HistoryStore::in_memory("project", Some("s".into())),
+            (100, 24),
+        );
+        state.provider_manager = Some(ProviderManagerState::new(catalog));
+        assert_eq!(
+            state.apply(InputEvent::Paste("ignored".into()), now),
+            InteractiveOutcome::Ignore
+        );
+        for event in [
+            InputEvent::Submit,
+            InputEvent::Down,
+            InputEvent::Down,
+            InputEvent::Submit,
+        ] {
+            state.apply(event, now);
+        }
+        assert_eq!(
+            state.apply(InputEvent::Paste("one\ntwo".into()), now),
+            InteractiveOutcome::Ignore
+        );
+        let url = "http://127.0.0.1:9/v1";
+        assert_eq!(
+            state.apply(InputEvent::Paste(url.into()), now),
+            InteractiveOutcome::Redraw
+        );
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::ProviderManager(ProviderManagerAction::Edit {
+                provider_id: "one".into(),
+                field: ProviderManagerField::BaseUrl,
+                value: url.into(),
+            })
+        );
+    }
+
+    #[test]
     fn edit_card_closes_its_right_border_and_indents_its_footer() {
         let mut state = ProviderManagerState::new(catalog());
         state.show_detail("one");
@@ -784,8 +863,8 @@ mod tests {
         state.apply(OverlayKey::Submit);
 
         assert_eq!(state.input.text(), "stored-secret-key");
-        let text = plain_rows(&state.render(100, &crate::tty::theme::Theme::from_name("dark")))
-            .join("\n");
+        let text =
+            plain_rows(&state.render(100, &crate::tty::theme::Theme::from_name("dark"))).join("\n");
         assert!(!text.contains("stored-secret-key"), "{text}");
         assert!(text.contains("••••••••••••••••"), "{text}");
         assert_eq!(

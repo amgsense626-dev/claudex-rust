@@ -1,5 +1,5 @@
 //! Portable core of legacy `src/utils/Cursor.ts`: grapheme-cluster motion,
-//! display-width measurement and hard wrapping for the prompt buffer.
+//! display-width measurement and word-preferred wrapping for prompt input.
 //!
 //! The legacy file is 1,530 lines because it carries three things a terminal
 //! prompt needs and one it does not:
@@ -24,24 +24,12 @@
 //! * ICU's word dictionaries. `word_breaks` documents that divergence at
 //!   length; this module reuses its `next_word` / `prev_word` rather than
 //!   inventing a second approximation.
-//! * `wrap-ansi`'s ANSI-aware word wrapping. The prompt buffer holds plain
-//!   text (pastes are ANSI-stripped in `tty::normalize_pasted_text`), and the
-//!   viewport paints it as ratatui spans, so one cell model covers the buffer:
-//!   [`MeasuredText`] wraps through [`super::wrap::wrap`] — `wrapAnsi(text,
-//!   columns, { trim: false, hard: true })`, the exact call
-//!   `markdown::wrap_styled` makes — and measures each row with the same cell
-//!   rule that wrapper uses (control characters, tab included, are zero
-//!   columns; wide characters and combining marks are measured by
-//!   `unicode-width`). Hard breaks are per Unicode scalar, as that wrapper
-//!   specifies, so wide characters, combining marks and tabs break where the
-//!   transcript breaks them.
-//!
-//!   Two divergences from legacy's `MeasuredText`, both observable only
-//!   through the painter: a continuation row keeps its leading spaces
-//!   (legacy's `getWrappedText` trims them and `getOffsetFromPosition` adds
-//!   them back), and an escape sequence in the buffer falls outside the
-//!   row-offset walk below. The paste path cannot produce the latter, and
-//!   legacy's own `indexOf` mapping throws on it.
+//! * ANSI-aware wrapping. [`MeasuredText`] wraps plain input at grapheme
+//!   boundaries, preserving spaces and preferring whole words. Each row maps
+//!   the painted cells back to character offsets in the input. A grapheme
+//!   wider than the available columns is painted as one `…` and retains its
+//!   full range of source characters. Controls, including tabs, occupy zero
+//!   cells. CR, LF and CRLF each end one logical row.
 //! * `Intl.Segmenter`'s full UAX#29 table. [`grapheme_boundaries`] implements
 //!   the extended-grapheme-cluster rules the prompt actually meets — combining
 //!   marks, emoji modifiers, ZWJ sequences, flags, Hangul syllables, CRLF and
@@ -271,23 +259,6 @@ pub fn display_width(text: &str) -> usize {
     ratatui::text::Span::raw(text).width()
 }
 
-/// The width a WRAPPED row is measured with: [`display_width`] over the text
-/// with control characters removed.
-///
-/// `unicode-width` gives a tab (and every other C0 control) one column, while
-/// [`super::wrap`]'s `visible_width` gives it zero — the Bun `wrapAnsi` rule
-/// the wrapper is pinned to. Measuring a row through the raw [`display_width`]
-/// would therefore report a tab row wider than the row the wrapper produced,
-/// and `position`/`offset_at` would place the caret one cell off on it. The
-/// painter still prints the tab itself; see the module note on tabs.
-fn cell_width(text: &str) -> usize {
-    let printable: String = text
-        .chars()
-        .filter(|character| !character.is_control())
-        .collect();
-    display_width(&printable)
-}
-
 /// `String.prototype.normalize('NFC')`: Rust has no stable NFC, so use the
 /// same `icu_normalizer` call `config::normalize_path_nfc` uses.
 pub fn normalize_nfc(text: &str) -> String {
@@ -296,15 +267,15 @@ pub fn normalize_nfc(text: &str) -> String {
         .into_owned()
 }
 
-/// One visual row produced by [`MeasuredText`]. `start`/`end` are char
-/// offsets; `end` excludes the newline that terminates the row. `width` is the
-/// row's own display width under the wrapper's cell model (control characters,
-/// a tab included, are zero columns), measured over exactly the characters
-/// [`MeasuredText::line_text`] returns.
+/// One visual row produced by [`MeasuredText`]. `start`/`end` are original
+/// char offsets; `bytes` addresses the rendered row without rescanning the
+/// entire draft, and `clusters` addresses the row in the grapheme map.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WrappedLine {
     start: usize,
     end: usize,
+    bytes: std::ops::Range<usize>,
+    clusters: std::ops::Range<usize>,
     width: usize,
     logical_row: usize,
     first_in_logical_row: bool,
@@ -351,12 +322,11 @@ impl WrappedLine {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeasuredText {
     text: String,
+    display: Option<String>,
     columns: usize,
     /// Char offsets of grapheme boundaries, ascending, `[0, …, len]`.
     boundaries: Vec<usize>,
-    /// `widths[i]` is the display width from the start of the text to
-    /// `boundaries[i]`. Always one longer than `boundaries` would suggest:
-    /// `widths.len() == boundaries.len()`.
+    /// Cumulative painted cell widths at the corresponding source boundaries.
     widths: Vec<usize>,
     lines: Vec<WrappedLine>,
 }
@@ -376,17 +346,52 @@ impl MeasuredText {
     fn from_text(text: String, columns: usize) -> Self {
         let columns = columns.max(1);
         let boundaries = grapheme_boundaries(&text);
-        let characters: Vec<char> = text.chars().collect();
+        let mut chars = text.chars();
+        let mut byte = 0;
+        let mut display: Option<String> = None;
+        let mut bytes = Vec::with_capacity(boundaries.len());
         let mut widths = Vec::with_capacity(boundaries.len());
+        let mut width = 0;
+        bytes.push(0);
         widths.push(0);
         for pair in boundaries.windows(2) {
-            let cluster: String = characters[pair[0]..pair[1]].iter().collect();
-            let width = widths.last().copied().unwrap_or(0) + cell_width(&cluster);
+            let end = byte
+                + chars
+                    .by_ref()
+                    .take(pair[1] - pair[0])
+                    .map(char::len_utf8)
+                    .sum::<usize>();
+            let cluster = &text[byte..end];
+            let cells = if cluster.chars().next().is_some_and(char::is_control) {
+                0
+            } else {
+                display_width(cluster)
+            };
+            if cells > columns {
+                display
+                    .get_or_insert_with(|| text[..byte].to_owned())
+                    .push('…');
+                width += 1;
+            } else {
+                if let Some(display) = &mut display {
+                    display.push_str(cluster);
+                }
+                width += cells;
+            }
+            byte = end;
+            bytes.push(display.as_ref().map_or(byte, String::len));
             widths.push(width);
         }
-        let lines = wrap_lines(&text, &characters, columns);
+        let lines = wrap_lines(
+            display.as_deref().unwrap_or(&text),
+            &boundaries,
+            &bytes,
+            &widths,
+            columns,
+        );
         Self {
             text,
+            display,
             columns,
             boundaries,
             widths,
@@ -437,42 +442,10 @@ impl MeasuredText {
             .saturating_sub(1)
     }
 
-    /// Display width from the start of the text to char `offset`.
-    ///
-    /// `offset` need not be a grapheme boundary: a `hard` break is per Unicode
-    /// scalar, so a wrapped row can start or end inside a cluster (see
-    /// [`super::wrap`]). A prefix that ends inside one adds the measured width
-    /// of the cluster's own prefix, which is how the wrapper measures the row
-    /// that begins there.
-    fn width_at(&self, offset: usize) -> usize {
-        let offset = offset.min(self.len());
-        let index = self.boundary_index(offset);
-        let boundary = self.boundaries[index];
-        let base = self.widths[index];
-        if boundary == offset {
-            return base;
-        }
-        let prefix: String = self
-            .text
-            .chars()
-            .skip(boundary)
-            .take(offset - boundary)
-            .collect();
-        base + cell_width(&prefix)
-    }
-
-    fn byte_offset(&self, char_offset: usize) -> usize {
-        self.text
-            .char_indices()
-            .nth(char_offset)
-            .map(|(byte, _)| byte)
-            .unwrap_or(self.text.len())
-    }
-
-    /// The text of one visual row, newline excluded.
+    /// The painted text of one visual row, newline excluded.
     pub fn line_text(&self, index: usize) -> &str {
         let line = self.line_or_last(index);
-        &self.text[self.byte_offset(line.start)..self.byte_offset(line.end)]
+        &self.display.as_deref().unwrap_or(&self.text)[line.bytes.clone()]
     }
 
     /// Display width of one visual row.
@@ -483,66 +456,47 @@ impl MeasuredText {
     /// `getPositionFromOffset` (`:1429-1481`): the visual row containing
     /// `offset` and the display column inside it.
     ///
-    /// One deliberate difference from legacy: an offset exactly at a *hard*
-    /// wrap boundary belongs to the end of the earlier row, not the start of
-    /// the next. Legacy's `offset < nextLine.startOffset` test maps it forward,
-    /// which makes End on a wrapped row paint the caret on the following row
-    /// and makes Up skip a row. Logical newlines keep legacy's answer because
-    /// their next row starts one char later.
+    /// A shared wrap offset defaults to the end of the earlier visual row.
     pub fn position(&self, offset: usize) -> (usize, usize) {
-        let offset = self.snap(offset);
-        let mut line_index = self.lines.len() - 1;
-        for (index, line) in self.lines.iter().enumerate() {
-            let next_start = self
-                .lines
-                .get(index + 1)
-                .map(|next| next.start)
-                .unwrap_or(usize::MAX);
-            let at_hard_wrap_end =
-                offset == line.end && !line.ends_with_newline && index + 1 < self.lines.len();
-            if offset >= line.start && (offset < next_start || at_hard_wrap_end) {
-                line_index = index;
-                break;
-            }
-        }
-        let line = &self.lines[line_index];
-        let column = self
-            .width_at(offset.min(line.end))
-            .saturating_sub(self.width_at(line.start));
-        (line_index, column)
+        self.position_on_row(offset, None)
+    }
+
+    /// Snap a source char offset to its grapheme start. At a soft break the
+    /// offset also names the start of the continuation; a vertical move can
+    /// request that row instead. An unrelated or out-of-range row is ignored.
+    pub(super) fn position_on_row(
+        &self,
+        offset: usize,
+        preferred: Option<usize>,
+    ) -> (usize, usize) {
+        let cluster = self.boundary_index(offset);
+        let row = preferred
+            .filter(|&row| {
+                self.lines.get(row).is_some_and(|line| {
+                    line.clusters.start <= cluster && cluster <= line.clusters.end
+                })
+            })
+            .unwrap_or_else(|| {
+                self.lines
+                    .partition_point(|line| line.clusters.end < cluster)
+            });
+        (
+            row,
+            self.widths[cluster] - self.widths[self.lines[row].clusters.start],
+        )
     }
 
     /// `getOffsetFromPosition` (`:1386-1422`): the char offset at display
-    /// `column` on visual row `line`, clamped to that row.
-    ///
-    /// A row may begin or end inside a grapheme cluster, because the shared
-    /// wrapper breaks per Unicode scalar. The walk below therefore starts at
-    /// the row's own offset (not at the containing cluster's start) and clips
-    /// every step to `line.end`, so a partial cluster still measures with the
-    /// text the row actually paints.
+    /// `column` on visual row `line`. Inside a wide glyph, pick its start.
     pub fn offset_at(&self, line: usize, column: usize) -> usize {
-        let index = line.min(self.lines.len() - 1);
-        let line = &self.lines[index];
-        let mut offset = line.start;
-        let mut width = 0usize;
-        while offset < line.end {
-            let next = self.boundaries[self.boundary_index(offset) + 1].min(line.end);
-            let cluster_width = self.width_at(next).saturating_sub(self.width_at(offset));
-            if width + cluster_width > column {
-                return offset;
-            }
-            width += cluster_width;
-            offset = next;
+        let line = self.line_or_last(line);
+        if column > line.width && line.ends_with_newline {
+            return self.boundaries[line.clusters.end + 1];
         }
-        if column > width && line.ends_with_newline {
-            // Past the end of a logical line: the next row's start is the
-            // position after the newline (both for `\n` and for `\r\n`).
-            return self
-                .lines
-                .get(index + 1)
-                .map_or((line.end + 1).min(self.len()), |next| next.start);
-        }
-        line.end
+        let widths = &self.widths[line.clusters.start..=line.clusters.end];
+        let target = widths[0].saturating_add(column);
+        let count = widths.partition_point(|&width| width <= target);
+        self.boundaries[line.clusters.start + count - 1]
     }
 
     /// `nextOffset` (`:1496-1501`): first grapheme boundary after `offset`,
@@ -580,61 +534,89 @@ impl MeasuredText {
     }
 }
 
-/// Wrap `text` with the tree's one wrapper and map the produced rows back onto
-/// char offsets.
-///
-/// The wrapper is [`super::wrap::wrap`] — `wrapAnsi(text, columns, { trim:
-/// false, hard: true })`, the same call [`super::markdown::wrap_styled`] makes
-/// — which is what legacy's `measureWrappedText` (`Cursor.ts:1293-1297`) runs
-/// before splitting on `\n`. It inserts a `\n` at every break and folds
-/// `\r`/`\r\n` into one break; it never edits another character, so each output
-/// row is exactly the next `row.chars().count()` characters of the source.
-/// That identity is the mapping: no second wrapping implementation, and no
-/// `indexOf` search (legacy's throws when a row cannot be found).
-///
-/// Newlines force a row; a trailing newline produces a trailing empty row,
-/// which is what lets the caret sit on the blank line after `foo\n`.
-fn wrap_lines(text: &str, characters: &[char], columns: usize) -> Vec<WrappedLine> {
-    let wrapped = super::wrap::wrap(text, columns);
-    let rows: Vec<&str> = wrapped.split('\n').collect();
-    let mut lines = Vec::with_capacity(rows.len());
-    let mut offset = 0usize;
-    let mut logical_row = 0usize;
+/// Keep separator spaces and prefer whole words. A long word uses the current
+/// row unless starting it on the next row would save a hard break, as in
+/// `wrapAnsi({ hard: true, trim: false })`. Never break inside a grapheme.
+fn wrap_lines(
+    display: &str,
+    boundaries: &[usize],
+    bytes: &[usize],
+    widths: &[usize],
+    columns: usize,
+) -> Vec<WrappedLine> {
+    let count = boundaries.len() - 1;
+    let glyph = |index: usize| &display[bytes[index]..bytes[index + 1]];
+    let mut lines = Vec::new();
+    let mut logical_row = 0;
     let mut first_in_logical_row = true;
-    for (index, row) in rows.iter().enumerate() {
-        let start = offset;
-        let end = (start + row.chars().count()).min(characters.len());
-        let mut next = end;
-        let mut ends_with_newline = false;
-        if index + 1 < rows.len() {
-            // A CRLF pair is one break, exactly as the wrapper treats it.
-            if characters.get(next) == Some(&'\r') {
-                next += 1;
-                ends_with_newline = true;
-            }
-            if characters.get(next) == Some(&'\n') {
-                next += 1;
-                ends_with_newline = true;
-            }
-        }
+    let mut start = 0;
+    let mut emit = |end: usize, newline: bool| {
         lines.push(WrappedLine {
-            start,
-            end,
-            width: cell_width(row),
+            start: boundaries[start],
+            end: boundaries[end],
+            bytes: bytes[start]..bytes[end],
+            clusters: start..end,
+            width: widths[end] - widths[start],
             logical_row,
             first_in_logical_row,
-            ends_with_newline,
+            ends_with_newline: newline,
         });
-        offset = next;
-        logical_row += usize::from(ends_with_newline);
-        first_in_logical_row = ends_with_newline;
+        start = end + usize::from(newline);
+        first_in_logical_row = newline;
+        logical_row += usize::from(newline);
+    };
+    let mut at = 0;
+    let mut used = 0;
+    while at < count {
+        match glyph(at) {
+            "\r" | "\n" | "\r\n" => {
+                emit(at, true);
+                used = 0;
+                at += 1;
+            }
+            " " => {
+                if used == columns {
+                    emit(at, false);
+                    used = 0;
+                }
+                used += 1;
+                at += 1;
+            }
+            _ => {
+                let mut end = at + 1;
+                while end < count && !matches!(glyph(end), " " | "\r" | "\n" | "\r\n") {
+                    end += 1;
+                }
+                let word = widths[end] - widths[at];
+                let remaining = columns - used;
+                if used > 0
+                    && word > remaining
+                    && (word <= columns
+                        || (word - remaining).div_ceil(columns) == word.div_ceil(columns))
+                {
+                    emit(at, false);
+                    used = 0;
+                }
+                while at < end {
+                    let cells = widths[at + 1] - widths[at];
+                    if used + cells > columns
+                        || (used == columns && word > columns && widths[end] > widths[at])
+                    {
+                        emit(at, false);
+                        used = 0;
+                    }
+                    used += cells;
+                    at += 1;
+                }
+            }
+        }
     }
+    emit(count, false);
     lines
 }
 
-/// Wrap plain text into painted rows with the same break points as the prompt
-/// and the styled transcript: [`super::wrap::wrap`], the call
-/// [`super::markdown::wrap_styled`] makes.
+/// Wrap plain text with the styled transcript's [`super::wrap::wrap`] rules.
+/// For editable prompt rows, use [`MeasuredText`].
 ///
 /// This is the seam for the live band. `tty::wrap_band_text` is the remaining
 /// caller that packs words by hand; swapping its body for this function moves
@@ -908,19 +890,15 @@ mod tests {
     }
 
     #[test]
-    fn wrapping_uses_the_shared_wrap_ansi_break_points() {
-        // The rows are the shared wrapper's rows, joined back up: every
-        // character survives (the wrapper only inserts `\n` and folds
-        // `\r`/`\r\n` into one break) and every row fits the room. This is the
-        // same call `markdown::wrap_styled` makes, so a prompt row and a
-        // transcript row break at the same cell.
+    fn ordinary_words_spaces_and_newlines_keep_the_wrap_ansi_break_points() {
         for (text, columns) in [
             ("hello world foo", 10),
             ("abc def", 3),
+            ("a abcdefghij", 5),
+            ("  abcdefg", 3),
             ("supercalifragilistic", 5),
             ("a\tb\tc", 4),
             ("日本語 テスト", 8),
-            ("e\u{0301}e\u{0301}e", 2),
             ("a\r\nb\rc\nd", 80),
             ("one\n\nthree", 4),
             ("", 12),
@@ -991,20 +969,70 @@ mod tests {
     }
 
     #[test]
-    fn a_hard_break_splits_a_cluster_exactly_where_wrap_breaks_it() {
-        // `hard: true` breaks per Unicode scalar, so a row can END inside the
-        // `e` + U+0301 cluster (the pinned Bun rule in `tty::wrap`). The row
-        // offsets and the caret maths must both survive that: the second row
-        // starts on the combining mark, and column 0 on it lands on the `e`
-        // that actually paints a cell.
-        let measured = MeasuredText::without_normalization("e\u{0301}e\u{0301}e", 2);
-        assert_eq!(rows(&measured), ["e\u{0301}e", "\u{0301}e"]);
-        assert_eq!(measured.line(1).unwrap().start(), 3);
-        assert_eq!(measured.line_width(0), 2);
-        assert_eq!(measured.line_width(1), 1);
-        assert_eq!(measured.position(4), (1, 0));
-        assert_eq!(measured.offset_at(1, 0), 4);
-        assert_eq!(measured.offset_at(1, 1), 5);
+    fn input_wrap_keeps_graphemes_and_tracks_original_character_offsets() {
+        let text = "中e\u{0301}👩\u{200d}💻z文";
+        let measured = MeasuredText::without_normalization(text, 3);
+        assert_eq!(rows(&measured), ["中e\u{0301}", "👩\u{200d}💻z", "文"]);
+        assert_eq!(measured.text(), text);
+        let ranges: Vec<_> = measured
+            .lines()
+            .iter()
+            .map(|line| {
+                (
+                    line.start()..line.end(),
+                    line.clusters.clone(),
+                    line.bytes.clone(),
+                    line.width(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                (0..3, 0..2, 0..6, 3),
+                (3..7, 2..4, 6..18, 3),
+                (7..8, 4..5, 18..21, 2)
+            ]
+        );
+        assert_eq!(measured.position(3), (0, 3));
+        assert_eq!(measured.position_on_row(3, Some(1)), (1, 0));
+        assert_eq!(measured.position_on_row(3, Some(2)), (0, 3));
+        assert_eq!(measured.position_on_row(3, Some(usize::MAX)), (0, 3));
+        assert_eq!(measured.offset_at(0, 3), 3);
+        assert_eq!(measured.offset_at(1, 0), 3);
+        assert_eq!(measured.offset_at(1, 1), 3);
+        assert_eq!(measured.offset_at(1, 2), 6);
+        assert_eq!(measured.position_on_row(4, Some(1)), (1, 0));
+        assert_eq!(measured.position(measured.len()), (2, 2));
+    }
+
+    #[test]
+    fn a_one_column_body_shows_a_placeholder_without_changing_the_draft() {
+        let text = "a中👩\u{200d}💻e\u{0301}\r\n文";
+        let measured = MeasuredText::without_normalization(text, 1);
+        assert_eq!(measured.text(), text);
+        assert_eq!(rows(&measured), ["a", "…", "…", "e\u{0301}", "…"]);
+        let ranges: Vec<_> = measured
+            .lines()
+            .iter()
+            .map(|line| (line.start()..line.end(), line.bytes.clone(), line.width()))
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                (0..1, 0..1, 1),
+                (1..2, 1..4, 1),
+                (2..5, 4..7, 1),
+                (5..7, 7..10, 1),
+                (9..10, 12..15, 1)
+            ]
+        );
+        assert_eq!(measured.offset_at(2, 0), 2);
+        assert_eq!(measured.offset_at(2, 1), 5);
+        assert_eq!(measured.position_on_row(5, Some(3)), (3, 0));
+        assert_eq!(measured.position(8), (3, 1));
+        assert_eq!(measured.offset_at(3, 2), 9);
+        assert_eq!(measured.position_on_row(9, Some(3)), (4, 0));
     }
 
     #[test]

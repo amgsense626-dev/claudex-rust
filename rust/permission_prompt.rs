@@ -1014,6 +1014,14 @@ impl PermissionPromptInvoker for McpRegistryPermissionPrompt {
                 Value::Object(arguments),
             )
             .map_err(|error| error.to_string())?;
+        if result.is_error {
+            return Err(format!(
+                "MCP permission prompt tool failed: {}",
+                crate::mcp::tool_call_error_details(&serde_json::json!({
+                    "content": result.content,
+                }))
+            ));
+        }
         Ok(result.content)
     }
 }
@@ -2020,16 +2028,8 @@ mod tests {
     /// called with, so the wire payload can be asserted.
     struct PromptReplyClient {
         reply: String,
+        is_error: bool,
         seen: Arc<Mutex<Vec<Value>>>,
-    }
-
-    impl PromptReplyClient {
-        fn new(reply: Value) -> Self {
-            Self {
-                reply: reply.to_string(),
-                seen: Arc::new(Mutex::new(Vec::new())),
-            }
-        }
     }
 
     impl McpClient for PromptReplyClient {
@@ -2046,6 +2046,23 @@ mod tests {
             Ok(json!([{ "type": "text", "text": self.reply }]))
         }
 
+        fn call_tool_normalized(
+            &mut self,
+            call_id: &str,
+            name: &str,
+            arguments: Value,
+        ) -> anyhow::Result<McpToolResult> {
+            Ok(McpToolResult {
+                server: self.server_name().to_owned(),
+                name: name.to_owned(),
+                call_id: call_id.to_owned(),
+                content: self.call_tool(name, arguments)?,
+                is_error: self.is_error,
+                meta: None,
+                structured_content: None,
+            })
+        }
+
         fn server_name(&self) -> &str {
             "approver"
         }
@@ -2056,8 +2073,19 @@ mod tests {
     fn registry_with_prompt_tool(
         reply: Value,
     ) -> (Arc<Mutex<McpRegistry>>, String, Arc<Mutex<Vec<Value>>>) {
-        let client = PromptReplyClient::new(reply);
-        let seen = Arc::clone(&client.seen);
+        registry_with_prompt_result(reply, false)
+    }
+
+    fn registry_with_prompt_result(
+        reply: Value,
+        is_error: bool,
+    ) -> (Arc<Mutex<McpRegistry>>, String, Arc<Mutex<Vec<Value>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let client = PromptReplyClient {
+            reply: reply.to_string(),
+            is_error,
+            seen: Arc::clone(&seen),
+        };
         let mut registry = McpRegistry::new();
         registry.register("approver", Box::new(client)).unwrap();
         (
@@ -2141,6 +2169,26 @@ mod tests {
         allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap();
         let seen = seen.lock().unwrap();
         assert!(seen[0].get("tool_use_id").is_none());
+    }
+
+    #[test]
+    fn live_adapter_rejects_mcp_tool_error_instead_of_parsing_its_content() {
+        let (registry, public, _seen) = registry_with_prompt_result(
+            json!({"behavior": "allow", "updatedInput": {"file_path": "note.txt"}}),
+            true,
+        );
+        let input = json!({"file_path": "note.txt"});
+        let p = params("Read", &input, Some("toolu_error"), None);
+        let error = can_use_tool_with_registry(
+            &registry,
+            &public,
+            &p,
+            &mut || PermissionDecision::NeedsApproval,
+            || false,
+        )
+        .expect_err("an MCP tool error must not be accepted as an approval");
+        assert!(matches!(error, CanUseToolError::ToolCall(_)));
+        assert!(error.message().contains("MCP permission prompt tool failed"));
     }
 
     #[test]

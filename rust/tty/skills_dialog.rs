@@ -250,26 +250,32 @@ mod tests {
         );
         assert_eq!(dialog.apply(OverlayKey::Up), SkillsDialogOutcome::Redraw);
         assert_eq!(dialog.apply(OverlayKey::Down), SkillsDialogOutcome::Redraw);
-        assert_eq!(dialog.apply(OverlayKey::Submit), SkillsDialogOutcome::Redraw);
+        assert_eq!(
+            dialog.apply(OverlayKey::Submit),
+            SkillsDialogOutcome::Redraw
+        );
         assert_eq!(dialog.apply(OverlayKey::Cancel), SkillsDialogOutcome::Close);
     }
 
     #[test]
     fn live_collection_finds_a_project_skill() {
-        let project = tempfile::tempdir().unwrap();
-        let folder = project.path().join(".claudex/skills/menu-test");
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let folder = project.join(".claudex/skills/menu-test");
         std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir(project.join(".git")).unwrap();
+        let outside = root.path().join(".claudex/skills/outside-menu");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("SKILL.md"), "---\ndescription: outside\n---\nBody\n").unwrap();
         std::fs::write(
             folder.join("SKILL.md"),
             "---\nname: menu-test\ndescription: Review code before commit\n---\nBody\n",
         )
         .unwrap();
-        let dialog = SkillsDialogState::load(project.path(), &[]);
+        let dialog = SkillsDialogState::load(&project, &[]);
         let text = plain(&dialog).join("\n");
         assert!(text.contains("Project skills (.claudex\\skills)"), "{text}");
-        assert!(
-            text.contains("menu-test · ~9 description tokens"),
-            "{text}"
-        );
+        assert!(text.contains("menu-test · ~9 description tokens"), "{text}");
+        assert!(!text.contains("outside-menu"), "{text}");
     }
 }

@@ -306,6 +306,13 @@ fn dispatch_with_roots(
         )?));
     }
     let parsed = parse(input).ok_or_else(|| anyhow::anyhow!("unknown slash command"))?;
+    // Only the TUI's own keyboard submit may issue a SetBypass request.
+    if parsed.name == "bypass" {
+        if crate::commands::slash_disable_slash_commands() {
+            bail!("unknown slash command /bypass");
+        }
+        bail!("/bypass requires a local interactive TUI; type /bypass on or /bypass off at the prompt");
+    }
     // The `(MCP)` marker belongs to the command name rather than the arguments:
     // legacy re-attaches it while parsing (`slashCommandParsing.ts:45-50`) and
     // `findCommand` then matches it against `userFacingName()` or the `mcp__`
@@ -885,9 +892,9 @@ fn dispatch_dynamic(
     // rather than on disk, so `discover(roots)` never sees them. They are
     // prompt commands with the same breadcrumb and hook registration as the
     // disk-skill arm below.
-    if let Some(_skill) = crate::skills::bundled_skill(parsed.name).filter(|skill| {
-        skill.user_invocable
-    }) {
+    if let Some(_skill) =
+        crate::skills::bundled_skill(parsed.name).filter(|skill| skill.user_invocable)
+    {
         let mut invocation = crate::skills::invoke_bundled(parsed.name, parsed.arguments)?;
         if let Some(session_id) = session_id {
             invocation.prompt = invocation
@@ -1147,7 +1154,7 @@ mod tests {
             "listing must be empty while disabled"
         );
         // Built-ins and disk skills alike refuse as unknown commands.
-        for input in ["/help", "/clear", "/my-skill"] {
+        for input in ["/help", "/clear", "/my-skill", "/bypass on"] {
             let error = dispatch_in_with_plugins(input, None, project.path(), &[])
                 .unwrap_err()
                 .to_string();

@@ -423,7 +423,8 @@ pub fn project_subdir_groups(
     session_root: Option<&Path>,
 ) -> Vec<Vec<PathBuf>> {
     let cwd = absolute(cwd);
-    let home = home.map(absolute);
+    let home_path = home.map(absolute);
+    let home = home_path.as_deref().map(DirectoryBoundary::new);
     let stop = match session_root {
         Some(root) => resolve_stop_boundary_in(&cwd, root),
         None => resolve_stop_boundary(&cwd),
@@ -432,11 +433,8 @@ pub fn project_subdir_groups(
     let mut seen: Vec<String> = Vec::new();
     let mut current: Option<&Path> = Some(cwd.as_path());
     while let Some(directory) = current {
-        if home
-            .as_deref()
-            .is_some_and(|home| paths_agree(directory, home))
-        {
-            break;
+        if home.as_ref().is_some_and(|home| home.matches(directory)) {
+            return groups;
         }
         let mut group = Vec::new();
         for generation in generations {
@@ -494,10 +492,12 @@ fn append_worktree_fallback(
     let Some(git_root) = find_git_root(cwd) else {
         return;
     };
-    let Some(canonical_root) = canonical_git_root(cwd) else {
+    let Some(canonical_root) =
+        crate::git_state::linked_worktree_main_root(&git_root).map(plain_path)
+    else {
         return;
     };
-    if paths_agree(&canonical_root, &git_root) {
+    if DirectoryBoundary::new(&git_root).matches(&canonical_root) {
         return;
     }
     for generation in generations {
@@ -964,6 +964,27 @@ fn paths_agree(left: &Path, right: &Path) -> bool {
     comparison_key(left) == comparison_key(right)
 }
 
+pub(crate) struct DirectoryBoundary<'a> {
+    path: &'a Path,
+    canonical: Option<PathBuf>,
+}
+
+impl<'a> DirectoryBoundary<'a> {
+    pub(crate) fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            canonical: std::fs::canonicalize(path).ok(),
+        }
+    }
+
+    pub(crate) fn matches(&self, directory: &Path) -> bool {
+        paths_agree(self.path, directory)
+            || self.canonical.as_ref().is_some_and(|boundary| {
+                std::fs::canonicalize(directory).is_ok_and(|actual| paths_agree(boundary, &actual))
+            })
+    }
+}
+
 /// `normalized.startsWith(nParent + sep)` — a real descendant, not a sibling
 /// whose name merely shares a prefix.
 fn is_inside(path: &Path, ancestor: &Path) -> bool {
@@ -1008,7 +1029,30 @@ mod tests {
         );
         assert!(paths_agree(&root, &main));
 
+        let main_commands = main.join(".claude/commands");
+        std::fs::create_dir_all(&main_commands).unwrap();
+        let home = worktree.join("profile");
+        let project = home.join("project");
+        let local_commands = project.join(".claude/commands");
+        std::fs::create_dir_all(&local_commands).unwrap();
+
+        let project = project.canonicalize().unwrap();
+        let commands = get_project_dirs_up_to_home_in("commands", &project, Some(&home), None);
+        assert_eq!(commands, [project.join(".claude/commands")]);
+
         let outside = tempfile::tempdir().unwrap();
         assert_eq!(canonical_git_root(outside.path()), None);
+        let commands =
+            get_project_dirs_up_to_home_in("commands", &project, Some(outside.path()), None);
+        assert_eq!(commands, [project.join(".claude/commands"), main_commands]);
+    }
+
+    #[test]
+    fn an_ordinary_checkout_has_no_worktree_fallback_for_a_missing_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        assert!(get_project_dirs_up_to_home_in("commands", &repo, None, None).is_empty());
     }
 }

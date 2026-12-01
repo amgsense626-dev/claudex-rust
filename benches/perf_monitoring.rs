@@ -1,11 +1,11 @@
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use std::time::{Duration, Instant};
 
 // Mock the perf module types for the benchmark
 // In real usage, these would be from the claudex crate
 mod perf_mock {
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     pub struct MetricsCollector {
         events: Arc<AtomicU64>,

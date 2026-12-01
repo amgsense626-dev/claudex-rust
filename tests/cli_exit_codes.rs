@@ -129,11 +129,8 @@ const PARSER_CASES: &[(&[&str], i32, Option<&str>)] = &[
         1,
         Some(LEGACY_SETTING_SOURCES),
     ),
-    // Commander value validation (`src/main.tsx:994-1005`): `argParser`
-    // lowercases and whitelists effort, `.choices` whitelists thinking. The
-    // port's clap sentence has different punctuation, so rc/stream is the
-    // contract (ERROR_MATRIX row 8).
-    (&["--effort", "auto", "-p", "hi"], 1, None),
+    // Use a value invalid on both CLIs; `--effort auto` reaches the provider in Rust.
+    (&["--effort", "bogus", "-p", "hi"], 1, None),
     (&["--thinking", "bogus", "-p", "hi"], 1, None),
     // Subcommand grammar class (commander) — byte-identical.
     (&["mcp", "add"], 1, Some(LEGACY_MCP_MISSING_NAME)),

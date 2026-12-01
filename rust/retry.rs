@@ -777,11 +777,8 @@ pub fn format_assistant_api_error(
     // legacy rendered as "Not logged in". Anthropic's OAuth endpoint spells
     // the same condition "invalid bearer token", which is the form this port
     // sees for a rejected synthetic key.
-    let rejected_credential = matches("x-api-key")
-        || error
-            .message
-            .to_ascii_lowercase()
-            .contains("bearer token");
+    let rejected_credential =
+        matches("x-api-key") || error.message.to_ascii_lowercase().contains("bearer token");
     if rejected_credential {
         return Some(AssistantApiError {
             content: "Not logged in \u{b7} Please run /login".to_owned(),
@@ -789,10 +786,7 @@ pub fn format_assistant_api_error(
             error_details: None,
         });
     }
-    if error.is_api_error
-        && error.status == Some(403)
-        && matches("OAuth token has been revoked")
-    {
+    if error.is_api_error && error.status == Some(403) && matches("OAuth token has been revoked") {
         return Some(AssistantApiError {
             content: if non_interactive {
                 "Your account does not have access to Claude. Please login again or contact your administrator."
@@ -3674,37 +3668,27 @@ mod tests {
     #[test]
     fn assistant_api_error_maps_rejected_credentials_to_login_copy() {
         for message in ["401 invalid x-api-key", "401 Invalid bearer token"] {
-            let formatted =
-                format_assistant_api_error(&ApiFailure::api(401, message), false)
-                    .expect("credential rejection");
+            let formatted = format_assistant_api_error(&ApiFailure::api(401, message), false)
+                .expect("credential rejection");
             assert_eq!(formatted.content, "Not logged in \u{b7} Please run /login");
             assert_eq!(formatted.error, "authentication_failed");
         }
         assert_eq!(
-            format_assistant_api_error(
-                &ApiFailure::api(401, "401 Invalid bearer token"),
-                false
-            )
-            .expect("interactive generic auth")
-            .content,
+            format_assistant_api_error(&ApiFailure::api(401, "401 Invalid bearer token"), false)
+                .expect("interactive generic auth")
+                .content,
             "Not logged in \u{b7} Please run /login"
         );
         assert_eq!(
-            format_assistant_api_error(
-                &ApiFailure::api(403, "403 permission denied"),
-                false
-            )
-            .expect("interactive auth")
-            .content,
+            format_assistant_api_error(&ApiFailure::api(403, "403 permission denied"), false)
+                .expect("interactive auth")
+                .content,
             "Please run /login \u{b7} API Error: 403 permission denied"
         );
         assert_eq!(
-            format_assistant_api_error(
-                &ApiFailure::api(401, "401 invalid x-api-key"),
-                true
-            )
-            .expect("headless credential rejection")
-            .content,
+            format_assistant_api_error(&ApiFailure::api(401, "401 invalid x-api-key"), true)
+                .expect("headless credential rejection")
+                .content,
             "Not logged in \u{b7} Please run /login"
         );
     }

@@ -38,9 +38,9 @@
 //! `InvokeModelWithResponseStream` the happy-path member is **`chunk`**
 //! (`PayloadPart`), not `response`.
 //!
-//! Header value shapes by type code: 0/1 boolean, 2/3/7/8/9/10 sized integers,
-//! 4/5 byte and string arrays (u16 length prefix), 6 a timestamp as i64
-//! milliseconds.
+//! Header type codes: 0/1 are booleans, 2–5 are signed integers of increasing
+//! width, 6/7 are length-prefixed bytes/text, 8 is a millisecond timestamp,
+//! and 9 is a 16-byte UUID.
 //!
 //! Only the pieces the transport needs are typed: `:event-type`, `:content-type`,
 //! `exception` and the payload. Everything else is preserved verbatim so a future
@@ -144,9 +144,7 @@ impl Default for EventStreamDecoder {
     }
 }
 
-/// The 12-byte preamble plus the two 4-byte CRC trailers is the smallest thing
-/// that can be an event-stream frame; anything claiming to be shorter is a
-/// framing error, not a short frame.
+/// The preamble includes the length fields and the prelude CRC.
 const PREAMBLE_BYTES: usize = 12;
 /// The prelude CRC covers the two length fields only — bytes `[0..8]` — and not
 /// itself. This is the value at offset 8, so it must be validated against the
@@ -195,67 +193,63 @@ impl EventStreamDecoder {
         if let Some(reason) = &self.failed {
             bail!("event-stream decode failed: {reason}");
         }
-        self.pending.extend_from_slice(bytes);
-        if self.pending.len() > self.max_frame_bytes {
-            let reason = format!(
-                "buffered event-stream bytes exceed {} bytes",
-                self.max_frame_bytes
-            );
+        self.push_frames(bytes).map_err(|error| {
+            let reason = format!("{error:#}");
             self.failed = Some(reason.clone());
-            bail!("event-stream decode failed: {reason}");
-        }
+            anyhow::anyhow!("event-stream decode failed: {reason}")
+        })
+    }
+
+    fn push_frames(&mut self, mut bytes: &[u8]) -> Result<Vec<EventStreamFrame>> {
         let mut frames = Vec::new();
-        loop {
+        while !bytes.is_empty() {
+            let needed = PREAMBLE_BYTES.saturating_sub(self.pending.len());
+            let (prefix, rest) = bytes.split_at(needed.min(bytes.len()));
+            self.pending.extend_from_slice(prefix);
             if self.pending.len() < PREAMBLE_BYTES {
                 break;
             }
-            let total = read_u32(&self.pending, 0)? as usize;
-            let header_len = read_u32(&self.pending, 4)? as usize;
-            if total < PREAMBLE_BYTES + header_len + MIN_TRAILER_BYTES {
-                let reason = format!(
-                    "frame length {total} does not cover its own headers ({header_len} bytes)"
-                );
-                self.failed = Some(reason.clone());
-                bail!("event-stream decode failed: {reason}");
-            }
-            if total > self.max_frame_bytes {
-                let reason = format!(
-                    "event-stream frame of {total} bytes exceeds the {} limit",
-                    self.max_frame_bytes
-                );
-                self.failed = Some(reason.clone());
-                bail!("event-stream decode failed: {reason}");
-            }
-            let prelude_crc = read_u32(&self.pending, 8)?;
-            let computed_prelude = crc32(&self.pending[..PRELUDE_CHECKED_BYTES]);
-            if prelude_crc != computed_prelude {
-                let reason = format!(
-                    "prelude CRC mismatch (frame claims {prelude_crc:#010x}, computed {computed_prelude:#010x})"
-                );
-                self.failed = Some(reason.clone());
-                bail!("event-stream decode failed: {reason}");
-            }
+            let total = frame_length(&self.pending, self.max_frame_bytes)?;
+            let needed = total - self.pending.len();
+            let (body, rest) = rest.split_at(needed.min(rest.len()));
+            self.pending.extend_from_slice(body);
             if self.pending.len() < total {
-                // Incomplete frame: wait for the rest rather than guessing.
                 break;
             }
             let body_end = total - MIN_TRAILER_BYTES;
             let message_crc = read_u32(&self.pending, body_end)?;
-            if message_crc != crc32(&self.pending[..body_end]) {
-                let reason = format!(
-                    "message CRC mismatch (frame claims {message_crc:#010x}, computed {:#010x})",
-                    crc32(&self.pending[..body_end])
+            let computed = crc32(&self.pending[..body_end]);
+            if message_crc != computed {
+                bail!(
+                    "message CRC mismatch (frame claims {message_crc:#010x}, computed {computed:#010x})"
                 );
-                self.failed = Some(reason.clone());
-                bail!("event-stream decode failed: {reason}");
             }
-            let frame = decode_frame(&self.pending[..total])
-                .with_context(|| "cannot parse event-stream frame".to_owned())?;
-            self.pending.drain(..total);
-            frames.push(frame);
+            frames.push(decode_frame(&self.pending).context("cannot parse event-stream frame")?);
+            self.pending.clear();
+            bytes = rest;
         }
         Ok(frames)
     }
+}
+
+fn frame_length(prelude: &[u8], limit: usize) -> Result<usize> {
+    let total = read_u32(prelude, 0)? as usize;
+    let header_len = read_u32(prelude, 4)? as usize;
+    if total
+        .checked_sub(PREAMBLE_BYTES + MIN_TRAILER_BYTES)
+        .is_none_or(|room| header_len > room)
+    {
+        bail!("frame length {total} does not cover its own headers ({header_len} bytes)");
+    }
+    if total > limit {
+        bail!("event-stream frame of {total} bytes exceeds the {limit} limit");
+    }
+    let prelude_crc = read_u32(prelude, 8)?;
+    let computed = crc32(&prelude[..PRELUDE_CHECKED_BYTES]);
+    if prelude_crc != computed {
+        bail!("prelude CRC mismatch (frame claims {prelude_crc:#010x}, computed {computed:#010x})");
+    }
+    Ok(total)
 }
 
 /// Decode one complete, CRC-validated frame.
@@ -277,28 +271,19 @@ fn decode_frame(bytes: &[u8]) -> Result<EventStreamFrame> {
             "event-stream header length {header_len} runs past the payload start at {payload_end}"
         );
     }
-    let mut cursor = PREAMBLE_BYTES;
+    let mut block = &bytes[PREAMBLE_BYTES..headers_end];
     let mut headers = Vec::new();
-    while cursor < headers_end {
-        let name_len = *bytes
-            .get(cursor)
-            .context("event-stream header name truncated")? as usize;
-        cursor += 1;
-        let name_end = cursor
-            .checked_add(name_len)
-            .context("event-stream header name length overflow")?;
-        if name_end > headers_end {
-            bail!("event-stream header name runs past the header block");
-        }
-        let name = String::from_utf8_lossy(&bytes[cursor..name_end]).into_owned();
-        cursor = name_end;
-        let kind = *bytes
-            .get(cursor)
+    while let Some((&name_len, rest)) = block.split_first() {
+        let (name, rest) = rest
+            .split_at_checked(usize::from(name_len))
+            .context("event-stream header name runs past the header block")?;
+        let name = String::from_utf8_lossy(name).into_owned();
+        let (&kind, rest) = rest
+            .split_first()
             .with_context(|| format!("event-stream header {name:?} has no type byte"))?;
-        cursor += 1;
-        let (value, next) = read_header_value(kind, &bytes[cursor..headers_end])
+        let (value, consumed) = read_header_value(kind, rest)
             .with_context(|| format!("event-stream header {name:?} value is malformed"))?;
-        cursor += next;
+        block = &rest[consumed..];
         headers.push((name, value));
     }
     let event_type = match headers.iter().find(|(name, _)| name == ":event-type") {
@@ -591,15 +576,30 @@ pub fn frame_to_json_event(frame: &EventStreamFrame) -> Result<String> {
             json!({"error": {"type": code, "message": detail}}).to_string()
         );
     }
+    if frame.exception {
+        let kind = match frame.header(":exception-type") {
+            Some(EventHeader::String(name)) => name.as_str(),
+            _ => frame.event_type.as_deref().unwrap_or("unknown_exception"),
+        };
+        let body = serde_json::from_slice::<Value>(&frame.payload).ok();
+        let detail = body
+            .as_ref()
+            .and_then(|value| value.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("provider reported an event-stream exception");
+        bail!(
+            "provider SSE error: {}",
+            json!({"error": {"type": kind, "message": detail}})
+        );
+    }
     match frame.event_type.as_deref() {
         None => bail!(
             "event-stream frame carries no :event-type header; cannot interpret it as a model event"
         ),
-        // `chunk` is the real member name for `InvokeModelWithResponseStream`
-        // (`PayloadPart`); `response` is what older fixtures and the previous
-        // port assumed. Accepting both keeps a captured legacy transcript
-        // decodable while matching what the endpoint actually sends.
         Some("chunk" | "response") => {
+            if frame.message_type.as_deref() != Some("event") {
+                bail!("Bedrock chunk frame requires :message-type event");
+            }
             let text = unwrap_response_payload(frame)?;
             let value: Value = serde_json::from_str(&text)
                 .context("Bedrock chunk frame payload is not a JSON model event")?;
@@ -607,25 +607,6 @@ pub fn frame_to_json_event(frame: &EventStreamFrame) -> Result<String> {
                 bail!("Bedrock chunk frame payload is not a JSON object");
             }
             Ok(text)
-        }
-        Some(kind) if frame.exception => {
-            let detail = frame
-                .payload_text()
-                .ok()
-                .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .and_then(|value| {
-                    value
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| String::from("provider reported an event-stream exception"));
-            // Reuse the provider error envelope so the retry classifier sees the
-            // same shape it sees for an SSE error frame.
-            bail!(
-                "provider SSE error: {}",
-                json!({"error": {"type": kind, "message": detail}}).to_string()
-            )
         }
         Some(kind) => bail!(
             "unsupported Bedrock event-stream frame type {kind}; only `chunk`/`response` carry model output"
@@ -832,6 +813,30 @@ mod tests {
         assert!(events[0].contains("message_start"));
         assert!(events[1].contains("message_stop"));
         assert!(decoder.is_clean());
+    }
+
+    #[test]
+    fn the_frame_limit_is_independent_of_network_read_boundaries() {
+        let event = r#"{"type":"message_start"}"#;
+        let frame = encode_chunk_frame(event);
+        let stream = frame.repeat(5);
+        for width in [
+            1,
+            frame.len() - 1,
+            frame.len(),
+            frame.len() + 1,
+            stream.len(),
+        ] {
+            let mut decoder = EventStreamDecoder::new().with_max_frame_bytes(frame.len());
+            let mut events = Vec::new();
+            for chunk in stream.chunks(width) {
+                for frame in decoder.push(chunk).unwrap() {
+                    events.push(frame_to_json_event(&frame).unwrap());
+                }
+            }
+            assert_eq!(events, [event; 5], "read size {width}");
+            assert!(decoder.is_clean());
+        }
     }
 
     #[test]
@@ -1062,6 +1067,28 @@ mod tests {
     }
 
     #[test]
+    fn only_event_messages_can_supply_chunk_output() {
+        for kind in [None, Some("unknown"), Some("exception")] {
+            let mut headers = Vec::new();
+            if let Some(kind) = kind {
+                write_string_header(&mut headers, ":message-type", kind);
+            }
+            write_string_header(&mut headers, ":event-type", "chunk");
+            if kind == Some("exception") {
+                write_string_header(&mut headers, ":exception-type", "ModelError");
+            }
+            let bytes = encode_frame_with_headers(&headers, br#"{"message":"not an answer"}"#);
+            let frames = EventStreamDecoder::new().push(&bytes).unwrap();
+            let error = frame_to_json_event(&frames[0]).unwrap_err().to_string();
+            if kind == Some("exception") {
+                assert!(error.contains("ModelError") && error.contains("not an answer"));
+            } else {
+                assert!(error.contains(":message-type event"), "{error}");
+            }
+        }
+    }
+
+    #[test]
     fn a_trailing_newline_after_the_final_frame_does_not_desynchronize_it() {
         // HTTP chunked bodies routinely end with a CRLF that is not part of any
         // frame. It must be tolerated as "nothing pending that is decodable",
@@ -1091,9 +1118,9 @@ mod tests {
         frame.extend_from_slice(&message.to_be_bytes());
         let mut decoder = EventStreamDecoder::new();
         let error = decoder.push(&frame).unwrap_err().to_string();
-        assert!(
-            error.contains("cannot parse event-stream frame") || error.contains("header"),
-            "{error}"
-        );
+        assert!(error.contains("header"), "{error}");
+        assert!(decoder.failed());
+        assert!(!decoder.is_clean());
+        assert_eq!(decoder.push(&[]).unwrap_err().to_string(), error);
     }
 }

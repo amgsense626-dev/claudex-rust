@@ -1,6 +1,24 @@
 # Multi-Theme System Implementation
 
-## Overview
+## Interactive TUI
+
+`/theme` previews the focused row. Enter saves the selection in `config.json` and applies it to the current session; Esc discards the preview. The six original palettes and the `auto` setting remain compatible. The extra palettes described below belong to the separate extended-theme API, not the interactive picker.
+
+Customize individual roles in `$CLAUDEX_CONFIG_DIR/config.json` (normally `~/.claudex/config.json`), then restart. Overrides follow the resolved palette, including when `theme` is `auto`. Unknown roles and malformed values are ignored. Use `#RRGGBB` or a named `ansi:` color.
+
+```json
+{
+  "theme": "auto",
+  "themeOverrides": {
+    "dark": { "syntaxKeyword": "#E2BBFF", "promptBorder": "#83909C" },
+    "light": { "syntaxKeyword": "#633380", "suggestion": "#164D81" }
+  }
+}
+```
+
+The default dark and light RGB themes use separate colors for code keywords, functions, strings, status messages, borders and selected text backgrounds. ANSI themes use the terminal's own palette, so their contrast depends on terminal settings.
+
+## Extended API overview
 
 Comprehensive theme system for claudex terminal UI with 12 built-in themes, runtime switching, font/spacing configuration, and persistent storage.
 

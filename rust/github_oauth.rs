@@ -58,8 +58,8 @@ pub struct StoredToken {
     pub access_token: String,
     pub token_type: String,
     pub scope: String,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "time::serde::timestamp")]
+    pub created_at: time::OffsetDateTime,
 }
 
 /// Device flow orchestrator
@@ -94,7 +94,11 @@ impl DeviceFlow {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.text().await.unwrap_or_default();
-            anyhow::bail!("GitHub device code request failed with status {}: {}", status, body);
+            anyhow::bail!(
+                "GitHub device code request failed with status {}: {}",
+                status,
+                body
+            );
         }
 
         let device_response: DeviceCodeResponse = response
@@ -108,8 +112,7 @@ impl DeviceFlow {
             user_code: device_response.user_code,
             verification_uri: device_response.verification_uri,
             interval: Duration::from_secs(device_response.interval),
-            expires_at: std::time::Instant::now()
-                + Duration::from_secs(device_response.expires_in),
+            expires_at: std::time::Instant::now() + Duration::from_secs(device_response.expires_in),
         })
     }
 
@@ -151,7 +154,11 @@ impl DeviceFlow {
             if !response.status().is_success() {
                 let status = response.status();
                 let body = response.text().await.unwrap_or_default();
-                anyhow::bail!("GitHub token polling failed with status {}: {}", status, body);
+                anyhow::bail!(
+                    "GitHub token polling failed with status {}: {}",
+                    status,
+                    body
+                );
             }
 
             let token_response: TokenResponse = response
@@ -212,22 +219,19 @@ pub fn store_token(token: &AccessToken) -> Result<()> {
 
     // Ensure parent directory exists
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .context("Failed to create .claudex directory")?;
+        std::fs::create_dir_all(parent).context("Failed to create .claudex directory")?;
     }
 
     let stored = StoredToken {
         access_token: token.access_token.clone(),
         token_type: token.token_type.clone(),
         scope: token.scope.clone(),
-        created_at: chrono::Utc::now(),
+        created_at: time::OffsetDateTime::now_utc(),
     };
 
-    let json = serde_json::to_string_pretty(&stored)
-        .context("Failed to serialize token")?;
+    let json = serde_json::to_string_pretty(&stored).context("Failed to serialize token")?;
 
-    std::fs::write(&path, json)
-        .context("Failed to write token file")?;
+    std::fs::write(&path, json).context("Failed to write token file")?;
 
     // Set restrictive permissions (Unix only)
     #[cfg(unix)]
@@ -247,8 +251,7 @@ pub fn load_token() -> Result<StoredToken> {
     let json = std::fs::read_to_string(&path)
         .context("Failed to read token file (use /install-github-app --oauth to authenticate)")?;
 
-    serde_json::from_str(&json)
-        .context("Failed to parse token file")
+    serde_json::from_str(&json).context("Failed to parse token file")
 }
 
 /// Check if a valid token exists
@@ -282,7 +285,7 @@ mod tests {
             access_token: token.access_token.clone(),
             token_type: token.token_type.clone(),
             scope: token.scope.clone(),
-            created_at: chrono::Utc::now(),
+            created_at: time::OffsetDateTime::now_utc(),
         };
 
         let json = serde_json::to_string(&stored).expect("serialize");

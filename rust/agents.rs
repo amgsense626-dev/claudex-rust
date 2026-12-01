@@ -36,9 +36,10 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::{
-    api::{ContentBlock, RichMessage},
+    api::{CancellationToken, ContentBlock, RichMessage, subagent_runner::RunCancellation},
     attachments::FileStateCache,
     cli_args::GenericArgs,
+    model_tiers::ModelTier,
     tools::tool_result_budget::{ContentReplacementState, clone_content_replacement_state},
 };
 
@@ -302,9 +303,11 @@ pub struct AgentDefinition {
     pub skills: Vec<String>,
     /// MCP servers available to this agent for tool bridging.
     pub mcp_servers: Vec<AgentMcpServerSpec>,
-    /// Model override for this agent (e.g., "claude-opus-5-5").
+    /// Exact deployment ID on the current provider, or `inherit`. Mutually exclusive with `model_tier`.
     pub model: Option<String>,
-    /// Effort level for reasoning (low, medium, high, xhigh, max).
+    /// Optional configured model tier, not an ID to send to a provider.
+    pub model_tier: Option<ModelTier>,
+    /// Optional reasoning effort (including a legacy numeric effort).
     pub effort: Option<String>,
     /// Permission mode override (e.g., "bypass", "strict").
     pub permission_mode: Option<String>,
@@ -353,6 +356,7 @@ impl AgentDefinition {
             skills: Vec::new(),
             mcp_servers: Vec::new(),
             model: None,
+            model_tier: None,
             effort: None,
             permission_mode: None,
             max_turns: None,
@@ -368,6 +372,18 @@ impl AgentDefinition {
             filename: None,
             base_dir: Some("built-in".to_owned()),
             hooks: None,
+        }
+    }
+
+    pub(crate) fn model_selection_label(&self) -> String {
+        match self.model_tier {
+            Some(tier) => format!("{} tier", tier.as_str()),
+            None => self
+                .model
+                .as_deref()
+                .filter(|model| !model.is_empty())
+                .unwrap_or(DEFAULT_SUBAGENT_MODEL)
+                .to_owned(),
         }
     }
 
@@ -871,7 +887,6 @@ pub fn built_in_agents_for(gates: BuiltinAgentGates) -> Vec<AgentDefinition> {
         FILE_READ_TOOL_NAME.to_owned(),
         FILE_EDIT_TOOL_NAME.to_owned(),
     ]);
-    statusline.model = Some("sonnet".to_owned());
     statusline.color = Some("orange".to_owned());
     agents.push(statusline);
 
@@ -893,12 +908,6 @@ pub fn built_in_agents_for(gates: BuiltinAgentGates) -> Vec<AgentDefinition> {
             .map(|name| (*name).to_owned())
             .collect(),
         );
-        // Ants inherit the main agent's model; external users get haiku for speed.
-        explore.model = Some(if crate::skills::is_ant_user() {
-            "inherit".to_owned()
-        } else {
-            "haiku".to_owned()
-        });
         explore.omit_claude_md = true;
         agents.push(explore);
 
@@ -919,7 +928,6 @@ pub fn built_in_agents_for(gates: BuiltinAgentGates) -> Vec<AgentDefinition> {
             .map(|name| (*name).to_owned())
             .collect(),
         );
-        plan.model = Some("inherit".to_owned());
         plan.omit_claude_md = true;
         agents.push(plan);
     }
@@ -942,7 +950,6 @@ pub fn built_in_agents_for(gates: BuiltinAgentGates) -> Vec<AgentDefinition> {
             .map(|name| (*name).to_owned())
             .collect(),
         );
-        guide.model = Some("haiku".to_owned());
         guide.permission_mode = Some("dontAsk".to_owned());
         agents.push(guide);
     }
@@ -993,6 +1000,73 @@ fn split_frontmatter(text: &str) -> Option<(HashMap<String, String>, String)> {
     Some((fields, body.to_owned()))
 }
 
+fn parse_markdown_model_fields(text: &str) -> Result<(Option<String>, Option<ModelTier>)> {
+    let (frontmatter, _) = crate::markdown_config::split_frontmatter(text).context("missing agent frontmatter")?;
+    let mut fields = serde_json::Map::new();
+    let indent = frontmatter.lines()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+        .map(|line| line.len() - line.trim_start().len()).min().unwrap_or(0);
+    for line in frontmatter.lines() {
+        let Some(line) = line.get(indent..) else { continue };
+        let Some((key, raw)) = line.split_once(':') else { continue };
+        let key = key.trim_end();
+        if !matches!(key, "model" | "modelTier" | "model_tier") { continue; }
+        let raw = raw.trim();
+        let raw = raw.char_indices()
+            .find(|(i, ch)| *ch == '#' && (*i == 0 || raw[..*i].ends_with(char::is_whitespace)))
+            .map_or(raw, |(i, _)| raw[..i].trim_end());
+        let value = if raw.starts_with('"') {
+            Value::String(serde_json::from_str::<String>(raw)
+                .with_context(|| format!("invalid quoted Agent {key}"))?)
+        } else if let Some(quoted) = raw.strip_prefix('\'') {
+            Value::String(quoted.strip_suffix('\'')
+                .with_context(|| format!("unterminated Agent {key} string"))?.replace("''", "'"))
+        } else if raw.is_empty() || raw.starts_with(['[', '{', '|', '>']) || raw == "~"
+            || matches!(raw.to_ascii_lowercase().as_str(), "true" | "false" | "null")
+            // Older versions of the agent writer emitted even numeric deployment IDs unquoted.
+            || (key != "model" && raw.parse::<f64>().is_ok())
+        {
+            bail!("Agent {key} must be a string");
+        } else {
+            Value::String(raw.to_owned())
+        };
+        if fields.insert(key.to_owned(), value).is_some() {
+            bail!("duplicate Agent {key} field");
+        }
+    }
+    parse_model_fields(fields.get("model"), fields.get("modelTier"), fields.get("model_tier"))
+}
+
+fn parse_model_fields(
+    model: Option<&Value>,
+    tier: Option<&Value>,
+    tier_alias: Option<&Value>,
+) -> Result<(Option<String>, Option<ModelTier>)> {
+    let model = model
+        .map(|value| {
+            value.as_str()
+                .filter(|id| !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control()))
+                .map(|id| if id.eq_ignore_ascii_case("inherit") { "inherit" } else { id })
+                .map(str::to_owned)
+                .context("Agent model must be a non-empty ID without whitespace or control characters")
+        })
+        .transpose()?;
+    let parse_tier = |value: &Value| {
+        value.as_str().and_then(ModelTier::parse)
+            .context("Agent model tier must be fast, balance, or quality")
+    };
+    let tier = tier.map(parse_tier).transpose()?;
+    let alias = tier_alias.map(parse_tier).transpose()?;
+    if tier.is_some() && alias.is_some() && tier != alias {
+        bail!("Agent modelTier and model_tier must agree");
+    }
+    let tier = tier.or(alias);
+    if model.is_some() && tier.is_some() {
+        bail!("Agent model and model tier are mutually exclusive");
+    }
+    Ok((model, tier))
+}
+
 fn parse_mcp_servers(value: Option<&String>) -> Vec<AgentMcpServerSpec> {
     let Some(value) = value else {
         return Vec::new();
@@ -1026,7 +1100,8 @@ fn parse_mcp_servers(value: Option<&String>) -> Vec<AgentMcpServerSpec> {
 /// Parse an agent definition from a SKILL.md-style markdown file.
 ///
 /// Reads frontmatter metadata and body content from a markdown file and constructs
-/// an AgentDefinition. File size is limited to 64 KiB for safety.
+/// an AgentDefinition. File size is limited to 64 KiB. The optional `modelTier`
+/// (`model_tier` is equivalent) selects a configured tier instead of `model`.
 ///
 /// # Arguments
 ///
@@ -1130,15 +1205,7 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
         agent.hooks = crate::skills::frontmatter_hooks_value(&text);
     }
 
-    if let Some(model) = fields.get("model").map(|model| model.trim()) {
-        if !model.is_empty() {
-            agent.model = Some(if model.eq_ignore_ascii_case("inherit") {
-                "inherit".to_owned()
-            } else {
-                model.to_owned()
-            });
-        }
-    }
+    (agent.model, agent.model_tier) = parse_markdown_model_fields(&text)?;
     if let Some(effort) = fields.get("effort").map(|effort| effort.trim()) {
         if !effort.is_empty() {
             agent.effort = Some(effort.to_owned());
@@ -1211,7 +1278,8 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
 /// Parse an agent definition from JSON format.
 ///
 /// Extracts agent configuration from a JSON object with `description`, `prompt`,
-/// and optional fields like `tools`, `model`, `effort`, etc.
+/// and optional fields such as `tools` and `effort`. `model` accepts an exact ID,
+/// a legacy alias, or `inherit`; `modelTier` (`model_tier`) selects a capability.
 ///
 /// # Arguments
 ///
@@ -1240,7 +1308,7 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
 ///     "description": "My custom agent",
 ///     "prompt": "You are a helpful assistant.",
 ///     "tools": ["Read", "Write"],
-///     "model": "claude-opus-5-5"
+///     "modelTier": "quality"
 /// });
 ///
 /// let agent = parse_agent_json("my-agent", &definition, AgentSource::User)?;
@@ -1254,6 +1322,23 @@ pub fn parse_agent_json(
     let object = definition
         .as_object()
         .with_context(|| format!("agent '{name}' definition must be an object"))?;
+    parse_agent_object(name, object, source, definition_model_fields(name, object)?)
+}
+
+fn definition_model_fields(
+    name: &str,
+    object: &serde_json::Map<String, Value>,
+) -> Result<(Option<String>, Option<ModelTier>)> {
+    parse_model_fields(object.get("model"), object.get("modelTier"), object.get("model_tier"))
+        .map_err(|err| anyhow::anyhow!("agent '{name}': {err}"))
+}
+
+fn parse_agent_object(
+    name: &str,
+    object: &serde_json::Map<String, Value>,
+    source: AgentSource,
+    selection: (Option<String>, Option<ModelTier>),
+) -> Result<AgentDefinition> {
     let description = object
         .get("description")
         .and_then(Value::as_str)
@@ -1284,11 +1369,7 @@ pub fn parse_agent_json(
                 .filter_map(|tool| tool.as_str().map(str::to_owned))
                 .collect()
         });
-    agent.model = object
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|model| !model.is_empty())
-        .map(str::to_owned);
+    (agent.model, agent.model_tier) = selection;
     agent.effort = match object.get("effort") {
         Some(Value::String(value)) => Some(value.clone()),
         Some(Value::Number(value)) => Some(value.to_string()),
@@ -1364,11 +1445,12 @@ pub fn parse_agent_json(
 ///
 /// # Returns
 ///
-/// Vector of successfully parsed agents. Invalid agents are skipped silently.
+/// Entries with missing prompts or descriptions are skipped. Invalid model
+/// selectors are errors, so a mistyped tier cannot fall back to another agent.
 ///
 /// # Errors
 ///
-/// Returns an error if the JSON lacks an `agents` object at the top level.
+/// Returns an error for a missing `agents` object or an invalid model selector.
 pub fn parse_agents_json(value: &Value, source: AgentSource) -> Result<Vec<AgentDefinition>> {
     let agents = value
         .get("agents")
@@ -1376,7 +1458,9 @@ pub fn parse_agents_json(value: &Value, source: AgentSource) -> Result<Vec<Agent
         .context("agents document requires an 'agents' object")?;
     let mut parsed = Vec::new();
     for (name, definition) in agents {
-        if let Ok(agent) = parse_agent_json(name, definition, source) {
+        let Some(object) = definition.as_object() else { continue };
+        let selection = definition_model_fields(name, object)?;
+        if let Ok(agent) = parse_agent_object(name, object, source, selection) {
             parsed.push(agent);
         }
     }
@@ -2312,6 +2396,8 @@ pub struct AgentToolInput {
     pub prompt: String,
     pub subagent_type: Option<String>,
     pub model: Option<String>,
+    pub model_tier: Option<ModelTier>,
+    pub effort: Option<crate::skills::EffortLevel>,
     pub run_in_background: bool,
     pub name: Option<String>,
     pub team_name: Option<String>,
@@ -2328,8 +2414,8 @@ impl AgentToolInput {
     }
 }
 
-/// Parse the Agent tool input, rejecting the same things the legacy Zod schema
-/// rejects (unknown `model`, unknown `isolation`).
+/// Parse a local Agent call. Model IDs are opaque to the tool; only the active
+/// provider (or an explicit alias mapping) determines what an ID means.
 pub fn parse_agent_tool_input(value: &Value) -> Result<AgentToolInput> {
     let object = value
         .as_object()
@@ -2344,11 +2430,19 @@ pub fn parse_agent_tool_input(value: &Value) -> Result<AgentToolInput> {
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .context("Agent tool requires a non-empty prompt")?;
-    let model = match object.get("model").and_then(Value::as_str) {
-        Some(model @ ("sonnet" | "opus" | "haiku")) => Some(model.to_owned()),
-        Some(other) => bail!("unknown Agent model: {other}"),
-        None => None,
-    };
+    if object.contains_key("modelTier") {
+        bail!("Agent tool calls use model_tier, not modelTier");
+    }
+    let (model, model_tier) = parse_model_fields(object.get("model"), object.get("model_tier"), None)?;
+    let effort = object
+        .get("effort")
+        .map(|value| {
+            value
+                .as_str()
+                .and_then(crate::skills::EffortLevel::from_name)
+                .context("Agent effort must be none, low, medium, high, or max")
+        })
+        .transpose()?;
     let isolation = match object.get("isolation").and_then(Value::as_str) {
         Some("worktree") => Some(IsolationMode::Worktree),
         Some("remote") if crate::skills::is_ant_user() => Some(IsolationMode::Remote),
@@ -2367,6 +2461,8 @@ pub fn parse_agent_tool_input(value: &Value) -> Result<AgentToolInput> {
             .and_then(Value::as_str)
             .map(str::to_owned),
         model,
+        model_tier,
+        effort,
         run_in_background: object
             .get("run_in_background")
             .and_then(Value::as_bool)
@@ -2572,6 +2668,8 @@ pub struct SubagentRequest {
     pub prompt: String,
     pub tools: Vec<String>,
     pub model: Option<String>,
+    /// A selected tier is resolved by the runner; `model` is then `None`.
+    pub model_tier: Option<ModelTier>,
     pub effort: Option<String>,
     pub permission_mode: Option<String>,
     pub max_turns: Option<u32>,
@@ -2622,7 +2720,22 @@ pub struct SubagentOutcome {
 /// The model-call boundary. The query loop and API client live in another
 /// domain, so this module hands the fully assembled request to a runner.
 pub trait SubagentRunner {
+    /// The actual model and reasoning controls on the parent request that may spawn a child.
+    fn set_parent_turn(&self, _model: String, _options: &crate::api::RichOptions) {}
+
     fn run(&self, request: &SubagentRequest) -> Result<SubagentOutcome>;
+
+    /// Run a foreground child under the Agent tool call's cancellation token.
+    fn run_with_cancel(
+        &self,
+        request: &SubagentRequest,
+        cancel: &CancellationToken,
+    ) -> Result<SubagentOutcome> {
+        cancel.check()?;
+        let outcome = self.run(request)?;
+        cancel.check()?;
+        Ok(outcome)
+    }
 
     /// Run one forked-skill child with the skill's `allowed-tools` pre-granted.
     ///
@@ -2704,7 +2817,8 @@ pub struct BackgroundAgentHandle {
     pub parent_transcript_path: String,
 }
 
-/// Assemble a subagent request from a definition and the tool input.
+/// Select the first model or tier from the input, options, definition, then
+/// environment. Explicit `inherit` stops that search and uses the parent.
 pub fn build_subagent_request(
     definition: &AgentDefinition,
     input: &AgentToolInput,
@@ -2713,13 +2827,16 @@ pub fn build_subagent_request(
 ) -> SubagentRequest {
     let is_async = options.background || definition.background || input.run_in_background;
     let resolved = resolve_agent_tools(definition, &options.available_tools, is_async);
-    let model = input
-        .model
-        .clone()
-        .or_else(|| options.model_override.clone())
-        .or_else(|| definition.model.clone())
-        .filter(|model| model != "inherit")
-        .map(|spec| inherit_parent_region_prefix(&spec, options.parent_model.as_deref()));
+    let (model, model_tier) = if input.model.is_some() || input.model_tier.is_some() {
+        (input.model.clone(), input.model_tier)
+    } else if let Some(model) = &options.model_override {
+        (Some(model.clone()), None)
+    } else if definition.model.is_some() || definition.model_tier.is_some() {
+        (definition.model.clone(), definition.model_tier)
+    } else {
+        (env::var("CLAUDE_CODE_SUBAGENT_MODEL").ok().filter(|id| !id.trim().is_empty()), None)
+    };
+    let model = model.filter(|id| !id.eq_ignore_ascii_case("inherit"));
     let cwd = input.cwd.clone().unwrap_or_else(|| options.cwd.clone());
     SubagentRequest {
         agent_id: agent_id.to_owned(),
@@ -2729,7 +2846,11 @@ pub fn build_subagent_request(
         prompt: input.prompt.clone(),
         tools: resolved.resolved_tools,
         model,
-        effort: definition.effort.clone(),
+        model_tier,
+        effort: input
+            .effort
+            .map(|level| level.as_str().to_owned())
+            .or_else(|| definition.effort.clone()),
         permission_mode: if options
             .permission_mode
             .as_deref()
@@ -2829,64 +2950,6 @@ pub fn bedrock_inherit_parent_region_prefix(
         }
     }
     resolved_model.to_owned()
-}
-
-/// The Bedrock column of `ALL_MODEL_CONFIGS` (`src/utils/model/configs.ts:30-84`)
-/// for the family aliases `parseUserSpecifiedModel` resolves, i.e. the interim
-/// defaults `getModelStrings()` answers with on Bedrock before any profile
-/// fetch (`modelStrings.ts:136-144`). `sonnet` is the 3P default — Sonnet 4.5,
-/// not 4.6 (`model.ts:140-144`). Concrete ids and unknown aliases return `None`
-/// so the caller passes them through verbatim.
-pub fn bedrock_alias_default_model(alias: &str) -> Option<&'static str> {
-    match alias.trim().to_ascii_lowercase().as_str() {
-        "opus" | "best" | "opusplan" => Some("us.anthropic.claude-opus-4-6-v1"),
-        "sonnet" => Some("us.anthropic.claude-sonnet-4-5-20250929-v1:0"),
-        "haiku" => Some("us.anthropic.claude-haiku-4-5-20251001-v1:0"),
-        _ => None,
-    }
-}
-
-/// `getAgentModel`'s parent-region inheritance (`src/utils/model/agent.ts:48-68`,
-/// applied at `:76` and `:95`): on Bedrock, a subagent/skill model spec with no
-/// region prefix of its own inherits the parent's cross-region profile prefix,
-/// so IAM-scoped inference profiles stay in the parent's region. Every other
-/// provider — and every prefixless parent — passes the spec through unchanged,
-/// keeping this port's late alias resolution
-/// (`subagent_runner::resolve_agent_model`) intact for the non-inheriting paths.
-pub fn inherit_parent_region_prefix(original_spec: &str, parent_model: Option<&str>) -> String {
-    inherit_parent_region_prefix_for(
-        original_spec,
-        parent_model,
-        crate::swarm::teammate::get_api_provider(),
-    )
-}
-
-/// [`inherit_parent_region_prefix`] with the provider injected, so tests pin
-/// the Bedrock arm without mutating the process environment.
-pub fn inherit_parent_region_prefix_for(
-    original_spec: &str,
-    parent_model: Option<&str>,
-    provider: &str,
-) -> String {
-    let parent_prefix = parent_model.and_then(bedrock_region_prefix);
-    if provider != "bedrock" || parent_prefix.is_none() {
-        return original_spec.to_owned();
-    }
-    // `agent.ts:64`: an explicit region on the spec wins over the parent's.
-    if bedrock_region_prefix(original_spec).is_some() {
-        return original_spec.to_owned();
-    }
-    // `parseUserSpecifiedModel` resolves aliases against the Bedrock model
-    // strings before the prefix is applied; concrete ids pass through.
-    let resolved = bedrock_alias_default_model(original_spec)
-        .map(str::to_owned)
-        .unwrap_or_else(|| original_spec.trim().to_owned());
-    bedrock_inherit_parent_region_prefix(
-        &resolved,
-        original_spec,
-        parent_prefix,
-        crate::api::ProviderKind::Bedrock,
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3149,7 +3212,11 @@ fn start_subagent(
     options: &SubagentRunOptions,
     hooks: Option<&crate::hooks::ProcessHooks>,
     agent_id: String,
+    cancel: Option<&CancellationToken>,
 ) -> Result<(String, SubagentRequest)> {
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
     if definition.agent_type == AGENT_TOOL_NAME || definition.agent_type == LEGACY_AGENT_TOOL_NAME {
         bail!("subagents cannot spawn other subagents");
     }
@@ -3178,14 +3245,11 @@ fn start_subagent(
             &base,
             json!({"agent_id": agent_id, "agent_type": definition.agent_type}),
         );
-        let cancelled = std::sync::atomic::AtomicBool::new(false);
-        let result = hooks.run_result(
+        let result = run_subagent_lifecycle_hook(
+            hooks,
             crate::hooks::HookEvent::SubagentStart,
             &payload,
-            &crate::hooks::HookContext {
-                cancelled: &cancelled,
-                timeout: std::time::Duration::ZERO,
-            },
+            cancel,
         )?;
         request.additional_contexts = result.additional_contexts;
     }
@@ -3199,7 +3263,11 @@ fn stop_subagent(
     outcome: &SubagentOutcome,
     options: &SubagentRunOptions,
     hooks: Option<&crate::hooks::ProcessHooks>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Vec<String>> {
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
     let mut additional = Vec::new();
     if let Some(hooks) = hooks
         && !hooks
@@ -3228,14 +3296,11 @@ fn stop_subagent(
                 "last_assistant_message": outcome.last_assistant_message,
             }),
         );
-        let cancelled = std::sync::atomic::AtomicBool::new(false);
-        let result = hooks.run_result(
+        let result = run_subagent_lifecycle_hook(
+            hooks,
             crate::hooks::HookEvent::SubagentStop,
             &payload,
-            &crate::hooks::HookContext {
-                cancelled: &cancelled,
-                timeout: std::time::Duration::ZERO,
-            },
+            cancel,
         )?;
         additional = result.additional_contexts;
         if result.outcome == crate::hooks::HookRunOutcome::Blocking {
@@ -3249,6 +3314,31 @@ fn stop_subagent(
         }
     }
     Ok(additional)
+}
+
+fn run_subagent_lifecycle_hook(
+    hooks: &crate::hooks::ProcessHooks,
+    event: crate::hooks::HookEvent,
+    payload: &Value,
+    cancel: Option<&CancellationToken>,
+) -> Result<crate::hooks::HookRunResult> {
+    let fallback = AtomicBool::new(false);
+    let cancellation = cancel.map(RunCancellation::watch_token);
+    let cancelled = cancellation
+        .as_ref()
+        .map_or(&fallback, |cancellation| cancellation.flag.as_ref());
+    let result = hooks.run_result(
+        event,
+        payload,
+        &crate::hooks::HookContext {
+            cancelled,
+            timeout: std::time::Duration::ZERO,
+        },
+    )?;
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
+    Ok(result)
 }
 
 /// `registerFrontmatterHooks(rootSetAppState, agentId, agentDefinition.hooks,
@@ -3329,6 +3419,20 @@ pub fn run_subagent(
     runner: &dyn SubagentRunner,
     hooks: Option<&crate::hooks::ProcessHooks>,
 ) -> Result<Result<AgentToolResult, BackgroundAgentHandle>> {
+    run_subagent_with_cancel(definition, input, options, runner, hooks, None)
+}
+
+pub fn run_subagent_with_cancel(
+    definition: &AgentDefinition,
+    input: &AgentToolInput,
+    options: &SubagentRunOptions,
+    runner: &dyn SubagentRunner,
+    hooks: Option<&crate::hooks::ProcessHooks>,
+    cancel: Option<&CancellationToken>,
+) -> Result<Result<AgentToolResult, BackgroundAgentHandle>> {
+    if let Some(cancel) = cancel {
+        cancel.check()?;
+    }
     // `AgentTool.tsx:579-590`: the id is allocated before the worktree because
     // the slug derives from it, then the tree is created before `runAgent`.
     let agent_id = next_agent_id();
@@ -3355,7 +3459,7 @@ pub fn run_subagent(
         // with `isolation`.
         input.cwd = Some(worktree.path.clone());
     }
-    let (agent_id, request) = match start_subagent(definition, &input, options, hooks, agent_id) {
+    let (agent_id, request) = match start_subagent(definition, &input, options, hooks, agent_id, cancel) {
         Ok(pair) => pair,
         Err(error) => {
             // `runAgent`'s failure path is inside the try whose finally calls
@@ -3385,6 +3489,14 @@ pub fn run_subagent(
     let run_hooks = run_hook_set(hooks, &session_hooks, &agent_id);
 
     if request.is_async {
+        if let Some(cancel) = cancel
+            && let Err(error) = cancel.check()
+        {
+            if let Some(worktree) = worktree.as_ref() {
+                let _ = keep_or_remove_agent_worktree(worktree);
+            }
+            return Err(error);
+        }
         let output_file = std::env::temp_dir()
             .join("claudex-agent-output")
             .join(format!("{agent_id}.json"));
@@ -3409,7 +3521,11 @@ pub fn run_subagent(
     }
 
     let started = std::time::Instant::now();
-    let outcome = match runner.run(&request) {
+    let run = match cancel {
+        Some(cancel) => runner.run_with_cancel(&request, cancel),
+        None => runner.run(&request),
+    };
+    let outcome = match run {
         Ok(outcome) => outcome,
         Err(error) => {
             // `cleanupWorktreeIfNeeded` runs on the error/abort path too
@@ -3421,8 +3537,14 @@ pub fn run_subagent(
         }
     };
     let duration_ms = started.elapsed().as_millis() as u64;
-    let additional = match stop_subagent(definition, &agent_id, &outcome, options, Some(&run_hooks))
-    {
+    let additional = match stop_subagent(
+        definition,
+        &agent_id,
+        &outcome,
+        options,
+        Some(&run_hooks),
+        cancel,
+    ) {
         Ok(additional) => additional,
         Err(error) => {
             if let Some(worktree) = worktree.as_ref() {
@@ -3517,6 +3639,8 @@ pub fn run_forked_subagent(
         prompt: prompt.to_owned(),
         subagent_type: Some(definition.agent_type.clone()),
         model,
+        model_tier: None,
+        effort: None,
         run_in_background: false,
         name: None,
         team_name: None,
@@ -3525,7 +3649,7 @@ pub fn run_forked_subagent(
         cwd: None,
     };
     let (agent_id, base_request) =
-        start_subagent(&definition, &input, options, hooks, next_agent_id())?;
+        start_subagent(&definition, &input, options, hooks, next_agent_id(), None)?;
     if base_request.is_async {
         bail!("forked skill execution must be synchronous");
     }
@@ -3591,6 +3715,7 @@ pub fn run_forked_subagent(
         &result.outcome,
         options,
         Some(&run_hooks),
+        None,
     )?;
     // Same teardown as the inline path: the child's hooks live for its run only.
     session_hooks.clear_session_hooks(&agent_id);
@@ -4358,6 +4483,9 @@ pub fn run_forked_agent(params: &ForkedAgentParams<'_>) -> Result<ForkedAgentRes
     request.prompt = prompt;
     request.tools = context.options_tools.clone();
     request.model = context.model.clone();
+    if request.model.is_some() {
+        request.model_tier = None;
+    }
     request.max_turns = params.max_turns.or(request.max_turns);
     // `createSubagentContext` (`forkedAgent.ts:458-459`) takes the reminder from
     // the overrides only. No legacy `runForkedAgent` caller passes one, so this
@@ -4464,12 +4592,18 @@ fn parse_agent_tools(value: &str) -> Option<Vec<String>> {
     }
 }
 
+fn take_model_tier(args: &[String], index: &mut usize) -> Result<ModelTier> {
+    let value = take_value(args, index, "--model-tier")?;
+    ModelTier::parse(&value).with_context(|| format!("unknown Agent model tier '{value}'; use fast, balance, or quality"))
+}
+
 fn create_agent_command(args: &[String]) -> Result<()> {
     let mut name = None;
     let mut description = None;
     let mut prompt = None;
     let mut tools = None;
     let mut model = None;
+    let mut model_tier = None;
     let mut color = None;
     let mut memory = None;
     let mut effort = None;
@@ -4490,6 +4624,7 @@ fn create_agent_command(args: &[String]) -> Result<()> {
             }
             "--tools" => tools = parse_agent_tools(&take_value(args, &mut index, "--tools")?),
             "--model" => model = Some(take_value(args, &mut index, "--model")?),
+            "--model-tier" => model_tier = Some(take_model_tier(args, &mut index)?),
             "--color" => color = Some(take_value(args, &mut index, "--color")?),
             "--memory" => memory = Some(take_value(args, &mut index, "--memory")?),
             "--effort" => effort = Some(take_value(args, &mut index, "--effort")?),
@@ -4498,7 +4633,7 @@ fn create_agent_command(args: &[String]) -> Result<()> {
             value => bail!(
                 "usage: claudex agents create --name <TYPE> --description <TEXT> \
                  (--prompt <TEXT>|--prompt-file <PATH>) [--tools all|none|a,b] \
-                 [--model M] [--color C] [--memory user|project|local] [--location project|user] \
+                 [--model M | --model-tier fast|balance|quality] [--color C] [--memory user|project|local] [--location project|user] \
                  [--force] (got {value})"
             ),
         }
@@ -4522,6 +4657,7 @@ fn create_agent_command(args: &[String]) -> Result<()> {
         &prompt,
         color.as_deref(),
         model.as_deref(),
+        model_tier,
         memory.as_deref(),
         effort.as_deref(),
         force,
@@ -4536,7 +4672,7 @@ fn edit_agent_command(args: &[String]) -> Result<()> {
         .filter(|value| !value.starts_with('-'))
         .context(
             "usage: claudex agents edit <TYPE> [--description TEXT] [--prompt TEXT] \
-             [--prompt-file PATH] [--tools all|none|a,b] [--model M] [--color C] \
+             [--prompt-file PATH] [--tools all|none|a,b] [--model M | --model-tier fast|balance|quality] [--color C] \
              [--memory user|project|local] [--effort E]",
         )?
         .clone();
@@ -4550,7 +4686,8 @@ fn edit_agent_command(args: &[String]) -> Result<()> {
     let mut description = agent.when_to_use.clone();
     let mut prompt = agent.system_prompt.clone();
     let mut tools = agent.tools.clone();
-    let mut model = agent.model.clone();
+    let mut model = None;
+    let mut model_tier = None;
     let mut color = agent.color.clone();
     let mut memory = agent.memory.map(|scope| scope.as_str().to_owned());
     let mut effort = agent.effort.clone();
@@ -4566,12 +4703,17 @@ fn edit_agent_command(args: &[String]) -> Result<()> {
             }
             "--tools" => tools = parse_agent_tools(&take_value(args, &mut index, "--tools")?),
             "--model" => model = Some(take_value(args, &mut index, "--model")?),
+            "--model-tier" => model_tier = Some(take_model_tier(args, &mut index)?),
             "--color" => color = Some(take_value(args, &mut index, "--color")?),
             "--memory" => memory = Some(take_value(args, &mut index, "--memory")?),
             "--effort" => effort = Some(take_value(args, &mut index, "--effort")?),
             value => bail!("usage: claudex agents edit <TYPE> [options] (got {value})"),
         }
         index += 1;
+    }
+    if model.is_none() && model_tier.is_none() {
+        model = agent.model.clone();
+        model_tier = agent.model_tier;
     }
     crate::agents_file::update_agent_file(
         &agent,
@@ -4580,6 +4722,7 @@ fn edit_agent_command(args: &[String]) -> Result<()> {
         &prompt,
         color.as_deref(),
         model.as_deref(),
+        model_tier,
         memory.as_deref(),
         effort.as_deref(),
     )?;
@@ -4743,15 +4886,8 @@ fn render_agents(all: &[AgentDefinition]) -> String {
         for agent in agents {
             let winner = winners.get(agent.agent_type.as_str()).copied();
             let mut display = agent.agent_type.clone();
-            // `resolveAgentModelDisplay`: `agent.model || getDefaultSubagentModel()`.
             display.push_str(" · ");
-            display.push_str(
-                agent
-                    .model
-                    .as_deref()
-                    .filter(|model| !model.is_empty())
-                    .unwrap_or(DEFAULT_SUBAGENT_MODEL),
-            );
+            display.push_str(&agent.model_selection_label());
             if let Some(memory) = &agent.memory {
                 display.push_str(" · ");
                 display.push_str(memory.as_str());
@@ -6519,50 +6655,21 @@ fn match_pattern(pattern: &[u8], text: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    /// `getAgentModel`'s parent-region inheritance (agent.ts:51-95), pure
-    /// composition with the provider injected: parent eu → child eu for every
-    /// family alias; absent parent/prefix or non-Bedrock → spec untouched; an
-    /// explicit region on the spec wins over the parent's.
     #[test]
-    fn inherit_parent_region_prefix_matches_get_agent_model() {
-        let parent = "eu.anthropic.claude-opus-4-6-v1";
-        assert_eq!(
-            inherit_parent_region_prefix_for("haiku", Some(parent), "bedrock"),
-            "eu.anthropic.claude-haiku-4-5-20251001-v1:0"
-        );
-        assert_eq!(
-            inherit_parent_region_prefix_for("sonnet", Some(parent), "bedrock"),
-            "eu.anthropic.claude-sonnet-4-5-20250929-v1:0"
-        );
-        assert_eq!(
-            inherit_parent_region_prefix_for("opus", Some(parent), "bedrock"),
-            "eu.anthropic.claude-opus-4-6-v1"
-        );
-        assert_eq!(
-            inherit_parent_region_prefix_for("haiku", None, "bedrock"),
-            "haiku"
-        );
-        assert_eq!(
-            inherit_parent_region_prefix_for("haiku", Some("claude-opus-4-6"), "bedrock"),
-            "haiku"
-        );
-        assert_eq!(
-            inherit_parent_region_prefix_for("haiku", Some(parent), "firstParty"),
-            "haiku"
-        );
-        assert_eq!(
-            inherit_parent_region_prefix_for(
-                "us.anthropic.claude-sonnet-4-5-v1:0",
-                Some(parent),
-                "bedrock"
-            ),
-            "us.anthropic.claude-sonnet-4-5-v1:0"
-        );
+    fn only_bedrock_foundation_ids_inherit_the_parent_region() {
+        use crate::api::ProviderKind;
+        let parent = bedrock_region_prefix("eu.anthropic.parent-deployment");
+        for (spec, expected) in [
+            ("anthropic.child-deployment", "eu.anthropic.child-deployment"),
+            ("us.anthropic.child-deployment", "us.anthropic.child-deployment"),
+            ("Org/Exact:2", "Org/Exact:2"),
+        ] {
+            assert_eq!(bedrock_inherit_parent_region_prefix(spec, spec, parent, ProviderKind::Bedrock), expected);
+            assert_eq!(bedrock_inherit_parent_region_prefix(spec, spec, None, ProviderKind::Bedrock), spec);
+            assert_eq!(bedrock_inherit_parent_region_prefix(spec, spec, parent, ProviderKind::Vertex), spec);
+        }
     }
 
-    /// The wiring itself: `build_subagent_request` applies the inheritance to
-    /// the resolved model spec when the session is on Bedrock, and leaves the
-    /// raw alias alone when no parent model is supplied.
     /// `runAgent.ts:711-712`: the child context carries the definition's
     /// `criticalSystemReminder_EXPERIMENTAL`; in Rust the request carries it to
     /// the child loop. Absent on the definition means absent on the request.
@@ -6594,7 +6701,7 @@ mod tests {
     }
 
     #[test]
-    fn build_subagent_request_inherits_the_parents_bedrock_region() {
+    fn build_subagent_request_defers_provider_resolution_to_the_live_route() {
         let _guard = crate::env_guard::EnvGuard::set("CLAUDE_CODE_USE_BEDROCK", "1");
         let general = built_in_agents()
             .into_iter()
@@ -6612,12 +6719,7 @@ mod tests {
             ..SubagentRunOptions::default()
         };
         let request = build_subagent_request(&general, &input, &options, "agent-region");
-        assert_eq!(
-            request.model.as_deref(),
-            Some("eu.anthropic.claude-haiku-4-5-20251001-v1:0")
-        );
-        // Absent parent model: the alias passes through unchanged (resolved
-        // later by the runner), exactly as before this wiring.
+        assert_eq!(request.model.as_deref(), Some("haiku"));
         let options = SubagentRunOptions::default();
         let request = build_subagent_request(&general, &input, &options, "agent-region-default");
         assert_eq!(request.model.as_deref(), Some("haiku"));
@@ -6918,7 +7020,7 @@ mod tests {
     }
 
     #[test]
-    fn built_in_agents_match_the_legacy_registry() {
+    fn built_in_agents_keep_the_registry_and_inherit_the_parent_model() {
         let agents = built_in_agents();
         let names: Vec<&str> = agents.iter().map(|a| a.agent_type.as_str()).collect();
         assert_eq!(
@@ -6935,7 +7037,7 @@ mod tests {
         assert_eq!(general.tools.as_deref(), Some(&["*".to_owned()][..]));
         assert!(general.system_prompt.contains("concise report"));
         let statusline = &agents[1];
-        assert_eq!(statusline.model.as_deref(), Some("sonnet"));
+        assert!(agents.iter().all(|agent| agent.model.is_none()));
         assert_eq!(statusline.color.as_deref(), Some("orange"));
         assert_eq!(
             statusline.tools.as_deref(),
@@ -8074,6 +8176,99 @@ mod tests {
     }
 
     #[test]
+    fn agent_model_tier_tool_input_is_typed_and_rejects_conflicts() {
+        let parse = |extra: Value| {
+            let mut value = json!({"description":"probe","prompt":"probe"});
+            value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            parse_agent_tool_input(&value)
+        };
+        for (raw, tier) in [("FAST", ModelTier::Fast), ("Balance", ModelTier::Balance), ("quality", ModelTier::Quality)] {
+            let input = parse(json!({"model_tier":raw})).unwrap();
+            assert_eq!((input.model, input.model_tier), (None, Some(tier)));
+        }
+        for id in ["fast", "quality", "Lab/FAST:V2", "inherit"] {
+            let input = parse(json!({"model":id})).unwrap();
+            assert_eq!((input.model.as_deref(), input.model_tier), (Some(id), None));
+        }
+        for value in [json!(false), json!(null), json!(3), json!([]), json!(""), json!("opus")] {
+            assert!(parse(json!({"model_tier":value})).is_err());
+        }
+        assert!(parse(json!({"model":"fast", "model_tier":"quality"})).is_err());
+        assert!(parse(json!({"model":"inherit", "model_tier":"fast"})).is_err());
+    }
+
+    #[test]
+    fn agent_model_tier_definitions_validate_both_spellings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("probe.md");
+        let markdown = |fields: &str| {
+            fs::write(&path, format!("---\nname: probe\ndescription: probe\n{fields}\n---\nBody")).unwrap();
+            parse_agent_markdown(&path, AgentSource::Project)
+        };
+        let json_def = |fields: Value| {
+            let mut value = json!({"prompt":"p","description":"d"});
+            value.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            parse_agents_json(&json!({"agents":{"probe":value}}), AgentSource::Flag)
+                .map(|mut rows| rows.remove(0))
+        };
+        for (fields, doc) in [
+            ("modelTier: FAST", json!({"modelTier":"FAST"})),
+            ("model_tier: fast", json!({"model_tier":"fast"})),
+            ("modelTier: 'FAST'\nmodel_tier: fast", json!({"modelTier":"FAST", "model_tier":"fast"})),
+        ] {
+            for agent in [markdown(fields).unwrap(), json_def(doc).unwrap()] {
+                assert_eq!((agent.model, agent.model_tier), (None, Some(ModelTier::Fast)));
+            }
+        }
+        for (fields, doc) in [
+            ("modelTier: expensive", json!({"modelTier":"expensive"})),
+            ("modelTier: null", json!({"modelTier":null})),
+            ("modelTier: [fast]", json!({"modelTier":["fast"]})),
+            ("modelTier: 2", json!({"modelTier":2})),
+            ("modelTier: quality\nmodel_tier: balance", json!({"modelTier":"quality", "model_tier":"balance"})),
+            ("model: fast\nmodelTier: quality", json!({"model":"fast", "modelTier":"quality"})),
+            ("model: [fast]", json!({"model":["fast"]})),
+        ] {
+            assert!(markdown(fields).is_err(), "{fields}");
+            assert!(json_def(doc.clone()).is_err(), "{doc}");
+        }
+        for id in ["fast", "quality", "Lab/FAST:V2", "0007"] {
+            for agent in [markdown(&format!("model: {id}")).unwrap(), json_def(json!({"model": id})).unwrap()] {
+                assert_eq!((agent.model.as_deref(), agent.model_tier), (Some(id), None));
+            }
+        }
+    }
+
+    #[test]
+    fn agent_model_tier_selects_one_source_before_resolving_inherit() {
+        let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_SUBAGENT_MODEL", "Env/Model");
+        let mut definition = AgentDefinition::new("probe", "d", "p".into());
+        let mut options = SubagentRunOptions::default();
+        let mut input = parse_agent_tool_input(&json!({"description":"d","prompt":"p"})).unwrap();
+        let select = |def: &AgentDefinition, input: &AgentToolInput, opts: &SubagentRunOptions| {
+            let req = build_subagent_request(def, input, opts, "id");
+            (req.model, req.model_tier)
+        };
+        assert_eq!(select(&definition, &input, &options), (Some("Env/Model".into()), None));
+        definition.model_tier = Some(ModelTier::Quality);
+        assert_eq!(select(&definition, &input, &options), (None, Some(ModelTier::Quality)));
+        options.model_override = Some("fast".into());
+        assert_eq!(select(&definition, &input, &options), (Some("fast".into()), None));
+        input.model_tier = Some(ModelTier::Balance);
+        assert_eq!(select(&definition, &input, &options), (None, Some(ModelTier::Balance)));
+        input.model_tier = None;
+        input.model = Some("quality".into());
+        assert_eq!(select(&definition, &input, &options), (Some("quality".into()), None));
+        input.model = Some("inherit".into());
+        assert_eq!(select(&definition, &input, &options), (None, None));
+        input.model = None;
+        options.model_override = None;
+        definition.model_tier = None;
+        definition.model = Some("inherit".into());
+        assert_eq!(select(&definition, &input, &options), (None, None));
+    }
+
+    #[test]
     fn agent_tool_input_parses_and_rejects_invalid_values() {
         let input = parse_agent_tool_input(&json!({
             "description": "Find code",
@@ -8092,12 +8287,18 @@ mod tests {
         // subagent_type defaults to general-purpose.
         let input = parse_agent_tool_input(&json!({"description":"d","prompt":"p"})).unwrap();
         assert_eq!(input.resolved_agent_type(), "general-purpose");
-        assert!(
-            parse_agent_tool_input(&json!({"description":"d","prompt":"p","model":"gpt"}))
-                .unwrap_err()
-                .to_string()
-                .contains("unknown Agent model")
-        );
+        let raw = parse_agent_tool_input(&json!({
+            "description":"d", "prompt":"p", "model":"Org/Model:v2.1", "effort":"low"
+        }))
+        .unwrap();
+        assert_eq!(raw.model.as_deref(), Some("Org/Model:v2.1"));
+        assert_eq!(raw.effort, Some(crate::skills::EffortLevel::Low));
+        for bad in [json!(""), json!("a b"), json!("a\n"), json!("a\u{1b}b"), json!(5), Value::Null] {
+            assert!(parse_agent_tool_input(&json!({"description":"d","prompt":"p","model":bad})).is_err());
+        }
+        for bad in [json!("huge"), json!(3), Value::Null] {
+            assert!(parse_agent_tool_input(&json!({"description":"d","prompt":"p","effort":bad})).is_err());
+        }
         assert!(parse_agent_tool_input(&json!({"prompt":"p"})).is_err());
         assert!(parse_agent_tool_input(&json!({"description":"d"})).is_err());
         assert!(
@@ -8584,6 +8785,7 @@ mod tests {
             &options,
             Some(&hooks),
             "agent-1".into(),
+            None,
         )
         .unwrap();
         stop_subagent(
@@ -8592,6 +8794,7 @@ mod tests {
             &SubagentOutcome::default(),
             &options,
             Some(&hooks),
+            None,
         )
         .unwrap();
 
@@ -10250,6 +10453,7 @@ mod tests {
             prompt: "old prompt".into(),
             tools: vec!["Bash".into()],
             model: Some("haiku".into()),
+            model_tier: None,
             effort: None,
             permission_mode: Some("acceptEdits".into()),
             max_turns: Some(1),
@@ -10753,18 +10957,15 @@ mod tests {
         agent
     }
 
-    /// Byte-for-byte `claudex agents` against the probe
-    /// (`probes/agents.legacy.txt`): a model-less agent still shows `inherit`,
-    /// and there is no blank line after the last group (`trimEnd()`).
     #[test]
-    fn agents_output_matches_legacy_bytes_for_the_builtin_roster() {
+    fn agents_output_reports_inheritance_for_the_builtin_roster() {
         let agents = built_in_agents_for(BuiltinAgentGates {
             explore_plan: false,
             ..BuiltinAgentGates::all()
         });
         assert_eq!(
             render_agents(&agents),
-            "3 active agents\n\nBuilt-in agents:\n  claude-code-guide · haiku\n  general-purpose · inherit\n  statusline-setup · sonnet\n"
+            "3 active agents\n\nBuilt-in agents:\n  claude-code-guide · inherit\n  general-purpose · inherit\n  statusline-setup · inherit\n"
         );
     }
 
@@ -10779,7 +10980,7 @@ mod tests {
         });
         assert_eq!(
             render_agents(&agents),
-            "2 active agents\n\nBuilt-in agents:\n  general-purpose · inherit\n  statusline-setup · sonnet\n"
+            "2 active agents\n\nBuilt-in agents:\n  general-purpose · inherit\n  statusline-setup · inherit\n"
         );
     }
 

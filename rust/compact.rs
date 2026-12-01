@@ -3233,8 +3233,8 @@ pub fn strip_images_from_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::swarm::ERROR_MESSAGE_USER_ABORT;
     use crate::session::ERROR_MESSAGE_NOT_ENOUGH_MESSAGES;
+    use crate::swarm::ERROR_MESSAGE_USER_ABORT;
 
     const OPUS5_WINDOW: i64 = 200_000;
     const OPUS5_MAX_OUTPUT: i64 = 32_000;

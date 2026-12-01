@@ -1,14 +1,12 @@
+pub mod config;
+mod formatter;
 mod loader;
 mod locale;
-mod formatter;
 pub mod ui;
-pub mod config;
 
+pub use formatter::LocaleFormatter;
 pub use loader::TranslationLoader;
 pub use locale::{Locale, LocaleDetector};
-pub use formatter::{LocaleFormatter, FormatOptions};
-pub use ui::LanguageSelector;
-pub use config::I18nConfig;
 
 use anyhow::{Context, Result};
 use std::sync::{Arc, RwLock};
@@ -36,8 +34,7 @@ impl I18n {
 
     /// Create with a specific locale
     pub fn with_locale(locale: Locale) -> Result<Self> {
-        let translations = TranslationLoader::new()
-            .context("Failed to load translations")?;
+        let translations = TranslationLoader::new().context("Failed to load translations")?;
         let formatter = LocaleFormatter::new(locale.clone());
 
         Ok(Self {
@@ -62,16 +59,16 @@ impl I18n {
     /// Translate a key
     pub fn t(&self, key: &str) -> String {
         let locale = self.current_locale();
-        self.translations.get(&locale, key)
-            .unwrap_or_else(|| {
-                // Fallback to English if translation not found
-                if locale != Locale::English {
-                    self.translations.get(&Locale::English, key)
-                        .unwrap_or_else(|| key.to_string())
-                } else {
-                    key.to_string()
-                }
-            })
+        self.translations.get(locale, key).unwrap_or_else(|| {
+            // Fallback to English if translation not found
+            if locale != Locale::English {
+                self.translations
+                    .get(Locale::English, key)
+                    .unwrap_or_else(|| key.to_string())
+            } else {
+                key.to_string()
+            }
+        })
     }
 
     /// Translate with parameter substitution

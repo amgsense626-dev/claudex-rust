@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::{SecondsFormat, Utc};
+use time::OffsetDateTime;
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -98,15 +98,14 @@ pub fn terminal_restore_sequence() -> &'static [u8] {
 /// the way out and a dead terminal (SIGHUP after close) must not panic inside
 /// the panic hook.
 fn restore_terminal_on_panic() {
-    if !TERMINAL_ARMED.load(Ordering::SeqCst) {
+    if !TERMINAL_ARMED.load(Ordering::SeqCst) || !std::io::stdout().is_terminal() {
         return;
     }
-    if !std::io::stdout().is_terminal() {
-        return;
-    }
+    let _ = crossterm::terminal::disable_raw_mode();
     let mut out = std::io::stdout();
     let _ = out.write_all(terminal_restore_sequence());
     let _ = out.flush();
+    let _ = writeln!(std::io::stderr(), "claudex: Unexpected TUI error. Restart claudex and use /resume to reopen a saved conversation. Unsaved input may be lost.");
 }
 
 pub fn install_panic_hook() {
@@ -190,7 +189,7 @@ pub fn log_for_diagnostics_no_pii(level: &str, event: &str, data: Value) {
         return;
     };
     let entry = json!({
-        "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+        "timestamp": OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
         "level": level,
         "event": event,
         "data": data,
@@ -674,11 +673,12 @@ impl DebugLogWriter {
         if !self.config.should_log(message, level) {
             return Ok(());
         }
-        let line = self.config.format_line(
-            message,
-            level,
-            &Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
-        );
+        let timestamp = OffsetDateTime::now_utc()
+            .format(time::macros::format_description!(
+                "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+            ))
+            .map_err(std::io::Error::other)?;
+        let line = self.config.format_line(message, level, &timestamp);
         if self.config.debug_to_stderr() {
             let mut stderr = std::io::stderr();
             stderr.write_all(line.as_bytes())?;
@@ -868,7 +868,7 @@ mod tests {
             &format!(
                 "{}\n",
                 json!({
-                    "timestamp": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+                    "timestamp": OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
                     "level": "info",
                     "event": "started",
                     "data": {"duration_ms": 1},
@@ -1328,8 +1328,10 @@ mod tests {
 
         let content = std::fs::read_to_string(&path).expect("debug log");
         assert_eq!(content.lines().count(), 1, "{content}");
-        assert!(content.ends_with(" [INFO] api: hello\n"), "{content}");
-        assert!(content.contains('T') && content.contains('Z'), "{content}");
+        let timestamp = content.strip_suffix(" [INFO] api: hello\n").expect("formatted log line");
+        assert_eq!(timestamp.len(), 24, "millisecond UTC timestamp: {content}");
+        assert!(OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339).is_ok());
+        assert!(timestamp.ends_with('Z'));
     }
 
     #[test]

@@ -8678,7 +8678,7 @@ pub struct UninstallOutcome {
 }
 
 fn now_iso8601() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()
 }
 
 // ---------------------------------------------------------------------------

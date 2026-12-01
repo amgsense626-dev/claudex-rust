@@ -595,7 +595,12 @@ mod tests {
             .iter()
             .position(|line| line.starts_with("  ❯ a.txt"))
             .unwrap();
-        assert_eq!(Span::raw(lines[row].clone()).width(), 78, "{:?}", lines[row]);
+        assert_eq!(
+            Span::raw(lines[row].clone()).width(),
+            78,
+            "{:?}",
+            lines[row]
+        );
         assert!(lines[row].ends_with("+1 -1"), "{:?}", lines[row]);
         let style = rendered
             .buffer

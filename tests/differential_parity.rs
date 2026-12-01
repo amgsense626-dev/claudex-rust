@@ -43,9 +43,9 @@
 //! # Goldens
 //!
 //! `tests/golden/differential/legacy_{version,help}.stdout.txt` are the exact
-//! legacy oracles; the same-named `.stderr.txt` files are empty. The only
-//! declared divergence lives in `known_divergences.tsv`, and reconciliation is
-//! explicit: applying the row must reproduce the Rust stream byte-for-byte, or
+//! legacy oracles; the same-named `.stderr.txt` files are empty. The native
+//! differences are listed in `known_divergences.tsv`; applying just those
+//! rows must reproduce the Rust stream byte-for-byte, or
 //! the case fails. Any undeclared difference fails with expected/actual bytes.
 
 use std::env;

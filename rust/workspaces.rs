@@ -11,7 +11,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     fs,
@@ -19,8 +19,6 @@ use std::{
     sync::{Arc, Mutex, OnceLock},
     time::{SystemTime, UNIX_EPOCH},
 };
-
-use crate::config;
 
 /// Maximum number of workspaces to maintain (prevents unbounded growth)
 const MAX_WORKSPACES: usize = 50;
@@ -71,7 +69,10 @@ impl WorkspaceConfig {
             .with_context(|| format!("workspace path does not exist: {}", path.display()))?;
 
         if !canonical_path.is_dir() {
-            bail!("workspace path is not a directory: {}", canonical_path.display());
+            bail!(
+                "workspace path is not a directory: {}",
+                canonical_path.display()
+            );
         }
 
         let now = current_timestamp();
@@ -218,8 +219,12 @@ impl WorkspaceManager {
     /// Create a new workspace manager
     pub fn new(config_dir: PathBuf) -> Result<Self> {
         // Ensure config directory exists
-        fs::create_dir_all(&config_dir)
-            .with_context(|| format!("failed to create config directory: {}", config_dir.display()))?;
+        fs::create_dir_all(&config_dir).with_context(|| {
+            format!(
+                "failed to create config directory: {}",
+                config_dir.display()
+            )
+        })?;
 
         let manager = Self {
             workspaces: Arc::new(Mutex::new(BTreeMap::new())),
@@ -243,9 +248,10 @@ impl WorkspaceManager {
         path: PathBuf,
         template_id: Option<String>,
     ) -> Result<String> {
-        let workspaces = self.workspaces.lock().map_err(|_| {
-            anyhow::anyhow!("workspace lock poisoned")
-        })?;
+        let workspaces = self
+            .workspaces
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
 
         if workspaces.len() >= MAX_WORKSPACES {
             bail!("maximum number of workspaces ({}) reached", MAX_WORKSPACES);
@@ -259,9 +265,10 @@ impl WorkspaceManager {
 
         // Apply template if specified
         if let Some(template_id) = template_id {
-            let templates = self.templates.lock().map_err(|_| {
-                anyhow::anyhow!("template lock poisoned")
-            })?;
+            let templates = self
+                .templates
+                .lock()
+                .map_err(|_| anyhow::anyhow!("template lock poisoned"))?;
             if let Some(template) = templates.get(&template_id) {
                 config.template = Some(template_id.clone());
                 // Apply template settings
@@ -274,9 +281,10 @@ impl WorkspaceManager {
         drop(workspaces);
 
         // Store and persist
-        let mut workspaces = self.workspaces.lock().map_err(|_| {
-            anyhow::anyhow!("workspace lock poisoned")
-        })?;
+        let mut workspaces = self
+            .workspaces
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
         workspaces.insert(id.clone(), config);
         drop(workspaces);
 
@@ -287,9 +295,10 @@ impl WorkspaceManager {
 
     /// Delete a workspace
     pub fn delete_workspace(&self, workspace_id: &str) -> Result<()> {
-        let mut workspaces = self.workspaces.lock().map_err(|_| {
-            anyhow::anyhow!("workspace lock poisoned")
-        })?;
+        let mut workspaces = self
+            .workspaces
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
 
         if !workspaces.contains_key(workspace_id) {
             bail!("workspace not found: {}", workspace_id);
@@ -299,16 +308,18 @@ impl WorkspaceManager {
         drop(workspaces);
 
         // Also remove session state
-        let mut sessions = self.sessions.lock().map_err(|_| {
-            anyhow::anyhow!("session lock poisoned")
-        })?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
         sessions.remove(workspace_id);
         drop(sessions);
 
         // Check if this is the current workspace
-        let mut current = self.current_workspace.lock().map_err(|_| {
-            anyhow::anyhow!("current workspace lock poisoned")
-        })?;
+        let mut current = self
+            .current_workspace
+            .lock()
+            .map_err(|_| anyhow::anyhow!("current workspace lock poisoned"))?;
         if current.as_ref() == Some(&workspace_id.to_string()) {
             *current = None;
         }
@@ -321,9 +332,10 @@ impl WorkspaceManager {
 
     /// Switch to a workspace
     pub fn switch_workspace(&self, workspace_id: &str) -> Result<()> {
-        let workspaces = self.workspaces.lock().map_err(|_| {
-            anyhow::anyhow!("workspace lock poisoned")
-        })?;
+        let workspaces = self
+            .workspaces
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
 
         if !workspaces.contains_key(workspace_id) {
             bail!("workspace not found: {}", workspace_id);
@@ -334,16 +346,18 @@ impl WorkspaceManager {
 
         // Update last accessed time
         config.touch();
-        let mut workspaces = self.workspaces.lock().map_err(|_| {
-            anyhow::anyhow!("workspace lock poisoned")
-        })?;
+        let mut workspaces = self
+            .workspaces
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
         workspaces.insert(workspace_id.to_string(), config);
         drop(workspaces);
 
         // Set as current workspace
-        let mut current = self.current_workspace.lock().map_err(|_| {
-            anyhow::anyhow!("current workspace lock poisoned")
-        })?;
+        let mut current = self
+            .current_workspace
+            .lock()
+            .map_err(|_| anyhow::anyhow!("current workspace lock poisoned"))?;
         *current = Some(workspace_id.to_string());
 
         self.save_workspaces()?;
@@ -385,12 +399,7 @@ impl WorkspaceManager {
         self.sessions
             .lock()
             .map_err(|_| anyhow::anyhow!("session lock poisoned"))
-            .map(|sessions| {
-                sessions
-                    .get(workspace_id)
-                    .cloned()
-                    .unwrap_or_default()
-            })
+            .map(|sessions| sessions.get(workspace_id).cloned().unwrap_or_default())
     }
 
     /// Update session state for a workspace
@@ -399,9 +408,10 @@ impl WorkspaceManager {
         workspace_id: &str,
         state: WorkspaceSessionState,
     ) -> Result<()> {
-        let mut sessions = self.sessions.lock().map_err(|_| {
-            anyhow::anyhow!("session lock poisoned")
-        })?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
         sessions.insert(workspace_id.to_string(), state);
         drop(sessions);
 
@@ -412,11 +422,12 @@ impl WorkspaceManager {
 
     /// Save workspace to a session's metadata
     pub fn save_workspace_to_session(&self, workspace_id: &str, session_id: &str) -> Result<()> {
-        let mut sessions = self.sessions.lock().map_err(|_| {
-            anyhow::anyhow!("session lock poisoned")
-        })?;
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
 
-        let mut state = sessions
+        let state = sessions
             .entry(workspace_id.to_string())
             .or_insert_with(WorkspaceSessionState::default);
 
@@ -439,12 +450,13 @@ impl WorkspaceManager {
         let data = fs::read_to_string(&path)
             .with_context(|| format!("failed to read workspaces file: {}", path.display()))?;
 
-        let workspaces: BTreeMap<String, WorkspaceConfig> = serde_json::from_str(&data)
-            .context("failed to parse workspaces.json")?;
+        let workspaces: BTreeMap<String, WorkspaceConfig> =
+            serde_json::from_str(&data).context("failed to parse workspaces.json")?;
 
-        let mut ws = self.workspaces.lock().map_err(|_| {
-            anyhow::anyhow!("workspace lock poisoned")
-        })?;
+        let mut ws = self
+            .workspaces
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
         *ws = workspaces;
 
         Ok(())
@@ -452,13 +464,13 @@ impl WorkspaceManager {
 
     /// Save workspaces to disk
     fn save_workspaces(&self) -> Result<()> {
-        let workspaces = self.workspaces.lock().map_err(|_| {
-            anyhow::anyhow!("workspace lock poisoned")
-        })?;
+        let workspaces = self
+            .workspaces
+            .lock()
+            .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
 
         let path = self.config_dir.join(WORKSPACES_FILE);
-        let value = serde_json::to_value(&*workspaces)
-            .context("failed to serialize workspaces")?;
+        let value = serde_json::to_value(&*workspaces).context("failed to serialize workspaces")?;
 
         write_json_atomic(&path, &value)?;
 
@@ -477,12 +489,13 @@ impl WorkspaceManager {
             format!("failed to read workspace sessions file: {}", path.display())
         })?;
 
-        let sessions: BTreeMap<String, WorkspaceSessionState> = serde_json::from_str(&data)
-            .context("failed to parse workspace_sessions.json")?;
+        let sessions: BTreeMap<String, WorkspaceSessionState> =
+            serde_json::from_str(&data).context("failed to parse workspace_sessions.json")?;
 
-        let mut ss = self.sessions.lock().map_err(|_| {
-            anyhow::anyhow!("session lock poisoned")
-        })?;
+        let mut ss = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
         *ss = sessions;
 
         Ok(())
@@ -490,13 +503,14 @@ impl WorkspaceManager {
 
     /// Save session states to disk
     fn save_session_states(&self) -> Result<()> {
-        let sessions = self.sessions.lock().map_err(|_| {
-            anyhow::anyhow!("session lock poisoned")
-        })?;
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
 
         let path = self.config_dir.join(SESSION_STATE_FILE);
-        let value = serde_json::to_value(&*sessions)
-            .context("failed to serialize workspace sessions")?;
+        let value =
+            serde_json::to_value(&*sessions).context("failed to serialize workspace sessions")?;
 
         write_json_atomic(&path, &value)?;
 
@@ -505,9 +519,10 @@ impl WorkspaceManager {
 
     /// Initialize default templates
     fn initialize_default_templates(&self) -> Result<()> {
-        let mut templates = self.templates.lock().map_err(|_| {
-            anyhow::anyhow!("template lock poisoned")
-        })?;
+        let mut templates = self
+            .templates
+            .lock()
+            .map_err(|_| anyhow::anyhow!("template lock poisoned"))?;
 
         // Only initialize if empty
         if !templates.is_empty() {
@@ -561,9 +576,9 @@ static WORKSPACE_MANAGER: OnceLock<Mutex<Option<Arc<WorkspaceManager>>>> = OnceL
 pub fn init_workspace_manager(config_dir: PathBuf) -> Result<()> {
     let manager = WorkspaceManager::new(config_dir)?;
     let lock = WORKSPACE_MANAGER.get_or_init(|| Mutex::new(None));
-    let mut guard = lock.lock().map_err(|_| {
-        anyhow::anyhow!("workspace manager lock poisoned during init")
-    })?;
+    let mut guard = lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("workspace manager lock poisoned during init"))?;
     *guard = Some(Arc::new(manager));
     Ok(())
 }
@@ -574,9 +589,9 @@ pub fn get_workspace_manager() -> Result<Arc<WorkspaceManager>> {
         .get()
         .ok_or_else(|| anyhow::anyhow!("workspace manager not initialized"))?;
 
-    let guard = lock.lock().map_err(|_| {
-        anyhow::anyhow!("workspace manager lock poisoned")
-    })?;
+    let guard = lock
+        .lock()
+        .map_err(|_| anyhow::anyhow!("workspace manager lock poisoned"))?;
 
     guard
         .as_ref()
@@ -593,8 +608,8 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
         .context("workspace file has no parent directory")?;
     fs::create_dir_all(parent)?;
 
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .context("failed to create temporary file")?;
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(parent).context("failed to create temporary file")?;
 
     // Preserve permissions if file exists
     if let Ok(metadata) = fs::metadata(path) {
@@ -603,8 +618,7 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
             .set_permissions(metadata.permissions())?;
     }
 
-    let data = serde_json::to_vec_pretty(value)
-        .context("failed to serialize JSON")?;
+    let data = serde_json::to_vec_pretty(value).context("failed to serialize JSON")?;
 
     use std::io::Write;
     temporary.write_all(&data)?;

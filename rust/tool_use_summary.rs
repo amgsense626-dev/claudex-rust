@@ -1,4 +1,4 @@
-//! Tool-use *batch* summary generation — the Haiku-backed service port.
+//! Optional tool-use batch labels on the active provider's endpoint.
 //!
 //! Spec: `src/services/toolUseSummary/toolUseSummaryGenerator.ts` (112 physical
 //! lines), called from `src/query.ts:1469`.
@@ -12,10 +12,7 @@
 //!
 //! This module is legacy's **`generateToolUseSummary`** — a *batch* summarizer
 //! that takes every tool call of a completed round, renders them into a prompt,
-//! and asks the small/fast model for a one-line label for the mobile UI. It is
-//! named [`generate_tool_use_summary`] for exactly that reason: the two features
-//! share a legacy word ("tool use summary") and do not share an implementation,
-//! a caller, or an output.
+//! and asks a model for a one-line label for the mobile UI.
 //!
 //! # What is and is not ported here
 //!
@@ -25,8 +22,7 @@
 //! four-part skip predicate, the tool_use→tool_result pairing that builds the
 //! batch, the last-text-block extraction, and the reply-text shaping.
 //!
-//! NOT ported (and still missing after wiring — see the WIRED section): the
-//! `querySource` request attribution, the mobile-only cache marker
+//! Not ported: the mobile-only cache marker
 //! (`toolUseIDsToKeep`), and threading the turn's abort signal into the in-flight
 //! request (the worker holds a fresh, never-cancelled token; a cancelled run
 //! simply never drains the pending summary).
@@ -47,25 +43,10 @@
 //! generation still runs (the gate is the env var, not the format) but no
 //! envelope surfaces, because the message is SDK-only
 //! (`src/utils/messages.ts:2963-2966` ignores it outside the SDK stream) and it
-//! is never a transcript message. The model is resolved per
-//! `getSmallFastModel()` (`src/utils/model/model.ts:49-55`) through
-//! [`small_fast_model`]; a fresh [`crate::api::ApiClient`] is rebuilt from the
-//! parent's [`crate::config::Settings`] snapshot inside the worker thread —
-//! `ApiClient` itself is not `Clone`, and `send_rich` reads the model from
-//! `settings.model` (`rust/api.rs:1993`), so the clone-and-`set_model` step the
-//! old header asked for happens here.
-
+//! is never a transcript message. [`SummaryTarget::resolve`] captures the
+//! parent's provider, credential and selected deployment before spawning.
 //!
-//! # Known divergences from legacy, both reachable
-//!
-//! 1. **Object key order.** `serde_json` here is built without the
-//!    `preserve_order` feature (`Cargo.toml:33`), so `serde_json::Value` stores
-//!    object keys in a `BTreeMap` and re-serializes them **sorted**. Legacy's
-//!    `JSON.stringify` keeps insertion order. `Serialized::Preformatted` exists
-//!    so a caller that has the verbatim provider JSON can keep legacy's order;
-//!    `Serialized::Value` cannot. Pinned by
-//!    [`tests::serde_json_sorts_object_keys_unlike_json_stringify`].
-//! 2. **A cut inside a surrogate pair.** Legacy slices UTF-16 code units, so it
+//! **A cut inside a surrogate pair.** Legacy slices UTF-16 code units, so it
 //!    can leave a lone half of a surrogate pair at the cut. Rust `String` cannot
 //!    hold one; this port emits U+FFFD, which is what the lone surrogate becomes
 //!    once encoded as UTF-8 (the probe's own on-disk bytes). `Serialized::Value`
@@ -82,8 +63,12 @@
 #![allow(dead_code)] // several pure helpers stay test-only pins after the wiring.
 
 use crate::{
-    api::{ApiClient, CancellationToken, ContentBlock, RichMessage, RichOptions},
+    api::{
+        ApiClient, AuthScheme, CancellationToken, ContentBlock, ProviderKind, RequestSigner,
+        RichMessage, RichOptions, adapter_for,
+    },
     config::Settings,
+    model_tiers::{AgentModelRoutes, ModelTier},
 };
 use serde_json::{Value, json};
 use std::{
@@ -108,8 +93,7 @@ pub const JSON_PREVIEW_MAX_UNITS: usize = 300;
 /// `src/services/toolUseSummary/toolUseSummaryGenerator.ts:66`.
 pub const ASSISTANT_CONTEXT_MAX_UNITS: usize = 200;
 
-/// Legacy's `err.cause.errorId`, `src/constants/errorIds.ts:15`. Kept because
-/// the future effecting wrapper logs under it.
+/// Legacy's advisory error ID, `src/constants/errorIds.ts:15`.
 pub const E_TOOL_USE_SUMMARY_GENERATION_FAILED: u32 = 344;
 
 /// The `querySource` tag legacy passes to `queryHaiku`,
@@ -119,12 +103,10 @@ pub const QUERY_SOURCE: &str = "tool_use_summary_generation";
 /// The three ways a tool's `input`/`output` can arrive for the prompt.
 ///
 /// Legacy types both as `unknown` and runs `JSON.stringify` (`:104`); the
-/// variants exist so the two *reachable* divergences in the header are a
-/// caller's choice rather than a silent surprise.
+/// variants distinguish parsed values from verbatim provider JSON.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Serialized<'a> {
-    /// Re-serialize through `serde_json`. Key order will be **sorted**, unlike
-    /// legacy. Convenient, and what a caller holding a parsed `Value` has.
+    /// Re-serialize a parsed value using JS property ordering.
     Value(&'a Value),
     /// Use these bytes verbatim, truncated as usual. Preserves legacy's
     /// insertion order; use it when the raw provider substring is at hand.
@@ -255,7 +237,7 @@ pub fn build_user_prompt(tools: &[ToolInfo<'_>], last_assistant_text: Option<&st
     )
 }
 
-/// Everything the future model call needs, as data.
+/// Model-independent inputs to the summary call.
 ///
 /// This is the seam, not a request: building it touches no network, no config,
 /// no clock. Legacy's call is `queryHaiku({systemPrompt, userPrompt, signal,
@@ -263,26 +245,6 @@ pub fn build_user_prompt(tools: &[ToolInfo<'_>], last_assistant_text: Option<&st
 /// 'tool_use_summary_generation', enablePromptCaching: true, agents: [],
 /// isNonInteractiveSession, hasAppendSystemPrompt: false, mcpTools: []}`.
 ///
-/// `queryHaiku` then pins `model: getSmallFastModel()`
-/// (`src/services/api/claude.ts:3416`), which resolves as
-/// `ANTHROPIC_SMALL_FAST_MODEL` → configured `fast` tier → default Haiku
-/// (`src/utils/model/model.ts:49-55`), with `thinking: disabled`, `tools: []`,
-/// an empty permission context, and no streaming (`:3392-3428`).
-///
-/// To wire this, a later commit needs all of:
-/// 1. a Rust `getSmallFastModel` (absent — 0 hits),
-/// 2. a cloned [`crate::api::ApiClient`] with `set_model` applied, since
-///    `send_rich` reads `self.settings.model` (`rust/api.rs:1993`),
-/// 3. a spawn + channel, because `ApiClient::send*` is blocking and legacy
-///    explicitly does not await this before the next API call
-///    (`src/query.ts:1468-1481` assigns the promise and keeps going),
-/// 4. a `tool_use_summary` message type (`src/types/message.ts:78-82`,
-///    built by `src/utils/messages.ts:5110-5121` from `summary` +
-///    `precedingToolUseIds` + a uuid + an ISO timestamp) and a place for it in
-///    Rust's transcript stream — neither exists today,
-/// 5. the `querySource` attribution on Rust's request accounting, and
-/// 6. legacy's swallow: `catch { logError; return null }` (`:90-96`), under
-///    [`E_TOOL_USE_SUMMARY_GENERATION_FAILED`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolUseSummaryRequest {
     /// Legacy wraps one string with `asSystemPrompt([…])`, so exactly one entry.
@@ -440,16 +402,8 @@ pub const GENERATION_TIMEOUT: Duration = Duration::from_secs(30);
 /// promise's own request timeout bounds it — so the Rust drain waits past
 /// the worker's request ceiling rather than inventing a shorter budget:
 /// dropping a summary that legacy would deliver (a slow-but-successful
-/// Haiku call) would be a silent divergence.
+/// summary call) would be a silent divergence.
 pub const DEFAULT_DRAIN_WAIT: Duration = Duration::from_secs(31);
-
-/// Serialization for tests that pin `ANTHROPIC_SMALL_FAST_MODEL` —
-/// `spawn_generation`'s worker reads it at request time, and cargo runs
-/// tests in threads, so the value a test asserts on is unstable without
-/// this lock. Shared with `main.rs`'s wiring tests through
-/// `crate::tool_use_summary::TEST_ENV_LOCK`.
-#[cfg(test)]
-pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The SDK wire shape — legacy yields exactly this from
 /// `src/QueryEngine.ts:959-965` (`type`, `summary`, `preceding_tool_use_ids`,
@@ -464,7 +418,7 @@ pub fn summary_envelope(
     summary: &str,
     preceding_tool_use_ids: &[String],
     uuid: &str,
-    session_id: Option<&str>,
+    session_id: &str,
 ) -> Value {
     json!({
         "type": "tool_use_summary",
@@ -475,34 +429,74 @@ pub fn summary_envelope(
     })
 }
 
-/// Legacy `getSmallFastModel()` (`src/utils/model/model.ts:49-55`), reduced to
-/// the chain this build can reach: `ANTHROPIC_SMALL_FAST_MODEL` env →
-/// `ANTHROPIC_DEFAULT_HAIKU_MODEL` env → the default Haiku. The middle legacy
-/// tier, `resolveConfiguredTierModel('fast')`, reads the provider model-profile
-/// system (`src/utils/model/modelStrings.ts`), which has no Rust equivalent in
-/// this tree — recorded as a documented gap rather than invented. The default
-/// is the value `getDefaultHaikuModel()` returns unconditionally below its env
-/// branch (`model.ts:55-59`): Haiku 4.5, the same string
-/// `crate::api::subagent_runner::resolve_agent_model` maps `haiku` to.
-pub fn small_fast_model() -> String {
-    if let Ok(value) = std::env::var("ANTHROPIC_SMALL_FAST_MODEL") {
-        if !value.trim().is_empty() {
-            return value;
-        }
-    }
-    if let Ok(value) = std::env::var("ANTHROPIC_DEFAULT_HAIKU_MODEL") {
-        if !value.trim().is_empty() {
-            return value;
-        }
-    }
-    "claude-haiku-4-5".to_owned()
-}
-
 /// One spawned, not-yet-drained summary generation — legacy's
 /// `nextPendingToolUseSummary` promise (`src/query.ts:1469-1481`).
 pub struct PendingGeneration {
     join: JoinHandle<()>,
     rx: Receiver<Option<String>>,
+}
+
+pub(crate) struct SummaryTarget {
+    settings: Settings,
+    kind: ProviderKind,
+    signer: Option<std::sync::Arc<dyn RequestSigner>>,
+}
+
+impl SummaryTarget {
+    /// A summary-specific deployment wins over the old small/fast override. The
+    /// legacy default-fast environment setting only applies without a tier mapping.
+    pub(crate) fn resolve(config: &Value, parent: &ApiClient) -> Option<Self> {
+        Self::resolve_with(config, parent, |key| std::env::var(key).ok())
+    }
+
+    fn resolve_with(
+        config: &Value,
+        parent: &ApiClient,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Option<Self> {
+        let mut settings = parent.settings_snapshot();
+        let kind = parent.provider();
+        settings.provider = Some(kind);
+        let read = |key| env(key).filter(|id| !id.trim().is_empty());
+        let explicit = read("CLAUDEX_TOOL_USE_SUMMARY_MODEL")
+            .or_else(|| read("ANTHROPIC_SMALL_FAST_MODEL"))
+            .or_else(|| {
+                if config["modelSelection"]["fast"].is_null() {
+                    read("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+                } else {
+                    None
+                }
+            });
+        let model = match explicit {
+            Some(id) => id,
+            None => AgentModelRoutes::from_settings(config, &settings)
+                .resolve_tier(ModelTier::Fast, &settings.model)
+                .ok()?,
+        };
+        if model.is_empty() || model.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        let native_model_policy = matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex)
+            || (kind == ProviderKind::Anthropic && parent.is_first_party_endpoint());
+        let allowed = if native_model_policy {
+            crate::model_runtime::user_model_allowed(&model, config, kind, &settings.config_dir)
+        } else {
+            crate::model_runtime::compat_deployment_allowed(&model, config)
+        };
+        if !allowed {
+            return None;
+        }
+        settings.model = model;
+        let signer = parent.request_signer();
+        if adapter_for(kind).auth_scheme() == AuthScheme::Signed && signer.is_none() {
+            return None;
+        }
+        Some(Self {
+            settings,
+            kind,
+            signer,
+        })
+    }
 }
 
 /// Spawn the model call behind [`generate_with`], mirroring the legacy
@@ -516,13 +510,13 @@ pub struct PendingGeneration {
 /// [`E_TOOL_USE_SUMMARY_GENERATION_FAILED`]: the summary is advisory, and no
 /// generation failure may ever fail the turn that awaits it.
 pub fn spawn_generation(
-    settings: Settings,
+    target: SummaryTarget,
     request: ToolUseSummaryRequest,
     timeout: Duration,
 ) -> PendingGeneration {
     let (tx, rx) = mpsc::channel();
     let join = std::thread::spawn(move || {
-        let summary = generate_with(&settings, &request, timeout).ok().flatten();
+        let summary = generate_with(target, &request, timeout).ok().flatten();
         // A dropped receiver means the run ended before the next drain — the
         // summary was advisory, so nothing here escalates.
         let _ = tx.send(summary);
@@ -538,6 +532,7 @@ pub fn spawn_generation(
 /// previous round's slot was already drained at its top.
 #[derive(Default)]
 pub struct SummaryTurnState {
+    pub(crate) model_settings: Value,
     pending: Option<PendingGeneration>,
     tool_use_ids: Vec<String>,
 }
@@ -582,21 +577,19 @@ impl PendingGeneration {
 
 /// The wired equivalent of legacy's `generateToolUseSummary`
 /// (`src/services/toolUseSummary/toolUseSummaryGenerator.ts:45-97`): build the
-/// request, pin `getSmallFastModel()`, send one non-streaming, toolless,
-/// thinking-disabled turn, and shape the reply text. `Ok(None)` is legacy's
+/// request, collect one tool-less, thinking-disabled turn, and shape the reply
+/// text. The blocking client accepts SSE or JSON on the wire. `Ok(None)` is legacy's
 /// `null` — the service's own "failed but harmless" answer, which every caller
 /// swallows.
 pub fn generate_with(
-    settings: &Settings,
+    target: SummaryTarget,
     request: &ToolUseSummaryRequest,
     timeout: Duration,
 ) -> anyhow::Result<Option<String>> {
-    let mut settings = settings.clone();
-    settings.model = small_fast_model();
-    let client = match settings.provider {
-        Some(kind) => ApiClient::new_for_provider(settings.clone(), kind)?,
-        None => ApiClient::new(settings.clone())?,
-    };
+    let mut client = ApiClient::new_for_provider(target.settings, target.kind)?;
+    if let Some(signer) = target.signer {
+        client.set_request_signer(signer);
+    }
     // Legacy caps this call by its own budget, not the main request's; the
     // per-client timeout is the closest Rust knob and keeps a wedged provider
     // from stalling the next drain.
@@ -607,7 +600,7 @@ pub fn generate_with(
     // summary is dropped on the first 529 rather than retried
     // (`src/services/api/withRetry.ts:317-325`). The tag is what makes the
     // transport apply that rule; an untagged client would retry.
-    let client = client.with_query_source("tool_use_summary_generation");
+    let client = client.with_query_source(QUERY_SOURCE);
     // Legacy wraps one string with `asSystemPrompt([…])`; the provider adapters
     // lift a single-text system RichMessage into the wire's system field
     // (`providers.rs:789-794`), which is how the `system` array in the test's
@@ -628,8 +621,7 @@ pub fn generate_with(
         tools: Vec::new(),
         tool_choice: None,
         reasoning_effort: None,
-        // `queryHaiku` disables thinking: `:3392-3428` sends
-        // `thinking: {type:'disabled'}` with `tools: []` and no streaming.
+        // The summary request disables thinking and never advertises tools.
         thinking_mode: Some("disabled".into()),
         thinking_budget_tokens: None,
         task_budget: None,
@@ -660,9 +652,10 @@ mod effecting_tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    // The env pinning serializes on `TEST_ENV_LOCK` (module level, shared
-    // with main.rs's wiring tests): cargo runs tests in threads, so pinning
-    // a process-global env var races without it.
+    fn target(url: &str) -> SummaryTarget {
+        let client = ApiClient::new(settings_for(url)).unwrap();
+        SummaryTarget::resolve_with(&Value::Null, &client, |_| None).unwrap()
+    }
 
     fn settings_for(url: &str) -> Settings {
         Settings {
@@ -685,7 +678,7 @@ mod effecting_tests {
             "type": "message",
             "role": "assistant",
             "content": [{"type": "text", "text": text}],
-            "model": "claude-haiku-4-5",
+            "model": "fixture-reply",
             "stop_reason": "end_turn",
             "usage": {"input_tokens": 10, "output_tokens": 3}
         })
@@ -757,25 +750,50 @@ mod effecting_tests {
     }
 
     #[test]
-    fn generate_with_pins_the_small_fast_model_and_sends_the_service_prompt() {
-        let _env_guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // SAFETY: process-global env; `TEST_ENV_LOCK` keeps the two
-        // model-pinning tests from racing each other.
-        let previous = std::env::var("ANTHROPIC_SMALL_FAST_MODEL").ok();
-        unsafe { std::env::set_var("ANTHROPIC_SMALL_FAST_MODEL", "fast-pin-model") };
+    fn target_captures_the_live_wire_and_credential_and_rejects_a_disallowed_inherit() {
+        let parent = ApiClient::new_for_provider(
+            settings_for("http://127.0.0.1:1"),
+            ProviderKind::OpenAiChat,
+        )
+        .unwrap();
+        parent.set_model("Vendor/Active").unwrap();
+        parent.set_credentials("rotated-fixture-key", true);
+        let target = SummaryTarget::resolve_with(&Value::Null, &parent, |_| None).unwrap();
+        assert_eq!(target.kind, ProviderKind::OpenAiChat);
+        assert_eq!(target.settings.provider, Some(parent.provider()));
+        assert_eq!(target.settings.model, "Vendor/Active");
+        assert!(target.settings.bearer_auth && target.settings.api_key == "rotated-fixture-key");
+        assert!(
+            SummaryTarget::resolve_with(&json!({"availableModels":[]}), &parent, |_| None)
+                .is_none()
+        );
+        assert!(
+            SummaryTarget::resolve_with(
+                &json!({"modelSelection":{"fast":"valid"}}),
+                &parent,
+                |key| (key == "CLAUDEX_TOOL_USE_SUMMARY_MODEL").then(|| "broken id".to_owned())
+            )
+            .is_none()
+        );
+        assert_eq!(parent.model(), "Vendor/Active");
+    }
+
+    #[test]
+    fn generate_with_pins_the_explicit_deployment_and_sends_the_service_prompt() {
         let (url, rx, handle) = provider(anthropic_reply("Read app.ts"));
         let request = fixture_request();
-        let summary = generate_with(&settings_for(&url), &request, Duration::from_secs(5))
+        let client = ApiClient::new(settings_for(&url)).unwrap();
+        client.set_model("active-parent").unwrap();
+        let target = SummaryTarget::resolve_with(&Value::Null, &client, |key| {
+            (key == "ANTHROPIC_SMALL_FAST_MODEL").then(|| "fast-pin-model".to_owned())
+        })
+        .unwrap();
+        let summary = generate_with(target, &request, Duration::from_secs(5))
             .unwrap()
             .expect("a shaped summary");
         assert_eq!(summary, "Read app.ts");
         let body = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         handle.join().unwrap();
-        // The pinned model reaches the wire even though the parent settings
-        // carried a different one — the whole reason the header demanded a
-        // clone-and-override instead of a borrowed client.
         assert_eq!(body["model"], "fast-pin-model");
         // `system` is a joined string, or a cache-marked block array depending
         // on the provider's cache gates; read the text through both shapes.
@@ -802,23 +820,17 @@ mod effecting_tests {
             }),
             "queryHaiku sends no tools: {body}"
         );
-        match previous {
-            Some(value) => unsafe { std::env::set_var("ANTHROPIC_SMALL_FAST_MODEL", value) },
-            None => unsafe { std::env::remove_var("ANTHROPIC_SMALL_FAST_MODEL") },
-        }
+        assert_eq!(client.model(), "active-parent");
     }
 
     #[test]
     fn spawn_generation_resolves_the_summary_without_blocking_the_caller() {
-        // Same env race as the pin test: the worker reads
-        // `ANTHROPIC_SMALL_FAST_MODEL` at request time and the assertion
-        // compares against `small_fast_model()`.
-        let _env_guard = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let (url, rx, handle) = provider(anthropic_reply("Ran the tests"));
         let request = fixture_request();
-        let pending = spawn_generation(settings_for(&url), request, Duration::from_secs(5));
+        let client = ApiClient::new(settings_for(&url)).unwrap();
+        client.set_model("actual-round-deployment").unwrap();
+        let target = SummaryTarget::resolve_with(&Value::Null, &client, |_| None).unwrap();
+        let pending = spawn_generation(target, request, Duration::from_secs(5));
         // Fire-and-forget: spawning returned immediately while the worker is
         // still mid-request, exactly the non-await legacy comments at
         // `query.ts:1468`.
@@ -826,7 +838,7 @@ mod effecting_tests {
         assert_eq!(summary.as_deref(), Some("Ran the tests"));
         let body = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         handle.join().unwrap();
-        assert_eq!(body["model"], small_fast_model());
+        assert_eq!(body["model"], "actual-round-deployment");
     }
 
     #[test]
@@ -860,11 +872,7 @@ mod effecting_tests {
                 body.len()
             );
         });
-        let pending = spawn_generation(
-            settings_for(&url),
-            fixture_request(),
-            Duration::from_secs(5),
-        );
+        let pending = spawn_generation(target(&url), fixture_request(), Duration::from_secs(5));
         assert_eq!(pending.resolve(Duration::from_secs(20)), None);
         responder.join().unwrap();
     }
@@ -872,12 +880,8 @@ mod effecting_tests {
     #[test]
     fn empty_reply_text_resolves_like_legacy_null_summary() {
         let (url, _rx, handle) = provider(anthropic_reply("   \n "));
-        let summary = generate_with(
-            &settings_for(&url),
-            &fixture_request(),
-            Duration::from_secs(5),
-        )
-        .unwrap();
+        let summary =
+            generate_with(target(&url), &fixture_request(), Duration::from_secs(5)).unwrap();
         handle.join().unwrap();
         assert_eq!(summary, None, "JS `summary || null` trims to falsy");
     }
@@ -1047,8 +1051,8 @@ mod tests {
     }
 
     /// Probe `astral-split-low` (cut lands after both surrogates) and
-    /// `astral-split-high` (cut lands between them). Divergence #2 in the
-    /// header: the second becomes U+FFFD, which is what those bytes look like
+    /// `astral-split-high` (cut lands between them). The second becomes U+FFFD,
+    /// which is what those bytes look like
     /// once legacy's string is UTF-8 encoded (as in the probe's own JSON).
     #[test]
     fn astral_cut_becomes_replacement_text() {
@@ -1155,10 +1159,7 @@ mod tests {
             build_user_prompt(&[tool("N", json!({}), json!({}))], None),
             "Tools completed:\n\nTool: N\nInput: {}\nOutput: {}\n\nLabel:"
         );
-        // Probe `escapes`. Legacy's JSON.stringify keeps insertion order (q,
-        // nl, u), which `Serialized::Value` cannot (it would sort them) — so
-        // the byte-exact pin uses `Preformatted`, and the sort is pinned
-        // separately just below.
+        // Both the verbatim and parsed forms keep insertion order (q, nl, u).
         assert_eq!(
             build_user_prompt(
                 &[ToolInfo {
@@ -1395,9 +1396,5 @@ mod tests {
         assert_eq!(E_TOOL_USE_SUMMARY_GENERATION_FAILED, 344);
         assert_eq!(JSON_PREVIEW_MAX_UNITS, 300);
         assert_eq!(ASSISTANT_CONTEXT_MAX_UNITS, 200);
-        // Legacy's other four options are fixed values, not inputs:
-        // agents: [], mcpTools: [], hasAppendSystemPrompt: false. This port
-        // cannot express them because it does not call the model — see the
-        // ToolUseSummaryRequest header for the machinery owed.
     }
 }

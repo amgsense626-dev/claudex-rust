@@ -1096,8 +1096,11 @@ impl PartialStreamState {
     }
 }
 
+type TextRenderer = fn(&str, &mut dyn Write) -> io::Result<()>;
+
 pub struct OutputWriter {
     format: OutputFormat,
+    text_renderer: Option<TextRenderer>,
     schema: Option<String>,
     include_partial: bool,
     include_hooks: bool,
@@ -1356,6 +1359,15 @@ impl<'a, W: Write> OutputTransaction<'a, W> {
     }
 
     pub fn emit_message(&mut self, message: &StructuredMessage) -> Result<()> {
+        if self.writer.format == OutputFormat::Text
+            && let StructuredMessage::SystemInformational { content, .. } = message
+        {
+            self.ensure_open()?;
+            if self.writer.print_mode {
+                let _ = writeln!(io::stderr().lock(), "{content}");
+            }
+            return Ok(());
+        }
         if self.writer.format == OutputFormat::Json {
             // Same accumulation-only arm as `emit_turn`, with legacy's
             // array filter (`print.ts:892-909`): `Partial` is the
@@ -1580,6 +1592,7 @@ impl OutputWriter {
     pub fn new(options: &Options) -> Self {
         Self {
             format: options.output_format,
+            text_renderer: None,
             schema: options.json_schema.clone(),
             include_partial: options.include_partial_messages,
             include_hooks: options.include_hook_events,
@@ -1610,6 +1623,10 @@ impl OutputWriter {
     /// [`Self::with_sink`] for a writer that is already borrowed.
     pub fn install_sink(&mut self, sink: Box<dyn Write>) {
         self.sink = Some(std::sync::Mutex::new(sink));
+    }
+
+    pub(crate) fn set_text_renderer(&mut self, renderer: TextRenderer) {
+        self.text_renderer = Some(renderer);
     }
 
     /// The writer the next output must use: the installed sink, otherwise the
@@ -1694,16 +1711,16 @@ impl OutputWriter {
             Vec::new()
         };
         for frame in boundary {
-            self.write_partial_event(&frame, metadata.clone(), out)?;
+            self.write_stream_frame(&frame, &metadata, out)?;
         }
         match event {
-            RichEvent::Text(text) if self.include_partial => self.write_partial_event(
+            RichEvent::Text(text) if self.include_partial => self.write_stream_frame(
                 &json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": text}}),
-                metadata, out,
+                &metadata, out,
             ),
-            RichEvent::Reasoning(text) if self.include_partial => self.write_partial_event(
+            RichEvent::Reasoning(text) if self.include_partial => self.write_stream_frame(
                 &json!({"type": "content_block_delta", "delta": {"type": "thinking_delta", "thinking": text}}),
-                metadata, out,
+                &metadata, out,
             ),
             // Legacy's `input_json_delta` carries ONLY `partial_json`; the tool
             // id and name belong on the preceding `content_block_start` event,
@@ -1714,20 +1731,15 @@ impl OutputWriter {
             // `None` they serialized as `null`, which a strict consumer rejects.
             // `index` is kept: legacy does put it on `content_block_delta`
             // (`src/services/api/openaiCompat.ts:404-410`).
-            RichEvent::ToolUseDelta { index, arguments, .. } if self.include_partial => self.write_partial_event(
+            RichEvent::ToolUseDelta { index, arguments, .. } if self.include_partial => self.write_stream_frame(
                 &json!({"type": "content_block_delta", "index": index, "delta": {"type": "input_json_delta", "partial_json": arguments}}),
-                metadata, out,
+                &metadata, out,
             ),
             RichEvent::Complete(turn) if turn.status == TurnStatus::Completed => {
                 self.write_turn_message(turn, metadata, out)
             }
-            RichEvent::Complete(turn) if matches!(turn.status, TurnStatus::Failed(_) | TurnStatus::Incomplete(_) | TurnStatus::Cancelled) => {
-                let description = match &turn.status {
-                    TurnStatus::Failed(reason) | TurnStatus::Incomplete(reason) => reason.as_str(),
-                    TurnStatus::Cancelled => "provider turn cancelled",
-                    TurnStatus::Completed => unreachable!(),
-                };
-                self.write_failure(description, out)
+            RichEvent::Complete(turn) => {
+                self.write_failure(turn.status.failure_reason().unwrap_or("provider turn cancelled"), out)
             }
             RichEvent::Error(reason) => self.write_failure(reason, out),
             RichEvent::Start
@@ -1737,7 +1749,6 @@ impl OutputWriter {
             | RichEvent::StopReason(_)
             | RichEvent::ToolUse(_)
             | RichEvent::StreamingFallback
-            | RichEvent::Complete(_)
             | RichEvent::Text(_)
             | RichEvent::Reasoning(_)
             | RichEvent::ToolUseDelta { .. } => Ok(()),
@@ -1766,7 +1777,25 @@ impl OutputWriter {
         if !closing {
             return Ok(());
         }
-        self.write_partial_event(&json!({"type": "message_stop"}), metadata, out)
+        self.write_stream_frame(&json!({"type": "message_stop"}), &metadata, out)
+    }
+
+    fn write_stream_frame(
+        &self,
+        event: &Value,
+        parent: &OutputMetadata,
+        out: &mut impl Write,
+    ) -> Result<()> {
+        self.write_partial_event(
+            event,
+            OutputMetadata {
+                session_id: parent.session_id.clone(),
+                parent_tool_use_id: parent.parent_tool_use_id.clone(),
+                uuid: Some(crate::api::new_uuid()),
+                ..Default::default()
+            },
+            out,
+        )
     }
 
     /// Emit the actual provider assistant turn as one ordered content-block
@@ -1901,10 +1930,8 @@ impl OutputWriter {
                 Ok(())
             }
             TurnStatus::Completed => bail!("provider turn has pending tool calls"),
-            TurnStatus::Failed(reason) | TurnStatus::Incomplete(reason) => {
-                bail!("provider turn did not complete: {reason}")
-            }
             TurnStatus::Cancelled => bail!("provider turn cancelled"),
+            status => bail!("provider turn did not complete: {}", status.failure_reason().expect("incomplete turn")),
         }
     }
 
@@ -1987,7 +2014,8 @@ impl OutputWriter {
             "type": "result", "subtype": kind.as_legacy_str(),
             "is_error": true, "errors": [entry],
         });
-        self.effective_stats(stats).merge_into(&mut envelope);
+        let stats = self.effective_stats(stats);
+        stats.merge_into(&mut envelope);
         if kind == FailureKind::Execution {
             // Legacy's catch envelope (`src/cli/print.ts:2428-2445`) hardcodes
             // the zero family: even a failure after several provider turns
@@ -2020,7 +2048,7 @@ impl OutputWriter {
         // has no per-message metadata of its own.
         self.write_message_stop(
             OutputMetadata {
-                session_id: self.stats.session_id.clone(),
+                session_id: stats.session_id,
                 ..Default::default()
             },
             out,
@@ -2278,6 +2306,10 @@ impl OutputWriter {
                 // Validate before writing even a single byte; text may not
                 // report a successful answer when structured output was invalid.
                 let _ = self.validated_structured(answer)?;
+                if self.schema.is_none() && let Some(render) = self.text_renderer {
+                    render(answer, out)?;
+                    return Ok(());
+                }
                 out.write_all(answer.as_bytes())?;
                 if !answer.ends_with('\n') {
                     out.write_all(b"\n")?;
@@ -3244,6 +3276,38 @@ mod tests {
         OutputWriter::new(&options)
     }
 
+    #[test]
+    fn interactive_text_renderer_is_opt_in_and_does_not_change_structured_results() {
+        fn render_text(_text: &str, out: &mut dyn Write) -> io::Result<()> {
+            writeln!(out, "rendered answer")
+        }
+
+        let answer = "# 中文\n\n```text\n你好\n```";
+        let mut plain = Vec::new();
+        writer(&[]).write_to(answer, &mut plain).unwrap();
+        assert_eq!(String::from_utf8(plain).unwrap(), format!("{answer}\n"));
+
+        let mut interactive = writer(&[]);
+        interactive.set_text_renderer(render_text);
+        let mut rendered = Vec::new();
+        interactive.write_to(answer, &mut rendered).unwrap();
+        assert_eq!(rendered, b"rendered answer\n");
+
+        for format in ["json", "stream-json"] {
+            let mut wire = writer(&["--output-format", format]);
+            wire.set_text_renderer(render_text);
+            let mut encoded = Vec::new();
+            wire.write_to(answer, &mut encoded).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap()["result"], answer);
+        }
+
+        let mut structured = writer(&["--json-schema", r#"{"type":"object"}"#]);
+        structured.set_text_renderer(render_text);
+        let mut encoded = Vec::new();
+        structured.write_to("{}", &mut encoded).unwrap();
+        assert_eq!(encoded, b"{}\n");
+    }
+
     /// A `Write` whose bytes stay inspectable after the writer is consumed;
     /// the `--sdk-url` sink contract needs that because `with_sink` takes the
     /// writer by value.
@@ -3739,6 +3803,43 @@ mod tests {
         assert!(error.to_string().contains("provider HTTP 503"));
         assert!(error.to_string().contains("error envelope write failed"));
         assert!(transaction.terminal_attempted());
+    }
+
+    #[test]
+    fn failed_stream_closes_under_the_current_turn_session() {
+        let writer = writer(&[
+            "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        ])
+        .with_run_stats(RunStats {
+            session_id: Some("previous".into()),
+            ..Default::default()
+        });
+        let mut bytes = Vec::new();
+        let current = RunStats {
+            session_id: Some("current".into()),
+            ..Default::default()
+        };
+        writer
+            .write_rich_event(
+                &RichEvent::StopReason("end_turn".into()),
+                OutputMetadata {
+                    session_id: current.session_id.clone(),
+                    ..Default::default()
+                },
+                &mut bytes,
+            )
+            .unwrap();
+        writer
+            .write_failure_kind_with_stats(FailureKind::Execution, "turn failed", &current, &mut bytes)
+            .unwrap();
+        let frames: Vec<Value> = String::from_utf8(bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(frames[frames.len() - 2]["event"]["type"], "message_stop");
+        assert_eq!(frames.last().unwrap()["is_error"], true);
+        assert!(frames.iter().all(|f| f["session_id"] == "current"));
     }
 
     #[test]
@@ -5985,7 +6086,15 @@ mod tests {
         let mut bytes = Vec::new();
         let mut emit = |event: &RichEvent| {
             writer
-                .write_rich_event(event, OutputMetadata::default(), &mut bytes)
+                .write_rich_event(
+                    event,
+                    OutputMetadata {
+                        session_id: Some("stream-session".into()),
+                        uuid: Some("assistant-frame".into()),
+                        ..Default::default()
+                    },
+                    &mut bytes,
+                )
                 .unwrap();
         };
         // The order a provider attempt produces them in: `message_start` data
@@ -6045,6 +6154,12 @@ mod tests {
         assert!(lines[4]["event"]["delta"]["stop_sequence"].is_null());
         assert_eq!(lines[5]["event"]["usage"]["output_tokens"], 2);
         assert_eq!(lines[7]["event"], json!({"type": "message_stop"}));
+        let mut ids = std::collections::HashSet::new();
+        for frame in &lines {
+            assert_eq!(frame["session_id"], "stream-session");
+            assert!(ids.insert(frame["uuid"].as_str().unwrap()));
+        }
+        assert_eq!(lines[6]["uuid"], "assistant-frame");
     }
 
     /// The `tool_use` block boundaries. The adapter's `content_block_start`

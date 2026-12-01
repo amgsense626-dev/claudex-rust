@@ -109,6 +109,7 @@ fn run(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
         .env("USERPROFILE", dir.join("home"))
         .env("CLAUDEX_API_KEY", "render-parity-key")
         .env_remove("NODE_ENV")
+        .env_remove("CLAUDE_CODE_ENABLE_TASKS")
         .args(args)
         .output()
         .expect("the claudex binary runs")

@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use crate::themes::{ThemeConfig, FontConfig, SpacingConfig, ThemeSwitcher};
+    use crate::themes::{FontConfig, SpacingConfig, ThemeConfig, ThemeSwitcher};
 
     #[test]
     fn test_theme_creation() {
@@ -20,7 +20,8 @@ mod tests {
 
     #[test]
     fn test_solarized_theme_creation() {
-        let theme = ThemeConfig::from_name("solarized-dark").expect("Should create Solarized Dark theme");
+        let theme =
+            ThemeConfig::from_name("solarized-dark").expect("Should create Solarized Dark theme");
         assert_eq!(theme.name, "solarized-dark");
         assert_eq!(theme.palette, "solarized-dark");
     }
@@ -34,7 +35,8 @@ mod tests {
 
     #[test]
     fn test_high_contrast_theme_creation() {
-        let theme = ThemeConfig::from_name("high-contrast-dark").expect("Should create High Contrast Dark theme");
+        let theme = ThemeConfig::from_name("high-contrast-dark")
+            .expect("Should create High Contrast Dark theme");
         assert_eq!(theme.name, "high-contrast-dark");
         assert_eq!(theme.palette, "high-contrast-dark");
     }

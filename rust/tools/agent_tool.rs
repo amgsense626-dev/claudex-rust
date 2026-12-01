@@ -5,8 +5,8 @@
 //!
 //! Schema, description and execution are three separate concerns here:
 //!
-//! * **Schema** — measured through the same converter the wire uses, not
-//!   hand-translated. See [`input_schema`].
+//! * **Schema** — the measured legacy schema with separate model ID, model tier,
+//!   and reasoning effort controls. See [`input_schema`].
 //! * **Description** — [`AGENT_TOOL_DESCRIPTION`] is legacy's
 //!   `AgentTool.description()` (`AgentTool.tsx:230-232`). The text legacy
 //!   actually sends is `tool.prompt()` (`src/utils/api.ts:171`), the
@@ -32,8 +32,9 @@
 use crate::agents::{
     AgentDefinition, AgentToolInput, AgentToolResult, BackgroundAgentHandle, SubagentRunner,
     active_agents, build_subagent_request, filter_agents_by_mcp_requirements,
-    has_required_mcp_servers, next_agent_id, parse_agent_tool_input, run_subagent,
+    has_required_mcp_servers, next_agent_id, parse_agent_tool_input, run_subagent_with_cancel,
 };
+use crate::api::CancellationToken;
 // Re-exported as part of this module's handoff surface, so a caller outside
 // `tools::` can name the tool without reaching into the agent domain.
 pub use crate::agents::AGENT_TOOL_NAME;
@@ -91,9 +92,8 @@ pub enum AgentRefusal {
     /// `teammate_spawned`, which is exactly the false success this migration
     /// has already ruled out once.
     TeammateSpawnNeedsTeamDomain,
-    /// The input failed `parse_agent_tool_input`, which reproduces the Zod
-    /// rejections (unknown `model`, unknown `isolation`, the mutually exclusive
-    /// `cwd`/`isolation` pair, the two required fields).
+    /// The input failed validation (including invalid or conflicting model selectors,
+    /// unknown effort or isolation, mutually exclusive `cwd`/`isolation`, and missing fields).
     InvalidInput { message: String },
     /// No runner injected, so no subagent turn can be issued at all.
     ///
@@ -235,6 +235,17 @@ pub fn run_agent_tool(
     runner: Option<&dyn SubagentRunner>,
     hooks: Option<&crate::hooks::ProcessHooks>,
 ) -> Result<AgentRun, AgentRefusal> {
+    run_agent_tool_with_cancel(input, context, definitions, runner, hooks, None)
+}
+
+pub fn run_agent_tool_with_cancel(
+    input: &Value,
+    context: &AgentRunContext,
+    definitions: &[AgentDefinition],
+    runner: Option<&dyn SubagentRunner>,
+    hooks: Option<&crate::hooks::ProcessHooks>,
+    cancel: Option<&CancellationToken>,
+) -> Result<AgentRun, AgentRefusal> {
     let parsed = parse_agent_tool_input(input).map_err(|error| AgentRefusal::InvalidInput {
         message: error.to_string(),
     })?;
@@ -368,7 +379,7 @@ pub fn run_agent_tool(
     // in the background executor that owns the handle
     // (`SubagentRunnerImpl::spawn_background`, `AgentTool.tsx:976-1035`).
     let options = run_options(context, parsed.run_in_background);
-    match run_subagent(&definition, &parsed, &options, runner, hooks) {
+    match run_subagent_with_cancel(&definition, &parsed, &options, runner, hooks, cancel) {
         Ok(Ok(result)) => Ok(AgentRun::Completed(result)),
         Ok(Err(handle)) => Ok(AgentRun::Background(handle)),
         Err(error) => Err(AgentRefusal::Runner {
@@ -384,9 +395,9 @@ fn run_options(context: &AgentRunContext, background: bool) -> crate::agents::Su
         parent_tool_use_id: context.tool_use_id.clone(),
         available_tools: context.available_tool_names.clone(),
         model_override: None,
-        // `getAgentModel`'s parentModel (agent.ts:51): the session's stamped
-        // main-loop model, for Bedrock cross-region prefix inheritance.
-        parent_model: crate::tools::bash_prompt::session_model(),
+        // The local runner knows the actual provider and parent model. Defer
+        // Bedrock region inheritance until then, not from a process-wide flag.
+        parent_model: None,
         cwd: context.cwd.clone(),
         parent_session_id: context.parent_session_id.clone(),
         parent_transcript_path: context.parent_transcript_path.clone(),
@@ -974,9 +985,9 @@ pub fn input_schema_without_swarm_fields() -> Value {
 /// (`src/utils/api.ts:101` — `SWARM_FIELDS_BY_TOOL[AGENT_TOOL_NAME]`).
 pub const SWARM_FIELDS: &[&str] = &["name", "team_name", "mode"];
 
-/// The measured input schema.
+/// The local Agent schema, based on the measured legacy schema.
 ///
-/// Not a hand translation. The expressions at `AgentTool.tsx:82-125` were
+/// For the unchanged fields, the expressions at `AgentTool.tsx:82-125` were
 /// copied verbatim into a probe and run through `zod/v4`'s `toJSONSchema` — the
 /// converter `src/utils/zodToJsonSchema.ts:20` applies to every tool schema — /// on this machine (bun 1.4.0, cached zod 4.3.6), with the tree's compile-time
 /// constants measured rather than assumed:
@@ -990,7 +1001,8 @@ pub const SWARM_FIELDS: &[&str] = &["name", "team_name", "mode"];
 ///   `TRANSCRIPT_CLASSIFIER=false` drops `auto`, leaving the five external
 ///   modes in that file's order.
 ///
-/// Field *content* is the measured set, with the two omissions the flags imply.
+/// The local runner accepts an exact `model` or a configured `model_tier`,
+/// and an optional `effort` level. The remaining fields follow the measured schema.
 /// Key order is not carried through: `serde_json`'s default `Map` is a
 /// `BTreeMap` (this crate does not turn on `preserve_order`), so an object's
 /// keys come back sorted whatever order the literal had — the same is true of
@@ -1019,9 +1031,20 @@ pub fn input_schema() -> Value {
                 "type": "string"
             },
             "model": {
-                "description": "Optional model override for this agent. Takes precedence over the agent definition's model frontmatter. If omitted, uses the agent definition's model, or inherits from the parent.",
+                "description": "Optional exact model ID on the current provider, instead of model_tier. Use 'inherit' to select the parent explicitly. Use model_tier for a configured tier, even if a model ID has the same spelling.",
                 "type": "string",
-                "enum": ["sonnet", "opus", "haiku"]
+                "minLength": 1,
+                "pattern": "^[^\\s\\u0000-\\u001f\\u007f-\\u009f]+$"
+            },
+            "model_tier": {
+                "description": "Optional configured model tier on the current provider, instead of an exact model. Do not combine with model. Omit both to use the definition or parent selection.",
+                "type": "string",
+                "enum": crate::model_tiers::ModelTier::ALL.map(|tier| tier.as_str())
+            },
+            "effort": {
+                "description": "Optional reasoning effort for this run. Omit to use the agent definition's effort or the parent's selection. Cannot enable thinking when the parent has turned it off.",
+                "type": "string",
+                "enum": ["none", "low", "medium", "high", "max"]
             },
             "run_in_background": {
                 "description": "Set to true to run this agent in the background. You will be notified when it completes.",
@@ -1047,6 +1070,7 @@ pub fn input_schema() -> Value {
             }
         },
         "required": ["description", "prompt"],
+        "not": {"required": ["model", "model_tier"]},
         "additionalProperties": false
     })
 }
@@ -1057,6 +1081,8 @@ pub const REQUIRED_FIELDS: &[&str] = &["description", "prompt"];
 pub const OPTIONAL_FIELDS: &[&str] = &[
     "subagent_type",
     "model",
+    "model_tier",
+    "effort",
     "run_in_background",
     "name",
     "team_name",
@@ -1092,7 +1118,7 @@ pub fn input_fields(name: &str) -> Option<(&'static [&'static str], &'static [&'
     None
 }
 
-/// The keys legacy's `AgentToolInput` type always carries, whether or not the
+/// The keys the local `AgentToolInput` accepts, whether or not the
 /// advertised schema shows them: [`OPTIONAL_FIELDS`] plus `cwd`, which
 /// `inputSchema` omits under `KAIROS=false` but `call()` still honours.
 pub const ACCEPTED_FIELDS: &[&str] = &[
@@ -1100,6 +1126,8 @@ pub const ACCEPTED_FIELDS: &[&str] = &[
     "prompt",
     "subagent_type",
     "model",
+    "model_tier",
+    "effort",
     "run_in_background",
     "name",
     "team_name",
@@ -1186,6 +1214,14 @@ fn parent_replacement_map(session_path: &str) -> Option<BTreeMap<String, String>
 /// in a *successful* tool result, because legacy catches the throw and returns
 /// data rather than an error.
 impl super::LocalTools {
+    /// Refresh the installed runner before dispatching a new local child.
+    pub fn set_subagent_parent_turn(&mut self, model: String, options: &crate::api::RichOptions) {
+        if let Some(runner) = &self.subagent_runner {
+            runner.set_parent_turn(model.clone(), options);
+        }
+        self.set_team_lead_model(model);
+    }
+
     /// Attach legacy's completed-Agent block array to the executor's existing
     /// structured-result handoff. The caller in `tools::mod` invokes this after
     /// `run_agent_tool`, keeping the generic `Result<String>` dispatch intact.
@@ -1253,18 +1289,23 @@ impl super::LocalTools {
         let mut running = RunningTask::new(to.to_owned(), "local_agent", &description, &message);
         running.prompt = Some(message);
         running.output_file = Some(output_file.clone());
-        let _ = tasks.remove(to);
-        if let Err(error) = tasks.attach(running) {
-            return Some(ToolResult::success(
-                call.id.clone(),
-                send_message_json(
-                    false,
-                    &format!("Agent \"{to}\" is stopped and could not be resumed: {error}"),
-                ),
-            ));
-        }
-        match spawner.resume_background(&plan, &tasks) {
-            Ok(_) => Some(ToolResult::success(
+        let reservation = match tasks.reserve_agent_resume(running) {
+            Ok(reservation) => reservation,
+            Err(error) => {
+                return Some(ToolResult::success(
+                    call.id.clone(),
+                    send_message_json(
+                        false,
+                        &format!("Agent \"{to}\" is stopped and could not be resumed: {error}"),
+                    ),
+                ));
+            }
+        };
+        match spawner
+            .resume_background(&plan, &tasks)
+            .and_then(|_| reservation.commit())
+        {
+            Ok(()) => Some(ToolResult::success(
                 call.id.clone(),
                 send_message_json(
                     true,
@@ -1285,7 +1326,6 @@ impl super::LocalTools {
                 ),
             )),
             Err(error) => {
-                let _ = tasks.remove(to);
                 let message = if let Some(task) = &task {
                     format!(
                         "Agent \"{to}\" is stopped ({}) and could not be resumed: {error}",
@@ -1318,19 +1358,14 @@ mod tests {
     use super::*;
     use crate::agents::{
         AgentSource, SubagentOutcome, SubagentRequest, built_in_agents, parse_agent_tool_input,
+        run_subagent,
     };
     use anyhow::bail;
     use serde_json::json;
     use std::io::Write as _;
 
-    /// The schema compared, as a value, against the JSON the probe printed.
-    ///
-    /// `serde_json`'s default `Map` is a `BTreeMap` (this crate does not enable
-    /// `preserve_order`), so object key *order* is not representable here and is
-    /// not asserted; arrays are ordered, so `required` and the enums are.
-    /// Equality of the parsed documents is the parity claim.
     #[test]
-    fn schema_matches_the_measured_zod_output() {
+    fn agent_schema_advertises_model_tier_separately_from_raw_model() {
         let measured = json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "type": "object",
@@ -1378,14 +1413,24 @@ mod tests {
             "required": ["description", "prompt"],
             "additionalProperties": false
         });
-        let expected = {
-            let mut object = measured.as_object().expect("measured object").clone();
-            // The one deliberate difference: the converter's `$schema` key is
-            // not advertised, matching every other definition in this tree.
-            object.remove("$schema");
-            Value::Object(object)
-        };
-        assert_eq!(input_schema(), expected);
+        let mut expected = measured;
+        expected.as_object_mut().unwrap().remove("$schema");
+        expected["properties"].as_object_mut().unwrap().remove("model");
+        let mut actual = input_schema();
+        assert_eq!(
+            actual.as_object_mut().unwrap().remove("not"),
+            Some(json!({"required":["model","model_tier"]}))
+        );
+        let fields = actual["properties"].as_object_mut().unwrap();
+        let tier = fields.remove("model_tier").unwrap();
+        assert_eq!(tier["type"], "string");
+        assert_eq!(tier["enum"], json!(["fast", "balance", "quality"]));
+        let model = fields.remove("model").unwrap();
+        assert_eq!(model["type"], "string");
+        assert!(model.get("enum").is_none());
+        let effort = fields.remove("effort").unwrap();
+        assert_eq!(effort["enum"], json!(["none", "low", "medium", "high", "max"]));
+        assert_eq!(actual, expected);
         // Arrays keep their order, so these pin the measured sequence.
         assert_eq!(input_schema()["required"], json!(["description", "prompt"]));
         assert_eq!(
@@ -2152,14 +2197,14 @@ mod tests {
     #[test]
     fn invalid_input_reports_the_parser_message() {
         let error = run_agent_tool(
-            &input(json!({"model": "gpt"})),
+            &input(json!({"model": "bad id"})),
             &context(),
             &built_in_agents(),
             Some(&Echo),
             None,
         )
         .expect_err("bad model must refuse");
-        assert_eq!(error.message(), "unknown Agent model: gpt");
+        assert_eq!(error.message(), "Agent model must be a non-empty ID without whitespace or control characters");
 
         let missing = run_agent_tool(
             &json!({"description": "only"}),
@@ -2218,6 +2263,7 @@ mod tests {
             skills: Vec::new(),
             mcp_servers: Vec::new(),
             model: None,
+            model_tier: None,
             effort: None,
             permission_mode: None,
             max_turns: None,
@@ -2328,6 +2374,7 @@ mod prompt_tests {
             skills: Vec::new(),
             mcp_servers: Vec::new(),
             model: None,
+            model_tier: None,
             effort: None,
             permission_mode: None,
             max_turns: None,
@@ -2756,6 +2803,7 @@ mod resume_dispatch_tests {
             skills: Vec::new(),
             mcp_servers: Vec::new(),
             model: None,
+            model_tier: None,
             effort: None,
             permission_mode: None,
             max_turns: None,
@@ -2916,7 +2964,7 @@ mod resume_dispatch_tests {
     }
 
     #[test]
-    fn a_failed_resume_is_reported_as_success_false() {
+    fn a_failed_resume_restores_the_previous_task_result() {
         let root = fixture_root("failed");
         let spawner = Arc::new(FakeSpawner {
             fail: true,
@@ -2925,17 +2973,18 @@ mod resume_dispatch_tests {
         let mut local = local_with_fake(&root, spawner);
         {
             let tasks = local.background_tasks().expect("tasks");
-            tasks
-                .attach(RunningTask::new(
-                    agent_id(),
-                    "local_agent",
-                    "the original task",
-                    "the original prompt",
-                ))
-                .expect("attach");
-            tasks
-                .set_status(&agent_id(), "failed", None)
-                .expect("status");
+            let mut prior = RunningTask::new(
+                agent_id(),
+                "local_agent",
+                "the original task",
+                "the original prompt",
+            );
+            prior.status = "failed".to_owned();
+            prior.result = Some("previous result".to_owned());
+            prior.error = Some("previous error".to_owned());
+            prior.output_file = Some(root.join("prior.output"));
+            prior.output_offset = 11;
+            tasks.attach(prior).expect("attach");
         }
         let result = local.execute(&send_call(&agent_id()));
         let value: Value = serde_json::from_str(&result.content).expect("json");
@@ -2949,10 +2998,18 @@ mod resume_dispatch_tests {
             result.content
         );
         let tasks = local.background_tasks().expect("tasks");
-        assert!(
-            tasks.get(&agent_id()).is_none(),
-            "a failed relaunch must not leave a phantom running task"
-        );
+        let restored = tasks.get(&agent_id()).expect("previous task is restored");
+        assert_eq!(restored.status, "failed");
+        assert_eq!(tasks.output_text(&restored), "previous result");
+        assert_eq!(restored.error.as_deref(), Some("previous error"));
+        assert_eq!(restored.output_file, Some(root.join("prior.output")));
+        assert_eq!(restored.output_offset, 11);
+
+        let evicted_id = format!("agent-{}", "b".repeat(32));
+        let result = local.execute(&send_call(&evicted_id));
+        let value: Value = serde_json::from_str(&result.content).expect("json");
+        assert_eq!(value["success"], false);
+        assert!(tasks.get(&evicted_id).is_none());
     }
 
     #[test]

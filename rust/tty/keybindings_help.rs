@@ -3,9 +3,9 @@
 //! Mounted with `?` or `/keybindings` command. Shows context-grouped bindings,
 //! supports search/filter, and displays which preset is active.
 
-use std::collections::HashMap;
+use crate::tty::keybindings::{Binding, DisplayPlatform, VALID_CONTEXTS, chord_to_display_string};
 use crossterm::event::{KeyCode, KeyEvent};
-use crate::tty::keybindings::{Binding, chord_to_display_string, DisplayPlatform, VALID_CONTEXTS};
+use std::collections::HashMap;
 
 /// Keybinding help panel state.
 #[derive(Clone, Debug)]
@@ -60,9 +60,10 @@ impl KeybindingsHelpPanel {
                         .map(|c| c.to_lowercase().contains(&query_lower))
                         .unwrap_or(false);
 
-                    let chord_match = chord_to_display_string(&binding.chord, DisplayPlatform::Windows)
-                        .to_lowercase()
-                        .contains(&query_lower);
+                    let chord_match =
+                        chord_to_display_string(&binding.chord, DisplayPlatform::Windows)
+                            .to_lowercase()
+                            .contains(&query_lower);
 
                     if !action_match && !context_match && !chord_match {
                         return false;
@@ -104,7 +105,7 @@ impl KeybindingsHelpPanel {
         let groups = self.grouped_bindings();
         let mut count = 0;
 
-        for (context, bindings) in groups {
+        for (_, bindings) in groups {
             count += 1; // Context header
             count += bindings.len(); // Each binding
             count += 1; // Empty line between groups
@@ -118,7 +119,11 @@ impl KeybindingsHelpPanel {
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => HelpPanelAction::Close,
             KeyCode::Char('/') => HelpPanelAction::StartSearch,
-            KeyCode::Char('c') if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) => {
+            KeyCode::Char('c')
+                if key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
+            {
                 HelpPanelAction::Close
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -189,7 +194,9 @@ impl KeybindingsHelpPanel {
 
         // Filter info
         let filter_info = match (&self.selected_context, self.search_query.is_empty()) {
-            (Some(ctx), true) => format!("Context: {} | Tab to cycle | / to search | q to close", ctx),
+            (Some(ctx), true) => {
+                format!("Context: {} | Tab to cycle | / to search | q to close", ctx)
+            }
             (Some(ctx), false) => format!(
                 "Context: {} | Search: \"{}\" | Tab to cycle | q to close",
                 ctx, self.search_query
@@ -201,13 +208,19 @@ impl KeybindingsHelpPanel {
             ),
         };
         lines.push(format!("│ {} │", filter_info));
-        lines.push("├─────────────────────────────────────────────────────────────────────────────┤".to_string());
+        lines.push(
+            "├─────────────────────────────────────────────────────────────────────────────┤"
+                .to_string(),
+        );
 
         // Bindings grouped by context
         let groups = self.grouped_bindings();
 
         if groups.is_empty() {
-            lines.push("│ No keybindings match the current filter.                                   │".to_string());
+            lines.push(
+                "│ No keybindings match the current filter.                                   │"
+                    .to_string(),
+            );
         } else {
             for (context, bindings) in groups {
                 // Context header
@@ -216,7 +229,8 @@ impl KeybindingsHelpPanel {
 
                 // Sort bindings by action for consistency
                 let mut sorted_bindings = bindings;
-                sorted_bindings.sort_by_key(|b| b.action.as_ref().map(|a| a.as_str()).unwrap_or(""));
+                sorted_bindings
+                    .sort_by_key(|b| b.action.as_ref().map(|a| a.as_str()).unwrap_or(""));
 
                 for binding in sorted_bindings {
                     let chord = chord_to_display_string(&binding.chord, platform);
@@ -231,7 +245,10 @@ impl KeybindingsHelpPanel {
             }
         }
 
-        lines.push("╰─────────────────────────────────────────────────────────────────────────────╯".to_string());
+        lines.push(
+            "╰─────────────────────────────────────────────────────────────────────────────╯"
+                .to_string(),
+        );
 
         lines
     }
@@ -265,7 +282,10 @@ pub fn render_quick_reference(bindings: &[Binding], context: &str) -> Vec<String
     }
 
     if context_bindings.len() > 10 {
-        lines.push(format!("  ... and {} more (press ? for full list)", context_bindings.len() - 10));
+        lines.push(format!(
+            "  ... and {} more (press ? for full list)",
+            context_bindings.len() - 10
+        ));
     }
 
     lines
@@ -274,7 +294,7 @@ pub fn render_quick_reference(bindings: &[Binding], context: &str) -> Vec<String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tty::keybindings::{parse_chord, Binding};
+    use crate::tty::keybindings::{Binding, parse_chord};
 
     fn test_binding(context: &str, keys: &str, action: &str) -> Binding {
         Binding {
@@ -374,10 +394,11 @@ mod tests {
         panel.cycle_context_filter();
         assert_eq!(panel.selected_context, Some("Chat".to_string()));
 
-        // Eventually cycles back to None (all contexts)
-        for _ in 0..20 {
+        for expected in &VALID_CONTEXTS[2..] {
             panel.cycle_context_filter();
+            assert_eq!(panel.selected_context.as_deref(), Some(*expected));
         }
+        panel.cycle_context_filter();
         assert_eq!(panel.selected_context, None);
     }
 
@@ -391,11 +412,15 @@ mod tests {
 
         // Down arrow increases scroll
         let key = KeyEvent::new(KeyCode::Down, crossterm::event::KeyModifiers::empty());
-        panel.handle_key(&key, 10);
+        panel.handle_key(&key, 1);
         assert_eq!(panel.scroll_offset, 1);
 
         // Up arrow decreases scroll
         let key = KeyEvent::new(KeyCode::Up, crossterm::event::KeyModifiers::empty());
+        panel.handle_key(&key, 1);
+        assert_eq!(panel.scroll_offset, 0);
+
+        let key = KeyEvent::new(KeyCode::Down, crossterm::event::KeyModifiers::empty());
         panel.handle_key(&key, 10);
         assert_eq!(panel.scroll_offset, 0);
 

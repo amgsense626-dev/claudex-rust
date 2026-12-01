@@ -1,38 +1,13 @@
-//! Thread-safe environment variable manipulation for tests.
-//!
-//! Environment variables are process-global mutable state. The standard library
-//! marks `std::env::set_var` and `std::env::remove_var` as unsafe because they
-//! can cause data races if any thread reads an env var without synchronization
-//! while another thread modifies it.
-//!
-//! This module provides a safe interface by using a global mutex that serializes
-//! ALL access to test-related environment variables across the entire process.
-//! The guard pattern ensures that modified variables are always restored to their
-//! previous values when the guard is dropped.
+//! Change and restore test environment variables under one lock. Use a single
+//! guard for every variable a test needs to change together.
 
 use std::ffi::OsString;
 use std::sync::{Mutex, MutexGuard};
 
-/// Global lock that serializes all test environment variable access across the
-/// entire process. This prevents data races when tests manipulate env vars.
 static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
 
-/// A guard that holds the global test env lock and ensures environment variables
-/// are restored to their previous values when dropped.
-///
-/// # Safety
-///
-/// This type is safe to use because:
-/// 1. It holds a global lock for the entire duration the env var is modified
-/// 2. The lock is released only after restoration in the Drop impl
-/// 3. All test code that manipulates env vars should use this same lock
-///
-/// # Example
-///
-/// ```
-/// let _guard = EnvGuard::set("MY_VAR", "value");
-/// // MY_VAR is set to "value" and will be restored when _guard drops
-/// ```
+/// Restores the original values before releasing the process-wide test lock.
+/// The lock is not reentrant: use `set_multiple` instead of nesting guards.
 pub struct EnvGuard {
     vars: Vec<(String, Option<OsString>)>,
     _lock: MutexGuard<'static, ()>,
@@ -159,7 +134,7 @@ mod tests {
         let var_name = "TEST_ENV_GUARD_SINGLE";
 
         // Ensure clean state
-        std::env::remove_var(var_name);
+        unsafe { std::env::remove_var(var_name) };
 
         {
             let _guard = EnvGuard::set(var_name, "test_value");
@@ -174,7 +149,7 @@ mod tests {
     fn set_and_restore_existing_var() {
         let var_name = "TEST_ENV_GUARD_EXISTING";
 
-        std::env::set_var(var_name, "original");
+        unsafe { std::env::set_var(var_name, "original") };
 
         {
             let _guard = EnvGuard::set(var_name, "modified");
@@ -184,14 +159,14 @@ mod tests {
         // Verify restored to original
         assert_eq!(std::env::var(var_name).unwrap(), "original");
 
-        std::env::remove_var(var_name);
+        unsafe { std::env::remove_var(var_name) };
     }
 
     #[test]
     fn remove_and_restore() {
         let var_name = "TEST_ENV_GUARD_REMOVE";
 
-        std::env::set_var(var_name, "value");
+        unsafe { std::env::set_var(var_name, "value") };
 
         {
             let _guard = EnvGuard::remove(var_name);
@@ -201,7 +176,7 @@ mod tests {
         // Verify restored
         assert_eq!(std::env::var(var_name).unwrap(), "value");
 
-        std::env::remove_var(var_name);
+        unsafe { std::env::remove_var(var_name) };
     }
 
     #[test]
@@ -225,7 +200,7 @@ mod tests {
     #[test]
     fn concurrent_access_serialized() {
         let var_name = "TEST_ENV_GUARD_CONCURRENT";
-        std::env::remove_var(var_name);
+        unsafe { std::env::remove_var(var_name) };
 
         let handles: Vec<_> = (0..10)
             .map(|i| {
@@ -264,7 +239,7 @@ mod tests {
     fn set_optional_none() {
         let var_name = "TEST_ENV_GUARD_OPTIONAL_NONE";
 
-        std::env::set_var(var_name, "original");
+        unsafe { std::env::set_var(var_name, "original") };
 
         {
             let _guard = EnvGuard::set_optional(var_name, None);
@@ -274,6 +249,6 @@ mod tests {
         // Verify restored
         assert_eq!(std::env::var(var_name).unwrap(), "original");
 
-        std::env::remove_var(var_name);
+        unsafe { std::env::remove_var(var_name) };
     }
 }

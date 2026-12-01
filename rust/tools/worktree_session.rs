@@ -1534,6 +1534,7 @@ pub fn definitions() -> Vec<super::ToolDefinition> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::canonical_fixture_dir;
     use crate::tools::{LocalTools, ToolCall};
     use serde_json::json;
     use std::sync::{Arc, Mutex};
@@ -1615,18 +1616,54 @@ mod tests {
         panic!("golden capture has no row for {name}");
     }
 
-    /// Strip the Windows verbatim prefix so a path can be compared with one
-    /// built from the raw temp directory. Deliberately does *not* canonicalize:
-    /// canonicalizing the temp path a second time can yield the 8.3 short form,
-    /// which would compare unequal to the long form the workspace holds.
+    /// Strip the Windows verbatim prefix for display without resolving filesystem aliases.
     fn plain(path: &Path) -> PathBuf {
         display_path(path)
     }
 
-    /// The workspace's canonical root, in the same stripped form. Every test
-    /// comparison goes through this so both sides derive from one canonicalize.
+    /// The workspace's canonical root in display form.
     fn root_of(workspace: &Workspace) -> PathBuf {
         plain(workspace.root())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn fixture_directory_identity_distinguishes_siblings_and_invalid_paths() {
+        use std::os::windows::process::CommandExt;
+
+        let scratch = crate::test_support::tempdir();
+        let root = scratch.path();
+        let name = "directory with spaces";
+        let target = root.join(name);
+        let sibling = root.join("other directory");
+        let file = root.join("ordinary-file");
+        fs::create_dir(&target).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::write(&file, b"not a directory").unwrap();
+        let link = Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J", "junction", name])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(link.status.success(), "mklink /J: {link:?}");
+        let short = Command::new("cmd.exe")
+            .args(["/d", "/c"])
+            .raw_arg(r#"for %I in ("directory with spaces") do @echo %~snxI"#)
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(short.status.success(), "short name: {short:?}");
+        // cmd returns the long leaf unchanged on volumes without 8.3 aliases.
+        let leaf = std::str::from_utf8(&short.stdout).unwrap().trim();
+        let expected = target.canonicalize().unwrap();
+        assert_eq!(canonical_fixture_dir(&root.join(leaf)).unwrap(), expected);
+        assert_eq!(
+            canonical_fixture_dir(&root.join("junction")).unwrap(),
+            expected
+        );
+        assert_ne!(canonical_fixture_dir(&sibling).unwrap(), expected);
+        assert!(canonical_fixture_dir(&root.join("missing")).is_err());
+        assert!(canonical_fixture_dir(&file).is_err());
     }
 
     /// `git init` a throwaway repository with one commit.
@@ -3037,7 +3074,7 @@ mod tests {
         );
         assert_eq!(PathBuf::from(&record.worktree_path), expected);
         // The session really moved: `switch_root` is the Rust `process.chdir`.
-        assert_eq!(root_of(&workspace), expected);
+        assert_eq!(workspace.root(), canonical_fixture_dir(&expected).unwrap());
         // The hook arm's record has no branch, no launch branch and no baseline
         // (`src/utils/worktree.ts:721-728`); the baseline's absence is what makes
         // a later `remove` fail closed.
@@ -3182,7 +3219,11 @@ mod tests {
         .to_string();
         assert_eq!(error, "WorktreeCreate hook failed: no successful output");
         assert!(session.is_none(), "a failed create records nothing");
-        assert_eq!(root_of(&workspace), plain(&launch), "the root did not move");
+        assert_eq!(
+            workspace.root(),
+            canonical_fixture_dir(&launch).unwrap(),
+            "the root did not move"
+        );
 
         // (b) exits non-zero: the failure text is `<command>: <output>`
         // (`:4950`), and a non-zero exit makes a command hook's output its
@@ -3285,7 +3326,8 @@ mod tests {
             created.display()
         );
         assert!(session.is_none());
-        assert_eq!(root_of(&workspace), plain(&launch), "the root came back");
+        let launch_dir = canonical_fixture_dir(&launch).unwrap();
+        assert_eq!(workspace.root(), launch_dir, "the root came back");
         // Legacy's message is the ordinary removal text on both arms
         // (`ExitWorktreeTool.ts:308-319`).
         assert_eq!(
@@ -3293,7 +3335,7 @@ mod tests {
             format!(
                 "Exited and removed worktree at {}. Session is now back in {}.",
                 created.to_string_lossy(),
-                plain(&launch).to_string_lossy()
+                plain(&launch_dir).to_string_lossy()
             )
         );
     }
@@ -3379,7 +3421,7 @@ mod tests {
             worktree.display()
         );
         assert!(session.is_none(), "a successful exit clears the session");
-        assert_eq!(plain(workspace.root()), plain(&launch));
+        assert_eq!(workspace.root(), canonical_fixture_dir(&launch).unwrap());
         // Legacy's message is composed after cleanup and does not name the arm
         // (`ExitWorktreeTool.ts:308-319`).
         assert_eq!(
@@ -3443,7 +3485,7 @@ mod tests {
         // The session still leaves the worktree: `cleanupWorktree` clears it
         // unconditionally after either arm (`:857-858`).
         assert!(session.is_none());
-        assert_eq!(plain(workspace.root()), plain(&launch));
+        assert_eq!(workspace.root(), canonical_fixture_dir(&launch).unwrap());
 
         // `None` — no runner at all — is the same arm, not a panic and not a
         // silent git fallback.
@@ -4304,7 +4346,7 @@ mod tests {
         .unwrap();
 
         assert!(session.is_none(), "a successful exit clears the session");
-        assert_eq!(plain(workspace.root()), plain(&launch));
+        assert_eq!(workspace.root(), canonical_fixture_dir(&launch).unwrap());
         assert_eq!(
             logged_order(&log),
             ["settings", "callback", "session"],
@@ -4383,7 +4425,7 @@ mod tests {
         assert!(record.hook_based, "the callback arm sets `hookBased`");
         assert_eq!(record.worktree_branch, None);
         assert_eq!(record.original_head_commit, None);
-        assert_eq!(root_of(&workspace), expected);
+        assert_eq!(workspace.root(), canonical_fixture_dir(&expected).unwrap());
         assert_eq!(
             message,
             format!(
@@ -4454,7 +4496,7 @@ mod tests {
             worktree.display()
         );
         assert!(session.is_none(), "a successful exit clears the session");
-        assert_eq!(plain(workspace.root()), plain(&launch));
+        assert_eq!(workspace.root(), canonical_fixture_dir(&launch).unwrap());
         assert_eq!(
             message,
             format!(

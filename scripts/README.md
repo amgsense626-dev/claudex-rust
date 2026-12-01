@@ -1,8 +1,21 @@
-# Performance Benchmarking Scripts
+# Developer scripts
 
-Automation scripts for running benchmarks and recording baseline data.
+## Windows: run Cargo tests with a temporary home
 
-## Scripts
+From the checkout, with Python 3.8+ and an installed Rust toolchain on `PATH`:
+
+```powershell
+py -3 -I scripts\test_with_temp_home.py --test windows_test_runner_fixture
+py -3 -I scripts\test_with_temp_home.py --bin claudex swarm::spawn::tests:: -- --test-threads=1
+```
+
+This opt-in wrapper runs `cargo test --locked --offline` from the **current directory**. With no arguments it runs the default Cargo test targets. Pass ordinary Cargo arguments, including `--` before test-harness arguments; quote paths with spaces normally. `python -I` works in place of `py -3 -I`. Output and exit status come from Cargo. `scripts\test.bat` and its named modes are unchanged.
+
+Each invocation creates fresh home, profile, application/config, temp and `CLAUDEX_TEST_ROOT` directories inside one private temporary directory. They are removed after Cargo exits, including a failed test. Use a user-private temporary location outside any checkout. Only Windows system/compiler paths and the toolchain selection are forwarded; provider credentials, URLs, Git settings and proxy credentials are not. Git prompts are disabled. HTTP(S) clients that honor proxy settings can use loopback; other addresses get an unavailable local proxy.
+
+Dependencies and the selected toolchain must already be installed. The temporary `CARGO_HOME` links only the existing `registry` and `git` caches (directory junctions on a local Windows volume), not Cargo credentials or user configuration. `RUSTUP_HOME` and an explicit `CARGO_TARGET_DIR` remain available; otherwise Cargo uses its usual workspace target directory. Build artifacts and caches are **not** deleted. Fresh Cargo paths can trigger recompilation; use `--target-dir "C:\path to\test target"` if the usual binary is in use. This is a convenience for trusted developer tests, not a sandbox: workspace Cargo configuration still applies, and code can use absolute paths, ignore the proxy, or change shared caches. Forced termination can leave temporary files.
+
+## Performance benchmarking scripts
 
 ### `run-benchmarks.sh`
 Runs complete benchmark suite:

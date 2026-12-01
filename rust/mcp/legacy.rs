@@ -11760,8 +11760,7 @@ impl crate::attachments::McpResourceSource for RegistryResourceSource {
 /// the cap is, and how to answer the token-count question.
 #[derive(Clone)]
 pub struct McpLargeOutput {
-    /// `getToolResultsDir()` for the live session
-    /// (`toolResultStorage.ts:104-106`): `projectDir/sessionId/tool-results`.
+    /// The live session's tool-results directory (private when persistence is off).
     pub directory: PathBuf,
     /// `getMaxMcpOutputTokens()` and `ENABLE_MCP_LARGE_OUTPUT_FILES`, resolved
     /// once by the caller so a per-call env read cannot drift mid-turn.
@@ -11826,8 +11825,15 @@ impl McpLargeOutput {
         session_id: &str,
         token_count: impl Fn(&Value) -> Option<usize> + Send + Sync + 'static,
     ) -> Self {
+        Self::in_directory(tool_results_dir(project_dir, session_id), token_count)
+    }
+
+    pub(crate) fn in_directory(
+        directory: PathBuf,
+        token_count: impl Fn(&Value) -> Option<usize> + Send + Sync + 'static,
+    ) -> Self {
         Self {
-            directory: tool_results_dir(project_dir, session_id),
+            directory,
             policy: McpLargeOutputPolicy::from_env(),
             token_count: Arc::new(token_count),
             // Legacy's `compressImageBlock` is NOT attachable from this module: the
@@ -11885,14 +11891,23 @@ impl McpRegistry {
     /// subsequent tool call. Passing `None` returns the registry to the inert
     /// default (no truncation, no persistence).
     ///
-    /// A host that has a token-count client builds the argument with
-    /// [`McpLargeOutput::new`], which is the one-line production shape. This stays
-    /// the ONLY installer: a variant that supplied its own counter would install a
-    /// cap that can never fire while looking wired, moving the inertness from the
-    /// missing call site into the call site itself. See the reachability note on
-    /// [`Self::apply_large_output`].
+    /// The host supplies the token counter and the destination for its session;
+    /// both private and persistent sessions use the same size policy.
     pub fn set_large_output(&mut self, large_output: Option<McpLargeOutput>) {
         self.large_output = large_output;
+    }
+
+    /// Change the destination without replacing the token counter or creating files.
+    /// A session with no resolvable directory must not keep writing into the old one.
+    pub(crate) fn rebind_large_output_directory(&mut self, directory: Option<PathBuf>) {
+        match directory {
+            Some(path) => {
+                if let Some(config) = &mut self.large_output {
+                    config.directory = path;
+                }
+            }
+            None => self.large_output = None,
+        }
     }
 
     /// The active large-output configuration, if any.
@@ -11968,7 +11983,7 @@ impl McpRegistry {
     ///
     /// WIRING: production installs this ladder. `main.rs:1280-1310` builds an
     /// auxiliary [`crate::api::ApiClient`] from the run's settings, passes its
-    /// `count_messages_tokens_with_api` answer through [`McpLargeOutput::new`],
+    /// `count_messages_tokens_with_api` answer through [`McpLargeOutput::in_directory`],
     /// and calls [`McpRegistry::set_large_output`] on the one live registry. So
     /// `apply_large_output` is no longer inert: an over-cap result asks the
     /// counting API, and the persist/truncate arms are reachable. The estimate
@@ -40419,6 +40434,51 @@ for line in sys.stdin:
             "persist id is `mcp-{{server}}-{{native tool}}-{{ts}}`, got {}",
             written[0]
         );
+    }
+
+    #[test]
+    fn private_session_rotation_rebinds_mcp_files_before_the_old_root_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = crate::command_queue_turn_tests::test_registry(dir.path());
+        assert!(crate::bind_private_agent_files(&mut host, "first".into()).unwrap());
+        let first = host.budget.tool_results_dir.clone().unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut config = McpLargeOutput::in_directory(first.clone(), {
+            let calls = calls.clone();
+            move |_| {
+                calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(300_000)
+            }
+        });
+        config.policy = McpLargeOutputPolicy::from_env_values(Some("25000"), Some("1"));
+        let reply = json!({"content":[{"type":"text", "text":"x".repeat(200_000)}]});
+        {
+            let mut registry = host.mcp.lock().unwrap();
+            registry.register("structsrv", Box::new(RawReplyFixture { reply: reply.clone() })).unwrap();
+            registry.set_large_output(Some(config));
+        }
+        let call = |host: &crate::ToolRegistry, id| {
+            let mut registry = host.mcp.lock().unwrap();
+            let result = registry.call(id, &public_tool_name("structsrv", "big"), json!({})).unwrap();
+            assert!(result.content.as_str().unwrap().contains("Output has been saved to "));
+            let files: Vec<_> = std::fs::read_dir(&registry.large_output().unwrap().directory).unwrap()
+                .map(|entry| entry.unwrap().path()).collect();
+            assert_eq!(files.len(), 1);
+            assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&files[0]).unwrap()).unwrap(), reply["content"]);
+        };
+        call(&host, "one");
+        assert!(!crate::bind_private_agent_files(&mut host, "first".into()).unwrap());
+        assert!(first.is_dir());
+        assert!(crate::bind_private_agent_files(&mut host, "cleared".into()).unwrap());
+        let second = host.budget.tool_results_dir.clone().unwrap();
+        assert_ne!(first, second);
+        assert!(!first.exists() && !second.exists());
+        assert_eq!(host.mcp.lock().unwrap().large_output().unwrap().directory, second);
+        call(&host, "two");
+        assert!(!first.exists(), "a new MCP call must not recreate the old directory");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        drop(host);
+        assert!(!second.exists());
     }
 
     // -- the live counter: the ladder + a real ApiClient over loopback ------

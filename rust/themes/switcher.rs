@@ -37,8 +37,6 @@ impl ThemeSwitcher {
     /// Cancel preview and restore original theme
     pub fn cancel(&mut self) -> Result<(), String> {
         if let Some(original) = self.original.take() {
-            let theme_lock = super::theme().write().map_err(|e| format!("Lock poisoned: {}", e))?;
-            drop(theme_lock);
             super::switch_to(&original.name)?;
         }
         Ok(())

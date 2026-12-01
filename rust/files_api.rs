@@ -1,12 +1,10 @@
 #[allow(dead_code)]
-
 // Port of `src/services/api/filesApi.ts` (download + upload halves) plus the
 // `--file` startup consumer from `src/main.tsx:1311-1335`.
 //
 // The consumer is not wired into the Rust CLI yet, so every item here is
 // currently unreachable from `main.rs`; the module is registered only so the
 // crate type-checks it.
-
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -556,8 +554,7 @@ pub fn upload_session_files(
                     let result = upload_file(&spec.path, &spec.relative_path, config);
                     results
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())[index] =
-                        Some(result);
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())[index] = Some(result);
                 }
             });
         }
@@ -803,8 +800,7 @@ pub fn download_session_files_with_base(
                     let result = download_and_save_file_with_base(&files[index], config, base_path);
                     results
                         .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())[index] =
-                        Some(result);
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())[index] = Some(result);
                 }
             });
         }

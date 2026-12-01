@@ -37,34 +37,7 @@ for line in sys.stdin:
         break
 "#;
 
-fn fixture_dir() -> tempfile::TempDir {
-    #[cfg(windows)]
-    {
-        let drive = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .last()
-            .unwrap();
-        // Fall back through every outside-checkout candidate, in order:
-        // the drive root, E:\agent\tmp, the user temp dir. The first that
-        // actually creates wins — the fixture must land outside the checkout
-        // so no repository ancestor is in the memory walk. Only when every
-        // candidate fails do we reach tempfile::tempdir().
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("claudex-sysprompt-");
-        for candidate in [
-            drive.to_path_buf(),
-            Path::new(r"E:\agent\tmp").to_path_buf(),
-            Path::new(r"C:\Users\Administrator\AppData\Local\Temp").to_path_buf(),
-        ] {
-            if let Ok(dir) = builder.tempdir_in(&candidate) {
-                return dir;
-            }
-        }
-        return tempfile::tempdir().unwrap();
-    }
-    #[cfg(not(windows))]
-    tempfile::tempdir().unwrap()
-}
+mod support;
 
 fn write(path: &Path, text: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -72,7 +45,7 @@ fn write(path: &Path, text: &str) {
 }
 
 fn initialize(root: &Path, language: Option<&str>, auto_memory: bool) {
-    for directory in ["config", "legacy", "home"] {
+    for directory in ["config", "legacy", "home", "tmp"] {
         fs::create_dir_all(root.join(directory)).unwrap();
     }
     let mut settings = json!({
@@ -198,13 +171,17 @@ fn cli(
 ) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
     command.env_clear();
-    for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
+    for name in ["PATH", "SystemRoot", "WINDIR"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
     }
     command
         .current_dir(cwd)
+        .env("TEMP", settings_root.join("tmp"))
+        .env("TMP", settings_root.join("tmp"))
+        .env("TMPDIR", settings_root.join("tmp"))
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("CLAUDEX_CONFIG_DIR", settings_root.join("config"))
         .env("CLAUDE_CONFIG_DIR", settings_root.join("legacy"))
         .env("HOME", settings_root.join("home"))
@@ -260,43 +237,117 @@ fn system(body: &Value) -> String {
         .join("\n\n")
 }
 
-fn message_text(message: &Value) -> String {
-    if let Some(text) = message["content"].as_str() {
-        return text.to_owned();
-    }
-    message["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|block| block["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
+const CONTEXT_HEADING: &str =
+    "As you answer the user's questions, you can use the following context:";
+const SKILLS_HEADING: &str = "The following skills are available for use with the Skill tool:";
 
-fn context_meta(body: &Value) -> Vec<String> {
+fn user_text_blocks(body: &Value) -> impl Iterator<Item = &str> {
     body["messages"]
         .as_array()
         .unwrap()
         .iter()
-        .map(message_text)
-        .filter(|text| text.starts_with("<system-reminder>\nAs you answer the user's questions,"))
-        .collect()
+        .filter(|message| message["role"] == "user")
+        .flat_map(|message| {
+            message["content"]
+                .as_array()
+                .expect("Anthropic user content blocks")
+        })
+        .filter(|block| block["type"] == "text")
+        .map(|block| block["text"].as_str().unwrap())
 }
 
-fn assert_current_date_context(body: &Value) {
-    let meta = context_meta(body);
+fn reminder_body(text: &str) -> Option<&str> {
+    text.strip_prefix("<system-reminder>\n")?
+        .trim_end_matches('\n')
+        .strip_suffix("\n</system-reminder>")
+}
+
+fn assert_current_date_context(body: &Value) -> &str {
+    let reminders: Vec<_> = user_text_blocks(body).filter_map(reminder_body).collect();
+    let contexts: Vec<_> = reminders
+        .iter()
+        .copied()
+        .filter(|text| text.lines().next() == Some(CONTEXT_HEADING))
+        .collect();
+    let [context] = contexts.as_slice() else {
+        panic!("expected one context block, got {}", contexts.len())
+    };
+    let listings = reminders
+        .iter()
+        .filter(|text| text.lines().next() == Some(SKILLS_HEADING))
+        .count();
     assert_eq!(
-        meta.len(),
-        1,
-        "request must have exactly one context-only user message"
+        listings, 1,
+        "expected one skills listing alongside the request context"
     );
-    let prefix = "# currentDate\nToday's date is ";
-    let date = meta[0]
-        .split_once(prefix)
-        .expect("current-date meta context missing")
-        .1;
-    assert!(date.len() >= 10);
-    assert!(chrono::NaiveDate::parse_from_str(&date[..10], "%Y-%m-%d").is_ok());
+    assert_eq!(
+        user_text_blocks(body)
+            .map(|block| block.matches(SKILLS_HEADING).count())
+            .sum::<usize>(),
+        1,
+        "a skills heading duplicated in one text block is still a duplicate"
+    );
+    assert_eq!(
+        user_text_blocks(body)
+            .flat_map(str::lines)
+            .filter(|line| *line == "# currentDate")
+            .count(),
+        1
+    );
+    let date = context
+        .split_once("# currentDate\nToday's date is ")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap()
+        .strip_suffix('.')
+        .unwrap();
+    assert_eq!(date.len(), 10);
+    chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").unwrap();
+    context
+}
+
+fn assert_saved_reminders(session: &Value) {
+    let serialized = session.to_string();
+    for request_only in [CONTEXT_HEADING, "# currentDate", "# claudeMd"] {
+        assert!(
+            !serialized.contains(request_only),
+            "request-only context persisted: {request_only}"
+        );
+    }
+    assert!(
+        !session["messages"]
+            .to_string()
+            .contains("<system-reminder>")
+    );
+    let mut listing_count = 0;
+    for message in session["rich_history"].as_array().unwrap() {
+        for block in message["content"].as_array().unwrap() {
+            if let Some(text) = block["Text"]
+                .as_str()
+                .filter(|text| text.contains("<system-reminder>"))
+            {
+                assert_eq!(message["role"], "user");
+                assert_eq!(message["isMeta"], true);
+                let content = reminder_body(text).expect("complete persisted reminder");
+                assert_eq!(
+                    content.lines().next(),
+                    Some(SKILLS_HEADING),
+                    "only typed skills attachment is stored: {content}"
+                );
+                listing_count += 1;
+            }
+        }
+    }
+    assert_eq!(
+        listing_count, 1,
+        "expected one typed skills-listing attachment"
+    );
+    assert_eq!(
+        serialized.matches("<system-reminder>").count(),
+        listing_count
+    );
 }
 
 fn stored(root: &Path, id: &str) -> Value {
@@ -320,12 +371,11 @@ fn assert_no_default_or_meta_snapshot(session: &Value) {
     let serialized = session.to_string();
     assert!(!serialized.contains("You are an interactive agent that helps users"));
     assert!(!serialized.contains("# Environment"));
-    assert!(!serialized.contains("<system-reminder>"));
 }
 
 #[test]
 fn default_system_prompt_has_real_sections_language_and_mcp_instructions() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     initialize(root, Some("French"), false);
     let config = mcp_config(root, "MCP-DYNAMIC-ALPHA: use the fixture catalog.");
@@ -375,7 +425,7 @@ fn default_system_prompt_has_real_sections_language_and_mcp_instructions() {
 
 #[test]
 fn bare_system_prompt_is_only_identity_cwd_and_date() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     initialize(root, Some("French"), true);
     let (url, server) = provider(1);
@@ -387,7 +437,25 @@ fn bare_system_prompt_is_only_identity_cwd_and_date() {
         &[("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0")],
     ));
     let requests = server.join().unwrap();
-    let prompt = system(&requests[0].1);
+    // The rich Anthropic wire has a standalone SDK identity before the bare prompt body.
+    let system = requests[0].1["system"]
+        .as_array()
+        .expect("wire system blocks");
+    let texts: Vec<_> = system
+        .iter()
+        .map(|b| {
+            assert_eq!(b["type"], "text");
+            b["text"].as_str().unwrap()
+        })
+        .collect();
+    let [header, sdk_identity, prompt] = texts.as_slice() else {
+        panic!("unexpected bare system blocks: {texts:?}")
+    };
+    assert!(header.starts_with("x-anthropic-billing-header:"));
+    assert_eq!(
+        *sdk_identity,
+        "You are a Claude agent, built on Anthropic's Claude Agent SDK."
+    );
     let prefix = format!(
         "You are Claude Code, Anthropic's official CLI for Claude.\n\nCWD: {}\nDate: ",
         root.display()
@@ -412,7 +480,7 @@ fn bare_system_prompt_is_only_identity_cwd_and_date() {
 
 #[test]
 fn empty_custom_system_prompt_replaces_default_without_initializing_memory() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     initialize(root, Some("French"), true);
     let (url, server) = provider(1);
@@ -456,7 +524,7 @@ fn empty_custom_system_prompt_replaces_default_without_initializing_memory() {
 
 #[test]
 fn default_auto_memory_is_prompt_guidance_and_request_only_index_context() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     initialize(root, None, true);
     write(
@@ -482,10 +550,9 @@ fn default_auto_memory_is_prompt_guidance_and_request_only_index_context() {
         !prompt.contains("AUTO-INDEX-FIXTURE"),
         "auto-memory index belongs to context, not the system section"
     );
-    let meta = context_meta(&requests[0].1);
-    assert_eq!(meta.len(), 1);
-    assert!(meta[0].contains("AUTO-INDEX-FIXTURE"));
-    assert_current_date_context(&requests[0].1);
+    let meta = assert_current_date_context(&requests[0].1);
+    assert_eq!(meta.lines().filter(|line| *line == "# claudeMd").count(), 1);
+    assert_eq!(meta.matches("AUTO-INDEX-FIXTURE").count(), 1);
     let session = stored(root, "c4d5e6f7-c2d3-4ba8-9dc4-d5e6f708192a");
     assert_no_default_or_meta_snapshot(&session);
     assert!(!session.to_string().contains("AUTO-INDEX-FIXTURE"));
@@ -493,7 +560,7 @@ fn default_auto_memory_is_prompt_guidance_and_request_only_index_context() {
 
 #[test]
 fn default_append_is_two_newlines_and_only_suffix_metadata_survives_resume() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     initialize(root, None, false);
     let suffix = "APPEND-ONLY-FIXTURE";
@@ -547,6 +614,8 @@ fn default_append_is_two_newlines_and_only_suffix_metadata_survives_resume() {
             "same resume suffix must not be duplicated"
         );
         assert_current_date_context(&body);
+        assert_eq!(prompt.lines().filter(|line| *line == "# System").count(), 1);
+        assert_eq!(prompt.lines().filter(|line| *line == "# Environment").count(), 1);
     }
     assert_no_default_or_meta_snapshot(&stored(root, "d5e6f7a8-d3e4-4cb9-8ed5-e6f708192a3b"));
     let rejected = cli(
@@ -574,7 +643,7 @@ fn default_append_is_two_newlines_and_only_suffix_metadata_survives_resume() {
 
 #[test]
 fn default_resume_rebuilds_cwd_language_mcp_and_request_only_context() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     initialize(root, Some("French"), false);
     let nested = root.join("nested");
@@ -621,6 +690,13 @@ fn default_resume_rebuilds_cwd_language_mcp_and_request_only_context() {
     assert!(!second.contains("MCP-FIRST-FIXTURE"));
     assert_current_date_context(&requests[0].1);
     assert_current_date_context(&requests[1].1);
+    for (_, body) in &requests {
+        let prompt = system(body);
+        assert_eq!(prompt.matches("# Language\nAlways respond in ").count(), 1);
+        assert_eq!(prompt.matches("# MCP Server Instructions").count(), 1);
+        assert_eq!(request_text(body).matches(SKILLS_HEADING).count(), 1);
+        assert_eq!(request_text(body).matches("# currentDate").count(), 1);
+    }
     let session = stored(root, "e6f7a8b9-e4f5-4dca-9fe6-f708192a3b4c");
     assert_no_default_or_meta_snapshot(&session);
     assert!(
@@ -632,7 +708,7 @@ fn default_resume_rebuilds_cwd_language_mcp_and_request_only_context() {
 
 #[test]
 fn custom_system_prompt_is_the_only_persisted_system_message() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     initialize(root, Some("French"), false);
     let replacement = "CUSTOM-SYSTEM-FIXTURE";
@@ -660,6 +736,8 @@ fn custom_system_prompt_is_the_only_persisted_system_message() {
     for (_, body) in requests {
         assert_eq!(system(&body), replacement);
         assert_current_date_context(&body);
+        assert_eq!(reminders(&body, SKILLS_HEADING).len(), 1);
+        assert_eq!(request_text(&body).matches(SKILLS_HEADING).count(), 1);
     }
     let session = stored(root, "f7a8b9c0-f5a6-4edb-8af7-08192a3b4c5d");
     let systems: Vec<_> = session["messages"]
@@ -675,12 +753,11 @@ fn custom_system_prompt_is_the_only_persisted_system_message() {
             .get("default_system_prompt_append")
             .is_none()
     );
-    assert!(!session.to_string().contains("<system-reminder>"));
 }
 
 #[test]
 fn real_user_invocable_skill_enables_the_source_skill_guidance() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     initialize(root, None, false);
     write(
@@ -718,7 +795,7 @@ fn real_user_invocable_skill_enables_the_source_skill_guidance() {
 
 #[test]
 fn model_invocable_hidden_skill_still_enables_source_skill_guidance() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     initialize(root, None, false);
     write(
@@ -756,7 +833,7 @@ fn model_invocable_hidden_skill_still_enables_source_skill_guidance() {
 
 #[test]
 fn manifest_enabled_forced_plugin_style_reaches_the_parent_request() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     initialize(root, None, false);
     let settings_path = root.join("config/settings.json");
@@ -801,4 +878,36 @@ fn manifest_enabled_forced_plugin_style_reaches_the_parent_request() {
     assert!(prompt.contains("# System"));
     assert!(prompt.contains("# Environment"));
     assert_current_date_context(&requests[0].1);
+}
+
+#[test]
+fn same_type_skills_duplicate_is_not_hidden_by_distinct_request_context() {
+    let dir = support::tempdir();
+    let request = json!({"messages":[{"role":"user","content":[
+        {"type":"text","text":"<system-reminder>\nAs you answer the user's questions, you can use the following context:\n# currentDate\nToday's date is 2026-12-01.\n</system-reminder>"},
+        {"type":"text","text":"<system-reminder>\nThe following skills are available for use with the Skill tool:\n\n- alpha: fixture\n</system-reminder>"},
+        {"type":"text","text":"<system-reminder>\nThe following skills are available for use with the Skill tool:\n\n- alpha: fixture\n</system-reminder>"}
+    ]}]});
+    let blocks = user_text_blocks(&request).collect::<Vec<_>>();
+    assert_eq!(blocks.len(), 3);
+    let context_count = blocks
+        .iter()
+        .filter(|block| {
+            reminder_body(block).is_some_and(|body| body.lines().next() == Some(CONTEXT_HEADING))
+        })
+        .count();
+    assert_eq!(
+        context_count, 1,
+        "distinct currentDate context remains valid"
+    );
+    let skills_count = blocks
+        .iter()
+        .filter(|block| {
+            reminder_body(block).is_some_and(|body| body.lines().next() == Some(SKILLS_HEADING))
+        })
+        .count();
+    assert_eq!(
+        skills_count, 2,
+        "duplicate skills reminder must not be counted as one by deduplicating its label"
+    );
 }

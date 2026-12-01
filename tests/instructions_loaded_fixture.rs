@@ -11,34 +11,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-fn fixture_dir() -> tempfile::TempDir {
-    #[cfg(windows)]
-    {
-        let drive = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .last()
-            .unwrap();
-        // Fall back through every outside-checkout candidate, in order:
-        // the drive root, E:\agent\tmp, the user temp dir. The first that
-        // actually creates wins — the fixture must land outside the checkout
-        // so no repository ancestor is in the memory walk. Only when every
-        // candidate fails do we reach tempfile::tempdir().
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("claudex-instructions-");
-        for candidate in [
-            drive.to_path_buf(),
-            Path::new(r"E:\agent\tmp").to_path_buf(),
-            Path::new(r"C:\Users\Administrator\AppData\Local\Temp").to_path_buf(),
-        ] {
-            if let Ok(dir) = builder.tempdir_in(&candidate) {
-                return dir;
-            }
-        }
-        return tempfile::tempdir().unwrap();
-    }
-    #[cfg(not(windows))]
-    tempfile::tempdir().unwrap()
-}
+mod support;
 
 fn write(path: &Path, content: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -55,7 +28,7 @@ fn shell_literal(path: &Path) -> String {
 }
 
 fn initialize(root: &Path) {
-    for name in ["config", "legacy", "home"] {
+    for name in ["config", "legacy", "home", "tmp"] {
         fs::create_dir_all(root.join(name)).unwrap();
     }
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -137,13 +110,17 @@ fn provider() -> (String, thread::JoinHandle<Value>) {
 fn cli(root: &Path, url: &str, extra_env: &[(&str, &str)]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
     command.env_clear();
-    for name in ["PATH", "PATHEXT", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
+    for name in ["PATH", "PATHEXT", "SystemRoot", "WINDIR"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
     }
     command
         .current_dir(root)
+        .env("TEMP", root.join("tmp"))
+        .env("TMP", root.join("tmp"))
+        .env("TMPDIR", root.join("tmp"))
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("CLAUDEX_CONFIG_DIR", root.join("config"))
         .env("CLAUDE_CONFIG_DIR", root.join("legacy"))
         .env("HOME", root.join("home"))
@@ -209,7 +186,7 @@ fn event_for<'a>(events: &'a [Value], path: &Path) -> &'a Value {
 
 #[test]
 fn instructions_loaded_cli_reports_actual_include_provenance_and_types() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     let root = dir.path();
     initialize(root);
     let user = root.join("config").join("CLAUDE.md");
@@ -313,7 +290,7 @@ fn instructions_loaded_cli_reports_actual_include_provenance_and_types() {
 
 #[test]
 fn instructions_loaded_cli_hard_off_emits_no_events() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     initialize(dir.path());
     write(&dir.path().join("CLAUDE.md"), "not loaded");
     let (url, server) = provider();
@@ -328,7 +305,7 @@ fn instructions_loaded_cli_hard_off_emits_no_events() {
 
 #[test]
 fn instructions_loaded_cli_disable_all_hooks_still_loads_context_without_audits() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     initialize(dir.path());
     let settings_path = dir.path().join("config").join("settings.json");
     let mut settings: Value =
@@ -362,7 +339,7 @@ fn instructions_loaded_cli_disable_all_hooks_still_loads_context_without_audits(
 
 #[test]
 fn instructions_loaded_cli_audit_hook_cannot_block_the_model() {
-    let dir = fixture_dir();
+    let dir = support::tempdir();
     initialize(dir.path());
     write(&dir.path().join("CLAUDE.md"), "audit fixture");
     let (url, server) = provider();

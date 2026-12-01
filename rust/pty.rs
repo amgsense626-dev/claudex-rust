@@ -284,6 +284,26 @@ impl PtySize {
     }
 }
 
+struct ConsoleCloser(*mut c_void);
+
+// SAFETY: HPCON may be closed on another thread. After a successful handoff
+// the session never resizes or closes this handle again; it only owns the pipes.
+unsafe impl Send for ConsoleCloser {}
+
+impl ConsoleCloser {
+    fn close(self) {
+        // SAFETY: begin_final_flush transferred the sole right to close the console.
+        unsafe { ClosePseudoConsole(self.0) };
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildState {
+    Running,
+    Terminating,
+    Exited(u32),
+}
+
 /// One controlled pseudo-console session: one console, one child, owned pipes.
 pub struct PtySession {
     console: *mut c_void,
@@ -293,7 +313,7 @@ pub struct PtySession {
     input_write: *mut c_void,
     output_read: *mut c_void,
     size: PtySize,
-    exited: bool,
+    child: ChildState,
 }
 
 // The session owns raw handles.  It is not marked Send/Sync: every method
@@ -563,7 +583,7 @@ impl PtySession {
             input_write,
             output_read,
             size,
-            exited: false,
+            child: ChildState::Running,
         })
     }
 
@@ -577,8 +597,8 @@ impl PtySession {
 
     /// Resize the pseudo-console.  `rows`/`columns` are cell counts.
     pub fn resize(&mut self, size: PtySize) -> Result<()> {
-        if self.exited {
-            bail!("pty child already exited; cannot resize");
+        if self.child != ChildState::Running || self.try_wait()?.is_some() {
+            bail!("pty child is no longer running; cannot resize");
         }
         // SAFETY: `self.console` is live until Drop closes it; `size` is
         // validated by `PtySize::new`.
@@ -593,8 +613,8 @@ impl PtySession {
 
     /// Write keystrokes to the child's console input.
     pub fn write_input(&mut self, bytes: &[u8]) -> Result<usize> {
-        if self.exited {
-            bail!("pty child already exited; cannot write input");
+        if self.child != ChildState::Running || self.try_wait()?.is_some() {
+            bail!("pty child is no longer running; cannot write input");
         }
         if bytes.is_empty() {
             return Ok(0);
@@ -652,129 +672,151 @@ impl PtySession {
     /// console was closed), which is the same answer as "no data" for a drain
     /// loop but tells the caller to stop polling.
     pub fn output_available(&self) -> Option<u32> {
+        self.pending_output().ok().flatten()
+    }
+
+    fn pending_output(&self) -> io::Result<Option<u32>> {
         let mut available: u32 = 0;
-        let mut left: u32 = 0;
-        // SAFETY: `output_read` is a live pipe handle owned here; both out-params
-        // are live u32s; no buffer is supplied (`count` 0), which PeekNamedPipe
-        // allows and is how this asks the length question only.
-        let ok = unsafe {
+        // SAFETY: the session owns the pipe handle; the count is the only requested output.
+        if unsafe {
             PeekNamedPipe(
                 self.output_read,
                 std::ptr::null_mut(),
                 0,
                 std::ptr::null_mut(),
                 &mut available,
-                &mut left,
-            ) != 0
-        };
-        if ok { Some(available) } else { None }
+                std::ptr::null_mut(),
+            )
+        } != 0
+        {
+            return Ok(Some(available));
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(18 | 109 | 232 | 233) => Ok(None),
+            _ => Err(error),
+        }
     }
 
-    /// Read until the child exits or `timeout` elapses.  The output
-    /// includes the child's final console flush.
+    fn begin_final_flush(&mut self) -> Result<()> {
+        if self.console.is_null() {
+            return Ok(());
+        }
+        // ClosePseudoConsole can block on a full output pipe on older Windows builds.
+        // Transfer the console to the closer only if its thread starts. This thread
+        // keeps the read end and drains until the console releases the write end.
+        let closer = ConsoleCloser(self.console);
+        std::thread::Builder::new()
+            .name("pty-close".into())
+            .spawn(move || closer.close())
+            .context("could not start pseudo-console shutdown")?;
+        self.console = std::ptr::null_mut();
+        // SAFETY: the child has exited; remove the owned input handle before closing it.
+        unsafe {
+            close_if_live(std::mem::replace(
+                &mut self.input_write,
+                std::ptr::null_mut(),
+            ))
+        };
+        Ok(())
+    }
+
+    /// Wait for the child and drain its console through EOF, including buffered
+    /// output when an earlier `try_wait` already observed the exit.
     pub fn read_until_exit(&mut self, timeout: Duration) -> Result<(Vec<u8>, u32)> {
-        let deadline = std::time::Instant::now() + timeout;
+        let started = std::time::Instant::now();
         let mut output = Vec::new();
         let mut buffer = [0u8; 8192];
         loop {
-            if self.exited {
-                break;
+            let status = self.try_wait()?;
+            if status.is_some() {
+                self.begin_final_flush()?;
             }
-            match self.try_wait()? {
-                Some(code) => {
-                    self.exited = true;
-                    // Drain whatever the console still holds. Peek-gated: a bare
-                    // `ReadFile` here would block forever on an empty pipe and
-                    // the return below would never run.
-                    while let Some(available) = self.output_available() {
-                        if available == 0 {
-                            break;
-                        }
-                        match self.read_output(&mut buffer) {
-                            Ok(0) | Err(_) => break,
-                            Ok(n) => output.extend_from_slice(&buffer[..n]),
-                        }
+            match self
+                .pending_output()
+                .context("could not inspect pty output pipe")?
+            {
+                Some(n) if n > 0 => {
+                    let room = buffer.len().min(n as usize);
+                    let n = self.read_output(&mut buffer[..room])?;
+                    output.extend_from_slice(&buffer[..n]);
+                    if n == 0
+                        && let Some(code) = status
+                    {
+                        return Ok((output, code));
                     }
-                    return Ok((output, code));
                 }
-                None => {}
+                None if status.is_some() => return Ok((output, status.unwrap())),
+                _ => std::thread::sleep(
+                    Duration::from_millis(5).min(timeout.saturating_sub(started.elapsed())),
+                ),
             }
-            if std::time::Instant::now() >= deadline {
+            if started.elapsed() >= timeout {
                 self.terminate();
-                bail!("pty child timed out after {}ms", timeout.as_millis());
-            }
-            match self.output_available() {
-                Some(0) => std::thread::sleep(Duration::from_millis(10)),
-                // The pipe is gone; the exit check above will report the code.
-                None => std::thread::sleep(Duration::from_millis(10)),
-                Some(_) => match self.read_output(&mut buffer) {
-                    Ok(0) | Err(_) => std::thread::sleep(Duration::from_millis(10)),
-                    Ok(n) => output.extend_from_slice(&buffer[..n]),
-                },
+                bail!("pty session timed out after {}ms", timeout.as_millis());
             }
         }
-        let code = self.exit_code().unwrap_or(0);
-        Ok((output, code))
     }
 
-    /// Non-blocking exit check.  `Some(code)` means exited.
+    /// Non-blocking exit check. A termination request is not proof of exit.
     pub fn try_wait(&mut self) -> Result<Option<u32>> {
-        if self.exited {
-            return Ok(Some(self.exit_code().unwrap_or(0)));
-        }
-        // SAFETY: `self.process` is a live process handle owned here.
-        let signaled = unsafe { WaitForSingleObject(self.process, 0) };
-        if signaled == 0 {
-            self.exited = true;
-            return Ok(Some(self.exit_code().unwrap_or(0)));
-        }
-        Ok(None)
+        self.wait_for_process(0)
+            .context("could not query pty child exit status")
     }
 
-    fn exit_code(&self) -> Option<u32> {
-        let mut code: u32 = 0;
-        // SAFETY: `self.process` is live; `code` is a live u32 out-param.
-        let ok = unsafe { GetExitCodeProcess(self.process, &mut code) != 0 };
-        if ok { Some(code) } else { None }
+    fn wait_for_process(&mut self, millis: u32) -> io::Result<Option<u32>> {
+        if let ChildState::Exited(code) = self.child {
+            return Ok(Some(code));
+        }
+        // SAFETY: the process handle is owned by this session until Drop.
+        match unsafe { WaitForSingleObject(self.process, millis) } {
+            0 => {
+                let mut code = 0;
+                // SAFETY: the handle is signaled and the out-parameter is writable.
+                if unsafe { GetExitCodeProcess(self.process, &mut code) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                self.child = ChildState::Exited(code);
+                Ok(Some(code))
+            }
+            258 => Ok(None),
+            u32::MAX => Err(io::Error::last_os_error()),
+            result => Err(io::Error::other(format!(
+                "unexpected process wait result: {result}"
+            ))),
+        }
     }
 
-    /// Terminate the child (best-effort) and mark the session exited.
+    /// Request termination (best-effort). `try_wait` or `read_until_exit` confirms it.
     pub fn terminate(&mut self) {
-        if self.exited {
-            return;
+        if self.child == ChildState::Running
+            && self.wait_for_process(0).is_ok_and(|code| code.is_none())
+        {
+            // SAFETY: target only the child owned by this session. The Win32 call is asynchronous.
+            if unsafe { TerminateProcess(self.process, 1) } != 0 {
+                self.child = ChildState::Terminating;
+            }
         }
-        // SAFETY: `self.process` is a live process handle; termination is
-        // best-effort — a failure to terminate still closes our handles in
-        // Drop, and `TerminateProcess` on an already-exited process is a
-        // no-op error the caller ignores.
-        unsafe {
-            TerminateProcess(self.process, 1);
-        }
-        self.exited = true;
     }
 }
 
 impl Drop for PtySession {
     fn drop(&mut self) {
-        if !self.exited {
-            // SAFETY: live process handle owned here.
-            unsafe {
-                TerminateProcess(self.process, 1);
-            }
-        }
+        self.terminate();
+        // Drop discards any unread output. Release the pipes before waiting so a
+        // full pipe cannot strand the console writer during shutdown.
         unsafe {
-            if !self.thread.is_null() {
-                CloseHandle(self.thread);
-            }
-            if !self.process.is_null() {
-                CloseHandle(self.process);
-            }
-            if !self.input_write.is_null() {
-                CloseHandle(self.input_write);
-            }
-            if !self.output_read.is_null() {
-                CloseHandle(self.output_read);
-            }
+            close_if_live(self.input_write);
+            close_if_live(self.output_read);
+        }
+        if self.child == ChildState::Terminating {
+            let _ = self.wait_for_process(2_000);
+        }
+        // SAFETY: these handles are owned by the session. A console handed to
+        // the final-flush thread was replaced with null before returning.
+        unsafe {
+            close_if_live(self.thread);
+            close_if_live(self.process);
             if !self.console.is_null() {
                 ClosePseudoConsole(self.console);
             }
@@ -980,6 +1022,46 @@ mod tests {
             "pty output must contain the echoed line, got: {text:?}"
         );
         assert_eq!(out.size, PtySize::new(80, 24).unwrap());
+    }
+
+    #[test]
+    fn observing_exit_does_not_discard_buffered_terminal_output() {
+        let mut session = PtySession::spawn(
+            "cmd.exe /D /Q /C \"echo retained-output&exit /b 37\"",
+            &std::env::temp_dir(),
+            PtySize::default_size(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while session.try_wait().unwrap().is_none() {
+            assert!(std::time::Instant::now() < deadline, "child did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (bytes, code) = session.read_until_exit(Duration::from_secs(2)).unwrap();
+        assert_eq!(code, 37);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(
+            text.contains("retained-output"),
+            "buffered output: {text:?}"
+        );
+        assert_eq!(session.try_wait().unwrap(), Some(37));
+    }
+
+    #[test]
+    fn terminating_a_running_child_waits_for_its_real_exit_code() {
+        let mut session = PtySession::spawn(
+            "cmd.exe /D /Q /C \"set /P waiting=\"",
+            &std::env::temp_dir(),
+            PtySize::default_size(),
+        )
+        .unwrap();
+        assert!(session.try_wait().unwrap().is_none());
+        session.terminate();
+        let (_, code) = session.read_until_exit(Duration::from_secs(10)).unwrap();
+        assert_eq!(code, 1, "a termination request is not a process exit");
+        assert_eq!(unsafe { WaitForSingleObject(session.process, 0) }, 0);
+        assert_eq!(session.try_wait().unwrap(), Some(1));
+        assert!(session.write_input(b"x").is_err());
     }
 
     #[test]

@@ -23,7 +23,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use chrono::{SecondsFormat, Utc};
+use time::OffsetDateTime;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -940,11 +940,11 @@ where
 {
     let time = i64::try_from(*millis)
         .ok()
-        .and_then(chrono::DateTime::<Utc>::from_timestamp_millis)
+        .and_then(|ms| time::OffsetDateTime::from_unix_timestamp_nanos(ms as i128 * 1_000_000).ok())
         .unwrap_or_else(|| {
-            chrono::DateTime::<Utc>::from_timestamp_millis(0).expect("the Unix epoch is valid")
+            time::OffsetDateTime::from_unix_timestamp(0).expect("Unix epoch valid")
         });
-    serializer.serialize_str(&time.to_rfc3339_opts(SecondsFormat::Millis, true))
+    serializer.serialize_str(&time.format(&time::format_description::well_known::Rfc3339).unwrap())
 }
 
 /// Accept both the legacy ISO-8601 string and the epoch-millisecond number
@@ -961,9 +961,12 @@ where
             .as_u64()
             .or_else(|| number.as_i64().map(|value| value.max(0) as u64))
             .ok_or_else(|| D::Error::custom("invalid file-history timestamp number")),
-        serde_json::Value::String(text) => chrono::DateTime::parse_from_rfc3339(text.trim())
-            .map(|value| value.timestamp_millis().max(0) as u64)
-            .map_err(|_| D::Error::custom(format!("invalid file-history timestamp: {text}"))),
+        serde_json::Value::String(text) => OffsetDateTime::parse(
+            text.trim(),
+            &time::format_description::well_known::Rfc3339,
+        )
+        .map(|value| (value.unix_timestamp_nanos().max(0) / 1_000_000) as u64)
+        .map_err(|_| D::Error::custom(format!("invalid file-history timestamp: {text}"))),
         other => Err(D::Error::custom(format!(
             "file-history timestamp must be an ISO-8601 string or epoch milliseconds, got {other}"
         ))),
@@ -1293,10 +1296,13 @@ mod tests {
         let log = legacy_file_history_from_transcript(&transcript);
         assert_eq!(log.previous_session_id.as_deref(), Some("legacy-session"));
         assert_eq!(log.snapshots.len(), 1);
-        let expected_time = chrono::DateTime::parse_from_rfc3339("2026-01-02T03:04:05.678Z")
-            .unwrap()
-            .timestamp_millis() as u64;
-        assert_eq!(log.snapshots[0].timestamp, expected_time);
+        let expected_time = OffsetDateTime::parse(
+            "2026-01-02T03:04:05.678Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+        .unix_timestamp_nanos() as u128 / 1_000_000;
+        assert_eq!(u128::from(log.snapshots[0].timestamp), expected_time);
 
         let mut history = FileHistory::open(&config, "legacy-session", &cwd).unwrap();
         let report = history

@@ -1,10 +1,10 @@
 //! Byte pins for commander-shaped parse diagnostics.
 //!
-//! Every expected string below was captured from the real legacy CLI
+//! The wording below was captured from the real legacy CLI
 //! (`bun ./src/bootstrap-entry.ts <argv>`, bun 1.4.0) under a clean HOME/cwd;
 //! the rows correspond to `.loop/parity-loop/findings-cli.tsv` ids named in the
-//! comments. clap agrees with commander on every accept/reject decision here,
-//! so only the diagnostic bytes and the short-circuit order are asserted.
+//! comments. Effort preserves that wording and adds the Rust-only none/auto
+//! choices. The fixtures assert the diagnostic bytes and the short-circuit order.
 //!
 //! The binary is spawned as a process so the assertion covers the whole path:
 //! clap error -> `cli_args::commander_diagnostic` -> `main.rs`'s
@@ -107,15 +107,6 @@ const EXACT: &[(&[&str], &str)] = &[
         &["--input-format=bogus"],
         "error: option '--input-format <format>' argument 'bogus' is invalid. Allowed choices are text, stream-json.\n",
     ),
-    // cli-034: `--effort`'s custom parser wording (no trailing period).
-    (
-        &["--effort", "bogus"],
-        "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max\n",
-    ),
-    (
-        &["--effort=bogus"],
-        "error: option '--effort <level>' argument 'bogus' is invalid. It must be one of: low, medium, high, max\n",
-    ),
     // cli-089.
     (
         &["--thinking", "bogus"],
@@ -141,10 +132,6 @@ const EXACT: &[(&[&str], &str)] = &[
     (
         &["--input-format", "--bogus"],
         "error: option '--input-format <format>' argument '--bogus' is invalid. Allowed choices are text, stream-json.\n",
-    ),
-    (
-        &["--effort", "--bogus"],
-        "error: option '--effort <level>' argument '--bogus' is invalid. It must be one of: low, medium, high, max\n",
     ),
     // An OPTIONAL value only consumes a token that is not option-shaped, so
     // the flag stays an unknown option (commander's `option.optional` branch).
@@ -199,6 +186,28 @@ fn parse_refusals_match_legacy_bytes() {
             stdout(&output)
         );
         assert_eq!(stderr(&output), *expected, "argv {argv:?}");
+    }
+}
+
+#[test]
+fn cli_effort_none_auto_diagnostic_preserves_commander_wording() {
+    for (argv, bad) in [
+        (&["--effort", "bogus"][..], "bogus"),
+        (&["--effort=bogus"][..], "bogus"),
+        (&["--effort", "--bogus"][..], "--bogus"),
+        (&["--effort", "bogus", "--effort", "AUTO"][..], "bogus"),
+        (&["--effort=NONE", "--effort=bogus"][..], "bogus"),
+    ] {
+        let output = rust(argv);
+        assert_eq!(output.status.code(), Some(1), "argv={argv:?}");
+        assert!(output.stdout.is_empty(), "argv={argv:?}");
+        assert_eq!(
+            stderr(&output),
+            format!(
+                "error: option '--effort <level>' argument '{bad}' is invalid. It must be one of: low, medium, high, max, none, auto\n"
+            ),
+            "argv={argv:?}"
+        );
     }
 }
 
@@ -265,20 +274,13 @@ fn version_before_a_bad_value_wins() {
 }
 
 #[test]
-fn help_after_a_leading_separator_prints_the_help_page() {
-    // cli-042b: legacy prints the help page at rc 0 for `-- --help`.
-    let output = rust(&["--", "--help"]);
-    assert_eq!(output.status.code(), Some(0));
-    assert!(output.stderr.is_empty());
-    assert!(
-        stdout(&output).starts_with("Usage:"),
-        "expected a help page, got {:?}",
-        stdout(&output)
-    );
-    // `-- -h`, and an option-shaped unknown before the flag, behave the same.
-    for argv in [&["--", "-h"][..], &["--", "--bogus", "--help"][..]] {
+fn help_after_a_separator_is_an_operand_not_a_help_request() {
+    for argv in [
+        &["--", "--help"][..],
+        &["--", "-h"][..],
+        &["--", "--bogus", "--help"][..],
+    ] {
         let output = rust(argv);
-        assert_eq!(output.status.code(), Some(0), "{argv:?}");
-        assert!(stdout(&output).starts_with("Usage:"), "{argv:?}");
+        assert!(!stdout(&output).starts_with("Usage:"), "{argv:?}");
     }
 }

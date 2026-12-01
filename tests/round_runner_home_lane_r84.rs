@@ -1,162 +1,275 @@
-//! Round 84 — the unattended runner must be able to write its own session state.
-//!
-//! ## The defect this pins
-//!
-//! Every scheduled round on 2026-10-31 logged `START round` immediately followed by
-//! `END round: exit=1`, with no work in between. `.loop/round-last.log` ended with:
-//!
-//! ```text
-//! claudex: could not lock C:\Users\Administrator\.claudex\data\sessions\<id>.json:
-//! 拒绝访问。 (os error 5)
-//! ```
-//!
-//! The cause is the confinement B14 documents for tests: a newly spawned process on
-//! this host writes inside the checkout and nowhere else. Measured from one compiled
-//! binary against six destinations — `%TEMP%` long form, `%TEMP%` 8.3 short form,
-//! `\\?\` verbatim form, the real `~/.claudex` sessions directory, the profile root,
-//! and a path under the checkout — the first five return `PermissionDenied`, the last
-//! succeeds. Path spelling is not the variable; the checkout boundary is.
-//!
-//! ## The oracle is the real binary, deliberately
-//!
-//! An earlier draft of this test used a `python` child to probe writability. That
-//! child can write to `~/.claudex` on this box, so the probe reported "writable" and
-//! the test silently took its early-return path — green, proving nothing. The
-//! `claudex` binary is the process whose write actually matters, so it is the one
-//! that must be measured. `target/release/claudex.exe` with the runner's config root
-//! creates `<config>/data/sessions/<id>.json`; with the real home it aborts on the
-//! lock. That asymmetry is the assertion.
+//! Session storage for a noninteractive CLI run, with no dependency on a scheduler or host profile.
 
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use tempfile::TempDir;
 
-fn repo() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+const ID: &str = "12345678-1234-4234-8234-123456789abc";
+const PROMPT: &str = "round 84 session probe";
+const REPLY: &str = "round 84 loopback reply";
+const OLD: &str = r#"{"version":2,"id":"previous","created_at":1,"updated_at":1,"messages":[{"role":"user","content":"previous run"}],"metadata":{},"checkpoints":[]}"#;
+
+struct Fixture {
+    root: TempDir,
+    home: PathBuf,
+    work: PathBuf,
 }
 
-/// The variable `scripts/round-runner.ps1` sets before launching the round.
-const RUNNER_CONFIG_ENV: &str = "CLAUDEX_CONFIG_DIR";
-
-fn scratch(tag: &str) -> PathBuf {
-    let path = repo().join("target").join("lane-r84-runner").join(tag);
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("scratch under target/");
-    path
-}
-
-/// Run the real binary once against a dead loopback port with `config` as its home
-/// and report whether it got far enough to write a session file.
-///
-/// The provider is deliberately unreachable: the run is expected to fail the
-/// request. What is measured is whether the session store could be opened BEFORE
-/// that, because that is where the scheduled rounds were dying.
-fn binary_can_open_its_session_store(config: &Path) -> bool {
-    let _ = std::fs::remove_dir_all(config.join("data").join("sessions"));
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .args(["-p", "hi", "--model", "probe-model"])
-        .current_dir(repo())
-        .env(RUNNER_CONFIG_ENV, config)
-        .env("CLAUDEX_BASE_URL", "http://127.0.0.1:1")
-        .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
-        .env("ANTHROPIC_API_KEY", "probe")
-        .env("CLAUDEX_MAX_RETRIES", "0")
-        .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
-        .output()
-        .expect("spawn claudex");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        !stderr.contains("could not lock"),
-        "the run must not die on the session lock when its home is inside the checkout: {stderr}"
-    );
-    let sessions = config.join("data").join("sessions");
-    std::fs::read_dir(&sessions)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .any(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
-        })
-        .unwrap_or(false)
-}
-
-/// The property the runner depends on: with its config root under the checkout, the
-/// binary opens its session store and writes a session file.
-#[test]
-fn the_runner_config_root_lets_the_binary_open_its_session_store() {
-    let config = scratch("config-root");
-    assert!(
-        binary_can_open_its_session_store(&config),
-        "a round with CLAUDEX_CONFIG_DIR inside the checkout must be able to write its session file"
-    );
-}
-
-/// Discrimination: the real home is the failure the runner used to hit, and this
-/// records the documented state so a change in the confinement surfaces here.
-///
-/// It asserts the DEFAULT home aborts on the lock. If that starts succeeding, the
-/// host's confinement changed and BLOCKERS B14 addendum 3 is stale — the message
-/// says so rather than silently passing.
-#[test]
-fn the_default_home_is_the_failure_the_runner_used_to_hit() {
-    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
-        return;
-    };
-    let real = PathBuf::from(home).join(".claudex");
-    if !real.join("data").join("sessions").exists() {
-        return; // a machine that never ran claudex has nothing to lock
+impl Fixture {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("user profile");
+        let work = root.path().join("work");
+        fs::create_dir(&work).unwrap();
+        fs::create_dir(root.path().join("tmp")).unwrap();
+        seed_session(&home.join(".claudex"));
+        Self { root, home, work }
     }
-    let probe = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .args(["-p", "hi", "--model", "probe-model"])
-        .current_dir(repo())
-        .env_remove(RUNNER_CONFIG_ENV)
-        .env("CLAUDEX_BASE_URL", "http://127.0.0.1:1")
-        .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:1")
-        .env("ANTHROPIC_API_KEY", "probe")
-        .env("CLAUDEX_MAX_RETRIES", "0")
-        .env_remove("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
-        .output()
-        .expect("spawn claudex");
-    let stderr = String::from_utf8_lossy(&probe.stderr);
-    if !stderr.contains("could not lock") {
-        eprintln!(
-            "NOTE: the default home no longer fails the session lock (stderr: {stderr}). \
-             BLOCKERS B14 addendum 3 needs re-measuring; the runner's config redirect may \
-             no longer be required on this host."
+
+    fn default_root(&self) -> PathBuf {
+        self.home.join(".claudex")
+    }
+
+    fn run(&self, config: Option<&Path>) -> (Output, Vec<Value>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let mut cli = Command::new(env!("CARGO_BIN_EXE_claudex"));
+        cli.env_clear();
+        if let Some(windows) = std::env::var_os("SystemRoot") {
+            cli.env("SystemRoot", &windows)
+                .env("WINDIR", &windows)
+                .env("PATH", Path::new(&windows).join("System32"));
+        }
+        cli.current_dir(&self.work)
+            .stdin(Stdio::null())
+            .env("HOME", &self.home)
+            .env("USERPROFILE", &self.home)
+            .env("APPDATA", self.home.join("AppData/Roaming"))
+            .env("LOCALAPPDATA", self.home.join("AppData/Local"))
+            .env("TMP", self.root.path().join("tmp"))
+            .env("TEMP", self.root.path().join("tmp"))
+            .env("CLAUDE_CONFIG_DIR", self.root.path().join("legacy"))
+            .env("USER_TYPE", "ant")
+            .env(
+                "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+                self.root.path().join("policy"),
+            )
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1")
+            .env("CLAUDEX_API_KEY", "loopback-fixture-key")
+            .env("CLAUDEX_BASE_URL", &url)
+            .env("ANTHROPIC_BASE_URL", &url)
+            .env("OPENAI_BASE_URL", &url)
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("CLAUDEX_MAX_RETRIES", "0")
+            .env("API_TIMEOUT_MS", "15000")
+            .args([
+                "--api-format",
+                "openai",
+                "--base-url",
+                &url,
+                "--model",
+                "fixture",
+            ])
+            .args([
+                "--strict-mcp-config",
+                "--tools",
+                "",
+                "--session-id",
+                ID,
+                "-p",
+                PROMPT,
+            ]);
+        if let Some(config) = config {
+            cli.env("CLAUDEX_CONFIG_DIR", config);
+        }
+
+        thread::scope(|scope| {
+            let (stop, stopping) = mpsc::channel::<()>();
+            let provider = scope.spawn(move || {
+                let mut requests = Vec::new();
+                loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => {
+                            if let Some(body) = serve(socket) {
+                                requests.push(body);
+                            }
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            if stopping.recv_timeout(Duration::from_millis(5))
+                                != Err(mpsc::RecvTimeoutError::Timeout)
+                            {
+                                return requests;
+                            }
+                        }
+                        Err(e) => panic!("accepting a loopback request: {e}"),
+                    }
+                }
+            });
+            let output = cli.output().expect("run the Cargo-built claudex");
+            drop(stop);
+            (output, provider.join().unwrap())
+        })
+    }
+}
+
+fn serve(mut socket: TcpStream) -> Option<Value> {
+    socket.set_nonblocking(false).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut socket);
+    let mut line = String::new();
+    let mut length = 0;
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => return None,
+            Ok(_) if line == "\r\n" => break,
+            Ok(_) => {
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                return None;
+            }
+            Err(e) => panic!("reading a loopback request: {e}"),
+        }
+    }
+    if length == 0 {
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        return None;
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    let reply = json!({"choices":[{"message":{"role":"assistant","content":REPLY},"finish_reason":"stop"}]}).to_string();
+    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+    Some(serde_json::from_slice(&body).unwrap())
+}
+
+fn seed_session(root: &Path) {
+    let dir = root.join("data/sessions");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("previous.json"), OLD).unwrap();
+}
+
+fn assert_only_previous_session(root: &Path) {
+    let dir = root.join("data/sessions");
+    let entries: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(
+        entries,
+        [dir.join("previous.json")],
+        "unexpected fallback write"
+    );
+    assert_eq!(fs::read_to_string(&entries[0]).unwrap(), OLD);
+}
+
+fn assert_saved(run: (Output, Vec<Value>), root: &Path) {
+    let (output, requests) = run;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), REPLY);
+    let sent_prompt = |m: &Value| {
+        let content = &m["content"];
+        m["role"] == "user"
+            && (content == PROMPT
+                || content.as_array().is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|b| b["type"] == "text" && b["text"] == PROMPT)
+                }))
+    };
+    assert!(
+        requests.iter().any(|body| body["model"] == "fixture"
+            && body["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(sent_prompt))),
+        "expected the prompt on the loopback provider ({} requests)",
+        requests.len()
+    );
+    let dir = root.join("data/sessions");
+    let session: Value =
+        serde_json::from_slice(&fs::read(dir.join(format!("{ID}.json"))).unwrap()).unwrap();
+    assert_eq!(session["id"], ID);
+    let messages = session["messages"].as_array().unwrap();
+    for (role, text) in [("user", PROMPT), ("assistant", REPLY)] {
+        assert!(
+            messages
+                .iter()
+                .any(|m| m["role"] == role && m["content"] == text),
+            "{messages:?}"
         );
     }
-    // No hard assertion: whether the default home works depends on the host's
-    // confinement, and this test's job is to REPORT a change, not to fail a build
-    // on a machine with a different policy.
+    assert_eq!(fs::read_to_string(dir.join("previous.json")).unwrap(), OLD);
 }
 
-/// The runner script must actually ASSIGN the variable this test relies on.
-///
-/// The check is on the assignment, not on the string. An earlier draft asserted
-/// `script.contains("CLAUDEX_CONFIG_DIR")`, and removing the assignment left it
-/// green because the file's own explanatory comment still mentioned the name — a
-/// mutant that survives its own test. Measured: with this assertion in place,
-/// deleting the `$env:CLAUDEX_CONFIG_DIR = …` line turns it red.
 #[test]
-fn the_runner_sets_the_config_root_it_was_fixed_with() {
-    let script = std::fs::read_to_string(repo().join("scripts").join("round-runner.ps1"))
-        .expect("round-runner.ps1 is readable");
-    let assigns = script.lines().any(|line| {
-        let code = line.trim();
-        !code.starts_with('#')
-            && code.contains("$env:CLAUDEX_CONFIG_DIR")
-            && code.contains('=')
-            && !code.contains("==")
-    });
+fn default_native_session_store_is_under_the_isolated_profile() {
+    let f = Fixture::new();
+    assert_saved(f.run(None), &f.default_root());
+}
+
+#[test]
+fn explicit_writable_config_owns_the_new_session_not_the_default_store() {
+    let f = Fixture::new();
+    let config = f.root.path().join("explicit config");
+    seed_session(&config);
+    assert_saved(f.run(Some(&config)), &config);
+    assert_only_previous_session(&f.default_root());
+}
+
+#[test]
+fn unusable_session_store_reports_its_path_without_fallback_or_data_loss() {
+    let f = Fixture::new();
+    let config = f.root.path().join("blocked config");
+    fs::create_dir_all(config.join("data")).unwrap();
+    let blocker = config.join("data").join("sessions");
+    fs::write(&blocker, b"not a directory; keep these bytes").unwrap();
+
+    let (output, requests) = f.run(Some(&config));
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        assigns,
-        "the runner must ASSIGN $env:CLAUDEX_CONFIG_DIR, or scheduled rounds die on the session lock"
+        !output.status.success(),
+        "blocked session storage must fail"
     );
-    let rooted_in_repo = script.lines().any(|line| {
-        let code = line.trim();
-        !code.starts_with('#') && code.contains("round-home") && code.contains("$repo")
-    });
     assert!(
-        rooted_in_repo,
-        "the redirected root must be built from $repo and live under `.loop\\round-home`, which is \
-         the only writable tree for a child on this host"
+        stderr.contains("could not create session directory")
+            && stderr.contains(&*blocker.to_string_lossy()),
+        "{stderr}"
+    );
+    assert!(
+        requests.is_empty(),
+        "storage should fail before the provider call"
+    );
+    assert_eq!(
+        fs::read(blocker).unwrap(),
+        b"not a directory; keep these bytes"
+    );
+    assert_only_previous_session(&f.default_root());
+    assert!(
+        !f.root.path().join("legacy/projects").exists(),
+        "no legacy transcript on failure"
     );
 }

@@ -1329,7 +1329,7 @@ pub fn aggregate_claude_code_stats_for_range(
 /// any `*.jsonl` directly in a project directory; subagent transcripts are
 /// `agent-*.jsonl` under `<project>/<session>/subagents/`. Project entries that
 /// are neither directories nor JSONL files are ignored.
-fn get_all_session_files(projects_dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn get_all_session_files(projects_dir: &Path) -> Vec<PathBuf> {
     let Ok(project_entries) = fs::read_dir(projects_dir) else {
         return Vec::new();
     };
@@ -1389,7 +1389,6 @@ fn get_all_session_files(projects_dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Timelike;
     use serde_json::json;
 
     /// The timezone seam pinned for every fixture: UTC dates and local hours

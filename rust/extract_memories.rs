@@ -699,9 +699,8 @@ pub fn format_memory_manifest(memories: &[MemoryHeader]) -> String {
                 .as_deref()
                 .map(|kind| format!("[{kind}] "))
                 .unwrap_or_default();
-            let stamp = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(memory.mtime_ms)
-                .map(|instant| instant.to_rfc3339_opts(chrono::SecondsFormat::Millis, true))
-                .unwrap_or_else(|| "1970-01-01T00:00:00.000Z".to_owned());
+            let stamp = crate::timestamps::checked_iso_millis(memory.mtime_ms)
+                .unwrap_or_else(|| crate::timestamps::EPOCH.to_owned());
             match &memory.description {
                 Some(description) => {
                     format!("- {tag}{} ({stamp}): {description}", memory.filename)
@@ -1443,6 +1442,7 @@ impl ExtractionExecutor for SubagentExtractionExecutor {
                 .map(|name| (*name).to_owned())
                 .collect(),
             model: None,
+            model_tier: None,
             effort: None,
             permission_mode: Some("acceptEdits".to_owned()),
             max_turns: Some(request.max_turns),

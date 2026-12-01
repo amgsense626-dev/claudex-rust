@@ -62,7 +62,7 @@ Binary size:               XX.X MB
 */
 
 // Criterion benchmarks for compile-time operations
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use std::time::Duration;
 
 // Benchmark macro expansion overhead (compile-time simulation)

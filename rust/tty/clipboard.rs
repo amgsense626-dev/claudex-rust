@@ -191,37 +191,63 @@ pub fn tmux_load_buffer(text: &str) -> bool {
     if std::env::var_os("TMUX").is_none() {
         return false;
     }
-    let child = std::process::Command::new("tmux")
-        .args(["load-buffer", "-w", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn();
-    let Ok(mut child) = child else {
+    load_buffer_with(
+        std::process::Command::new("tmux").args(["load-buffer", "-w", "-"]),
+        text,
+        std::time::Duration::from_secs(2),
+    )
+}
+
+fn load_buffer_with(
+    command: &mut std::process::Command,
+    text: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    use std::io::Write;
+    use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let started = Instant::now();
+    let Ok(mut child) = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
         return false;
     };
+    let mut stdin = child.stdin.take().expect("piped stdin");
+    let bytes = text.as_bytes().to_owned();
+    let (sent, received) = mpsc::channel();
+    let writer = std::thread::Builder::new()
+        .name("tmux-buffer".into())
+        .spawn(move || {
+            let result = stdin.write_all(&bytes);
+            drop(stdin);
+            let _ = sent.send(result);
+        });
+    if writer.is_ok()
+        && matches!(
+            received.recv_timeout(timeout.saturating_sub(started.elapsed())),
+            Ok(Ok(()))
+        )
     {
-        use std::io::Write;
-        let Some(stdin) = child.stdin.as_mut() else {
-            return false;
-        };
-        if stdin.write_all(text.as_bytes()).is_err() {
-            return false;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if started.elapsed() < timeout => {
+                    std::thread::sleep(
+                        Duration::from_millis(10).min(timeout.saturating_sub(started.elapsed())),
+                    );
+                }
+                _ => break,
+            }
         }
     }
-    // 2 s bound: poll the child, kill on expiry (std has no wait_timeout).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            return status.success();
-        }
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return false;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
 }
 
 /// `setClipboard` (`osc.ts:138-158`): fire the native fallback first (local
@@ -268,6 +294,58 @@ pub fn clipboard_sequence(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffer_receiver_gets_exact_text_and_eof() {
+        let text = "    中文\nnext line  \n";
+        let mut command = std::process::Command::new("python");
+        command.args(["-I", "-c", "import sys; sys.exit(0 if sys.stdin.buffer.read() == sys.argv[1].encode('utf-8') else 4)", text]);
+        assert!(load_buffer_with(
+            &mut command,
+            text,
+            std::time::Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn blocked_buffer_receiver_times_out_even_while_writing() {
+        let text = "z".repeat(1024 * 1024);
+        let mut command = std::process::Command::new("python");
+        command.args(["-I", "-c", "import time; time.sleep(6)"]);
+        let started = std::time::Instant::now();
+        assert!(!load_buffer_with(
+            &mut command,
+            &text,
+            std::time::Duration::from_millis(300)
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(4),
+            "blocked write: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn buffer_receiver_rejects_partial_input_and_nonzero_exit() {
+        let mut partial = std::process::Command::new("python");
+        partial.args(["-I", "-c", "import sys; sys.stdin.buffer.read(1)"]);
+        assert!(!load_buffer_with(
+            &mut partial,
+            &"a".repeat(1024 * 1024),
+            std::time::Duration::from_secs(2)
+        ));
+        let mut rejected = std::process::Command::new("python");
+        rejected.args([
+            "-I",
+            "-c",
+            "import sys; sys.stdin.buffer.read(); sys.exit(3)",
+        ]);
+        assert!(!load_buffer_with(
+            &mut rejected,
+            "ok",
+            std::time::Duration::from_secs(2)
+        ));
+    }
 
     #[test]
     fn osc52_sequence_is_bel_terminated_base64() {

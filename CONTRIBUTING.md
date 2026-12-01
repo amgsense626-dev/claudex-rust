@@ -181,15 +181,17 @@ fn test_create_and_resume_session() {
 
 #### Running Tests
 
+From PowerShell or Command Prompt on Windows, the helper runs Cargo from the checkout and returns its exit code. For a TUI change, use `scripts\test.bat unit tty` for the binary's TUI unit tests and `scripts\test.bat integration tui_pty_acceptance` for the Windows terminal acceptance suite. Without a filter, `unit` runs all binary unit tests and `integration` runs all integration targets.
+
 ```bash
 # All tests
-cargo test
+cargo test --locked
 
 # Specific test
 cargo test test_config_resolution
 
-# Integration tests only
-cargo test --test '*'
+# Integration tests only (double quotes work in cmd, PowerShell and Bash)
+cargo test --locked --test "*"
 
 # With output
 cargo test -- --nocapture
@@ -259,13 +261,22 @@ Fixes #456
 
 #### Before Submitting
 
+**Build & Test**:
 - [ ] Code builds without warnings (`cargo build`)
 - [ ] All tests pass (`cargo test`)
-- [ ] Code is formatted (`cargo fmt`)
-- [ ] No clippy warnings (`cargo clippy`)
+- [ ] Integration tests added for new features
+
+**Code Quality** (see CI/CD section in README.md):
+- [ ] Code is formatted (`cargo fmt -- --check`)
+- [ ] No clippy warnings (`cargo clippy --all-features --all-targets -- -D warnings`)
+- [ ] No security vulnerabilities (`cargo audit`)
+
+**Documentation**:
 - [ ] Public APIs have doc comments
-- [ ] Integration test added for new features
 - [ ] CHANGELOG.md updated (see below)
+- [ ] README.md updated if user-facing changes
+
+**Note**: All CI checks (security scanning, quality gates, tests) must pass before merge.
 
 #### PR Description Template
 

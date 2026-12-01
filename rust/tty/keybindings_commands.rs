@@ -14,8 +14,8 @@
 use anyhow::{Result, bail};
 use std::path::PathBuf;
 
-use crate::tty::keybindings_presets::PresetScheme;
 use crate::tty::keybindings;
+use crate::tty::keybindings_presets::PresetScheme;
 
 /// Handle `/keybindings` command family.
 pub fn handle_keybindings_command(args: &str) -> Result<KeybindingsAction> {
@@ -30,15 +30,19 @@ pub fn handle_keybindings_command(args: &str) -> Result<KeybindingsAction> {
     }
 
     if let Some(preset_name) = trimmed.strip_prefix("preset ") {
-        let preset = PresetScheme::from_name(preset_name.trim())
-            .ok_or_else(|| anyhow::anyhow!(
+        let preset = PresetScheme::from_name(preset_name.trim()).ok_or_else(|| {
+            anyhow::anyhow!(
                 "Unknown preset: {}. Available: vim, emacs, vscode, default",
                 preset_name
-            ))?;
+            )
+        })?;
         return Ok(KeybindingsAction::ApplyPreset(preset));
     }
 
-    bail!("Unknown keybindings command: {}. Try /keybindings help", trimmed)
+    bail!(
+        "Unknown keybindings command: {}. Try /keybindings help",
+        trimmed
+    )
 }
 
 /// Action to take after parsing a keybindings command.
@@ -135,9 +139,6 @@ mod tests {
     fn apply_preset_generates_file() {
         let temp_dir = tempfile::tempdir().unwrap();
         let path = temp_dir.path().join("keybindings.json");
-
-        // Mock the path resolution (in real code, this would use the actual config dir)
-        std::env::set_var("CLAUDEX_CONFIG_DIR", temp_dir.path());
 
         let preset = PresetScheme::Vim;
         let json = preset.to_json();

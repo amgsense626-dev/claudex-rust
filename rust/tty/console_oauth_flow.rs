@@ -1747,6 +1747,53 @@ impl OnboardingWizard {
         }
     }
 
+    pub(super) fn render_in(&self, width: u16, height: u16) -> super::ui::Rendered {
+        use ratatui::text::Line;
+
+        let mut lines = self.screen(usize::from(width));
+        let focus = match self.stage {
+            OnboardingStage::Custom if self.error.is_none() => {
+                let field = lines.len() - 3;
+                let room = usize::from(width);
+                if ratatui::text::Span::raw(lines[field].as_str()).width() > room {
+                    let text = lines[field].trim_start();
+                    let span = ratatui::text::Span::raw(text);
+                    let mut glyphs = span
+                        .styled_graphemes(ratatui::style::Style::default())
+                        .collect::<Vec<_>>();
+                    let mut suffix = Vec::new();
+                    let mut spare = room.saturating_sub(1);
+                    while let Some(glyph) = glyphs.pop() {
+                        let Some(remaining) =
+                            spare.checked_sub(ratatui::text::Span::raw(glyph.symbol).width())
+                        else {
+                            break;
+                        };
+                        spare = remaining;
+                        suffix.push(glyph.symbol);
+                    }
+                    lines[field] = std::iter::once("…")
+                        .chain(suffix.into_iter().rev())
+                        .collect();
+                }
+                Some(field)
+            }
+            OnboardingStage::Custom | OnboardingStage::Success => Some(0),
+            _ => None,
+        };
+        let frame = super::ui::dialog_frame_with_focus(
+            lines.into_iter().map(Line::from).collect(),
+            width,
+            focus,
+        );
+        super::ui::fit_to_viewport(
+            frame,
+            super::ui::inline_row_limit(height),
+            None,
+            "PgUp/PgDn",
+        )
+    }
+
     fn theme_screen(&self, columns: usize) -> Vec<String> {
         use super::theme_picker::DEMO_PATCH_LINES;
         let mut lines = vec![

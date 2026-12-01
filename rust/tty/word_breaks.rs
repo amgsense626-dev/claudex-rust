@@ -98,21 +98,14 @@ fn is_katakana(character: char) -> bool {
 /// zero-width joiners. Measured: ICU keeps `a\u{FF9E}`, `a\u{200C}b` and
 /// `a\u{200D}b` whole, while `a\u{200B}b` splits — U+200B is not Extend.
 fn is_extend(character: char) -> bool {
-    matches!(character, '\u{FF9E}' | '\u{FF9F}' | '\u{200C}' | '\u{200D}')
-        || is("mark", character)
+    matches!(character, '\u{FF9E}' | '\u{FF9F}' | '\u{200C}' | '\u{200D}') || is("mark", character)
 }
 
 /// `MidLetter` as measured.
 fn is_mid_letter(character: char) -> bool {
     matches!(
         character,
-        '\u{003A}'
-            | '\u{00B7}'
-            | '\u{05F4}'
-            | '\u{2027}'
-            | '\u{FE13}'
-            | '\u{FE55}'
-            | '\u{FF1A}'
+        '\u{003A}' | '\u{00B7}' | '\u{05F4}' | '\u{2027}' | '\u{FE13}' | '\u{FE55}' | '\u{FF1A}'
     )
 }
 

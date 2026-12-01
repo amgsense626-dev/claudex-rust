@@ -344,6 +344,10 @@ fn url_encode(value: &str) -> String {
 
 /// `getWebSearchPrompt` from `WebSearchTool/prompt.ts`.
 pub fn web_search_prompt() -> String {
+    web_search_prompt_for_month_year(&local_month_year())
+}
+
+fn web_search_prompt_for_month_year(month_year: &str) -> String {
     format!(
         concat!(
             "\n- Allows Claude to search the web and use the results to inform responses\n",
@@ -367,7 +371,7 @@ pub fn web_search_prompt() -> String {
             "  - The current month is {}. You MUST use this year when searching for recent information, documentation, or current events.\n",
             "  - Example: If the user asks for \"latest React docs\", search for \"React documentation\" with the current year, NOT last year\n",
         ),
-        local_month_year()
+        month_year
     )
 }
 
@@ -626,6 +630,24 @@ mod tests {
             ),
             "{prompt}"
         );
+    }
+
+    #[test]
+    fn fixed_month_prompt_matches_the_legacy_capture() {
+        let row = include_str!("../../tests/golden/tool_descriptions_legacy.txt")
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .find(|line| line.starts_with("WebSearch\t"))
+            .expect("the legacy capture contains WebSearch");
+        let captured: String = serde_json::from_str(
+            row.splitn(3, '\t')
+                .nth(2)
+                .expect("the legacy WebSearch capture has a JSON prompt"),
+        )
+        .expect("the legacy WebSearch prompt parses");
+        assert_eq!(captured.matches("October 2026").count(), 1);
+        let expected = captured.replacen("October 2026", "November 2026", 1);
+        assert_eq!(web_search_prompt_for_month_year("November 2026"), expected);
     }
 
     #[test]

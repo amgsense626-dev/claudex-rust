@@ -8,11 +8,8 @@
 use std::{collections::HashMap, ops::Range};
 
 use ratatui::{
-    buffer::Buffer,
-    layout::Rect,
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Paragraph, Widget},
 };
 use serde_json::Value;
 
@@ -38,30 +35,7 @@ const DIVIDER: char = '\u{2500}';
 /// `Pane.tsx:73` — the pane indents its content two columns on each side.
 const PANE_PADDING: usize = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ModelTier {
-    Fast,
-    Balance,
-    Quality,
-}
-
-impl ModelTier {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Fast => "fast",
-            Self::Balance => "balance",
-            Self::Quality => "quality",
-        }
-    }
-
-    pub fn header(self) -> &'static str {
-        match self {
-            Self::Fast => "Choose the default model used when code requests haiku.",
-            Self::Balance => "Choose the default model used when code requests sonnet.",
-            Self::Quality => "Choose the default model used when code requests opus.",
-        }
-    }
-}
+pub use crate::model_tiers::ModelTier;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ModelPickerOrigin {
@@ -183,8 +157,6 @@ pub struct ModelPickerCatalog {
     pub current_effort: ModelEffort,
     /// AppState can contain a session-scoped CLI value or a numeric ant value.
     pub app_effort: Option<Value>,
-    /// Raw user-settings only, not merged project/policy/AppState settings.
-    pub user_effort: Option<Value>,
     pub internal_user: bool,
 }
 
@@ -193,13 +165,8 @@ pub struct ModelPickerSelection {
     pub origin: ModelPickerOrigin,
     pub model: Option<String>,
     pub provider_id: Option<String>,
-    /// AppState receives this even when no level is written to user settings.
-    pub effort_value: Option<EffortLevel>,
-    /// A None level clears userSettings.effortLevel. "none" also clears disk,
-    /// while remaining a real AppState value to disable thinking.
-    pub effort_to_store: Option<EffortLevel>,
-    /// The callback's effort suffix is present only after an explicit cycle on
-    /// a selected model that supports effort.
+    /// Only a manual adjustment on an effort-capable selection changes effort.
+    /// `None` keeps the session and settings; `Some(EffortLevel::None)` disables thinking.
     pub selected_effort: Option<EffortLevel>,
 }
 
@@ -456,18 +423,10 @@ impl ModelPickerState {
 
     fn selection(&self, index: usize) -> Option<ModelPickerSelection> {
         let option = self.option_for_row(index)?;
-        let had_explicit = self.catalog.user_effort.is_some() || self.toggled_effort;
-        let effort_value = if had_explicit || self.effort != Some(option.effort.default) {
-            self.effort
-        } else {
-            None
-        };
         Some(ModelPickerSelection {
             origin: self.origin,
             model: option.model.clone(),
             provider_id: option.provider_id.clone(),
-            effort_value,
-            effort_to_store: effort_value.filter(|value| *value != EffortLevel::None),
             selected_effort: (self.toggled_effort && option.effort.supported)
                 .then_some(self.effort)
                 .flatten(),
@@ -599,7 +558,8 @@ impl ModelPickerState {
         // `Pane.tsx:73` indents content two columns. Every content row carries
         // it, and the overflow hint adds `paddingLeft={3}` on top
         // (`ModelPicker.tsx:316`).
-        let indent = Span::raw(" ".repeat(PANE_PADDING));
+        // Cache the indent string to avoid repeated allocations
+        let indent_str = "  ";  // PANE_PADDING = 2
 
         // `Pane color="permission"` draws a full-width divider above the content
         // (`Pane.tsx:55-80`), inside `paddingTop={1}`. The hotkey path adds a
@@ -607,15 +567,17 @@ impl ModelPickerState {
         // (`PromptInput.tsx:2056`); the `/model` path does not
         // (`model.tsx:135`), so only the Pane's own row is reproduced — the one
         // both paths share.
+        // Cache divider to avoid repeated allocation in hot path
+        let divider_width = usize::from(width.max(1));
         let divider = Line::from(Span::styled(
-            DIVIDER.to_string().repeat(usize::from(width.max(1))),
+            DIVIDER.to_string().repeat(divider_width),
             theme
                 .style("permission")
                 .unwrap_or(Style::default().fg(Color::Cyan)),
         ));
         let mut lines = vec![Line::default(), divider];
 
-        lines.push(Line::from(vec![indent.clone(), Span::styled(TITLE, title)]));
+        lines.push(Line::from(vec![Span::raw(indent_str), Span::styled(TITLE, title)]));
         // Ink's `Text` word-wraps by default, and both of these lines are
         // `Text` in legacy (`ModelPicker.tsx:273`, `:284`). At 80 columns the
         // header runs to a second row, so wrapping here is what keeps the
@@ -627,7 +589,7 @@ impl ModelPickerState {
             _ => HEADER,
         };
         for row in wrap_words(header, text_width) {
-            lines.push(Line::from(vec![indent.clone(), Span::styled(row, dim)]));
+            lines.push(Line::from(vec![Span::raw(indent_str), Span::styled(row, dim)]));
         }
         if let Some(model) = &self.catalog.session_model {
             let session = format!(
@@ -635,7 +597,7 @@ impl ModelPickerState {
                 single_line(model)
             );
             for row in wrap_words(&session, text_width) {
-                lines.push(Line::from(vec![indent.clone(), Span::styled(row, dim)]));
+                lines.push(Line::from(vec![Span::raw(indent_str), Span::styled(row, dim)]));
             }
         }
         // `marginBottom={1}` on the header block.
@@ -645,9 +607,8 @@ impl ModelPickerState {
         let total = self.catalog.options.len();
         let max_index_width = total.to_string().len();
         let index_width = max_index_width + 2;
-        let labels = self
-            .visible
-            .clone()
+        // Avoid cloning the range - iterate directly
+        let labels = (self.visible.start..self.visible.end)
             .map(|index| match self.catalog.options.get(index) {
                 Some(option) => (
                     single_line(&option.label),
@@ -668,15 +629,22 @@ impl ModelPickerState {
             })
             .max()
             .unwrap_or(0);
+        let description_room =
+            usize::from(width).saturating_sub(PANE_PADDING + max_label_width + 2);
+        let stack_description = description_room < 16;
 
-        for (offset, index) in self.visible.clone().enumerate() {
+        let mut focus_row = None;
+        for (offset, index) in (self.visible.start..self.visible.end).enumerate() {
             let Some(option) = self.catalog.options.get(index) else {
                 continue;
             };
-            let (label, selected) = &labels[offset];
+            let (label, selected) = labels[offset].clone();
             let focused = self
                 .focused
                 .is_some_and(|focused| self.keys[focused] == self.keys[index]);
+            if focused && focus_row.is_none() {
+                focus_row = Some(lines.len());
+            }
             // `select.tsx:569-570`: whether the whole list continues past this
             // viewport, not whether this row is last.
             let more_below = self.visible.end < total;
@@ -697,7 +665,7 @@ impl ModelPickerState {
             // to `maxIndexWidth + 2`, and its own `<Text dimColor>` keeps it dim
             // even inside a coloured row.
             let index_text = format!("{:<width$}", format!("{}.", index + 1), width = index_width);
-            let label_style = if *selected {
+            let label_style = if selected {
                 success.unwrap_or_default()
             } else if focused {
                 suggestion.unwrap_or_default()
@@ -705,32 +673,28 @@ impl ModelPickerState {
                 Style::default()
             };
             let mut spans = vec![
-                indent.clone(),
+                Span::raw(indent_str),
                 marker,
                 Span::raw(" "),
                 Span::styled(index_text, dim),
                 Span::styled(label.clone(), label_style),
             ];
-            if *selected {
+            if selected {
                 spans.push(Span::raw(" "));
                 spans.push(Span::styled(TICK.to_string(), success.unwrap_or_default()));
             }
-            let cell =
-                2 + index_width + Span::raw(label.as_str()).width() + if *selected { 2 } else { 0 };
-            let padding = max_label_width.saturating_sub(cell);
-            if padding > 0 {
+            if !stack_description && !option.description.is_empty() {
+                let cell = 2
+                    + index_width
+                    + Span::raw(label.as_str()).width()
+                    + if selected { 2 } else { 0 };
+                let padding = max_label_width.saturating_sub(cell) + 2;
                 spans.push(Span::raw(" ".repeat(padding)));
+                spans.push(Span::styled(
+                    single_line(&option.description),
+                    label_style.add_modifier(Modifier::DIM),
+                ));
             }
-            // `marginLeft={2}` between the label column and the description.
-            spans.push(Span::raw("  "));
-            spans.push(Span::styled(
-                if option.description.is_empty() {
-                    " ".to_owned()
-                } else {
-                    single_line(&option.description)
-                },
-                label_style.add_modifier(Modifier::DIM),
-            ));
             lines.push(Line::from(spans));
         }
         let hidden = total.saturating_sub(VISIBLE_OPTIONS);
@@ -742,43 +706,34 @@ impl ModelPickerState {
         }
         // `marginBottom={1}` on the list block.
         lines.push(Line::default());
+        if stack_description
+            && let Some(option) = self.focused_option()
+            && !option.description.is_empty()
+        {
+            for row in wrap_words(&single_line(&option.description), text_width) {
+                lines.push(Line::from(vec![Span::raw(indent_str), Span::styled(row, dim)]));
+            }
+        }
 
-        // `ModelPicker.tsx:333`: one of two arms, always rendered. The symbol
-        // and the `capitalize`d level are legacy's, and the `(default)` suffix
-        // compares the DISPLAYED level so a clamped `max` is not called the
-        // default.
-        let focused_default = self
-            .focused_option()
-            .map(|option| option.effort.default)
-            .unwrap_or(EffortLevel::High);
+        let auto = self.catalog.app_effort.is_none() && !self.toggled_effort;
         if self
             .focused_option()
             .is_some_and(|option| option.effort.supported)
         {
-            let displayed = self.display_effort();
-            // `EffortLevelIndicator`'s `color={effort ? "claude" : "subtle"}`
-            // (`ModelPicker.tsx:424`) — the symbol is `claude` only when a level
-            // exists, which a supported row always has by here.
+            let displayed = if auto { None } else { self.display_effort() };
             let symbol_style = displayed
                 .and_then(|_| theme.style("claude"))
                 .unwrap_or(subtle);
             let level = displayed
                 .map(|level| capitalize(level.as_str()))
-                .unwrap_or_default();
+                .unwrap_or_else(|| "Auto".into());
             let indicator = Span::styled(Self::effort_symbol(displayed).to_string(), symbol_style);
             lines.push(Line::from(vec![
-                indent.clone(),
+                Span::raw(indent_str),
                 indicator,
                 Span::raw(" "),
                 Span::styled(
-                    format!(
-                        "{level} effort{}",
-                        if displayed == Some(focused_default) {
-                            " (default)"
-                        } else {
-                            ""
-                        }
-                    ),
+                    format!("{level} effort"),
                     dim,
                 ),
                 Span::raw(" "),
@@ -790,7 +745,7 @@ impl ModelPickerState {
                 .map(|option| single_line(&option.label))
                 .unwrap_or_default();
             lines.push(Line::from(vec![
-                indent.clone(),
+                Span::raw(indent_str),
                 Span::styled(Self::effort_symbol(None).to_string(), subtle),
                 Span::styled(
                     if name.is_empty() {
@@ -828,7 +783,7 @@ impl ModelPickerState {
                 ),
             };
             for row in wrap_words(&text, text_width) {
-                let mut spans = vec![indent.clone()];
+                let mut spans = vec![Span::raw(indent_str)];
                 match row.find(token) {
                     Some(at) => {
                         let (before, rest) = row.split_at(at);
@@ -870,17 +825,11 @@ impl ModelPickerState {
             )
         };
         lines.push(Line::from(vec![
-            indent,
+            Span::raw(indent_str),
             Span::styled(footer, dim.add_modifier(Modifier::ITALIC)),
         ]));
 
-        let area = Rect::new(0, 0, width.max(1), lines.len() as u16);
-        let mut buffer = Buffer::empty(area);
-        Paragraph::new(lines).render(area, &mut buffer);
-        super::ui::Rendered {
-            buffer,
-            caret: None,
-        }
+        super::ui::dialog_frame_with_focus(lines, width, focus_row)
     }
 }
 
@@ -1438,7 +1387,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_defaults_follow_focus_until_toggled_and_unsupported_rows_do_not_cycle() {
+    fn picker_effort_defaults_follow_focus_but_unsupported_rows_do_not_commit() {
         let mut first = option(Some("first"), None, EffortLevel::Medium);
         first.effort.supports_max = true;
         let mut second = option(Some("second"), None, EffortLevel::High);
@@ -1469,7 +1418,7 @@ mod tests {
     }
 
     #[test]
-    fn none_is_real_session_value_but_removed_from_user_disk() {
+    fn picker_effort_none_is_an_explicit_selection() {
         let mut row = option(None, None, EffortLevel::High);
         row.effort.supports_none = true;
         let mut picker = ModelPickerState::new(
@@ -1481,46 +1430,39 @@ mod tests {
         );
         picker.apply(PickerInput::IncreaseEffort);
         let selected = select(&mut picker, PickerInput::Accept);
-        assert_eq!(selected.effort_value, Some(EffortLevel::None));
-        assert_eq!(selected.effort_to_store, None);
         assert_eq!(selected.selected_effort, Some(EffortLevel::None));
     }
 
     #[test]
-    fn sticky_effort_uses_raw_user_settings_and_session_default_is_not_saved() {
-        for (app, user, expected) in [
-            (None, None, None),
-            (Some(json!("high")), None, None),
-            (
-                Some(json!("high")),
-                Some(json!("low")),
-                Some(EffortLevel::High),
-            ),
-            (Some(json!("medium")), None, Some(EffortLevel::Medium)),
+    fn picker_effort_enter_does_not_commit_auto_or_an_inherited_level() {
+        for app_effort in [
+            None,
+            Some(json!("high")),
+            Some(json!("medium")),
+            Some(json!(75)),
         ] {
             let mut picker = ModelPickerState::new(
                 ModelPickerCatalog {
                     options: vec![option(None, None, EffortLevel::High)],
-                    app_effort: app,
-                    user_effort: user,
+                    app_effort,
                     ..Default::default()
                 },
                 ModelPickerOrigin::SlashCommand,
             );
-            let selected = select(&mut picker, PickerInput::Accept);
-            assert_eq!(selected.effort_value, expected);
-            assert_eq!(selected.effort_to_store, expected);
-            assert_eq!(selected.selected_effort, None);
+            assert_eq!(
+                select(&mut picker, PickerInput::Accept).selected_effort,
+                None
+            );
         }
     }
 
     #[test]
-    fn toggled_default_is_explicit_and_max_is_not_normalized_away() {
+    fn picker_effort_manual_default_is_explicit_but_display_clamping_is_not() {
         let mut picker = picker(1);
         picker.apply(PickerInput::IncreaseEffort);
         picker.apply(PickerInput::DecreaseEffort);
         let selected = select(&mut picker, PickerInput::Accept);
-        assert_eq!(selected.effort_to_store, Some(EffortLevel::High));
+        assert_eq!(selected.selected_effort, Some(EffortLevel::High));
         let mut picker = ModelPickerState::new(
             ModelPickerCatalog {
                 options: vec![option(None, None, EffortLevel::High)],
@@ -1530,9 +1472,10 @@ mod tests {
             ModelPickerOrigin::Hotkey,
         );
         assert_eq!(picker.display_effort(), Some(EffortLevel::High));
+        assert_eq!(picker.effort, Some(EffortLevel::Max));
         assert_eq!(
-            select(&mut picker, PickerInput::Accept).effort_value,
-            Some(EffortLevel::Max)
+            select(&mut picker, PickerInput::Accept).selected_effort,
+            None
         );
         picker.apply(PickerInput::IncreaseEffort);
         assert_eq!(picker.effort, Some(EffortLevel::Low));
@@ -1566,7 +1509,7 @@ mod tests {
     }
 
     #[test]
-    fn numeric_select_does_not_focus_the_target_before_persisting_the_effort_draft() {
+    fn picker_effort_numeric_selection_only_commits_a_manual_adjustment() {
         let mut picker = ModelPickerState::new(
             ModelPickerCatalog {
                 options: vec![
@@ -1578,8 +1521,13 @@ mod tests {
             ModelPickerOrigin::Hotkey,
         );
         let selected = select(&mut picker, PickerInput::Numeric("2".into()));
-        assert_eq!(selected.effort_to_store, Some(EffortLevel::Medium));
+        assert_eq!(selected.model.as_deref(), Some("high"));
+        assert_eq!(selected.selected_effort, None);
         assert_eq!(picker.focused, Some(0));
+
+        picker.apply(PickerInput::DecreaseEffort);
+        let selected = select(&mut picker, PickerInput::Numeric("2".into()));
+        assert_eq!(selected.selected_effort, Some(EffortLevel::Low));
     }
 
     #[test]
@@ -1694,7 +1642,7 @@ mod tests {
         );
         assert_eq!(
             rows[row_with(&rows, "effort")],
-            "  \u{25cf} High effort (default) \u{2190} \u{2192} to adjust"
+            "  \u{25cb} Auto effort \u{2190} \u{2192} to adjust"
         );
         assert_eq!(
             rows.last().unwrap(),
@@ -1863,7 +1811,7 @@ mod tests {
         };
         assert_eq!(
             effort_row(&plain_rows(&render(&picker, 80))),
-            "  \u{25d0} Medium effort (default) \u{2190} \u{2192} to adjust"
+            "  \u{25cb} Auto effort \u{2190} \u{2192} to adjust"
         );
         // Cycling to `max` changes the symbol (`EffortIndicator.ts:27-42`).
         picker.apply(PickerInput::IncreaseEffort);
@@ -1978,13 +1926,16 @@ mod tests {
                 theme.color("success").unwrap(),
                 "{name}: the selected label wins over focus, as `select.tsx:522` orders it"
             );
-            // The effort symbol is `claude` when a level exists
-            // (`ModelPicker.tsx:424`), on the row below the option list.
-            let effort = row_with(&plain_rows(&rendered), "effort");
+            let effort = row_with(&plain_rows(&rendered), "Auto effort");
+            assert_eq!(cell(PANE_PADDING, effort), theme.color("subtle").unwrap(), "{name}: automatic effort");
+            let mut picker = picker;
+            picker.apply(PickerInput::IncreaseEffort);
+            let explicit = picker.render_with_theme(80, "Esc", &theme);
+            let effort = row_with(&plain_rows(&explicit), "effort");
             assert_eq!(
-                cell(PANE_PADDING, effort),
+                explicit.buffer.cell(ratatui::layout::Position::new(PANE_PADDING as u16, effort as u16)).unwrap().fg,
                 theme.color("claude").unwrap(),
-                "{name}: the effort symbol is `claude`"
+                "{name}: explicitly selected effort"
             );
         }
     }
@@ -2107,7 +2058,7 @@ mod tests {
             "  Use /fast to turn on Fast mode (Opus 4.6 only)."
         );
         assert_eq!(rows[n - 4], "");
-        assert!(rows[n - 5].contains("High effort (default)"));
+        assert!(rows[n - 5].contains("Auto effort"));
         // The fast-mode key is bold inside the dim sentence (`<Text bold>`).
         let fast = (n - 3) as u16;
         let column = rows[n - 3].find("/fast").unwrap() as u16;

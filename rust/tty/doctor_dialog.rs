@@ -63,7 +63,10 @@ mod tests {
     #[test]
     fn enter_and_escape_close_the_pane() {
         let mut state = DoctorDialogState {
-            lines: vec!["Diagnostics".to_owned(), "Press Enter to continue…".to_owned()],
+            lines: vec![
+                "Diagnostics".to_owned(),
+                "Press Enter to continue…".to_owned(),
+            ],
         };
         assert_eq!(state.apply(OverlayKey::Submit), DoctorDialogOutcome::Close);
         assert_eq!(state.apply(OverlayKey::Cancel), DoctorDialogOutcome::Close);
@@ -80,11 +83,7 @@ mod tests {
             ],
         };
         let rendered = state.render(80, &Theme::from_name("dark"));
-        let text = ui::lines_at(
-            &rendered.buffer,
-            crate::tty::colour::LEVEL_NONE,
-        )
-        .join("\n");
+        let text = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE).join("\n");
         assert!(text.contains("Diagnostics"), "{text}");
         assert!(text.contains("Search: OK (vendor)"), "{text}");
         assert!(text.contains("Press Enter to continue…"), "{text}");

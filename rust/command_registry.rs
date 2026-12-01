@@ -14,6 +14,11 @@ const MAX_CHANGELOG_BYTES: u64 = 2 * 1024 * 1024;
 pub const CHANGELOG_URL: &str = "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md";
 
 const LOCAL_COMMANDS: &[CommandSpec] = &[
+    CommandSpec {
+        name: "bypass",
+        aliases: &[],
+        kind: CommandType::Local,
+    },
     // Claudex extension, not a legacy slash command: legacy has no
     // `name: 'commands'` registration, but the same catalogue is what `/help`
     // and the `Skill` tool consume. It is a harmless read-only listing kept
@@ -71,10 +76,8 @@ fn availability_requirement(name: &str) -> AvailabilityRequirement {
     }
 }
 
-/// The four slash commands this port added and legacy never registers.
-///
-/// They remain callable, but they are not part of doge's palette. The operator
-/// can expose them with `CLAUDEX_SHOW_EXTENSIONS=1`.
+/// The Claudex extensions gated behind `CLAUDEX_SHOW_EXTENSIONS=1`.
+/// `/bypass` is instead offered by default for explicit local TUI use.
 fn is_rust_extension(name: &str) -> bool {
     matches!(name, "commands" | "history" | "install" | "pwd")
 }
@@ -198,6 +201,7 @@ impl CommandContext {
             "files" | "tag" => self.gates.internal_user,
             // `isEnabled: () => getIsRemoteMode()`
             "session" => self.gates.remote_mode,
+            "bypass" => !self.gates.remote_mode,
             "compact" => !self.gates.compact_disabled,
             "doctor" => !self.gates.doctor_disabled,
             "keybindings" => !self.gates.keybindings_disabled,
@@ -443,6 +447,7 @@ pub(crate) fn builtin_description(name: &str) -> String {
             "Clear conversation history but keep a summary in context. Optional: /compact [instructions for summarization]"
         }
         "plan" => "Enable plan mode or view the current session plan",
+        "bypass" => "Show or change permission prompt bypass for this session (local TUI only)",
         "effort" => "Set effort level for model usage",
         "permissions" => "Manage allow & deny tool permission rules",
         "history" => "Search recent user prompts",
@@ -546,7 +551,10 @@ fn provider_model_from_config() -> Option<String> {
         .get("current_provider_id")
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty());
-    if let Some(providers) = config.get("providers").and_then(serde_json::Value::as_array) {
+    if let Some(providers) = config
+        .get("providers")
+        .and_then(serde_json::Value::as_array)
+    {
         if let Some(model) = providers
             .iter()
             .find(|provider| {
@@ -644,6 +652,7 @@ pub(crate) fn builtin_argument_hint(name: &str) -> Option<&'static str> {
         "branch" => "[name]",
         "bridge" => "[name]",
         "btw" => "<question>",
+        "bypass" => "[on|off]",
         "color" => "<color|default>",
         "compact" => "<optional custom summarization instructions>",
         "effort" => "[low|medium|high|max|auto]",
@@ -1304,8 +1313,7 @@ impl SkillUsageBook {
             else {
                 continue;
             };
-            let Some(last_used_at_ms) =
-                entry.get("lastUsedAt").and_then(serde_json::Value::as_u64)
+            let Some(last_used_at_ms) = entry.get("lastUsedAt").and_then(serde_json::Value::as_u64)
             else {
                 continue;
             };
@@ -1358,7 +1366,11 @@ pub fn skill_usage_book_for_current_home() -> SkillUsageBook {
     let Ok(document) = serde_json::from_str::<serde_json::Value>(&text) else {
         return SkillUsageBook::default();
     };
-    SkillUsageBook::from_value(document.get("skillUsage").unwrap_or(&serde_json::Value::Null))
+    SkillUsageBook::from_value(
+        document
+            .get("skillUsage")
+            .unwrap_or(&serde_json::Value::Null),
+    )
 }
 
 /// `recordSkillUsage` (`skillUsageTracking.ts:13-40`) for this port's native
@@ -1599,7 +1611,11 @@ fn fuzzy_command_score(command: &DiscoveredCommand, query: &str) -> Option<f64> 
         }
     };
     apply(&command.name, FUZZY_NAME_WEIGHT, &mut score, &mut matched);
-    let parts: Vec<&str> = command.name.split([':', '_', '-']).filter(|part| !part.is_empty()).collect();
+    let parts: Vec<&str> = command
+        .name
+        .split([':', '_', '-'])
+        .filter(|part| !part.is_empty())
+        .collect();
     if parts.len() > 1 {
         for part in parts {
             apply(part, FUZZY_PART_WEIGHT, &mut score, &mut matched);
@@ -1760,8 +1776,7 @@ fn legacy_stable_sort(rows: &mut [RankedCommand<'_>], query: &str) {
     for index in 1..rows.len() {
         let mut current = index;
         while current > 0
-            && compare_suggestions(&rows[current - 1], &rows[current], query)
-                == Ordering::Greater
+            && compare_suggestions(&rows[current - 1], &rows[current], query) == Ordering::Greater
         {
             rows.swap(current - 1, current);
             current -= 1;
@@ -2151,7 +2166,12 @@ pub(crate) fn catalog_from(
     plugin_dirs: &[PathBuf],
     skill_roots: &[PathBuf],
 ) -> Vec<DiscoveredCommand> {
-    catalog_from_in(&CommandContext::current(), project, plugin_dirs, skill_roots)
+    catalog_from_in(
+        &CommandContext::current(),
+        project,
+        plugin_dirs,
+        skill_roots,
+    )
 }
 
 pub(crate) fn catalog_from_in(
@@ -2231,7 +2251,11 @@ fn catalog_with_commands_for(
         }
         commands.push(DiscoveredCommand {
             name: skill.name.to_owned(),
-            aliases: skill.aliases.iter().map(|alias| (*alias).to_owned()).collect(),
+            aliases: skill
+                .aliases
+                .iter()
+                .map(|alias| (*alias).to_owned())
+                .collect(),
             description: skill.description.to_owned(),
             source: "bundled".to_owned(),
             kind: CommandType::Prompt,
@@ -3256,9 +3280,8 @@ pub fn is_shown_to_user_in(command: &CommandSpec, context: &CommandContext) -> b
 /// stays context-free for its unit tests; interactive/print hosts call this
 /// after parsing to reject a disabled command.
 pub fn is_invocable_in(name: &str, context: &CommandContext) -> bool {
-    lookup(name).is_some_and(|(spec, _)| {
-        context.availability_ok(spec.name) && context.enabled(spec.name)
-    })
+    lookup(name)
+        .is_some_and(|(spec, _)| context.availability_ok(spec.name) && context.enabled(spec.name))
 }
 
 /// [`is_invocable_in`] with the live process context.
@@ -3277,7 +3300,10 @@ mod tests {
         assert!(!is_invocable_in("usage", &external));
         assert!(!is_invocable_in("keybindings", &external));
         assert!(!is_invocable_in("session", &external));
-        assert!(is_invocable_in("usage", &CommandContext::external_subscriber()));
+        assert!(is_invocable_in(
+            "usage",
+            &CommandContext::external_subscriber()
+        ));
     }
 
     /// T3-A §7.4 / TUI-HINT-META: the hint the TUI paints after a completed
@@ -3874,8 +3900,8 @@ mod tests {
             }
         }
         // `/model-selection`'s getter appends the live tier summary.
-        let model_selection = lookup_in(Path::new("."), "model-selection")
-            .expect("model-selection is registered");
+        let model_selection =
+            lookup_in(Path::new("."), "model-selection").expect("model-selection is registered");
         assert!(
             model_selection
                 .description
@@ -4253,13 +4279,15 @@ mod tests {
             std::path::PathBuf::from(r"C:\work\proj"),
             std::path::PathBuf::from(r"C:\ProgramData\ClaudeCode\managed-settings"),
         );
-        let row = |source: &str, kind: CommandType| {
-            suggestion_fixture("row", &[], kind, source, "row")
-        };
+        let row =
+            |source: &str, kind: CommandType| suggestion_fixture("row", &[], kind, source, "row");
         let root = r"C:\work\proj";
         assert_eq!(
             bare_command_bucket(
-                &row(&format!(r"{root}\.claudex\commands\deploy.md"), CommandType::Prompt),
+                &row(
+                    &format!(r"{root}\.claudex\commands\deploy.md"),
+                    CommandType::Prompt
+                ),
                 Some(&paths)
             ),
             3,
@@ -4434,7 +4462,14 @@ mod tests {
         let suggestions = generate_command_suggestions("/fi", &commands, &usage, 120_000);
         assert_eq!(
             suggestion_names(&suggestions),
-            ["init", "update-config", "config", "simplify", "memory", "export"]
+            [
+                "init",
+                "update-config",
+                "config",
+                "simplify",
+                "memory",
+                "export"
+            ]
         );
     }
 
@@ -4446,15 +4481,14 @@ mod tests {
             suggestion_fixture("alpha", &["settings"], CommandType::Local, "builtin", "a"),
             suggestion_fixture("zeta", &["horses"], CommandType::Local, "builtin", "z"),
         ];
-        let suggestions = generate_command_suggestions(
-            "/se",
-            &commands,
-            &SkillUsageBook::default(),
-            0,
-        );
+        let suggestions =
+            generate_command_suggestions("/se", &commands, &SkillUsageBook::default(), 0);
         let names = suggestion_names(&suggestions);
         assert!(names.contains(&"alpha"), "{names:?}");
-        assert!(names.contains(&"zeta"), "alias substring still matches: {names:?}");
+        assert!(
+            names.contains(&"zeta"),
+            "alias substring still matches: {names:?}"
+        );
         let alpha = suggestions
             .iter()
             .find(|suggestion| suggestion.command.name == "alpha")
@@ -4614,7 +4648,14 @@ mod tests {
         ] {
             assert!(lookup(name).is_some(), "/{name} must stay registered");
         }
-        for name in ["help", "config", "cost", "terminal-setup", "fast", "compact"] {
+        for name in [
+            "help",
+            "config",
+            "cost",
+            "terminal-setup",
+            "fast",
+            "compact",
+        ] {
             assert!(
                 console.is_visible(&lookup(name).unwrap().0),
                 "/{name} must be visible to an external Console session"
@@ -4663,9 +4704,7 @@ mod tests {
             let mut expected: Vec<&str> = BUILTIN_COMMANDS
                 .iter()
                 .chain(LOCAL_COMMANDS)
-                .filter(|command| {
-                    context.is_advertised(command) && context.is_hidden(command.name)
-                })
+                .filter(|command| context.is_advertised(command) && context.is_hidden(command.name))
                 .flat_map(|command| {
                     std::iter::once(command.name).chain(command.aliases.iter().copied())
                 })
@@ -4687,6 +4726,17 @@ mod tests {
         ] {
             check(&context, label);
         }
+    }
+
+    #[test]
+    fn bypass_is_listed_as_a_local_command_not_a_remote_or_bridge_command() {
+        let (command, _) = lookup("bypass").unwrap();
+        assert_eq!(command.kind, CommandType::Local);
+        assert_eq!(builtin_argument_hint(command.name), Some("[on|off]"));
+        assert!(CommandContext::external_console().is_visible(command));
+        assert!(!CommandContext::remote_api_key().is_visible(command));
+        assert!(!is_bridge_safe(command));
+        assert!(!is_remote_safe(command));
     }
 
     #[test]

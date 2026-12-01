@@ -49,7 +49,8 @@ impl ExportDialogState {
                     ExportDialogOutcome::Redraw
                 }
                 OverlayKey::Backspace => {
-                    if let Some((start, _)) = self.filename[..self.cursor].char_indices().next_back()
+                    if let Some((start, _)) =
+                        self.filename[..self.cursor].char_indices().next_back()
                     {
                         self.filename.replace_range(start..self.cursor, "");
                         self.cursor = start;
@@ -64,7 +65,8 @@ impl ExportDialogState {
                     ExportDialogOutcome::Redraw
                 }
                 OverlayKey::Left => {
-                    if let Some((start, _)) = self.filename[..self.cursor].char_indices().next_back()
+                    if let Some((start, _)) =
+                        self.filename[..self.cursor].char_indices().next_back()
                     {
                         self.cursor = start;
                     }
@@ -112,10 +114,7 @@ impl ExportDialogState {
                 "Export Conversation".to_owned(),
                 highlight.add_modifier(Modifier::BOLD),
             )),
-            Line::from(Span::styled(
-                "Select export method:".to_owned(),
-                subtle,
-            )),
+            Line::from(Span::styled("Select export method:".to_owned(), subtle)),
             Line::default(),
         ];
         if self.show_filename {

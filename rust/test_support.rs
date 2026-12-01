@@ -30,31 +30,41 @@
 // Candidate order (first that is both writable and outside a repo wins):
 //
 // 1. `$CLAUDEX_TEST_ROOT` — explicit override for CI or another host.
-// 2. `$TEMP/claudex-tests` — the ordinary temp root, outside the source
-//    checkout and the host user's home when invoked through cargo-gate.sh.
-//    No checkout-local `target` or top-level sibling directory is created.
+// 2. `$TEMP/claudex-tests` — the ordinary temp root. No checkout-local
+//    `target` or top-level sibling directory is created.
 //
-// Each candidate is probed for writability (create, write, remove) and for an
-// ancestor `.git` before it is accepted; the probe is what makes the choice
-// empirical rather than a stale assumption.
+// Both lexical and resolved ancestors must be outside repositories before the
+// helper creates anything. The selected location is then probed for writability.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-/// True when `dir` or any ancestor holds a `.git` entry (a directory in a
-/// normal checkout, a file inside a git worktree/submodule). Mirrors the walk
-/// in `teleport::find_git_root` / `skills::is_git_repository`, so a root this
-/// function rejects is one those would resolve into the real repository.
-pub fn inside_git_repository(dir: &Path) -> bool {
-    let mut current: Option<&Path> = Some(dir);
-    while let Some(directory) = current {
-        if directory.join(".git").exists() {
-            return true;
+/// Check both the requested path and the destination of an existing junction.
+/// The final scratch directory need not exist yet; do not create it to check.
+pub fn inside_git_repository(dir: &Path) -> std::io::Result<bool> {
+    fn has_git_ancestor(dir: &Path) -> std::io::Result<bool> {
+        for ancestor in dir.ancestors() {
+            match std::fs::symlink_metadata(ancestor.join(".git")) {
+                Ok(_) => return Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
-        current = directory.parent();
+        Ok(false)
     }
-    false
+
+    let absolute = std::path::absolute(dir)?;
+    if has_git_ancestor(&absolute)? {
+        return Ok(true);
+    }
+    for ancestor in absolute.ancestors() {
+        match std::fs::canonicalize(ancestor) {
+            Ok(actual) => return has_git_ancestor(&actual),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
 }
 
 /// Create the directory and prove it is writable by writing and removing a
@@ -62,9 +72,15 @@ pub fn inside_git_repository(dir: &Path) -> bool {
 /// rejected candidate.
 fn writable(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|error| format!("create_dir_all: {error}"))?;
-    let probe = dir.join(format!("write-probe-{}", std::process::id()));
-    std::fs::write(&probe, b"ok").map_err(|error| format!("write probe: {error}"))?;
-    std::fs::remove_file(&probe).map_err(|error| format!("remove probe: {error}"))?;
+    use std::io::Write;
+    let mut probe =
+        tempfile::NamedTempFile::new_in(dir).map_err(|error| format!("create probe: {error}"))?;
+    probe
+        .write_all(b"ok")
+        .map_err(|error| format!("write probe: {error}"))?;
+    probe
+        .close()
+        .map_err(|error| format!("remove probe: {error}"))?;
     Ok(())
 }
 
@@ -80,6 +96,15 @@ fn candidates() -> Vec<PathBuf> {
     out
 }
 
+fn checked_root(candidate: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(candidate).map_err(|error| error.to_string())?;
+    if inside_git_repository(&absolute).map_err(|error| error.to_string())? {
+        return Err("inside a git repository".to_owned());
+    }
+    writable(&absolute)?;
+    Ok(absolute)
+}
+
 /// A writable, non-repository, run-stable scratch root.
 ///
 /// Panics with a full report if no candidate qualifies — never skips.
@@ -88,15 +113,8 @@ pub fn root() -> PathBuf {
     ROOT.get_or_init(|| {
         let mut rejected = Vec::new();
         for candidate in candidates() {
-            if inside_git_repository(&candidate) {
-                rejected.push(format!(
-                    "{}: inside a git repository (a `.git` is on its ancestor chain)",
-                    candidate.display()
-                ));
-                continue;
-            }
-            match writable(&candidate) {
-                Ok(()) => return candidate,
+            match checked_root(&candidate) {
+                Ok(root) => return root,
                 Err(reason) => rejected.push(format!("{}: {reason}", candidate.display())),
             }
         }
@@ -112,29 +130,13 @@ pub fn root() -> PathBuf {
 /// A fresh unique scratch directory under [`root`], created eagerly so it can be
 /// handed to a child process as its cwd immediately.
 pub fn unique_dir(tag: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let dir = root().join(format!(
-        "{tag}-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    if let Err(error) = std::fs::create_dir_all(&dir) {
-        panic!(
-            "could not create test scratch dir {}: {error}",
-            dir.display()
-        );
-    }
-    dir
+    scratch_dir(tag).keep()
 }
 
-/// [`unique_dir`] with `tempfile`'s automatic cleanup — the drop-in replacement
-/// for `tempfile::tempdir()` in a test whose scratch tree must be **outside**
-/// every repository (so a `find_git_root` / `directory_is_git_repo` /
-/// vendored-binary walk cannot climb into the real checkout).
-pub fn tempdir() -> tempfile::TempDir {
-    let base = unique_dir("scratch");
+fn scratch_dir(tag: &str) -> tempfile::TempDir {
+    let base = root();
     tempfile::Builder::new()
-        .prefix("t-")
+        .prefix(&format!("{tag}-"))
         .tempdir_in(&base)
         .unwrap_or_else(|error| {
             panic!(
@@ -142,6 +144,24 @@ pub fn tempdir() -> tempfile::TempDir {
                 base.display()
             )
         })
+}
+
+/// A scratch directory outside every repository, removed along with its contents on drop.
+pub fn tempdir() -> tempfile::TempDir {
+    scratch_dir("scratch")
+}
+
+/// Resolve an existing fixture directory for identity assertions, not display or containment.
+pub(crate) fn canonical_fixture_dir(path: &Path) -> std::io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    if canonical.metadata()?.is_dir() {
+        Ok(canonical)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            path.display().to_string(),
+        ))
+    }
 }
 
 /// Serializes Windows symbolic-link creation across the test binary.
@@ -268,7 +288,14 @@ mod tests {
             checkout.display(),
             actual.display()
         );
-        assert!(!super::inside_git_repository(&actual));
-        assert!(!checkout.join("target").exists());
+        assert!(!super::inside_git_repository(&actual).unwrap());
+        let scratch = super::tempdir();
+        let created = std::fs::canonicalize(scratch.path()).unwrap();
+        assert_eq!(created.parent(), Some(actual.as_path()));
+        let marker = created.join("write-test");
+        std::fs::write(&marker, b"isolated").unwrap();
+        assert_eq!(std::fs::read(marker).unwrap(), b"isolated");
+        drop(scratch);
+        assert!(!created.exists());
     }
 }

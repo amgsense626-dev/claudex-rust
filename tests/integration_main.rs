@@ -8,13 +8,19 @@ use std::{
     time::Duration,
 };
 
-fn server(replies: Vec<String>) -> (String, mpsc::Receiver<Vec<Value>>, thread::JoinHandle<()>) {
+type TestProvider = (String, mpsc::Receiver<Vec<Value>>, thread::JoinHandle<()>);
+
+fn server(replies: Vec<String>) -> TestProvider {
+    server_with_status(replies.into_iter().map(|body| ("200 OK", body)).collect())
+}
+
+fn server_with_status(replies: Vec<(&'static str, String)>) -> TestProvider {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();
     let handle = thread::spawn(move || {
         let mut requests = Vec::new();
-        for reply in replies {
+        for (status, reply) in replies {
             let (mut socket, _) = listener.accept().unwrap();
             socket
                 .set_read_timeout(Some(Duration::from_secs(5)))
@@ -47,7 +53,7 @@ fn server(replies: Vec<String>) -> (String, mpsc::Receiver<Vec<Value>>, thread::
             } else {
                 "application/json"
             };
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            write!(socket, "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
         }
         tx.send(requests).unwrap();
     });
@@ -67,25 +73,11 @@ fn cli_with_env(
     args: &[&str],
     env: &[(&str, &str)],
 ) -> std::process::Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
-    command
-        .current_dir(dir)
-        .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
-        .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
-        .args([
-            "--api-format",
-            "openai",
-            "--base-url",
-            url,
-            "--model",
-            "fixture",
-        ])
-        .args(args);
-    for (key, value) in env {
-        command.env(key, value);
-    }
-    command.output().unwrap()
+    scrubbed_command(dir, url)
+        .args(args)
+        .envs(env.iter().copied())
+        .output()
+        .unwrap()
 }
 
 /// A provider-request message's text, reading whichever shape that message uses.
@@ -165,63 +157,175 @@ fn text_mode_max_turns_writes_the_legacy_sentence_to_stdout_without_newline() {
 }
 
 #[test]
-fn default_persistence_replays_tool_history_after_rich_text_rich_and_rewind() {
+fn explicit_file_inline_and_default_settings_share_the_same_native_session() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("sample.txt"), "tool fixture").unwrap();
-    let tool = json!({"choices":[{"message":{"content":null,"tool_calls":[{"id":"read-1","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"sample.txt\"}"}}]},"finish_reason":"tool_calls"}]}).to_string();
-    let (url, rx, handle) = server(vec![
-        tool,
-        response("first"),
-        response("plain"),
-        response("rich again"),
-        response("after rewind"),
-    ]);
-    for args in [
-        vec![
-            "-p",
+    let named_settings = dir.path().join("named settings.json");
+    std::fs::write(&named_settings, "{}").unwrap();
+    let id = "18948925-c29a-4b26-8fd5-effa13c536af";
+    let (url, rx, handle) = server(vec![response("one"), response("two"), response("three")]);
+    let saved = dir
+        .path()
+        .join("config/data/sessions")
+        .join(format!("{id}.json"));
+    for (settings, mode, prompt) in [
+        (
+            Some(named_settings.to_str().unwrap()),
             "--session-id",
-            "e4f5a6b7-8293-4d0e-9f2a-3b4c5d6e7f80",
-            "--tools",
-            "Read",
-            "--",
-            "first prompt",
-        ],
-        vec![
-            "-p",
-            "--resume",
-            "e4f5a6b7-8293-4d0e-9f2a-3b4c5d6e7f80",
-            "second prompt",
-        ],
-        vec![
-            "-p",
-            "--resume",
-            "e4f5a6b7-8293-4d0e-9f2a-3b4c5d6e7f80",
-            "--tools",
-            "Read",
-            "--",
-            "third prompt",
-        ],
-        vec![
-            "-p",
-            "--resume",
-            "e4f5a6b7-8293-4d0e-9f2a-3b4c5d6e7f80",
-            "--rewind-to",
-            "2",
-            "--tools",
-            "Read",
-            "--",
-            "rewound prompt",
-        ],
+            "first",
+        ),
+        (Some("{}"), "--resume", "second"),
+        (None, "--resume", "third"),
     ] {
-        let output = cli(dir.path(), &url, &args);
+        let mut cmd = scrubbed_command(dir.path(), &url);
+        cmd.env("CLAUDEX_MIRROR_LEGACY_SESSION", "0");
+        if let Some(value) = settings {
+            cmd.args(["--settings", value]);
+        }
+        let output = cmd.args(["-p", mode, id, prompt]).output().unwrap();
         assert!(
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        let record: Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+        assert_eq!(record["id"], id);
+    }
+    let requests = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    handle.join().unwrap();
+    let assistants: Vec<_> = requests[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .filter_map(message_text)
+        .collect();
+    assert_eq!(assistants, ["one", "two"]);
+    let show = isolated_command(dir.path())
+        .args(["session", "show", id])
+        .output()
+        .unwrap();
+    assert!(show.status.success() && String::from_utf8_lossy(&show.stdout).contains(id));
+    assert_eq!(std::fs::read_to_string(named_settings).unwrap(), "{}");
+}
+
+#[test]
+fn default_persistence_replays_tool_history_after_rich_text_rich_and_rewind() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "e4f5a6b7-8293-4d0e-9f2a-3b4c5d6e7f80";
+    let saved = dir
+        .path()
+        .join("config/data/sessions")
+        .join(format!("{id}.json"));
+    let home = dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(dir.path().join("sample.txt"), "tool fixture").unwrap();
+    std::fs::write(dir.path().join("later.txt"), "discarded file body").unwrap();
+    let tool = |id: &str, path: &str| {
+        let args = json!({"file_path":path}).to_string();
+        json!({"choices":[{"message":{"content":null,"tool_calls":[{"id":id,"type":"function","function":{"name":"Read","arguments":args}}]},"finish_reason":"tool_calls"}]}).to_string()
+    };
+    let (url, rx, handle) = server(vec![
+        tool("read-1", "sample.txt"),
+        response("first"),
+        response("plain"),
+        tool("read-2", "later.txt"),
+        response("rich again"),
+        response("after rewind"),
+    ]);
+    let mut records = Vec::new();
+    for (mode, flags, prompt) in [
+        (
+            "--session-id",
+            &["--tools", "Read", "--"][..],
+            "first prompt",
+        ),
+        ("--resume", &[][..], "second prompt"),
+        ("--resume", &["--tools", "Read", "--"][..], "third prompt"),
+        (
+            "--resume",
+            &["--rewind-to", "2", "--tools", "Read", "--"][..],
+            "rewound prompt",
+        ),
+    ] {
+        let output = scrubbed_command(dir.path(), &url)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("APPDATA", &home)
+            .env("LOCALAPPDATA", &home)
+            .args(["-p", mode, id])
+            .args(flags)
+            .arg(prompt)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        records.push(serde_json::from_slice::<Value>(&std::fs::read(&saved).unwrap()).unwrap());
     }
     let requests = rx.recv_timeout(Duration::from_secs(8)).unwrap();
     handle.join().unwrap();
+
+    let all = [
+        "first prompt",
+        "first",
+        "second prompt",
+        "plain",
+        "third prompt",
+        "rich again",
+    ];
+    let rewound = ["first prompt", "first", "rewound prompt", "after rewind"];
+    let boundaries = [&all[..2], &all[..4], &all[..], &rewound[..]];
+    for (stage, (record, expected)) in records.iter().zip(boundaries).enumerate() {
+        let text: Vec<_> = record["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(text, expected, "stage {stage}: native rewind boundaries");
+        let pairs: Vec<_> = record["rich_history"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["content"].as_array().unwrap())
+            .filter_map(|b| {
+                ["ToolUse", "ToolResult"]
+                    .into_iter()
+                    .find_map(|k| b[k]["id"].as_str().map(|id| (k, id)))
+            })
+            .collect();
+        let mut expected = vec![("ToolUse", "read-1"), ("ToolResult", "read-1")];
+        if stage == 2 {
+            expected.extend([("ToolUse", "read-2"), ("ToolResult", "read-2")]);
+        }
+        assert_eq!(pairs, expected, "stage {stage}: native tool history");
+    }
+
+    assert_eq!(requests.len(), 6);
+    for (index, req) in requests.iter().enumerate() {
+        let mut events = Vec::new();
+        for row in req["messages"].as_array().unwrap() {
+            match row["role"].as_str() {
+                Some("assistant") => {
+                    if let Some(calls) = row["tool_calls"].as_array() {
+                        events.extend(calls.iter().map(|c| ("call", c["id"].as_str().unwrap())));
+                    }
+                }
+                Some("tool") => events.push(("result", row["tool_call_id"].as_str().unwrap())),
+                _ => {}
+            }
+        }
+        let mut expected = Vec::new();
+        if index > 0 {
+            expected.extend([("call", "read-1"), ("result", "read-1")]);
+        }
+        if index == 4 {
+            expected.extend([("call", "read-2"), ("result", "read-2")]);
+        }
+        assert_eq!(events, expected, "POST {index}: ordered tool history");
+    }
     let rich = requests[3]["messages"].as_array().unwrap();
     assert!(
         rich.iter()
@@ -231,11 +335,17 @@ fn default_persistence_replays_tool_history_after_rich_text_rich_and_rewind() {
         rich.iter()
             .any(|m| message_text(m).as_deref() == Some("plain"))
     );
-    let rewind = requests[4]["messages"].as_array().unwrap();
-    assert!(rewind.iter().any(|m| m["tool_call_id"] == "read-1"));
+    let rewind = requests[5]["messages"].as_array().unwrap();
+    assert!(rewind.iter().any(|m| m["tool_call_id"] == "read-1"
+        && message_text(m).is_some_and(|text| text.contains("tool fixture"))));
+    assert!(
+        rewind
+            .iter()
+            .any(|m| message_text(m).as_deref() == Some("first"))
+    );
     assert!(!rewind.iter().any(|m| matches!(
         message_text(m).as_deref(),
-        Some("plain") | Some("third prompt")
+        Some("second prompt" | "plain" | "third prompt" | "rich again")
     )));
 }
 
@@ -256,7 +366,45 @@ fn effort_flag_reaches_openai_rich_request() {
     let requests = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     handle.join().unwrap();
     assert_eq!(requests[0]["enable_thinking"], true);
-    assert!(requests[0].get("reasoning_effort").is_none());
+    assert_eq!(requests[0]["reasoning_effort"], "high");
+}
+
+#[test]
+fn invalid_environment_thinking_budget_does_not_turn_thinking_on() {
+    for (raw, flags, enabled, budget) in [
+        ("not-a-number", vec![], false, None),
+        ("not-a-number", vec!["--thinking", "adaptive"], true, None),
+        ("", vec![], true, Some(2048)),
+        ("3072tail", vec![], true, Some(3072)),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, rx, handle) = server(vec![response("ok")]);
+        let output = scrubbed_command(dir.path(), &url)
+            .env("MAX_THINKING_TOKENS", raw)
+            .args([
+                "-p",
+                "--no-session-persistence",
+                "--max-thinking-tokens",
+                "2048",
+            ])
+            .args(flags)
+            .arg("test budget")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let bodies = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(bodies[0]["enable_thinking"], enabled, "env={raw:?}");
+        assert_eq!(
+            bodies[0].get("thinking_budget").and_then(Value::as_u64),
+            budget,
+            "env={raw:?}"
+        );
+    }
 }
 
 #[test]
@@ -279,22 +427,9 @@ fn continue_is_scoped_to_current_directory() {
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    let foreign = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let foreign = scrubbed_command(dir.path(), &url)
         .current_dir(other.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
-        .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
-        .args([
-            "--api-format",
-            "openai",
-            "--base-url",
-            &url,
-            "--model",
-            "fixture",
-            "-p",
-            "--continue",
-            "next",
-        ])
+        .args(["-p", "--continue", "next"])
         .output()
         .unwrap();
     assert!(!foreign.status.success());
@@ -308,18 +443,8 @@ fn stream_input_envelope_emits_ordered_assistant_and_terminal_result() {
     let dir = tempfile::tempdir().unwrap();
     let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"hey\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
     let (url, rx, handle) = server(vec![sse.to_owned()]);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_claudex"))
-        .current_dir(dir.path())
-        .env("CLAUDEX_CONFIG_DIR", dir.path().join("config"))
-        .env("CLAUDEX_API_KEY", "fixture")
-        .env("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "true")
+    let mut child = scrubbed_command(dir.path(), &url)
         .args([
-            "--api-format",
-            "openai",
-            "--base-url",
-            &url,
-            "--model",
-            "fixture",
             "--no-session-persistence",
             "--input-format",
             "stream-json",
@@ -345,18 +470,44 @@ fn stream_input_envelope_emits_ordered_assistant_and_terminal_result() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    // system/init is now the first stream message of a stream-json query
-    // (QueryEngine.ts:540, ported): assert its presence and the two keys a
-    // consumer gates on, then the rest of the turn unchanged.
+    let kinds: Vec<_> = lines
+        .iter()
+        .map(|frame| {
+            if frame["type"] == "stream_event" {
+                frame["event"]["type"].as_str().unwrap()
+            } else {
+                frame["type"].as_str().unwrap()
+            }
+        })
+        .collect();
     assert_eq!(
-        lines
-            .iter()
-            .map(|v| v["type"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        vec!["system", "user", "stream_event", "assistant", "result"]
+        kinds,
+        [
+            "system",
+            "user",
+            "message_start",
+            "content_block_start",
+            "content_block_delta",
+            "content_block_stop",
+            "message_delta",
+            "assistant",
+            "message_stop",
+            "result",
+        ]
     );
     assert_eq!(lines[0]["subtype"], "init");
     assert!(!lines[0]["session_id"].as_str().unwrap().is_empty());
+    let mut frame_ids = std::collections::HashSet::new();
+    for frame in &lines {
+        assert_eq!(
+            frame["session_id"], lines[0]["session_id"],
+            "{}",
+            frame["type"]
+        );
+        let uuid = frame["uuid"].as_str().unwrap();
+        assert_eq!(uuid.len(), 36);
+        assert!(frame_ids.insert(uuid), "duplicate frame ID: {uuid}");
+    }
     // The advertised pool is environment-sensitive (feature gates, -p
     // filtering), so pin its shape, not its count: an array holding the
     // always-on built-ins this run can never lose.
@@ -369,33 +520,48 @@ fn stream_input_envelope_emits_ordered_assistant_and_terminal_result() {
         );
     }
     assert_eq!(lines[1]["message"]["content"][0]["text"], "hi");
-    assert_eq!(lines[3]["message"]["content"][0]["text"], "hey");
-    assert_eq!(lines[4]["result"], "hey");
+    assert_eq!(lines[4]["event"]["delta"]["text"], "hey");
+    assert_eq!(lines[7]["message"]["content"][0]["text"], "hey");
+    assert_eq!(lines[9]["result"], "hey");
     let requests = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let messages = requests[0]["messages"].as_array().unwrap();
-    // Legacy merges adjacent user turns (messages.ts:2187-2195), so the
-    // system-reminder and the prompt are blocks of ONE message. Inspect blocks,
-    // not whole messages: a per-message filter would drop the merged turn.
-    let user_blocks: Vec<&Value> = messages
+    let users: Vec<_> = messages
         .iter()
         .filter(|message| message["role"] == "user")
-        .flat_map(|message| message["content"].as_array().into_iter().flatten())
         .collect();
-    let prompts: Vec<String> = user_blocks
-        .iter()
-        .filter_map(|block| block["text"].as_str())
-        .filter(|text| !text.starts_with("<system-reminder>\n"))
-        .map(str::to_owned)
-        .collect();
-    assert_eq!(prompts, vec!["hi".to_owned()]);
     assert_eq!(
-        user_blocks
-            .iter()
-            .filter_map(|block| block["text"].as_str())
-            .filter(|text| text.starts_with("<system-reminder>\n"))
-            .count(),
-        1
+        users.len(),
+        1,
+        "reminders belong to the submitted user turn"
     );
+    let blocks = users[0]["content"].as_array().unwrap();
+    let (prompt, reminders) = blocks.split_last().unwrap();
+    assert_eq!(prompt["text"], "hi");
+    let reminders: Vec<_> = reminders
+        .iter()
+        .map(|block| {
+            assert_eq!(block["type"], "text");
+            block["text"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("<system-reminder>\n")
+                .unwrap()
+                .trim_end()
+                .strip_suffix("</system-reminder>")
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(reminders.len(), 2, "{reminders:?}");
+    for label in [
+        "skills are available for use with the Skill tool",
+        "# currentDate",
+    ] {
+        let occurrences = reminders
+            .iter()
+            .map(|text| text.matches(label).count())
+            .sum::<usize>();
+        assert_eq!(occurrences, 1, "{label}: {reminders:?}");
+    }
     handle.join().unwrap();
 }
 
@@ -406,9 +572,35 @@ fn stream_input_envelope_emits_ordered_assistant_and_terminal_result() {
 /// envelope reports. env_remove mirrors the auth:: test scrub discipline at
 /// the process boundary.
 fn cli_scrubbed(dir: &std::path::Path, url: &str, args: &[&str]) -> std::process::Output {
+    scrubbed_command(dir, url).args(args).output().unwrap()
+}
+
+fn scrubbed_command(dir: &std::path::Path, url: &str) -> Command {
+    let mut command = isolated_command(dir);
+    command.args([
+        "--api-format",
+        "openai",
+        "--base-url",
+        url,
+        "--model",
+        "fixture",
+    ]);
+    command
+}
+
+fn isolated_command(dir: &std::path::Path) -> Command {
+    let home = dir.join("user-profile");
+    let local = home.join("AppData/Local");
+    let roaming = home.join("AppData/Roaming");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::create_dir_all(&roaming).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
     command
         .current_dir(dir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("LOCALAPPDATA", local)
+        .env("APPDATA", roaming)
         .env("CLAUDEX_CONFIG_DIR", dir.join("config"))
         // Redirect the LEGACY home (~/.doge) into an EMPTY temp dir as well:
         // the provenance read walks it for the custom-api store + managed
@@ -444,16 +636,509 @@ fn cli_scrubbed(dir: &std::path::Path, url: &str, args: &[&str]) -> std::process
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR")
         .env_remove("CLAUDE_CODE_SIMPLE")
-        .args([
-            "--api-format",
-            "openai",
-            "--base-url",
-            url,
-            "--model",
-            "fixture",
-        ])
-        .args(args);
-    command.output().unwrap()
+        .env_remove("CLAUDE_CODE_EFFORT_LEVEL")
+        .env_remove("MAX_THINKING_TOKENS")
+        .env_remove("ANTHROPIC_MODEL")
+        .env_remove("CLAUDEX_MODEL")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("ALL_PROXY", "http://127.0.0.1:1")
+        .env("NO_PROXY", "127.0.0.1,localhost");
+    command
+}
+
+#[test]
+fn main_agent_model_and_effort_reach_the_active_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let native = dir.path().join("config");
+    std::fs::create_dir(&native).unwrap();
+    let mapped = json!({"fast":{"providerId":"lab","model":"Lab/Fast.v2"}});
+    for (selection, tier_map, flags, expected, level) in [
+        (
+            json!({"modelTier":"fast"}),
+            mapped.clone(),
+            vec![],
+            "Lab/Fast.v2",
+            "medium",
+        ),
+        (
+            json!({"model":"haiku"}),
+            mapped.clone(),
+            vec!["--effort", "low"],
+            "haiku",
+            "low",
+        ),
+        (
+            json!({"model":"Lab/sonnet-Custom"}),
+            mapped.clone(),
+            vec![],
+            "Lab/sonnet-Custom",
+            "medium",
+        ),
+        (
+            json!({"modelTier":"fast"}),
+            json!({}),
+            vec![],
+            "Lab/Parent.v1",
+            "medium",
+        ),
+        (
+            json!({"modelTier":"fast"}),
+            mapped.clone(),
+            vec!["--model", "Lab/Explicit"],
+            "Lab/Explicit",
+            "medium",
+        ),
+    ] {
+        let (url, rx, handle) = server(vec![response("agent reply")]);
+        let profile = json!({"current_provider_id":"lab","providers":[{
+            "id":"lab","name":"Fixture","model":"Lab/Parent.v1","base_url":url,"api_format":"openai","api_key_env":"LAB_TEST_KEY"
+        }]});
+        std::fs::write(native.join("config.json"), profile.to_string()).unwrap();
+        let settings = json!({"modelSelection":tier_map,"effortLevel":"high"}).to_string();
+        std::fs::write(native.join("settings.json"), &settings).unwrap();
+        let mut definition =
+            json!({"description":"fixture","prompt":"Answer the question.","effort":"medium"});
+        definition
+            .as_object_mut()
+            .unwrap()
+            .extend(selection.as_object().unwrap().clone());
+        let agents = json!({"specialist":definition}).to_string();
+        let output = isolated_command(dir.path())
+            .env("LAB_TEST_KEY", "fixture")
+            .args([
+                "-p",
+                "--no-session-persistence",
+                "--agent",
+                "specialist",
+                "--agents",
+                &agents,
+            ])
+            .args(flags)
+            .arg("test prompt")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let requests = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(requests[0]["model"], expected);
+        assert_eq!(requests[0]["reasoning_effort"], level);
+        assert_eq!(
+            std::fs::read_to_string(native.join("settings.json")).unwrap(),
+            settings
+        );
+    }
+}
+
+#[test]
+fn an_openai_request_does_not_preconnect_to_an_unselected_messages_endpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let stale = TcpListener::bind("127.0.0.1:0").unwrap();
+    stale.set_nonblocking(true).unwrap();
+    let stale_url = format!("http://{}", stale.local_addr().unwrap());
+    let config = dir.path().join("config");
+    std::fs::create_dir(&config).unwrap();
+    std::fs::write(
+        config.join("settings.json"),
+        json!({"env":{"ANTHROPIC_BASE_URL":stale_url}}).to_string(),
+    )
+    .unwrap();
+    let (active_url, requests, active) = server(vec![response("selected endpoint")]);
+    let mut command = scrubbed_command(dir.path(), &active_url);
+    for key in [
+        "CLAUDEX_HTTPS_PROXY",
+        "CLAUDEX_HTTP_PROXY",
+        "CLAUDEX_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+        "CLAUDE_CODE_CLIENT_CERT",
+        "CLAUDE_CODE_CLIENT_KEY",
+        "ANTHROPIC_UNIX_SOCKET",
+    ] {
+        command.env_remove(key);
+    }
+    let output = command
+        .env("ANTHROPIC_BASE_URL", &stale_url)
+        .args(["-p", "--no-session-persistence", "test"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "selected endpoint"
+    );
+    assert_eq!(
+        requests.recv_timeout(Duration::from_secs(5)).unwrap().len(),
+        1
+    );
+    active.join().unwrap();
+    assert!(matches!(stale.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+}
+
+#[test]
+fn anthropic_compatible_agents_need_no_vendor_model_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let native = dir.path().join("config");
+    std::fs::create_dir(&native).unwrap();
+    // `model` is a literal deployment ID on the current provider: a familiar
+    // family word is never rewritten, and an unmapped tier inherits the parent.
+    let selections = [
+        (json!({"model":"sonnet"}), "sonnet"),
+        (json!({"model":"opus"}), "opus"),
+        (json!({"model":"haiku"}), "haiku"),
+        (json!({"modelTier":"quality"}), "Lab/Parent.v1"),
+        (json!({"model":"fable"}), "fable"),
+    ];
+    let reply = json!({"id":"fixture","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}).to_string();
+    let (url, rx, server) = server(vec![reply; selections.len()]);
+    let profile = json!({"current_provider_id":"custom","providers":[{
+        "id":"custom","name":"Private Messages gateway","model":"Lab/Parent.v1","base_url":url,"api_format":"anthropic","api_key_env":"LAB_TEST_KEY"
+    }]});
+    std::fs::write(native.join("config.json"), profile.to_string()).unwrap();
+    for (selection, _) in &selections {
+        let mut def = json!({"description":"fixture","prompt":"p"});
+        def.as_object_mut()
+            .unwrap()
+            .extend(selection.as_object().unwrap().clone());
+        let output = isolated_command(dir.path())
+            .env("LAB_TEST_KEY", "fixture")
+            .env_remove("ANTHROPIC_DEFAULT_OPUS_MODEL")
+            .env_remove("ANTHROPIC_DEFAULT_SONNET_MODEL")
+            .env_remove("ANTHROPIC_DEFAULT_HAIKU_MODEL")
+            .args([
+                "-p",
+                "--no-session-persistence",
+                "--agent",
+                "specialist",
+                "--agents",
+                &json!({"specialist":def}).to_string(),
+                "test prompt",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let requests = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+    assert_eq!(requests.len(), selections.len());
+    for (body, (_, model)) in requests.iter().zip(selections) {
+        assert_eq!(body["model"], model);
+    }
+}
+
+#[test]
+fn resumed_main_agent_uses_the_new_tier_mapping_and_previous_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let native = dir.path().join("config");
+    std::fs::create_dir(&native).unwrap();
+    let (url, rx, server) = server(vec![
+        response("first agent reply"),
+        response("resumed reply"),
+    ]);
+    let profile = json!({"current_provider_id":"lab","providers":[{
+        "id":"lab","name":"Fixture","model":"Lab/Parent.v1","base_url":url,"api_format":"openai","api_key_env":"LAB_TEST_KEY"
+    }]});
+    std::fs::write(native.join("config.json"), profile.to_string()).unwrap();
+    let id = "096f1f34-9e45-4bbf-8cb4-a5e36d471b97";
+    let agents = r#"{"reviewer":{"description":"fixture","prompt":"Answer briefly.","modelTier":"quality","effort":"low"}}"#;
+    for (model, flags, prompt) in [
+        (
+            "Lab/Yesterday",
+            vec!["--session-id", id, "--agent", "reviewer"],
+            "first question",
+        ),
+        ("Lab/Today", vec!["--resume", id], "second question"),
+    ] {
+        std::fs::write(
+            native.join("settings.json"),
+            json!({"modelSelection":{"quality":model}}).to_string(),
+        )
+        .unwrap();
+        let output = isolated_command(dir.path())
+            .env("LAB_TEST_KEY", "fixture")
+            .args(["-p", "--agents", agents])
+            .args(flags)
+            .arg(prompt)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let bodies = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+    assert_eq!(bodies[0]["model"], "Lab/Yesterday");
+    assert_eq!(bodies[1]["model"], "Lab/Today");
+    assert_eq!(bodies[1]["reasoning_effort"], "low");
+    assert!(bodies[1]["messages"].as_array().unwrap().iter().any(
+        |m| m["role"] == "assistant" && message_text(m).as_deref() == Some("first agent reply")
+    ));
+}
+
+#[test]
+fn main_agent_model_selection_cannot_escape_the_active_profile_or_allowlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let native = dir.path().join("config");
+    std::fs::create_dir(&native).unwrap();
+    let base = "http://127.0.0.1:1";
+    let profile = json!({"current_provider_id":"lab","providers":[{
+        "id":"lab","name":"Fixture","model":"Lab/Parent.v1","base_url":base,"api_format":"openai","api_key_env":"LAB_TEST_KEY"
+    }]});
+    std::fs::write(native.join("config.json"), profile.to_string()).unwrap();
+    for (settings, reason) in [
+        (
+            json!({"modelSelection":{"fast":{"providerId":"other","model":"Other/Fast"}}}),
+            "provider",
+        ),
+        (
+            json!({"availableModels":["Lab/Parent.v1"],"modelSelection":{"fast":"Lab/Restricted"}}),
+            "not allowed",
+        ),
+    ] {
+        std::fs::write(native.join("settings.json"), settings.to_string()).unwrap();
+        let output = isolated_command(dir.path())
+            .env("LAB_TEST_KEY", "fixture")
+            .env("CLAUDEX_MAX_RETRIES", "0")
+            .args([
+                "-p",
+                "--no-session-persistence",
+                "--agent",
+                "specialist",
+                "--agents",
+                r#"{"specialist":{"description":"fixture","prompt":"p","modelTier":"fast"}}"#,
+                "test prompt",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("Agent") && error.contains(reason), "{error}");
+    }
+}
+
+#[test]
+fn nonpersistent_local_command_frames_share_one_session_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = cli_scrubbed(
+        dir.path(),
+        "http://127.0.0.1:1",
+        &[
+            "-p",
+            "--no-session-persistence",
+            "--verbose",
+            "--output-format",
+            "stream-json",
+            "/cost",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let frames: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        frames
+            .iter()
+            .map(|f| f["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["system", "assistant", "result"]
+    );
+    let id = frames[0]["session_id"].as_str().unwrap();
+    assert!(!id.is_empty());
+    assert!(frames.iter().all(|f| f["session_id"].as_str() == Some(id)));
+    let ids: std::collections::HashSet<_> =
+        frames.iter().map(|f| f["uuid"].as_str().unwrap()).collect();
+    assert_eq!(ids.len(), frames.len());
+}
+
+#[test]
+fn parent_hooks_receive_the_same_session_id_as_the_sdk_without_requiring_a_transcript() {
+    let recorder =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/hook_notification_fixture.py");
+    let names = [
+        "SessionStart",
+        "UserPromptSubmit",
+        "PreToolUse",
+        "PostToolUse",
+        "Stop",
+        "SessionEnd",
+    ];
+    for (explicit_off, zero_days) in [(false, false), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let receipts = root.join("hook-receipts.jsonl");
+        let entry = json!({"command":"python", "args":[recorder, receipts]});
+        let hooks: serde_json::Map<_, _> = names
+            .iter()
+            .map(|&name| (name.to_owned(), entry.clone()))
+            .collect();
+        let path = root.join("hooks.json");
+        std::fs::write(&path, Value::Object(hooks).to_string()).unwrap();
+        std::fs::write(root.join("fixture.txt"), "local data").unwrap();
+        if zero_days {
+            std::fs::create_dir(root.join("config")).unwrap();
+            std::fs::write(
+                root.join("config/settings.json"),
+                r#"{"cleanupPeriodDays":0}"#,
+            )
+            .unwrap();
+        }
+        let read = json!({"index":0,"id":"local-read","type":"function",
+            "function":{"name":"Read","arguments":r#"{"file_path":"fixture.txt"}"#}});
+        let call =
+            json!({"choices":[{"delta":{"tool_calls":[read]},"finish_reason":"tool_calls"}]});
+        let (url, requests, server) = server(vec![
+            format!("data: {call}\n\ndata: [DONE]\n\n"),
+            stream_response("done"),
+        ]);
+        let mut cmd = scrubbed_command(root, &url);
+        if explicit_off {
+            cmd.arg("--no-session-persistence");
+        }
+        let output = cmd
+            .arg("--hooks-config")
+            .arg(&path)
+            .args(["-p", "--verbose", "--output-format", "stream-json"])
+            .args([
+                "--tools",
+                "Read",
+                "--allowed-tools",
+                "Read",
+                "--",
+                "read file",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap().len(),
+            2
+        );
+        server.join().unwrap();
+        let parse_lines = |text: &str| -> Vec<Value> {
+            text.lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        };
+        let frames = parse_lines(&String::from_utf8(output.stdout).unwrap());
+        let id = frames[0]["session_id"].as_str().unwrap();
+        assert!(!id.is_empty());
+        assert_eq!(frames.last().unwrap()["result"], "done");
+        assert!(frames.iter().all(|frame| frame["session_id"] == id));
+        let events = parse_lines(&std::fs::read_to_string(receipts).unwrap());
+        let observed: Vec<_> = events
+            .iter()
+            .map(|e| e["hook_event_name"].as_str().unwrap())
+            .collect();
+        assert_eq!(observed, names);
+        for event in events {
+            assert_eq!(
+                event["session_id"], id,
+                "{}: {event}",
+                event["hook_event_name"]
+            );
+        }
+        let record = root.join("config/data/sessions").join(format!("{id}.json"));
+        assert_eq!(record.is_file(), !explicit_off && !zero_days);
+    }
+}
+
+#[test]
+fn persistence_policy_controls_session_files_but_not_the_provider_reply() {
+    for (days, explicit_off, keep) in [
+        (None, false, true),
+        (None, true, false),
+        (Some(0), false, false),
+        (Some(2), false, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join("config");
+        std::fs::create_dir(&native).unwrap();
+        if let Some(days) = days {
+            std::fs::write(
+                native.join("settings.json"),
+                json!({"cleanupPeriodDays": days}).to_string(),
+            )
+            .unwrap();
+        }
+        let (url, rx, server) = server(vec![response("complete reply")]);
+        let mut command = scrubbed_command(dir.path(), &url);
+        command.env("CLAUDEX_MIRROR_LEGACY_SESSION", "1").arg("-p");
+        if explicit_off {
+            command.arg("--no-session-persistence");
+        }
+        let output = command.arg("transcript retention probe").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap().trim(),
+            "complete reply"
+        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().len(), 1);
+        server.join().unwrap();
+        for (folder, extension) in [
+            (native.join("data/sessions"), "json"),
+            (dir.path().join("legacy/projects"), "jsonl"),
+        ] {
+            let files = walkdir::WalkDir::new(&folder)
+                .into_iter()
+                .filter_map(Result::ok)
+                .filter(|e| e.path().extension().is_some_and(|ext| ext == extension))
+                .count();
+            assert_eq!(
+                files,
+                usize::from(keep),
+                "{folder:?}: days={days:?}, explicit_off={explicit_off}"
+            );
+        }
+        assert!(
+            !native.join("command_history.db").exists(),
+            "a print-only session has no local command history"
+        );
+        if days == Some(0) {
+            let refused = cli_scrubbed(
+                dir.path(),
+                "http://127.0.0.1:1",
+                &["-p", "--continue", "resume"],
+            );
+            assert!(!refused.status.success());
+            assert!(
+                String::from_utf8_lossy(&refused.stderr)
+                    .contains("--continue requires session persistence")
+            );
+        }
+    }
 }
 
 /// Black-box pin for the system/init emission: the envelope is the FIRST
@@ -501,7 +1186,7 @@ fn init_envelope_leads_stream_with_runtime_api_key_source() {
     assert_eq!(init["output_style"], "default");
     assert_eq!(init["permissionMode"], "default");
     assert_eq!(init["fast_mode_state"], "off");
-    assert_eq!(init["betas"], json!([]));
+    assert!(init.get("betas").is_none(), "no SDK beta was requested");
     // uuid and session_id must both be minted and non-empty even without
     // persistence (legacy getSessionId is process-level, state.ts:331).
     assert!(!init["uuid"].as_str().unwrap().is_empty());
@@ -577,7 +1262,7 @@ fn mcp_initialize_notification_precedes_discovery_and_schema_reaches_provider() 
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_stdio_fixture.py");
     let config = dir.path().join("mcp.json");
     std::fs::write(&config, json!({"mcpServers":{"fixture":{"command":"python","args":[script,"require_initialized"]}}}).to_string()).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_claudex"))
+    let output = isolated_command(dir.path())
         .args(["mcp", "list", config.to_str().unwrap()])
         .output()
         .unwrap();
@@ -680,7 +1365,7 @@ fn stream_tool_turn_emits_assistant_then_result_then_next_assistant_and_final() 
         events[2]["message"]["content"][0]["tool_use_id"],
         "call-stream"
     );
-    assert_eq!(events[2]["parent_tool_use_id"], "call-stream");
+    assert_eq!(events[2].get("parent_tool_use_id"), Some(&Value::Null));
     assert!(
         events[2]["message"]["content"][0]["content"]
             .as_str()
@@ -696,8 +1381,15 @@ fn stream_tool_turn_emits_assistant_then_result_then_next_assistant_and_final() 
 #[test]
 fn truncated_stream_emits_only_one_terminal_error_and_no_success() {
     let dir = tempfile::tempdir().unwrap();
-    let (url, rx, handle) = server(vec![
-        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".into(),
+    let (url, rx, handle) = server_with_status(vec![
+        (
+            "200 OK",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n".into(),
+        ),
+        (
+            "400 Bad Request",
+            json!({"error":{"message":"recovery was rejected"}}).to_string(),
+        ),
     ]);
     let output = cli(
         dir.path(),
@@ -729,8 +1421,16 @@ fn truncated_stream_emits_only_one_terminal_error_and_no_success() {
     );
     assert_eq!(lines.last().unwrap()["is_error"], true);
     assert!(lines.iter().all(|line| line["type"] != "assistant"));
-    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line["event"]["delta"]["text"] == "partial")
+    );
+    let requests = rx.recv_timeout(Duration::from_secs(5)).unwrap();
     handle.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["stream"], true);
+    assert_ne!(requests[1]["stream"], true);
 }
 
 #[test]
@@ -773,12 +1473,27 @@ fn invalid_structured_tool_never_emits_success() {
     handle.join().unwrap();
 }
 
+fn structured_tool_reply(id: &str, input: Value, stream: bool) -> String {
+    let mut call = json!({"id":id,"type":"function","function":{"name":"StructuredOutput","arguments":input.to_string()}});
+    if stream {
+        call["index"] = json!(0);
+        let delta =
+            json!({"choices":[{"delta":{"tool_calls":[call]},"finish_reason":"tool_calls"}]});
+        format!("data: {delta}\n\ndata: [DONE]\n\n")
+    } else {
+        json!({"choices":[{"message":{"content":null,"tool_calls":[call]},"finish_reason":"tool_calls"}]}).to_string()
+    }
+}
+
 #[test]
 fn structured_tool_errors_use_live_legacy_dependency_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
-    let reply = json!({"choices":[{"message":{"content":null,"tool_calls":[{"id":"dep-1","type":"function","function":{"name":"StructuredOutput","arguments":"{\"a\":1}"}}]},"finish_reason":"tool_calls"}]}).to_string();
-    let (url, rx, handle) = server(vec![reply]);
-    let output = cli(
+    let valid = json!({"a":1,"b":2});
+    let (url, rx, handle) = server(vec![
+        structured_tool_reply("dep-1", json!({"a":1}), false),
+        structured_tool_reply("dep-2", valid.clone(), false),
+    ]);
+    let output = cli_with_env(
         dir.path(),
         &url,
         &[
@@ -790,14 +1505,25 @@ fn structured_tool_errors_use_live_legacy_dependency_diagnostics() {
             r#"{"type":"object","dependencies":{"a":["b"]}}"#,
             "go",
         ],
+        &[
+            ("MAX_STRUCTURED_OUTPUT_RETRIES", "2"),
+            ("CLAUDE_CODE_MAX_RETRIES", "0"),
+        ],
     );
-    assert!(!output.status.success());
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(terminal["is_error"], true);
-    assert!(String::from_utf8_lossy(&output.stderr).contains(
-        "Output does not match required schema: root: must have property b when property a is present"
-    ), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(terminal["type"], "result");
+    assert_eq!(terminal["subtype"], "success");
+    assert_eq!(terminal["is_error"], false);
+    assert_eq!(terminal["num_turns"], 2);
+    assert_eq!(terminal["structured_output"], valid);
     let requests = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(requests.len(), 2);
     let tool = requests[0]["tools"]
         .as_array()
         .unwrap()
@@ -810,51 +1536,151 @@ fn structured_tool_errors_use_live_legacy_dependency_diagnostics() {
             .unwrap()
             .contains("exactly once")
     );
+    assert_eq!(
+        tool["function"]["parameters"]["dependencies"],
+        json!({"a":["b"]})
+    );
+    let messages = requests[1]["messages"].as_array().unwrap();
+    let feedback = messages.last().unwrap();
+    assert_eq!(feedback["role"], "tool");
+    assert_eq!(feedback["tool_call_id"], "dep-1");
+    assert!(feedback["content"].as_str().unwrap().contains(
+        "Output does not match required schema: root: must have property b when property a is present"
+    ), "{feedback}");
     handle.join().unwrap();
 }
 
-/// Legacy `QueryEngine` bounds structured-output retries by
-/// `MAX_STRUCTURED_OUTPUT_RETRIES` (default 5) so a model that never emits
-/// schema-valid output terminates instead of looping forever.
-///
-/// This drives the final-text path (the provider answers with prose that is not
-/// schema-valid JSON), which retries the model in both streaming and
-/// non-streaming modes. Before the ceiling existed this loop never terminated
-/// unless the caller also passed `--max-turns`.
 #[test]
 fn structured_output_retries_stop_at_the_legacy_ceiling() {
     let dir = tempfile::tempdir().unwrap();
-    // The provider always answers with prose, never schema-valid JSON, so only
-    // the retry ceiling can end the run. Exactly `MAX_STRUCTURED_OUTPUT_RETRIES`
-    // replies are served: a third request would find no listener, which the
-    // assertions below would surface.
-    let (url, rx, handle) = server(vec![response("not json at all"); 2]);
+    let (url, rx, handle) = server(vec![
+        structured_tool_reply("bad-1", json!({"count":"wrong"}), true),
+        structured_tool_reply("bad-2", json!({"count":"still wrong"}), true),
+    ]);
     let output = cli_with_env(
         dir.path(),
         &url,
         &[
             "-p",
+            "--verbose",
             "--no-session-persistence",
             "--output-format",
-            "json",
+            "stream-json",
             "--json-schema",
             r#"{"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}}"#,
             "count",
         ],
-        &[("MAX_STRUCTURED_OUTPUT_RETRIES", "2")],
+        &[
+            ("MAX_STRUCTURED_OUTPUT_RETRIES", "2"),
+            ("CLAUDE_CODE_MAX_RETRIES", "0"),
+        ],
     );
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("Failed to provide valid structured output after maximum retries"),
+    assert_eq!(
+        output.status.code(),
+        Some(1),
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    // Exactly the ceiling's worth of provider turns happened: the run must not
-    // keep asking the model forever.
-    let requests = rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert_eq!(requests.len(), 2, "retry ceiling must bound provider turns");
+    let events: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.iter().filter(|e| e["type"] == "result").count(), 1);
+    let terminal = events.last().unwrap();
+    assert_eq!(terminal["type"], "result");
+    assert_eq!(terminal["subtype"], "error_max_structured_output_retries");
+    assert_eq!(terminal["is_error"], true);
+    assert_eq!(terminal["num_turns"], 2);
+    assert_eq!(
+        terminal["errors"],
+        json!(["Failed to provide valid structured output after 2 attempts"])
+    );
+    assert!(terminal.get("structured_output").is_none());
+    let feedback: Vec<_> = events
+        .iter()
+        .filter(|e| e["type"] == "user")
+        .map(|e| &e["message"]["content"][0])
+        .collect();
+    assert_eq!(feedback.len(), 2);
+    for (block, id) in feedback.into_iter().zip(["bad-1", "bad-2"]) {
+        assert_eq!(block["type"], "tool_result");
+        assert_eq!(block["tool_use_id"], id);
+        assert_eq!(block["is_error"], true);
+    }
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().len(), 2);
     handle.join().unwrap();
+}
+
+#[test]
+fn invalid_structured_final_text_is_neither_retried_nor_committed() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = "6103bc8a-6643-40da-8109-478825fc64fe";
+    let saved = dir
+        .path()
+        .join("config/data/sessions")
+        .join(format!("{id}.json"));
+    let env = [
+        ("MAX_STRUCTURED_OUTPUT_RETRIES", "2"),
+        ("CLAUDE_CODE_MAX_RETRIES", "0"),
+        ("CLAUDEX_MIRROR_LEGACY_SESSION", "0"),
+    ];
+    let (url, rx, handle) = server(vec![response("previous valid answer")]);
+    let first = cli_with_env(dir.path(), &url, &["-p", "--session-id", id, "first"], &env);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().len(), 1);
+    handle.join().unwrap();
+    let read_session = || serde_json::from_slice::<Value>(&std::fs::read(&saved).unwrap()).unwrap();
+    let before = read_session();
+    assert_eq!(
+        before["messages"].as_array().unwrap().last().unwrap()["content"],
+        "previous valid answer"
+    );
+    for (answer, diagnostic) in [
+        ("not json at all", "not valid JSON"),
+        (r#"{"count":"wrong"}"#, "/count: must be integer"),
+    ] {
+        let (url, rx, handle) = server(vec![response(answer)]);
+        let output = cli_with_env(
+            dir.path(),
+            &url,
+            &[
+                "-p",
+                "--resume",
+                id,
+                "--output-format",
+                "json",
+                "--json-schema",
+                r#"{"type":"object","required":["count"],"properties":{"count":{"type":"integer"}}}"#,
+                "count",
+            ],
+            &env,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let terminal: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(terminal["type"], "result");
+        assert_eq!(terminal["subtype"], "error_during_execution");
+        assert_eq!(terminal["is_error"], true);
+        assert!(terminal.get("structured_output").is_none());
+        assert!(
+            terminal["errors"][0].as_str().unwrap().contains(diagnostic),
+            "{terminal}"
+        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().len(), 1);
+        handle.join().unwrap();
+        let after = read_session();
+        assert_eq!(after["messages"], before["messages"]);
+        assert_eq!(after["rich_history"], before["rich_history"]);
+    }
 }
 
 #[test]

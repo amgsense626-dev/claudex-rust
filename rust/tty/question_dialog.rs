@@ -86,15 +86,15 @@
 //! "Skip interview" footer has no analogue here because the responder receives
 //! no permission mode.
 use std::io::{self, Write};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
 use crossterm::{
-    cursor::MoveToColumn,
-    event::{Event, KeyEvent, KeyEventKind, poll, read},
+    cursor::{MoveTo, MoveToColumn, MoveUp},
+    event::{Event, KeyCode, KeyEvent, KeyEventKind, poll, read},
     queue,
-    style::Print,
     terminal::{Clear, ClearType, disable_raw_mode, enable_raw_mode, size as terminal_size},
 };
 use ratatui::{
@@ -106,8 +106,7 @@ use ratatui::{
 };
 
 use super::{
-    InputEvent, busy_turn::DialogPause, colour, interactive_terminal_available, map_key,
-    theme, ui,
+    InputEvent, busy_turn::DialogPause, colour, interactive_terminal_available, map_key, theme, ui,
 };
 use crate::tools::{Annotation, Question, QuestionAnswers, QuestionResponder};
 
@@ -619,7 +618,12 @@ impl QuestionDialog {
 
     /// The dialog's rows. Everything the frame shows is built here once, so the
     /// printed and erased row counts always agree.
+    #[cfg(test)]
     fn lines(&self, width: u16) -> Vec<Line<'static>> {
+        self.layout(width).lines
+    }
+
+    fn layout(&self, width: u16) -> ModalLayout {
         let theme = theme::current();
         if self.in_submit_view() {
             self.submit_lines(&theme)
@@ -628,7 +632,7 @@ impl QuestionDialog {
         }
     }
 
-    fn question_lines(&self, theme: &theme::Theme, width: u16) -> Vec<Line<'static>> {
+    fn question_lines(&self, theme: &theme::Theme, width: u16) -> ModalLayout {
         let question = &self.questions[self.index];
         let state = &self.states[self.index];
         let inactive = theme
@@ -650,13 +654,24 @@ impl QuestionDialog {
             ),
             inactive,
         )));
-        lines.push(Line::from(Span::styled(
-            question.question.clone(),
-            permission.add_modifier(Modifier::BOLD),
-        )));
+        let question_start = lines.len();
+        for text in question.question.split('\n') {
+            lines.extend(ui::wrap_dialog_lines(
+                Line::from(Span::styled(
+                    text.to_owned(),
+                    permission.add_modifier(Modifier::BOLD),
+                )),
+                width,
+            ));
+        }
+        let context = question_start..lines.len();
         lines.push(Line::default());
+        let mut focused_row = lines.len();
         for (index, option) in question.options.iter().enumerate() {
             let focused = state.focus == index;
+            if focused {
+                focused_row = lines.len();
+            }
             let mut spans = Vec::new();
             spans.push(Span::styled(
                 if focused { "> " } else { "  " }.to_owned(),
@@ -687,12 +702,15 @@ impl QuestionDialog {
                     Style::default()
                 },
             ));
-            lines.push(Line::from(spans));
+            lines.extend(ui::wrap_dialog_lines(Line::from(spans), width));
             if !option.description.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    format!("      {}", option.description),
-                    inactive,
-                )));
+                for text in option.description.split('\n') {
+                    let indent = if width >= 16 { "      " } else { "" };
+                    lines.extend(ui::wrap_dialog_lines(
+                        Line::from(Span::styled(format!("{indent}{text}"), inactive)),
+                        width,
+                    ));
+                }
             }
             if !question.multi_select && focused {
                 if let Some(preview) = option.preview.as_deref() {
@@ -703,6 +721,9 @@ impl QuestionDialog {
             }
         }
         let other_focused = state.focus == question.options.len();
+        if other_focused {
+            focused_row = lines.len();
+        }
         let mut other_spans = vec![
             Span::styled(
                 if other_focused { "> " } else { "  " }.to_owned(),
@@ -731,6 +752,22 @@ impl QuestionDialog {
                 .to_owned(),
                 inactive,
             ));
+        } else if other_focused {
+            let label_width = other_spans.iter().map(Span::width).sum::<usize>() + 2;
+            if label_width + 3 <= usize::from(width) {
+                other_spans.push(Span::raw(": "));
+            } else if width >= 5 {
+                other_spans.truncate(1);
+            } else {
+                other_spans.clear();
+            }
+            let label_width = other_spans.iter().map(Span::width).sum::<usize>();
+            other_spans.extend(editable_spans(
+                &state.other,
+                state.other.chars().count(),
+                usize::from(width).saturating_sub(label_width),
+                suggestion,
+            ));
         } else {
             other_spans.push(Span::styled(format!(": {}", state.other), Style::default()));
         }
@@ -738,6 +775,9 @@ impl QuestionDialog {
         if question.multi_select {
             let submit_row = question.options.len() + 1;
             let focused = state.focus == submit_row;
+            if focused {
+                focused_row = lines.len();
+            }
             // `SelectMulti` renders its submit button unnumbered
             // (`SelectMulti.tsx:190-194`), unlike the option rows above.
             lines.push(Line::from(vec![
@@ -765,6 +805,9 @@ impl QuestionDialog {
         // feedback (`QuestionView.tsx:334-389`); without this row the focus
         // moved somewhere invisible.
         let footer_focused = self.footer_focused();
+        if footer_focused {
+            focused_row = lines.len();
+        }
         lines.push(Line::from(vec![
             Span::styled(
                 if footer_focused { "> " } else { "  " }.to_owned(),
@@ -793,10 +836,15 @@ impl QuestionDialog {
             .to_owned(),
             inactive,
         )));
-        lines
+        ModalLayout {
+            lines,
+            focused_row,
+            context,
+            compact_focus: None,
+        }
     }
 
-    fn submit_lines(&self, theme: &theme::Theme) -> Vec<Line<'static>> {
+    fn submit_lines(&self, theme: &theme::Theme) -> ModalLayout {
         let inactive = theme
             .style("inactive")
             .unwrap_or(Style::default().fg(Color::DarkGray));
@@ -833,6 +881,7 @@ impl QuestionDialog {
                 warning,
             )));
         }
+        let context_end = lines.len();
         for (question, answer) in &answers.answers {
             lines.push(Line::default());
             lines.push(Line::from(Span::styled(
@@ -849,6 +898,7 @@ impl QuestionDialog {
             "Ready to submit your answers?".to_owned(),
             inactive,
         )));
+        let focused_row = lines.len() + self.submit_focus;
         for (index, label) in ["Submit answers", "Cancel"].iter().enumerate() {
             let focused = self.submit_focus == index;
             lines.push(Line::from(vec![
@@ -872,13 +922,25 @@ impl QuestionDialog {
                 .to_owned(),
             inactive,
         )));
-        lines
+        ModalLayout {
+            lines,
+            focused_row,
+            context: 0..context_end,
+            compact_focus: None,
+        }
     }
 
     /// A bordered, plain-text preview. See the module docs for exactly what is
     /// and is not rendered.
     fn preview_box(preview: &str, width: usize) -> Vec<String> {
-        let inner_width = width.saturating_sub(4).clamp(8, MAX_PREVIEW_WIDTH);
+        let inner_width = width.saturating_sub(6).min(MAX_PREVIEW_WIDTH - 2);
+        if inner_width < 4 {
+            return preview
+                .lines()
+                .take(MAX_PREVIEW_LINES)
+                .map(str::to_owned)
+                .collect();
+        }
         let content: Vec<&str> = preview.lines().collect();
         let truncated = content.len() > MAX_PREVIEW_LINES;
         let shown = content.len().min(MAX_PREVIEW_LINES);
@@ -888,8 +950,8 @@ impl QuestionDialog {
             "\u{2500}".repeat(inner_width)
         ));
         for line in content.iter().take(shown) {
-            let mut clipped: String = line.chars().take(inner_width).collect();
-            let padding = inner_width.saturating_sub(clipped.chars().count());
+            let mut clipped = super::truncate_to_width(line, inner_width);
+            let padding = inner_width.saturating_sub(Span::raw(clipped.as_str()).width());
             clipped.push_str(&" ".repeat(padding));
             rows.push(format!("    \u{2502}{clipped}\u{2502}"));
         }
@@ -910,15 +972,106 @@ impl QuestionDialog {
     /// The rendered frame. Its buffer height *is* the row count the painter
     /// prints and later erases.
     pub fn render(&self, width: u16) -> ui::Rendered {
-        let lines = self.lines(width);
-        let area = Rect::new(0, 0, width.max(1), lines.len() as u16);
-        let mut buffer = Buffer::empty(area);
-        Paragraph::new(lines).render(area, &mut buffer);
-        ui::Rendered {
-            buffer,
-            caret: None,
-        }
+        self.render_in(width, u16::MAX)
     }
+
+    fn render_in(&self, width: u16, height: u16) -> ui::Rendered {
+        self.layout(width).render(width, height)
+    }
+}
+
+pub(super) struct ModalLayout {
+    pub(super) lines: Vec<Line<'static>>,
+    pub(super) focused_row: usize,
+    pub(super) context: Range<usize>,
+    pub(super) compact_focus: Option<Line<'static>>,
+}
+
+impl ModalLayout {
+    pub(super) fn render(mut self, width: u16, height: u16) -> ui::Rendered {
+        let row_limit = ui::inline_row_limit(height);
+        if self.lines.len() > row_limit {
+            if row_limit == 1
+                && let Some(focus) = self.compact_focus.take()
+            {
+                self.lines = vec![focus];
+            } else {
+                let context_rows = self.context.len().min(row_limit.saturating_sub(1)).min(2);
+                let body_rows = row_limit - context_rows;
+                let start = self
+                    .focused_row
+                    .saturating_sub(body_rows.saturating_sub(1) / 2)
+                    .max(self.context.start + context_rows)
+                    .min(self.lines.len() - body_rows);
+                let end = start + body_rows;
+                let context = self.context.start..self.context.start + context_rows;
+                self.lines = self
+                    .lines
+                    .into_iter()
+                    .enumerate()
+                    .filter(|(row, _)| context.contains(row) || (start..end).contains(row))
+                    .map(|(_, line)| line)
+                    .collect();
+            }
+        }
+        let rows = self.lines.len().max(1).min(row_limit);
+        let focus = (height == u16::MAX).then_some(self.focused_row);
+        let area = Rect::new(0, 0, width.max(1), rows as u16);
+        let mut buffer = Buffer::empty(area);
+        Paragraph::new(self.lines).render(area, &mut buffer);
+        ui::Rendered::new(buffer, None).with_focus(focus)
+    }
+}
+
+pub(super) fn editable_spans(
+    text: &str,
+    caret: usize,
+    room: usize,
+    cursor_style: Style,
+) -> Vec<Span<'static>> {
+    if room == 0 {
+        return Vec::new();
+    }
+    let span = Span::raw(text);
+    let graphemes: Vec<_> = span
+        .styled_graphemes(Style::default())
+        .map(|item| item.symbol)
+        .collect();
+    let mut offset = 0usize;
+    let cursor = graphemes
+        .iter()
+        .take_while(|symbol| {
+            let before = offset < caret;
+            offset += symbol.chars().count();
+            before
+        })
+        .count();
+    let mut available = room - 1;
+    let mut start = cursor;
+    while start > 0 {
+        let width = Span::raw(graphemes[start - 1]).width();
+        let Some(remaining) = available.checked_sub(width) else {
+            break;
+        };
+        available = remaining;
+        start -= 1;
+    }
+    let end = cursor
+        + graphemes[cursor..]
+            .iter()
+            .take_while(|symbol| {
+                let Some(remaining) = available.checked_sub(Span::raw(**symbol).width()) else {
+                    return false;
+                };
+                available = remaining;
+                true
+            })
+            .count();
+    vec![
+        Span::raw(graphemes[start..cursor].concat()),
+        Span::styled("\u{258f}", cursor_style),
+        Span::raw(graphemes[cursor..end].concat()),
+    ]
 }
 
 /// Paint the dialog over `out`, drive it from `events`, and take its rows back
@@ -930,81 +1083,192 @@ pub fn drive<W: Write, I: Iterator<Item = Event>>(
     width: u16,
     mut events: I,
 ) -> io::Result<DialogOutcome> {
-    let mut painted = 0usize;
-    let outcome = loop {
-        repaint(out, dialog, width, &mut painted)?;
-        let Some(event) = events.next() else {
-            break DialogOutcome::Cancelled;
-        };
-        match event {
-            Event::Key(key) => match dialog.handle_key_event(&key) {
-                DialogOutcome::Pending => {}
-                outcome => break outcome,
-            },
-            Event::Paste(text) => dialog.paste(&text),
-            Event::Resize(..) => {}
-            _ => {}
-        }
-    };
-    erase(out, painted)?;
-    Ok(outcome)
+    drive_modal(
+        out,
+        dialog,
+        (width, 24),
+        QuestionDialog::render_in,
+        handle_event,
+        || Ok(events.next().map_or(ModalEvent::Closed, ModalEvent::Input)),
+        DialogOutcome::Cancelled,
+    )
 }
 
 /// Paint the dialog and drive it from the terminal's own events. Raw mode is
 /// enabled here and restored on every exit path, so the caller gets the
 /// terminal back exactly as handed over.
 pub fn run<W: Write>(out: &mut W, dialog: &mut QuestionDialog) -> io::Result<DialogOutcome> {
-    let mut width = terminal_size().map(|(width, _)| width).unwrap_or(80);
-    enable_raw_mode()?;
-    let _raw = RawRestore;
-    let mut painted = 0usize;
-    let outcome = loop {
-        repaint(out, dialog, width, &mut painted)?;
-        if !poll(Duration::from_millis(200))? {
-            continue;
+    run_modal(
+        out,
+        dialog,
+        QuestionDialog::render_in,
+        handle_event,
+        DialogOutcome::Cancelled,
+    )
+}
+
+fn handle_event(dialog: &mut QuestionDialog, event: Event) -> Option<DialogOutcome> {
+    match event {
+        Event::Key(key) => match dialog.handle_key_event(&key) {
+            DialogOutcome::Pending => None,
+            outcome => Some(outcome),
+        },
+        Event::Paste(text) => {
+            dialog.paste(&text);
+            None
         }
-        match read()? {
-            Event::Key(key) => match dialog.handle_key_event(&key) {
-                DialogOutcome::Pending => {}
-                outcome => break outcome,
-            },
-            Event::Paste(text) => dialog.paste(&text),
-            // Ink reflows on resize; the next repaint must use the new width.
-            Event::Resize(new_width, _) => width = new_width,
-            _ => {}
+        _ => None,
+    }
+}
+
+pub(super) enum ModalEvent {
+    Input(Event),
+    Size((u16, u16)),
+    Closed,
+}
+
+pub(super) fn drive_modal<W: Write, Dialog, Outcome>(
+    out: &mut W,
+    dialog: &mut Dialog,
+    mut size: (u16, u16),
+    render: impl Fn(&Dialog, u16, u16) -> ui::Rendered,
+    handle_event: impl Fn(&mut Dialog, Event) -> Option<Outcome>,
+    mut next_event: impl FnMut() -> io::Result<ModalEvent>,
+    cancelled: Outcome,
+) -> io::Result<Outcome> {
+    size = (size.0.max(1), size.1.max(1));
+    let mut previous: Vec<String> = Vec::new();
+    let mut manual_start = None;
+    let result: io::Result<Outcome> = (|| {
+        loop {
+            let rendered = if manual_start.is_some() {
+                ui::fit_to_viewport(
+                    render(dialog, size.0, u16::MAX),
+                    ui::inline_row_limit(size.1),
+                    manual_start,
+                    "PgUp/PgDn",
+                )
+            } else {
+                render(dialog, size.0, size.1)
+            };
+            let lines = ui::lines_at(&rendered.buffer, colour::level());
+            if previous != lines {
+                erase(out, previous.len(), size.1)?;
+                previous.clear();
+                queue!(out, MoveToColumn(0))?;
+                for line in lines {
+                    out.write_all(line.as_bytes())?;
+                    if size.1 > 1 {
+                        out.write_all(b"\r\n")?;
+                    }
+                    previous.push(line);
+                }
+                out.flush()?;
+            }
+            let (width, height) = match next_event()? {
+                ModalEvent::Closed => return Ok(cancelled),
+                ModalEvent::Input(Event::Resize(width, height))
+                | ModalEvent::Size((width, height)) => (width, height),
+                ModalEvent::Input(event) => {
+                    if let Event::Key(key) = &event {
+                        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                            continue;
+                        }
+                        let direction = match key.code {
+                            KeyCode::PageUp => Some(-1),
+                            KeyCode::PageDown => Some(1),
+                            _ => None,
+                        };
+                        if let Some(direction) = direction {
+                            manual_start = ui::dialog_scroll_start(
+                                &render(dialog, size.0, u16::MAX),
+                                ui::inline_row_limit(size.1),
+                                manual_start,
+                                direction,
+                                true,
+                            );
+                            continue;
+                        }
+                        if manual_start.is_some()
+                            && key.code == KeyCode::Enter
+                            && rendered.focus().is_none()
+                        {
+                            manual_start = None;
+                            continue;
+                        }
+                        manual_start = None;
+                    } else if matches!(event, Event::Paste(_)) {
+                        manual_start = None;
+                    }
+                    if let Some(outcome) = handle_event(dialog, event) {
+                        return Ok(outcome);
+                    }
+                    continue;
+                }
+            };
+            if width > 0 && height > 0 && size != (width, height) {
+                if !previous.is_empty() {
+                    queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
+                    previous.clear();
+                }
+                size = (width, height);
+                manual_start = None;
+            }
         }
-    };
-    erase(out, painted)?;
+    })();
+    let erased = erase(out, previous.len(), size.1);
+    let outcome = result?;
+    erased?;
     Ok(outcome)
 }
 
-fn repaint<W: Write>(
+pub(super) fn run_modal<W: Write, Dialog, Outcome>(
     out: &mut W,
-    dialog: &QuestionDialog,
-    width: u16,
-    painted: &mut usize,
-) -> io::Result<()> {
-    erase(out, *painted)?;
-    *painted = 0;
-    let rendered = dialog.render(width);
-    for line in ui::lines_at(&rendered.buffer, colour::level()) {
-        queue!(out, Print(line.as_str()), Print("\r\n"))?;
-        *painted += 1;
-    }
-    out.flush()
+    dialog: &mut Dialog,
+    render: impl Fn(&Dialog, u16, u16) -> ui::Rendered,
+    handle_event: impl Fn(&mut Dialog, Event) -> Option<Outcome>,
+    cancelled: Outcome,
+) -> io::Result<Outcome> {
+    enable_raw_mode()?;
+    let _raw = RawRestore;
+    let mut pending_input = None;
+    drive_modal(
+        out,
+        dialog,
+        terminal_size().unwrap_or((80, 24)),
+        render,
+        handle_event,
+        || {
+            if let Some(event) = pending_input.take() {
+                return Ok(ModalEvent::Input(event));
+            }
+            let event = if poll(Duration::from_millis(200))? {
+                Some(read()?)
+            } else {
+                None
+            };
+            match terminal_size() {
+                Ok(size) if size.0 > 0 && size.1 > 0 => {
+                    pending_input = event.filter(|event| !matches!(event, Event::Resize(..)));
+                    Ok(ModalEvent::Size(size))
+                }
+                _ => Ok(event.map_or(ModalEvent::Size((0, 0)), ModalEvent::Input)),
+            }
+        },
+        cancelled,
+    )
 }
 
-fn erase<W: Write>(out: &mut W, rows: usize) -> io::Result<()> {
-    if rows == 0 {
-        return Ok(());
+fn erase<W: Write>(out: &mut W, rows: usize, height: u16) -> io::Result<()> {
+    if rows > 0 {
+        queue!(out, MoveToColumn(0))?;
+        if height > 1 {
+            queue!(out, MoveUp(rows as u16))?;
+        }
+        queue!(out, Clear(ClearType::FromCursorDown))?;
+        out.flush()?;
     }
-    queue!(
-        out,
-        MoveToColumn(0),
-        crossterm::cursor::MoveUp(rows as u16),
-        Clear(ClearType::FromCursorDown)
-    )?;
-    out.flush()
+    Ok(())
 }
 
 struct RawRestore;
@@ -1022,7 +1286,7 @@ pub fn ask(questions: &[Question]) -> Result<QuestionAnswers> {
     if !interactive_terminal_available() {
         bail!("AskUserQuestion requires an interactive terminal; no answer prompt could be shown");
     }
-    let _pump_pause = DialogPause::new();
+    let _pump_pause = DialogPause::new()?;
     let mut dialog = QuestionDialog::new(questions);
     let mut out = io::stdout();
     match run(&mut out, &mut dialog)? {
@@ -1538,5 +1802,89 @@ mod tests {
             printed.contains(&format!("\u{1b}[{}A", rows)),
             "the erase walks back over exactly those rows: {printed:?}"
         );
+    }
+
+    #[test]
+    fn a_short_question_frame_follows_focus_through_a_long_preview() {
+        let preview = "你好世界\n".repeat(20);
+        let questions = [question(
+            "Choose a layout",
+            false,
+            vec![option("first", Some(&preview)), option("second", None)],
+        )];
+        let mut dialog = QuestionDialog::new(&questions);
+        for (code, focus) in [(None, "> 1. first"), (Some(KeyCode::Down), "> 2. second")] {
+            if let Some(code) = code {
+                assert_eq!(press(&mut dialog, code), DialogOutcome::Pending);
+            }
+            let frame = dialog.render_in(30, 4);
+            let lines = ui::lines_at(&frame.buffer, 0);
+            assert_eq!(lines.len(), 3);
+            assert_eq!(lines.first().map(String::as_str), Some("Choose a layout"));
+            assert!(
+                lines.iter().any(|line| line.starts_with(focus)),
+                "{lines:?}"
+            );
+        }
+        assert!(matches!(
+            press(&mut dialog, KeyCode::Enter),
+            DialogOutcome::Answered(_)
+        ));
+    }
+
+    #[test]
+    fn a_resized_question_keeps_typed_text_and_erases_only_the_new_height() {
+        let questions = [question(
+            "Which option?",
+            false,
+            vec![option("preset", None)],
+        )];
+        let mut dialog = QuestionDialog::new(&questions);
+        let input = "abcdefghijklmnopqrstuvwx";
+        let events = [
+            Event::Resize(16, 3),
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            Event::Paste(input.to_owned()),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        ];
+        let mut out = Vec::new();
+        let DialogOutcome::Answered(answers) =
+            drive(&mut out, &mut dialog, 80, events.into_iter()).unwrap()
+        else {
+            panic!("the focused Other row must remain usable");
+        };
+        assert_eq!(answers.answers[0].1, input);
+        let bytes = String::from_utf8(out).unwrap();
+        let (_, resized) = bytes
+            .split_once("\u{1b}[2J")
+            .expect("resize clears stale screen geometry");
+        assert!(resized.contains("vwx"), "{resized:?}");
+        assert!(resized.ends_with("\u{1b}[2A\u{1b}[J"), "{resized:?}");
+        assert!(
+            !resized.contains("\u{1b}[3J"),
+            "resize must not purge scrollback"
+        );
+    }
+
+    #[test]
+    fn a_one_row_terminal_does_not_scroll_the_dialog_away() {
+        let questions = [question("Pick one", false, vec![option("visible", None)])];
+        let mut dialog = QuestionDialog::new(&questions);
+        let mut out = Vec::new();
+        let outcome = drive_modal(
+            &mut out,
+            &mut dialog,
+            (20, 1),
+            QuestionDialog::render_in,
+            handle_event,
+            || Ok(ModalEvent::Closed),
+            DialogOutcome::Cancelled,
+        )
+        .unwrap();
+        assert_eq!(outcome, DialogOutcome::Cancelled);
+        let bytes = String::from_utf8(out).unwrap();
+        assert!(bytes.contains("visible"), "{bytes:?}");
+        assert!(!bytes.contains('\n'), "{bytes:?}");
+        assert!(!bytes.contains("\u{1b}[1A"), "{bytes:?}");
     }
 }

@@ -84,6 +84,13 @@ fn key_to_display_name(key: &str) -> String {
         "pagedown" => "PageDown".to_owned(),
         "home" => "Home".to_owned(),
         "end" => "End".to_owned(),
+        key if key
+            .strip_prefix('f')
+            .and_then(|n| n.parse::<u8>().ok())
+            .is_some_and(|n| (1..=24).contains(&n)) =>
+        {
+            key.to_ascii_uppercase()
+        }
         other => other.to_owned(),
     }
 }
@@ -121,10 +128,7 @@ pub fn current_platform() -> DisplayPlatform {
 }
 
 /// Windows display: meta keys use `alt`; super keys use `super`.
-pub fn keystroke_to_display_string(
-    keystroke: &Keystroke,
-    _platform: DisplayPlatform,
-) -> String {
+pub fn keystroke_to_display_string(keystroke: &Keystroke, _platform: DisplayPlatform) -> String {
     let mut parts = Vec::new();
     if keystroke.ctrl {
         parts.push("ctrl".to_owned());
@@ -229,6 +233,7 @@ pub fn keystroke_from_event(key: &KeyEvent) -> Option<Keystroke> {
         KeyCode::PageDown => ("pagedown".to_owned(), shift, alt),
         KeyCode::Home => ("home".to_owned(), shift, alt),
         KeyCode::End => ("end".to_owned(), shift, alt),
+        KeyCode::F(number @ 1..=24) => (format!("f{number}"), shift, alt),
         KeyCode::Char(character) => (character.to_lowercase().to_string(), shift, alt),
         _ => return None,
     };
@@ -382,8 +387,7 @@ pub fn resolve_key_with_chord_state(
     // shadows the default it unbinds.
     let mut chord_winners: Vec<(String, Option<String>)> = Vec::new();
     for binding in &context_bindings {
-        if binding.chord.len() > test_chord.len() && chord_prefix_matches(&test_chord, binding)
-        {
+        if binding.chord.len() > test_chord.len() && chord_prefix_matches(&test_chord, binding) {
             let key = chord_to_string(&binding.chord);
             match chord_winners
                 .iter_mut()
@@ -431,8 +435,7 @@ pub fn get_binding_display_text(
         .iter()
         .rev()
         .find(|binding| {
-            binding.action.as_deref() == Some(action)
-                && binding.context.as_deref() == Some(context)
+            binding.action.as_deref() == Some(action) && binding.context.as_deref() == Some(context)
         })
         .map(|binding| chord_to_string(&binding.chord))
 }
@@ -588,6 +591,7 @@ pub const KEYBINDING_ACTIONS: &[&str] = &[
     "chat:thinkingToggle",
     "chat:submit",
     "chat:newline",
+    "chat:toggleMultiline",
     "chat:undo",
     "chat:externalEditor",
     "chat:stash",
@@ -609,6 +613,9 @@ pub const KEYBINDING_ACTIONS: &[&str] = &[
     "tabs:next",
     "tabs:previous",
     "transcript:toggleShowAll",
+    "transcript:find",
+    "transcript:findNext",
+    "transcript:findPrevious",
     "transcript:exit",
     "historySearch:next",
     "historySearch:accept",
@@ -759,9 +766,7 @@ fn is_keystroke_valid(keystroke: &str) -> Option<KeybindingWarning> {
 }
 
 /// Parse the `bindings` value of a keybindings.json document.
-pub fn parse_keybinding_blocks(
-    value: &Value,
-) -> Result<Vec<KeybindingBlock>, KeybindingWarning> {
+pub fn parse_keybinding_blocks(value: &Value) -> Result<Vec<KeybindingBlock>, KeybindingWarning> {
     let array = value.as_array().ok_or_else(|| {
         KeybindingWarning::new(
             KeybindingWarningType::ParseError,
@@ -927,8 +932,7 @@ fn validate_block(block: &Value, block_index: usize) -> Vec<KeybindingWarning> {
             if let Some(command) = action.strip_prefix("command:") {
                 let valid = !command.is_empty()
                     && command.chars().all(|character| {
-                        character.is_ascii_alphanumeric()
-                            || matches!(character, ':' | '-' | '_')
+                        character.is_ascii_alphanumeric() || matches!(character, ':' | '-' | '_')
                     });
                 if !valid {
                     warnings.push(
@@ -1370,6 +1374,7 @@ pub fn default_bindings() -> Vec<Binding> {
     bind!("Chat", "ctrl+g", "chat:externalEditor");
     bind!("Chat", "ctrl+s", "chat:stash");
     bind!("Chat", image_paste, "chat:imagePaste");
+    bind!("Chat", "f6", "chat:toggleMultiline");
     // `voice:pushToTalk`. Legacy binds a bare `space` here
     // (`defaultBindings.ts:96`, behind `feature('VOICE_MODE')`), which eats
     // every typed space; this port uses the modifier chord
@@ -1419,6 +1424,9 @@ pub fn default_bindings() -> Vec<Binding> {
     bind!("Tabs", "left", "tabs:previous");
 
     // Transcript
+    bind!("Transcript", "/", "transcript:find");
+    bind!("Transcript", "n", "transcript:findNext");
+    bind!("Transcript", "shift+n", "transcript:findPrevious");
     bind!("Transcript", "ctrl+e", "transcript:toggleShowAll");
     bind!("Transcript", "ctrl+c", "transcript:exit");
     bind!("Transcript", "escape", "transcript:exit");
@@ -1735,8 +1743,7 @@ pub fn generate_keybindings_template() -> String {
     }
     let mut lines: Vec<String> = vec![
         "{".to_owned(),
-        "  \"$schema\": \"https://www.schemastore.org/claude-code-keybindings.json\","
-            .to_owned(),
+        "  \"$schema\": \"https://www.schemastore.org/claude-code-keybindings.json\",".to_owned(),
         "  \"$docs\": \"https://code.claude.com/docs/en/keybindings\",".to_owned(),
         "  \"bindings\": [".to_owned(),
     ];

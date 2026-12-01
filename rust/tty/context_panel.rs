@@ -49,10 +49,7 @@ fn rendered(lines: Vec<Line<'static>>, width: u16) -> ui::Rendered {
     let area = Rect::new(0, 0, width.max(1), height);
     let mut buffer = Buffer::empty(area);
     Paragraph::new(lines).render(area, &mut buffer);
-    ui::Rendered {
-        buffer,
-        caret: None,
-    }
+    ui::Rendered::new(buffer, None)
 }
 
 fn panel_lines(data: &ContextData, width: u16, theme: &Theme) -> Vec<Line<'static>> {
@@ -251,7 +248,9 @@ fn panel_lines(data: &ContextData, width: u16, theme: &Theme) -> Vec<Line<'stati
                 lines.push(Line::default());
             }
             #[allow(unused_assignments)]
-            { first_detail = false; }
+            {
+                first_detail = false;
+            }
             lines.push(Line::from(vec![
                 Span::styled("Skills".to_owned(), bold),
                 Span::styled(" · /skills".to_owned(), dim),
