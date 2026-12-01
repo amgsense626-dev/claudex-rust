@@ -1,0 +1,547 @@
+use ratatui::{
+    style::Modifier,
+    text::{Line, Span},
+};
+
+use super::{
+    BandFrame, BandKind, LiveBand, keybindings,
+    live_review::{Direction, Review},
+    truncate_to_width,
+};
+
+struct Slots<'a> {
+    live_room: usize,
+    mode_below: bool,
+    footer: &'a [String],
+    draft: &'a [String],
+    tail: &'a [String],
+    prompt: Option<&'a String>,
+    tail_prompt: Option<usize>,
+}
+
+impl Slots<'_> {
+    fn review_space(&self, budget: usize) -> (usize, bool, bool) {
+        let free = budget - self.draft.len();
+        let status = free >= 2;
+        let prompt = self.prompt.is_some() && free >= 3;
+        (
+            free - usize::from(status) - usize::from(prompt),
+            status,
+            prompt,
+        )
+    }
+}
+
+pub(super) fn page_keys_available(bindings: &[keybindings::Binding]) -> bool {
+    ["pageup", "pagedown"].iter().all(|key| {
+        matches!(
+            keybindings::resolve_key(
+                &keybindings::parse_keystroke(key),
+                &["Global", "Chat"],
+                bindings
+            ),
+            keybindings::ResolveResult::None
+        )
+    })
+}
+
+impl LiveBand {
+    fn slots(&self) -> Slots<'_> {
+        let draft_rows = self.draft.len().min(self.budget);
+        let prose_reserve =
+            usize::from(draft_rows < self.budget && !self.text.raw().trim().is_empty());
+        let draft = &self.draft[self.draft.len() - draft_rows..];
+        let idle: &[String] = if self.draft.is_empty() {
+            &self.tail
+        } else {
+            &[]
+        };
+        let mode_below = self
+            .turn_chrome
+            .as_ref()
+            .is_some_and(|c| !self.draft_multiline || c.mode.is_some())
+            && self.frame.is_some()
+            && self.budget >= 5
+            && self.budget - draft_rows - prose_reserve >= 3;
+        let chrome_room = self.budget - draft_rows - prose_reserve - usize::from(mode_below);
+        // The published tail ends at the editor, plus at most its bottom rule. At
+        // <5 columns the prompt has no marker, so its plain row is empty.
+        let prompt_at = idle
+            .iter()
+            .rposition(|row| row.starts_with(['❯', '>']))
+            .or_else(|| {
+                self.composer.as_ref()?;
+                let end = idle.len().checked_sub(1)?;
+                let at = if idle[end].starts_with('─') {
+                    end.checked_sub(1)?
+                } else {
+                    end
+                };
+                idle[at].is_empty().then_some(at)
+            });
+        let reserve = usize::from(prompt_at.is_some() && chrome_room > 0 && self.budget > 1);
+        let footer = &self.footer[..self.footer.len().min(chrome_room - reserve)];
+        let tail_room = chrome_room - footer.len();
+        let start = prompt_at.map_or(0, |at| (at + 1).saturating_sub(tail_room));
+        let end = (start + tail_room).min(idle.len());
+        let tail = &idle[start..end];
+        Slots {
+            live_room: self.budget
+                - draft_rows
+                - footer.len()
+                - tail.len()
+                - usize::from(mode_below),
+            mode_below,
+            footer,
+            draft,
+            tail,
+            prompt: prompt_at.map(|at| &idle[at]),
+            tail_prompt: prompt_at
+                .filter(|at| (start..end).contains(at))
+                .map(|at| at - start),
+        }
+    }
+
+    fn can_review(&self) -> bool {
+        self.frame.is_some()
+            && self.review_enabled
+            && !self.draft_multiline
+            && self.kind == BandKind::Assistant
+    }
+
+    pub(super) fn page(&mut self, direction: Direction) -> bool {
+        if !self.can_review() {
+            return false;
+        }
+        let slots = self.slots();
+        let live = slots.live_room;
+        let (room, _, _) = slots.review_space(self.budget);
+        if let Some(review) = &mut self.review {
+            if (room == 0 && direction == Direction::Newer)
+                || (room != 0 && !review.page(direction, live, room))
+            {
+                self.review = None;
+            }
+            return true;
+        }
+        if direction == Direction::Newer
+            || room == 0
+            || live == 0
+            || self.text.raw().is_empty()
+            || self.live_text().total <= live
+        {
+            return false;
+        }
+        self.review = Review::open(&self.text, self.width, &self.theme, live, room);
+        self.review.is_some()
+    }
+
+    fn composer_caret(
+        &self,
+        draft_start: usize,
+        slots: &Slots<'_>,
+        prompt_row: Option<usize>,
+    ) -> Option<(u16, usize)> {
+        if let Some((x, y)) = self.draft_caret {
+            let shown = y.checked_sub(self.draft.len() - slots.draft.len())?;
+            return (shown < slots.draft.len())
+                .then(|| (x.min(self.width.saturating_sub(1)), draft_start + shown));
+        }
+        if self.composer.is_some() && self.draft.is_empty() {
+            return prompt_row.map(|row| {
+                (
+                    super::band_width(super::input_prefix(self.width, true)) as u16,
+                    row,
+                )
+            });
+        }
+        None
+    }
+
+    pub(super) fn block_parts(&self) -> BandFrame {
+        let slots = self.slots();
+        let width = usize::from(self.width);
+        let fit_draft = |row: &String| Line::from(truncate_to_width(row, width));
+        let fit_tail = |row: &String, prompt: bool| {
+            if self.composer.is_some() && prompt && matches!(row.trim_end(), "" | "❯") {
+                // The tail is a submit-time snapshot. Rebuild only its chrome at the current width.
+                let marker = super::input_prefix(self.width, true).trim_end();
+                Line::styled(
+                    marker,
+                    self.theme
+                        .style("suggestion")
+                        .unwrap_or_default()
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else if self.composer.is_some()
+                && row.starts_with('─')
+                && row.chars().all(|c| c == '─')
+            {
+                Line::styled(
+                    "─".repeat(width),
+                    self.theme.style("promptBorder").unwrap_or_default(),
+                )
+            } else {
+                fit_draft(row)
+            }
+        };
+        if let Some(review) = &self.review {
+            let (room, show_status, show_prompt) = slots.review_space(self.budget);
+            let mut rows: Vec<_> = review.rows(room).iter().map(|r| r.line.clone()).collect();
+            let answer_rows = rows.len();
+            if show_status {
+                let (from, to, total) = review.range(room);
+                let range = format!("Review {from}-{to}/{total}");
+                let mut status = Line::from(Span::styled(
+                    truncate_to_width(&range, width),
+                    self.theme.style("suggestion").unwrap_or_default(),
+                ));
+                for hint in [" · PgUp older · PgDn newer", " · PgDn newer"] {
+                    if status.width() + super::band_width(hint) <= width {
+                        status.spans.push(Span::styled(
+                            hint,
+                            self.theme.style("inactive").unwrap_or_default(),
+                        ));
+                        break;
+                    }
+                }
+                rows.push(status);
+            }
+            let prompt_row = slots.prompt.filter(|_| show_prompt).map(|p| {
+                rows.push(fit_tail(p, true));
+                rows.len() - 1
+            });
+            let draft_start = rows.len();
+            rows.extend(slots.draft.iter().map(fit_draft));
+            let caret = self.composer_caret(draft_start, &slots, prompt_row);
+            return BandFrame {
+                answer_rows,
+                rows,
+                caret,
+            };
+        }
+        let mut rows = self.styled_text_rows(slots.live_room);
+        if let Some(start) = self.turn_chrome.as_ref().and_then(|c| c.thinking)
+            && self.kind == BandKind::Reasoning
+            && slots.live_room > 0
+        {
+            rows = self.styled_text_rows(slots.live_room - 1);
+            rows.insert(
+                0,
+                Line::from(truncate_to_width(
+                    &format!("  Thinking for {}s…", start.elapsed().as_secs()),
+                    width,
+                )),
+            );
+        }
+        let answer_rows = rows.len();
+        let controls = if slots.mode_below {
+            self.turn_chrome
+                .as_ref()
+                .zip(self.frame.as_ref())
+                .map(|(chrome, frame)| {
+                    chrome.controls(frame, width, self.draft_multiline, &self.theme)
+                })
+        } else {
+            None
+        };
+        for (i, text) in slots.footer.iter().enumerate() {
+            let line = match (&self.turn_chrome, &self.frame) {
+                (Some(chrome), Some(f)) if i == 0 && f.show_status => {
+                    let hide_key = self.draft_multiline
+                        || controls.as_ref().is_some_and(|(_, has_key)| *has_key);
+                    chrome.status(f, f.ticked_at, width, hide_key, &self.theme)
+                }
+                (Some(_), _) if text.starts_with("Tip:") => Line::styled(
+                    truncate_to_width(&format!("  ⎿  {text}"), width),
+                    self.theme.style("inactive").unwrap_or_default(),
+                ),
+                _ => Line::from(text.clone()),
+            };
+            rows.push(line);
+        }
+        let draft_start = rows.len();
+        rows.extend(slots.draft.iter().map(fit_draft));
+        let tail_start = rows.len();
+        rows.extend(
+            slots
+                .tail
+                .iter()
+                .enumerate()
+                .map(|(i, row)| fit_tail(row, slots.tail_prompt == Some(i))),
+        );
+        let caret = self.composer_caret(
+            draft_start,
+            &slots,
+            slots.tail_prompt.map(|at| tail_start + at),
+        );
+        if let Some((mut line, _)) = controls {
+            let hint = " · PgUp to review";
+            if cfg!(windows)
+                && self.can_review()
+                && slots.live_room != 0
+                && line.width() + super::band_width(hint) <= width
+                && self
+                    .wrapped_rows
+                    .get()
+                    .is_some_and(|r| r.total > slots.live_room)
+            {
+                line.spans.push(Span::styled(
+                    hint,
+                    self.theme.style("inactive").unwrap_or_default(),
+                ));
+            }
+            rows.push(line);
+        }
+        BandFrame {
+            answer_rows,
+            rows,
+            caret,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tty::{TurnEvent, TurnFrame, band_width, colour, theme};
+    use std::time::Instant;
+
+    fn fixture(width: u16, budget: usize) -> LiveBand {
+        let mut band = LiveBand::with_rows(width, budget);
+        band.theme = theme::Theme::from_name("dark");
+        let now = Instant::now();
+        band.set_frame(TurnFrame {
+            show_status: true,
+            tip: None,
+            spinner: 0,
+            verb: "Writing".into(),
+            interrupt_key: "esc".into(),
+            started_at: now,
+            ticked_at: now,
+        });
+        band.set_tail(
+            &mut Vec::new(),
+            vec!["─".repeat(30), "❯ ".into(), "─".repeat(30)],
+        )
+        .unwrap();
+        let text = (1..=24)
+            .map(|i| format!("line {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        band.apply(&mut Vec::new(), &TurnEvent::AssistantText(text))
+            .unwrap();
+        band
+    }
+
+    fn with_composer(width: u16, budget: usize) -> LiveBand {
+        use crate::tty::{HistoryStore, InteractiveState, turn_chrome::TurnChrome, ui};
+        let mut band = fixture(width, budget);
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("layout", None), (width, 16));
+        state.chrome = true;
+        let now = Instant::now();
+        let frame = ui::render(&state, width, now);
+        let mut tail = ui::plain_rows(&frame.buffer);
+        let end = usize::from(frame.caret.unwrap().1) + 1;
+        tail.truncate(end + usize::from(tail.get(end).is_some_and(|row| row.starts_with('─'))));
+        band.composer = Some((band.frame.clone().unwrap(), tail.clone()));
+        band.turn_chrome = Some(TurnChrome::new(&state, now));
+        band.set_tail(&mut Vec::new(), tail).unwrap();
+        band
+    }
+
+    #[test]
+    fn composer_frame_uses_the_painted_slot_even_when_a_narrow_prompt_has_no_marker() {
+        for original in [2, 48] {
+            let mut band = with_composer(original, 8);
+            for width in [24, 4, 1, 80] {
+                band.resize_for(&mut Vec::new(), width, 16).unwrap();
+                // The answer contains a prompt-like glyph too. Only the editor owns the caret.
+                band.apply(&mut Vec::new(), &TurnEvent::AssistantText("\n❯".into()))
+                    .unwrap();
+                let painted = band.block_parts();
+                let (x, y) = painted.caret.expect("the mounted editor has a visible row");
+                let prefix = crate::tty::input_prefix(width, true);
+                assert!(x < width && y >= painted.answer_rows && y < painted.rows.len());
+                assert_eq!(x as usize, band_width(prefix));
+                assert_eq!(painted.rows[y].to_string(), prefix.trim_end());
+                assert!(painted.rows.iter().all(|row| row.width() <= width as usize));
+                assert_eq!(band.visible_rows(), painted.rows.len());
+            }
+        }
+    }
+
+    #[test]
+    fn composer_frame_only_advertises_actions_that_own_the_keyboard() {
+        let mut band = with_composer(80, 8);
+        let text = |b: &LiveBand| b.block_rows().join("\n");
+        assert_eq!(text(&band).contains("PgUp to review"), cfg!(windows));
+        band.review_enabled = false;
+        assert!(!text(&band).contains("PgUp"));
+        band.review_enabled = true;
+        assert!(band.page(Direction::Older));
+        let held = text(&band);
+        assert!(held.contains("Review ") && held.contains("PgDn newer"));
+        assert!(!held.contains("to interrupt"));
+        band.set_editor(
+            &mut Vec::new(),
+            vec!["Multiline · Esc".into(), "> 界".into()],
+            true,
+            Some((4, 1)),
+        )
+        .unwrap();
+        assert!(!text(&band).contains("to interrupt") && !text(&band).contains("PgUp"));
+        let painted = band.block_parts();
+        let (x, y) = painted.caret.unwrap();
+        assert_eq!((x, painted.rows[y].to_string()), (4, "> 界".to_owned()));
+
+        band.set_editor(&mut Vec::new(), vec![], false, None)
+            .unwrap();
+        band.frame.as_mut().unwrap().interrupt_key = "F8".into();
+        band.frame.as_mut().unwrap().verb = "long custom spinner verb".repeat(3);
+        band.resize_for(&mut Vec::new(), 14, 4).unwrap();
+        let mut bytes = Vec::new();
+        band.repaint_at(&mut bytes, colour::LEVEL_NONE).unwrap();
+        let plain = String::from_utf8(bytes).unwrap();
+        assert!(
+            plain.contains("F8 stop") && !plain.contains("esc"),
+            "{plain}"
+        );
+        assert!(band.block_rows().iter().all(|row| band_width(row) <= 14));
+        assert_eq!(band.visible_rows(), 3);
+    }
+
+    #[test]
+    fn live_review_leaves_room_for_the_draft_and_does_not_repaint_for_incoming_text() {
+        let mut band = fixture(72, 6);
+        assert!(band.review.is_none());
+        band.set_draft(&mut Vec::new(), vec!["> draft".into()])
+            .unwrap();
+        assert!(band.page(Direction::Older));
+        let mut out = Vec::new();
+        band.repaint_at(&mut out, colour::LEVEL_NONE).unwrap();
+        let held = band.block_rows();
+        assert_eq!(held.last().unwrap(), "> draft");
+        assert!(held.iter().any(|r| r.contains("Review")));
+        assert!(!held.iter().any(|r| r.contains("line 24")));
+        out.clear();
+        band.push(BandKind::Assistant, &"\nnewest".repeat(1800))
+            .unwrap();
+        band.repaint_at(&mut out, colour::LEVEL_NONE).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(band.block_rows(), held);
+        assert!(
+            band.wrapped_rows.get().is_none(),
+            "new deltas should not parse unseen live Markdown while reading"
+        );
+        for _ in 0..25 {
+            band.page(Direction::Newer);
+        }
+        assert!(band.review.is_none());
+        assert!(band.block_rows().iter().any(|r| r.contains("newest")));
+        assert_eq!(band.block_rows().last().unwrap(), "> draft");
+    }
+
+    #[test]
+    fn live_review_never_commits_the_held_page_and_resets_at_boundaries() {
+        let mut band = fixture(80, 6);
+        assert!(band.page(Direction::Older));
+        band.push(BandKind::Assistant, &"\nlatest".repeat(30))
+            .unwrap();
+        let mut out = Vec::new();
+        band.commit_rows_at(
+            &mut out,
+            Some((crate::tty::TranscriptKind::ToolUse, "Read(file)")),
+            colour::LEVEL_NONE,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("latest") && text.contains("Read(file)"));
+        assert!(!text.contains("line ") && !text.contains("Review"));
+        assert!(band.review.is_none() && band.text.raw().is_empty());
+        for event in [
+            TurnEvent::ProviderRequestStarted,
+            TurnEvent::ReasoningText("thinking".into()),
+            TurnEvent::TurnFinished,
+        ] {
+            let mut band = fixture(48, 5);
+            assert!(band.page(Direction::Older));
+            band.apply(&mut Vec::new(), &event).unwrap();
+            assert!(band.review.is_none());
+            assert!(!band.page(Direction::Older));
+        }
+    }
+
+    #[test]
+    fn live_review_handles_resize_multiline_and_tiny_budgets() {
+        for budget in 0..=6 {
+            let mut band = fixture(40, budget);
+            let mut out = Vec::new();
+            if !band.page(Direction::Older) {
+                assert_eq!(budget, 0);
+                continue;
+            }
+            band.repaint_at(&mut out, colour::LEVEL_NONE).unwrap();
+            assert!(band.visible_rows() <= budget);
+            band.resize_for(&mut out, 10, 5).unwrap();
+            band.repaint_at(&mut out, colour::LEVEL_NONE).unwrap();
+            assert!(band.block_rows().iter().all(|r| band_width(r) <= 10));
+            assert!(band.visible_rows() <= budget.min(4));
+            band.set_draft_mode(&mut out, vec!["> 中文".into()], true)
+                .unwrap();
+            assert!(band.review.is_none());
+            assert_eq!(band.block_rows().last().unwrap(), "> 中文");
+            assert!(!band.page(Direction::Older));
+            band.set_draft_mode(&mut out, Vec::new(), false).unwrap();
+            assert!(band.page(Direction::Older));
+        }
+    }
+
+    #[test]
+    fn live_preview_keeps_a_bounded_utf8_suffix_even_for_one_large_delta() {
+        use crate::tty::STREAM_BAND_MAX_BYTES as LIMIT;
+        let mut band = LiveBand::with_rows(80, 6);
+        let mut full = String::new();
+        let parts = [
+            "first".into(),
+            "界".repeat(400_000),
+            "尾".repeat(800),
+            "x".repeat(LIMIT),
+            "😀end".into(),
+        ];
+        for delta in parts {
+            full.push_str(&delta);
+            band.push(BandKind::Assistant, &delta).unwrap();
+            let expected = full.ceil_char_boundary(full.len().saturating_sub(LIMIT));
+            assert_eq!(band.text.raw(), &full[expected..]);
+            assert!(band.text.capacity() <= LIMIT * 2);
+        }
+    }
+
+    #[test]
+    fn live_review_requires_overflow_and_both_page_keys() {
+        let mut band = fixture(88, 6);
+        assert!(!page_keys_available(&[keybindings::Binding {
+            context: Some("Chat".into()),
+            chord: keybindings::parse_chord("pagedown"),
+            action: None
+        }]));
+        assert!(page_keys_available(&[keybindings::Binding {
+            context: Some("Transcript".into()),
+            chord: keybindings::parse_chord("pageup"),
+            action: None
+        }]));
+        band.review_enabled = false;
+        let live_frame = band.block_rows();
+        assert!(!band.page(Direction::Older));
+        assert_eq!(band.block_rows(), live_frame);
+        band.review_enabled = true;
+        band.apply(&mut Vec::new(), &TurnEvent::ProviderRequestStarted)
+            .unwrap();
+        band.apply(&mut Vec::new(), &TurnEvent::AssistantText("fits".into()))
+            .unwrap();
+        assert!(!band.page(Direction::Older));
+        assert!(band.review.is_none());
+    }
+}

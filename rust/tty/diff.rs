@@ -1,0 +1,913 @@
+//! Structured diff rendering for the terminal transcript.
+//!
+//! This is the Rust counterpart of the legacy chain
+//! `getPatchForDisplay`/`getPatchFromContents` (`src/utils/diff.ts:128`, `:81`) →
+//! `StructuredDiffList` (`src/components/StructuredDiffList.tsx:16`) →
+//! `StructuredDiff` (`src/components/StructuredDiff.tsx:95`) → `ColorDiff::render`
+//! (`src/native-ts/color-diff/index.ts:860`).
+//!
+//! Two things matter for parity and both were verified in the legacy source:
+//!
+//! 1. **The differ is a JS Myers port, not `git diff`.** `src/utils/diff.ts:1`
+//!    imports `structuredPatch` from the npm `diff` package (installed version
+//!    8.0.4, `node_modules/diff/package.json`), and `src/utils/diff.ts:94-106`
+//!    calls it with `context: CONTEXT_LINES`. No git process is involved on the
+//!    tool-result path. The crate already carries a port of that exact algorithm
+//!    (`crate::attachments::structured_patch`, `rust/attachments.rs:5262`, whose
+//!    hunk-assembly mirrors `node_modules/diff/dist/diff.js:1515-1611`), so this
+//!    module reuses it rather than inventing a second differ.
+//! 2. **The renderer prints no `@@` header at all.** `ColorDiff::render` walks
+//!    `hunk.lines` and emits one gutter-prefixed row per line
+//!    (`src/native-ts/color-diff/index.ts:877-895`, `:913-930`). Hunk headers are
+//!    replaced by a bare `...` separator between hunks
+//!    (`src/components/StructuredDiffList.tsx:26-28`). Anything that looks like a
+//!    `+++`/`---`/`@@` line would be an invention.
+//!
+//! Everything here is pure: strings in, `Vec<String>` out. No file reads, no
+//! terminal writes, no theme lookup — width and colours arrive as parameters so
+//! the rendering can be pinned by offline tests.
+//!
+//! Wired into the Edit approval dialog, transcript tool rows and the `/diff`
+//! dialog (`diff_dialog.rs`). [`cap_rows`] remains available for capped views;
+//! [`MAX_LINES_PER_FILE`] and [`DIFF_TRUNCATED_NOTICE`] are used by `/diff`.
+
+use crate::attachments::{PatchHunk, structured_patch};
+
+/// `CONTEXT_LINES` — `src/utils/diff.ts:9`.
+pub(crate) const CONTEXT_LINES: usize = 3;
+
+/// `MAX_LINES_PER_FILE` — `src/utils/gitDiff.ts:38`. Only the `/diff` dialog
+/// path (which *does* shell out to git) uses this; the tool-result path that
+/// this module mirrors has no row cap at all.
+pub(crate) const MAX_LINES_PER_FILE: usize = 400;
+
+/// The notice the dialog appends when it hit that cap —
+/// `src/components/diff/DiffDetailView.tsx:263`. Kept as one constant so a
+/// future wiring site cannot reword it.
+pub(crate) const DIFF_TRUNCATED_NOTICE: &str = "\u{2026} diff truncated (exceeded 400 line limit)";
+
+/// Between-hunk separator text — `src/components/StructuredDiffList.tsx:27`
+/// renders `<Text dimColor>...</Text>`, three literal dots, no gutter.
+pub(crate) const HUNK_SEPARATOR: &str = "...";
+
+/// jsdiff's marker for a line that had no trailing `\n` —
+/// `node_modules/diff/dist/diff.js:1595`, spliced in by the tidy pass that
+/// `rust/attachments.rs:5341-5353` already reproduces. Note it is *not* a diff
+/// line: `ColorDiff` classifies it as context (`parseMarker`,
+/// `src/native-ts/color-diff/index.ts:838-840`), which is observable in the
+/// line numbering — see `no_trailing_newline_matches_legacy_numbering_shift`.
+#[allow(dead_code)]
+const NO_NEWLINE_MARKER: &str = "\\ No newline at end of file";
+
+/// Colour anchors for the three row kinds. Deliberately just opaque prefix
+/// strings: the legacy renderer emits per-token *background* spans built by
+/// `buildTheme`/`lineBackground`/`wordBackground`
+/// (`src/native-ts/color-diff/index.ts:768-817`), and byte parity with that
+/// pipeline is not claimed here. `PLAIN` is the honest default — the shape and
+/// numbering are then fully testable, and a palette can be passed in by the
+/// caller that owns theme mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiffStyle {
+    /// Emitted before an added row's gutter.
+    pub added: &'static str,
+    /// Emitted before a removed row's gutter.
+    pub removed: &'static str,
+    /// Emitted before a context row's gutter.
+    pub context: &'static str,
+    /// Emitted around the `...` separator row.
+    pub separator: &'static str,
+    /// Emitted at the end of every styled row.
+    pub reset: &'static str,
+}
+
+impl DiffStyle {
+    /// No colour at all.
+    pub(crate) const PLAIN: DiffStyle = DiffStyle {
+        added: "",
+        removed: "",
+        context: "",
+        separator: "",
+        reset: "",
+    };
+}
+
+/// Render options. `width` is the *total* column budget for the block, matching
+/// legacy's `width` prop (`StructuredDiff.tsx:110` clamps it with
+/// `Math.max(1, Math.floor(width))`); the gutter is carved out of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct DiffRenderOptions {
+    /// Total available columns, gutter included.
+    pub width: usize,
+    /// Colour anchors.
+    pub style: DiffStyle,
+    /// Pad changed rows with spaces out to the content width so a background
+    /// colour reaches the right edge — `wrapText`'s padding loop,
+    /// `src/native-ts/color-diff/index.ts:713-723`. Invisible without colours.
+    pub pad_changed_lines: bool,
+}
+
+impl Default for DiffRenderOptions {
+    fn default() -> Self {
+        DiffRenderOptions {
+            width: 80,
+            style: DiffStyle::PLAIN,
+            pad_changed_lines: false,
+        }
+    }
+}
+
+/// `maxLineNumber` — `src/native-ts/color-diff/index.ts:832-836`, with the
+/// `Math.max(..., 1)` floor the React wrapper applies
+/// (`src/components/StructuredDiff.tsx:47`). The floor matters for an empty
+/// hunk, where both ends would otherwise be `0`.
+pub(crate) fn max_line_number(hunk: &PatchHunk) -> u64 {
+    let old_end = hunk
+        .old_start
+        .checked_add(hunk.old_lines)
+        .and_then(|v| v.checked_sub(1))
+        .unwrap_or(0);
+    let new_end = hunk
+        .new_start
+        .checked_add(hunk.new_lines)
+        .and_then(|v| v.checked_sub(1))
+        .unwrap_or(0);
+    old_end.max(new_end).max(1)
+}
+
+/// `computeGutterWidth` — `src/components/StructuredDiff.tsx:46-49`:
+/// `marker (1) + space + right-aligned line number + space`.
+pub(crate) fn gutter_width(hunk: &PatchHunk) -> usize {
+    max_line_number(hunk).to_string().len() + 3
+}
+
+/// `effectiveWidth` — `src/native-ts/color-diff/index.ts:873`,
+/// `Math.max(1, width - maxDigits - 2 - 1)`. The `-2` is the two gutter spaces,
+/// the `-1` is the marker column. Never zero, so a one-column terminal still
+/// emits rows rather than looping.
+pub(crate) fn content_width(width: usize, max_digits: usize) -> usize {
+    width.saturating_sub(max_digits + 3).max(1)
+}
+
+/// `convertLeadingTabsToSpaces` — `src/utils/file.ts:137-142`. Each *leading*
+/// tab becomes two spaces; the fast path when the content has no tab is part of
+/// the legacy behaviour and is reproduced because callers feed this whole-file
+/// strings.
+pub(crate) fn convert_leading_tabs_to_spaces(content: &str) -> String {
+    if !content.contains('\t') {
+        return content.to_owned();
+    }
+    let mut out = String::with_capacity(content.len());
+    for (i, line) in content.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let tabs = line.len() - line.trim_start_matches('\t').len();
+        out.push_str(&"  ".repeat(tabs));
+        out.push_str(&line[tabs..]);
+    }
+    out
+}
+
+/// Display width of one codepoint. Mirrors the `stringWidth` the legacy gutter
+/// and wrap maths use (`src/native-ts/color-diff/index.ts:659-661`) for the
+/// ranges that actually show up in source files: combining marks and controls
+/// are zero, East Asian Wide/Fullwidth and the emoji blocks are two.
+///
+/// This is a range table, not a full wcwidth — see the "NOT claimed" list in
+/// the lane report.
+pub(crate) fn char_width(ch: char) -> usize {
+    let cp = ch as u32;
+    if cp == 0 {
+        return 0;
+    }
+    if cp < 0x20 || (0x7f..0xa0).contains(&cp) {
+        return 0;
+    }
+    if is_combining(cp) {
+        return 0;
+    }
+    if is_wide(cp) {
+        return 2;
+    }
+    1
+}
+
+fn is_combining(cp: u32) -> bool {
+    matches!(cp,
+        0x0300..=0x036f
+            | 0x1ab0..=0x1aff
+            | 0x200b..=0x200f
+            | 0xfe00..=0xfe0f
+            | 0xfe20..=0xfe2f)
+}
+
+fn is_wide(cp: u32) -> bool {
+    matches!(cp,
+        0x1100..=0x115f
+            | 0x2e80..=0x303e
+            | 0x3041..=0x33ff
+            | 0x3400..=0x4dbf
+            | 0x4e00..=0x9fff
+            | 0xa000..=0xa4cf
+            | 0xac00..=0xd7a3
+            | 0xf900..=0xfaff
+            | 0xfe30..=0xfe6f
+            | 0xff00..=0xff60
+            | 0xffe0..=0xffe6
+            | 0x1f300..=0x1f64f
+            | 0x1f900..=0x1f9ff
+            | 0x20000..=0x2fffd)
+}
+
+/// `stringWidth` for a whole string.
+pub(crate) fn display_width(text: &str) -> usize {
+    text.chars().map(char_width).sum()
+}
+
+/// `diffLinesResultToPatch` + `CONTEXT_LINES`, run over the display-normalised
+/// (tab-expanded) inputs, exactly as `getPatchFromContents` does
+/// (`src/utils/diff.ts:81-114`). An empty `Vec` means legacy renders nothing:
+/// identical inputs produce no hunks (`node_modules/diff/dist/diff.js:1530`
+/// only opens a range when a component is added or removed), and the legacy
+/// timeout path likewise degrades to `[]` (`src/utils/diff.ts:107-109`).
+pub(crate) fn diff_hunks(old_content: &str, new_content: &str) -> Vec<PatchHunk> {
+    let old = convert_leading_tabs_to_spaces(old_content);
+    let new = convert_leading_tabs_to_spaces(new_content);
+    structured_patch(&old, &new, CONTEXT_LINES).unwrap_or_default()
+}
+
+/// One hunk's rendered rows. See the module docs for why there is no `@@` line.
+pub(crate) fn render_hunk(hunk: &PatchHunk, options: &DiffRenderOptions) -> Vec<String> {
+    let max_digits = max_line_number(hunk).to_string().len();
+    let budget = content_width(options.width, max_digits);
+    let mut old_line = hunk.old_start;
+    let mut new_line = hunk.new_start;
+
+    let mut rows = Vec::with_capacity(hunk.lines.len());
+    for raw in &hunk.lines {
+        // `parseMarker(rawLine.slice(0, 1))` + `rawLine.slice(1)`
+        // (index.ts:878-879). The slice is UNCONDITIONAL, so the
+        // `\ No newline at end of file` row loses its backslash, is classified
+        // as context, and renders as "  No newline…". Reproduced, not fixed —
+        // see the no-newline test.
+        let first = raw.chars().next();
+        let marker = match first {
+            Some('+') => '+',
+            Some('-') => '-',
+            _ => ' ',
+        };
+        let code = &raw[first.map_or(0, char::len_utf8)..];
+
+        let line_number = match marker {
+            '+' => {
+                let n = new_line;
+                new_line += 1;
+                n
+            }
+            '-' => {
+                let n = old_line;
+                old_line += 1;
+                n
+            }
+            _ => {
+                let n = new_line;
+                old_line += 1;
+                new_line += 1;
+                n
+            }
+        };
+
+        let changed = marker != ' ';
+        let style = match marker {
+            '+' => options.style.added,
+            '-' => options.style.removed,
+            _ => options.style.context,
+        };
+        let number_field = max_digits + 2;
+
+        let chunks = wrap_to_width(code, budget);
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let mut row = String::new();
+            row.push_str(style);
+            // `addMarker` runs first (index.ts:927) and `addLineNumber` second
+            // (:928), each `unshift`ing, so the NUMBER FIELD ends up leftmost:
+            // `prefix + marker + code`.
+            if index == 0 {
+                // `` ` ${String(h.lineNumber).padStart(maxDigits)} ` `` —
+                // index.ts:740, i.e. exactly `max_digits + 2` columns.
+                row.push(' ');
+                for _ in 0..max_digits.saturating_sub(digits(line_number)) {
+                    row.push(' ');
+                }
+                row.push_str(&line_number.to_string());
+                row.push(' ');
+            } else {
+                // continuation rows blank the whole field — index.ts:741
+                for _ in 0..number_field {
+                    row.push(' ');
+                }
+            }
+            row.push(marker);
+            row.push_str(&chunk);
+            if options.pad_changed_lines && changed {
+                let used = display_width(&chunk);
+                if used < budget {
+                    for _ in 0..budget - used {
+                        row.push(' ');
+                    }
+                }
+            }
+            row.push_str(options.style.reset);
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+/// `renderColorDiff` + `StructuredDiffList`: every hunk's rows, joined by the
+/// `...` separator row. Legacy passes *one hunk per `StructuredDiff`* and puts a
+/// `<Text dimColor>...</Text>` row between them, so the separator carries no
+/// gutter padding.
+pub(crate) fn render_diff(
+    old_content: &str,
+    new_content: &str,
+    options: &DiffRenderOptions,
+) -> Vec<String> {
+    render_hunks(&diff_hunks(old_content, new_content), options)
+}
+
+/// The same, for hunks the caller already computed (`getPatchForDisplay` takes
+/// file contents + edits, so a wiring site that has those should use this).
+pub(crate) fn render_hunks(hunks: &[PatchHunk], options: &DiffRenderOptions) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    for (index, hunk) in hunks.iter().enumerate() {
+        if index > 0 {
+            rows.push(format!(
+                "{}{HUNK_SEPARATOR}{}",
+                options.style.separator, options.style.reset
+            ));
+        }
+        rows.extend(render_hunk(hunk, options));
+    }
+    rows
+}
+
+/// One file-edit diff body, from the *tool input alone*.
+///
+/// The legacy counterpart is `FileEditToolDiff`'s inputs-only fallback —
+/// `diffToolInputsOnly` (`src/components/FileEditToolDiff.tsx:161-171`), which is
+/// what the **Edit permission dialog** renders whenever it cannot scan the target
+/// file (`:118` `openForScan` → null, `:139-141` truncated/empty window,
+/// `:156-159` any throw). For each surviving edit it calls
+/// `getPatchForDisplay({filePath, fileContents: edit.old_string, edits: [edit]})`
+/// and flattens the hunks, and `DiffBody` renders them through
+/// `StructuredDiffList` at `width={columns}` (`:69`). Because
+/// `getPatchForDisplay` replaces the first (and here only) occurrence of
+/// `old_string` inside a string that *is* `old_string`, its before/after pair is
+/// exactly `old_string`/`new_string` — so `diff_hunks` reproduces it, and
+/// `replace_all` (`:148-160`) changes nothing for the same reason.
+///
+/// [`None`] means "legacy has no structured-diff body derived from this input",
+/// so the caller skips the block rather than inventing a shape:
+///
+/// * `Write` — the dialog reads the file itself (`FileWritePermissionRequest.tsx:57-71`)
+///   and only then diffs. When the path does not exist `hunks` is `null` and
+///   `FileWriteToolDiff.tsx:65` renders `HighlightedCode`, not a diff; when it
+///   exists the old side is `readFileSync` content, which is not in the input.
+///   The transcript result path is the same story: `'create'` →
+///   `FileWriteToolCreatedMessage`/`HighlightedCode` (`src/tools/FileWriteTool/UI.tsx:396`),
+///   `'update'` → a `structuredPatch` the tool computed from the original file
+///   (`:401`). So an empty-old `Write` has no legacy diff to match — the
+///   all-added rows for an empty old side come from `Edit` with
+///   `old_string: ""` (`loadDiffData` → `diffToolInputsOnly`, as above).
+/// * `NotebookEdit` — `NotebookEditToolDiff.tsx:209` shows `HighlightedCode` for
+///   `insert`/`delete` and, for `replace`, a diff against the *existing cell
+///   source* it parsed out of the notebook (`:124 oldSource`), never against
+///   something in the input.
+/// * any other tool, and an `Edit` whose `old_string`/`new_string` are absent or
+///   not strings — legacy's filter at `:107` drops those, and a call with only
+///   unusable fields has nothing to render.
+pub(crate) fn edit_diff_rows(
+    name: &str,
+    input: &serde_json::Value,
+    width: usize,
+) -> Option<Vec<String>> {
+    if name != "Edit" {
+        return None;
+    }
+    // `loadDiffData` reads either the single-edit shape the Edit tool sends
+    // (`FileEditPermissionRequest.tsx:137-143`) or the `edits` array of the
+    // hashline/multi-edit path (`FileEditTool/UI.tsx:117`), filtering each entry
+    // by both fields being present (`FileEditToolDiff.tsx:107`).
+    let mut edits: Vec<(&str, &str)> = Vec::new();
+    match input.get("edits").and_then(|value| value.as_array()) {
+        Some(list) => {
+            for edit in list {
+                if let (Some(old), Some(new)) = (
+                    string_field(edit, "old_string"),
+                    string_field(edit, "new_string"),
+                ) {
+                    edits.push((old, new));
+                }
+            }
+        }
+        None => {
+            let old = string_field(input, "old_string")?;
+            let new = string_field(input, "new_string")?;
+            edits.push((old, new));
+        }
+    }
+    let mut hunks: Vec<PatchHunk> = Vec::new();
+    for (old, new) in edits {
+        // `flatMap`, not one diff of the concatenation: each edit contributes its
+        // own hunks, and `StructuredDiffList` puts a `...` row between every pair
+        // (`src/components/StructuredDiffList.tsx:25-28`).
+        hunks.extend(diff_hunks(old, new));
+    }
+    let options = DiffRenderOptions {
+        width,
+        ..DiffRenderOptions::default()
+    };
+    Some(render_hunks(&hunks, &options))
+}
+
+/// A string field that is *present and a string*. An empty string counts:
+/// `old_string: ""` is legacy's create shape, not a missing field.
+fn string_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(|value| value.as_str())
+}
+
+/// The dialog's cap, as a pure function: keep the first `max_rows` rows and
+/// report whether anything was dropped so the caller can append
+/// [`DIFF_TRUNCATED_NOTICE`]. `src/utils/gitDiff.ts:38` bounds *input* lines
+/// before rendering; capping rendered rows is what a terminal writer actually
+/// needs, and the two coincide for a one-row-per-line renderer.
+pub(crate) fn cap_rows(rows: Vec<String>, max_rows: usize) -> (Vec<String>, bool) {
+    if rows.len() <= max_rows {
+        return (rows, false);
+    }
+    let mut kept = rows;
+    kept.truncate(max_rows);
+    (kept, true)
+}
+
+/// `wrapText` (`src/native-ts/color-diff/index.ts:663-724`) for a single style
+/// block: fill by codepoint, break before the first character that would
+/// overflow, and force one codepoint when a line starts too narrow — so a
+/// one-column budget still makes progress instead of looping forever.
+fn wrap_to_width(text: &str, budget: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = char_width(ch);
+        if used + w > budget && !current.is_empty() {
+            out.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        current.push(ch);
+        used += w;
+    }
+    out.push(current);
+    out
+}
+
+fn digits(number: u64) -> usize {
+    number.to_string().len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain(width: usize) -> DiffRenderOptions {
+        DiffRenderOptions {
+            width,
+            ..DiffRenderOptions::default()
+        }
+    }
+
+    fn joined(rows: &[String]) -> String {
+        rows.join("\n")
+    }
+
+    #[test]
+    fn pure_addition_renders_gutter_rows_and_no_hunk_header() {
+        let rows = render_diff("", "a\nb\n", &plain(40));
+        assert_eq!(rows, vec![" 1 +a", " 2 +b"]);
+        assert!(
+            !joined(&rows).contains("@@"),
+            "legacy ColorDiff emits no hunk header at all"
+        );
+    }
+
+    #[test]
+    fn pure_deletion_numbers_with_old_line_numbers() {
+        let rows = render_diff("a\nb\n", "", &plain(40));
+        assert_eq!(rows, vec![" 1 -a", " 2 -b"]);
+    }
+
+    #[test]
+    fn modification_shows_context_before_and_after_with_new_numbers() {
+        let old = "one\ntwo\nthree\n";
+        let new = "one\nTWO\nthree\n";
+        let hunks = diff_hunks(old, new);
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].old_start, 1);
+        assert_eq!(hunks[0].old_lines, 3);
+        assert_eq!(hunks[0].new_start, 1);
+        assert_eq!(hunks[0].new_lines, 3);
+        assert_eq!(hunks[0].lines, vec![" one", "-two", "+TWO", " three"]);
+        // Layout is `number-field + marker + code`: addMarker unshifts first
+        // (index.ts:926) and addLineNumber second (:927), so the number field
+        // ends up leftmost. Context rows print a literal space marker, so they
+        // show TWO spaces before their text. Verified against bun probe
+        // .tmp-laneR-probe/probe-out.txt (`### modify`).
+        assert_eq!(
+            render_diff(old, new, &plain(40)),
+            vec![" 1  one", " 2 -two", " 2 +TWO", " 3  three"]
+        );
+    }
+
+    #[test]
+    fn hunks_wider_than_two_context_blocks_split_and_get_ellipsis() {
+        let old: String = (1..=15).map(|n| format!("l{n}\n")).collect();
+        let new = old.replace("l2\n", "N2\n").replace("l12\n", "N12\n");
+        let hunks = diff_hunks(&old, &new);
+        assert_eq!(hunks.len(), 2, "a 9-line gap is wider than 2*context");
+        assert_eq!(hunks[0].old_start, 1);
+        assert_eq!(hunks[0].old_lines, 5);
+        assert_eq!(hunks[0].new_lines, 5);
+        assert_eq!(
+            hunks[0].lines,
+            vec![" l1", "-l2", "+N2", " l3", " l4", " l5"]
+        );
+        assert_eq!(hunks[1].old_start, 9);
+        assert_eq!(hunks[1].new_start, 9);
+        assert_eq!(
+            hunks[1].lines,
+            vec![
+                " l9", " l10", " l11", "-l12", "+N12", " l13", " l14", " l15"
+            ]
+        );
+
+        let rows = render_diff(&old, &new, &plain(40));
+        // The separator is a whole row with no gutter —
+        // StructuredDiffList.tsx:26-28.
+        assert_eq!(rows[6], HUNK_SEPARATOR);
+        // Each hunk gets its OWN gutter width (computeGutterWidth is per-patch,
+        // StructuredDiff.tsx:46), so the second block right-aligns to 2 digits
+        // while the first does not. Matches probe `### two-hunks`.
+        assert_eq!(
+            joined(&rows),
+            [
+                " 1  l1", " 2 -l2", " 2 +N2", " 3  l3", " 4  l4", " 5  l5", "...", "  9  l9",
+                " 10  l10", " 11  l11", " 12 -l12", " 12 +N12", " 13  l13", " 14  l14", " 15  l15",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn no_trailing_newline_matches_legacy_numbering_shift() {
+        // jsdiff splices `\ No newline at end of file` after each line that
+        // lacked a newline (diff.js:1589-1598). ColorDiff then takes
+        // `rawLine.slice(1)`, which drops the backslash, and
+        // `parseMarker(' ')` — so the row is CONTEXT: it prints a space marker
+        // and advances BOTH counters. That is why a two-line file renders line
+        // numbers 1,2,2,3,4 here. Probe `### no-trailing-newline` confirms it;
+        // reproducing the shift rather than tidying it away is the parity point.
+        let hunks = diff_hunks("a\nb", "a\nc");
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(
+            hunks[0].lines,
+            vec![
+                " a",
+                "-b",
+                "\\ No newline at end of file",
+                "+c",
+                "\\ No newline at end of file"
+            ]
+        );
+        assert_eq!(
+            render_diff("a\nb", "a\nc", &plain(40)),
+            vec![
+                " 1  a",
+                " 2 -b",
+                " 2   No newline at end of file",
+                " 3 +c",
+                " 4   No newline at end of file",
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_old_file_is_a_creation_with_only_added_rows() {
+        let hunks = diff_hunks("", "hello\nworld\n");
+        assert_eq!(hunks.len(), 1);
+        assert_eq!(hunks[0].old_start, 1);
+        assert_eq!(hunks[0].old_lines, 0, "old side contributes no lines");
+        assert_eq!(hunks[0].new_lines, 2);
+        assert_eq!(
+            render_diff("", "hello\nworld\n", &plain(40)),
+            vec![" 1 +hello", " 2 +world"]
+        );
+    }
+
+    #[test]
+    fn long_lines_wrap_at_the_content_width_and_blank_the_number_gutter() {
+        // width 10, max_digits 1 -> content_width = 10 - 1 - 2 - 1 = 6. The
+        // wrap happens BEFORE the gutter is prefixed (index.ts:922 then
+        // :926-927), so the continuation row carries a blank number field:
+        // `' '.repeat(maxDigits + 2)` — index.ts:741. Probe `### wrap10`.
+        let rows = render_diff("", "abcdefghij\n", &plain(10));
+        assert_eq!(content_width(10, 1), 6);
+        assert_eq!(rows, vec![" 1 +abcdef", "   +ghij"]);
+        assert!(rows.iter().all(|r| r.chars().count() <= 10));
+    }
+
+    #[test]
+    fn width_is_never_zero_so_a_one_column_terminal_still_emits_rows() {
+        assert_eq!(content_width(1, 3), 1);
+        // The gutter overflows a one-column budget rather than looping; legacy
+        // faces the same arithmetic and skips its gutter SPLIT while keeping
+        // every row (StructuredDiff.tsx:59-60). Probe `### one`.
+        let rows = render_diff("", "ab\n", &plain(1));
+        assert_eq!(rows, vec![" 1 +a", "   +b"]);
+    }
+
+    #[test]
+    fn wide_characters_count_as_two_columns_when_wrapping() {
+        // budget = 8 - 1 - 2 - 1 = 4, so exactly two CJK ideographs per row.
+        // Probe `### wide8`.
+        let rows = render_diff("x\n", "你好世界\n", &plain(8));
+        assert_eq!(content_width(8, 1), 4);
+        assert_eq!(rows, vec![" 1 -x", " 1 +你好", "   +世界"]);
+        assert_eq!(display_width("你好"), 4);
+    }
+
+    #[test]
+    fn gutter_width_matches_the_legacy_formula() {
+        let hunk = PatchHunk {
+            old_start: 1,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: 200,
+            lines: Vec::new(),
+        };
+        assert_eq!(max_line_number(&hunk), 200);
+        assert_eq!(gutter_width(&hunk), 6, "marker + space + 3 digits + space");
+    }
+
+    #[test]
+    fn identical_content_renders_nothing() {
+        assert!(diff_hunks("a\nb\n", "a\nb\n").is_empty());
+        assert!(render_diff("a\nb\n", "a\nb\n", &plain(40)).is_empty());
+    }
+
+    #[test]
+    fn leading_tabs_are_expanded_before_diffing() {
+        // getPatchForDisplay normalises both sides (utils/diff.ts:139-146,
+        // file.ts:137-142), so a tab-vs-two-space change must NOT render as an
+        // edit.
+        assert!(diff_hunks("\thi\n", "  hi\n").is_empty());
+        assert_eq!(convert_leading_tabs_to_spaces("\t\thi\n"), "    hi\n");
+        assert_eq!(
+            convert_leading_tabs_to_spaces("a\tb\n"),
+            "a\tb\n",
+            "only leading tabs change"
+        );
+    }
+
+    #[test]
+    fn changed_rows_pad_to_the_content_width_only_when_asked() {
+        let options = DiffRenderOptions {
+            width: 12,
+            pad_changed_lines: true,
+            ..DiffRenderOptions::default()
+        };
+        // content_width(12, 1) = 8; "ab" pads out to 8 so a background colour
+        // would reach the edge.
+        let rows = render_diff("", "ab\n", &options);
+        assert_eq!(rows, vec![" 1 +ab      "]);
+    }
+
+    #[test]
+    fn cap_rows_reports_truncation_and_keeps_the_prefix() {
+        let rows = vec!["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let (kept, truncated) = cap_rows(rows.clone(), 5);
+        assert!(!truncated);
+        assert_eq!(kept.len(), 3);
+        let (kept, truncated) = cap_rows(rows, 2);
+        assert!(truncated);
+        assert_eq!(kept, vec!["a".to_owned(), "b".to_owned()]);
+        assert!(DIFF_TRUNCATED_NOTICE.starts_with('\u{2026}'));
+    }
+
+    #[test]
+    fn style_anchors_are_emitted_per_row() {
+        let options = DiffRenderOptions {
+            width: 40,
+            style: DiffStyle {
+                added: "\u{1b}[32m",
+                removed: "\u{1b}[31m",
+                context: "",
+                separator: "\u{1b}[2m",
+                reset: "\u{1b}[0m",
+            },
+            pad_changed_lines: false,
+        };
+        let rows = render_diff("a\n", "b\n", &options);
+        assert_eq!(
+            rows,
+            vec!["\u{1b}[31m 1 -a\u{1b}[0m", "\u{1b}[32m 1 +b\u{1b}[0m",]
+        );
+    }
+
+    /// The seam's bread and butter: an `Edit` whose target file could not be
+    /// scanned is diffed from its inputs alone, and the rows are the same rows
+    /// `render_diff` produces for that pair — the fallback is not a different
+    /// renderer, it is the same one fed the tool arguments.
+    #[test]
+    fn edit_diff_rows_diffs_the_tool_inputs_for_an_edit() {
+        let input = serde_json::json!({
+            "file_path": "src/a.ts",
+            "old_string": "one\ntwo\n",
+            "new_string": "one\nTWO\n"
+        });
+        assert_eq!(
+            edit_diff_rows("Edit", &input, 40),
+            Some(render_diff("one\ntwo\n", "one\nTWO\n", &plain(40)))
+        );
+        assert_eq!(
+            edit_diff_rows("Edit", &input, 40).unwrap(),
+            vec![" 1  one", " 2 -two", " 2 +TWO"]
+        );
+    }
+
+    /// `replace_all` is in the edit object legacy hands to
+    /// `getPatchForDisplay` (`FileEditPermissionRequest.tsx:135-142`) but cannot
+    /// change the fallback's output: the haystack *is* `old_string`, so the
+    /// "replace the first occurrence" and "replace every occurrence" results are
+    /// identical. Pinned so a future wiring site does not branch on it.
+    #[test]
+    fn edit_diff_rows_ignore_replace_all_because_the_input_is_the_whole_file() {
+        let base = serde_json::json!({
+            "file_path": "a.txt", "old_string": "x\n", "new_string": "y\n"
+        });
+        let all = serde_json::json!({
+            "file_path": "a.txt", "old_string": "x\n", "new_string": "y\n", "replace_all": true
+        });
+        assert_eq!(
+            edit_diff_rows("Edit", &base, 40),
+            edit_diff_rows("Edit", &all, 40)
+        );
+    }
+
+    /// A create-shaped `Edit` (`old_string: ""`) has an empty *file* in legacy's
+    /// fallback, so every row is an addition — the same rows an empty old side
+    /// gives everywhere else in this module. Distinct from `Write`, below.
+    #[test]
+    fn edit_diff_rows_treats_an_empty_old_string_as_a_creation() {
+        let input = serde_json::json!({
+            "file_path": "new.txt", "old_string": "", "new_string": "hello\nworld\n"
+        });
+        assert_eq!(
+            edit_diff_rows("Edit", &input, 40).unwrap(),
+            vec![" 1 +hello", " 2 +world"]
+        );
+    }
+
+    /// The hashline/multi-edit shape: `loadDiffData` filters to entries with both
+    /// fields (`FileEditToolDiff.tsx:107`) and `flatMap`s one patch per edit
+    /// (`:163`), so each edit's hunks keep their OWN gutter width and the `...`
+    /// separator lands between them — a single diff of the joined strings would
+    /// not.
+    #[test]
+    fn edit_diff_rows_diffs_each_edit_separately_and_skips_unusable_entries() {
+        let ten = (1..=12).map(|n| format!("l{n}\n")).collect::<String>();
+        let ten_changed = ten.replace("l12\n", "N12\n");
+        let input = serde_json::json!({
+            "file_path": "a.txt",
+            "edits": [
+                {"old_string": "a\n", "new_string": "A\n"},
+                {"new_string": "orphan"},
+                {"old_string": ten, "new_string": ten_changed},
+            ]
+        });
+        let rows = edit_diff_rows("Edit", &input, 40).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                " 1 -a", " 1 +A", "...", "  9  l9", " 10  l10", " 11  l11", " 12 -l12", " 12 +N12",
+            ],
+            "the second edit's hunk right-aligns to 2 digits while the first \
+             stays at 1, the entry with no old_string contributes nothing, and \
+             a `...` row separates the hunks"
+        );
+    }
+
+    /// An `edits` array of nothing usable has no hunks, which is legacy's
+    /// `(No changes)` branch at the caller
+    /// (`SedEditPermissionRequest.tsx:203`), not an empty diff body from here.
+    #[test]
+    fn edit_diff_rows_returns_empty_rows_when_no_edit_survives_the_filter() {
+        let input = serde_json::json!({"file_path": "a.txt", "edits": [{"new_string": "x"}]});
+        assert_eq!(
+            edit_diff_rows("Edit", &input, 40).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    /// Width reaches the wrap the same way `columns` reaches `DiffBody`'s
+    /// `width={columns}` (`FileEditToolDiff.tsx:69`), including the quirk this
+    /// file already pins: a wide character costs two columns and the
+    /// continuation row blanks the number field.
+    #[test]
+    fn edit_diff_rows_wraps_at_the_width_it_is_given() {
+        let input = serde_json::json!({
+            "file_path": "a.txt", "old_string": "x\n", "new_string": "你好世界\n"
+        });
+        assert_eq!(
+            edit_diff_rows("Edit", &input, 8).unwrap(),
+            vec![" 1 -x", " 1 +你好", "   +世界"]
+        );
+    }
+
+    /// No trailing-newline marker handling of its own: the seam inherits the
+    /// numbering shift the renderer is already pinned to, because the fallback
+    /// feeds the tool's raw strings — which usually lack a trailing `\n` —
+    /// straight to the differ.
+    #[test]
+    fn edit_diff_rows_keeps_the_legacy_numbering_shift_for_input_strings() {
+        let input = serde_json::json!({
+            "file_path": "a.txt", "old_string": "a\nb", "new_string": "a\nc"
+        });
+        assert_eq!(
+            edit_diff_rows("Edit", &input, 40).unwrap(),
+            vec![
+                " 1  a",
+                " 2 -b",
+                " 2   No newline at end of file",
+                " 3 +c",
+                " 4   No newline at end of file",
+            ]
+        );
+    }
+
+    /// `Write` is `None` in every shape, for the two independent reasons in the
+    /// doc comment: no `old_string` field at all, and legacy's own write body is
+    /// `HighlightedCode` when the file does not exist
+    /// (`FileWriteToolDiff.tsx:65`, `fileExists: false` at
+    /// `FileWritePermissionRequest.tsx:68-77`).
+    #[test]
+    fn edit_diff_rows_declines_a_write_because_legacy_has_no_input_derived_diff() {
+        let create = serde_json::json!({"file_path": "new.txt", "content": "hello\n"});
+        assert_eq!(edit_diff_rows("Write", &create, 40), None);
+        // Even an Edit-shaped payload is refused once the tool is a Write: the
+        // seam keys off the tool, not off which fields happen to be present.
+        let sneaky = serde_json::json!({
+            "file_path": "a.txt", "old_string": "a\n", "new_string": "b\n", "content": "b\n"
+        });
+        assert_eq!(edit_diff_rows("Write", &sneaky, 40), None);
+    }
+
+    /// `NotebookEdit` too: `edit_mode: replace` diffs against the parsed cell
+    /// source (`NotebookEditToolDiff.tsx:124`, `:209`), and `insert`/`delete`
+    /// render `HighlightedCode` rather than a `StructuredDiff`.
+    #[test]
+    fn edit_diff_rows_declines_a_notebook_edit() {
+        for mode in [None, Some("replace"), Some("insert"), Some("delete")] {
+            let mut input = serde_json::json!({
+                "notebook_path": "n.ipynb", "cell_id": "c1", "new_source": "print(1)\n"
+            });
+            if let Some(mode) = mode {
+                input["edit_mode"] = serde_json::json!(mode);
+            }
+            assert_eq!(edit_diff_rows("NotebookEdit", &input, 40), None, "{mode:?}");
+        }
+    }
+
+    /// An `Edit` with a missing or non-string field: legacy's filter drops the
+    /// entry (`FileEditToolDiff.tsx:107`) and its defensive branch shows a plain
+    /// rejection message instead
+    /// (`FileEditTool/UI.tsx:116-119`), so there is nothing to render — and no
+    /// panic, no invented empty diff.
+    #[test]
+    fn edit_diff_rows_declines_when_the_edit_fields_are_absent() {
+        assert_eq!(
+            edit_diff_rows("Edit", &serde_json::json!({"file_path": "a.txt"}), 40),
+            None
+        );
+        assert_eq!(
+            edit_diff_rows(
+                "Edit",
+                &serde_json::json!({"old_string": 1, "new_string": "b"}),
+                40
+            ),
+            None
+        );
+        assert_eq!(edit_diff_rows("Bash", &serde_json::json!({}), 40), None);
+        assert_eq!(edit_diff_rows("Edit", &serde_json::json!(null), 40), None);
+    }
+}

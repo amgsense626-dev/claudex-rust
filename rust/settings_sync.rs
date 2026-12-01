@@ -1,0 +1,1787 @@
+//! User settings sync service — the `src/services/settingsSync/` port.
+//!
+//! Legacy: `index.ts` (581 L) + `types.ts` (67 L). Two entry points:
+//!
+//! * `uploadUserSettingsInBackground()` (`index.ts:60-111`) — interactive CLI
+//!   only. Reads the local user settings / user memory / project-local pair,
+//!   diffs them against the remote entries, and PUTs only the changed ones.
+//! * `downloadUserSettings()` / `redownloadUserSettings()` (`index.ts:129-202`)
+//!   — CCR only. GETs the remote document and writes the known keys to disk.
+//!   The first call caches one promise; the redownload replaces it with a
+//!   no-retry fetch so `/reload-plugins` sees mid-session pushes.
+//!
+//! Wire contract (`types.ts:16-33,61-67`): `GET`/`PUT`
+//! `{BASE_API_URL}/api/claude_code/user_settings`; the GET envelope is
+//! `{userId, version, lastModified, checksum, content:{entries}}`, a 404 means
+//! "no settings yet", and the PUT body is `{entries}`. Entry keys are opaque
+//! legacy strings (`~/.doge/settings.json`, `~/.doge/CLAUDE.md`,
+//! `projects/{id}/...`) and are preserved verbatim even though this port reads
+//! and writes the Rust-native paths.
+//!
+//! ## Gate decision (measured, not invented)
+//!
+//! Both legacy entry points are behind statically-false build literals:
+//! `feature('UPLOAD_USER_SETTINGS')` (`index.ts:63`) and
+//! `feature('DOWNLOAD_USER_SETTINGS')` (`index.ts:160`). The tree's 87-literal
+//! probe (`.tmp-vim-probe/feature-all-gates.json`) returns both **FALSE**, and
+//! `docs/rust-rewrite/FEATURE_INVENTORY.md:902` records the §7 ruling. The
+//! second legacy gate is a GrowthBook cached value
+//! (`tengu_enable_settings_sync_push` / `tengu_strap_foyer`, default false).
+//!
+//! This build therefore keeps the same reachable state — no fetch, no write —
+//! with two documented local stand-ins, one per direction:
+//! `CLAUDEX_SETTINGS_SYNC_UPLOAD=1` and `CLAUDEX_SETTINGS_SYNC_DOWNLOAD=1`.
+//! They have no legacy counterpart; they are the only way to open the ported
+//! capability in this restored build. The default is **closed**, which is
+//! exactly what the measured legacy literals say. `grep -r CLAUDEX_SETTINGS_SYNC
+//! src/` is empty.
+//!
+//! ## Deliberate no-ops in this port
+//!
+//! * `markInternalWrite` / `resetSettingsCache` / `clearMemoryFileCaches`
+//!   (`index.ts:519,571-576`) have no Rust equivalent: this CLI has no
+//!   settings file watcher and no merged-settings cache (settings are re-read
+//!   from disk), so [`apply_remote_entries`] reports the writes instead of
+//!   firing hooks.
+//! * `checkAndRefreshOAuthTokenIfNeeded()` (`index.ts:249,351`) is not called
+//!   here; the shared auth/retry layer owns refresh. A 401 still maps to the
+//!   legacy skip-retry auth verdict.
+//! * The environment/file-descriptor OAuth token source is only partially
+//!   represented: `CLAUDE_CODE_OAUTH_TOKEN` is honoured, the descriptor form
+//!   is not (no descriptor transport in this crate).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use serde_json::Value;
+
+/// Legacy `SETTINGS_SYNC_TIMEOUT_MS` (`index.ts:51`).
+pub const SETTINGS_SYNC_TIMEOUT_MS: u64 = 10_000;
+/// Legacy `DEFAULT_MAX_RETRIES` (`index.ts:52`).
+pub const DEFAULT_MAX_RETRIES: usize = 3;
+/// Legacy `MAX_FILE_SIZE_BYTES` (`index.ts:53`): the backend's per-file limit.
+pub const MAX_FILE_SIZE_BYTES: usize = 500 * 1024;
+
+/// `SYNC_KEYS.USER_SETTINGS` (`types.ts:62`). The strings are the wire
+/// contract and must not be changed to the Rust home.
+pub const USER_SETTINGS_KEY: &str = "~/.doge/settings.json";
+/// `SYNC_KEYS.USER_MEMORY` (`types.ts:63`).
+pub const USER_MEMORY_KEY: &str = "~/.doge/CLAUDE.md";
+
+/// Local stand-in for `feature('UPLOAD_USER_SETTINGS')` + the GrowthBook
+/// `tengu_enable_settings_sync_push` leg. Default false, as measured.
+pub const UPLOAD_GATE_ENV: &str = "CLAUDEX_SETTINGS_SYNC_UPLOAD";
+/// Local stand-in for `feature('DOWNLOAD_USER_SETTINGS')` + the GrowthBook
+/// `tengu_strap_foyer` leg. Default false, as measured.
+pub const DOWNLOAD_GATE_ENV: &str = "CLAUDEX_SETTINGS_SYNC_DOWNLOAD";
+
+/// `SYNC_KEYS.projectSettings` (`types.ts:64-65`).
+pub fn project_settings_key(project_id: &str) -> String {
+    format!("projects/{project_id}/.doge/settings.local.json")
+}
+
+/// `SYNC_KEYS.projectMemory` (`types.ts:66`).
+pub fn project_memory_key(project_id: &str) -> String {
+    format!("projects/{project_id}/CLAUDE.local.md")
+}
+
+/// The two direction gates, resolved from the environment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SettingsSyncGates {
+    pub upload: bool,
+    pub download: bool,
+}
+
+impl SettingsSyncGates {
+    /// Production resolution: each `CLAUDEX_*` stand-in uses legacy
+    /// `isEnvTruthy` semantics (only `1/true/yes/on`).
+    pub fn from_env() -> Self {
+        Self::resolve(|name| std::env::var(name).ok())
+    }
+
+    /// Testable resolution without process-global environment writes.
+    pub fn resolve(read: impl Fn(&str) -> Option<String>) -> Self {
+        let truthy =
+            |name: &str| read(name).is_some_and(|value| crate::config::is_env_truthy(&value));
+        Self {
+            upload: truthy(UPLOAD_GATE_ENV),
+            download: truthy(DOWNLOAD_GATE_ENV),
+        }
+    }
+}
+
+/// The eligibility inputs `isUsingOAuth` + `getIsInteractive` read
+/// (`index.ts:60-74,157-169,212-221`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SyncEligibility {
+    /// `getAPIProvider() === 'firstParty'`.
+    pub api_provider_first_party: bool,
+    /// `isFirstPartyAnthropicBaseUrl()`.
+    pub base_url_first_party: bool,
+    /// `getIsInteractive()` — upload only; download is CCR/headless.
+    pub interactive: bool,
+    /// `getClaudeAIOAuthTokens()?.accessToken`.
+    pub oauth_access_token: Option<String>,
+    /// `getClaudeAIOAuthTokens()?.scopes`.
+    pub oauth_scopes: Vec<String>,
+}
+
+/// `isUsingOAuth` (`index.ts:212-221`): first-party provider *and* first-party
+/// base URL *and* a non-empty bearer carrying `user:inference`. There is no
+/// API-key fallback in this service — `getSettingsSyncAuthHeaders` only ever
+/// builds a bearer (`index.ts:227-245`).
+pub fn is_using_oauth(eligibility: &SyncEligibility) -> bool {
+    if !eligibility.api_provider_first_party || !eligibility.base_url_first_party {
+        return false;
+    }
+    let has_token = eligibility
+        .oauth_access_token
+        .as_deref()
+        .is_some_and(|token| !token.trim().is_empty());
+    has_token
+        && eligibility
+            .oauth_scopes
+            .iter()
+            .any(|scope| scope == crate::policy_limits::CLAUDE_AI_INFERENCE_SCOPE)
+}
+
+/// Upload eligibility: the direction gate (which folds the build literal and
+/// the GrowthBook push flag), interactivity, and OAuth.
+pub fn upload_eligible(direction_gate: bool, eligibility: &SyncEligibility) -> bool {
+    direction_gate && eligibility.interactive && is_using_oauth(eligibility)
+}
+
+/// Download eligibility: the direction gate (build literal + `tengu_strap_foyer`)
+/// and OAuth. Deliberately *not* interactive-gated: CCR is headless.
+pub fn download_eligible(direction_gate: bool, eligibility: &SyncEligibility) -> bool {
+    direction_gate && is_using_oauth(eligibility)
+}
+
+/// `getSettingsSyncEndpoint` (`index.ts:223-225`), with the base trimmed
+/// exactly like legacy's template string (double slashes are preserved there,
+/// but a resolved `BASE_API_URL` never has one; trimming is the safer local
+/// contract).
+pub fn endpoint(base_api_url: &str) -> String {
+    format!(
+        "{}/api/claude_code/user_settings",
+        base_api_url.trim_end_matches('/')
+    )
+}
+
+/// `getSettingsSyncAuthHeaders` (`index.ts:227-245`): bearer + OAuth beta, or
+/// the legacy `'No OAuth token available'` failure `skipRetry` verdict.
+pub fn auth_headers(access_token: Option<&str>) -> Result<Vec<(String, String)>, String> {
+    match access_token.filter(|token| !token.trim().is_empty()) {
+        Some(token) => Ok(vec![
+            ("Authorization".to_owned(), format!("Bearer {token}")),
+            (
+                "anthropic-beta".to_owned(),
+                crate::policy_limits::OAUTH_BETA_HEADER.to_owned(),
+            ),
+        ]),
+        None => Err("No OAuth token available".to_owned()),
+    }
+}
+
+/// `UserSyncData` (`types.ts:25-35`): the parsed GET envelope. Unknown keys are
+/// ignored, matching Zod's default strip behaviour.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserSyncData {
+    pub user_id: String,
+    pub version: i64,
+    pub last_modified: String,
+    pub checksum: String,
+    pub entries: BTreeMap<String, String>,
+}
+
+/// `SettingsSyncFetchResult` (`types.ts:40-46`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FetchResult {
+    /// A parsed 200 envelope.
+    Data(UserSyncData),
+    /// 404: no settings exist yet.
+    Empty,
+    /// A failed attempt; `skip_retry` reproduces legacy's auth verdict.
+    Failed { error: String, skip_retry: bool },
+}
+
+/// `SettingsSyncUploadResult` (`types.ts:51-56`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UploadResult {
+    pub success: bool,
+    pub checksum: Option<String>,
+    pub last_modified: Option<String>,
+    pub error: Option<String>,
+}
+
+impl UploadResult {
+    fn failure(error: impl Into<String>) -> Self {
+        Self {
+            success: false,
+            error: Some(error.into()),
+            ..Self::default()
+        }
+    }
+}
+
+/// `UserSyncDataSchema().safeParse` (`types.ts:16-33`).
+pub fn parse_user_sync_data(value: &Value) -> Result<UserSyncData, String> {
+    let object = value.as_object().ok_or("envelope is not an object")?;
+    let user_id = object
+        .get("userId")
+        .and_then(Value::as_str)
+        .ok_or("userId missing")?
+        .to_owned();
+    let version = object
+        .get("version")
+        .and_then(Value::as_i64)
+        .ok_or("version missing")?;
+    let last_modified = object
+        .get("lastModified")
+        .and_then(Value::as_str)
+        .ok_or("lastModified missing")?
+        .to_owned();
+    let checksum = object
+        .get("checksum")
+        .and_then(Value::as_str)
+        .ok_or("checksum missing")?
+        .to_owned();
+    let content = object
+        .get("content")
+        .and_then(Value::as_object)
+        .ok_or("content missing")?;
+    let entries = content
+        .get("entries")
+        .and_then(Value::as_object)
+        .ok_or("entries missing")?;
+    let mut parsed = BTreeMap::new();
+    for (key, value) in entries {
+        let value = value
+            .as_str()
+            .ok_or_else(|| format!("entry {key} is not a string"))?;
+        parsed.insert(key.clone(), value.to_owned());
+    }
+    Ok(UserSyncData {
+        user_id,
+        version,
+        last_modified,
+        checksum,
+        entries: parsed,
+    })
+}
+
+/// One GET/PUT request against the sync endpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SettingsSyncRequest {
+    /// `getOauthConfig().BASE_API_URL`.
+    pub base_api_url: String,
+    pub access_token: Option<String>,
+    pub user_agent: String,
+}
+
+impl SettingsSyncRequest {
+    fn url(&self) -> String {
+        endpoint(&self.base_api_url)
+    }
+
+    fn headers(&self) -> Result<Vec<(String, String)>, String> {
+        auth_headers(self.access_token.as_deref())
+    }
+}
+
+/// The transport boundary: production sends through [`send_http`]; tests pass
+/// a fake, and the loopback tests use [`send_http`] against a local listener.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    Put,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpRequest {
+    pub method: HttpMethod,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
+/// Transport verdict, shaped after the Axios classification legacy uses
+/// (`classifyAxiosError`, `src/utils/errors.ts:213-237`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HttpOutcome {
+    Response { status: u16, body: String },
+    Timeout,
+    Connect,
+    Other(String),
+}
+
+/// Real blocking HTTP. `reqwest` mirrors the sibling
+/// `remote_settings_sync`/`policy_limits` services.
+pub fn send_http(request: &HttpRequest) -> HttpOutcome {
+    let client = match reqwest::blocking::Client::builder()
+        .timeout(Duration::from_millis(SETTINGS_SYNC_TIMEOUT_MS))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return HttpOutcome::Other(error.to_string()),
+    };
+    let mut builder = match request.method {
+        HttpMethod::Get => client.get(&request.url),
+        HttpMethod::Put => client.put(&request.url),
+    };
+    for (name, value) in &request.headers {
+        builder = builder.header(name, value);
+    }
+    if let Some(body) = &request.body {
+        builder = builder.body(body.clone());
+    }
+    match builder.send() {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            match response.text() {
+                Ok(body) => HttpOutcome::Response { status, body },
+                Err(error) => HttpOutcome::Other(error.to_string()),
+            }
+        }
+        Err(error) if error.is_timeout() => HttpOutcome::Timeout,
+        Err(error) if error.is_connect() => HttpOutcome::Connect,
+        Err(error) => HttpOutcome::Other(error.to_string()),
+    }
+}
+
+/// `fetchUserSettingsOnce` (`index.ts:247-313`) with the transport injected.
+pub fn fetch_once(
+    request: &SettingsSyncRequest,
+    send: &dyn Fn(&HttpRequest) -> HttpOutcome,
+) -> FetchResult {
+    let headers = match request.headers() {
+        Ok(headers) => headers,
+        Err(error) => {
+            return FetchResult::Failed {
+                error,
+                skip_retry: true,
+            };
+        }
+    };
+    let mut all_headers = headers;
+    all_headers.push(("User-Agent".to_owned(), request.user_agent.clone()));
+    let outcome = send(&HttpRequest {
+        method: HttpMethod::Get,
+        url: request.url(),
+        headers: all_headers,
+        body: None,
+    });
+    match outcome {
+        HttpOutcome::Response { status: 404, .. } => FetchResult::Empty,
+        HttpOutcome::Response { status: 200, body } => match serde_json::from_str::<Value>(&body) {
+            Ok(value) => match parse_user_sync_data(&value) {
+                Ok(data) => FetchResult::Data(data),
+                Err(_) => FetchResult::Failed {
+                    error: "Invalid settings sync response format".to_owned(),
+                    skip_retry: false,
+                },
+            },
+            Err(_) => FetchResult::Failed {
+                error: "Invalid settings sync response format".to_owned(),
+                skip_retry: false,
+            },
+        },
+        HttpOutcome::Response {
+            status: 401 | 403, ..
+        } => FetchResult::Failed {
+            error: "Not authorized for settings sync".to_owned(),
+            skip_retry: true,
+        },
+        HttpOutcome::Response { status, .. } => FetchResult::Failed {
+            error: format!("Request failed with status code {status}"),
+            skip_retry: false,
+        },
+        HttpOutcome::Timeout => FetchResult::Failed {
+            error: "Settings sync request timeout".to_owned(),
+            skip_retry: false,
+        },
+        HttpOutcome::Connect => FetchResult::Failed {
+            error: "Cannot connect to server".to_owned(),
+            skip_retry: false,
+        },
+        HttpOutcome::Other(error) => FetchResult::Failed {
+            error,
+            skip_retry: false,
+        },
+    }
+}
+
+/// `fetchUserSettings` (`index.ts:315-345`): `maxRetries + 1` attempts; success
+/// (including the 404-empty verdict) and `skipRetry` return immediately.
+pub fn fetch_with_retry(
+    max_retries: usize,
+    fetch_once: &dyn Fn() -> FetchResult,
+    delay_for: &dyn Fn(usize) -> Duration,
+    sleep: &dyn Fn(Duration),
+) -> FetchResult {
+    for attempt in 1..=max_retries + 1 {
+        let result = fetch_once();
+        match &result {
+            FetchResult::Data(_) | FetchResult::Empty => return result,
+            FetchResult::Failed {
+                skip_retry: true, ..
+            } => return result,
+            FetchResult::Failed {
+                skip_retry: false, ..
+            } => {
+                if attempt > max_retries {
+                    return result;
+                }
+                sleep(delay_for(attempt));
+            }
+        }
+    }
+    unreachable!("the loop returns within max_retries + 1 attempts")
+}
+
+/// `uploadUserSettings` (`index.ts:347-392`) with the transport injected.
+pub fn upload_once(
+    request: &SettingsSyncRequest,
+    entries: &BTreeMap<String, String>,
+    send: &dyn Fn(&HttpRequest) -> HttpOutcome,
+) -> UploadResult {
+    let headers = match request.headers() {
+        Ok(headers) => headers,
+        Err(error) => return UploadResult::failure(error),
+    };
+    let mut all_headers = headers;
+    all_headers.push(("User-Agent".to_owned(), request.user_agent.clone()));
+    all_headers.push(("Content-Type".to_owned(), "application/json".to_owned()));
+    let body = serde_json::json!({ "entries": entries }).to_string();
+    match send(&HttpRequest {
+        method: HttpMethod::Put,
+        url: request.url(),
+        headers: all_headers,
+        body: Some(body),
+    }) {
+        HttpOutcome::Response {
+            status: 200..=299,
+            body,
+        } => {
+            let parsed = serde_json::from_str::<Value>(&body).ok();
+            UploadResult {
+                success: true,
+                checksum: parsed
+                    .as_ref()
+                    .and_then(|value| value.get("checksum"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                last_modified: parsed
+                    .as_ref()
+                    .and_then(|value| value.get("lastModified"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                error: None,
+            }
+        }
+        HttpOutcome::Response { status, .. } => {
+            UploadResult::failure(format!("Request failed with status code {status}"))
+        }
+        HttpOutcome::Timeout => UploadResult::failure("Settings sync request timeout"),
+        HttpOutcome::Connect => UploadResult::failure("Cannot connect to server"),
+        HttpOutcome::Other(error) => UploadResult::failure(error),
+    }
+}
+
+/// The local files the service reads and writes. The paths are the Rust-native
+/// chain targets; the wire keys stay legacy's opaque strings.
+#[derive(Clone, Debug)]
+pub struct SyncPaths {
+    pub user_settings: PathBuf,
+    pub user_memory: PathBuf,
+    pub local_settings: PathBuf,
+    pub local_memory: PathBuf,
+}
+
+impl SyncPaths {
+    /// Map a resolved settings-path set onto the four files.
+    pub fn from_settings_paths(paths: &crate::config::SettingsPaths) -> Self {
+        Self {
+            user_settings: paths.user_settings_file(),
+            user_memory: paths.memory_path(crate::config::MemoryType::User),
+            local_settings: paths
+                .project_settings_file(crate::config::SettingSource::Local)
+                .expect("the local settings source is always project-relative"),
+            local_memory: paths.memory_path(crate::config::MemoryType::Local),
+        }
+    }
+}
+
+/// `tryReadFileForSync` (`index.ts:398-416`): missing, over 500 KB, empty, or
+/// whitespace-only files contribute no entry. `readFile('utf8')` in Node
+/// replaces invalid bytes; `from_utf8_lossy` matches that instead of failing
+/// the whole sync.
+pub fn try_read_file_for_sync(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if metadata.len() > MAX_FILE_SIZE_BYTES as u64 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let content = String::from_utf8_lossy(&bytes).into_owned();
+    if content.trim().is_empty() {
+        return None;
+    }
+    Some(content)
+}
+
+/// `buildEntriesFromLocalFiles` (`index.ts:418-459`). Project keys exist only
+/// when a git remote hash was found.
+pub fn build_local_entries(
+    paths: &SyncPaths,
+    project_id: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut entries = BTreeMap::new();
+    if let Some(content) = try_read_file_for_sync(&paths.user_settings) {
+        entries.insert(USER_SETTINGS_KEY.to_owned(), content);
+    }
+    if let Some(content) = try_read_file_for_sync(&paths.user_memory) {
+        entries.insert(USER_MEMORY_KEY.to_owned(), content);
+    }
+    if let Some(project_id) = project_id {
+        if let Some(content) = try_read_file_for_sync(&paths.local_settings) {
+            entries.insert(project_settings_key(project_id), content);
+        }
+        if let Some(content) = try_read_file_for_sync(&paths.local_memory) {
+            entries.insert(project_memory_key(project_id), content);
+        }
+    }
+    entries
+}
+
+/// The `pickBy` diff (`index.ts:87-90`): a local entry is uploaded only when
+/// the remote value is not *strictly* equal. Remote-only entries are ignored;
+/// this service never deletes.
+pub fn changed_entries(
+    local: &BTreeMap<String, String>,
+    remote: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    local
+        .iter()
+        .filter(|(key, value)| remote.get(*key) != Some(*value))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// What [`apply_remote_entries`] wrote. The boolean flags mirror the two cache
+/// invalidation legs legacy arms (`settingsWritten` / `memoryWritten`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApplyReport {
+    pub applied_count: usize,
+    pub settings_written: bool,
+    pub memory_written: bool,
+    pub written: Vec<PathBuf>,
+}
+
+/// `writeFileForSync` (`index.ts:461-478`): create parents, write UTF-8, and
+/// report failure instead of propagating it.
+fn write_file_for_sync(path: &Path, content: &str) -> bool {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    std::fs::write(path, content.as_bytes()).is_ok()
+}
+
+fn exceeds_size_limit(content: &str) -> bool {
+    content.len() > MAX_FILE_SIZE_BYTES
+}
+
+/// `applyRemoteEntriesToLocal` (`index.ts:480-581`). Only the four known keys
+/// are honoured; project keys require a matching `project_id`; the 500 KB
+/// ceiling is defence in depth. Empty strings are skipped (`if (content)`
+/// truthiness), whitespace-only strings are not.
+pub fn apply_remote_entries(
+    paths: &SyncPaths,
+    entries: &BTreeMap<String, String>,
+    project_id: Option<&str>,
+) -> ApplyReport {
+    let mut report = ApplyReport::default();
+    let apply = |content: &str, path: &Path, is_memory: bool, report: &mut ApplyReport| {
+        if content.is_empty() || exceeds_size_limit(content) {
+            return;
+        }
+        if write_file_for_sync(path, content) {
+            report.applied_count += 1;
+            report.written.push(path.to_path_buf());
+            if is_memory {
+                report.memory_written = true;
+            } else {
+                report.settings_written = true;
+            }
+        }
+    };
+
+    if let Some(content) = entries.get(USER_SETTINGS_KEY) {
+        apply(content, &paths.user_settings, false, &mut report);
+    }
+    if let Some(content) = entries.get(USER_MEMORY_KEY) {
+        apply(content, &paths.user_memory, true, &mut report);
+    }
+    if let Some(project_id) = project_id {
+        if let Some(content) = entries.get(&project_settings_key(project_id)) {
+            apply(content, &paths.local_settings, false, &mut report);
+        }
+        if let Some(content) = entries.get(&project_memory_key(project_id)) {
+            apply(content, &paths.local_memory, true, &mut report);
+        }
+    }
+    report
+}
+
+/// What one upload run concluded (`index.ts:60-111`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UploadOutcome {
+    SkippedIneligible,
+    FetchFailed {
+        error: String,
+    },
+    NoChanges,
+    Uploaded {
+        entry_count: usize,
+        checksum: Option<String>,
+        last_modified: Option<String>,
+    },
+    UploadFailed {
+        entry_count: usize,
+        error: String,
+    },
+}
+
+/// `uploadUserSettingsInBackground`'s body (`index.ts:60-111`) with every
+/// external dependency injected:
+///
+/// `eligible` folds the direction gate, interactivity and OAuth; `fetch` is the
+/// (possibly retried) GET; `upload` is the PUT.
+pub fn upload_with(
+    eligible: bool,
+    fetch: &dyn Fn() -> FetchResult,
+    paths: &SyncPaths,
+    project_id: Option<&str>,
+    upload: &dyn Fn(&BTreeMap<String, String>) -> UploadResult,
+) -> UploadOutcome {
+    if !eligible {
+        return UploadOutcome::SkippedIneligible;
+    }
+    let remote = match fetch() {
+        FetchResult::Data(data) => data.entries,
+        FetchResult::Empty => BTreeMap::new(),
+        FetchResult::Failed { error, .. } => return UploadOutcome::FetchFailed { error },
+    };
+    let local = build_local_entries(paths, project_id);
+    let changed = changed_entries(&local, &remote);
+    if changed.is_empty() {
+        return UploadOutcome::NoChanges;
+    }
+    let result = upload(&changed);
+    if result.success {
+        UploadOutcome::Uploaded {
+            entry_count: changed.len(),
+            checksum: result.checksum,
+            last_modified: result.last_modified,
+        }
+    } else {
+        UploadOutcome::UploadFailed {
+            entry_count: changed.len(),
+            error: result.error.unwrap_or_else(|| "Unknown error".to_owned()),
+        }
+    }
+}
+
+/// What one download run concluded (`index.ts:157-202`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadOutcome {
+    Skipped,
+    FetchFailed {
+        error: String,
+    },
+    Empty,
+    /// The fetch succeeded with a non-empty entry map and the apply ran. Legacy
+    /// returns `true` from this arm even when no key matched (`index.ts:191-193`).
+    Applied(ApplyReport),
+}
+
+impl DownloadOutcome {
+    /// Legacy's `doDownloadUserSettings` boolean.
+    pub fn applied(&self) -> bool {
+        matches!(self, DownloadOutcome::Applied(_))
+    }
+}
+
+/// `doDownloadUserSettings`'s body (`index.ts:157-202`) with the transport,
+/// retry policy and filesystem injected.
+#[allow(clippy::too_many_arguments)]
+pub fn download_with(
+    eligible: bool,
+    max_retries: usize,
+    fetch_once: &dyn Fn() -> FetchResult,
+    delay_for: &dyn Fn(usize) -> Duration,
+    sleep: &dyn Fn(Duration),
+    paths: &SyncPaths,
+    project_id: Option<&str>,
+) -> DownloadOutcome {
+    if !eligible {
+        return DownloadOutcome::Skipped;
+    }
+    let result = fetch_with_retry(max_retries, fetch_once, delay_for, sleep);
+    match result {
+        FetchResult::Failed { error, .. } => DownloadOutcome::FetchFailed { error },
+        FetchResult::Empty => DownloadOutcome::Empty,
+        FetchResult::Data(data) => {
+            let report = apply_remote_entries(paths, &data.entries, project_id);
+            DownloadOutcome::Applied(report)
+        }
+    }
+}
+
+/// The module-level `downloadPromise` (`index.ts:113-155`), modelled as a
+/// one-shot per generation. [`download`](Self::download) joins the existing
+/// generation; [`redownload`](Self::redownload) installs a fresh one.
+#[derive(Default)]
+pub struct DownloadCache {
+    promise: Mutex<Option<Arc<OnceLock<bool>>>>,
+}
+
+impl DownloadCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn download(&self, run: impl FnOnce() -> bool) -> bool {
+        let promise = {
+            let mut guard = self
+                .promise
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard
+                .get_or_insert_with(|| Arc::new(OnceLock::new()))
+                .clone()
+        };
+        *promise.get_or_init(run)
+    }
+
+    pub fn redownload(&self, run: impl FnOnce() -> bool) -> bool {
+        let promise = Arc::new(OnceLock::new());
+        {
+            let mut guard = self
+                .promise
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = Some(promise.clone());
+        }
+        *promise.get_or_init(run)
+    }
+
+    /// Legacy `_resetDownloadPromiseForTesting` (`index.ts:117-120`).
+    #[allow(dead_code)]
+    pub fn reset(&self) {
+        let mut guard = self
+            .promise
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = None;
+    }
+}
+
+/// The process-wide cached download promise.
+static DOWNLOAD_CACHE: OnceLock<DownloadCache> = OnceLock::new();
+
+fn download_cache() -> &'static DownloadCache {
+    DOWNLOAD_CACHE.get_or_init(DownloadCache::new)
+}
+
+/// Legacy `downloadUserSettings` (`index.ts:129-135`): the first call starts
+/// the fetch, later calls join it.
+pub fn download_user_settings() -> bool {
+    download_cache().download(|| process_download(DEFAULT_MAX_RETRIES))
+}
+
+/// Legacy `redownloadUserSettings` (`index.ts:137-155`): replace the cached
+/// generation and fetch with **no** retries (user-initiated, fail-open).
+pub fn redownload_user_settings() -> bool {
+    download_cache().redownload(|| process_download(0))
+}
+
+/// Legacy `_resetDownloadPromiseForTesting` (`index.ts:117-120`).
+#[allow(dead_code)]
+pub fn reset_download_promise_for_testing() {
+    download_cache().reset();
+}
+
+/// The production upload entry point. Callers spawn it, as legacy's `void
+/// import(...).then(...)` does (`src/main.tsx:969-971`).
+pub fn upload_user_settings_in_background(interactive: bool) {
+    let gates = SettingsSyncGates::from_env();
+    if !gates.upload || !interactive {
+        return;
+    }
+    let Some(context) = process_context(interactive) else {
+        return;
+    };
+    let fetch = || {
+        fetch_with_retry(
+            DEFAULT_MAX_RETRIES,
+            &|| fetch_once(&context.request, &send_http),
+            &default_delay,
+            &std::thread::sleep,
+        )
+    };
+    let upload =
+        |entries: &BTreeMap<String, String>| upload_once(&context.request, entries, &send_http);
+    let _ = upload_with(
+        upload_eligible(gates.upload, &context.eligibility),
+        &fetch,
+        &context.paths,
+        context.project_id.as_deref(),
+        &upload,
+    );
+}
+
+fn process_download(max_retries: usize) -> bool {
+    let gates = SettingsSyncGates::from_env();
+    if !gates.download {
+        return false;
+    }
+    let Some(context) = process_context(false) else {
+        return false;
+    };
+    let outcome = download_with(
+        download_eligible(gates.download, &context.eligibility),
+        max_retries,
+        &|| fetch_once(&context.request, &send_http),
+        &default_delay,
+        &std::thread::sleep,
+        &context.paths,
+        context.project_id.as_deref(),
+    );
+    outcome.applied()
+}
+
+struct ProcessContext {
+    request: SettingsSyncRequest,
+    eligibility: SyncEligibility,
+    paths: SyncPaths,
+    project_id: Option<String>,
+}
+
+/// Resolve credentials, provider facts and paths for one production run. Every
+/// failure is a fail-open `None`, matching the service's catch-all arms.
+fn process_context(interactive: bool) -> Option<ProcessContext> {
+    let config_dir = crate::auth::config_dir().ok()?;
+    let (access_token, scopes) = crate::auth::settings_sync_oauth_tokens(&config_dir)?;
+    let base_api_url = crate::auth::configured_api_base_url().ok()?;
+    let paths = crate::config::SettingsPaths::resolve().ok()?;
+    let project_id = repo_remote_hash(&paths.cwd);
+    Some(ProcessContext {
+        eligibility: SyncEligibility {
+            api_provider_first_party: process_provider_is_first_party(),
+            base_url_first_party: process_base_url_is_first_party(&base_api_url),
+            interactive,
+            oauth_access_token: Some(access_token.clone()),
+            oauth_scopes: scopes,
+        },
+        request: SettingsSyncRequest {
+            base_api_url,
+            access_token: Some(access_token),
+            user_agent: crate::policy_limits::claude_code_user_agent(),
+        },
+        paths: SyncPaths::from_settings_paths(&paths),
+        project_id,
+    })
+}
+
+/// `getAPIProvider() === 'firstParty'`: none of the three third-party provider
+/// flags is on. Native provider *selection* is not re-read here; a selected
+/// non-Anthropic wire with an otherwise first-party base is the one documented
+/// approximation (the direction gate is closed by default).
+fn process_provider_is_first_party() -> bool {
+    ![
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY",
+    ]
+    .iter()
+    .any(|name| std::env::var(name).is_ok_and(|value| crate::config::is_env_truthy(&value)))
+}
+
+/// `isFirstPartyAnthropicBaseUrl()` over the resolved OAuth API base.
+fn process_base_url_is_first_party(base_api_url: &str) -> bool {
+    reqwest::Url::parse(base_api_url)
+        .map(|url| crate::api::is_first_party_base_url(&url))
+        .unwrap_or(false)
+}
+
+fn default_delay(attempt: usize) -> Duration {
+    Duration::from_millis(
+        crate::retry::get_retry_delay(attempt, None, crate::retry::DEFAULT_MAX_DELAY_MS, 0.0).max(0)
+            as u64,
+    )
+}
+
+/// `getRepoRemoteHash` (`src/utils/git.ts:329-338`) over
+/// `git config --get remote.origin.url`, which also works from a linked
+/// worktree (git resolves the common dir). The hash is the first 16 hex chars
+/// of SHA-256 over the normalized URL.
+pub fn repo_remote_hash(cwd: &Path) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .args(["config", "--get", "remote.origin.url"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&output.stdout);
+    let normalized = normalize_git_remote_url(&url)?;
+    Some(crate::policy_limits::hex_sha256(normalized.as_bytes())[..16].to_owned())
+}
+
+/// `normalizeGitRemoteUrl` (`src/utils/git.ts:283-327`). Kept byte-for-byte on
+/// the remote forms that matter here; the local CCR proxy form is included
+/// because it is what a remote session sees.
+pub fn normalize_git_remote_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("git@")
+        && let Some((host, path)) = rest.split_once(':')
+    {
+        let path = path.strip_suffix(".git").unwrap_or(path);
+        return Some(format!("{host}/{path}").to_ascii_lowercase());
+    }
+    for scheme in ["https://", "http://", "ssh://"] {
+        if let Some(rest) = trimmed.strip_prefix(scheme) {
+            let (authority, path) = rest.split_once('/')?;
+            let host = authority.rsplit('@').next().unwrap_or(authority);
+            let path = path.strip_suffix(".git").unwrap_or(path);
+            // Legacy parses with `new URL`, whose `hostname` excludes the
+            // port (`isLocalHost(host)` compares hostnames).
+            let hostname = if let Some(end) = host.find("]:") {
+                &host[..end + 1]
+            } else if host.starts_with('[') {
+                host
+            } else {
+                host.split(':').next().unwrap_or(host)
+            };
+            let local_host = matches!(hostname, "127.0.0.1" | "localhost" | "[::1]");
+            if local_host && let Some(proxy_path) = path.strip_prefix("git/") {
+                let segments: Vec<&str> = proxy_path.split('/').collect();
+                if segments.len() >= 3 && segments[0].contains('.') {
+                    return Some(proxy_path.to_ascii_lowercase());
+                }
+                if segments.len() == 2 {
+                    return Some(format!("github.com/{proxy_path}").to_ascii_lowercase());
+                }
+            }
+            return Some(format!("{host}/{path}").to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn scratch_dir() -> tempfile::TempDir {
+        let root = crate::test_support::root().join("settings-sync-scratch");
+        std::fs::create_dir_all(&root).unwrap();
+        tempfile::Builder::new()
+            .prefix("ss-")
+            .tempdir_in(root)
+            .unwrap()
+    }
+
+    fn paths_in(root: &Path) -> SyncPaths {
+        SyncPaths {
+            user_settings: root.join("home/settings.json"),
+            user_memory: root.join("home/CLAUDE.md"),
+            local_settings: root.join("project/.claude/settings.local.json"),
+            local_memory: root.join("project/CLAUDE.local.md"),
+        }
+    }
+
+    fn envelope(entries: &[(&str, &str)]) -> String {
+        let entries: serde_json::Map<String, Value> = entries
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), Value::from(*value)))
+            .collect();
+        serde_json::json!({
+            "userId": "user-1",
+            "version": 7,
+            "lastModified": "2026-11-12T00:00:00Z",
+            "checksum": "md5",
+            "content": { "entries": entries }
+        })
+        .to_string()
+    }
+
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let size = stream.read(&mut chunk).unwrap();
+            assert!(size > 0, "client closed before sending a request");
+            request.extend_from_slice(&chunk[..size]);
+            if let Some(split) = request.windows(4).position(|s| s == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&request[..split]);
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .and_then(|n| n.parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                if request.len() >= split + 4 + length {
+                    break;
+                }
+            }
+        }
+        String::from_utf8(request).unwrap()
+    }
+
+    /// A tiny one-request-per-entry loopback server. Each response is
+    /// `(status, body)`, served in order; the join value is every request line
+    /// plus body the server saw.
+    fn serve(responses: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, body) in responses {
+                let (mut socket, _) = listener.accept().unwrap();
+                seen.push(read_request(&mut socket));
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    401 => "Unauthorized",
+                    500 => "Internal Server Error",
+                    _ => "Status",
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).unwrap();
+            }
+            seen
+        });
+        (addr, handle)
+    }
+
+    fn request_body(request: &str) -> Value {
+        let body = request.split("\r\n\r\n").nth(1).unwrap_or_default();
+        serde_json::from_str(body).unwrap_or_else(|error| panic!("{error}: {body:?}"))
+    }
+
+    fn request_line(request: &str) -> &str {
+        request.lines().next().unwrap()
+    }
+
+    fn header_value<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        request.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    fn test_request(addr: &str) -> SettingsSyncRequest {
+        SettingsSyncRequest {
+            base_api_url: addr.to_owned(),
+            access_token: Some("test-token".to_owned()),
+            user_agent: "claude-code/test".to_owned(),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Eligibility / auth / endpoint (`index.ts:60-74,157-169,212-245`)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn upload_needs_the_gate_interactivity_and_oauth() {
+        let mut eligibility = SyncEligibility {
+            api_provider_first_party: true,
+            base_url_first_party: true,
+            interactive: true,
+            oauth_access_token: Some("tok".to_owned()),
+            oauth_scopes: vec!["user:inference".to_owned()],
+        };
+        assert!(upload_eligible(true, &eligibility));
+        assert!(
+            !upload_eligible(false, &eligibility),
+            "the build gate is closed by default"
+        );
+        eligibility.interactive = false;
+        assert!(
+            !upload_eligible(true, &eligibility),
+            "upload is interactive-only"
+        );
+        eligibility.interactive = true;
+        eligibility.oauth_scopes = vec!["user:profile".to_owned()];
+        assert!(
+            !upload_eligible(true, &eligibility),
+            "the inference scope is load-bearing (index.ts:219)"
+        );
+        // Download is not interactive-gated.
+        eligibility.interactive = false;
+        eligibility.oauth_scopes = vec!["user:inference".to_owned()];
+        assert!(download_eligible(true, &eligibility));
+    }
+
+    #[test]
+    fn custom_base_and_third_party_provider_are_ineligible() {
+        let base = SyncEligibility {
+            api_provider_first_party: true,
+            base_url_first_party: true,
+            interactive: true,
+            oauth_access_token: Some("tok".to_owned()),
+            oauth_scopes: vec!["user:inference".to_owned()],
+        };
+        assert!(is_using_oauth(&base));
+        let mut third_party = base.clone();
+        third_party.api_provider_first_party = false;
+        assert!(!is_using_oauth(&third_party));
+        let mut custom_base = base;
+        custom_base.base_url_first_party = false;
+        assert!(!is_using_oauth(&custom_base));
+    }
+
+    #[test]
+    fn auth_headers_are_bearer_plus_the_oauth_beta() {
+        let headers = auth_headers(Some("tok")).unwrap();
+        assert_eq!(
+            headers,
+            vec![
+                ("Authorization".to_owned(), "Bearer tok".to_owned()),
+                (
+                    "anthropic-beta".to_owned(),
+                    crate::policy_limits::OAUTH_BETA_HEADER.to_owned()
+                ),
+            ]
+        );
+        assert_eq!(auth_headers(None).unwrap_err(), "No OAuth token available");
+        assert_eq!(
+            auth_headers(Some("  ")).unwrap_err(),
+            "No OAuth token available"
+        );
+    }
+
+    #[test]
+    fn endpoint_appends_the_legacy_path_and_trims_one_trailing_slash() {
+        assert_eq!(
+            endpoint("https://api.anthropic.com"),
+            "https://api.anthropic.com/api/claude_code/user_settings"
+        );
+        assert_eq!(
+            endpoint("https://api.anthropic.com/"),
+            "https://api.anthropic.com/api/claude_code/user_settings"
+        );
+    }
+
+    #[test]
+    fn sync_keys_are_the_legacy_wire_strings() {
+        assert_eq!(USER_SETTINGS_KEY, "~/.doge/settings.json");
+        assert_eq!(USER_MEMORY_KEY, "~/.doge/CLAUDE.md");
+        assert_eq!(
+            project_settings_key("abc123"),
+            "projects/abc123/.doge/settings.local.json"
+        );
+        assert_eq!(
+            project_memory_key("abc123"),
+            "projects/abc123/CLAUDE.local.md"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Diff / local entry building (`index.ts:87-90,398-459`)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn only_strictly_changed_local_entries_are_uploaded() {
+        let local = BTreeMap::from([
+            ("same".to_owned(), "v".to_owned()),
+            ("changed".to_owned(), "new".to_owned()),
+            ("new".to_owned(), "n".to_owned()),
+        ]);
+        let remote = BTreeMap::from([
+            ("same".to_owned(), "v".to_owned()),
+            ("changed".to_owned(), "old".to_owned()),
+            ("remote-only".to_owned(), "r".to_owned()),
+        ]);
+        let changed = changed_entries(&local, &remote);
+        assert_eq!(
+            changed,
+            BTreeMap::from([
+                ("changed".to_owned(), "new".to_owned()),
+                ("new".to_owned(), "n".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn empty_whitespace_and_oversize_files_contribute_no_entries() {
+        let dir = scratch_dir();
+        let paths = paths_in(dir.path());
+        std::fs::create_dir_all(paths.user_settings.parent().unwrap()).unwrap();
+        std::fs::write(&paths.user_settings, " \n\t ").unwrap();
+        assert!(build_local_entries(&paths, None).is_empty());
+
+        std::fs::write(&paths.user_settings, "x".repeat(MAX_FILE_SIZE_BYTES + 1)).unwrap();
+        assert!(build_local_entries(&paths, None).is_empty());
+
+        std::fs::write(&paths.user_settings, "{\"theme\":\"dark\"}").unwrap();
+        let entries = build_local_entries(&paths, Some("proj"));
+        assertEquals_keys(&entries, &[USER_SETTINGS_KEY]);
+    }
+
+    fn assertEquals_keys(entries: &BTreeMap<String, String>, expected: &[&str]) {
+        let keys: Vec<&str> = entries.keys().map(String::as_str).collect();
+        assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn project_entries_exist_only_with_a_project_id() {
+        let dir = scratch_dir();
+        let paths = paths_in(dir.path());
+        std::fs::create_dir_all(paths.local_settings.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(paths.local_memory.parent().unwrap()).unwrap();
+        std::fs::write(&paths.local_settings, "{\"a\":1}").unwrap();
+        std::fs::write(&paths.local_memory, "local memory").unwrap();
+
+        assert!(build_local_entries(&paths, None).is_empty());
+        let with_project = build_local_entries(&paths, Some("pid"));
+        assertEquals_keys(
+            &with_project,
+            &[&project_settings_key("pid"), &project_memory_key("pid")],
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Upload flow (`index.ts:60-111`)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn changed_entries_are_put_over_loopback_http() {
+        let dir = scratch_dir();
+        let paths = paths_in(dir.path());
+        std::fs::create_dir_all(paths.user_settings.parent().unwrap()).unwrap();
+        let local_content = "{\"theme\":\"dark\"}";
+        std::fs::write(&paths.user_settings, local_content).unwrap();
+        let (addr, server) = serve(vec![
+            (
+                200,
+                envelope(&[(USER_SETTINGS_KEY, "{\"theme\":\"light\"}")]),
+            ),
+            (
+                200,
+                "{\"checksum\":\"c2\",\"lastModified\":\"2026-11-12\"}".to_owned(),
+            ),
+        ]);
+        let request = test_request(&addr);
+        let fetch = || fetch_once(&request, &send_http);
+        let upload =
+            |entries: &BTreeMap<String, String>| upload_once(&request, entries, &send_http);
+
+        let outcome = upload_with(true, &fetch, &paths, None, &upload);
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(request_line(&requests[0]).starts_with("GET /api/claude_code/user_settings "));
+        assert_eq!(
+            header_value(&requests[0], "authorization"),
+            Some("Bearer test-token")
+        );
+        assert_eq!(
+            header_value(&requests[0], "anthropic-beta"),
+            Some(crate::policy_limits::OAUTH_BETA_HEADER)
+        );
+        assert_eq!(
+            header_value(&requests[0], "user-agent"),
+            Some("claude-code/test")
+        );
+
+        assert!(request_line(&requests[1]).starts_with("PUT /api/claude_code/user_settings "));
+        assert_eq!(
+            header_value(&requests[1], "content-type"),
+            Some("application/json")
+        );
+        let body = request_body(&requests[1]);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "entries": BTreeMap::from([(
+                    USER_SETTINGS_KEY.to_owned(),
+                    local_content.to_owned()
+                )])
+            })
+        );
+        assert_eq!(
+            outcome,
+            UploadOutcome::Uploaded {
+                entry_count: 1,
+                checksum: Some("c2".to_owned()),
+                last_modified: Some("2026-11-12".to_owned()),
+            }
+        );
+    }
+
+    #[test]
+    fn no_changed_entries_skips_the_put() {
+        let dir = scratch_dir();
+        let paths = paths_in(dir.path());
+        std::fs::create_dir_all(paths.user_settings.parent().unwrap()).unwrap();
+        let content = "{\"theme\":\"dark\"}";
+        std::fs::write(&paths.user_settings, content).unwrap();
+        let fetch = || {
+            FetchResult::Data(UserSyncData {
+                entries: BTreeMap::from([(USER_SETTINGS_KEY.to_owned(), content.to_owned())]),
+                ..UserSyncData::default()
+            })
+        };
+        let uploads = AtomicUsize::new(0);
+        let outcome = upload_with(true, &fetch, &paths, None, &|_| {
+            uploads.fetch_add(1, Ordering::SeqCst);
+            UploadResult {
+                success: true,
+                ..UploadResult::default()
+            }
+        });
+        assert_eq!(outcome, UploadOutcome::NoChanges);
+        assert_eq!(uploads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn ineligible_upload_never_fetches_or_uploads() {
+        let dir = scratch_dir();
+        let paths = paths_in(dir.path());
+        let fetches = AtomicUsize::new(0);
+        let uploads = AtomicUsize::new(0);
+        let outcome = upload_with(
+            false,
+            &|| {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                FetchResult::Empty
+            },
+            &paths,
+            None,
+            &|_| {
+                uploads.fetch_add(1, Ordering::SeqCst);
+                UploadResult::default()
+            },
+        );
+        assert_eq!(outcome, UploadOutcome::SkippedIneligible);
+        assert_eq!(fetches.load(Ordering::SeqCst), 0);
+        assert_eq!(uploads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_404_remote_is_an_empty_map_so_every_local_entry_uploads() {
+        let dir = scratch_dir();
+        let paths = paths_in(dir.path());
+        std::fs::create_dir_all(paths.user_settings.parent().unwrap()).unwrap();
+        std::fs::write(&paths.user_settings, "{\"a\":1}").unwrap();
+        let (addr, server) = serve(vec![(404, String::new()), (200, "{}".to_owned())]);
+        let request = test_request(&addr);
+        let outcome = upload_with(
+            true,
+            &|| fetch_once(&request, &send_http),
+            &paths,
+            None,
+            &|entries| upload_once(&request, entries, &send_http),
+        );
+        let requests = server.join().unwrap();
+        assert!(matches!(
+            outcome,
+            UploadOutcome::Uploaded { entry_count: 1, .. }
+        ));
+        assert_eq!(
+            request_body(&requests[1]),
+            serde_json::json!({
+                "entries": BTreeMap::from([(
+                    USER_SETTINGS_KEY.to_owned(),
+                    "{\"a\":1}".to_owned()
+                )])
+            })
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // Download / apply (`index.ts:157-202,480-581`)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn download_writes_all_four_known_keys_and_reports_counts() {
+        let dir = scratch_dir();
+        let paths = paths_in(dir.path());
+        let pid = "repo123";
+        let data = UserSyncData {
+            entries: BTreeMap::from([
+                (USER_SETTINGS_KEY.to_owned(), "{\"u\":1}".to_owned()),
+                (USER_MEMORY_KEY.to_owned(), "user memory".to_owned()),
+                (project_settings_key(pid), "{\"l\":2}".to_owned()),
+                (project_memory_key(pid), "local memory".to_owned()),
+                ("unknown/key".to_owned(), "ignored".to_owned()),
+            ]),
+            ..UserSyncData::default()
+        };
+        let outcome = download_with(
+            true,
+            0,
+            &|| FetchResult::Data(data.clone()),
+            &|_| Duration::ZERO,
+            &|_| {},
+            &paths,
+            Some(pid),
+        );
+        let DownloadOutcome::Applied(report) = outcome else {
+            panic!("expected an applied download");
+        };
+        assert_eq!(report.applied_count, 4);
+        assert!(report.settings_written);
+        assert!(report.memory_written);
+        assert_eq!(
+            std::fs::read_to_string(&paths.user_settings).unwrap(),
+            "{\"u\":1}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.user_memory).unwrap(),
+            "user memory"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.local_settings).unwrap(),
+            "{\"l\":2}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.local_memory).unwrap(),
+            "local memory"
+        );
+    }
+
+    #[test]
+    fn download_without_a_project_id_ignores_project_keys() {
+        let dir = scratch_dir();
+        let paths = paths_in(dir.path());
+        let data = UserSyncData {
+            entries: BTreeMap::from([
+                (project_settings_key("p"), "{\"x\":1}".to_owned()),
+                (project_memory_key("p"), "memory".to_owned()),
+            ]),
+            ..UserSyncData::default()
+        };
+        let outcome = download_with(
+            true,
+            0,
+            &|| FetchResult::Data(data.clone()),
+            &|_| Duration::ZERO,
+            &|_| {},
+            &paths,
+            None,
+        );
+        assert!(matches!(
+            outcome,
+            DownloadOutcome::Applied(ApplyReport {
+                applied_count: 0,
+                ..
+            })
+        ));
+        assert!(!paths.local_settings.exists());
+        assert!(!paths.local_memory.exists());
+    }
+
+    #[test]
+    fn a_failed_download_keeps_local_settings_untouched() {
+        let dir = scratch_dir();
+        let paths = paths_in(dir.path());
+        std::fs::create_dir_all(paths.user_settings.parent().unwrap()).unwrap();
+        std::fs::write(&paths.user_settings, "{\"local\":true}").unwrap();
+        let outcome = download_with(
+            true,
+            0,
+            &|| FetchResult::Failed {
+                error: "boom".to_owned(),
+                skip_retry: false,
+            },
+            &|_| Duration::ZERO,
+            &|_| {},
+            &paths,
+            None,
+        );
+        assert_eq!(
+            outcome,
+            DownloadOutcome::FetchFailed {
+                error: "boom".to_owned()
+            }
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.user_settings).unwrap(),
+            "{\"local\":true}"
+        );
+    }
+
+    #[test]
+    fn a_404_download_is_empty_and_writes_nothing() {
+        let dir = scratch_dir();
+        let paths = paths_in(dir.path());
+        let outcome = download_with(
+            true,
+            0,
+            &|| FetchResult::Empty,
+            &|_| Duration::ZERO,
+            &|_| {},
+            &paths,
+            None,
+        );
+        assert_eq!(outcome, DownloadOutcome::Empty);
+        assert!(!outcome.applied());
+        assert!(!paths.user_settings.exists());
+    }
+
+    #[test]
+    fn download_over_loopback_applies_the_envelope() {
+        let dir = scratch_dir();
+        let paths = paths_in(dir.path());
+        let (addr, server) = serve(vec![(
+            200,
+            envelope(&[(USER_SETTINGS_KEY, "{\"remote\":true}")]),
+        )]);
+        let request = test_request(&addr);
+        let outcome = download_with(
+            true,
+            0,
+            &|| fetch_once(&request, &send_http),
+            &|_| Duration::ZERO,
+            &|_| {},
+            &paths,
+            None,
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(request_line(&requests[0]).starts_with("GET "));
+        assert!(outcome.applied());
+        assert_eq!(
+            std::fs::read_to_string(&paths.user_settings).unwrap(),
+            "{\"remote\":true}"
+        );
+    }
+
+    #[test]
+    fn apply_skips_empty_and_oversize_entries_but_writes_whitespace() {
+        let dir = scratch_dir();
+        let paths = paths_in(dir.path());
+        let entries = BTreeMap::from([
+            (USER_SETTINGS_KEY.to_owned(), String::new()),
+            (USER_MEMORY_KEY.to_owned(), "  \n".to_owned()),
+        ]);
+        let report = apply_remote_entries(&paths, &entries, None);
+        assert_eq!(report.applied_count, 1);
+        assert!(
+            !paths.user_settings.exists(),
+            "empty strings are falsy in legacy"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths.user_memory).unwrap(),
+            "  \n",
+            "whitespace is truthy in legacy"
+        );
+
+        let oversize = BTreeMap::from([(
+            USER_SETTINGS_KEY.to_owned(),
+            "x".repeat(MAX_FILE_SIZE_BYTES + 1),
+        )]);
+        let report = apply_remote_entries(&paths, &oversize, None);
+        assert_eq!(report.applied_count, 0);
+        assert!(!paths.user_settings.exists());
+    }
+
+    // ------------------------------------------------------------------
+    // Retry policy and promise cache (`index.ts:113-155,315-345`)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn fetch_retries_three_times_then_returns_the_failure() {
+        let attempts = AtomicUsize::new(0);
+        let sleeps = AtomicUsize::new(0);
+        let result = fetch_with_retry(
+            3,
+            &|| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                FetchResult::Failed {
+                    error: "nope".to_owned(),
+                    skip_retry: false,
+                }
+            },
+            &|_| Duration::ZERO,
+            &|_| {
+                sleeps.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert!(matches!(result, FetchResult::Failed { .. }));
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            4,
+            "maxRetries + 1 attempts"
+        );
+        assert_eq!(sleeps.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn auth_failures_and_empty_successes_do_not_retry() {
+        for result in [
+            FetchResult::Failed {
+                error: "Not authorized for settings sync".to_owned(),
+                skip_retry: true,
+            },
+            FetchResult::Empty,
+        ] {
+            let attempts = AtomicUsize::new(0);
+            let expected = result.clone();
+            let got = fetch_with_retry(
+                3,
+                &|| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    result.clone()
+                },
+                &|_| Duration::ZERO,
+                &|_| panic!("a terminal verdict must not sleep"),
+            );
+            assert_eq!(got, expected);
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn the_download_promise_is_cached_and_redownload_replaces_it() {
+        let cache = DownloadCache::new();
+        let runs = AtomicUsize::new(0);
+        let run = || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        assert!(cache.download(run));
+        assert!(
+            cache.download(run),
+            "the second call joins the cached result"
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+        assert!(cache.redownload(run), "redownload forces a fresh run");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(cache.download(run), "the forced result is now the cache");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+        cache.reset();
+        assert!(cache.download(run), "reset clears the cached generation");
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_false_download_result_is_cached_too() {
+        let cache = DownloadCache::new();
+        let runs = AtomicUsize::new(0);
+        let run = || {
+            runs.fetch_add(1, Ordering::SeqCst);
+            false
+        };
+        assert!(!cache.download(run));
+        assert!(!cache.download(run));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Gate resolution and project id (`types.ts:61-67`, `git.ts:283-338`)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn direction_gates_default_closed_and_use_legacy_truthiness() {
+        assert_eq!(
+            SettingsSyncGates::resolve(|_| None),
+            SettingsSyncGates::default()
+        );
+        assert!(!SettingsSyncGates::default().upload);
+        assert!(!SettingsSyncGates::default().download);
+        let gates = SettingsSyncGates::resolve(|name| match name {
+            UPLOAD_GATE_ENV => Some("yes".to_owned()),
+            DOWNLOAD_GATE_ENV => Some("on".to_owned()),
+            _ => None,
+        });
+        assert!(gates.upload);
+        assert!(gates.download);
+        let gates = SettingsSyncGates::resolve(|name| match name {
+            UPLOAD_GATE_ENV => Some("2".to_owned()),
+            DOWNLOAD_GATE_ENV => Some("FALSE".to_owned()),
+            _ => None,
+        });
+        assert!(!gates.upload, "isEnvTruthy accepts only 1/true/yes/on");
+        assert!(!gates.download);
+    }
+
+    #[test]
+    fn remote_url_normalization_matches_the_legacy_forms() {
+        for (raw, normalized) in [
+            ("git@github.com:Owner/Repo.git", "github.com/owner/repo"),
+            ("https://github.com/Owner/Repo.git", "github.com/owner/repo"),
+            ("ssh://git@github.com/Owner/Repo", "github.com/owner/repo"),
+            (
+                "http://local_proxy@127.0.0.1:16583/git/owner/repo",
+                "github.com/owner/repo",
+            ),
+            (
+                "http://local_proxy@127.0.0.1:16583/git/ghe.host/owner/repo",
+                "ghe.host/owner/repo",
+            ),
+        ] {
+            assert_eq!(
+                normalize_git_remote_url(raw).as_deref(),
+                Some(normalized),
+                "raw {raw}"
+            );
+        }
+        assert_eq!(normalize_git_remote_url("  "), None);
+        assert_eq!(normalize_git_remote_url("not a url"), None);
+    }
+
+    #[test]
+    fn parse_rejects_envelopes_zod_would_reject() {
+        assert!(
+            parse_user_sync_data(&serde_json::json!({"userId":"u"})).is_err(),
+            "missing required fields"
+        );
+        assert!(
+            parse_user_sync_data(&serde_json::json!({
+                "userId":"u",
+                "version":1,
+                "lastModified":"now",
+                "checksum":"c",
+                "content":{"entries":{"k": 5}}
+            }))
+            .is_err(),
+            "entry values must be strings"
+        );
+        assert!(
+            parse_user_sync_data(&serde_json::json!({
+                "userId":"u",
+                "version":1,
+                "lastModified":"now",
+                "checksum":"c",
+                "content":{"entries":{}}
+            }))
+            .is_ok(),
+            "an empty entry map is valid"
+        );
+    }
+}
