@@ -116,7 +116,7 @@ echo Quick start:
 echo   cargo run -- --help
 echo   cargo run -- --model claude-sonnet-4-20250514
 echo.
-echo See QUICKSTART.md for more details.
+echo See README.md for setup details.
 echo.
 
 endlocal
