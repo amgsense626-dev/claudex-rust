@@ -11994,6 +11994,15 @@ pub const GCS_MARKETPLACE_SENTINEL: &str = ".gcs-sha";
 pub const GCS_MARKETPLACE_LATEST_TIMEOUT_MS: u64 = 10_000;
 /// `axios.get({sha}.zip, { timeout: 60_000 })` (`:107-110`).
 pub const GCS_MARKETPLACE_ZIP_TIMEOUT_MS: u64 = 60_000;
+/// `tempfile` prefix for the unique extraction tree beside the install
+/// location. A crash before the atomic swap leaves the tree behind, so every
+/// fetch sweeps trees with this prefix that are past
+/// [`GCS_MARKETPLACE_STAGING_MAX_AGE`].
+const GCS_MARKETPLACE_STAGING_PREFIX: &str = ".gcs-marketplace-staging-";
+/// A live extraction is bounded by the 60 s download plus local extraction;
+/// an hour is far longer than any legitimate install, so an older tree is a
+/// crash leftover rather than a concurrent peer's work.
+const GCS_MARKETPLACE_STAGING_MAX_AGE: Duration = Duration::from_secs(60 * 60);
 
 /// One `tengu_plugin_remote_fetch` error bucket (`classifyGcsError`,
 /// `officialMarketplaceGcs.ts:196-216`). The fs variants carry the errno name
@@ -12286,6 +12295,46 @@ impl MarketplaceGcsFetch {
     }
 }
 
+/// Remove extraction staging trees left beside the install location by a
+/// process that crashed between `tempdir` creation and the atomic swap.
+///
+/// Only directories carrying [`GCS_MARKETPLACE_STAGING_PREFIX`] and older than
+/// `older_than` are candidates, so a concurrent fetch (whose tree is fresh) is
+/// never reaped. Returns how many trees were removed; failures are left for the
+/// next call rather than turning a cleanup problem into a fetch failure.
+fn cleanup_stale_gcs_staging_dirs(parent: &Path, older_than: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(GCS_MARKETPLACE_STAGING_PREFIX)
+        {
+            continue;
+        }
+        // `file_type` does not follow symlinks, so a link named like a staging
+        // tree is never recursed into or removed as a directory.
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => {}
+            _ => continue,
+        }
+        let Ok(modified) = entry.metadata().and_then(|metadata| metadata.modified()) else {
+            continue;
+        };
+        if now.duration_since(modified).unwrap_or_default() < older_than {
+            continue;
+        }
+        if remove_tree(&entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// The worker of [`fetch_official_marketplace_from_gcs`], with the containment
 /// guard already applied.
 struct MarketplaceGcsDownload {
@@ -12354,7 +12403,7 @@ fn fetch_official_marketplace_gcs_inner(
     ))?;
     fs::create_dir_all(staging_parent).map_err(gcs_failure_from_io)?;
     let staging = tempfile::Builder::new()
-        .prefix(".gcs-marketplace-staging-")
+        .prefix(GCS_MARKETPLACE_STAGING_PREFIX)
         .tempdir_in(staging_parent)
         .map_err(gcs_failure_from_io)?;
     let staging_path = staging.path().to_path_buf();
@@ -12460,6 +12509,22 @@ pub fn fetch_official_marketplace_from_gcs(
         fetch.duration_ms = started.elapsed().as_millis() as u64;
         return fetch;
     };
+
+    // Sweep crash leftovers before this fetch can create a new staging tree.
+    // The age gate keeps a concurrent process's live extraction untouched.
+    if let Some(parent) = install_location.parent() {
+        let removed = cleanup_stale_gcs_staging_dirs(parent, GCS_MARKETPLACE_STAGING_MAX_AGE);
+        if removed > 0 {
+            log_debug(
+                &format!(
+                    "fetchOfficialMarketplaceFromGcs: removed {removed} stale staging \
+                     director{}",
+                    if removed == 1 { "y" } else { "ies" }
+                ),
+                OfficialMarketplaceLogLevel::Debug,
+            );
+        }
+    }
 
     match fetch_official_marketplace_gcs_inner(&install_location, transport) {
         Ok(download) => {
@@ -15092,6 +15157,69 @@ mod tests {
             ),
             "{error}"
         );
+    }
+
+    /// The reader checks structure and limits before extraction, so a hostile
+    /// archive fails with its own message rather than a truncated write or an
+    /// unbounded inflate. Each mutation here flips exactly the field under test.
+    #[test]
+    fn zip_validation_rejects_encrypted_unsupported_and_truncated_archives() {
+        let archive = zip_bundle(&[("file.txt", b"hello".to_vec(), false)]);
+        let central = archive
+            .windows(4)
+            .position(|window| window == ZIP_CENTRAL_SIGNATURE.to_le_bytes())
+            .expect("fixture has a central directory");
+        let validate = |bytes: &[u8]| -> Result<()> {
+            let entries = parse_zip_entries(bytes)?;
+            validate_bundle_entries(&entries, bytes.len())?;
+            Ok(())
+        };
+
+        let mut encrypted = archive.clone();
+        encrypted[central + 8] |= 0x1;
+        let error = validate(&encrypted).unwrap_err().to_string();
+        assert!(error.contains("encrypted entry"), "{error}");
+
+        let mut method = archive.clone();
+        method[central + 10..central + 12].copy_from_slice(&12u16.to_le_bytes());
+        let error = validate(&method).unwrap_err().to_string();
+        assert!(
+            error.contains("unsupported compression method 12"),
+            "{error}"
+        );
+
+        // Dropping the tail removes the EOCD, so parsing must not guess.
+        let error = validate(&archive[..archive.len() - 5])
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("invalid ZIP"), "{error}");
+
+        let mut oversized = archive.clone();
+        let declared = (archive.len() as u32) + 1024;
+        oversized[central + 20..central + 24].copy_from_slice(&declared.to_le_bytes());
+        let entries = parse_zip_entries(&oversized).expect("the structure still parses");
+        let error = bundle_entry_data(&oversized, &entries[0])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("truncated data"), "{error}");
+
+        let mut too_large = archive.clone();
+        let over_limit = u32::try_from(MCPB_MAX_FILE_SIZE).expect("the limit fits in u32") + 1;
+        too_large[central + 24..central + 28].copy_from_slice(&over_limit.to_le_bytes());
+        let error = validate(&too_large).unwrap_err().to_string();
+        assert!(error.contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn zip_validation_rejects_a_compression_ratio_bomb() {
+        // 1 MiB of zeros deflates to roughly a kilobyte, far past the 50:1
+        // ceiling, while staying under the per-file and total size limits.
+        let archive = zip_bundle(&[("bomb.bin", vec![0u8; 1024 * 1024], true)]);
+        let entries = parse_zip_entries(&archive).unwrap();
+        let error = validate_bundle_entries(&entries, archive.len())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Suspicious compression ratio"), "{error}");
     }
 
     #[test]
@@ -22367,6 +22495,85 @@ mod tests {
                 .starts_with("fetchOfficialMarketplaceFromGcs: refusing path outside cache dir:")
         );
         assert!(outside.join("precious.txt").is_file());
+    }
+
+    #[test]
+    fn stale_gcs_staging_dirs_are_swept_but_fresh_ones_and_files_survive() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path();
+        let old = parent.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}old"));
+        let fresh = parent.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}fresh"));
+        let other = parent.join(OFFICIAL_MARKETPLACE_NAME);
+        for path in [&old, &fresh, &other] {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("file"), "x").unwrap();
+        }
+        // A plain file carrying the prefix is not a staging tree and must be
+        // skipped rather than treated as a crash leftover.
+        let decoy = parent.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}file"));
+        fs::write(&decoy, "x").unwrap();
+
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        filetime::set_file_mtime(&old, filetime::FileTime::from_system_time(stale)).unwrap();
+
+        let removed = cleanup_stale_gcs_staging_dirs(parent, GCS_MARKETPLACE_STAGING_MAX_AGE);
+        assert_eq!(removed, 1, "only the aged staging directory is removed");
+        assert!(!old.exists());
+        assert!(fresh.is_dir(), "a concurrent fetch's fresh tree survives");
+        assert!(other.is_dir(), "non-staging cache entries survive");
+        assert!(
+            decoy.is_file(),
+            "a prefixed file is not a staging directory"
+        );
+    }
+
+    #[test]
+    fn gcs_fetch_sweeps_aged_staging_trees_even_when_the_fetch_fails() {
+        struct OfflineTransport;
+        impl MarketplaceGcsTransport for OfflineTransport {
+            fn get_text(
+                &mut self,
+                _url: &str,
+                _timeout: Duration,
+            ) -> MarketplaceGcsTransportResult<String> {
+                Err(MarketplaceGcsTransportError::new(
+                    MarketplaceGcsFailureKind::Network,
+                    "offline",
+                ))
+            }
+            fn get_bytes(
+                &mut self,
+                _url: &str,
+                _timeout: Duration,
+            ) -> MarketplaceGcsTransportResult<Vec<u8>> {
+                unreachable!("the latest pointer fails before the zip leg")
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let cache_dir = root.path().join("marketplaces");
+        let install = cache_dir.join(OFFICIAL_MARKETPLACE_NAME);
+        fs::create_dir_all(&install).unwrap();
+        fs::write(install.join("keep.txt"), "keep").unwrap();
+        let stale = cache_dir.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}crashed"));
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("partial"), "x").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        filetime::set_file_mtime(&stale, filetime::FileTime::from_system_time(old)).unwrap();
+
+        let fetch = fetch_official_marketplace_from_gcs(
+            &install,
+            &cache_dir,
+            &mut OfflineTransport,
+            &mut |_, _| {},
+        );
+        assert_eq!(fetch.outcome, MarketplaceGcsOutcome::Failed);
+        assert!(!stale.exists(), "the aged staging tree is swept");
+        assert_eq!(
+            fs::read_to_string(install.join("keep.txt")).unwrap(),
+            "keep",
+            "cleanup does not touch the live install"
+        );
     }
 
     /// A local git repository holding a marketplace manifest, cloned through a

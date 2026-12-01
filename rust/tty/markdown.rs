@@ -255,24 +255,42 @@ pub(crate) fn has_markdown_syntax(text: &str) -> bool {
 }
 
 /// The `codespan` colour: theme key `permission` (`markdown.ts:90` →
-/// `color('permission', theme)`). The oracle ran `dark-ansi`
-/// (`ansi:blueBright`, `theme.ts:285`) and emitted SGR 94 around the code
-/// text. This port follows the file's standing convention of mapping theme
-/// keys onto 16-colour ANSI (`tty.rs` maps `error` to `Color::Red` citing
-/// `theme.ts:219` on the same basis), so codespan is `LightBlue`.
+/// `color('permission', theme)`).
+///
+/// The scanner also serves previews and tests that carry no `Theme`; for those
+/// the fallback resolves the same token from the `dark-ansi` palette the SGR-94
+/// oracle measured, rather than hardcoding a ratatui [`Color`]. The themed chat
+/// path passes the session theme through so a light or extended palette paints
+/// its own `permission` value.
 pub(crate) fn codespan_style() -> Style {
-    Style::default().fg(Color::LightBlue)
+    codespan_style_for(None)
+}
+
+fn codespan_style_for(theme: Option<&super::theme::Theme>) -> Style {
+    theme
+        .and_then(|theme| theme.style("permission"))
+        .unwrap_or_else(codespan_fallback)
+}
+
+fn codespan_fallback() -> Style {
+    static FALLBACK: std::sync::OnceLock<Style> = std::sync::OnceLock::new();
+    *FALLBACK.get_or_init(|| {
+        super::theme::Theme::from_name("dark-ansi")
+            .style("permission")
+            .unwrap_or_default()
+    })
 }
 
 /// The blockquote bar's style: `chalk.dim(BLOCKQUOTE_BAR)`
 /// (`markdown.ts:64`), the character U+258E from
-/// `src/constants/figures.ts:34`. Following this file's existing mapping of
-/// `dimColor` to `DarkGray` (`TranscriptKind::style`), the bar is DarkGray.
+/// `src/constants/figures.ts:34`. The bar is the theme's `subtle` token plus
+/// `DIM`, matching the chat decorator in `ui/messages.rs`.
 pub(crate) const QUOTE_BAR: char = '\u{258e}';
 
-pub(crate) fn quote_bar_style() -> Style {
-    Style::default()
-        .fg(Color::DarkGray)
+pub(crate) fn quote_bar_style(theme: &super::theme::Theme) -> Style {
+    theme
+        .style("subtle")
+        .unwrap_or_default()
         .add_modifier(Modifier::DIM)
 }
 
@@ -282,8 +300,21 @@ pub(crate) fn quote_bar_style() -> Style {
 /// this scanner reproduces that priority for the styling shapes (codespan
 /// before link before strong before em).
 pub(crate) fn style_inline(text: &str) -> Vec<Span<'static>> {
+    style_inline_with(text, None)
+}
+
+/// [`style_inline`] with the palette the codespan token resolves against. The
+/// chat path passes the session theme; previews and the width-probe callers
+/// pass `None` and get the preserved ANSI fallback.
+fn style_inline_with(text: &str, theme: Option<&super::theme::Theme>) -> Vec<Span<'static>> {
     let characters: Vec<char> = text.chars().collect();
-    style_inline_at(&characters, 0, characters.len(), Style::default())
+    style_inline_at(
+        &characters,
+        0,
+        characters.len(),
+        Style::default(),
+        codespan_style_for(theme),
+    )
 }
 
 fn style_inline_at(
@@ -291,6 +322,7 @@ fn style_inline_at(
     start: usize,
     end: usize,
     inherited: Style,
+    codespan: Style,
 ) -> Vec<Span<'static>> {
     let mut spans: Vec<Span<'static>> = Vec::new();
     let mut current = String::new();
@@ -314,7 +346,7 @@ fn style_inline_at(
                 push_plain(&mut current, &mut spans, inherited);
                 spans.push(Span::styled(
                     inner.trim().to_owned(),
-                    inherited.patch(codespan_style()),
+                    inherited.patch(codespan),
                 ));
                 index = close + run;
                 continue;
@@ -359,6 +391,7 @@ fn style_inline_at(
                     inherited
                         .patch(Style::default().add_modifier(Modifier::ITALIC))
                         .add_modifier(Modifier::BOLD),
+                    codespan,
                 );
                 spans.extend(inner);
                 index = close + 3;
@@ -389,6 +422,7 @@ fn style_inline_at(
                     open,
                     close,
                     inherited.add_modifier(Modifier::BOLD),
+                    codespan,
                 );
                 spans.extend(inner);
                 index = close + 2;
@@ -420,6 +454,7 @@ fn style_inline_at(
                         open,
                         close,
                         inherited.add_modifier(Modifier::ITALIC),
+                        codespan,
                     );
                     spans.extend(inner);
                     index = close + 1;
@@ -688,7 +723,7 @@ fn parse_rows(
             FirstLine::Plain if !fragment.is_empty() => {
                 rows.push(StyledRow {
                     block: Block::Plain,
-                    spans: style_inline(fragment),
+                    spans: style_inline_with(fragment, theme),
                 });
                 previous_blank = false;
             }
@@ -750,7 +785,7 @@ fn parse_rows(
                 && last.spans.len() == 1
                 && last.spans[0].content == "---"
             {
-                last.spans.extend(style_inline(line.trim()));
+                last.spans.extend(style_inline_with(line.trim(), theme));
                 hr_open = false;
                 index += 1;
                 previous_blank = false;
@@ -780,7 +815,7 @@ fn parse_rows(
             let style = heading_style(depth);
             rows.push(StyledRow {
                 block: Block::Heading(depth),
-                spans: patch_all(style_inline(&body), style),
+                spans: patch_all(style_inline_with(&body, theme), style),
             });
             rows.push(blank_row());
             index += 1;
@@ -854,7 +889,7 @@ fn parse_rows(
                 let italic = Style::default().add_modifier(Modifier::ITALIC);
                 rows.push(StyledRow {
                     block: Block::Quote { bar: true },
-                    spans: patch_all(style_inline(&body), italic),
+                    spans: patch_all(style_inline_with(&body, theme), italic),
                 });
             }
             index += 1;
@@ -906,7 +941,7 @@ fn parse_rows(
                     let cont = lines[index].trim_start();
                     rows.push(StyledRow {
                         block: Block::Quote { bar: true },
-                        spans: patch_all(style_inline(cont), italic),
+                        spans: patch_all(style_inline_with(cont, theme), italic),
                     });
                     index += 1;
                 }
@@ -1003,7 +1038,7 @@ fn parse_rows(
                 };
                 rows.push(StyledRow {
                     block: Block::Item(marker_text),
-                    spans: style_inline(body),
+                    spans: style_inline_with(body, theme),
                 });
             }
             // The blank run that ended the block (if any) still needs its
@@ -1095,7 +1130,7 @@ fn parse_rows(
         // Ink's own wrapping of the joined paragraph.
         rows.push(StyledRow {
             block: Block::Plain,
-            spans: style_inline(line.trim()),
+            spans: style_inline_with(line.trim(), theme),
         });
         index += 1;
         previous_blank = false;
@@ -3172,10 +3207,43 @@ mod tests {
         );
     }
 
+    /// The semantic-token contract: the chat path paints codespans and the quote
+    /// bar from the session theme's `permission`/`subtle` values, not from
+    /// hardcoded ratatui colours.
+    #[test]
+    fn themed_rows_resolve_codespan_and_quote_tokens() {
+        use crate::tty::theme::Theme;
+        for name in ["dark", "light", "solarized-dark"] {
+            let theme = Theme::from_name(name);
+            let rows = message_rows("`code span` inline", 80, &theme);
+            let span = rows[0]
+                .spans
+                .iter()
+                .find(|span| span.content == "code span")
+                .unwrap_or_else(|| panic!("{name}: codespan span missing"));
+            assert_eq!(
+                span.style.fg,
+                theme.color("permission"),
+                "{name}: codespan must resolve the permission token"
+            );
+            assert_eq!(
+                quote_bar_style(&theme).fg,
+                theme.color("subtle"),
+                "{name}: quote bar must resolve the subtle token"
+            );
+        }
+        // ...and the colour really differs between palettes, so this is not an
+        // accidental match against one hardcoded value.
+        assert_ne!(
+            Theme::from_name("dark").color("permission"),
+            Theme::from_name("light").color("permission")
+        );
+    }
+
     #[test]
     fn codespan_is_permission_blue_and_trims_inner_whitespace() {
-        // Oracle `codespan`: SGR 94 on `dark-ansi` (theme.ts:285), mapped here
-        // to LightBlue per this file's 16-colour convention.
+        // Fallback path (no `Theme`): the `dark-ansi` palette's `permission`
+        // token is `ansi:blueBright`, i.e. the SGR 94 the oracle captured.
         let spans = style_inline("`code span` inline");
         assert_eq!(spans[0].style, codespan_style());
         assert_eq!(spans[0].content, "code span");

@@ -3084,6 +3084,84 @@ fn is_managed_oauth_context() -> bool {
         || env::var("CLAUDE_CODE_ENTRYPOINT").ok().as_deref() == Some("claude-desktop")
 }
 
+/// Cross-process lock file held for the OAuth exchange + persist window only.
+/// Beside `oauth.json`, so two processes sharing a config dir serialize the
+/// refresh without a config-home-wide lock.
+const REFRESH_LOCK_FILE: &str = "oauth.refresh.lock";
+/// The exchange already bounds itself to 15 s; waiting a little longer than
+/// that lets a healthy peer finish, while a wedged holder does not hang this
+/// process forever. Falling through unsynchronized is safe because the CAS
+/// re-read still refuses to overwrite a token another process wrote.
+const REFRESH_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+const REFRESH_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// RAII holder for the cross-process refresh lock. The OS releases the lock
+/// when the file handle closes, so a crash cannot leave a stale lock behind.
+struct RefreshFileLock {
+    file: fs::File,
+}
+
+impl Drop for RefreshFileLock {
+    fn drop(&mut self) {
+        // The standard library's file lock is released on close anyway; the
+        // explicit unlock just makes the critical-section end obvious.
+        let _ = self.file.unlock();
+    }
+}
+
+/// Acquire `REFRESH_LOCK_FILE` in `config_dir`, waiting up to `wait`.
+///
+/// Returns `None` when the lock cannot be opened or locked (permissions, an
+/// unsupported filesystem) or when the wait expires. The caller then proceeds
+/// exactly as it did before the lock existed: the compare-and-set re-read is
+/// the correctness backstop, and a failed refresh must not be turned into a
+/// hard error just because advisory locking is unavailable.
+fn acquire_refresh_file_lock(
+    config_dir: &Path,
+    wait: std::time::Duration,
+) -> Option<RefreshFileLock> {
+    let path = config_dir.join(REFRESH_LOCK_FILE);
+    let _ = fs::create_dir_all(config_dir);
+    let file = match fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!(
+                "claudex: could not open the OAuth refresh lock {}: {error}; continuing without it",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(RefreshFileLock { file }),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(REFRESH_LOCK_POLL);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                eprintln!(
+                    "claudex: timed out waiting for the OAuth refresh lock {}; continuing without it",
+                    path.display()
+                );
+                return None;
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                eprintln!(
+                    "claudex: could not lock the OAuth refresh lock {}: {error}; continuing without it",
+                    path.display()
+                );
+                return None;
+            }
+        }
+    }
+}
+
 /// Refresh the stored Rust OAuth credential after the provider rejected it.
 ///
 /// This is the port of legacy `handleOAuth401Error`
@@ -3112,15 +3190,18 @@ fn is_managed_oauth_context() -> bool {
 ///    (`:1549-1560`, `tengu_oauth_token_refresh_race_recovered`).
 ///
 /// Legacy takes a cross-process lockfile over the config dir (`:1488-1520`)
-/// because several CC processes refresh concurrently. This port keeps that
-/// cross-process answer in the race-recovery arms below (and in the CAS check
-/// before the write), and adds an in-process single-flight keyed by the config
-/// dir: concurrent callers in one process queue on a shared mutex, re-read
-/// `oauth.json` after acquiring it, adopt a token another caller just wrote, and
-/// otherwise perform exactly one exchange. A cross-process lock file remains
-/// unimplemented; the remaining window is another process writing between this
-/// call's final read and its rename, which the CAS re-read keeps narrow and the
-/// 401 retry path recovers from. The in-flight dedup legacy does per failed
+/// because several CC processes refresh concurrently. This port takes a
+/// cross-process lock file beside `oauth.json` for the exchange + persist
+/// window only (see [`acquire_refresh_file_lock`]), on top of an in-process
+/// single-flight keyed by the config dir: concurrent callers in one process
+/// queue on a shared mutex, re-read `oauth.json` after acquiring it, adopt a
+/// token another caller just wrote, and otherwise perform exactly one exchange.
+/// The pre-exchange re-read and the token writes are the only work under the
+/// file lock; the fast paths above, the post-exchange profile/role enrichment
+/// and the failure-recovery read stay outside it. A failed lock acquisition
+/// degrades to the previous behaviour rather than failing the refresh, and the
+/// compare-and-set re-read under the file lock still refuses to overwrite a
+/// token another process wrote. The in-flight dedup legacy does per failed
 /// token (`:1342-1375`) lives in `api::ApiClient`, which refreshes at most once
 /// per request run.
 pub fn refresh_stored_oauth(
@@ -3188,8 +3269,23 @@ pub fn refresh_stored_oauth(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
 
-    // Second read under the lock. While this call waited, the winner may have
-    // completed the exchange; adopt that token rather than posting again.
+    // Second read under the in-process flight lock. While this call waited, a
+    // caller in this process may have completed the exchange; adopt that token
+    // rather than posting again.
+    let stored = match read_stored_oauth(config_dir) {
+        Ok(stored) => stored,
+        Err(_) => return Ok(None),
+    };
+    if !stored.access_token.is_empty() && stored.access_token != failed_access_token {
+        return Ok(Some(adopt(&stored)));
+    }
+
+    // Cross-process critical section. Another process may have refreshed the
+    // same store while this call was waiting for the in-process flight, so the
+    // token and the local gates are re-read *inside* the file lock. Only the
+    // re-read, the exchange and the persist run under it; the early returns
+    // above and the failure recovery below do not.
+    let process_lock = acquire_refresh_file_lock(config_dir, REFRESH_LOCK_WAIT);
     let stored = match read_stored_oauth(config_dir) {
         Ok(stored) => stored,
         Err(_) => return Ok(None),
@@ -3212,7 +3308,7 @@ pub fn refresh_stored_oauth(
         return Ok(None);
     }
 
-    match request_token_refresh(refresh_token, &stored.scopes) {
+    let outcome = match request_token_refresh(refresh_token, &stored.scopes) {
         Ok(fresh) => {
             let mut fresh = fresh;
             fresh.account.clone_from(&stored.account);
@@ -3220,7 +3316,6 @@ pub fn refresh_stored_oauth(
                 .subscription_type
                 .clone_from(&stored.subscription_type);
             fresh.rate_limit_tier.clone_from(&stored.rate_limit_tier);
-            let fresh = attach_profile_and_roles(&fresh, None)?;
 
             // Compare-and-set before writing. The exchange above is slow enough
             // for another process to have stored a newer token; that token is
@@ -3239,7 +3334,75 @@ pub fn refresh_stored_oauth(
             // resolves the process-wide config dir, which would write a
             // refreshed token to a different store when the caller supplied an
             // explicit one.
-            persist_account_info(config_dir, &fresh)?;
+            //
+            // Persist the bare token immediately, still inside the lock: a
+            // process waiting for this lock can then adopt it, and a failure in
+            // the later enrichment step cannot lose it. A failed write must not
+            // discard the token either: it is still valid for this process, and
+            // the enriched write below is a second chance.
+            let token_persisted = match persist_account_info(config_dir, &fresh) {
+                Ok(()) => true,
+                Err(error) => {
+                    eprintln!(
+                        "claudex: could not persist the refreshed OAuth credential: {error:#}; \
+                         continuing with the in-memory token"
+                    );
+                    false
+                }
+            };
+            Ok((fresh, token_persisted))
+        }
+        Err(error) => Err(error),
+    };
+    // Release the cross-process lock before enrichment and the recovery read:
+    // the exchange+persist window is the only span another process must
+    // serialize against.
+    drop(process_lock);
+    match outcome {
+        Ok((fresh, token_persisted)) => {
+            // Profile/role enrichment performs network I/O (up to two requests),
+            // so it stays outside the cross-process critical section. It is
+            // best-effort: an error must not throw away the token just minted.
+            let before_enrichment = fresh.clone();
+            let fresh = match attach_profile_and_roles(&fresh, None) {
+                Ok(fresh) => fresh,
+                Err(error) => {
+                    eprintln!(
+                        "claudex: could not enrich the refreshed OAuth credential: {error:#}; \
+                         continuing with the token"
+                    );
+                    fresh
+                }
+            };
+            let enrichment_changed = fresh.subscription_type != before_enrichment.subscription_type
+                || fresh.rate_limit_tier != before_enrichment.rate_limit_tier
+                || fresh.account != before_enrichment.account;
+            // A second write is only needed when enrichment changed the record,
+            // or when the first write failed and this is the retry. The common
+            // case (already-complete stored metadata) therefore keeps the
+            // original single-write cost.
+            if enrichment_changed || !token_persisted {
+                // Persist the enriched record under the same lock, but only if
+                // storage still holds this token (or no newer token has
+                // appeared). This keeps the compare-and-set and the write
+                // atomic for other refreshers without holding the lock across
+                // the network calls above.
+                let _enrich_lock = acquire_refresh_file_lock(config_dir, REFRESH_LOCK_WAIT);
+                let current = read_stored_oauth(config_dir).ok();
+                if let Some(current) = current.as_ref()
+                    && !current.access_token.is_empty()
+                    && current.access_token != failed_access_token
+                    && current.access_token != fresh.access_token
+                {
+                    return Ok(Some(adopt(current)));
+                }
+                if let Err(error) = persist_account_info(config_dir, &fresh) {
+                    eprintln!(
+                        "claudex: could not persist the enriched OAuth credential: {error:#}; \
+                         continuing with the in-memory token"
+                    );
+                }
+            }
             Ok(Some(RefreshedCredential {
                 access_token: fresh.access_token,
                 expires_at: fresh.expires_at,
@@ -6778,6 +6941,21 @@ mod tests {
             refresh_stored_oauth(no_expiry.path(), "the-failed-token").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn the_refresh_lock_file_is_exclusive_and_released_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO)
+            .expect("the first acquisition takes the lock");
+        assert!(
+            acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO).is_none(),
+            "a second handle must not acquire the held lock"
+        );
+        drop(first);
+        let third = acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO)
+            .expect("dropping the holder releases the lock for the next process");
+        drop(third);
     }
 
     /// 16 concurrent refreshers of the same expired credential must produce

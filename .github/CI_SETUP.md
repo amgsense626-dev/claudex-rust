@@ -80,6 +80,19 @@ Add these badges to README.md after setting up the repository:
 - **Platform**: Windows
 - **Command**: `cargo test --test '*' --all-features`
 
+### Nextest unit groups
+- **Platform**: Windows
+- **Install**: `taiki-e/install-action@nextest`
+- **Command**: `cargo nextest run --locked --all-features -E 'binary(claudex)'`
+- **Config**: `.config/nextest.toml` defines slow-timeouts, `retries = 0`, and one-thread groups for shell-background, plan, worktree, voice, and MCP-loopback tests. The job uploads `target/nextest/default/junit.xml` as `nextest-results`.
+- **Local**: `cargo install cargo-nextest --locked`, then `scripts\nextest.bat unit`. The wrapper clears host-injected provider variables and stale ConPTY scratch first.
+
+### TUI golden frames (local, not a CI gate)
+- **Harness**: `tests/fast100_tui_snapshots.py` (real Windows ConPTY, serial)
+- **Check**: `scripts\tui_snapshots.bat check`
+- **Regenerate**: `scripts\tui_snapshots.bat generate target\release\claudex.exe`
+- `check` compares only the visible grid; per-capture headers (binary path, exit code, byte count) are ignored.
+
 ## Running Locally
 
 ### Quick Pre-PR Check
@@ -91,6 +104,8 @@ cargo fmt
 cargo fmt -- --check
 cargo clippy --all-features --all-targets -- -D warnings
 cargo test --all-features
+cargo nextest run --locked --all-features -E 'binary(claudex)'
+scripts\tui_snapshots.bat check
 cargo audit
 ```
 
@@ -137,6 +152,7 @@ cargo build --release
 ## Configuration Files
 
 - **deny.toml** - cargo-deny license and security policies
+- **.config/nextest.toml** - nextest slow-timeouts and serial test groups
 - **.github/workflows/ci.yml** - Main CI pipeline
 - **.github/workflows/security.yml** - Security scanning
 - **.github/workflows/quality.yml** - Quality gates

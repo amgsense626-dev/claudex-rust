@@ -3352,7 +3352,7 @@ pub fn is_retryable_status(status: StatusCode) -> bool {
 /// loop and the reference loop share ONE implementation instead of two
 /// drifting copies. `retry::should_retry_529` is the feature-gate-free default
 /// (legacy's `BASH_CLASSIFIER` is measured FALSE in this tree).
-pub use crate::retry::{FOREGROUND_529_RETRY_SOURCES, should_retry_529};
+pub use crate::retry::should_retry_529;
 
 /// Legacy's default `querySource` for the interactive REPL,
 /// `getQuerySourceForREPL()` (`src/utils/promptCategory.ts:36-42`): the default
@@ -4546,8 +4546,19 @@ impl ApiClient {
 
     /// Legacy `isFastModeSupportedByModel()` (`fastMode.ts:167-176`):
     /// the requested model names Opus 4.6.
+    ///
+    /// Catalog-first: the `fast_mode` bit is true only for Opus 4.6. The
+    /// lookup uses the first-party scope because this helper is provider-free
+    /// by legacy design — every live caller reaches it only after
+    /// `is_fast_mode_available()` has already required `kind == Anthropic`.
+    /// An id the table does not know keeps the legacy substring branch.
     fn is_fast_mode_supported_by_model(model: &str) -> bool {
-        canonical_model_name(model).contains("opus-4-6")
+        crate::model_catalog::capability_or_else(
+            model,
+            ProviderKind::Anthropic,
+            crate::model_catalog::ModelCapability::FastMode,
+            || legacy_is_fast_mode_supported_by_model(model),
+        )
     }
 
     /// Legacy's exchange of the unavailable legs for the live transport:
@@ -7051,20 +7062,46 @@ fn has_context_suffix(model: &str) -> bool {
     value_ok && !trimmed[..open].trim().is_empty()
 }
 
+/// Catalog-first `modelSupportsISP`. A known id answers from the
+/// provider-adjusted descriptor (Phase 3; the first-party and
+/// `opus-4`/`sonnet-4` third-party arms are separate bits); an unknown id keeps
+/// the legacy canonical-name branch byte-for-byte.
+fn model_supports_isp(model: &str, kind: ProviderKind) -> bool {
+    crate::model_catalog::capability_or_else(
+        model,
+        kind,
+        crate::model_catalog::ModelCapability::Isp,
+        || legacy_model_supports_isp(&canonical_model_name(model), kind),
+    )
+}
+
 /// Legacy `modelSupportsISP` (`src/utils/betas.ts:92-112`), minus the
 /// settings-driven `interleaved_thinking` capability override
 /// (`modelSupportOverrides.ts`) this transport does not read. `Anthropic`
 /// carries legacy's `firstParty` arm; legacy's `foundry` arm (always true) is
 /// unreachable because a Foundry base URL is an `Anthropic` client here.
-fn model_supports_isp(canonical: &str, kind: ProviderKind) -> bool {
+///
+/// Retained as the unknown-id fallback and the differential-test oracle.
+fn legacy_model_supports_isp(canonical: &str, kind: ProviderKind) -> bool {
     if kind == ProviderKind::Anthropic {
         return !canonical.contains("claude-3-");
     }
     canonical.contains("claude-opus-4") || canonical.contains("claude-sonnet-4")
 }
 
+/// Catalog-first `modelSupportsContextManagement`.
+fn model_supports_context_management(model: &str, kind: ProviderKind) -> bool {
+    crate::model_catalog::capability_or_else(
+        model,
+        kind,
+        crate::model_catalog::ModelCapability::ContextManagement,
+        || legacy_model_supports_context_management(&canonical_model_name(model), kind),
+    )
+}
+
 /// Legacy `modelSupportsContextManagement` (`src/utils/betas.ts:125-139`).
-fn model_supports_context_management(canonical: &str, kind: ProviderKind) -> bool {
+/// Retained as the unknown-id fallback and the differential-test oracle.
+fn legacy_model_supports_context_management(canonical: &str, kind: ProviderKind) -> bool {
     if kind == ProviderKind::Anthropic {
         return !canonical.contains("claude-3-");
     }
@@ -7073,10 +7110,21 @@ fn model_supports_context_management(canonical: &str, kind: ProviderKind) -> boo
         || canonical.contains("claude-haiku-4")
 }
 
+/// Catalog-first `modelSupportsStructuredOutputs`.
+fn model_supports_structured_outputs(model: &str, kind: ProviderKind) -> bool {
+    crate::model_catalog::capability_or_else(
+        model,
+        kind,
+        crate::model_catalog::ModelCapability::StructuredOutputs,
+        || legacy_model_supports_structured_outputs(&canonical_model_name(model), kind),
+    )
+}
+
 /// Legacy `modelSupportsStructuredOutputs` (`src/utils/betas.ts:142-156`):
 /// first-party only (Bedrock/Vertex return false) and one of the six
 /// structured-outputs-capable model IDs.
-fn model_supports_structured_outputs(canonical: &str, kind: ProviderKind) -> bool {
+/// Retained as the unknown-id fallback and the differential-test oracle.
+fn legacy_model_supports_structured_outputs(canonical: &str, kind: ProviderKind) -> bool {
     if kind != ProviderKind::Anthropic {
         return false;
     }
@@ -7088,11 +7136,29 @@ fn model_supports_structured_outputs(canonical: &str, kind: ProviderKind) -> boo
         || canonical.contains("claude-haiku-4-5")
 }
 
+/// Catalog-first `vertexModelSupportsWebSearch`. The gate only runs on Vertex,
+/// so that is the provider the descriptor is adjusted for.
+fn vertex_model_supports_web_search(model: &str) -> bool {
+    crate::model_catalog::capability_or_else(
+        model,
+        ProviderKind::Vertex,
+        crate::model_catalog::ModelCapability::WebSearch,
+        || legacy_vertex_model_supports_web_search(&canonical_model_name(model)),
+    )
+}
+
 /// Legacy `vertexModelSupportsWebSearch` (`src/utils/betas.ts:114-122`).
-fn vertex_model_supports_web_search(canonical: &str) -> bool {
+/// Retained as the unknown-id fallback and the differential-test oracle.
+fn legacy_vertex_model_supports_web_search(canonical: &str) -> bool {
     canonical.contains("claude-opus-4")
         || canonical.contains("claude-sonnet-4")
         || canonical.contains("claude-haiku-4")
+}
+
+/// Pre-catalog `isFastModeSupportedByModel` (`fastMode.ts:167-176`).
+/// Retained as the unknown-id fallback and the differential-test oracle.
+fn legacy_is_fast_mode_supported_by_model(model: &str) -> bool {
+    canonical_model_name(model).contains("opus-4-6")
 }
 
 /// Legacy `shouldIncludeFirstPartyOnlyBetas` (`src/utils/betas.ts:215-220`):
@@ -7484,12 +7550,12 @@ fn model_betas(
     if !gates.disable_1m_context && has_context_suffix(model) && one_million_context {
         betas.push(CONTEXT_1M_BETA_HEADER.to_owned());
     }
-    if !gates.disable_interleaved_thinking && model_supports_isp(&canonical, kind) {
+    if !gates.disable_interleaved_thinking && model_supports_isp(model, kind) {
         betas.push(INTERLEAVED_THINKING_BETA_HEADER.to_owned());
     }
     let ant_opted_into_tool_clearing = gates.use_api_context_management && gates.user_type_ant;
     if include_first_party_only_betas(kind, gates)
-        && (ant_opted_into_tool_clearing || model_supports_context_management(&canonical, kind))
+        && (ant_opted_into_tool_clearing || model_supports_context_management(model, kind))
     {
         betas.push(CONTEXT_MANAGEMENT_BETA_HEADER.to_owned());
     }
@@ -7500,7 +7566,7 @@ fn model_betas(
     let token_efficient_tools_enabled =
         !strict_tools_enabled && gates.token_efficient_tools_enabled;
     if include_first_party_only_betas(kind, gates)
-        && model_supports_structured_outputs(&canonical, kind)
+        && model_supports_structured_outputs(model, kind)
         && strict_tools_enabled
     {
         betas.push(STRUCTURED_OUTPUTS_BETA_HEADER.to_owned());
@@ -7511,7 +7577,7 @@ fn model_betas(
     {
         betas.push(TOKEN_EFFICIENT_TOOLS_BETA_HEADER.to_owned());
     }
-    if kind == ProviderKind::Vertex && vertex_model_supports_web_search(&canonical) {
+    if kind == ProviderKind::Vertex && vertex_model_supports_web_search(model) {
         betas.push(WEB_SEARCH_BETA_HEADER.to_owned());
     }
     if include_first_party_only_betas(kind, gates) {
@@ -20365,6 +20431,97 @@ mod advisor_tests {
 #[cfg(test)]
 mod model_catalog_beta_differential_tests {
     use super::*;
+
+    #[test]
+    fn catalog_feature_gates_match_the_legacy_predicates_for_every_known_pair() {
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        let providers = [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+        ];
+        for id in catalog.test_ids() {
+            for kind in providers {
+                let canonical = canonical_model_name(id);
+                assert_eq!(
+                    model_supports_isp(id, kind),
+                    legacy_model_supports_isp(&canonical, kind),
+                    "isp {id} {kind:?}"
+                );
+                assert_eq!(
+                    model_supports_context_management(id, kind),
+                    legacy_model_supports_context_management(&canonical, kind),
+                    "context_management {id} {kind:?}"
+                );
+                assert_eq!(
+                    model_supports_structured_outputs(id, kind),
+                    legacy_model_supports_structured_outputs(&canonical, kind),
+                    "structured_outputs {id} {kind:?}"
+                );
+                assert_eq!(
+                    vertex_model_supports_web_search(id),
+                    legacy_vertex_model_supports_web_search(&canonical),
+                    "web_search {id} {kind:?}"
+                );
+                assert_eq!(
+                    ApiClient::is_fast_mode_supported_by_model(id),
+                    legacy_is_fast_mode_supported_by_model(id),
+                    "fast_mode {id} {kind:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fabricated_ids_miss_the_catalog_and_keep_legacy_answers() {
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        let ids = [
+            "my-opus-4-6-clone",
+            "fake-claude-opus-4-6",
+            "claude-opus-4-6-preview",
+            "gpt-4o-clone",
+        ];
+        let providers = [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+        ];
+        for id in ids {
+            assert!(
+                catalog.lookup_known(id, ProviderKind::Anthropic).is_none(),
+                "{id}"
+            );
+            let canonical = canonical_model_name(id);
+            for kind in providers {
+                assert_eq!(
+                    model_supports_isp(id, kind),
+                    legacy_model_supports_isp(&canonical, kind),
+                    "isp {id} {kind:?}"
+                );
+                assert_eq!(
+                    model_supports_context_management(id, kind),
+                    legacy_model_supports_context_management(&canonical, kind),
+                    "context_management {id} {kind:?}"
+                );
+                assert_eq!(
+                    model_supports_structured_outputs(id, kind),
+                    legacy_model_supports_structured_outputs(&canonical, kind),
+                    "structured_outputs {id} {kind:?}"
+                );
+            }
+            assert_eq!(
+                ApiClient::is_fast_mode_supported_by_model(id),
+                legacy_is_fast_mode_supported_by_model(id),
+                "fast_mode {id}"
+            );
+        }
+    }
 
     #[test]
     fn catalog_beta_gates_match_the_legacy_predicates() {

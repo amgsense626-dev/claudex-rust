@@ -3,7 +3,7 @@ use std::{ops::Range, time::Instant};
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
@@ -179,9 +179,9 @@ impl TranscriptRow {
         }
     }
 
-    fn clipped(&self, width: usize) -> Self {
+    fn clipped(&self, width: usize, ellipsis: Style) -> Self {
         Self {
-            line: trim_line(&self.line, width),
+            line: trim_line_with_style(&self.line, width, ellipsis),
             linkable: self.linkable,
             copy: self.copy,
         }
@@ -191,7 +191,9 @@ impl TranscriptRow {
         if self.line.width() <= width {
             self.line.to_string()
         } else {
-            trim_line(&self.line, width).to_string()
+            // Text only: the caller discards the spans, so the ellipsis needs
+            // no palette and this path never touches the process theme.
+            trim_line_with_style(&self.line, width, Style::default()).to_string()
         }
     }
 }
@@ -808,7 +810,14 @@ fn status_rows(
         if line.width() + position_width + 3 <= room {
             line = chrome_row(width, line, &[(position, dim_style(state))]);
         }
-        return (vec![trim_line(&line, room)], 0);
+        return (
+            vec![trim_line_with_style(
+                &line,
+                room,
+                ellipsis_style_for(&state.theme),
+            )],
+            0,
+        );
     }
     let dim = dim_style(state);
     let effort = state.chrome.then(|| state.identity.effort_line());
@@ -851,7 +860,7 @@ fn status_rows(
     (
         lines
             .into_iter()
-            .map(|line| trim_line(&line, room))
+            .map(|line| trim_line_with_style(&line, room, ellipsis_style_for(&state.theme)))
             .collect(),
         phantom,
     )
@@ -895,7 +904,7 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
         .iter()
         .skip(start)
         .take(visible)
-        .map(|row| row.clipped(room))
+        .map(|row| row.clipped(room, ellipsis_style_for(&state.theme)))
         .collect();
 
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -925,7 +934,7 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
     }
     // OSC 8 regions, in the frame coordinates the mouse path uses. The
     // header (when present) owns row 0, so a body row lands one lower.
-    // `trim_line` has already run, so a span that survived it is exactly
+    // `trim_line_with_style` has already run, so a span that survived it is exactly
     // what is on screen.
     let body_row = usize::from(chrome);
     let mut links: Vec<Hyperlink> = Vec::new();
@@ -1541,7 +1550,7 @@ pub(super) fn transcript_rows_tagged(
 /// `wrapText` (`src/ink/wrap-text.ts:54-60`) calls `wrapAnsi` with
 /// `hard: true`, so Ink breaks an unbreakable token — a long path or URL —
 /// at the column boundary. Emitting it whole left the tail to
-/// [`trim_line`], which replaces the rest of the row with `…`; that is a
+/// [`trim_line_with_style`], which replaces the rest of the row with `…`; that is a
 /// truncation, not the wrap legacy draws.
 ///
 /// Whitespace *runs* between words are preserved (`1\tconst` keeps its
@@ -1595,10 +1604,18 @@ fn wrap_words(mut text: &str, room: usize) -> Vec<(String, RowBreak)> {
     lines
 }
 
-/// Cut a line to `room` display columns, adding an ellipsis when it had to
-/// drop anything. Handles wide characters correctly by measuring actual
-/// display width rather than character count.
-fn trim_line(line: &Line<'_>, room: usize) -> Line<'static> {
+/// The truncation ellipsis is secondary text, so it paints the theme's `subtle`
+/// token instead of a hardcoded colour. Callers with no theme (the text-only
+/// width probe) pass [`Style::default`] directly rather than reaching for the
+/// process theme.
+fn ellipsis_style_for(theme: &crate::tty::theme::Theme) -> Style {
+    theme.style("subtle").unwrap_or_default()
+}
+
+/// Cut a line to `room` display columns, adding an ellipsis in `ellipsis` style
+/// when it had to drop anything. Handles wide characters correctly by measuring
+/// actual display width rather than character count.
+fn trim_line_with_style(line: &Line<'_>, room: usize, ellipsis: Style) -> Line<'static> {
     let copy = |spans: &[Span<'_>]| -> Vec<Span<'static>> {
         spans
             .iter()
@@ -1632,10 +1649,7 @@ fn trim_line(line: &Line<'_>, room: usize) -> Line<'static> {
             break;
         }
     }
-    kept.push(Span::styled(
-        "\u{2026}",
-        Style::default().fg(Color::DarkGray),
-    ));
+    kept.push(Span::styled("\u{2026}", ellipsis));
     Line::from(kept).style(line.style)
 }
 
@@ -2649,7 +2663,8 @@ fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize)
                     state
                         .theme
                         .style("suggestion")
-                        .unwrap_or_else(|| Style::default().fg(Color::Green)),
+                        .or_else(|| state.theme.style("success"))
+                        .unwrap_or_default(),
                 ),
                 Span::styled(suggestion.description.clone(), dim_style(state)),
             ]);
@@ -2826,7 +2841,7 @@ pub(super) fn mode_segment(
         text,
         theme
             .style(token)
-            .unwrap_or(Style::default().fg(Color::Reset)),
+            .unwrap_or_else(|| theme.style("text").unwrap_or_default()),
     )))
 }
 
@@ -2959,9 +2974,12 @@ pub fn lines(buffer: &Buffer) -> Vec<String> {
 
 /// Flatten a rendered buffer to styled terminal lines for a terminal that
 /// supports [`colour`](crate::tty::colour)`::`[`level`](crate::tty::colour::level)
-/// deep a palette. At level 0 no cell contributes an SGR sequence, so every block
-/// kind — prose, quote bar, border, tool status, spinner footer — comes out plain
-/// while the text and the row count stay identical.
+/// deep a palette. At level 0 no colour reaches the terminal, so every block
+/// kind — prose, quote bar, border, tool status, spinner footer — loses its
+/// colour while the text and the row count stay identical. Visibility overlays
+/// (underline, reverse) are the exception: [`crate::tty::colour::encode`] keeps them so a
+/// selection, find hit or focused dialog row remains discernible on a
+/// monochrome terminal.
 pub fn lines_at(buffer: &Buffer, level: i8) -> Vec<String> {
     let mut out = Vec::with_capacity(buffer.area.height as usize);
     for y in 0..buffer.area.height {
@@ -3035,9 +3053,9 @@ pub fn ansi(style: Style) -> Option<String> {
 
 /// Encode `style` for a terminal at `level`. Delegates the whole palette
 /// question — downgrade truecolor to 256 then to basic, leave indexed and named
-/// colours alone, emit nothing at all at level 0 — to
-/// [`colour::encode`](crate::tty::colour::encode), which is where it is measured
-/// against the legacy implementation.
+/// colours alone, drop all colour at level 0 while keeping underline/reverse
+/// overlays — to [`colour::encode`](crate::tty::colour::encode), which is where
+/// it is measured against the legacy implementation.
 pub fn ansi_at(level: i8, style: Style) -> Option<String> {
     crate::tty::colour::encode(level, style)
 }
@@ -3989,5 +4007,72 @@ mod dialog_viewport_tests {
         assert!(displayed.contains("❯ Compatible API Base URL"), "{rows:?}");
         assert!(displayed.contains(&endpoint), "{rows:?}");
         assert!(rows.iter().all(|row| Span::raw(row.as_str()).width() <= 16));
+    }
+}
+
+#[cfg(test)]
+mod semantic_style_tests {
+    use super::*;
+    use crate::tty::{HistoryStore, Suggestion, colour, theme::Theme};
+
+    /// Semantic colours come from theme tokens, so the rendered value must equal
+    /// the palette's own `color()`, not a hardcoded ratatui constant.
+    #[test]
+    fn ellipsis_uses_the_theme_subtle_token() {
+        for name in ["dark", "light"] {
+            let theme = Theme::from_name(name);
+            let style = ellipsis_style_for(&theme);
+            assert_eq!(style.fg, theme.color("subtle"), "{name}");
+            let trimmed = trim_line_with_style(&Line::from("abcdefghij"), 4, style);
+            let ellipsis = trimmed.spans.last().expect("ellipsis span");
+            assert_eq!(ellipsis.content.as_ref(), "\u{2026}");
+            assert_eq!(ellipsis.style.fg, theme.color("subtle"), "{name}");
+        }
+        // The two default palettes really differ, so the assertion above cannot
+        // be satisfied by one hardcoded value.
+        assert_ne!(
+            Theme::from_name("dark").color("subtle"),
+            Theme::from_name("light").color("subtle")
+        );
+    }
+
+    /// The completion row's fallback used to be `Color::Green`; it now resolves
+    /// the theme's suggestion token first and falls back to another semantic
+    /// token, never to a literal colour.
+    #[test]
+    fn completion_row_uses_the_theme_suggestion_token() {
+        for name in ["dark", "light"] {
+            let mut state =
+                InteractiveState::with_history(HistoryStore::in_memory("semantic", None), (80, 12));
+            state.theme = Theme::from_name(name);
+            state.suggestions = vec![Suggestion::command("help", "Show help")];
+            state.selected_suggestion = Some(0);
+            let line = status_line(&state, "", 80, 0);
+            assert_eq!(
+                line.spans[0].style.fg,
+                state.theme.color("suggestion"),
+                "{name}"
+            );
+        }
+    }
+
+    /// The line painter keeps the find-hit underline at level 0 even though it
+    /// drops the colour. This is the accessibility half of the colour ladder:
+    /// selection/find/focus stay visible on a monochrome terminal.
+    #[test]
+    fn find_hit_underline_survives_a_monochrome_line() {
+        let area = Rect::new(0, 0, 6, 1);
+        let mut buffer = Buffer::empty(area);
+        if let Some(cell) = buffer.cell_mut(Position::new(0, 0)) {
+            cell.set_symbol("h");
+            cell.set_style(Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
+        }
+        let rows = lines_at(&buffer, colour::LEVEL_NONE);
+        assert_eq!(rows, vec!["\u{1b}[4mh\u{1b}[0m".to_owned()]);
+        assert!(
+            !rows[0].contains("\u{1b}[1m"),
+            "level 0 must not reintroduce bold: {:?}",
+            rows[0]
+        );
     }
 }

@@ -1,5 +1,26 @@
 # Developer scripts
 
+## Windows: nextest with a clean environment
+
+```powershell
+cargo install cargo-nextest --locked
+scripts\nextest.bat            # whole suite
+scripts\nextest.bat unit       # claudex binary unit tests (serial groups apply)
+scripts\nextest.bat clean      # remove target\fast100-tui and %TEMP%\fast100-tui-*
+```
+
+`nextest.bat` clears the same host-injected `CLAUDE_*`/`ANTHROPIC_*`/`CLAUDEX_*`/`OPENAI_*`/`DOGE_*` variables as CI, removes ConPTY capture scratch, and then runs `cargo nextest run --locked --all-features`. Groups, slow-timeouts, and the no-retry policy live in `.config/nextest.toml`; the wrapper never retries a failed test.
+
+## Windows: fast100 TUI golden frames
+
+```powershell
+cargo build --locked --release --bin claudex
+scripts\tui_snapshots.bat check                                  # capture and compare
+scripts\tui_snapshots.bat generate target\release\claudex.exe    # overwrite the goldens
+```
+
+`check` runs `tests\fast100_tui_snapshots.py` with `--check` and compares only the visible screen grid against `tests\golden\fast100`; host-specific header fields are ignored. Captures use a real Windows ConPTY and run serially. Mismatches print a unified diff and leave the fresh frame in `target\fast100-tui\actual\`.
+
 ## Windows: run Cargo tests with a temporary home
 
 From the checkout, with Python 3.8+ and an installed Rust toolchain on `PATH`:

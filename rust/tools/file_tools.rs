@@ -315,8 +315,21 @@ pub(crate) fn file_read_mitigation_included(model: Option<&str>) -> bool {
             .unwrap_or_else(|| "claude-opus-4-6".to_owned()),
         other => other.to_owned(),
     };
-    // `firstPartyNameToCanonical`'s substring rule, with the ARN/provider
-    // prefix already irrelevant for the same reason.
+    // Catalog-first: the `file_read_mitigation` bit is false only for the
+    // Opus 4.6 family. The lookup uses the first-party scope because the
+    // exemption is model-name based, not provider based. An unknown id keeps
+    // `firstPartyNameToCanonical`'s substring rule.
+    crate::model_catalog::capability_or_else(
+        &resolved,
+        crate::api::ProviderKind::Anthropic,
+        crate::model_catalog::ModelCapability::FileReadMitigation,
+        || legacy_file_read_mitigation_included(&resolved),
+    )
+}
+
+/// Pre-catalog exemption rule: `!resolved.contains("claude-opus-4-6")`.
+/// Retained as the unknown-id fallback and the differential-test oracle.
+fn legacy_file_read_mitigation_included(resolved: &str) -> bool {
     !resolved.contains("claude-opus-4-6")
 }
 
@@ -1016,6 +1029,22 @@ pub(crate) fn finish_pdf_pages(
 /// [`read_pdf_document_model`] is the process-wide accessor this port uses in its
 /// place, since the model is resolved in `rust/main.rs` before any tool runs.
 pub(crate) fn is_pdf_supported(model: &str) -> bool {
+    // Catalog-first: the `pdf` bit is false only for `claude-3-haiku` (all
+    // version/provider spellings the table recognises). The lookup uses the
+    // first-party scope because PDF support is a model-family property and the
+    // caller's provider is not available here. An unknown id (including every
+    // OpenAI id) keeps the legacy substring rule, which is true.
+    crate::model_catalog::capability_or_else(
+        model,
+        crate::api::ProviderKind::Anthropic,
+        crate::model_catalog::ModelCapability::Pdf,
+        || legacy_is_pdf_supported(model),
+    )
+}
+
+/// Pre-catalog `isPDFSupported` (`pdfUtils.ts:59`).
+/// Retained as the unknown-id fallback and the differential-test oracle.
+fn legacy_is_pdf_supported(model: &str) -> bool {
     !model.to_lowercase().contains("claude-3-haiku")
 }
 
@@ -2238,6 +2267,40 @@ fn project_root_for(roots: &[PathBuf], path: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn catalog_pdf_and_mitigation_gates_match_the_legacy_predicates() {
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        let check = |id: &str| {
+            assert_eq!(
+                is_pdf_supported(id),
+                legacy_is_pdf_supported(id),
+                "pdf {id}"
+            );
+            let lowered = id.to_ascii_lowercase();
+            let base = lowered.split('[').next().unwrap_or_default();
+            assert_eq!(
+                file_read_mitigation_included(Some(id)),
+                legacy_file_read_mitigation_included(base),
+                "mitigation {id}"
+            );
+        };
+        for (id, _) in catalog.test_known_pairs() {
+            check(id);
+        }
+        for id in [
+            "my-opus-4-6-clone",
+            "opus-4-6",
+            "claude-opus-4-6-preview",
+            "CLAUDE-OPUS-4-6-20260101",
+            "us.anthropic.claude-opus-4-6-v1",
+            "bedrock:anthropic.claude-3-haiku-20240307-v1:0",
+            "",
+            "gpt-4o",
+        ] {
+            check(id);
+        }
+    }
 
     #[test]
     fn successful_text_read_enqueues_only_at_the_read_handler_success_boundary() {

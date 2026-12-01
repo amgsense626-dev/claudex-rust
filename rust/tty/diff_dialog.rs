@@ -488,6 +488,29 @@ impl DiffDialogState {
 
 #[cfg(test)]
 mod tests {
+    /// Level 0 now keeps the reverse/underline overlays (focus, selection,
+    /// find hits) for accessibility, so a row that carries a focus prefix
+    /// starts with an SGR sequence. Text assertions strip it; the reverse
+    /// itself is asserted separately below.
+    fn without_sgr(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\u{1b}' {
+                if chars.next() == Some('[') {
+                    for ch in chars.by_ref() {
+                        if ch == 'm' {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
     use super::*;
 
     fn data() -> DiffData {
@@ -594,15 +617,11 @@ mod tests {
         let lines = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE);
         let row = lines
             .iter()
-            .position(|line| line.starts_with("  ❯ a.txt"))
+            .position(|line| without_sgr(line).starts_with("  ❯ a.txt"))
             .unwrap();
-        assert_eq!(
-            Span::raw(lines[row].clone()).width(),
-            78,
-            "{:?}",
-            lines[row]
-        );
-        assert!(lines[row].ends_with("+1 -1"), "{:?}", lines[row]);
+        let row_text = without_sgr(&lines[row]);
+        assert_eq!(Span::raw(row_text.clone()).width(), 78, "{:?}", lines[row]);
+        assert!(row_text.ends_with("+1 -1"), "{:?}", lines[row]);
         let style = rendered
             .buffer
             .cell(ratatui::layout::Position::new(2, row as u16))
@@ -621,7 +640,7 @@ mod tests {
         let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
         let lines = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE);
         let row = lines.iter().find(|line| line.contains('❯')).unwrap();
-        assert!(row.starts_with("  ❯ …"), "{row:?}");
+        assert!(without_sgr(row).starts_with("  ❯ …"), "{row:?}");
         assert!(!row.contains("start/"), "{row:?}");
     }
 

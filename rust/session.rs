@@ -4170,8 +4170,22 @@ impl SessionReadError {
 /// Schema version of [`SessionIndexEntry`] and of the index file.
 pub const SESSION_INDEX_VERSION: u32 = 1;
 
+/// Serialises in-process index commits. Unique temp names avoid collisions,
+/// but two Windows threads renaming onto the same destination still race with
+/// `ERROR_ACCESS_DENIED`; one writer at a time is the reliable fix.
+static INDEX_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Sidecar index file. Hidden and explicitly skipped by session scans.
 const SESSION_INDEX_FILE_NAME: &str = ".sessions-index.json";
+
+/// Prefix and suffix for the uniquely named temporary index file.
+///
+/// `tempfile` appends its own random suffix, so two processes (or threads)
+/// rebuilding the index at the same time write to different paths and only the
+/// final atomic rename races. A shared fixed temp name would let one writer
+/// truncate another's half-written JSON.
+const SESSION_INDEX_TEMP_PREFIX: &str = ".sessions-index-";
+const SESSION_INDEX_TEMP_SUFFIX: &str = ".tmp";
 
 /// One session's cached, list-relevant projection.
 ///
@@ -4633,6 +4647,22 @@ impl SessionStore {
                 .then_with(|| right.id.cmp(&left.id))
         });
         for candidate in candidates {
+            // `refresh_index` already validated every file, but a concurrent
+            // writer can replace this one between the scan and the selection.
+            // Re-stat and repair just this entry rather than trusting a stamp
+            // that may now name a different body.
+            let candidate_id = candidate.id.clone();
+            let candidate = match self.refresh_candidate(&candidate) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    errors.push(SessionReadError::new(
+                        &candidate_id,
+                        &self.path_for(&candidate_id),
+                        &error,
+                    ));
+                    continue;
+                }
+            };
             match self.read_session(&candidate.id) {
                 Ok((mut session, contents)) => {
                     Self::reconcile_loaded_history(&mut session);
@@ -4925,6 +4955,14 @@ impl SessionStore {
         Ok(files)
     }
 
+    /// Load the index, then validate every session file it claims to describe.
+    ///
+    /// An entry whose size+mtime differs from the file is rebuilt from that
+    /// *one* session's bytes; its content hash decides whether the projection
+    /// can be kept with a new stamp or must be re-derived. A corrupt or
+    /// version-mismatched index starts empty and is rebuilt in the same pass.
+    /// Deleted files are pruned. The repaired map is written back when
+    /// anything changed.
     fn refresh_index(&self) -> Result<(HashMap<String, SessionIndexEntry>, Vec<SessionReadError>)> {
         let (mut index, valid_file) = self.load_index();
         let mut changed = !valid_file;
@@ -4956,39 +4994,21 @@ impl SessionStore {
                     continue;
                 }
             };
-            if let Some(entry) = map.get(&id) {
-                if entry.version == SESSION_INDEX_VERSION
-                    && entry.file_size == size
-                    && entry.file_mtime_ms == mtime
-                {
-                    continue;
+            match map.remove(&id) {
+                Some(entry) if entry.stamp_matches(size, mtime) => {
+                    // Warm hit: no body read at all.
+                    map.insert(id, entry);
                 }
-            }
-            match self.read_session(&id) {
-                Ok((mut session, contents)) => {
-                    Self::reconcile_loaded_history(&mut session);
-                    let hash = content_fingerprint(&contents);
-                    let same_body = map.get(&id).is_some_and(|entry| {
-                        entry.version == SESSION_INDEX_VERSION && entry.content_hash == hash
-                    });
-                    if same_body {
-                        if let Some(mut entry) = map.remove(&id) {
-                            entry.file_size = size;
-                            entry.file_mtime_ms = mtime;
-                            map.insert(id, entry);
-                        }
-                    } else {
-                        let entry =
-                            SessionIndexEntry::from_session(&id, &session, size, mtime, hash);
+                previous => match self.rebuild_index_entry(&id, size, mtime, previous) {
+                    Ok(entry) => {
                         map.insert(id, entry);
+                        changed = true;
                     }
-                    changed = true;
-                }
-                Err(error) => {
-                    map.remove(&id);
-                    changed = true;
-                    errors.push(SessionReadError::new(&id, &path, &error));
-                }
+                    Err(error) => {
+                        changed = true;
+                        errors.push(SessionReadError::new(&id, &path, &error));
+                    }
+                },
             }
         }
         let before = map.len();
@@ -5000,6 +5020,63 @@ impl SessionStore {
             eprintln!("claudex: could not write the session index: {error:#}");
         }
         Ok((map, errors))
+    }
+
+    /// Rebuild one entry from a single full read.
+    ///
+    /// A prior entry with the same content hash only needs its stamp refreshed;
+    /// that path is what keeps an atomic rewrite that preserved the bytes from
+    /// dropping a warm projection. Everything else is re-derived.
+    fn rebuild_index_entry(
+        &self,
+        id: &str,
+        file_size: u64,
+        file_mtime_ms: u64,
+        previous: Option<SessionIndexEntry>,
+    ) -> Result<SessionIndexEntry> {
+        let (mut session, contents) = self.read_session(id)?;
+        Self::reconcile_loaded_history(&mut session);
+        let hash = content_fingerprint(&contents);
+        if let Some(mut entry) = previous {
+            if entry.version == SESSION_INDEX_VERSION && entry.content_hash == hash {
+                entry.file_size = file_size;
+                entry.file_mtime_ms = file_mtime_ms;
+                return Ok(entry);
+            }
+        }
+        Ok(SessionIndexEntry::from_session(
+            id,
+            &session,
+            file_size,
+            file_mtime_ms,
+            hash,
+        ))
+    }
+
+    /// Re-validate one already-selected candidate immediately before use.
+    ///
+    /// `refresh_index` normally makes this a cheap stat, but a concurrent
+    /// process can commit the file between the scan and the selection. On that
+    /// mismatch only this session is read and its index entry repaired; a
+    /// repair failure is returned so the caller can skip it and record the
+    /// error rather than returning a stale projection.
+    fn refresh_candidate(&self, entry: &SessionIndexEntry) -> Result<SessionIndexEntry> {
+        // Resolve through the id validator: a hand-edited index must not get a
+        // stat of a path outside the session root.
+        let path = self.resolve_path(&entry.id)?;
+        let (size, mtime) = file_stamp(&path)
+            .with_context(|| format!("could not stat Rust session {}", path.display()))?;
+        if entry.stamp_matches(size, mtime) {
+            return Ok(entry.clone());
+        }
+        let repaired = self.rebuild_index_entry(&entry.id, size, mtime, Some(entry.clone()))?;
+        if let Err(error) = self.store_index_entry(&repaired) {
+            eprintln!(
+                "claudex: could not repair the session index entry for {}: {error:#}",
+                entry.id
+            );
+        }
+        Ok(repaired)
     }
 
     fn load_index(&self) -> (SessionIndex, bool) {
@@ -5017,6 +5094,9 @@ impl SessionStore {
     }
 
     fn write_index(&self, map: &HashMap<String, SessionIndexEntry>) -> Result<()> {
+        let _serial = INDEX_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut entries: Vec<SessionIndexEntry> = map.values().cloned().collect();
         entries.sort_by(|left, right| left.id.cmp(&right.id));
         let index = SessionIndex {
@@ -5024,30 +5104,53 @@ impl SessionStore {
             entries,
         };
         let bytes = serde_json::to_vec_pretty(&index)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(&self.root).with_context(|| {
-            format!(
-                "could not create a temporary index file in {}",
-                self.root.display()
-            )
-        })?;
+        let mut temporary = tempfile::Builder::new()
+            .prefix(SESSION_INDEX_TEMP_PREFIX)
+            .suffix(SESSION_INDEX_TEMP_SUFFIX)
+            .tempfile_in(&self.root)
+            .with_context(|| {
+                format!(
+                    "could not create a temporary index file in {}",
+                    self.root.display()
+                )
+            })?;
         temporary
             .write_all(&bytes)
             .with_context(|| format!("could not write {}", temporary.path().display()))?;
         temporary.as_file().sync_all().ok();
-        temporary
-            .persist(self.index_path())
-            .map_err(|error| error.error)
-            .with_context(|| {
-                format!(
-                    "could not commit the session index at {}",
-                    self.index_path().display()
-                )
-            })?;
+        let target = self.index_path();
+        let mut attempt = 0u32;
+        loop {
+            match temporary.persist(&target) {
+                Ok(_) => break,
+                Err(error) if attempt < 4 && is_transient_index_commit(&error.error) => {
+                    // Another reader or writer briefly holds the destination
+                    // open (notably on Windows). Retry the rename; the temp
+                    // file has a unique name, so no other writer can collide.
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(5 * u64::from(attempt)));
+                    temporary = error.file;
+                }
+                Err(error) => {
+                    return Err(error.error).with_context(|| {
+                        format!("could not commit the session index at {}", target.display())
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
+    /// Validate the committed session file, then persist this session's index
+    /// projection.
+    ///
+    /// The JSON commit (`persist`) has already succeeded when this runs. This
+    /// check closes the remaining gap: the index must not name a path that is
+    /// missing, no longer a regular file, or shorter than the bytes just
+    /// written. A size mismatch means the commit did not fully land; the index
+    /// is left untouched and the next `list` rebuilds from disk.
     fn update_index_after_save(&self, session: &Session, bytes: &[u8], path: &Path) -> Result<()> {
-        let (size, mtime) = file_stamp(path)?;
+        let (size, mtime) = self.committed_session_stamp(path, bytes)?;
         let entry = SessionIndexEntry::from_session(
             &session.id,
             session,
@@ -5055,6 +5158,28 @@ impl SessionStore {
             mtime,
             content_fingerprint(bytes),
         );
+        self.store_index_entry(&entry)
+    }
+
+    fn committed_session_stamp(&self, path: &Path, bytes: &[u8]) -> Result<(u64, u64)> {
+        self.ensure_regular_session_file(path)?;
+        let metadata =
+            fs::metadata(path).with_context(|| format!("could not stat {}", path.display()))?;
+        if metadata.len() != bytes.len() as u64 {
+            bail!(
+                "session {} was not committed completely: {} bytes on disk, {} bytes written",
+                path.display(),
+                metadata.len(),
+                bytes.len()
+            );
+        }
+        Ok((
+            metadata.len(),
+            session_jsonl::stat_millis(metadata.modified()).unwrap_or(0),
+        ))
+    }
+
+    fn store_index_entry(&self, entry: &SessionIndexEntry) -> Result<()> {
         let (index, valid) = self.load_index();
         let mut map: HashMap<String, SessionIndexEntry> = if valid {
             index
@@ -5065,7 +5190,7 @@ impl SessionStore {
         } else {
             HashMap::new()
         };
-        map.insert(entry.id.clone(), entry);
+        map.insert(entry.id.clone(), entry.clone());
         self.write_index(&map)
     }
 
@@ -6396,6 +6521,15 @@ impl From<SessionIndexEntry> for SessionSummary {
 }
 
 impl SessionIndexEntry {
+    /// Whether this cached projection still describes the session file. A
+    /// mismatching entry (or one from another index schema) is rebuilt from a
+    /// single full read of that file.
+    fn stamp_matches(&self, file_size: u64, file_mtime_ms: u64) -> bool {
+        self.version == SESSION_INDEX_VERSION
+            && self.file_size == file_size
+            && self.file_mtime_ms == file_mtime_ms
+    }
+
     fn from_session(
         id: &str,
         session: &Session,
@@ -6446,6 +6580,23 @@ fn file_stamp(path: &Path) -> std::io::Result<(u64, u64)> {
         metadata.len(),
         session_jsonl::stat_millis(metadata.modified()).unwrap_or(0),
     ))
+}
+
+/// Whether an index rename can reasonably be retried.
+///
+/// On Windows a concurrent reader holding the destination open can make
+/// `MoveFileExW` fail with `PermissionDenied` (sharing violation); a writer
+/// that names a *unique* temp file can simply try the rename again. Unix
+/// rename over an existing file does not fail this way, but the same retry is
+/// harmless for a transient `EINTR`/`EWOULDBLOCK`.
+fn is_transient_index_commit(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::AlreadyExists
+    )
 }
 
 fn normalized_cwd_key(value: &str) -> String {
@@ -6871,6 +7022,235 @@ mod tests {
         assert_eq!(rows[0].name.as_deref(), Some("a much longer new name"));
         let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
         assert_eq!(index["entries"][0]["name"], json!("a much longer new name"));
+    }
+
+    /// A list pass rebuilds only the sessions whose stamp moved. The warm
+    /// sibling is served from the index without a body read, which is the
+    /// "single-session fallback" contract that keeps a large store cheap.
+    #[test]
+    fn list_rebuilds_only_the_mismatched_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        for id in ["changed", "warm"] {
+            let mut session = store.create(Some(id.into()));
+            session.id = id.into();
+            session.messages = vec![Message::user(id)];
+            store.save(&session).unwrap();
+        }
+
+        let mut changed = store.load("changed").unwrap();
+        changed.name = Some("an externally changed title".into());
+        fs::write(
+            store.path_for("changed"),
+            serde_json::to_vec_pretty(&changed).unwrap(),
+        )
+        .unwrap();
+
+        reset_session_full_reads();
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            session_full_reads(),
+            1,
+            "only the mismatched session should be parsed"
+        );
+        let row = rows
+            .iter()
+            .find(|row| row.id == "changed")
+            .expect("the repaired session is listed");
+        assert_eq!(row.name.as_deref(), Some("an externally changed title"));
+    }
+
+    /// `latest_matching` must re-validate the winning candidate against its
+    /// file stamp and repair that single index entry. This simulates a writer
+    /// outside the store changing both the logical timestamp and the body
+    /// after the previous index write.
+    #[test]
+    fn latest_matching_repairs_a_stale_candidate_before_returning_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut older = store.create(Some("older".into()));
+        older.id = "older".into();
+        older.updated_at = 10;
+        older.messages = vec![Message::user("one")];
+        store.save(&older).unwrap();
+
+        let mut newer = store.create(Some("newer".into()));
+        newer.id = "newer".into();
+        newer.updated_at = 20;
+        newer.messages = vec![Message::user("two")];
+        store.save(&newer).unwrap();
+
+        let mut changed = newer.clone();
+        changed.updated_at = 30;
+        changed.name = Some("renamed outside the store".into());
+        let bytes = serde_json::to_vec_pretty(&changed).unwrap();
+        fs::write(store.path_for("newer"), &bytes).unwrap();
+
+        let latest = store.latest().unwrap().unwrap();
+        assert_eq!(latest.id, "newer");
+        assert_eq!(
+            latest.name.as_deref(),
+            Some("renamed outside the store"),
+            "the selected body must be the committed file, not the stale index"
+        );
+
+        let (size, mtime) = file_stamp(&store.path_for("newer")).unwrap();
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        let entry = index["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == json!("newer"))
+            .expect("the repaired entry is present");
+        assert_eq!(entry["name"], json!("renamed outside the store"));
+        assert_eq!(entry["file_size"], json!(size));
+        assert_eq!(entry["file_mtime_ms"], json!(mtime));
+    }
+
+    /// A per-entry schema bump is repaired even when the envelope version is
+    /// still current: the entry is rebuilt from the session file.
+    #[test]
+    fn an_index_entry_with_a_stale_entry_version_is_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("indexed".into()));
+        session.id = "indexed".into();
+        session.messages = vec![Message::user("hello")];
+        store.save(&session).unwrap();
+
+        let mut index: Value =
+            serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        index["entries"][0]["version"] = json!(0);
+        index["entries"][0]["name"] = json!("bogus projection");
+        fs::write(store.index_path(), serde_json::to_vec(&index).unwrap()).unwrap();
+
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name.as_deref(), Some("indexed"));
+
+        let repaired: Value =
+            serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(repaired["version"], json!(SESSION_INDEX_VERSION));
+        assert_eq!(
+            repaired["entries"][0]["version"],
+            json!(SESSION_INDEX_VERSION)
+        );
+        assert_eq!(repaired["entries"][0]["name"], json!("indexed"));
+    }
+
+    /// The index is written only after the session JSON is committed: a
+    /// missing file or a length mismatch leaves the index absent (or
+    /// untouched), and a matching commit produces the entry.
+    #[test]
+    fn the_index_is_written_only_after_the_session_json_commit_is_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("commit".into()));
+        session.id = "commit".into();
+        session.messages = vec![Message::user("hello")];
+        let bytes = serde_json::to_vec_pretty(&session).unwrap();
+        let path = store.path_for("commit");
+
+        let error = store
+            .update_index_after_save(&session, &bytes, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("could not stat Rust session"), "{error}");
+        assert!(!store.index_path().exists(), "no index without a file");
+
+        fs::write(&path, b"{}").unwrap();
+        let error = store
+            .update_index_after_save(&session, &bytes, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("was not committed completely"), "{error}");
+        assert!(
+            !store.index_path().exists(),
+            "an incomplete commit must not produce an index"
+        );
+
+        fs::write(&path, &bytes).unwrap();
+        store
+            .update_index_after_save(&session, &bytes, &path)
+            .unwrap();
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(index["entries"][0]["id"], json!("commit"));
+    }
+
+    /// Concurrent writers each use a unique temporary file and atomically
+    /// rename it over the index. Whatever order the renames land in, the final
+    /// file must be complete JSON with the current schema and no temp sidecar
+    /// may survive.
+    #[test]
+    fn concurrent_index_writers_leave_a_complete_index_with_no_temp_files() {
+        use std::sync::{Arc, Barrier};
+
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 16;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let store = SessionStore::new(&root).unwrap();
+        let mut seed = store.create(Some("seed".into()));
+        seed.id = "seed".into();
+        seed.messages = vec![Message::user("seed")];
+        store.save(&seed).unwrap();
+        let index_path = store.index_path();
+        let session_dir = index_path.parent().unwrap().to_path_buf();
+
+        let barrier = Arc::new(Barrier::new(WRITERS));
+        let mut threads = Vec::new();
+        for writer in 0..WRITERS {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                let store = SessionStore::new(&root).unwrap();
+                let mut session = Session::default();
+                session.id = format!("writer-{writer}");
+                session.name = Some(format!("writer {writer}"));
+                session.messages = vec![Message::user("payload")];
+                let bytes = serde_json::to_vec_pretty(&session).unwrap();
+                let entry = SessionIndexEntry::from_session(
+                    &session.id,
+                    &session,
+                    bytes.len() as u64,
+                    100 + writer as u64,
+                    content_fingerprint(&bytes),
+                );
+                barrier.wait();
+                for _ in 0..ROUNDS {
+                    let map: HashMap<String, SessionIndexEntry> =
+                        std::iter::once((entry.id.clone(), entry.clone())).collect();
+                    store
+                        .write_index(&map)
+                        .expect("a unique temp file makes every write land");
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let index: Value = serde_json::from_slice(&fs::read(&index_path).unwrap())
+            .expect("the index is never left half-written");
+        assert_eq!(index["version"], json!(SESSION_INDEX_VERSION));
+        let entries = index["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0]["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("writer-")),
+            "{entries:?}"
+        );
+
+        for entry in fs::read_dir(&session_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(SESSION_INDEX_TEMP_PREFIX),
+                "temporary index file was not cleaned up: {name}"
+            );
+        }
     }
 
     #[test]

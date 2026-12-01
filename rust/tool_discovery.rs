@@ -78,7 +78,7 @@ fn enabled_with_mode(
             | ProviderKind::Gemini
             | ProviderKind::Vertex
             | ProviderKind::Bedrock
-    ) || client.model().to_ascii_lowercase().contains("haiku")
+    ) || !model_supports_tool_search(&client.model(), client.provider())
     {
         return false;
     }
@@ -132,6 +132,24 @@ fn enabled_with_mode(
             chars as u64 >= context_window(&client.model()).saturating_mul(percent) / 100 * 5 / 2
         }
     }
+}
+
+/// Catalog-first tool-search model gate. Legacy disabled ToolSearch for any
+/// model id containing `haiku`; the catalogue encodes that as `tool_search`.
+/// An unknown id keeps the legacy lowercase-substring branch.
+fn model_supports_tool_search(model: &str, provider: ProviderKind) -> bool {
+    crate::model_catalog::capability_or_else(
+        model,
+        provider,
+        crate::model_catalog::ModelCapability::ToolSearch,
+        || legacy_model_supports_tool_search(model),
+    )
+}
+
+/// Pre-catalog gate: `!model.to_ascii_lowercase().contains("haiku")`.
+/// Retained as the unknown-id fallback and the differential-test oracle.
+fn legacy_model_supports_tool_search(model: &str) -> bool {
+    !model.to_ascii_lowercase().contains("haiku")
 }
 
 fn context_window(model: &str) -> u64 {
@@ -251,6 +269,43 @@ pub fn request_history(history: &[RichMessage], enabled: bool) -> Vec<RichMessag
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn catalog_tool_search_gate_matches_the_legacy_haiku_rule() {
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        for (id, provider) in catalog.test_known_pairs() {
+            assert_eq!(
+                model_supports_tool_search(id, provider),
+                legacy_model_supports_tool_search(id),
+                "{id} {provider:?}"
+            );
+        }
+        for provider in [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+        ] {
+            for id in [
+                "my-opus-4-6-clone",
+                "claude-haiku-4-5-preview",
+                "haiku",
+                "gpt-4o-clone",
+            ] {
+                assert!(
+                    catalog.lookup_known(id, provider).is_none(),
+                    "{id} {provider:?}"
+                );
+                assert_eq!(
+                    model_supports_tool_search(id, provider),
+                    legacy_model_supports_tool_search(id),
+                    "{id} {provider:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn compact_boundary_retains_discovered_schema_names() {
         let mut session = crate::session::Session::default();

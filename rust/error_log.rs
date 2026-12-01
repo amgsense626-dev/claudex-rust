@@ -29,6 +29,14 @@ pub const MAX_IN_MEMORY_ERRORS: usize = 100;
 /// [`dropped_event_count`] reports the evictions.
 pub const MAX_QUEUED_ERROR_EVENTS: usize = 1024;
 
+/// Size ceiling for the default file sink. A long-lived process can otherwise
+/// grow `error.log` without bound; rotation keeps at most this much live data
+/// plus one older generation.
+pub const MAX_ERROR_LOG_BYTES: u64 = 5 * 1024 * 1024;
+
+/// The single older generation kept by [`FileErrorLogSink`].
+const ERROR_LOG_BACKUP_SUFFIX: &str = ".1";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorLogEntry {
     pub error: String,
@@ -195,9 +203,12 @@ pub fn dropped_event_count() -> u64 {
 /// directory's `error.log`).
 struct FileErrorLogSink {
     path: PathBuf,
+    /// Rotate before an append would push the live file past this size.
+    max_bytes: u64,
     /// Serializes appends so concurrent callbacks cannot interleave one JSONL
     /// line with another. This is the sink's own lock, distinct from the module
-    /// state mutex (which callbacks no longer hold).
+    /// state mutex (which callbacks no longer hold). Rotation renames, it does
+    /// not copy, so the lock is never held across a 5 MiB read/write.
     write_lock: Mutex<()>,
 }
 
@@ -205,15 +216,24 @@ impl FileErrorLogSink {
     fn new(path: PathBuf) -> Self {
         Self {
             path,
+            max_bytes: MAX_ERROR_LOG_BYTES,
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_max_bytes(path: PathBuf, max_bytes: u64) -> Self {
+        Self {
+            path,
+            max_bytes,
             write_lock: Mutex::new(()),
         }
     }
 
     fn append(&self, entry: Value) {
-        let _guard = self
-            .write_lock
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Serialize and create the parent before taking the write lock: neither
+        // touches shared state, and doing it here keeps the locked region to the
+        // size check, a possible rename, and the append itself.
         let Ok(mut line) = serde_json::to_string(&entry) else {
             return;
         };
@@ -221,12 +241,45 @@ impl FileErrorLogSink {
         if let Some(parent) = self.path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.rotate_if_needed(line.len() as u64);
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
         {
             let _ = file.write_all(line.as_bytes());
+        }
+    }
+
+    /// Move the live file to `<path>.1` when appending `incoming` bytes would
+    /// exceed [`Self::max_bytes`]. Only one older generation is kept: a
+    /// previous `.1` is replaced. Rename is O(1), so this does not turn the
+    /// write lock into a blocking copy of the log.
+    ///
+    /// If the rename itself fails (for example another process holds the file
+    /// open on Windows), truncating preserves the size bound instead of letting
+    /// the log grow without limit. A crash between the two steps leaves at most
+    /// one generation missing, which is the same loss the size cap implies.
+    fn rotate_if_needed(&self, incoming: u64) {
+        let Ok(metadata) = std::fs::metadata(&self.path) else {
+            return;
+        };
+        if metadata.len() == 0 || metadata.len().saturating_add(incoming) <= self.max_bytes {
+            return;
+        }
+        let mut backup = self.path.clone().into_os_string();
+        backup.push(ERROR_LOG_BACKUP_SUFFIX);
+        let backup = PathBuf::from(backup);
+        let _ = std::fs::remove_file(&backup);
+        if std::fs::rename(&self.path, &backup).is_err() {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&self.path);
         }
     }
 
@@ -693,6 +746,48 @@ mod tests {
             3,
             "queued event, its reentrant echo, and the post-attach event"
         );
+    }
+
+    fn backup_path(path: &std::path::Path) -> PathBuf {
+        let mut backup = path.to_path_buf().into_os_string();
+        backup.push(ERROR_LOG_BACKUP_SUFFIX);
+        PathBuf::from(backup)
+    }
+
+    #[test]
+    fn the_file_sink_rotates_at_the_size_cap_and_keeps_one_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("error.log");
+        let backup = backup_path(&path);
+        // Small cap so the test does not write megabytes: each JSONL line is
+        // roughly 180 bytes, so the second append crosses the bound.
+        let sink = FileErrorLogSink::with_max_bytes(path.clone(), 256);
+        let first = "a".repeat(120);
+        let second = "b".repeat(120);
+        let third = "c".repeat(120);
+
+        sink.log_error(&first);
+        assert!(path.is_file());
+        assert!(!backup.exists(), "a single line fits under the cap");
+
+        sink.log_error(&second);
+        assert!(backup.is_file(), "the over-cap append rotates first");
+        let live = std::fs::read_to_string(&path).unwrap();
+        let older = std::fs::read_to_string(&backup).unwrap();
+        assert!(live.contains(&second), "{live}");
+        assert!(!live.contains(&first), "{live}");
+        assert!(older.contains(&first), "{older}");
+        assert!(
+            std::fs::metadata(&path).unwrap().len() <= 256,
+            "the live generation stays under the cap when one line fits"
+        );
+
+        // A third rotation replaces `.1`; only one older generation survives.
+        sink.log_error(&third);
+        let older = std::fs::read_to_string(&backup).unwrap();
+        assert!(!older.contains(&first), "{older}");
+        assert!(older.contains(&second), "{older}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains(&third));
     }
 
     #[test]

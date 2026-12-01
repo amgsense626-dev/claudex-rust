@@ -105,6 +105,27 @@ cargo fmt --check
 
 **Clean-environment tests.** Tests that resolve model names, effort, fast mode, or credentials read the process environment. A desktop shell that injects `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, or `DOGE_*` values can make unrelated tests fail before product code runs. Remove those variables for a representative run; on Windows PowerShell use `Remove-Item Env:NAME -ErrorAction SilentlyContinue` rather than `env -i`. Use `scripts\test.bat serial` for the process-global, loopback, and timing-sensitive groups. See [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment) for the full cleanup and group list.
 
+**Nextest groups and slow-timeouts.** [cargo-nextest](https://nexte.st/) reads the checked-in `.config/nextest.toml`. It never retries, warns on tests slower than 60 seconds, and pins the background-shell, plan, worktree, voice, and MCP-loopback suites to one thread instead of relying on luck under full parallelism.
+
+```powershell
+cargo install cargo-nextest --locked
+cargo nextest run --locked --all-features                          # all targets
+cargo nextest run --locked --all-features -E 'binary(claudex)'     # binary unit tests
+scripts\nextest.bat unit                                           # clear host env, then the unit groups
+```
+
+`scripts\nextest.bat clean` removes ConPTY capture scratch (`target\fast100-tui` and `%TEMP%\fast100-tui-*`). The wrapper mirrors the CI environment cleanup and prints no credential values.
+
+**TUI golden frames.** The fast100 snapshots in `tests\golden\fast100` are captured through a real Windows ConPTY (one child at a time) and compared by their final screen grid:
+
+```powershell
+cargo build --locked --release --bin claudex
+scripts\tui_snapshots.bat check                                     # capture and compare with the goldens
+scripts\tui_snapshots.bat generate target\release\claudex.exe       # recapture after an intended render change
+```
+
+`check` ignores the per-capture header (binary path, exit code, byte count) and compares everything after the `---` separator, so the goldens are machine-independent. A mismatch prints a unified diff and leaves the fresh capture in `target\fast100-tui\actual\`. The harness is Windows-only, needs an interactive-capable binary, and is not part of the blocking CI gate; run it locally before changing TUI layout. The Python driver is `tests\fast100_tui_snapshots.py` (`--check`, `--screen`, `--cols`).
+
 For the release TUI, run `cargo run --locked --release --bin claudex` from an interactive terminal without `-p`. Set `$env:CLAUDEX_PLAIN_REPL = "1"` to request the line-oriented interface instead.
 
 Cargo reports its configured output root as `target_directory` in `cargo metadata --format-version 1 --no-deps`. A native build normally puts the binary under `release\claudex.exe` inside that root; a configured target triple adds a target-specific directory. The release helper below prints the actual executable reported by Cargo. It does not replace the tracked `bin\claudex.exe`.
@@ -147,7 +168,8 @@ The [CI](.github/workflows/ci.yml), [security](.github/workflows/security.yml), 
 **Workflow**: `.github/workflows/ci.yml`
 
 - The Windows runner builds the release executable and runs unit and integration tests.
-- A serial lane reruns the process-global, loopback-socket, and timing-sensitive groups with `--test-threads=1`; these are listed in [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment).
+- A serial lane reruns the process-global, loopback-socket, and timing-sensitive groups with `--test-threads=1`; these are listed in [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment). The default parallel job skips the three background-shell tests by name so the serial lanes own them.
+- A nextest lane runs the binary unit tests under `.config/nextest.toml`, which supplies slow-timeouts and the serial shell/plan/worktree/voice/MCP-loopback groups. It uploads `junit.xml` and has no retries.
 - Jobs clear host-injected `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, and `DOGE_*` variables before running tests, so a developer shell or runner image cannot change model/effort/credential resolution.
 - The documentation job runs `cargo doc` with `-D warnings` on Windows. The package has no library doctests; `cargo test --all-features` includes eligible doctests automatically if a library is added.
 
@@ -162,6 +184,13 @@ cargo fmt -- --check
 
 # Run clippy with warnings as errors
 cargo clippy --all-features --all-targets -- -D warnings
+
+# Run the grouped suite with slow-timeouts (install once)
+cargo install cargo-nextest --locked
+cargo nextest run --locked --all-features -E 'binary(claudex)'
+
+# Compare the TUI goldens (Windows ConPTY; build the binary first)
+scripts\tui_snapshots.bat check
 
 # Install and run cargo-audit
 cargo install cargo-audit

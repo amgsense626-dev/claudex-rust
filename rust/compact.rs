@@ -1044,7 +1044,7 @@ pub fn apply_cache_edits_to_blocks(
                     }
                     insert_block_after_tool_results(
                         &mut messages[index],
-                        WireBlock::CacheEdits(deduped.clone()),
+                        WireBlock::CacheEdits(deduped),
                     );
                     // Legacy pins the ORIGINAL block, not `deduped`.
                     pinned_at = Some(index);
@@ -1086,17 +1086,17 @@ pub fn apply_cache_edits_to_blocks(
                 for block in messages[index].iter_mut() {
                     if let WireBlock::ToolResult { tool_use_id, block } = block {
                         // `Object.assign({}, block, {cache_reference: id})` —
-                        // a NEW object; legacy does not mutate in place because
-                        // a reused block could leak the marker into a request
-                        // for a model without cache-editing support.
-                        let mut replaced = block.clone();
-                        if let Some(object) = replaced.as_object_mut() {
+                        // legacy allocates a new object because blocks may be
+                        // shared references there. A `WireBlock` owns its
+                        // `Value`, so mutating it in place has the same
+                        // observable result and avoids cloning the whole block
+                        // (its content can be large) for every tool result.
+                        if let Some(object) = block.as_object_mut() {
                             object.insert(
                                 "cache_reference".to_owned(),
                                 Value::String(tool_use_id.clone()),
                             );
                         }
-                        *block = replaced;
                     }
                 }
             }
@@ -2065,52 +2065,45 @@ pub fn warning_state_for_process(
     )
 }
 
-/// Convert a live `RichMessage` slice into `EstimatorBlock` vectors and return
-/// the padded token estimate (`estimateMessageTokens`).
+/// Return the padded token estimate (`estimateMessageTokens`) of a live
+/// `RichMessage` slice.
+///
+/// This walks the blocks directly instead of first converting them into owned
+/// [`EstimatorBlock`] clones: the estimator only ever reads `&str`/`&Value`, and
+/// for a long conversation the conversion copied every text body, thinking
+/// body and tool input on every estimate. The per-block arithmetic is the same
+/// [`estimator_block_tokens`] applies, including the zero contribution of
+/// `ToolReferences` and `InstructionAttachment` blocks.
 pub fn estimate_rich_messages_tokens(messages: &[crate::api::RichMessage]) -> i64 {
-    let converted: Vec<Vec<EstimatorBlock>> = messages
+    use crate::api::ContentBlock;
+
+    let total = messages
         .iter()
         .filter(|msg| matches!(msg.role.as_str(), "user" | "assistant"))
         .map(|msg| {
             msg.content
                 .iter()
-                .filter_map(|block| match block {
-                    crate::api::ContentBlock::Text(text) => {
-                        Some(EstimatorBlock::Text(text.clone()))
+                .map(|block| match block {
+                    ContentBlock::Text(text) => rough_token_count(text),
+                    ContentBlock::Reasoning(thinking) | ContentBlock::Thinking { thinking, .. } => {
+                        rough_token_count(thinking)
                     }
-                    crate::api::ContentBlock::Reasoning(thinking)
-                    | crate::api::ContentBlock::Thinking { thinking, .. } => {
-                        Some(EstimatorBlock::Thinking(thinking.clone()))
+                    ContentBlock::RedactedThinking { data } => rough_token_count(data),
+                    ContentBlock::Image(_) | ContentBlock::Document { .. } => IMAGE_MAX_TOKEN_SIZE,
+                    ContentBlock::ToolUse(call) => {
+                        let serialized = compact_json_stringify(&call.input);
+                        rough_token_count(&format!("{}{serialized}", call.name))
                     }
-                    crate::api::ContentBlock::RedactedThinking { data } => {
-                        Some(EstimatorBlock::RedactedThinking(data.clone()))
-                    }
-                    crate::api::ContentBlock::Image(_) => Some(EstimatorBlock::Media),
-                    crate::api::ContentBlock::Document { .. } => Some(EstimatorBlock::Media),
-                    crate::api::ContentBlock::ToolUse(call) => Some(EstimatorBlock::ToolUse {
-                        name: call.name.clone(),
-                        input: call.input.clone(),
-                    }),
-                    crate::api::ContentBlock::ToolResult(result) => {
-                        let content = if result.content.is_empty() {
-                            None
-                        } else {
-                            Some(ToolResultContent::Text(result.content.clone()))
-                        };
-                        Some(EstimatorBlock::ToolResult(content))
-                    }
-                    crate::api::ContentBlock::ToolReferences { names, .. } => {
-                        let inner = names.iter().map(|_| ToolResultInner::Ignored).collect();
-                        Some(EstimatorBlock::ToolResult(Some(ToolResultContent::Blocks(
-                            inner,
-                        ))))
-                    }
-                    crate::api::ContentBlock::InstructionAttachment { .. } => None,
+                    // `Some(Text)` and the empty-content `None` arm both round
+                    // the string length; the empty string is 0 either way.
+                    ContentBlock::ToolResult(result) => rough_token_count(&result.content),
+                    ContentBlock::ToolReferences { .. }
+                    | ContentBlock::InstructionAttachment { .. } => 0,
                 })
-                .collect()
+                .sum::<i64>()
         })
-        .collect();
-    estimate_message_tokens(&converted)
+        .sum::<i64>();
+    pad_token_estimate(total)
 }
 
 /// Apply time-based microcompaction in-place to a `RichMessage` conversation
@@ -2158,12 +2151,10 @@ pub fn maybe_time_based_microcompact(
                 if clear_set.contains(result.id.as_str())
                     && !is_already_cleared(Some(result.content.as_str()))
                 {
-                    let content = if result.content.is_empty() {
-                        None
-                    } else {
-                        Some(ToolResultContent::Text(result.content.clone()))
-                    };
-                    tokens_saved += calculate_tool_result_tokens(&content);
+                    // The old estimate cloned the whole result body into an
+                    // `EstimatorBlock` just to measure it before overwriting it.
+                    // A text result's estimate is exactly `rough_token_count`.
+                    tokens_saved += rough_token_count(&result.content);
                     result.content = TIME_BASED_MC_CLEARED_MESSAGE.to_owned();
                     cleared_count += 1;
                 }
@@ -3193,6 +3184,15 @@ pub fn prompt_too_long_action(
 // provider rejected. Rust keeps a tool_result's structured array in
 // `ToolResult::content_blocks`, so both levels are expressible here.
 
+/// Whether a `tool_result` content-array item is one of the media blocks
+/// `stripImagesFromMessages` rewrites.
+fn is_media_block(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("image" | "document")
+    )
+}
+
 /// Replace one nested media block with the placeholder legacy inserts.
 /// Returns whether anything changed.
 fn strip_media_from_tool_blocks(blocks: &mut [Value]) -> bool {
@@ -3224,6 +3224,21 @@ pub fn strip_images_from_messages(
         .iter()
         .map(|message| {
             if message.role != "user" {
+                return message.clone();
+            }
+            // Scan first: the old code cloned every block into a fresh content
+            // vector and then threw that vector away when nothing needed
+            // stripping, cloning the message a second time. A media-free user
+            // turn can return its clone directly.
+            let has_any_media = message.content.iter().any(|block| match block {
+                ContentBlock::Image(_) | ContentBlock::Document { .. } => true,
+                ContentBlock::ToolResult(result) => result
+                    .content_blocks
+                    .as_ref()
+                    .is_some_and(|blocks| blocks.iter().any(is_media_block)),
+                _ => false,
+            });
+            if !has_any_media {
                 return message.clone();
             }
             let mut has_media = false;
@@ -5872,6 +5887,118 @@ mod tests {
             },
         );
         assert_eq!(second, None);
+    }
+
+    /// Parity guard for the clone-free estimator: the direct walk must agree
+    /// with the old `EstimatorBlock` conversion on every block kind, including
+    /// the zero-contribution `ToolReferences`/`InstructionAttachment` arms, and
+    /// stay correct over a long conversation.
+    #[test]
+    fn rich_message_estimate_matches_the_estimator_block_reference() {
+        use crate::api::{ContentBlock, RichMessage};
+        use crate::tools::{ToolCall, ToolResult};
+
+        let mut content = vec![
+            ContentBlock::Reasoning("r".repeat(17)),
+            ContentBlock::Thinking {
+                thinking: "t".repeat(23),
+                signature: "sig".into(),
+            },
+            ContentBlock::RedactedThinking {
+                data: "d".repeat(29),
+            },
+            ContentBlock::Image("data:image/png;base64,AA".into()),
+            ContentBlock::Document {
+                media_type: "application/pdf".into(),
+                data: "AA".into(),
+            },
+            ContentBlock::ToolUse(ToolCall {
+                id: "call".into(),
+                name: "Read".into(),
+                input: serde_json::json!({"file_path": "a.txt"}),
+            }),
+            ContentBlock::ToolResult(ToolResult::success("call", "result".repeat(10))),
+            ContentBlock::ToolReferences {
+                id: "refs".into(),
+                names: vec!["a".into(), "b".into()],
+            },
+            ContentBlock::InstructionAttachment {
+                path: "p".into(),
+                content: "ignored".into(),
+            },
+        ];
+        // A long tail exercises the same path at session scale.
+        for index in 0..2_000 {
+            content.push(ContentBlock::ToolResult(ToolResult::success(
+                format!("call-{index}"),
+                "x".repeat(64),
+            )));
+        }
+        let messages = vec![
+            RichMessage {
+                role: "user".into(),
+                content: vec![ContentBlock::Text("a".repeat(41))],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "assistant".into(),
+                content,
+                is_meta: None,
+            },
+            RichMessage {
+                role: "system".into(),
+                content: vec![ContentBlock::Text("ignored role".into())],
+                is_meta: None,
+            },
+        ];
+
+        let reference: Vec<Vec<EstimatorBlock>> = messages
+            .iter()
+            .filter(|msg| matches!(msg.role.as_str(), "user" | "assistant"))
+            .map(|msg| {
+                msg.content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text(text) => Some(EstimatorBlock::Text(text.clone())),
+                        ContentBlock::Reasoning(thinking)
+                        | ContentBlock::Thinking { thinking, .. } => {
+                            Some(EstimatorBlock::Thinking(thinking.clone()))
+                        }
+                        ContentBlock::RedactedThinking { data } => {
+                            Some(EstimatorBlock::RedactedThinking(data.clone()))
+                        }
+                        ContentBlock::Image(_) | ContentBlock::Document { .. } => {
+                            Some(EstimatorBlock::Media)
+                        }
+                        ContentBlock::ToolUse(call) => Some(EstimatorBlock::ToolUse {
+                            name: call.name.clone(),
+                            input: call.input.clone(),
+                        }),
+                        ContentBlock::ToolResult(result) => {
+                            let content = if result.content.is_empty() {
+                                None
+                            } else {
+                                Some(ToolResultContent::Text(result.content.clone()))
+                            };
+                            Some(EstimatorBlock::ToolResult(content))
+                        }
+                        ContentBlock::ToolReferences { names, .. } => {
+                            let inner = names.iter().map(|_| ToolResultInner::Ignored).collect();
+                            Some(EstimatorBlock::ToolResult(Some(ToolResultContent::Blocks(
+                                inner,
+                            ))))
+                        }
+                        ContentBlock::InstructionAttachment { .. } => None,
+                    })
+                    .collect()
+            })
+            .collect();
+
+        assert_eq!(
+            estimate_rich_messages_tokens(&messages),
+            estimate_message_tokens(&reference),
+            "the direct estimator must match the EstimatorBlock arithmetic"
+        );
     }
 
     // -----------------------------------------------------------------------

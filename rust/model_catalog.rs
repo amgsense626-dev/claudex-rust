@@ -1,6 +1,7 @@
 //! Model metadata catalog.
 //!
-//! Phase 2 makes the catalog authoritative for the call sites wired so far:
+//! Phases 2 and 3 make the catalog authoritative for the call sites wired so
+//! far:
 //!
 //! * `compact.rs` resolves context window, max-output limits and the thinking
 //!   budget ceiling through [`ModelCatalog::lookup`], so a model the table does
@@ -22,23 +23,29 @@
 //! [`ModelCatalog::default_descriptor`] (via [`ModelCatalog::lookup`]) instead
 //! of re-testing model-family substrings in the caller.
 //!
+//! # Phase 3 call sites
+//!
+//! Phase 3 routes every feature gate below through
+//! [`capability_or_else`], which is the single catalog-first / legacy-fallback
+//! seam. A known id answers from the provider-adjusted descriptor; an unknown
+//! id runs the retained legacy branch unchanged.
+//!
+//! * `api.rs`: `model_supports_isp`, `model_supports_context_management`,
+//!   `model_supports_structured_outputs`, `vertex_model_supports_web_search`,
+//!   `is_fast_mode_supported_by_model`.
+//! * `tools/file_tools.rs`: `file_read_mitigation_included`,
+//!   `is_pdf_supported`.
+//! * `tool_discovery.rs`: `model_supports_tool_search`.
+//! * `commands.rs`: `advisor_model_capable` (the configured-tier check stays
+//!   ahead of the catalog as the user override).
+//!
 //! # Remaining call sites (NOT migrated in this phase)
 //!
 //! These still branch on model-family substrings and are intentionally left
 //! untouched here; each should move to a capability bit when its owner module
 //! is next opened:
 //!
-//! * `tools/file_tools.rs::file_read_mitigation_included`
-//!   (`contains("claude-opus-4-6")` exemption).
-//! * `tools/file_tools.rs::is_pdf_supported` (`contains("claude-3-haiku")`).
-//! * `tool_discovery.rs` tool-search eligibility (`contains("haiku")`; the
-//!   catalog already carries a placeholder `tool_search` bit).
-//! * `api.rs` beta/feature predicates: `model_supports_isp`,
-//!   `model_supports_context_management`, `model_supports_structured_outputs`,
-//!   `vertex_model_supports_web_search`, and the Opus-4.6 check in
-//!   `is_fast_mode_supported_by_model`.
 //! * `api.rs` fast-mode pricing (`contains("sonnet")`, test-only).
-//! * `commands.rs::advisor_model_capable` (`opus-4-6` / `sonnet-4-6`).
 //! * `model_runtime.rs` fast-mode notice (`contains("opus-4-6")`) and
 //!   `fallback_suggestion`'s family order.
 //! * `prompt_environment.rs::get_knowledge_cutoff` family table.
@@ -61,6 +68,11 @@ pub(crate) struct ModelCapabilities {
     pub(crate) thinking: bool,
     /// `providers::thinking_parameters` — the `{type:'adaptive'}` branch.
     pub(crate) adaptive_thinking: bool,
+    /// `api::model_supports_isp` first-party arm (`!contains("claude-3-")`).
+    pub(crate) isp: bool,
+    /// The Bedrock/Vertex arm of `model_supports_isp`
+    /// (`opus-4`/`sonnet-4`, which does NOT include Haiku 4.5).
+    pub(crate) isp_third_party: bool,
     /// `api::model_supports_context_management`.
     pub(crate) context_management: bool,
     /// The Bedrock/Vertex arm of `model_supports_context_management`
@@ -72,7 +84,10 @@ pub(crate) struct ModelCapabilities {
     pub(crate) web_search: bool,
     /// `tools::file_tools::is_pdf_supported`.
     pub(crate) pdf: bool,
-    /// No model-specific gate exists in this phase.
+    /// `tools::file_tools::file_read_mitigation_included` (the cyber-risk
+    /// reminder is included unless this model is exempt).
+    pub(crate) file_read_mitigation: bool,
+    /// `tool_discovery` model gate (`legacy: !contains("haiku")`).
     pub(crate) tool_search: bool,
     /// `api::model_betas` prompt-caching-scope gate (first-party).
     pub(crate) prompt_cache: bool,
@@ -179,6 +194,35 @@ impl ModelCatalog {
         self.lookup_known(model, provider)
             .unwrap_or_else(|| self.default_descriptor(provider))
     }
+
+    /// Every built-in entry paired with each provider scope it belongs to.
+    /// Test-only: cross-module differential tests enumerate the shipped table
+    /// without duplicating the id list.
+    #[cfg(test)]
+    pub(crate) fn test_known_pairs(&self) -> Vec<(&'static str, ProviderKind)> {
+        self.entries
+            .iter()
+            .flat_map(|entry| {
+                let providers: &[ProviderKind] = match entry.scope {
+                    ProviderScope::AnthropicMessages => &[
+                        ProviderKind::Anthropic,
+                        ProviderKind::Bedrock,
+                        ProviderKind::Vertex,
+                    ],
+                    ProviderScope::OpenAi => {
+                        &[ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses]
+                    }
+                };
+                providers.iter().map(move |provider| (entry.id, *provider))
+            })
+            .collect()
+    }
+
+    /// Every built-in entry id, for fabricated-id negative tests.
+    #[cfg(test)]
+    pub(crate) fn test_ids(&self) -> Vec<&'static str> {
+        self.entries.iter().map(|entry| entry.id).collect()
+    }
 }
 
 fn provider_scope(provider: ProviderKind) -> Option<ProviderScope> {
@@ -201,6 +245,7 @@ impl ModelDescriptor {
             ProviderKind::Anthropic | ProviderKind::Gemini => {}
             ProviderKind::Bedrock => {
                 self.capabilities.thinking = self.capabilities.thinking_third_party;
+                self.capabilities.isp = self.capabilities.isp_third_party;
                 self.capabilities.context_management =
                     self.capabilities.context_management_third_party;
                 self.capabilities.structured_outputs = false;
@@ -209,6 +254,7 @@ impl ModelDescriptor {
             }
             ProviderKind::Vertex => {
                 self.capabilities.thinking = self.capabilities.thinking_third_party;
+                self.capabilities.isp = self.capabilities.isp_third_party;
                 self.capabilities.context_management =
                     self.capabilities.context_management_third_party;
                 self.capabilities.structured_outputs = false;
@@ -216,6 +262,7 @@ impl ModelDescriptor {
                 self.capabilities.fast_mode = false;
             }
             ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => {
+                self.capabilities.isp = false;
                 self.capabilities.context_management = false;
                 self.capabilities.structured_outputs = false;
                 self.capabilities.web_search = false;
@@ -227,6 +274,67 @@ impl ModelDescriptor {
 
 static INSTALLED: OnceLock<ModelCatalog> = OnceLock::new();
 static BUILTIN: OnceLock<ModelCatalog> = OnceLock::new();
+
+/// The capability questions the migrated call sites ask. Every one funnels
+/// through [`capability_or_else`] so the catalog-first / legacy-fallback policy
+/// lives in exactly one place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelCapability {
+    /// `api::model_supports_isp`.
+    Isp,
+    /// `api::model_supports_context_management`.
+    ContextManagement,
+    /// `api::model_supports_structured_outputs`.
+    StructuredOutputs,
+    /// `api::vertex_model_supports_web_search`.
+    WebSearch,
+    /// `tools::file_tools::is_pdf_supported`.
+    Pdf,
+    /// `tools::file_tools::file_read_mitigation_included`.
+    FileReadMitigation,
+    /// `tool_discovery::model_supports_tool_search`.
+    ToolSearch,
+    /// `api::is_fast_mode_supported_by_model`.
+    FastMode,
+    /// `commands::advisor_model_capable`'s model-name arm.
+    Advisor,
+}
+
+impl ModelDescriptor {
+    fn capability(self, capability: ModelCapability) -> bool {
+        let capabilities = self.capabilities;
+        match capability {
+            ModelCapability::Isp => capabilities.isp,
+            ModelCapability::ContextManagement => capabilities.context_management,
+            ModelCapability::StructuredOutputs => capabilities.structured_outputs,
+            ModelCapability::WebSearch => capabilities.web_search,
+            ModelCapability::Pdf => capabilities.pdf,
+            ModelCapability::FileReadMitigation => capabilities.file_read_mitigation,
+            ModelCapability::ToolSearch => capabilities.tool_search,
+            ModelCapability::FastMode => capabilities.fast_mode,
+            ModelCapability::Advisor => capabilities.advisor,
+        }
+    }
+}
+
+/// The single catalog-first entry point for the migrated feature gates.
+///
+/// A known model answers from the provider-adjusted descriptor. An unknown id
+/// runs `legacy`, the caller's pre-catalog branch, so behaviour for everything
+/// the table does not model stays byte-identical.
+pub(crate) fn capability_or_else<F>(
+    model: &str,
+    provider: ProviderKind,
+    capability: ModelCapability,
+    legacy: F,
+) -> bool
+where
+    F: FnOnce() -> bool,
+{
+    catalog()
+        .lookup_known(model, provider)
+        .map_or_else(legacy, |descriptor| descriptor.capability(capability))
+}
 
 /// Install a catalogue. Returns `Err` if one is already installed; `main.rs`
 /// does not need to call this, the built-in table is the default.
@@ -299,17 +407,24 @@ const fn claude_caps(
     pdf: bool,
     standard_beta: bool,
     thinking_third_party: bool,
+    file_read_mitigation: bool,
+    tool_search: bool,
 ) -> ModelCapabilities {
     ModelCapabilities {
         effort,
         thinking,
         adaptive_thinking,
+        // Legacy's first-party ISP/context gates are both `!contains("claude-3-")`,
+        // exactly the family set `thinking` already encodes for these entries.
+        isp: thinking,
+        isp_third_party: thinking_third_party,
         context_management: thinking,
         context_management_third_party: thinking,
         structured_outputs,
         web_search: thinking,
         pdf,
-        tool_search: false,
+        file_read_mitigation,
+        tool_search,
         prompt_cache: true,
         fast_mode,
         advisor,
@@ -343,12 +458,20 @@ const fn openai_caps(effort: bool) -> ModelCapabilities {
         effort,
         thinking: true,
         adaptive_thinking: true,
+        // `api::model_supports_isp`'s non-first-party arm looks for Claude
+        // family tokens, which no OpenAI id carries.
+        isp: false,
+        isp_third_party: false,
         context_management: false,
         context_management_third_party: false,
         structured_outputs: false,
         web_search: false,
-        pdf: false,
-        tool_search: false,
+        // Legacy's PDF and reminder gates only exclude Anthropic spellings, so
+        // an OpenAI id keeps both true; mirrored here for completeness.
+        pdf: true,
+        file_read_mitigation: true,
+        // `tool_discovery` only excludes ids containing `haiku`.
+        tool_search: true,
         prompt_cache: true,
         fast_mode: false,
         advisor: false,
@@ -456,7 +579,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-opus-4-6",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(true, true, true, true, true, true, true, true, true),
+            claude_caps(
+                true, true, true, true, true, true, true, true, true, false, true,
+            ),
             64_000,
             128_000,
             128_000,
@@ -468,7 +593,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-sonnet-4-6",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(true, true, true, true, false, true, true, true, true),
+            claude_caps(
+                true, true, true, true, false, true, true, true, true, true, true,
+            ),
             32_000,
             128_000,
             128_000,
@@ -480,7 +607,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-opus-4-5",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(false, true, false, true, false, false, true, true, true),
+            claude_caps(
+                false, true, false, true, false, false, true, true, true, true, true,
+            ),
             32_000,
             64_000,
             64_000,
@@ -492,7 +621,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-sonnet-4-5",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(false, true, false, true, false, false, true, true, true),
+            claude_caps(
+                false, true, false, true, false, false, true, true, true, true, true,
+            ),
             32_000,
             64_000,
             64_000,
@@ -504,7 +635,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-sonnet-4",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(false, true, false, false, false, false, true, true, true),
+            claude_caps(
+                false, true, false, false, false, false, true, true, true, true, true,
+            ),
             32_000,
             64_000,
             64_000,
@@ -516,7 +649,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-opus-4-1",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(false, true, false, true, false, false, true, true, true),
+            claude_caps(
+                false, true, false, true, false, false, true, true, true, true, true,
+            ),
             32_000,
             32_000,
             32_000,
@@ -528,7 +663,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-opus-4",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(false, true, false, false, false, false, true, true, true),
+            claude_caps(
+                false, true, false, false, false, false, true, true, true, true, true,
+            ),
             32_000,
             32_000,
             32_000,
@@ -540,7 +677,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-haiku-4-5",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(false, true, false, true, false, false, true, false, false),
+            claude_caps(
+                false, true, false, true, false, false, true, false, false, true, false,
+            ),
             32_000,
             64_000,
             64_000,
@@ -552,7 +691,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-3-7-sonnet",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(false, false, false, false, false, false, true, true, false),
+            claude_caps(
+                false, false, false, false, false, false, true, true, false, true, true,
+            ),
             32_000,
             64_000,
             64_000,
@@ -564,7 +705,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-3-5-sonnet",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(false, false, false, false, false, false, true, true, false),
+            claude_caps(
+                false, false, false, false, false, false, true, true, false, true, true,
+            ),
             8_192,
             8_192,
             64_000,
@@ -576,7 +719,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-3-5-haiku",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(false, false, false, false, false, false, true, false, false),
+            claude_caps(
+                false, false, false, false, false, false, true, false, false, true, false,
+            ),
             8_192,
             8_192,
             64_000,
@@ -588,7 +733,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-3-opus",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(false, false, false, false, false, false, true, true, false),
+            claude_caps(
+                false, false, false, false, false, false, true, true, false, true, true,
+            ),
             4_096,
             4_096,
             64_000,
@@ -600,7 +747,9 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         id: "claude-3-sonnet",
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
-            claude_caps(false, false, false, false, false, false, true, true, false),
+            claude_caps(
+                false, false, false, false, false, false, true, true, false, true, true,
+            ),
             8_192,
             8_192,
             64_000,
@@ -613,7 +762,7 @@ static CLAUDE_ENTRIES: &[CatalogEntry] = &[
         scope: ProviderScope::AnthropicMessages,
         descriptor: claude_descriptor(
             claude_caps(
-                false, false, false, false, false, false, false, false, false,
+                false, false, false, false, false, false, false, false, false, true, false,
             ),
             4_096,
             4_096,
@@ -738,6 +887,48 @@ mod tests {
                 catalog.lookup_known(id, provider).is_some(),
                 "{id} {provider:?}"
             );
+        }
+    }
+
+    #[test]
+    fn every_shipped_id_resolves_for_each_provider_in_its_scope() {
+        let catalog = ModelCatalog::builtin();
+        let pairs = catalog.test_known_pairs();
+        // The built-in table has 14 Claude + 18 OpenAI entries; three and two
+        // provider scopes respectively.
+        assert_eq!(pairs.len(), 14 * 3 + 18 * 2);
+        for (id, provider) in pairs {
+            assert!(
+                catalog.lookup_known(id, provider).is_some(),
+                "{id} {provider:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fabricated_ids_miss_for_every_provider() {
+        let catalog = ModelCatalog::builtin();
+        for provider in [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+        ] {
+            for id in [
+                "my-opus-4-6-clone",
+                "fake-claude-opus-4-6",
+                "claude-opus-4-6-preview",
+                "claude-sonnet-4-6-preview",
+                "gpt-4o-clone",
+                "claude-haiku-4-5-preview",
+            ] {
+                assert!(
+                    catalog.lookup_known(id, provider).is_none(),
+                    "{id} {provider:?}"
+                );
+            }
         }
     }
 

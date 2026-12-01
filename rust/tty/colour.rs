@@ -54,8 +54,11 @@
 //!
 //! `InlineRenderer` passes the terminal level to `ink::style_codes` when it builds the
 //! viewport's cell styles. Ink and the line-oriented `ui::ansi_at` encoder use the same
-//! RGB downgrade and named-colour tables here. At level zero both suppress SGR and still
-//! paint the cells' text.
+//! RGB downgrade and named-colour tables here. At level zero both suppress colour and
+//! still paint the cells' text. `colour::encode` additionally keeps the two visibility
+//! attributes (underline/reverse) so selection, find hits and focused dialog rows stay
+//! discernible on a monochrome terminal; see [`MONOCHROME_VISIBILITY`]. `ink::style_codes`
+//! has its own early level-0 return and does not yet carry that overlay.
 //!
 //! This is NOT the whole story about colour in the binary, and an earlier draft of this
 //! comment claimed it was. An earlier measurement found two bypasses: `StreamingBand::
@@ -569,6 +572,17 @@ fn level_allows_colour(level: i8) -> bool {
     level > 0
 }
 
+/// Modifiers that still mean something when the terminal takes no colour at all.
+///
+/// A monochrome terminal cannot paint `selectionBg`, a find-hit background or a
+/// dialog's focus colour, but it can still reverse a cell or underline a match
+/// (`SGR 7`/`4`). These two are therefore emitted at level 0; every other
+/// attribute stays suppressed so the chalk ladder's measured level-0 bytes
+/// (bold/dim → no escape, see `tests/golden/colour_bytes_oracle.txt`) are
+/// unchanged. This is a Rust-side accessibility overlay, not a palette level:
+/// the ladder still decides every colour.
+const MONOCHROME_VISIBILITY: Modifier = Modifier::UNDERLINED.union(Modifier::REVERSED);
+
 /// Encode a ratatui `Style` as the SGR prefix a terminal at `level` should receive,
 /// mirroring chalk's `getModelAnsi` (`level` → `['ansi','ansi','ansi256','ansi16m']`)
 /// and the byte shapes the vendored `ansi-styles` produces.
@@ -584,10 +598,13 @@ fn level_allows_colour(level: i8) -> bool {
 ///   `['rgb','hex','ansi256']` and the `ansi256` model emits `38;5;N` unchanged;
 ///   measured at level 1, `colorize('X','ansi256(174)',…)` → `\u{1b}[38;5;174m`.
 /// * A named ANSI colour is already basic, so it never changes.
+///
+/// At level 0 every colour is dropped, but [`MONOCHROME_VISIBILITY`] attributes
+/// are still emitted so selection, find hits and dialog focus remain visible on
+/// a monochrome terminal. Bold/dim/italic/strike stay silent there, exactly as
+/// the captured chalk bytes require.
 pub(crate) fn encode(level: i8, style: Style) -> Option<String> {
-    if !level_allows_colour(level) {
-        return None;
-    }
+    let monochrome = !level_allows_colour(level);
     let mut codes: Vec<String> = Vec::new();
     let modifier = style.add_modifier;
     for (flag, code) in [
@@ -599,11 +616,23 @@ pub(crate) fn encode(level: i8, style: Style) -> Option<String> {
         (Modifier::CROSSED_OUT, "9"),
     ] {
         if modifier.contains(flag) {
+            if monochrome && !MONOCHROME_VISIBILITY.contains(flag) {
+                continue;
+            }
             codes.push(code.to_owned());
         }
     }
-    codes.extend(colour_code(level, style.fg, false));
-    codes.extend(colour_code(level, style.bg, true));
+    if monochrome {
+        // The selection overlay's solid background cannot be painted without
+        // colour, so its `sub_modifier` marker stands in for inverse.
+        if !modifier.contains(Modifier::REVERSED) && style.sub_modifier.contains(Modifier::REVERSED)
+        {
+            codes.push("7".to_owned());
+        }
+    } else {
+        codes.extend(colour_code(level, style.fg, false));
+        codes.extend(colour_code(level, style.bg, true));
+    }
     if codes.is_empty() {
         None
     } else {
@@ -805,8 +834,8 @@ mod wiring_tests {
     fn level_zero_strips_every_style_shape_the_renderer_can_produce() {
         // Not just prose: the styles below are what the quote bar (Dim), the table
         // border and tool status (named), the diff (Rgb) and an `ansi256(...)` theme
-        // colour (Indexed) actually carry. Asserting only plain text would prove little,
-        // which is the acceptance criterion the earlier draft set and I kept.
+        // colour (Indexed) actually carry. At level 0 the ladder keeps no colour and
+        // no non-visibility attribute.
         let shapes = [
             Style::new(),
             ORANGE,
@@ -815,7 +844,7 @@ mod wiring_tests {
             Style::new().add_modifier(Modifier::BOLD | Modifier::DIM),
             Style::new()
                 .fg(Color::DarkGray)
-                .add_modifier(Modifier::REVERSED),
+                .add_modifier(Modifier::ITALIC | Modifier::CROSSED_OUT),
         ];
         for style in shapes {
             let rows = painted_with(LEVEL_NONE, style, "#");
@@ -830,6 +859,46 @@ mod wiring_tests {
                 rows[0]
             );
         }
+    }
+
+    /// The accessibility overlay through the real line painter: a find hit
+    /// (`BOLD|UNDERLINED`) and a dialog focus row (`REVERSED`) still reach the
+    /// terminal at level 0, while their colours do not. This is the production
+    /// `ui::lines_at` path used by the approval/question dialogs.
+    #[test]
+    fn level_zero_paints_visibility_overlays_through_lines_at() {
+        assert_eq!(
+            painted_with(
+                LEVEL_NONE,
+                Style::new().add_modifier(Modifier::UNDERLINED),
+                "h"
+            ),
+            vec!["\u{1b}[4mh\u{1b}[0m".to_owned()]
+        );
+        assert_eq!(
+            painted_with(
+                LEVEL_NONE,
+                Style::new().add_modifier(Modifier::REVERSED),
+                "h"
+            ),
+            vec!["\u{1b}[7mh\u{1b}[0m".to_owned()]
+        );
+        // A find match carries both; bold is dropped, underline survives.
+        assert_eq!(
+            painted_with(
+                LEVEL_NONE,
+                Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                "hit"
+            ),
+            vec!["\u{1b}[4mhit\u{1b}[0m".to_owned()]
+        );
+        // And the selection overlay's marker (background cleared to inverse).
+        let mut selected = Style::new().bg(Color::Rgb(38, 79, 120));
+        selected.sub_modifier |= Modifier::REVERSED;
+        // `sub_modifier` is not preserved by `Cell::set_style`, so this marker
+        // is asserted at the encoder boundary; the buffer path keeps the
+        // plain background at colour levels.
+        assert_eq!(encode(LEVEL_NONE, selected).as_deref(), Some("\u{1b}[7m"));
     }
 
     #[test]
@@ -1480,7 +1549,8 @@ mod tests {
         // The renderer reaches the terminal through `ui::lines`, which encodes each
         // cell with this function, so covering the style shapes covers the blocks:
         // prose (bold), quote bar / gutter (dim), table border and status (named),
-        // diff (rgb), tool status (indexed).
+        // diff (rgb), tool status (indexed). Colour and the non-visibility
+        // attributes are silent at level 0.
         let styles = [
             Style::default(),
             Style::default().fg(Color::Cyan),
@@ -1489,7 +1559,7 @@ mod tests {
             Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
             Style::default()
                 .fg(Color::DarkGray)
-                .add_modifier(Modifier::REVERSED),
+                .add_modifier(Modifier::ITALIC | Modifier::CROSSED_OUT),
         ];
         for style in styles {
             assert_eq!(
@@ -1498,8 +1568,79 @@ mod tests {
                 "{style:?} at level 0 must be silent"
             );
         }
-        // A negative level is refused too, because chalk gates on `level <= 0`.
+        // A negative level is refused the same way for colour and non-visibility
+        // attributes, because chalk gates on `level <= 0`.
         assert_eq!(encode(-1, Style::default().fg(Color::Red)), None);
+        assert_eq!(
+            encode(-1, Style::default().add_modifier(Modifier::BOLD)),
+            None
+        );
+    }
+
+    /// The level-0 accessibility overlay: a monochrome terminal still gets the two
+    /// attributes that can carry selection, search hits and dialog focus. The
+    /// measured chalk level-0 bytes for bold/dim stay silent, so this does not
+    /// change the `colour_bytes_oracle` rows.
+    #[test]
+    fn level_zero_keeps_only_visibility_attributes() {
+        assert_eq!(
+            encode(
+                LEVEL_NONE,
+                Style::default().add_modifier(Modifier::UNDERLINED)
+            )
+            .as_deref(),
+            Some("\u{1b}[4m")
+        );
+        assert_eq!(
+            encode(
+                LEVEL_NONE,
+                Style::default().add_modifier(Modifier::REVERSED)
+            )
+            .as_deref(),
+            Some("\u{1b}[7m")
+        );
+        // Both, in table order, with no colour bytes mixed in.
+        assert_eq!(
+            encode(
+                LEVEL_NONE,
+                Style::default()
+                    .fg(Color::Rgb(215, 119, 87))
+                    .bg(Color::Rgb(0, 0, 0))
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED | Modifier::REVERSED)
+            )
+            .as_deref(),
+            Some("\u{1b}[4;7m")
+        );
+        // The selection overlay's `Background` arm clears `add_modifier` REVERSED
+        // and records it in `sub_modifier`; the solid background is unusable at
+        // level 0, so that marker is what restores inverse.
+        let mut selected = Style::default().bg(Color::Rgb(38, 79, 120));
+        selected.sub_modifier |= Modifier::REVERSED;
+        assert_eq!(encode(LEVEL_NONE, selected).as_deref(), Some("\u{1b}[7m"));
+        // No selection marker, no overlay: a bare background is silent.
+        assert_eq!(
+            encode(LEVEL_NONE, Style::default().bg(Color::Rgb(38, 79, 120))),
+            None
+        );
+    }
+
+    /// Non-visibility attributes at level 0 match the captured chalk bytes, which
+    /// is the oracle this change must not disturb.
+    #[test]
+    fn level_zero_bold_and_dim_match_the_bytes_oracle() {
+        for modifier in [
+            Modifier::BOLD,
+            Modifier::DIM,
+            Modifier::ITALIC,
+            Modifier::CROSSED_OUT,
+            Modifier::BOLD | Modifier::DIM,
+        ] {
+            assert_eq!(
+                encode(LEVEL_NONE, Style::default().add_modifier(modifier)),
+                None,
+                "{modifier:?}"
+            );
+        }
     }
 
     #[test]

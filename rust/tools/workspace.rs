@@ -30,19 +30,98 @@ static READ_REVISION: AtomicU64 = AtomicU64::new(1);
 const PATH_LOCK_PRUNE_THRESHOLD: usize = 4096;
 
 pub(crate) fn path_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
+    // Normalize before taking the registry lock: resolving a short name reads
+    // the filesystem, which must not happen while every other path lock waits.
+    let key = path_lock_key(path);
     let locks = PATH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut locks = locks
         .lock()
         .map_err(|_| anyhow::anyhow!("tool path lock registry is poisoned"))?;
-    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) {
         return Ok(lock);
     }
     let lock = Arc::new(Mutex::new(()));
-    locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    locks.insert(key, Arc::downgrade(&lock));
     if locks.len() > PATH_LOCK_PRUNE_THRESHOLD {
         locks.retain(|_, weak| weak.strong_count() > 0);
     }
     Ok(lock)
+}
+
+/// The registry key for `path`: the same file opened through a different
+/// spelling must resolve to the same `Weak` entry, or two tool executors can
+/// read-check-write the same file concurrently.
+fn path_lock_key(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        // `canonicalize` resolves 8.3 short names, case differences and
+        // symlinked ancestors, but it fails for a file that does not exist yet
+        // (the common write-target case). Resolving the parent and re-attaching
+        // the leaf covers that case; when even the parent is absent, the
+        // lexical normalization below still folds case and trailing dots.
+        let resolved = fs::canonicalize(path).ok().or_else(|| {
+            let parent = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())?;
+            let leaf = path.file_name()?;
+            Some(fs::canonicalize(parent).ok()?.join(leaf))
+        });
+        normalize_windows_key(resolved.as_deref().unwrap_or(path))
+    }
+    #[cfg(not(windows))]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// Fold the Windows spellings that name the same file into one key:
+/// case-insensitive comparison, per-component trailing dots/spaces, and the
+/// `\\?\` verbatim prefix `canonicalize` returns.
+#[cfg(windows)]
+fn normalize_windows_key(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    // Strip the verbatim prefix so a canonicalized existing path and a plain
+    // absolute path for a new file compare equal. UNC verbatim paths become
+    // `\\server\share`; drive paths become `C:\...`.
+    let mut path = path.to_path_buf();
+    let stripped = {
+        let text = path.to_string_lossy();
+        text.strip_prefix(r"\\?\").and_then(|rest| {
+            if let Some(unc) = rest.strip_prefix("UNC\\") {
+                Some(PathBuf::from(format!(r"\\{unc}")))
+            } else if rest.as_bytes().get(1) == Some(&b':') {
+                Some(PathBuf::from(rest))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(stripped) = stripped {
+        path = stripped;
+    }
+
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => normalized.push(component.as_os_str()),
+            Component::Normal(part) => {
+                let part = part.to_string_lossy();
+                let trimmed = part.trim_end_matches(|ch: char| ch == '.' || ch == ' ');
+                // A component made only of dots/spaces cannot name a real file;
+                // keep it verbatim rather than risk aliasing another path.
+                normalized.push(if trimmed.is_empty() {
+                    part.as_ref()
+                } else {
+                    trimmed
+                });
+            }
+        }
+    }
+    PathBuf::from(normalized.to_string_lossy().to_lowercase())
 }
 
 /// `semanticNumber`'s coercion test (`src/utils/semanticNumber.ts`):
@@ -1683,5 +1762,28 @@ mod tests {
         // rather than permanently retaining the dropped one.
         let third = path_lock(&path).unwrap();
         assert_eq!(Arc::strong_count(&third), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_locks_fold_windows_case_trailing_dots_and_canonical_spellings() {
+        let root = scratch();
+        let file = root.path().join("shared-lock.txt");
+        std::fs::write(&file, "x").unwrap();
+        let canonical = file.canonicalize().unwrap();
+
+        let first = path_lock(&file).unwrap();
+        let canonicalized = path_lock(&canonical).unwrap();
+        let upper = path_lock(&root.path().join("SHARED-LOCK.TXT")).unwrap();
+        let trailing = path_lock(&root.path().join("shared-lock.txt.")).unwrap();
+        assert!(Arc::ptr_eq(&first, &canonicalized));
+        assert!(Arc::ptr_eq(&first, &upper));
+        assert!(Arc::ptr_eq(&first, &trailing));
+
+        // A write target that does not exist yet resolves through its parent,
+        // so case and trailing dots agree before the first write creates it.
+        let missing = path_lock(&root.path().join("Missing Lock.txt")).unwrap();
+        let missing_other = path_lock(&root.path().join("missing lock.TXT.")).unwrap();
+        assert!(Arc::ptr_eq(&missing, &missing_other));
     }
 }

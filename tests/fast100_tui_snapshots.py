@@ -31,15 +31,25 @@ Usage
     # one screen / one size while iterating
     python tests/fast100_tui_snapshots.py --bin ... --screen model --cols 80
 
+    # verify a fresh capture against the checked-in goldens (non-zero on drift)
+    python tests/fast100_tui_snapshots.py --bin ... --check
+
 Raw bytes go to `target/fast100-tui/<screen>_<cols>x<rows>.bin` unless
 `--raw-dir` says otherwise. The child is killed at the deadline; an exit code
 of 124 in the snapshot header is the expected, non-failing outcome for an
 interactive screen.
+
+`--check` compares only the visible screen grid (everything after the `---`
+header separator). The header carries host-specific paths, the exit code and
+byte counts, which are useful evidence but are not stable across machines; the
+grid is the golden frame. A failed capture is left under
+`<raw-dir>/actual/` for inspection.
 """
 from __future__ import annotations
 
 import argparse
 import codecs
+import difflib
 import faulthandler
 import json
 import os
@@ -61,6 +71,19 @@ if os.environ.get("FAST100_PTY_TRACE"):
 
 REPO = Path(__file__).resolve().parents[1]
 GOLDEN = REPO / "tests" / "golden" / "fast100"
+HEADER_SEPARATOR = "---\n"
+
+
+def _screen_body(text: str) -> str:
+    """Return the visible grid after the header, LF-normalized.
+
+    The header records host paths, exit codes and byte counts; comparing it
+    would make the golden machine-specific. Everything after the first `---`
+    separator is the frame a reviewer checks.
+    """
+    normalized = text.replace("\r\n", "\n")
+    _head, separator, body = normalized.partition(HEADER_SEPARATOR)
+    return body if separator else normalized
 
 RESPONSE = json.dumps({
     "id": "msg_fixture",
@@ -381,6 +404,11 @@ def main() -> int:
     parser.add_argument("--settle", type=float, default=4.0, help="seconds before the snapshot deadline")
     parser.add_argument("--raw-dir", type=Path, default=REPO / "target" / "fast100-tui")
     parser.add_argument("--out-dir", type=Path, default=GOLDEN)
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="compare captured grids with the goldens instead of overwriting them",
+    )
     args = parser.parse_args()
 
     if not args.bin.exists():
@@ -392,6 +420,11 @@ def main() -> int:
     screens = list(SCREENS) if args.screen == "all" else [args.screen]
     widths = [args.cols] if args.cols else [80, 120]
     results = []
+    failures: list[str] = []
+    actual_dir = args.raw_dir / "actual"
+    if args.check:
+        actual_dir.mkdir(parents=True, exist_ok=True)
+
     for screen in screens:  # serial: never two ConPTY children at once
         for cols in widths:
             rows = args.rows or (24 if cols == 80 else 30)
@@ -408,10 +441,40 @@ def main() -> int:
                 "---\n"
             )
             target = args.out_dir / f"tui_{screen}_{cols}x{rows}.txt"
-            target.write_text(header + result["text"] + "\n", encoding="utf-8")
-            result.pop("text")
-            results.append(result)
-            print(f"    exit={result['exit']} bytes={result['raw_bytes']} -> {target}", flush=True)
+            if args.check:
+                captured = header + result["text"] + "\n"
+                (actual_dir / target.name).write_text(captured, encoding="utf-8")
+                if not target.exists():
+                    failures.append(target.name)
+                    print(f"    FAIL {target.name}: golden missing", flush=True)
+                    continue
+                golden_body = _screen_body(target.read_text(encoding="utf-8"))
+                actual_body = result["text"].replace("\r\n", "\n") + "\n"
+                if golden_body == actual_body:
+                    print(f"    PASS {target.name}", flush=True)
+                else:
+                    failures.append(target.name)
+                    print(f"    FAIL {target.name}", flush=True)
+                    diff = difflib.unified_diff(
+                        golden_body.splitlines(keepends=True),
+                        actual_body.splitlines(keepends=True),
+                        fromfile=f"golden/{target.name}",
+                        tofile=f"actual/{target.name}",
+                    )
+                    sys.stdout.writelines(diff)
+                    print(f"    actual capture -> {actual_dir / target.name}", flush=True)
+            else:
+                target.write_text(header + result["text"] + "\n", encoding="utf-8")
+                result.pop("text")
+                results.append(result)
+                print(f"    exit={result['exit']} bytes={result['raw_bytes']} -> {target}", flush=True)
+
+    if args.check:
+        if failures:
+            print(f"snapshot check failed: {len(failures)} mismatched screen(s)", file=sys.stderr)
+            return 1
+        print("snapshot check passed")
+        return 0
 
     manifest = args.out_dir / "tui_snapshots.json"
     manifest.write_text(json.dumps({"binary": str(args.bin), "screens": results}, indent=2) + "\n",

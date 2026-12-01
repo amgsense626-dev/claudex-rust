@@ -15,7 +15,7 @@ use ratatui::{
     widgets::{Paragraph, Widget},
 };
 
-use super::{Rendered, trim_line};
+use super::{Rendered, ellipsis_style_for, trim_line_with_style};
 use crate::tty::{
     InteractiveState, TOOL_PROGRESS_LINE_BUDGET, TranscriptKind, theme::Theme, truncate_to_width,
 };
@@ -159,16 +159,21 @@ pub(super) fn progress_lines(
             ),
             Span::styled(elapsed, secondary_text(&state.theme)),
         ]);
-        lines.push(trim_line(&line, room));
+        lines.push(trim_line_with_style(
+            &line,
+            room,
+            ellipsis_style_for(&state.theme),
+        ));
     }
     let hidden = state.progress.len().saturating_sub(active.len());
     if hidden > 0 {
-        lines.push(trim_line(
+        lines.push(trim_line_with_style(
             &Line::from(Span::styled(
                 format!("{}… {hidden} more running", " ".repeat(indent)),
                 secondary_text(&state.theme),
             )),
             room,
+            ellipsis_style_for(&state.theme),
         ));
     }
     lines

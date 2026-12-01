@@ -255,6 +255,10 @@ Some suites use process-global state (current directory, environment, background
 | `tty::permissions_dialog` | Process-global permission state |
 | `tools::ask_user` | Interactive prompt state |
 | `tools::shell_tools` | Background process/task registry |
+| `tools::shell_tools::tests::background_command_survives_the_call_and_its_output_file_grows` | Background shell must outlive the call; serial with the two below |
+| `tools::shell_tools::tests::task_stop_kills_a_background_shell_and_the_output_stops_growing` | Background shell kill/join timing |
+| `tools::shell_tools::tests::run_in_background_spawns_a_registered_task` | Background task registry and env |
+| `tools::plan_mode`, `plan_file`, `plans` | Shared plans directory and mode state |
 | `voice::` | Loopback sockets and Winsock resets |
 | `upstream_proxy::` | Loopback WebSocket tunnel |
 | `mcp::legacy::` | Loopback OAuth callbacks and headers-helper timing |
@@ -262,9 +266,36 @@ Some suites use process-global state (current directory, environment, background
 | `auth::tests::concurrent_refreshes_share_one_token_post` | Concurrent OAuth refresh and env mutation |
 | `session::tests::a_warm_index_lists_a_thousand_sessions_without_body_reads` | Wall-clock listing bound |
 
+The three `tools::shell_tools` rows are the parallel-flaky background tests. They already hold the binary-wide cwd/env guard, but their child process and output-file timing still interleave badly with the rest of the suite, so the default parallel CI job excludes them with `--skip` and they run one at a time in the serial and nextest lanes. Raise their internal waits or keep them in a serial group instead of adding retries: a retry would hide a real regression in the background task registry.
+
 The timing-sensitive tests called out in the changelog are the session-index warm-list check, the MCP `headersHelper` deadline check, and the MCP loopback OAuth flow/reconnect check. They pass in this serial lane; a red default-parallel run should be reproduced here before product code is changed.
 
-`.github/workflows/ci.yml` runs both lanes: the normal parallel suite plus a serial job for these groups. The workflow also clears host-injected provider variables before building or testing, so a local shell or runner image cannot change model, effort, or credential resolution. Add a new serial group to both this table and the workflow when a test starts using process-global state or loopback sockets.
+`.github/workflows/ci.yml` runs the normal parallel suite, a `cargo test --test-threads=1` serial job, and a nextest job for these groups. The workflow also clears host-injected provider variables before building or testing, so a local shell or runner image cannot change model, effort, or credential resolution. Add a new serial group to this table, the workflow, and `.config/nextest.toml` when a test starts using process-global state or loopback sockets.
+
+#### Nextest groups and timeouts
+
+`.config/nextest.toml` is the canonical group definition for local nextest runs. It sets `retries = 0`, a 60-second slow-test warning with a four-period hard cap, and one-thread test groups named `shell-background`, `plan`, `worktree`, `voice`, and `mcp-loopback`. The three shell-background tests get a dedicated 90-second cap.
+
+```powershell
+cargo install cargo-nextest --locked
+cargo nextest run --locked --all-features
+cargo nextest run --locked --all-features -E 'binary(claudex)'
+scripts\nextest.bat unit
+```
+
+`scripts\nextest.bat` clears the same host-injected variables as CI and removes stale ConPTY scratch before running. `scripts\nextest.bat clean` only removes scratch. Do not add `retries` to make a red group green; reproduce the failure with one thread first.
+
+#### TUI golden frames
+
+The `tests\golden\fast100\tui_*.txt` frames are captured from a real Windows pseudo-console. The driver runs one child at a time, so never parallelise it with itself:
+
+```powershell
+cargo build --locked --release --bin claudex
+scripts\tui_snapshots.bat check                                  # capture and compare
+scripts\tui_snapshots.bat generate target\release\claudex.exe    # recapture after an intended change
+```
+
+`check` compares only the visible grid (after the `---` header separator); the header holds the host binary path, exit status and byte counts and is intentionally ignored. A mismatch prints a unified diff and writes the fresh capture to `target\fast100-tui\actual\`. The harness needs a Windows ConPTY and an interactive-capable binary, so it stays a local check rather than a blocking CI gate. The Python driver accepts `--check`, `--screen`, `--cols`, `--rows`, `--settle`, `--raw-dir`, and `--out-dir`.
 
 ## Contribution Workflow
 
@@ -331,6 +362,8 @@ Fixes #456
 - [ ] Code builds without warnings (`cargo build`)
 - [ ] All tests pass (`cargo test`)
 - [ ] Process-global, loopback, or timing-sensitive tests pass in `scripts\test.bat serial`
+- [ ] Grouped run passes with `scripts\nextest.bat unit` (or `cargo nextest run ... -E 'binary(claudex)'`)
+- [ ] TUI layout changes pass `scripts\tui_snapshots.bat check`
 - [ ] Integration tests added for new features
 
 **Code Quality** (see CI/CD section in README.md):

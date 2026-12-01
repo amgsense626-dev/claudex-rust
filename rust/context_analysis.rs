@@ -42,6 +42,8 @@
 //!   JS `Map` iteration order.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
 use crate::compact::{compact_json_stringify, rough_token_count};
@@ -122,28 +124,37 @@ pub struct TokenStats {
 }
 
 /// `increment` (`:191-193`): `map.set(key, (map.get(key) || 0) + value)`.
-fn increment(map: &mut Vec<(String, i64)>, key: &str, value: i64) {
-    if let Some(entry) = map.iter_mut().find(|(name, _)| name.as_str() == key) {
-        entry.1 += value;
+///
+/// `index` maps a key to its slot in the ordered vector, so a repeated key is
+/// an O(1) hash lookup instead of a linear scan. The vector is still appended
+/// in first-encounter order, which is the JS `Map` order the output preserves.
+fn increment(
+    map: &mut Vec<(String, i64)>,
+    index: &mut HashMap<String, usize>,
+    key: &str,
+    value: i64,
+) {
+    if let Some(&position) = index.get(key) {
+        map[position].1 += value;
     } else {
+        index.insert(key.to_owned(), map.len());
         map.push((key.to_owned(), value));
     }
 }
 
-/// `Map.get` for the ordered-vector form.
-fn lookup<'a>(map: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    map.iter()
-        .find(|(name, _)| name.as_str() == key)
-        .map(|(_, value)| value.as_str())
-}
-
-/// `Map.set` for the ordered-vector form: an existing key keeps its position.
-fn set(map: &mut Vec<(String, String)>, key: &str, value: String) {
-    if let Some(entry) = map.iter_mut().find(|(name, _)| name.as_str() == key) {
-        entry.1 = value;
-    } else {
-        map.push((key.to_owned(), value));
-    }
+/// Everything the walk needs beyond [`TokenStats`]. The `HashMap`s replace the
+/// linear `Map.get`/`Map.set` scans the ordered-vector form used to need; for a
+/// long session that turned each `tool_result` into an O(tool_uses) lookup. The
+/// `*_index` maps keep the output vectors in first-encounter order.
+#[derive(Default)]
+struct WalkState {
+    tool_ids: HashMap<String, String>,
+    read_tool_paths: HashMap<String, String>,
+    file_reads: Vec<(String, (i64, i64))>,
+    file_reads_index: HashMap<String, usize>,
+    tool_requests_index: HashMap<String, usize>,
+    tool_results_index: HashMap<String, usize>,
+    attachments_index: HashMap<String, usize>,
 }
 
 /// `String(value)` for the one place legacy calls it (`:140-142`, the `Read`
@@ -182,14 +193,7 @@ const OTHER_BLOCK_TYPES: [&str; 16] = [
 ];
 
 /// `processBlock` (`:99-189`).
-fn process_block(
-    block: &Value,
-    role: AnalysisRole,
-    stats: &mut TokenStats,
-    tool_ids: &mut Vec<(String, String)>,
-    read_tool_paths: &mut Vec<(String, String)>,
-    file_reads: &mut Vec<(String, (i64, i64))>,
-) {
+fn process_block(block: &Value, role: AnalysisRole, stats: &mut TokenStats, state: &mut WalkState) {
     let tokens = rough_token_count(&compact_json_stringify(block));
     stats.total += tokens;
 
@@ -215,8 +219,15 @@ fn process_block(
                 return;
             };
             let tool_name = if name.is_empty() { "unknown" } else { name };
-            increment(&mut stats.tool_requests, tool_name, tokens);
-            set(tool_ids, id, tool_name.to_owned());
+            increment(
+                &mut stats.tool_requests,
+                &mut state.tool_requests_index,
+                tool_name,
+                tokens,
+            );
+            // `Map.set` semantics: a repeated id keeps its first slot and takes
+            // the latest value. Order is not observable for this map.
+            state.tool_ids.insert(id.to_owned(), tool_name.to_owned());
 
             // `:133-144` — remember the Read tool's file path so its result
             // tokens can be attributed to the file.
@@ -226,7 +237,7 @@ fn process_block(
                     .filter(|input| input.is_object())
                     .and_then(|input| input.get("file_path"))
                 {
-                    set(read_tool_paths, id, js_string(path));
+                    state.read_tool_paths.insert(id.to_owned(), js_string(path));
                 }
             }
         }
@@ -235,20 +246,29 @@ fn process_block(
                 return;
             };
             // `toolIds.get(tool_use_id) || 'unknown'` (`:151`).
-            let tool_name = lookup(tool_ids, tool_use_id).unwrap_or("unknown");
-            increment(&mut stats.tool_results, tool_name, tokens);
+            let tool_name = state
+                .tool_ids
+                .get(tool_use_id)
+                .map(String::as_str)
+                .unwrap_or("unknown");
+            increment(
+                &mut stats.tool_results,
+                &mut state.tool_results_index,
+                tool_name,
+                tokens,
+            );
 
             if tool_name == "Read" {
-                if let Some(path) = lookup(read_tool_paths, tool_use_id) {
-                    if let Some(entry) = file_reads
-                        .iter_mut()
-                        .find(|(name, _)| name.as_str() == path)
-                    {
-                        let summary = &mut entry.1;
+                if let Some(path) = state.read_tool_paths.get(tool_use_id) {
+                    if let Some(&position) = state.file_reads_index.get(path) {
+                        let summary = &mut state.file_reads[position].1;
                         summary.0 += 1;
                         summary.1 += tokens;
                     } else {
-                        file_reads.push((path.to_owned(), (1, tokens)));
+                        state
+                            .file_reads_index
+                            .insert(path.clone(), state.file_reads.len());
+                        state.file_reads.push((path.clone(), (1, tokens)));
                     }
                 }
             }
@@ -267,13 +287,15 @@ fn process_block(
 /// legacy builds with `normalizeMessagesForAPI`.
 pub fn analyze_context(attachment_types: &[&str], messages: &[AnalysisMessage]) -> TokenStats {
     let mut stats = TokenStats::default();
+    let mut state = WalkState::default();
     for attachment_type in attachment_types {
-        increment(&mut stats.attachments, attachment_type, 1);
+        increment(
+            &mut stats.attachments,
+            &mut state.attachments_index,
+            attachment_type,
+            1,
+        );
     }
-
-    let mut tool_ids: Vec<(String, String)> = Vec::new();
-    let mut read_tool_paths: Vec<(String, String)> = Vec::new();
-    let mut file_reads: Vec<(String, (i64, i64))> = Vec::new();
 
     for message in messages {
         match &message.content {
@@ -292,14 +314,7 @@ pub fn analyze_context(attachment_types: &[&str], messages: &[AnalysisMessage]) 
             }
             AnalysisContent::Blocks(blocks) => {
                 for block in blocks {
-                    process_block(
-                        block,
-                        message.role,
-                        &mut stats,
-                        &mut tool_ids,
-                        &mut read_tool_paths,
-                        &mut file_reads,
-                    );
+                    process_block(block, message.role, &mut stats, &mut state);
                 }
             }
         }
@@ -307,7 +322,7 @@ pub fn analyze_context(attachment_types: &[&str], messages: &[AnalysisMessage]) 
 
     // `:83-94` — only files read more than once are reported, and the repeat
     // cost is the floored per-read average times the extra reads.
-    for (path, (count, total_tokens)) in file_reads {
+    for (path, (count, total_tokens)) in state.file_reads {
         if count > 1 {
             let average_tokens_per_read = total_tokens / count;
             stats.duplicate_file_reads.push((
@@ -619,6 +634,92 @@ mod tests {
         );
         assert_eq!(stats.total, 7);
         assert_eq!(stats.human_messages, 7);
+    }
+
+    /// Complexity regression guard: a long session used to do a linear scan of
+    /// `tool_ids` for every `tool_result` and of `file_reads` for every repeat,
+    /// i.e. O(tool_uses x results). The indexed walk must produce exactly the
+    /// same ordered tallies over a large input.
+    #[test]
+    fn long_sessions_preserve_order_and_duplicate_read_totals() {
+        const READS: usize = 3_000;
+        let read_call = |id: &str| {
+            json!({
+                "type": "tool_use",
+                "id": id,
+                "name": "Read",
+                "input": {"file_path": "/repo/shared.rs"},
+            })
+        };
+        let read_result =
+            |id: &str| json!({"type": "tool_result", "tool_use_id": id, "content": "abcdefgh"});
+
+        let mut messages = Vec::with_capacity(READS * 2 + 4);
+        for index in 0..READS {
+            let id = format!("r{index}");
+            messages.push(AnalysisMessage::assistant_blocks(vec![read_call(&id)]));
+            messages.push(AnalysisMessage::user_blocks(vec![read_result(&id)]));
+        }
+        // A different tool and a second file, both after the bulk, pin the
+        // first-encounter order of the tallies.
+        let bash_call =
+            json!({"type": "tool_use", "id": "b1", "name": "Bash", "input": {"command": "ls"}});
+        let bash_result = json!({"type": "tool_result", "tool_use_id": "b1", "content": "ok"});
+        messages.push(AnalysisMessage::assistant_blocks(vec![
+            bash_call.clone(),
+            read_call("r-other"),
+        ]));
+        messages.push(AnalysisMessage::user_blocks(vec![
+            bash_result.clone(),
+            read_result("r-other"),
+        ]));
+        let other_call = json!({
+            "type": "tool_use",
+            "id": "o1",
+            "name": "Read",
+            "input": {"file_path": "/repo/other.rs"},
+        });
+        let other_result =
+            json!({"type": "tool_result", "tool_use_id": "o1", "content": "abcdefgh"});
+        messages.push(AnalysisMessage::assistant_blocks(vec![other_call.clone()]));
+        messages.push(AnalysisMessage::user_blocks(vec![other_result.clone()]));
+
+        let stats = analyze_context(&[], &messages);
+
+        // Each call's id has a different length, so token counts differ; sum
+        // the real ids instead of multiplying one representative call.
+        let mut read_requests = block_tokens(&other_call) + block_tokens(&read_call("r-other"));
+        let mut read_results = block_tokens(&other_result) + block_tokens(&read_result("r-other"));
+        for index in 0..READS {
+            let id = format!("r{index}");
+            read_requests += block_tokens(&read_call(&id));
+            read_results += block_tokens(&read_result(&id));
+        }
+        assert_eq!(
+            stats.tool_requests,
+            vec![
+                ("Read".to_owned(), read_requests),
+                ("Bash".to_owned(), block_tokens(&bash_call)),
+            ],
+            "tool tallies keep first-encounter order"
+        );
+        assert_eq!(
+            stats.tool_results,
+            vec![
+                ("Read".to_owned(), read_results),
+                ("Bash".to_owned(), block_tokens(&bash_result)),
+            ]
+        );
+
+        assert_eq!(stats.duplicate_file_reads.len(), 1);
+        let shared = stats.duplicate_file_reads[0].1;
+        assert_eq!(
+            shared.count as usize,
+            READS + 1,
+            "shared.rs read once per id plus r-other"
+        );
+        let average = block_tokens(&read_result("r0"));
+        assert_eq!(shared.tokens, average * (READS as i64));
     }
 
     /// Percentages round like `Math.round`, and the percentage block vanishes

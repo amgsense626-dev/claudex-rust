@@ -21638,9 +21638,25 @@ fn advisor_model_capable(state: &SlashState, model: &str) -> bool {
         return true;
     }
     // Legacy's advisor predicate also admits the two frontier 4-6 deployments
-    // even though the capability table classifies them by position. This is
-    // the compatibility boundary until a model descriptor carries an explicit
-    // `advisor` flag.
+    // even though the capability table classifies them by position. Catalog
+    // first: the `advisor` bit carries that compatibility exemption for known
+    // ids; an unknown id keeps the legacy canonical-name branch.
+    advisor_model_name_capable(model)
+}
+
+/// The model-name arm of [`advisor_model_capable`], catalog-first.
+fn advisor_model_name_capable(model: &str) -> bool {
+    crate::model_catalog::capability_or_else(
+        model,
+        crate::api::ProviderKind::Anthropic,
+        crate::model_catalog::ModelCapability::Advisor,
+        || legacy_advisor_model_name_capable(model),
+    )
+}
+
+/// Pre-catalog name arm of `modelSupportsAdvisor`.
+/// Retained as the unknown-id fallback and the differential-test oracle.
+fn legacy_advisor_model_name_capable(model: &str) -> bool {
     let canonical = crate::api::canonical_model_name(model).to_ascii_lowercase();
     canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6")
 }
@@ -26456,6 +26472,38 @@ mod tests {
         subscriber, write_config,
     };
     use super::*;
+
+    #[test]
+    fn catalog_advisor_name_arm_matches_the_legacy_substring_rule() {
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        for (id, _) in catalog.test_known_pairs() {
+            assert_eq!(
+                advisor_model_name_capable(id),
+                legacy_advisor_model_name_capable(id),
+                "{id}"
+            );
+        }
+        for id in [
+            "my-opus-4-6-clone",
+            "claude-opus-4-6-preview",
+            "fake-claude-sonnet-4-6",
+            "opus-4-6",
+            "gpt-4o-clone",
+            "",
+        ] {
+            assert!(
+                catalog
+                    .lookup_known(id, crate::api::ProviderKind::Anthropic)
+                    .is_none(),
+                "{id}"
+            );
+            assert_eq!(
+                advisor_model_name_capable(id),
+                legacy_advisor_model_name_capable(id),
+                "{id}"
+            );
+        }
+    }
 
     /// `/login` must be driven by the ported dialog, not a second hand-written
     /// loop. The pre-mount loop matched `OAuthStatus` itself in `commands.rs`

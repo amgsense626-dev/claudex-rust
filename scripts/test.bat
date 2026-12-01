@@ -57,6 +57,7 @@ echo   specific filter        Run matching tests across targets, with output
 echo   serial [filter]        Run binary unit tests with one test thread
 echo   verbose                Show test output and use one test thread
 echo   nocapture              Show test output with normal parallelism
+echo   See scripts\nextest.bat for grouped nextest runs ^(slow-timeouts^).
 set "rc=0"
 goto finish
 

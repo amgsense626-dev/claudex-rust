@@ -73,6 +73,55 @@ pub const THEME_SETTINGS: [&str; 7] = [
     "dark-ansi",
 ];
 
+/// Every setting an **extended** `/theme` selector may offer: `auto` followed by
+/// every renderable palette — the legacy six, then the extended table.
+///
+/// `commands::THEME_OPTIONS` is the command surface and is outside this module's
+/// edit scope, so it still lists only the legacy seven. This function is the
+/// API that picker should consume: once it is wired, a user can select
+/// `solarized-dark` or `nord` and the setter writes a value [`resolve_setting`]
+/// already reads. Until then the extended names are still *reachable* — a
+/// persisted value resolves and [`Theme::from_name`] renders it — they simply
+/// have no row in the interactive picker.
+pub fn selectable_theme_settings() -> Vec<&'static str> {
+    let mut settings =
+        Vec::with_capacity(1 + crate::tty::theme_extended::EXTENDED_THEME_NAMES.len());
+    settings.push("auto");
+    settings.extend_from_slice(crate::tty::theme_extended::EXTENDED_THEME_NAMES);
+    settings
+}
+
+/// A human label for a [`selectable_theme_settings`] value, for a `/theme`
+/// picker row. Unknown values get a generic label so a future palette cannot
+/// become unreachable merely by lacking a label here; the settings list is the
+/// source of truth for which names exist.
+pub fn selectable_theme_label(name: &str) -> &'static str {
+    match name {
+        "auto" => "Auto (match terminal)",
+        "dark" => "Dark mode",
+        "light" => "Light mode",
+        "dark-daltonized" => "Dark mode (colorblind-friendly)",
+        "light-daltonized" => "Light mode (colorblind-friendly)",
+        "dark-ansi" => "Dark mode (ANSI colors only)",
+        "light-ansi" => "Light mode (ANSI colors only)",
+        "solarized-dark" => "Solarized Dark",
+        "solarized-light" => "Solarized Light",
+        "nord" => "Nord",
+        "eye-care" => "Eye Care",
+        "high-contrast-dark" => "High Contrast Dark",
+        "high-contrast-light" => "High Contrast Light",
+        _ => "Theme",
+    }
+}
+
+/// The rows an extended picker renders: `(setting, label)` in selector order.
+pub fn selectable_themes() -> Vec<(&'static str, &'static str)> {
+    selectable_theme_settings()
+        .into_iter()
+        .map(|name| (name, selectable_theme_label(name)))
+        .collect()
+}
+
 /// A terminal's own dark/light answer — the value `'auto'` follows. Both arms are renderable
 /// [`THEME_NAMES`], which is why the resolution step can return a name directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -936,6 +985,71 @@ mod tests {
         assert_eq!(theme_for_name("solarized"), "dark");
     }
 
+    /// The API-side half of wiring extended palettes into `/theme`: the selector
+    /// vocabulary exists, every entry resolves to its own palette, and the legacy
+    /// list stays a subset. The command surface (`commands::THEME_OPTIONS`) is
+    /// outside this module's scope; this test proves the data it needs is ready.
+    #[test]
+    fn test_extended_selector_api_reaches_every_palette() {
+        let settings = selectable_theme_settings();
+        assert_eq!(settings.first(), Some(&"auto"));
+        // Legacy settings remain a subset, so a command list built from the old
+        // constants cannot reject a value this API can hand it.
+        for setting in THEME_SETTINGS {
+            assert!(settings.contains(&setting), "{setting}");
+        }
+        // Every extended name is present and resolves to itself.
+        for name in crate::tty::theme_extended::EXTENDED_THEME_NAMES {
+            assert!(settings.contains(name), "{name}");
+            assert_eq!(theme_for_name(name), *name, "{name}");
+            assert_eq!(Theme::new(name).name, *name, "{name}");
+        }
+        assert!(settings.len() >= crate::tty::theme_extended::EXTENDED_THEME_NAMES.len());
+        // The picker rows carry the same vocabulary, in the same order, with a
+        // non-empty label for every row.
+        let rows = selectable_themes();
+        assert_eq!(
+            rows.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            settings
+        );
+        for (name, label) in rows {
+            assert!(!label.is_empty(), "{name}");
+            assert_ne!(label, "Theme", "{name} needs a label");
+        }
+        // A persisted extended value resolves through the live setting path too.
+        assert_eq!(resolve_setting("nord"), "nord");
+        let wrapped = Theme::from_config(&serde_json::json!({"theme": "solarized-light"}));
+        assert_eq!(
+            (wrapped.setting.as_str(), wrapped.name),
+            ("solarized-light", "solarized-light")
+        );
+    }
+
+    /// The diff rows paint `text` on a `diffAdded`/`diffRemoved` background.
+    /// Both default RGB themes must keep that pairing readable; ANSI themes defer
+    /// to the terminal's own palette, which this cannot measure.
+    ///
+    /// Known gap, deliberately not asserted as passing: the extended palettes
+    /// (`solarized-dark`, `nord`, `eye-care`, both high-contrast themes) ship
+    /// diff blends between 1.5:1 and 4.6:1 against `text`, and their definitions
+    /// live in `themes/palettes.rs` / `theme_extended.rs`, outside this phase's
+    /// edit scope. They are reported rather than silently blessed.
+    #[test]
+    fn test_diff_backgrounds_keep_text_readable_on_dark_and_light() {
+        for name in ["dark", "light"] {
+            let theme = Theme::from_name(name);
+            let text = relative_luminance(theme.color("text").unwrap()).unwrap();
+            for token in ["diffAdded", "diffRemoved"] {
+                let background = relative_luminance(theme.color(token).unwrap()).unwrap();
+                let ratio = contrast_ratio(text, background);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}/{token}: text on diff background is {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
     /// Item 3: one resolution order, and the tests look at the colour the renderer will
     /// actually paint (`color()`), not only at the raw capture spelling (`token()`).
     #[test]
@@ -982,7 +1096,18 @@ mod tests {
 
     #[test]
     fn test_surface_tokens_clear_the_background_on_dark_and_light() {
-        for name in ["dark", "light"] {
+        // Every RGB palette — the two defaults and the extended table. ANSI
+        // palettes are excluded because the terminal chooses their RGB.
+        for name in [
+            "dark",
+            "light",
+            "solarized-dark",
+            "solarized-light",
+            "nord",
+            "eye-care",
+            "high-contrast-dark",
+            "high-contrast-light",
+        ] {
             let theme = Theme::from_name(name);
             let background = relative_luminance(theme.color("background").unwrap()).unwrap();
             for token in ["bashMessageBackgroundColor", "userMessageBackground"] {
