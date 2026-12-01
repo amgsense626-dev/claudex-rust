@@ -28125,8 +28125,19 @@ mod interactive_tests {
                 .iter()
                 .position(|row| row.contains("? for shortcuts"))
                 .unwrap();
-            let effort = rows.iter().position(|row| row.contains("● high")).unwrap();
-            assert_eq!(effort, hint + usize::from(width == 22), "{rows:?}");
+            let effort = rows.iter().position(|row| row.contains("● high"));
+            if width == 22 {
+                assert_eq!(
+                    effort, None,
+                    "a narrow frame drops the right segment: {rows:?}"
+                );
+            } else {
+                assert_eq!(
+                    effort,
+                    Some(hint),
+                    "effort shares the hint's row instead of wrapping: {rows:?}"
+                );
+            }
         }
     }
 
@@ -28190,16 +28201,26 @@ mod interactive_tests {
         let mut state = state();
         state.screen = Screen::Transcript;
         state.push_transcript(TranscriptEntry::assistant("body").with_model("模型模型"));
-        for (width, footer) in [
-            (8, "ctrl+o"),
-            (16, "ctrl+o back"),
-            (40, "ctrl+o back · ctrl+e show all"),
-            (80, TRANSCRIPT_FOOTER),
+        for (width, footer, metadata_visible) in [
+            (8, "ctrl+o", false),
+            (16, "ctrl+o back", true),
+            (40, "ctrl+o back · ctrl+e show all", true),
+            (80, TRANSCRIPT_FOOTER, true),
         ] {
             state.resize(width, 12);
             let rendered = ui::render(&state, width, now);
             let rows = ui::plain_rows(&rendered.buffer);
-            assert!(rows[1].contains("模型模型"), "{rows:?}");
+            if metadata_visible {
+                // Metadata hangs off the body's first row instead of taking
+                // the row above it.
+                assert!(rows[1].contains("body"), "{rows:?}");
+                assert!(rows[1].contains("模型模型"), "{rows:?}");
+            } else {
+                assert!(
+                    !rows.iter().any(|row| row.contains("模型模型")),
+                    "narrow frames drop metadata rather than wrapping it: {rows:?}"
+                );
+            }
             assert!(rows.last().unwrap().starts_with(footer), "{rows:?}");
             assert_eq!(rendered.buffer.area.height, 11);
             assert!(rendered.caret.is_none());

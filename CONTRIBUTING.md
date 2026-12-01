@@ -58,8 +58,12 @@ claudex/
 │   ├── bootstrap.rs        # Early classification and dispatch
 │   ├── cli_args.rs         # Clap argument parsing
 │   ├── config.rs           # Configuration resolution
+│   ├── fs_atomic.rs        # Shared atomic document writer
 │   ├── api.rs              # Provider-agnostic HTTP layer
-│   ├── session.rs          # Session state management
+│   ├── model_catalog.rs    # Model metadata and capabilities
+│   ├── model_tiers.rs      # Capability tiers and agent routes
+│   ├── session.rs          # Session state and the session index
+│   ├── error_log.rs        # Error ring, queue, and JSONL sink
 │   ├── tools/              # Built-in tool implementations
 │   ├── tty.rs              # Interactive terminal UI
 │   ├── tty_modules/        # TUI modularization (in progress)
@@ -198,13 +202,69 @@ cargo test -- --nocapture
 
 # Ignored tests (long-running, flaky)
 cargo test -- --ignored
+
+# One thread for process-global, loopback, or timing-sensitive groups
+scripts\test.bat serial
+scripts\test.bat serial tools::worktree_session
 ```
 
-#### Clean Test Environment
+#### Clean Windows Test Environment
 
-Tests that resolve model names, effort, fast mode, or credentials read the process environment. A desktop host that injects `CLAUDE_*`, `ANTHROPIC_*`, or `CLAUDEX_*` variables (for example `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`, `CLAUDE_CODE_DISABLE_FAST_MODE=1`, or `CLAUDE_CODE_EFFORT_LEVEL=max`) will make unrelated tests fail before the product code runs. Unset those variables for a representative run; on Windows PowerShell use `Remove-Item Env:NAME` rather than `env -i`.
+Tests that resolve model names, effort, fast mode, or credentials read the process environment. A desktop host that injects `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, `DOGE_*`, or `MAX_THINKING_TOKENS` variables (for example `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`, `CLAUDE_CODE_DISABLE_FAST_MODE=1`, or `CLAUDE_CODE_EFFORT_LEVEL=max`) will make unrelated tests fail before the product code runs. Remove those variables for a representative run; do not print their values, and never put a real token in a command, script, or repository.
 
-Some suites use process-global state (current directory, background task registry, hook stores) and must run serially: `tools::worktree_session`, `tty::permissions_dialog`, `tools::ask_user`, `tools::shell_tools`, `voice`, and the MCP elicitation tests. Use `cargo test --bin claudex -- --test-threads=1` for those groups, or keep them in a serial CI lane.
+```powershell
+# Remove host-injected variables for this PowerShell session only.
+$hostInjected = @(
+  'CLAUDE_CODE_EFFORT_LEVEL',
+  'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
+  'CLAUDE_CODE_DISABLE_FAST_MODE',
+  'CLAUDE_CODE_SUBAGENT_MODEL',
+  'CLAUDE_CODE_OAUTH_TOKEN',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'OPENAI_API_KEY',
+  'CLAUDEX_API_KEY',
+  'CLAUDEX_API_FORMAT',
+  'CLAUDEX_BASE_URL',
+  'CLAUDEX_MODEL',
+  'CLAUDEX_CONFIG_DIR',
+  'DOGE_API_KEY',
+  'MAX_THINKING_TOKENS'
+)
+foreach ($name in $hostInjected) {
+    Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+}
+```
+
+For a fresh home/config/data root without touching your normal profile, use the Python wrapper from the checkout (Python 3.8+):
+
+```powershell
+py -3 -I scripts\test_with_temp_home.py --bin claudex
+py -3 -I scripts\test_with_temp_home.py --bin claudex -- --test-threads=1
+```
+
+The wrapper forwards only Windows system/compiler paths and the toolchain selection; provider credentials, URLs, Git settings, and proxy credentials are not forwarded. It is a convenience for trusted developer tests, not a sandbox.
+
+#### Serial Test Groups
+
+Some suites use process-global state (current directory, environment, background task registry, hook stores, error ring) or loopback sockets and must run one at a time. Use `scripts\test.bat serial [filter]` (equivalent to `cargo test --locked --bin claudex [filter] -- --test-threads=1`) or keep them in a serial CI lane.
+
+| Filter | Why serial |
+| --- | --- |
+| `tools::worktree_session` | Process cwd and worktree cleanup |
+| `tty::permissions_dialog` | Process-global permission state |
+| `tools::ask_user` | Interactive prompt state |
+| `tools::shell_tools` | Background process/task registry |
+| `voice::` | Loopback sockets and Winsock resets |
+| `upstream_proxy::` | Loopback WebSocket tunnel |
+| `mcp::legacy::` | Loopback OAuth callbacks and headers-helper timing |
+| `error_log::` | Process-global error ring and sink |
+| `auth::tests::concurrent_refreshes_share_one_token_post` | Concurrent OAuth refresh and env mutation |
+| `session::tests::a_warm_index_lists_a_thousand_sessions_without_body_reads` | Wall-clock listing bound |
+
+The timing-sensitive tests called out in the changelog are the session-index warm-list check, the MCP `headersHelper` deadline check, and the MCP loopback OAuth flow/reconnect check. They pass in this serial lane; a red default-parallel run should be reproduced here before product code is changed.
+
+`.github/workflows/ci.yml` runs both lanes: the normal parallel suite plus a serial job for these groups. The workflow also clears host-injected provider variables before building or testing, so a local shell or runner image cannot change model, effort, or credential resolution. Add a new serial group to both this table and the workflow when a test starts using process-global state or loopback sockets.
 
 ## Contribution Workflow
 
@@ -270,6 +330,7 @@ Fixes #456
 **Build & Test**:
 - [ ] Code builds without warnings (`cargo build`)
 - [ ] All tests pass (`cargo test`)
+- [ ] Process-global, loopback, or timing-sensitive tests pass in `scripts\test.bat serial`
 - [ ] Integration tests added for new features
 
 **Code Quality** (see CI/CD section in README.md):
@@ -474,9 +535,10 @@ cargo build --release --profile release-with-debug
 1. Add variant to `ProviderKind` enum (`api.rs`)
 2. Implement request format in `api/providers.rs`
 3. Add auth method in `auth.rs`
-4. Update CLI args in `cli_args.rs`
-5. Add integration test with mock server
-6. Document in README.md
+4. Add known model descriptors and capability gates in `model_catalog.rs`
+5. Update CLI args in `cli_args.rs`
+6. Add integration test with mock server
+7. Document in README.md
 
 ## Release Process
 

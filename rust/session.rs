@@ -562,6 +562,16 @@ pub struct SessionMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_collapse_snapshot: Option<Value>,
     pub migration_source: Option<String>,
+    /// Schema version of the importer that produced this session. Together
+    /// with [`SessionMetadata::migration_source_digest`] it makes a repeated
+    /// import of the same source a success no-op instead of an overwrite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_version: Option<u32>,
+    /// Stable digest of the source bytes at import time (FNV-1a, hex). A
+    /// changed source produces a different digest, so re-importing it still
+    /// refuses to overwrite the native session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_source_digest: Option<String>,
     pub migration_warnings: Vec<String>,
     /// Wire format that produced rich_history. None denotes an older session
     /// whose rich transcript may contain unverified provider-specific blocks.
@@ -1642,6 +1652,8 @@ impl Session {
         // lines. The fork gets a fresh transcript below the same config home,
         // so carrying `migration_source` would suppress its JSONL mirror.
         fork.metadata.migration_source = None;
+        fork.metadata.migration_version = None;
+        fork.metadata.migration_source_digest = None;
         fork.metadata.migration_warnings.clear();
         Ok(fork)
     }
@@ -1722,6 +1734,8 @@ impl Session {
         // so the persisted tag and import bookkeeping are not inherited either.
         fork.metadata.tag = None;
         fork.metadata.migration_source = None;
+        fork.metadata.migration_version = None;
+        fork.metadata.migration_source_digest = None;
         fork.metadata.migration_warnings = Vec::new();
         // `/branch`'s `forkLog` carries no `worktreeSession` (`REPL.tsx:1905`),
         // so a branch must not make a later resume re-enter the source's
@@ -2238,9 +2252,10 @@ pub struct TranscriptStats {
 ///   `boundary-with-preserved-segment-slices-the-same-way` confirms the preserved
 ///   shape against live legacy (both answer 1).
 ///
-/// The 50 MiB cap is the one honest divergence from the fused reader, which
-/// streams any size. Over the cap, [`session_jsonl::read_transcript_bounded`]
-/// errors and — matching `:279-281`'s `catch` — this returns the zero pair.
+/// Both readers now enforce the same 50 MiB cap (the fused
+/// `read_transcript_for_load` rejects an oversized stat before streaming).
+/// Over the cap, [`session_jsonl::read_transcript_bounded`] errors and —
+/// matching `:279-281`'s `catch` — this returns the zero pair.
 ///
 /// # Failure is zero, not an error
 ///
@@ -4369,6 +4384,9 @@ impl SessionLocator {
     pub fn migrate_jsonl(&self, source: &Path, requested_id: Option<&str>) -> Result<Session> {
         let session = session_jsonl::convert(source, requested_id)?;
         if self.current.path_for(&session.id).exists() {
+            if let Some(existing) = self.current.identical_migration(&session)? {
+                return Ok(existing);
+            }
             bail!(
                 "Rust session already exists; migration did not overwrite {}",
                 session.id
@@ -4388,6 +4406,9 @@ impl SessionLocator {
     pub fn import_legacy(&self, source: &Path, requested_id: Option<&str>) -> Result<Session> {
         let session = session_jsonl::import(source, requested_id)?;
         if self.current.path_for(&session.id).exists() {
+            if let Some(existing) = self.current.identical_migration(&session)? {
+                return Ok(existing);
+            }
             bail!(
                 "Rust session already exists; import did not overwrite {}",
                 session.id
@@ -4530,6 +4551,35 @@ impl SessionStore {
             bail!("session file {} contains a different id", path.display());
         }
         Ok((session, contents.into_bytes()))
+    }
+
+    /// The already-saved session when `incoming` is a repeat import of the same
+    /// source (same importer version and source digest). Imports are otherwise
+    /// refused when the destination id exists, so this is the narrow no-op
+    /// case: same bytes, same importer. A modified source digest still refuses
+    /// to overwrite the native session.
+    fn identical_migration(&self, incoming: &Session) -> Result<Option<Session>> {
+        let (Some(version), Some(digest)) = (
+            incoming.metadata.migration_version,
+            incoming.metadata.migration_source_digest.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        if !self.path_for(&incoming.id).exists() {
+            return Ok(None);
+        }
+        let (mut existing, contents) = self.read_session(&incoming.id)?;
+        let same_source = existing.metadata.migration_version == Some(version)
+            && existing.metadata.migration_source_digest.as_deref() == Some(digest);
+        if !same_source {
+            return Ok(None);
+        }
+        // Mirror `load`: the returned session is usable for a later save.
+        Self::reconcile_loaded_history(&mut existing);
+        self.known
+            .borrow_mut()
+            .insert(existing.id.clone(), contents);
+        Ok(Some(existing))
     }
 
     fn reconcile_loaded_history(session: &mut Session) {
@@ -6707,6 +6757,19 @@ mod tests {
         assert_eq!(latest.id, "older");
         assert!(dir.path().join("sessions/newer.json").exists());
         assert!(!dir.path().join("sessions/newer.corrupt").exists());
+        // The corrupt candidate is skipped, but the caller can still surface
+        // that it was unreadable instead of silently losing it.
+        let errors = store.last_read_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].id, "newer");
+        assert_eq!(errors[0].path, dir.path().join("sessions/newer.json"));
+
+        // `list` skips the damaged file too, and leaves the same diagnostic
+        // available instead of swallowing it.
+        assert_eq!(store.list().unwrap().len(), 1);
+        let errors = store.last_read_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].id, "newer");
     }
 
     #[test]
@@ -6729,6 +6792,64 @@ mod tests {
         assert_eq!(store.list().unwrap().len(), 1);
         let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
         assert_eq!(index["version"], json!(SESSION_INDEX_VERSION));
+    }
+
+    #[test]
+    fn a_corrupt_index_file_is_rebuilt_from_the_session_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("indexed".into()));
+        session.id = "indexed".into();
+        session.messages = vec![Message::user("hello")];
+        store.save(&session).unwrap();
+
+        fs::write(store.index_path(), "{ this is not an index").unwrap();
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "indexed");
+
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(index["version"], json!(SESSION_INDEX_VERSION));
+        assert_eq!(index["entries"][0]["id"], json!("indexed"));
+    }
+
+    #[test]
+    fn list_and_search_keep_updated_at_order_across_index_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        for (id, updated_at) in [("z-oldest", 10u64), ("a-newest", 30), ("m-middle", 20)] {
+            let mut session = store.create(Some("match".into()));
+            session.id = id.into();
+            session.updated_at = updated_at;
+            session.messages = vec![Message::user("hello")];
+            store.save(&session).unwrap();
+        }
+
+        // The first list rebuilds from a cold index; the second is served by
+        // the cached projection. Both must use the same sort key.
+        fs::remove_file(store.index_path()).unwrap();
+        let cold: Vec<String> = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        let warm: Vec<String> = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(cold, vec!["a-newest", "m-middle", "z-oldest"], "{cold:?}");
+        assert_eq!(warm, cold, "an index hit must not change ordering");
+
+        let searched: Vec<String> = store
+            .search("match")
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(searched, cold, "search must use the same order");
     }
 
     #[test]
@@ -6796,6 +6917,26 @@ mod tests {
         let second = fs::read_to_string(&path).unwrap();
         assert_eq!(second.lines().count(), 9);
         assert!(second.contains("again"));
+        // Incremental append: the trailing `last-prompt` line is removed and
+        // the new records are appended, so the prior conversation bytes survive
+        // verbatim. A full rewrite would mint fresh uuids/timestamps and fail
+        // this prefix check.
+        let first_without_prompt: String = first
+            .lines()
+            .take(first.lines().count() - 1)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(
+            second.starts_with(&first_without_prompt),
+            "append must preserve the previous transcript prefix:\n{second}"
+        );
+        assert!(
+            second
+                .lines()
+                .last()
+                .is_some_and(|line| line.starts_with("{\"type\":\"last-prompt\"")),
+            "the prompt metadata line must stay last:\n{second}"
+        );
         let imported = session_jsonl::import(&path, Some(session.id.as_str())).unwrap();
         let expected: Vec<&str> = session
             .messages
@@ -6808,6 +6949,20 @@ mod tests {
             .map(|m| m.content.as_str())
             .collect();
         assert_eq!(actual, expected, "resume must reproduce the messages");
+        assert_eq!(
+            imported.messages.len(),
+            4,
+            "incremental append kept every turn"
+        );
+        assert_eq!(
+            store
+                .load(&session.id)
+                .unwrap()
+                .metadata
+                .legacy_mirror_lines,
+            Some(9),
+            "the append bookkeeping must record the actual line count"
+        );
 
         session.rewind_to(2).unwrap();
         store.save(&session).unwrap();
@@ -6822,6 +6977,36 @@ mod tests {
                 .legacy_mirror_source_messages,
             Some(2)
         );
+    }
+
+    /// An external edit breaks the persisted tail bookkeeping, so the append
+    /// attempt is skipped and the whole mirror is atomically rewritten.
+    #[test]
+    fn an_externally_edited_mirror_falls_back_to_a_full_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let store = SessionStore::new_with_legacy_home(dir.path().join("data"), Some(home.clone()))
+            .unwrap();
+        let mut session = store.create(None);
+        let cwd = dir.path().join("work");
+        session.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+        session.messages = vec![Message::user("first"), Message::assistant("answer".into())];
+        store.save(&session).unwrap();
+        let path = session_jsonl::legacy_transcript_path(&home, &cwd, &session.id);
+        let mut tampered = fs::read_to_string(&path).unwrap();
+        tampered.push_str("{\"type\":\"garbage\"}\n");
+        fs::write(&path, tampered).unwrap();
+
+        session.messages.push(Message::user("second"));
+        session.messages.push(Message::assistant("again".into()));
+        store.save(&session).unwrap();
+
+        let rewritten = fs::read_to_string(&path).unwrap();
+        assert_eq!(rewritten.lines().count(), 9);
+        assert!(!rewritten.contains("garbage"), "{rewritten}");
+        assert_eq!(rewritten.matches("\"again\"").count(), 1, "{rewritten}");
+        let imported = session_jsonl::import(&path, Some(session.id.as_str())).unwrap();
+        assert_eq!(imported.messages.len(), 4);
     }
 
     #[test]
@@ -6968,8 +7153,53 @@ mod tests {
         assert_eq!(loaded.name.as_deref(), Some("Named"));
         assert_eq!(loaded.metadata.tag.as_deref(), Some("work"));
         assert_eq!(loaded.metadata.migration_source.as_deref(), source.to_str());
+        assert_eq!(
+            loaded.metadata.migration_version,
+            Some(session_jsonl::MIGRATION_VERSION)
+        );
+        assert!(loaded.metadata.migration_source_digest.is_some());
         assert_eq!(fs::read(&source).unwrap(), before);
-        assert!(locator.migrate_jsonl(&source, None).is_err());
+
+        // Re-running the same migration is a success no-op, not an overwrite.
+        let repeated = locator.migrate_jsonl(&source, None).unwrap();
+        assert_eq!(repeated.id, migrated.id);
+        assert_eq!(repeated.name.as_deref(), Some("Named"));
+        assert_eq!(
+            repeated.metadata.migration_source,
+            loaded.metadata.migration_source
+        );
+        assert_eq!(fs::read(&source).unwrap(), before);
+    }
+
+    /// A same-id import whose source bytes changed must still refuse to
+    /// overwrite the native session: only the identical-source case no-ops.
+    #[test]
+    fn import_of_a_changed_source_with_the_same_id_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let locator = SessionLocator::new(dir.path()).unwrap();
+        let source = dir.path().join("legacy.jsonl");
+        fs::write(
+            &source,
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"changed-id\",\"message\":{\"content\":\"first\"}}\n",
+        )
+        .unwrap();
+        locator.import_legacy(&source, None).unwrap();
+
+        fs::write(
+            &source,
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"changed-id\",\"message\":{\"content\":\"different\"}}\n",
+        )
+        .unwrap();
+        let error = locator
+            .import_legacy(&source, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("did not overwrite"), "{error}");
+        assert_eq!(
+            locator.load("changed-id").unwrap().messages[0].content,
+            "first",
+            "the existing native session must survive the refused overwrite"
+        );
     }
 
     #[test]
@@ -9125,8 +9355,15 @@ mod tests {
         );
         assert_eq!(fs::read(&source).unwrap(), before);
 
-        // A second import must not clobber the native session.
-        assert!(locator.import_legacy(&source, None).is_err());
+        // A second import of the same source is a success no-op and must not
+        // clobber (or even rewrite) the native session.
+        let repeated = locator.import_legacy(&source, None).unwrap();
+        assert_eq!(repeated.id, imported.id);
+        assert_eq!(repeated.messages.len(), 2);
+        assert_eq!(
+            repeated.metadata.migration_source_digest,
+            imported.metadata.migration_source_digest
+        );
         assert_eq!(fs::read(&source).unwrap(), before);
 
         // Reading is also side-effect free.

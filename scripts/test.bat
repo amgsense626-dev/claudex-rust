@@ -8,6 +8,7 @@ if not "%~3"=="" goto invalid
 if /i "%~1"=="unit" goto unit
 if /i "%~1"=="integration" goto integration
 if /i "%~1"=="specific" goto specific
+if /i "%~1"=="serial" goto serial
 if not "%~2"=="" goto invalid
 if "%~1"=="" goto run
 if /i "%~1"=="all" goto run
@@ -33,6 +34,12 @@ if "%~2"=="" goto invalid
 set "harness=-- --nocapture"
 goto named
 
+:serial
+set "targets=--bin claudex"
+set "harness=-- --test-threads=1"
+if "%~2"=="" goto run
+goto named
+
 :verbose
 set "harness=-- --nocapture --test-threads=1"
 goto run
@@ -47,6 +54,7 @@ echo   all                    Run all tests ^(default^)
 echo   unit [filter]          Run unit tests in the claudex binary
 echo   integration [target]   Run all integration targets or one named target
 echo   specific filter        Run matching tests across targets, with output
+echo   serial [filter]        Run binary unit tests with one test thread
 echo   verbose                Show test output and use one test thread
 echo   nocapture              Show test output with normal parallelism
 set "rc=0"

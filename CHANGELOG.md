@@ -8,13 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- Capability-tier model selection (`fast` / `balance` / `quality`) with configured aliases, replacing the family-name model picker.
+- Capability-tier model selection (`fast` / `balance` / `quality`) through `modelSelection`, `modelTier` (`model_tier`), and explicit `modelAliases`; agent `model` values are opaque deployment IDs, `inherit`, or configured aliases.
+- Model metadata catalog (`model_catalog.rs`) with provider-scoped capabilities, context/output/thinking limits, pricing, conservative unknown-model defaults, and an optional replaceable table. Known IDs use prefix plus recognised version/provider suffix matching; unknown IDs never inherit a family from a substring.
+- Shared atomic writer (`fs_atomic.rs`) for settings, plugin state, and task-store documents. It writes a sibling temp file, fsyncs, optionally applies an ACL, and commits with `tempfile::persist`, so a failed commit leaves the previous document intact.
+- Session index sidecar (`.sessions-index.json`) for `list`, `latest`, and `search`. Entries are validated by schema version, size, mtime, and content hash; a warm index lists many sessions without reading their bodies.
+- In-process OAuth refresh single-flight keyed by config directory. Concurrent 401 refreshes queue, re-read storage, adopt another caller's token, and otherwise perform exactly one token POST.
+- Error-log sink groundwork: a 100-entry in-memory ring, a bounded pre-sink event queue with eviction count, a turn-scoped watermark, and an append-only JSONL file sink at the config directory's `error.log`.
 - Keyboard-accessible bypass mode in the `Shift+Tab` permission cycle for local sessions, still subject to policy and remote-session restrictions.
 - Semantic diff colouring, surface contrast separation, and an extended theme resolver in the TUI.
 - Agent resource limits (turns, tokens, duration, tool timeout) and bounded diagnostics retention.
 
 ### Changed
-- Agent `model` values are opaque deployment references; `modelTier` is the capability selector. Legacy family names are no longer rewritten for agent definitions.
+- Agent `model` values are opaque deployment references; `modelTier` is the capability selector. Legacy family names are no longer rewritten for agent definitions. Child selection is: call selectors → run override → agent definition → `CLAUDE_CODE_SUBAGENT_MODEL` → parent; an unmapped tier inherits the parent and a cross-provider mapping is refused.
+- Effort resolves in one documented order: `CLAUDE_CODE_EFFORT_LEVEL` → the current in-process choice (`/effort` over `--effort`, then agent `effort`, then `--thinking enabled` implied `high`) → saved `effortLevel`/disabled setting → provider default. `auto`/`unset` in the environment masks the session preference.
+- TUI first pass: the same prompt marker and bottom rule during a busy turn, permission cycling without interrupting a reply, `/effort` and `/model` pickers, transcript/read/find/expand flows, and extended theme handling. The second TUI pass is not complete; account catalogs, live cancellation, and some remaining interactive pickers are still migration work.
 - Busy-turn composer uses the same prompt marker and keeps its bottom rule while a draft is present.
 - Thinking/effort resolution now respects provider capabilities, advertises ignored budgets, and degrades safely at budget boundaries.
 - Windows credential files for custom API keys and OAuth sidecars inherit the hardened DACL used by `oauth.json`.
@@ -28,10 +35,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - MCP `resources/list` omits an empty `params` object, matching the legacy wire.
 - `--effort max` / thinking budgets and provider-specific effort fields stay consistent between the status line and the request body.
 
+### Security
+- Persistent documents (settings, plugin state, task store) share one atomic commit path; a failed commit never deletes the previous file.
+- OAuth refresh callers in one process collapse to a single exchange and adopt the winning credential; the remaining cross-process window is narrowed by re-reading storage before the write and recovered by the 401 retry path.
+- Credential files keep the hardened Windows DACL, and diagnostics continue to report credential sources without printing secret values.
+
+### Known Limitations
+- Three timing-sensitive tests are known to be flaky when the whole suite runs with default parallelism: the session-index warm-list timing check, the MCP `headersHelper` deadline check, and the MCP loopback OAuth flow/reconnect check. They pass with `--test-threads=1` or in their module's serial lock; see [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment).
+- The TUI second pass is incomplete (account catalogs, live cancellation, some interactive pickers).
+- OAuth refresh is single-flight within one process only; a cross-process refresh lock file is not implemented. Concurrent processes rely on the storage re-read, CAS before write, and the 401 retry path.
+- The model catalog is built-in; unknown IDs use conservative provider defaults or the owning module's legacy fallback rather than being inferred from their spelling.
+
 ### Documentation
 - Added ARCHITECTURE.md with system design documentation
 - Added CONTRIBUTING.md with development guidelines
 - Added comprehensive CHANGELOG.md
+- Updated README with capability-tier models, effort precedence, bypass/TUI behavior, and clean-environment testing.
 
 ## [0.1.0] - 2024-11-28
 

@@ -3420,12 +3420,28 @@ fn headless_sdk_command(
 
 /// `modelSupportsAdaptiveThinking` (`src/utils/thinking.ts:113-140`).
 ///
+/// Phase 2: a catalog-known id answers from
+/// [`ModelCatalog::lookup_known`](crate::model_catalog::ModelCatalog::lookup_known)
+/// (`capabilities.adaptive_thinking`). Only an unknown id falls back to the
+/// legacy canonical-name heuristic. That asymmetry is deliberate: the legacy
+/// unknown-model default is `true` on the first-party wire, while the
+/// catalog's conservative default is `false`, so it cannot be used here.
+///
 /// The capability override pins are a 3P-only env contract with no Rust
 /// equivalent in this build; the canonical-name allowlist and the
 /// unknown-model default are the parts the SDK row needs, and they match
 /// legacy's first-party/foundry arm (default true) versus Bedrock/Vertex
 /// (default false).
 pub fn model_supports_adaptive_thinking(model: &str, kind: crate::api::ProviderKind) -> bool {
+    if let Some(descriptor) = crate::model_catalog::catalog().lookup_known(model, kind) {
+        return descriptor.capabilities.adaptive_thinking;
+    }
+    legacy_model_supports_adaptive_thinking(model, kind)
+}
+
+/// Pre-catalog `modelSupportsAdaptiveThinking`, retained as the unknown-id
+/// fallback and the differential-test oracle.
+fn legacy_model_supports_adaptive_thinking(model: &str, kind: crate::api::ProviderKind) -> bool {
     let canonical = crate::api::canonical_model_name(model);
     if canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6") {
         return true;
@@ -4484,6 +4500,85 @@ mod tests {
             rows[6].description,
             "Show the total cost and duration of the current session"
         );
+    }
+
+    #[test]
+    fn adaptive_thinking_prefers_catalog_and_falls_back_for_unknown_ids() {
+        use crate::api::ProviderKind;
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        let claude_ids = [
+            "claude-opus-4-6",
+            "claude-sonnet-4-6",
+            "claude-opus-4-5",
+            "claude-sonnet-4-5",
+            "claude-haiku-4-5",
+            "claude-3-7-sonnet-20250219",
+            "claude-3-5-sonnet-20241022",
+            "us.anthropic.claude-opus-4-6-v1:0",
+            "claude-sonnet-4-6@20250929",
+        ];
+        for provider in [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+        ] {
+            for id in claude_ids {
+                let descriptor = catalog
+                    .lookup_known(id, provider)
+                    .unwrap_or_else(|| panic!("{id} must resolve for {provider:?}"));
+                let legacy = legacy_model_supports_adaptive_thinking(id, provider);
+                assert_eq!(
+                    descriptor.capabilities.adaptive_thinking, legacy,
+                    "descriptor {id} {provider:?}"
+                );
+                assert_eq!(
+                    model_supports_adaptive_thinking(id, provider),
+                    legacy,
+                    "{id} {provider:?}"
+                );
+            }
+        }
+        for provider in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses] {
+            for id in ["gpt-4o", "gpt-5.4", "o3", "o1-mini"] {
+                let descriptor = catalog.lookup_known(id, provider).unwrap();
+                assert_eq!(
+                    model_supports_adaptive_thinking(id, provider),
+                    legacy_model_supports_adaptive_thinking(id, provider),
+                    "{id} {provider:?}"
+                );
+                assert_eq!(
+                    descriptor.capabilities.adaptive_thinking,
+                    legacy_model_supports_adaptive_thinking(id, provider),
+                    "descriptor {id} {provider:?}"
+                );
+            }
+        }
+
+        // Unknown ids keep the legacy heuristic, not the catalog's conservative
+        // default: first-party stays `true`, Bedrock/Vertex is `false`.
+        for (id, provider, expected) in [
+            ("custom-pinned-model", ProviderKind::Anthropic, true),
+            ("custom-pinned-model", ProviderKind::Bedrock, false),
+            ("my-opus-4-6-clone", ProviderKind::Anthropic, true),
+            ("claude-opus-4-6-preview", ProviderKind::Anthropic, true),
+            ("gpt-4o-clone", ProviderKind::OpenAiChat, true),
+        ] {
+            assert!(
+                catalog.lookup_known(id, provider).is_none(),
+                "{id} {provider:?} must be unknown"
+            );
+            assert!(
+                !catalog
+                    .default_descriptor(provider)
+                    .capabilities
+                    .adaptive_thinking
+            );
+            assert_eq!(
+                model_supports_adaptive_thinking(id, provider),
+                expected,
+                "{id} {provider:?}"
+            );
+        }
     }
 
     #[test]

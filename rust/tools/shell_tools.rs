@@ -6125,51 +6125,63 @@ mod tests {
     /// the shared state between the turn and the task.
     #[test]
     fn background_command_survives_the_call_and_its_output_file_grows() {
-        let (dir, mut workspace) = workspace();
-        let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
-        let output = execute_with_background(
-            &mut workspace,
-            "Bash",
-            &json!({
-                "command": "printf 'first\\n'; sleep 0.2; printf 'second\\n'; sleep 0.2; printf 'third\\n'",
-                "description": "Grow after the turn",
-                "run_in_background": true
-            }),
-            &|| false,
-            Some(&tasks),
-            None,
-        )
-        .unwrap();
-        let id = background_task_id(&output);
-        let path = tasks.output_path(&id);
-        // The tool call is already over. Every byte observed from here was
-        // produced by a task that outlived it.
-        let grew = wait_for(
-            || {
-                let text = tasks.read_output(&id);
-                text.contains("second") || text.contains("third")
-            },
-            Duration::from_secs(10),
-        );
-        assert!(grew, "output never advanced after the call returned");
-        assert!(
-            wait_for(
-                || tasks.read_output(&id).contains("third"),
-                Duration::from_secs(10)
-            ),
-            "task output: {:?}",
-            tasks.read_output(&id)
-        );
-        let settled = tasks
-            .wait(&id, Duration::from_secs(10), &|| false)
-            .unwrap()
-            .expect("task stays registered");
-        assert_eq!(settled.status, "completed", "{settled:?}");
-        assert_eq!(settled.exit_code, Some(0));
-        assert_eq!(
-            fs::read_to_string(&path).unwrap_or_default(),
-            "first\nsecond\nthird\n"
-        );
+        // The registry itself is per-test (`dir/tasks`), so no task is shared
+        // between tests. Shell resolution, however, reads process state (the
+        // cwd, the memoized shell config and the `BASH_*` environment), which
+        // other tests mutate under the one binary-wide lock. Hold that lock for
+        // the whole call so this test never runs from another test's temporary
+        // cwd or with its transient environment.
+        {
+            let _process = crate::test_support::CwdGuard::hold();
+            let (dir, mut workspace) = workspace();
+            let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
+            let output = execute_with_background(
+                &mut workspace,
+                "Bash",
+                &json!({
+                    "command": "printf 'first\\n'; sleep 0.2; printf 'second\\n'; sleep 0.2; printf 'third\\n'",
+                    "description": "Grow after the turn",
+                    "run_in_background": true
+                }),
+                &|| false,
+                Some(&tasks),
+                None,
+            )
+            .unwrap();
+            let id = background_task_id(&output);
+            let path = tasks.output_path(&id);
+            // The tool call is already over. Every byte observed from here was
+            // produced by a task that outlived it.
+            let grew = wait_for(
+                || {
+                    let text = tasks.read_output(&id);
+                    text.contains("second") || text.contains("third")
+                },
+                Duration::from_secs(10),
+            );
+            assert!(grew, "output never advanced after the call returned");
+            assert!(
+                wait_for(
+                    || tasks.read_output(&id).contains("third"),
+                    Duration::from_secs(10)
+                ),
+                "task output: {:?}",
+                tasks.read_output(&id)
+            );
+            let settled = tasks
+                .wait(&id, Duration::from_secs(10), &|| false)
+                .unwrap()
+                .expect("task stays registered");
+            assert_eq!(settled.status, "completed", "{settled:?}");
+            assert_eq!(settled.exit_code, Some(0));
+            assert_eq!(
+                fs::read_to_string(&path).unwrap_or_default(),
+                "first\nsecond\nthird\n"
+            );
+        }
+        // The guard is gone; the next test (in this binary or a sibling module)
+        // must be able to take the same lock.
+        crate::test_support::assert_process_env_guard_released();
     }
 
     /// `TaskStop`/`stopTask` kill the process tree, and the pump join in
@@ -6310,61 +6322,70 @@ mod tests {
 
     #[test]
     fn run_in_background_spawns_a_registered_task() {
-        let (dir, mut workspace) = workspace();
-        let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
-        let output = execute_with_background(
-            &mut workspace,
-            "Bash",
-            &json!({
-                "command": "echo background-hello",
-                "description": "Say hello in the background",
-                "run_in_background": true
-            }),
-            &|| false,
-            Some(&tasks),
-            None,
-        )
-        .unwrap();
-        assert!(
-            output.starts_with("Command running in background with ID: "),
-            "{output}"
-        );
-        let id = output
-            .split("ID: ")
-            .nth(1)
-            .and_then(|rest| rest.split('.').next())
-            .expect("task id in the spawn result")
-            .to_owned();
-        let task = tasks
-            .wait(&id, Duration::from_secs(10), &|| false)
-            .unwrap()
-            .expect("task stays registered");
-        assert_eq!(task.description, "Say hello in the background");
-        assert!(
-            matches!(task.status.as_str(), "completed" | "failed"),
-            "{}",
-            task.status
-        );
-        assert!(
-            tasks.read_output(&id).contains("background-hello"),
-            "task output: {:?} exit={:?} error={:?} file={:?} exists={}",
-            tasks.read_output(&id),
-            task.exit_code,
-            task.error,
-            tasks.output_path(&id),
-            tasks.output_path(&id).is_file(),
-        );
-        // Without a registry the same request fails rather than silently
-        // running foreground.
-        assert!(
-            execute(
+        // See `background_command_survives_the_call_and_its_output_file_grows`:
+        // the registry is per-test, but shell resolution reads process-wide cwd
+        // and environment state, so hold the binary-wide lock (and pin the cwd)
+        // for the whole test.
+        {
+            let _process = crate::test_support::CwdGuard::hold();
+            let (dir, mut workspace) = workspace();
+            let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
+            let output = execute_with_background(
                 &mut workspace,
                 "Bash",
-                &json!({"command":"echo hi", "run_in_background": true}),
+                &json!({
+                    "command": "echo background-hello",
+                    "description": "Say hello in the background",
+                    "run_in_background": true
+                }),
                 &|| false,
+                Some(&tasks),
+                None,
             )
-            .is_err()
-        );
+            .unwrap();
+            assert!(
+                output.starts_with("Command running in background with ID: "),
+                "{output}"
+            );
+            let id = output
+                .split("ID: ")
+                .nth(1)
+                .and_then(|rest| rest.split('.').next())
+                .expect("task id in the spawn result")
+                .to_owned();
+            let task = tasks
+                .wait(&id, Duration::from_secs(10), &|| false)
+                .unwrap()
+                .expect("task stays registered");
+            assert_eq!(task.description, "Say hello in the background");
+            assert!(
+                matches!(task.status.as_str(), "completed" | "failed"),
+                "{}",
+                task.status
+            );
+            assert!(
+                tasks.read_output(&id).contains("background-hello"),
+                "task output: {:?} exit={:?} error={:?} file={:?} exists={}",
+                tasks.read_output(&id),
+                task.exit_code,
+                task.error,
+                tasks.output_path(&id),
+                tasks.output_path(&id).is_file(),
+            );
+            // Without a registry the same request fails rather than silently
+            // running foreground.
+            assert!(
+                execute(
+                    &mut workspace,
+                    "Bash",
+                    &json!({"command":"echo hi", "run_in_background": true}),
+                    &|| false,
+                )
+                .is_err()
+            );
+        }
+        // The guard is gone; the next test must be able to take the same lock.
+        crate::test_support::assert_process_env_guard_released();
     }
 
     /// `processBashCommand.tsx:26`: `!` runs PowerShell only when the tool gate

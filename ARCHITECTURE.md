@@ -74,6 +74,25 @@ Claudex is a Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completi
 - Anthropic (Messages API v1)
 - OpenAI-compatible endpoints (Chat Completions)
 
+**OAuth refresh single-flight.** `auth::refresh_stored_oauth` keys an in-process refresh mutex by config directory. The first caller performs the token exchange after re-reading `oauth.json`; concurrent callers queue on the same mutex, re-read the file, and adopt the winning token instead of posting a second refresh. The write is guarded by a compare-before-commit check. A cross-process lock file is not implemented: another process can still write between the final read and the rename, which the storage re-read and the 401 retry path narrow and recover. `api::ApiClient` refreshes at most once per request run. `apiKeyHelper` execution has a separate single-flight (`API_KEY_HELPER_RUN`) so concurrent cold reads run the helper once.
+
+### Model Catalog and Capability Tiers (`model_catalog.rs`, `model_tiers.rs`)
+
+**Purpose**: Provider-neutral model metadata and the agent/tool capability selector.
+
+**ModelCatalog**:
+- A provider-scoped table of `ModelDescriptor` values: capability bits, context window, default/upper output limits, thinking-budget ceiling, optional pricing, and display name.
+- `lookup_known` matches a raw ID by prefix plus a recognised version/provider suffix; an unknown ID never inherits a family from a substring. `lookup` falls back to the provider's conservative default descriptor.
+- `catalog()` returns the installed override when present, otherwise the built-in table. `install` is the single replacement seam; `main.rs` does not need to call it.
+- Consumers: request beta/feature gates call `lookup_known` and keep their legacy branch for unknown IDs; compact/context calculations use `lookup` for context, output, and thinking limits; provider request building reads the same capability bits.
+
+**Capability tiers**:
+- `ModelTier::{Fast, Balance, Quality}` with case-insensitive parsing.
+- `AgentModelRoutes::select` resolves either an opaque `model` reference or a `modelTier`; supplying both is an error.
+- `modelSelection.<tier>` binds a capability to a deployment. An unmapped tier or `inherit` resolves to the parent; a mapping bound to a different or unverified provider is refused.
+- `modelAliases` is interpreted only for explicit entries. A string value may name a capability or an exact deployment; the object form `{ "model": ..., "tier": ... }` attaches a capability to an opaque ID.
+- The selected model is checked against the session's model policy before it is returned.
+
 ### Session Management (`session.rs`, `session_jsonl.rs`)
 
 **Purpose**: Conversation state persistence and retrieval.
@@ -92,6 +111,16 @@ Claudex is a Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completi
 - Export (without credentials)
 
 **Migration**: Legacy JSONL sessions can be imported via `--migrate-session` (one-way, with validation).
+
+**Session index.** `SessionStore` keeps a hidden `.sessions-index.json` sidecar beside the session files. It is a cache, never the source of truth:
+
+- `SessionIndex` carries a whole-file schema version; each `SessionIndexEntry` also carries its own version and a list-relevant projection of one session.
+- `refresh_index` scans `*.json` files while skipping the sidecar, validates each entry by version, file size, and mtime, and recomputes an FNV-1a content hash when the stamp moved. A changed body triggers a full read and rebuild; a moved mtime with the same hash updates only the stamp.
+- Entries for files no longer present are dropped. The rebuilt index is committed atomically; a failed index write is reported but does not fail the listing.
+- `list`, `latest`, and `search` read the index; a warm index can list a thousand sessions without parsing session bodies. `save` updates the entry for the saved session.
+- Damaged session files are recorded as read errors and skipped without renaming them.
+
+**Atomic persistence (`fs_atomic.rs`).** One writer backs settings, plugin state, and task-store documents. It creates a temporary file in the destination's own directory, writes and optionally fsyncs the bytes, preserves the existing permissions, optionally applies an ACL callback, and commits with `tempfile::persist`. On Windows, `persist` uses `MOVEFILE_REPLACE_EXISTING`; a failed commit drops the temp file and leaves the previous destination untouched. Callers must create the parent directory; the writer deliberately does not resolve symlinks. `auth.rs`, `model_runtime.rs`, and `doge_config.rs` still carry their own writers and are migration candidates.
 
 ### Tool System (`tools/mod.rs`, `tools/*.rs`)
 
@@ -161,6 +190,12 @@ claudex mcp resource CONFIG SERVER URI
 - stdout (foreground requests)
 - Background logs (`~/.claudex/background/`)
 - Remote transport (WebSocket, CCR v2)
+
+**Error log sink (`error_log.rs`)**:
+- A process-global `ErrorLogState` holds a 100-entry in-memory ring, a bounded 1024-event pre-sink queue, the attached sink, an eviction counter, and the last API request marker.
+- `log_error` appends to the ring and either forwards to the attached sink or queues the event. Sink callbacks run after the state lock is released, so a sink that logs again cannot deadlock.
+- `attach_error_log_sink` is idempotent: the first sink wins, and queued events are replayed outside the lock. `attach_default_file_sink` installs the append-only JSONL `FileErrorLogSink` at `<config>/error.log`; the sink has its own write lock so concurrent callbacks cannot interleave lines.
+- `ErrorLogWatermark` plus `errors_since` scope `error_during_execution.errors[]`-style reads to the current turn. `main` attaches the default file sink as early as possible and logs the final run error; a missing or unwritable config directory is non-fatal.
 
 ### Hooks System (`hooks.rs`)
 
@@ -275,6 +310,83 @@ Session Persist
 Output Rendering
 ```
 
+### Model and Effort Resolution Flow
+
+```
+Model selection                          Effort selection
+  CLI --model / env / settings             CLI --effort / /effort / agent effort
+        ↓                                        ↓
+  ModelRuntime.selected_model               ModelRuntime.app_effort
+        ↓                                        ↓
+  AgentModelRoutes.select                   EffortEnv.resolve(env, app)
+  (tier or opaque ID, policy check)         (env auto/unset masks app)
+        ↓                                        ↓
+  Provider deployment                       RichOptions.effort
+        ↓                                        ↓
+  ApiClient request                         Provider adapter fields
+                                            (output_config.effort,
+                                             reasoning_effort, thinking budget)
+```
+
+Known model IDs consult `ModelCatalog` for capabilities and limits; unknown IDs use the conservative descriptor or the owning module's legacy fallback. Model and effort are resolved for the next request, so an in-flight request is never restarted by `/effort` or `/model`.
+
+### Session Listing Flow (Index)
+
+```
+list / latest / search
+        ↓
+  refresh_index
+        ├─ load .sessions-index.json (version check)
+        ├─ scan *.json except the sidecar
+        ├─ validate entry: version, size, mtime
+        ├─ if stamp moved: FNV-1a content hash
+        │     ├─ same hash → update stamp only
+        │     └─ changed   → full read, rebuild entry
+        ├─ drop entries for missing files
+        └─ write index atomically on change
+        ↓
+  SessionSummary rows / latest session
+        ↓
+  full Session read only when the caller asks for content
+```
+
+### OAuth Refresh Flow (Single-Flight)
+
+```
+provider returns 401
+        ↓
+  ApiClient refresh (at most once per request run)
+        ↓
+  refresh_stored_oauth(config_dir, failed_token)
+        ↓
+  acquire per-config-dir in-process flight mutex
+        ↓
+  re-read oauth.json
+        ├─ another caller stored a different token → adopt it
+        ├─ locally fresh / no refresh token / wrong scopes → stop
+        └─ otherwise → one token POST
+                          ↓
+                    compare-before-commit write
+                          ↓
+                    release mutex; queued callers re-read/adopt
+```
+
+### Error Logging Flow
+
+```
+log_error / log_mcp_error / log_mcp_debug
+        ↓
+  process-global state lock
+        ├─ append to 100-entry ring
+        └─ sink attached?
+             ├─ yes → clone sink, unlock, forward
+             └─ no  → bounded 1024-event queue (count evictions)
+        ↓
+  FileErrorLogSink: append one JSONL line to <config>/error.log
+        ↑
+  main attaches the file sink at startup and replays queued events
+```
+
 ### Interactive REPL Flow
 
 ```
@@ -328,9 +440,14 @@ main
  ├─ bootstrap
  ├─ cli_args
  ├─ config
+ │   ├─ fs_atomic (atomic document commits)
  │   └─ doge_config (legacy compatibility)
- ├─ auth
+ ├─ auth (OAuth single-flight, API-key helper cache)
+ ├─ model_catalog
+ ├─ model_tiers
+ │   └─ routes (agent model/tier resolution)
  ├─ session
+ │   ├─ index (.sessions-index.json)
  │   ├─ session_jsonl
  │   └─ messages
  ├─ api
@@ -343,7 +460,8 @@ main
  │   └─ child_mcp
  ├─ output
  │   ├─ tty
- │   └─ print_io
+ │   ├─ print_io
+ │   └─ error_log (ring, queue, JSONL sink)
  └─ hooks
 ```
 
@@ -368,7 +486,7 @@ main
 - Auth (OAuth PKCE flow)
 
 **Partially Ported**:
-- TUI (interactive mode works, some pickers remain)
+- TUI (first pass is functional; the second pass, including account catalogs, live cancellation, and some interactive pickers, is incomplete)
 - Plugins (prompt-only, no native components)
 - Hooks (command/HTTP, agent hooks declared)
 
@@ -410,6 +528,12 @@ cargo test --test session      # Specific integration test
 cargo fmt --check              # Code formatting
 cargo clippy                   # Linting
 ```
+
+### Clean and serial test runs
+
+Tests that resolve model names, effort, fast mode, or credentials read the process environment. Remove host-injected `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, and `DOGE_*` variables before a representative run. On Windows PowerShell, use `Remove-Item Env:NAME -ErrorAction SilentlyContinue`; do not print variable values.
+
+Process-global state (current directory, environment, background registry, hook stores, error ring) and loopback sockets need one test thread. Run the groups through `scripts\test.bat serial [filter]`, which is `cargo test --bin claudex -- --test-threads=1` with an optional filter. The timing-sensitive trio called out in the changelog is the session-index warm-list check, the MCP `headersHelper` deadline check, and the MCP loopback OAuth flow/reconnect check; they pass in the serial lane.
 
 ## Performance Considerations
 
@@ -495,5 +619,5 @@ cargo clippy                   # Linting
 
 ---
 
-**Last Updated**: 2024-11-28  
-**Version**: 0.1.0
+**Last Updated**: 2026-12-02  
+**Version**: 0.2.0 (Unreleased changes)

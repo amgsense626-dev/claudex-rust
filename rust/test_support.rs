@@ -241,6 +241,29 @@ pub fn process_env_guard() -> std::sync::MutexGuard<'static, ()> {
     crate::env_guard::lock_test_env()
 }
 
+/// Assert that a test's [`process_env_guard`] was actually released.
+///
+/// Call this only **after** the test's own guard has been dropped: the mutex is
+/// not reentrant, so calling it while still holding the guard would block. A
+/// second thread acquires the same lock; success proves the next test can take
+/// it. The wait is bounded so a leaked guard fails loudly instead of hanging the
+/// whole test binary, which is this repository's FAIL-not-skip rule.
+///
+/// Another serialized test may legitimately hold the lock for a moment, so this
+/// waits rather than requiring the lock to be free at once.
+pub fn assert_process_env_guard_released() {
+    let (released, wait) = std::sync::mpsc::channel();
+    let probe = std::thread::spawn(move || {
+        let _guard = process_env_guard();
+        let _ = released.send(());
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the process-wide env/cwd lock was not released after the test dropped its guard");
+    probe
+        .join()
+        .expect("the lock-release probe thread panicked while acquiring the lock");
+}
+
 /// The process-wide guard for tests that change (or depend on) the process
 /// current directory.
 ///

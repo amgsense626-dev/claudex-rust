@@ -1,17 +1,49 @@
-//! Phase 1 model metadata catalog.
+//! Model metadata catalog.
 //!
-//! The table below is a descriptor view of judgments that already live in
-//! `providers.rs`, `api.rs` and `compact.rs`. It does not replace those
-//! judgments yet: each call site consults this catalog first and then falls
-//! back to its original branch when [`ModelCatalog::lookup_known`] returns
-//! `None` (an id the table does not recognise). That keeps production behaviour
-//! byte-for-byte identical while the table is validated by differential tests
-//! in the owning modules.
+//! Phase 2 makes the catalog authoritative for the call sites wired so far:
+//!
+//! * `compact.rs` resolves context window, max-output limits and the thinking
+//!   budget ceiling through [`ModelCatalog::lookup`], so a model the table does
+//!   not know gets the provider's conservative default rather than a duplicated
+//!   in-module family table.
+//! * `structured_io.rs` answers `model_supports_adaptive_thinking` from
+//!   [`ModelCatalog::lookup_known`]; only an unknown id falls back to the
+//!   legacy heuristic (whose Anthropic default is `true`, unlike the
+//!   conservative default here).
+//! * `providers.rs` (effort, thinking support/adaptive, thinking budget) and
+//!   `api.rs` (the `standard_beta` / 1M-context beta gates) keep the Phase 1
+//!   wiring: catalog first, legacy predicate as the unknown-id fallback.
 //!
 //! Unknown ids deliberately do not inherit a family from a substring:
 //! `my-opus-4-6-clone` is unknown, while `claude-opus-4-6-20260101`,
 //! `us.anthropic.claude-opus-4-6-v1:0` and `claude-sonnet-4-5@20250929` are
-//! recognised through explicit version/provider suffix handling.
+//! recognised through explicit version/provider suffix handling. When a caller
+//! needs an answer for an unknown id it should use
+//! [`ModelCatalog::default_descriptor`] (via [`ModelCatalog::lookup`]) instead
+//! of re-testing model-family substrings in the caller.
+//!
+//! # Remaining call sites (NOT migrated in this phase)
+//!
+//! These still branch on model-family substrings and are intentionally left
+//! untouched here; each should move to a capability bit when its owner module
+//! is next opened:
+//!
+//! * `tools/file_tools.rs::file_read_mitigation_included`
+//!   (`contains("claude-opus-4-6")` exemption).
+//! * `tools/file_tools.rs::is_pdf_supported` (`contains("claude-3-haiku")`).
+//! * `tool_discovery.rs` tool-search eligibility (`contains("haiku")`; the
+//!   catalog already carries a placeholder `tool_search` bit).
+//! * `api.rs` beta/feature predicates: `model_supports_isp`,
+//!   `model_supports_context_management`, `model_supports_structured_outputs`,
+//!   `vertex_model_supports_web_search`, and the Opus-4.6 check in
+//!   `is_fast_mode_supported_by_model`.
+//! * `api.rs` fast-mode pricing (`contains("sonnet")`, test-only).
+//! * `commands.rs::advisor_model_capable` (`opus-4-6` / `sonnet-4-6`).
+//! * `model_runtime.rs` fast-mode notice (`contains("opus-4-6")`) and
+//!   `fallback_suggestion`'s family order.
+//! * `prompt_environment.rs::get_knowledge_cutoff` family table.
+//! * `providers.rs::known_non_reasoning_openai_model` and the legacy
+//!   `legacy_thinking_*` helpers retained as unknown-id fallbacks/oracles.
 //!
 //! [`install`] is the single upgrade seam. `main.rs` does not need to call it;
 //! with nothing installed [`catalog`] serves the built-in table.
@@ -111,7 +143,8 @@ impl ModelCatalog {
         }
     }
 
-    /// Look up a known id. `None` means "fall back to the legacy branch".
+    /// Look up a known id. `None` means "fall back to the caller's legacy
+    /// branch" (or to [`Self::default_descriptor`] when no such branch exists).
     ///
     /// Matching is prefix + a recognised version suffix, never a bare
     /// substring: the raw id must start with the family (after a recognised
@@ -122,54 +155,73 @@ impl ModelCatalog {
         provider: ProviderKind,
     ) -> Option<ModelDescriptor> {
         let normalized = normalize_model(model)?;
-        let (scope, third_party) = match provider {
-            ProviderKind::Anthropic => (ProviderScope::AnthropicMessages, false),
-            ProviderKind::Bedrock | ProviderKind::Vertex => {
-                (ProviderScope::AnthropicMessages, true)
-            }
-            ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => {
-                (ProviderScope::OpenAi, false)
-            }
-            ProviderKind::Gemini => return None,
-        };
-        let mut descriptor = self
+        let scope = provider_scope(provider)?;
+        let descriptor = self
             .entries
             .iter()
             .find(|entry| entry.scope == scope && matches_id(&normalized, entry.id))?
             .descriptor;
-        let base_web_search = descriptor.capabilities.web_search;
-        match provider {
-            ProviderKind::Anthropic => {}
-            ProviderKind::Bedrock => {
-                descriptor.capabilities.thinking = descriptor.capabilities.thinking_third_party;
-                descriptor.capabilities.context_management =
-                    descriptor.capabilities.context_management_third_party;
-                descriptor.capabilities.structured_outputs = false;
-                descriptor.capabilities.web_search = false;
-            }
-            ProviderKind::Vertex => {
-                descriptor.capabilities.thinking = descriptor.capabilities.thinking_third_party;
-                descriptor.capabilities.context_management =
-                    descriptor.capabilities.context_management_third_party;
-                descriptor.capabilities.structured_outputs = false;
-                descriptor.capabilities.web_search = base_web_search;
-            }
-            ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => {
-                descriptor.capabilities.context_management = false;
-                descriptor.capabilities.structured_outputs = false;
-                descriptor.capabilities.web_search = false;
-            }
-            ProviderKind::Gemini => return None,
-        }
-        if third_party {
-            descriptor.capabilities.fast_mode = false;
-        }
-        Some(descriptor)
+        Some(descriptor.for_provider(provider))
     }
 
-    /// Known descriptor or the unified conservative default.
+    /// Conservative descriptor for an id the table does not know, adjusted for
+    /// the provider.
+    ///
+    /// This is the single provider-level default seam: callers that have no
+    /// legacy branch for unknown models use [`Self::lookup`], and must not
+    /// re-derive a family from the id's spelling.
+    pub(crate) fn default_descriptor(&self, provider: ProviderKind) -> ModelDescriptor {
+        self.unknown.for_provider(provider)
+    }
+
+    /// Known descriptor or the provider's conservative default.
     pub(crate) fn lookup(&self, model: &str, provider: ProviderKind) -> ModelDescriptor {
-        self.lookup_known(model, provider).unwrap_or(self.unknown)
+        self.lookup_known(model, provider)
+            .unwrap_or_else(|| self.default_descriptor(provider))
+    }
+}
+
+fn provider_scope(provider: ProviderKind) -> Option<ProviderScope> {
+    match provider {
+        ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => {
+            Some(ProviderScope::AnthropicMessages)
+        }
+        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => Some(ProviderScope::OpenAi),
+        ProviderKind::Gemini => None,
+    }
+}
+
+impl ModelDescriptor {
+    /// Apply the provider's view of a descriptor. Capability bits that only
+    /// exist on the first-party wire are cleared for the third-party and
+    /// OpenAI-compatible scopes.
+    fn for_provider(mut self, provider: ProviderKind) -> Self {
+        let base_web_search = self.capabilities.web_search;
+        match provider {
+            ProviderKind::Anthropic | ProviderKind::Gemini => {}
+            ProviderKind::Bedrock => {
+                self.capabilities.thinking = self.capabilities.thinking_third_party;
+                self.capabilities.context_management =
+                    self.capabilities.context_management_third_party;
+                self.capabilities.structured_outputs = false;
+                self.capabilities.web_search = false;
+                self.capabilities.fast_mode = false;
+            }
+            ProviderKind::Vertex => {
+                self.capabilities.thinking = self.capabilities.thinking_third_party;
+                self.capabilities.context_management =
+                    self.capabilities.context_management_third_party;
+                self.capabilities.structured_outputs = false;
+                self.capabilities.web_search = base_web_search;
+                self.capabilities.fast_mode = false;
+            }
+            ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses => {
+                self.capabilities.context_management = false;
+                self.capabilities.structured_outputs = false;
+                self.capabilities.web_search = false;
+            }
+        }
+        self
     }
 }
 
@@ -713,5 +765,54 @@ mod tests {
         assert_eq!(descriptor.context_window, 200_000);
         assert_eq!(descriptor.max_output_default, 32_000);
         assert_eq!(descriptor.max_output_upper, 64_000);
+    }
+
+    #[test]
+    fn provider_default_descriptor_is_the_conservative_baseline() {
+        let catalog = ModelCatalog::builtin();
+        for provider in [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+        ] {
+            let descriptor = catalog.default_descriptor(provider);
+            assert_eq!(
+                descriptor,
+                ModelDescriptor {
+                    capabilities: ModelCapabilities::default(),
+                    context_window: 200_000,
+                    max_output_default: 32_000,
+                    max_output_upper: 64_000,
+                    thinking_budget_upper: 64_000,
+                    pricing: None,
+                    display_name: None,
+                },
+                "{provider:?}"
+            );
+            // `lookup` must route an unknown id to the same provider default.
+            assert_eq!(
+                catalog.lookup("totally-unknown", provider),
+                descriptor,
+                "{provider:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_descriptor_carries_no_model_family_inference() {
+        // Even an id that embeds a real family name must not borrow it.
+        let catalog = ModelCatalog::builtin();
+        assert!(
+            catalog
+                .lookup_known("my-opus-4-6-clone", ProviderKind::Anthropic)
+                .is_none()
+        );
+        assert_eq!(
+            catalog.lookup("my-opus-4-6-clone", ProviderKind::Anthropic),
+            catalog.default_descriptor(ProviderKind::Anthropic)
+        );
     }
 }

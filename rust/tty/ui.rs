@@ -249,56 +249,83 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
     let limit = LayoutPlan::for_state(state).limit;
     let dialog_height = state.size.1.min((limit + 1) as u16);
     let indent = if width >= 12 { 2 } else { 0 };
-    let rule = |rendered| {
-        if limit < 4 {
-            rendered
-        } else {
-            prepend_rule(rendered, width, dim_style(state))
-        }
-    };
-    let pane = |dialog| rule(indent_rendered(dialog, width, indent));
+    // One rule decision for every modal: `limit < 4` cannot afford the blank
+    // row plus rule doge's `Pane` adds above a dialog.
+    let rule = (limit >= 4).then_some(dim_style(state));
+    // Every modal is painted through the shared shell. `inset == 0`/`rule ==
+    // None` leaves dialogs that own their header (pickers, search, the plugin
+    // manager) byte-for-byte unchanged; the pane dialogs get the same rule and
+    // left edge from one place instead of each re-deriving it.
     if let Some(manager) = &state.plugin_manager {
-        return Some(manager.render(width, &state.theme));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            manager.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.feedback_dialog {
-        return Some(dialog.render(width, &state.theme));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.diff_dialog {
-        return Some(rule(dialog.render(width, &state.theme)));
+        return Some(design::modal_shell(width, 0, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.stats_dialog {
-        return Some(rule(dialog.render(width, &state.theme)));
+        return Some(design::modal_shell(width, 0, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.add_dir {
-        return Some(dialog.render(width, &state.theme));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.memory_dialog {
-        return Some(pane(dialog.render(width - indent, &state.theme)));
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.skills_dialog {
-        return Some(pane(dialog.render(width - indent, &state.theme)));
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.doctor_dialog {
-        return Some(pane(dialog.render(width - indent, &state.theme)));
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.export_dialog {
-        return Some(pane(dialog.render(width - indent, &state.theme)));
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.permissions_dialog {
-        return Some(pane(dialog.render(width - indent, &state.theme)));
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.hooks_dialog {
-        return Some(pane(dialog.render(width - indent, &state.theme)));
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.mcp_dialog {
         if dialog.detail_open() || indent == 0 {
-            return Some(dialog.render(width, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                dialog.render(inner, &state.theme)
+            }));
         }
-        let rendered = indent_rendered(dialog.render(width - indent, &state.theme), width, indent);
-        return Some(rule(unindent_last_row(rendered, width)));
+        let rendered = design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        });
+        return Some(unindent_last_row(rendered, width));
     }
     if let Some(manager) = &state.provider_manager {
-        return Some(manager.render(width, &state.theme));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            manager.render(inner, &state.theme)
+        }));
     }
     if state.help_dialog.is_some() || state.settings_dialog.is_some() {
         let cancel = super::keybindings::get_shortcut_display(
@@ -308,10 +335,14 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
             &state.bindings,
         );
         if let Some(dialog) = &state.help_dialog {
-            return Some(dialog.render(width, &cancel, &state.theme, &state.bindings));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                dialog.render(inner, &cancel, &state.theme, &state.bindings)
+            }));
         }
         if let Some(dialog) = &state.settings_dialog {
-            return Some(dialog.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                dialog.render(inner, &cancel, &state.theme)
+            }));
         }
     }
     if state.config_editor.is_some()
@@ -332,39 +363,54 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
             &state.bindings,
         );
         if let Some(editor) = &state.config_editor {
-            return Some(editor.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                editor.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(editor) = &state.theme_editor {
-            return Some(rule(editor.render(
-                width,
-                &cancel,
-                &state.theme,
-                &state.bindings,
-            )));
+            return Some(design::modal_shell(width, 0, rule, |inner| {
+                editor.render(inner, &cancel, &state.theme, &state.bindings)
+            }));
         }
         if let Some(editor) = &state.permissions_editor {
-            return Some(editor.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                editor.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(editor) = &state.hooks_menu {
-            return Some(editor.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                editor.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(menu) = &state.agents_menu {
-            return Some(menu.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                menu.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(menu) = &state.mcp_menu {
-            return Some(menu.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                menu.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(editor) = &state.teleport_picker {
-            return Some(editor.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                editor.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(picker) = &state.tasks_picker {
-            return Some(picker.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                picker.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(dialog) = &state.setup_dialog {
-            return Some(dialog.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                dialog.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(picker) = &state.ide_picker {
-            return Some(picker.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                picker.render(inner, &cancel, &state.theme)
+            }));
         }
     }
     if state.session_picker.is_some() || state.rewind_picker.is_some() {
@@ -375,10 +421,14 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
             &state.bindings,
         );
         if let Some(picker) = &state.session_picker {
-            return Some(picker.render(width, dialog_height, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                picker.render(inner, dialog_height, &cancel, &state.theme)
+            }));
         }
         if let Some(picker) = &state.rewind_picker {
-            return Some(picker.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                picker.render(inner, &cancel, &state.theme)
+            }));
         }
     }
     if let Some(picker) = &state.model_picker {
@@ -388,21 +438,27 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
             "Esc",
             &state.bindings,
         );
-        return Some(picker.render_with_theme(
-            width,
-            if state.exit.pending {
-                state.status.as_deref().unwrap_or(&shortcut)
-            } else {
-                &shortcut
-            },
-            &state.theme,
-        ));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            picker.render_with_theme(
+                inner,
+                if state.exit.pending {
+                    state.status.as_deref().unwrap_or(&shortcut)
+                } else {
+                    &shortcut
+                },
+                &state.theme,
+            )
+        }));
     }
     if let Some(picker) = &state.model_tier {
-        return Some(picker.render(width, &state.theme));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            picker.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.global_search {
-        return Some(dialog.render_with_theme(width, dialog_height, &state.theme));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            dialog.render_with_theme(inner, dialog_height, &state.theme)
+        }));
     }
     None
 }
@@ -550,10 +606,10 @@ fn prompt_layout(
     let progress_rows = progress.len().min(remaining.saturating_sub(minimum_footer));
     let footer_budget = remaining - progress_rows;
     let input = state.input.text();
-    let footer = if state.help_open {
-        shortcut_menu_lines(state, width, footer_budget)
+    let (footer, wrapped_status_rows) = if state.help_open {
+        (shortcut_menu_lines(state, width, footer_budget), 0)
     } else if suggestions {
-        suggestion_menu_lines(state, width, footer_budget)
+        (suggestion_menu_lines(state, width, footer_budget), 0)
     } else {
         let status_budget = if state.chrome && state.show_welcome && footer_budget > 0 {
             footer_budget.saturating_sub(2).max(1)
@@ -563,6 +619,12 @@ fn prompt_layout(
         status_rows(state, width, status_budget, &input)
     };
     let mut spare = footer_budget - footer.len();
+    // A single-line status row must not hand the row it saved to the welcome
+    // header: keep the header's budget exactly where the wrapped layout left
+    // it.
+    if state.chrome && state.show_welcome {
+        spare = spare.saturating_sub(wrapped_status_rows);
+    }
     let panel_rows = panel.len().min(spare);
     spare -= panel_rows;
     let header = if state.chrome && state.show_welcome && spare > 0 {
@@ -702,124 +764,97 @@ fn prompt_layout(
     (lines, caret, header_rows)
 }
 
-/// Running tools share one visual rail: an animated accent glyph, a readable
-/// tool name and a quiet elapsed time. Compact terminals show fewer calls.
+/// Running tools are part of the shared design system; see
+/// [`design::progress_lines`] for the rail and its budget.
 fn progress_lines(state: &InteractiveState, now: Instant, width: u16) -> Vec<Line<'static>> {
-    let room = usize::from(width.max(1));
-    let indent = design::content_inset(width);
-    let budget = design::progress_row_budget(width).min(super::TOOL_PROGRESS_LINE_BUDGET);
-    let mut active: Vec<_> = state.progress.active().iter().rev().take(budget).collect();
-    active.reverse();
-    let mut lines = Vec::with_capacity(active.len() + 1);
-    for entry in &active {
-        let glyph = if room >= indent + 3 {
-            "◇ ".to_owned()
-        } else {
-            String::new()
-        };
-        let name = entry.tool_name.trim();
-        let name = if name.is_empty() { "Tool" } else { name };
-        let elapsed = format!(" · {:.0}s", entry.elapsed(now));
-        let glyph_width = Span::raw(glyph.as_str()).width();
-        let name_room = room
-            .saturating_sub(indent + glyph_width + Span::raw(elapsed.as_str()).width())
-            .max(1);
-        let visible_name = truncate_to_width(name, name_room);
-        let used = indent + glyph_width + Span::raw(visible_name.as_str()).width();
-        let elapsed = if used + Span::raw(elapsed.as_str()).width() <= room {
-            elapsed
-        } else {
-            String::new()
-        };
-        let line = Line::from(vec![
-            Span::raw(" ".repeat(indent)),
-            Span::styled(
-                glyph,
-                design::message_marker(&state.theme, design::MessageRole::Tool),
-            ),
-            Span::styled(
-                visible_name,
-                design::primary_text(&state.theme).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(elapsed, design::secondary_text(&state.theme)),
-        ]);
-        lines.push(trim_line(&line, room));
-    }
-    let hidden = state.progress.len().saturating_sub(active.len());
-    if hidden > 0 {
-        lines.push(trim_line(
-            &Line::from(Span::styled(
-                format!("{}… {hidden} more running", " ".repeat(indent)),
-                design::secondary_text(&state.theme),
-            )),
-            room,
-        ));
-    }
-    lines
+    design::progress_lines(state, now, width)
 }
 
+/// The status area is one fixed row: leading label, hint, and the optional
+/// right-hand segment (effort, or the multiline position). When the right
+/// segment does not fit it is dropped — never wrapped onto a second row. The
+/// spinner tip remains its own row when the budget can afford it.
+///
+/// The second return value is the number of rows this area *used to* spend
+/// wrapping the right segment. The welcome header subtracts it so its row
+/// budget does not grow when the status row becomes single-line.
 fn status_rows(
     state: &InteractiveState,
     width: u16,
     budget: usize,
     input: &str,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, usize) {
     if budget == 0 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let room = usize::from(width);
+    let padding = if state.chrome {
+        design::content_inset(width)
+    } else {
+        0
+    };
+    let status_room = room.saturating_sub(padding);
     if state.multiline.active() {
-        let padding = if state.chrome {
-            design::content_inset(width)
-        } else {
-            0
-        };
-        let hint = super::multiline::hint(room.saturating_sub(padding));
+        let hint = super::multiline::hint(status_room);
         let (row, _) = state.input.cursor();
-        let position = format!("  Ln {}/{}", row + 1, state.input.row_count());
+        let position = format!("Ln {}/{}", row + 1, state.input.row_count());
         let mut line = Line::from(vec![
             Span::raw(" ".repeat(padding)),
             Span::styled(hint, design::interactive_text(&state.theme)),
         ]);
-        if line.width() + position.len() <= room {
-            line.spans.push(Span::styled(position, dim_style(state)));
+        let position_width = Span::raw(position.as_str()).width();
+        // `chrome_row` keeps two cells of right padding and one gap before the
+        // segment, so reserve three columns for the position to land.
+        if line.width() + position_width + 3 <= room {
+            line = chrome_row(width, line, &[(position, dim_style(state))]);
         }
-        return vec![line];
+        return (vec![trim_line(&line, room)], 0);
     }
     let dim = dim_style(state);
-    let padding = if state.chrome {
-        " ".repeat(design::content_inset(width))
-    } else {
-        String::new()
-    };
     let effort = state.chrome.then(|| state.identity.effort_line());
     let right = effort.as_deref().map_or(0, |s| Span::raw(s).width() + 3);
-    let mut status = status_line(state, input, room.saturating_sub(padding.len()), right);
-    let mut effort_row = None;
+    let mut status = status_line(state, input, status_room, right);
+    if padding > 0 {
+        status.spans.insert(0, Span::raw(" ".repeat(padding)));
+    }
+    let mut right_dropped = false;
     if let Some(effort) = effort {
-        status.spans.insert(0, Span::raw(padding.clone()));
         if status.width() + right <= room {
             status = chrome_row(width, status, &[(effort, dim)]);
         } else {
-            effort_row = Some(Line::from(Span::styled(format!("{padding}{effort}"), dim)));
+            // The right segment lost; re-render without reserving its cells so
+            // optional leading labels ("Ready", "Draft") can still appear.
+            right_dropped = true;
+            status = status_line(state, input, status_room, 0);
+            if padding > 0 {
+                status.spans.insert(0, Span::raw(" ".repeat(padding)));
+            }
         }
-    } else if !padding.is_empty() {
-        status.spans.insert(0, Span::raw(padding));
+    }
+    let tip = if state.busy_tip_shown() {
+        state.spinner_tip.tip()
+    } else {
+        None
+    };
+    // Rows the old two-line status area would have occupied with this budget.
+    let mut wrapped_rows = 1 + usize::from(right_dropped && budget > 1);
+    if wrapped_rows < budget && tip.is_some() {
+        wrapped_rows += 1;
     }
     let mut lines = vec![status];
-    if lines.len() < budget {
-        lines.extend(effort_row);
-    }
     if lines.len() < budget
-        && state.busy_tip_shown()
-        && let Some(tip) = state.spinner_tip.tip()
+        && let Some(tip) = tip
     {
         lines.push(super::spinner_tips::tip_line(tip, room));
     }
-    lines
-        .into_iter()
-        .map(|line| trim_line(&line, room))
-        .collect()
+    let phantom = wrapped_rows.saturating_sub(lines.len());
+    (
+        lines
+            .into_iter()
+            .map(|line| trim_line(&line, room))
+            .collect(),
+        phantom,
+    )
 }
 
 /// The transcript screen (`screen === 'transcript'` in `REPL.tsx`): the
@@ -1059,6 +1094,28 @@ fn transcript_header(
     }
 }
 
+/// Hang `metadata` off the right edge of the first body row.
+///
+/// The one-column gap is mandatory, so a row that cannot also hold the label
+/// simply shows no metadata. That is the narrow-frame contract: metadata is
+/// optional chrome, never a reason to wrap or to push a second row.
+fn attach_right_metadata(rows: &mut [TranscriptRow], metadata: &str, room: usize, dim: Style) {
+    let Some(first) = rows.first_mut() else {
+        return;
+    };
+    let metadata_width = Span::raw(metadata).width();
+    let body_width = first.line.width();
+    if body_width + 1 + metadata_width > room {
+        return;
+    }
+    let gap = room.saturating_sub(body_width + metadata_width);
+    first.line.spans.push(Span::raw(" ".repeat(gap)));
+    first
+        .line
+        .spans
+        .push(Span::styled(metadata.to_owned(), dim));
+}
+
 fn format_timestamp(epoch_ms: i64) -> Option<String> {
     let utc = chrono::DateTime::from_timestamp_millis(epoch_ms)?;
     Some(
@@ -1253,6 +1310,11 @@ pub(super) fn transcript_rows_tagged(
         })
         .collect();
     let mut previous_visible = None;
+    // Metadata is a label on the assistant block, not a banner above every
+    // reply: emit it only when the timestamp/model actually changes, and hang
+    // it off the body's first row when it fits.
+    let mut last_metadata: Option<String> = None;
+    let mut seen_assistant = false;
     for entry in entries.iter() {
         if entry.kind == TranscriptKind::ToolResult && entry.created_file.is_some() {
             rows.extend(
@@ -1279,49 +1341,31 @@ pub(super) fn transcript_rows_tagged(
             entry.kind,
             TranscriptKind::Assistant | TranscriptKind::Thinking
         );
-        // Show metadata (timestamp and model) for assistant messages in transcript mode.
-        // Legacy's `MessageRow.tsx:269` renders these in a single right-aligned row:
-        // <Box flexDirection="row" justifyContent="flex-end" gap={1}>
-        //   <MessageTimestamp /> <MessageModel />
-        // </Box>
-        if entry.kind == TranscriptKind::Assistant && !entry.text.trim().is_empty() {
-            let mut metadata_parts = Vec::new();
-
-            if let Some(time) = entry.timestamp.and_then(format_timestamp) {
-                metadata_parts.push(time);
-            }
-
-            if let Some(ref model) = entry.model {
-                metadata_parts.push(model.clone());
-            }
-
-            if !metadata_parts.is_empty() {
-                // Right-align metadata by padding to room width
-                let metadata_text = metadata_parts.join(" ");
-                let metadata_width = Span::raw(&metadata_text).width();
-
-                // Only add right-aligned metadata if it fits in the available room
-                if metadata_width <= room {
-                    let padding = " ".repeat(room.saturating_sub(metadata_width));
-                    let spans = vec![
-                        Span::styled(padding, Style::default()),
-                        Span::styled(metadata_text, dim_style(state)),
-                    ];
-                    rows.push(TranscriptRow::hard(
-                        Line::from(spans),
-                        false,
-                        room - metadata_width,
-                    ));
-                } else if state.chrome && room > 2 {
-                    let text = truncate_to_width(&metadata_text, room - 2);
-                    rows.push(TranscriptRow::hard(
-                        Line::from(vec![Span::raw("  "), Span::styled(text, dim_style(state))]),
-                        false,
-                        2,
-                    ));
-                }
-            }
-        }
+        // Legacy's `MessageRow.tsx:269` shows `<MessageTimestamp />` and
+        // `<MessageModel />` as one right-aligned run. Repeat it only when it
+        // changes, and attach that run to the body's first row rather than
+        // spending a row above every reply. If the row cannot hold it the
+        // metadata is dropped, not wrapped.
+        let metadata = if entry.kind == TranscriptKind::Assistant && !entry.text.trim().is_empty() {
+            let parts = [
+                entry.timestamp.and_then(format_timestamp),
+                entry.model.clone(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            let current = if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" "))
+            };
+            let changed = !seen_assistant || current != last_metadata;
+            last_metadata = current.clone();
+            seen_assistant = true;
+            if changed { current } else { None }
+        } else {
+            None
+        };
         // A grouped Agent row is a block, not a paragraph: every line after
         // the header already carries `AgentProgressLine`'s tree gutter and
         // its `Box paddingLeft={3}` indent. Generic wrapping would strip the
@@ -1363,11 +1407,14 @@ pub(super) fn transcript_rows_tagged(
             _ => None,
         };
         if let Some(text) = message {
-            rows.extend(
-                styled_markdown_rows(state, entry, text, width)
-                    .into_iter()
-                    .map(|row| TranscriptRow::message(row, linkable)),
-            );
+            let mut body: Vec<_> = styled_markdown_rows(state, entry, text, width)
+                .into_iter()
+                .map(|row| TranscriptRow::message(row, linkable))
+                .collect();
+            if let Some(metadata) = metadata {
+                attach_right_metadata(&mut body, &metadata, room, dim_style(state));
+            }
+            rows.extend(body);
             continue;
         }
         if entry.kind == TranscriptKind::User {
@@ -2488,53 +2535,6 @@ fn chrome_rule(state: &InteractiveState, width: u16) -> Line<'static> {
         "\u{2500}".repeat(usize::from(width)),
         state.theme.style("promptBorder").unwrap_or_default(),
     ))
-}
-
-/// Prefix a dialog with the two rows doge's modal pane adds above it:
-/// one blank and a full-width rule.
-fn prepend_rule(mut rendered: Rendered, width: u16, style: Style) -> Rendered {
-    let height = rendered.buffer.area.height.saturating_add(2);
-    let area = Rect::new(0, 0, width.max(1), height);
-    let mut buffer = Buffer::empty(area);
-    Paragraph::new(Line::from(Span::styled(
-        "\u{2500}".repeat(usize::from(area.width)),
-        style,
-    )))
-    .render(Rect::new(0, 1, area.width, 1), &mut buffer);
-    for y in 0..rendered.buffer.area.height {
-        for x in 0..rendered.buffer.area.width {
-            if let Some(cell) = rendered.buffer.cell(Position::new(x, y)) {
-                if let Some(target) = buffer.cell_mut(Position::new(x, y + 2)) {
-                    *target = cell.clone();
-                }
-            }
-        }
-    }
-    rendered.buffer = buffer;
-    rendered.caret = rendered.caret.map(|(x, y)| (x, y.saturating_add(2)));
-    rendered.focus_row = rendered.focus_row.map(|row| row + 2);
-    rendered
-}
-
-fn indent_rendered(mut rendered: Rendered, width: u16, indent: u16) -> Rendered {
-    if indent == 0 {
-        return rendered;
-    }
-    let height = rendered.buffer.area.height;
-    let area = Rect::new(0, 0, width.max(1), height.max(1));
-    let mut buffer = Buffer::empty(area);
-    for y in 0..height {
-        for x in 0..rendered.buffer.area.width {
-            if let Some(cell) = rendered.buffer.cell(Position::new(x, y))
-                && let Some(target) = buffer.cell_mut(Position::new(x + indent, y))
-            {
-                *target = cell.clone();
-            }
-        }
-    }
-    rendered.buffer = buffer;
-    rendered.caret = rendered.caret.map(|(x, y)| (x + indent, y));
-    rendered
 }
 
 /// The MCP list footer is one column left of the pane body in doge's
@@ -3892,7 +3892,7 @@ mod composer_frame_tests {
     }
 
     #[test]
-    fn narrow_assistant_metadata_stays_visible_without_overflow() {
+    fn assistant_metadata_drops_when_narrow_and_shares_the_body_row_when_wide() {
         let mut state = editor();
         state.resize(32, 10);
         state.set_transcript(vec![
@@ -3902,8 +3902,26 @@ mod composer_frame_tests {
         ]);
         state.set_screen(Screen::Transcript);
         let rows = draw(&state).1;
-        assert!(rows.iter().any(|row| row.contains("a-very-long-model")));
+        assert!(
+            !rows.iter().any(|row| row.contains("a-very-long-model")),
+            "metadata must be dropped, not wrapped: {rows:?}"
+        );
         assert!(rows.iter().all(|row| Span::raw(row.as_str()).width() <= 32));
+
+        state.resize(120, 10);
+        let rows = draw(&state).1;
+        let row = rows
+            .iter()
+            .find(|row| row.contains("a-very-long-model"))
+            .expect("wide frame keeps the metadata");
+        assert!(
+            row.contains("answer"),
+            "metadata shares the body row: {row:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| Span::raw(row.as_str()).width() <= 120)
+        );
     }
 }
 

@@ -2059,7 +2059,7 @@ impl CancellationToken {
 
     pub fn check(&self) -> Result<()> {
         if self.is_cancelled() {
-            bail!("provider request cancelled");
+            return Err(ProviderCancelled.into());
         }
         Ok(())
     }
@@ -2100,15 +2100,196 @@ pub enum ErrorClass {
     AuthFailure,
 }
 
-/// Legacy status split. 401/403 are authentication failures, 408/409/429 and
-/// every 5xx (including 529) are retryable, everything else is not.
-pub fn classify_status(status: u16) -> ErrorClass {
-    match status {
-        401 | 403 => ErrorClass::AuthFailure,
-        408 | 409 | 429 => ErrorClass::Retryable,
-        status if status >= 500 => ErrorClass::Retryable,
-        _ => ErrorClass::NonRetryable,
+/// The typed classification every provider failure converges on. Retry
+/// decisions read THIS value rather than matching message strings; the
+/// message is inspected once, here, to disambiguate the 400/SSE families.
+///
+/// The shape mirrors the groups the live loop and `retry.rs` care about:
+///
+/// * [`Self::Retryable`] — a transient failure that the ordinary budget may
+///   retry. The inner [`RetryableErrorKind`] keeps the stateful 529/429 and
+///   transport branches distinguishable without a second classification.
+/// * [`Self::Permission`] — 401/403. Re-authentication (`/login`, a credential
+///   refresh) is the recovery, not blind retries.
+/// * [`Self::Quota`] — billing/credit exhaustion.
+/// * [`Self::Protocol`] — a deterministic request/protocol rejection. The
+///   inner [`ProtocolErrorKind`] names the actionable ones.
+/// * [`Self::Cancelled`] — the caller aborted the request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProviderErrorKind {
+    Retryable(RetryableErrorKind),
+    Permission,
+    Quota,
+    Protocol(ProtocolErrorKind),
+    Cancelled,
+}
+
+/// The transient classes. `Overloaded` is the 529/text-overload family the
+/// live loop counts; `RateLimited` is 429; `Transport` covers connection and
+/// timeout failures; `Server` is 5xx (and 409).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RetryableErrorKind {
+    Transport,
+    Overloaded,
+    RateLimited,
+    Server,
+}
+
+/// The deterministic protocol rejections worth naming. `Other` is the catch-all
+/// 4xx/serialization failure; `MalformedSse` is a broken provider stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProtocolErrorKind {
+    PromptTooLong,
+    ContextOverflow,
+    InvalidModel,
+    MalformedSse,
+    Other,
+}
+
+impl ProviderErrorKind {
+    /// Only [`Self::Retryable`] failures may be re-sent by the ordinary retry
+    /// budget. The stateful branches (529 counting, overflow downgrade,
+    /// credential refresh) decide separately when they run.
+    pub fn retryable(self) -> bool {
+        matches!(self, Self::Retryable(_))
     }
+
+    /// Whether the recovery is a new credential rather than another request.
+    pub fn needs_reauth(self) -> bool {
+        matches!(self, Self::Permission)
+    }
+
+    /// The 529 family (`Overloaded`) with both legacy spellings already
+    /// resolved by [`classify_status_kind`].
+    pub fn is_overload(self) -> bool {
+        matches!(self, Self::Retryable(RetryableErrorKind::Overloaded))
+    }
+
+    /// 429/529: the capacity classes the persistent-retry and fast-mode
+    /// branches distinguish.
+    pub fn is_capacity(self) -> bool {
+        matches!(
+            self,
+            Self::Retryable(RetryableErrorKind::RateLimited | RetryableErrorKind::Overloaded)
+        )
+    }
+
+    /// The coarse legacy [`ErrorClass`] this kind belongs to, so existing
+    /// callers of [`classify_status`] keep their exact three-way verdict.
+    pub fn class(self) -> ErrorClass {
+        match self {
+            Self::Retryable(_) => ErrorClass::Retryable,
+            Self::Permission => ErrorClass::AuthFailure,
+            Self::Quota | Self::Protocol(_) | Self::Cancelled => ErrorClass::NonRetryable,
+        }
+    }
+
+    /// A short, user-facing hint. This is the single place a Kind gains prose,
+    /// so a surface that only has the Kind (an error banner, a retry toast)
+    /// never has to re-derive it from status or provider text.
+    pub fn user_message(self) -> &'static str {
+        match self {
+            Self::Retryable(RetryableErrorKind::Transport) => {
+                "Connection problem. Check your internet connection and retry."
+            }
+            Self::Retryable(RetryableErrorKind::Overloaded) => {
+                "The service is overloaded. Please retry."
+            }
+            Self::Retryable(RetryableErrorKind::RateLimited) => {
+                "Rate limited. Please wait and retry."
+            }
+            Self::Retryable(RetryableErrorKind::Server) => {
+                "The provider returned a server error. Please retry."
+            }
+            Self::Permission => "Authentication failed. Please run /login.",
+            Self::Quota => crate::retry::CREDIT_BALANCE_TOO_LOW_ERROR_MESSAGE,
+            Self::Protocol(ProtocolErrorKind::PromptTooLong) => PROMPT_TOO_LONG_ERROR_MESSAGE,
+            Self::Protocol(ProtocolErrorKind::ContextOverflow) => {
+                "The request exceeds the model's context window."
+            }
+            Self::Protocol(ProtocolErrorKind::InvalidModel) => {
+                "The selected model is invalid or unavailable."
+            }
+            Self::Protocol(ProtocolErrorKind::MalformedSse) => "The provider stream was malformed.",
+            Self::Protocol(ProtocolErrorKind::Other) => "The provider rejected the request.",
+            Self::Cancelled => "Request cancelled.",
+        }
+    }
+}
+
+/// The one message-inspecting classification point for a status + provider
+/// message. Every other retry/display decision reads the returned kind.
+///
+/// Arm order follows legacy: the prompt-too-long sentence wins over the status
+/// (`errors.ts:563` is above the auth/generic arms), the API's quoted
+/// `overloaded_error` text is the second 529 spelling (`withRetry.ts:610-621`),
+/// and the `max_tokens` overflow sentence is the retryable 400
+/// (`withRetry.ts:550-595`).
+pub fn classify_status_kind(status: u16, message: &str) -> ProviderErrorKind {
+    if is_prompt_too_long_text(message) {
+        return ProviderErrorKind::Protocol(ProtocolErrorKind::PromptTooLong);
+    }
+    if message.contains("\"type\":\"overloaded_error\"") {
+        return ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded);
+    }
+    if status == 400
+        && !message.is_empty()
+        && crate::retry::parse_max_tokens_context_overflow_error(&crate::retry::ApiFailure::api(
+            400, message,
+        ))
+        .is_some()
+    {
+        return ProviderErrorKind::Protocol(ProtocolErrorKind::ContextOverflow);
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("credit balance is too low") {
+        return ProviderErrorKind::Quota;
+    }
+    match status {
+        401 | 403 => ProviderErrorKind::Permission,
+        402 => ProviderErrorKind::Quota,
+        429 => ProviderErrorKind::Retryable(RetryableErrorKind::RateLimited),
+        529 => ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded),
+        408 => ProviderErrorKind::Retryable(RetryableErrorKind::Transport),
+        409 => ProviderErrorKind::Retryable(RetryableErrorKind::Server),
+        status if status >= 500 => ProviderErrorKind::Retryable(RetryableErrorKind::Server),
+        400 if lower.contains("invalid model") || lower.contains("model not found") => {
+            ProviderErrorKind::Protocol(ProtocolErrorKind::InvalidModel)
+        }
+        _ => ProviderErrorKind::Protocol(ProtocolErrorKind::Other),
+    }
+}
+
+/// [`classify_status_kind`] for a failure that may not have an HTTP status
+/// (a transport error or an aborted request). `retry.rs::ApiFailure::kind`
+/// delegates here so both retry engines share one classification.
+pub fn classify_failure_kind(
+    status: Option<u16>,
+    message: &str,
+    is_connection_error: bool,
+    _is_api_error: bool,
+) -> ProviderErrorKind {
+    if is_connection_error {
+        return ProviderErrorKind::Retryable(RetryableErrorKind::Transport);
+    }
+    if message == "Request was aborted." || message == "provider request cancelled" {
+        return ProviderErrorKind::Cancelled;
+    }
+    // The SDK sometimes loses the 529 status during streaming. Legacy matches
+    // the quoted spelling on the message alone (`withRetry.ts:610-621`), so
+    // this is deliberately independent of `is_api_error`; the unquoted
+    // `overloaded_error` that `plain()` carries is still not an overload.
+    if message.contains("\"type\":\"overloaded_error\"") {
+        return ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded);
+    }
+    classify_status_kind(status.unwrap_or(0), message)
+}
+
+/// Legacy status split. 401/403 are authentication failures, 408/409/429 and
+/// every 5xx (including 529) are retryable, everything else is not. This is
+/// now a projection of [`classify_status_kind`], so there is one status table.
+pub fn classify_status(status: u16) -> ErrorClass {
+    classify_status_kind(status, "").class()
 }
 
 /// Legacy `FallbackTriggeredError` (`src/services/api/withRetry.ts:160-168`):
@@ -2172,6 +2353,11 @@ pub struct ProviderError {
     pub provider_type: String,
     pub message: String,
     pub request_id: Option<String>,
+    /// Legacy coarse class, kept because existing constructors (including
+    /// `compact.rs`'s test literals) name it. [`Self::kind`] is authoritative
+    /// for every retry and display decision; this field is a projection made
+    /// through [`ProviderErrorKind::class`] at the construction sites in this
+    /// module.
     pub class: ErrorClass,
     /// A model switch the retry loop is asking the caller to perform, or `None`
     /// for an ordinary failure. Legacy carries this as a distinct
@@ -2195,34 +2381,26 @@ pub struct ContextOverflow {
 }
 
 /// Legacy `FLOOR_OUTPUT_TOKENS` (`withRetry.ts:53`): the smallest output
-/// window the overflow adjustment will leave the model.
-pub const FLOOR_OUTPUT_TOKENS: i64 = 3000;
+/// window the overflow adjustment will leave the model. Re-exported from
+/// `retry.rs` so the constant has one definition.
+pub const FLOOR_OUTPUT_TOKENS: i64 = crate::retry::FLOOR_OUTPUT_TOKENS;
 
 /// Legacy `parseMaxTokensContextOverflowError` (`withRetry.ts:550-595`). The
 /// message is read off the raw response BODY rather than the truncated
 /// `ProviderError.message`, because `provider_error` caps the message at 500
 /// characters and legacy matches the full SDK text.
 pub fn parse_max_tokens_context_overflow(status: u16, body: &str) -> Option<ContextOverflow> {
-    if status != 400 || body.is_empty() {
-        return None;
-    }
-    static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"input length and `max_tokens` exceed context limit: (\d+) \+ (\d+) > (\d+)",
-        )
-        .unwrap_or_else(|e| {
-            panic!(
-                "context-overflow regex pattern is invalid (this is a bug): {}",
-                e
-            )
-        })
-    });
-    let captures = PATTERN.captures(body)?;
-    let group = |index: usize| captures.get(index)?.as_str().parse::<i64>().ok();
-    Some(ContextOverflow {
-        input_tokens: group(1)?,
-        max_tokens: group(2)?,
-        context_limit: group(3)?,
+    // `retry.rs` owns the legacy parse (`parse_max_tokens_context_overflow_error`);
+    // this wrapper keeps the body-shaped API the live loop already calls and
+    // converts into this module's public return type. Keeping one parser is
+    // what lets `ApiFailure::kind` and the loop agree on the overflow class.
+    crate::retry::parse_max_tokens_context_overflow_error(&crate::retry::ApiFailure::api(
+        status, body,
+    ))
+    .map(|overflow| ContextOverflow {
+        input_tokens: overflow.input_tokens,
+        max_tokens: overflow.max_tokens,
+        context_limit: overflow.context_limit,
     })
 }
 
@@ -2251,12 +2429,31 @@ impl ContextOverflow {
 }
 
 impl ProviderError {
+    /// The typed verdict every retry/display decision reads. The legacy
+    /// `class` field is kept for layout compatibility with existing
+    /// constructors, but it is no longer the decision source.
+    pub fn kind(&self) -> ProviderErrorKind {
+        classify_status_kind(self.status, &self.message)
+    }
+
     pub fn retryable(&self) -> bool {
-        self.class == ErrorClass::Retryable
+        self.kind().retryable()
     }
 
     pub fn is_auth_failure(&self) -> bool {
-        self.class == ErrorClass::AuthFailure
+        self.kind().needs_reauth()
+    }
+
+    /// The recovery is acquiring a fresh credential (legacy
+    /// `handleOAuth401Error`), not re-sending the same request.
+    pub fn needs_reauth(&self) -> bool {
+        self.kind().needs_reauth()
+    }
+
+    /// The short user-facing hint for this failure's [`ProviderErrorKind`].
+    /// The richer legacy sentence remains in `Display`.
+    pub fn user_message(&self) -> &'static str {
+        self.kind().user_message()
     }
 
     /// The model switch this error asks the caller to perform, or `None`.
@@ -2310,7 +2507,12 @@ impl std::fmt::Display for ProviderError {
                 legacy_429_detail(&self.message)
             ),
             529 => "API Error: Repeated 529 Overloaded errors".to_owned(),
-            _ if self.class == ErrorClass::AuthFailure => legacy_auth_failure_message(self),
+            _ if self.kind() == ProviderErrorKind::Quota => {
+                crate::retry::CREDIT_BALANCE_TOO_LOW_ERROR_MESSAGE.to_owned()
+            }
+            // Presentation keeps legacy's status arm; retry/reauth decisions
+            // use `is_auth_failure()` (the typed kind) instead.
+            _ if matches!(self.status, 401 | 403) => legacy_auth_failure_message(self),
             status => format!(
                 "API Error: HTTP {status} ({}) · {}",
                 self.provider_type,
@@ -2957,6 +3159,26 @@ impl Default for RetryPolicy {
     }
 }
 
+/// The live clock/sleep/jitter seam for [`crate::retry::plan_retry_step`].
+/// `plan_retry_step` only calls `jitter`; the loop performs the actual wait
+/// through `cancellable_wait`, so `sleep_ms` deliberately does nothing.
+struct LiveRetryClock;
+
+impl crate::retry::RetryClock for LiveRetryClock {
+    fn now_ms(&mut self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis().min(i64::MAX as u128) as i64)
+            .unwrap_or(0)
+    }
+
+    fn sleep_ms(&mut self, _ms: i64) {}
+
+    fn jitter(&mut self) -> f64 {
+        f64::from(getrandom::u32().unwrap_or(0)) / f64::from(u32::MAX)
+    }
+}
+
 impl RetryPolicy {
     /// Legacy `getRetryDelay` (`src/services/api/withRetry.ts:530-548`):
     /// exponential backoff capped at `max_backoff` plus up to 25% jitter.
@@ -2977,6 +3199,13 @@ impl RetryPolicy {
     /// not be retried. `Retry-After` is a server directive and takes precedence
     /// over exponential backoff; `x-should-retry: false` stops retrying outright
     /// and `x-should-retry: true` retries even a status that is normally fatal.
+    ///
+    /// ORACLE/DUPLICATE: the live `retry_attempts` loop now calls
+    /// `ApiClient::plan_status_retry`, which delegates to
+    /// `retry::plan_retry_step`. This method remains as the tested reference for
+    /// the legacy header/subscriber nuances and for `count_tokens` (a separate
+    /// small loop); its direct tests pin the behaviour both implementations
+    /// must agree on.
     ///
     /// Reads legacy's `USER_TYPE === 'ant'` identity from the environment per
     /// call, as legacy does; [`Self::status_delay_for`] is the same decision
@@ -3113,33 +3342,17 @@ fn ant_identity_from(user_type: Option<&str>) -> bool {
 }
 
 /// Legacy `shouldRetry` status test: 408, 409, 429 and every server error.
+/// Projected through [`ProviderErrorKind`] so there is one status table.
 pub fn is_retryable_status(status: StatusCode) -> bool {
-    matches!(status.as_u16(), 408 | 409 | 429) || status.is_server_error()
+    classify_status_kind(status.as_u16(), "").retryable()
 }
 
-/// Legacy `FOREGROUND_529_RETRY_SOURCES` (`src/services/api/withRetry.ts:62-82`):
-/// the query sources where a human IS blocking on the result, and which may
-/// therefore retry a 529. Every other source bails on the first overload
-/// ([`should_retry_529`]).
-const FOREGROUND_529_RETRY_SOURCES: &[&str] = &[
-    "repl_main_thread",
-    "repl_main_thread:outputStyle:custom",
-    "repl_main_thread:outputStyle:Explanatory",
-    "repl_main_thread:outputStyle:Learning",
-    "sdk",
-    "agent:custom",
-    "agent:default",
-    "agent:builtin",
-    "compact",
-    "hook_agent",
-    "hook_prompt",
-    "verification_agent",
-    "side_question",
-    // Security classifiers must complete for auto-mode correctness.
-    "auto_mode",
-    // `bash_classifier` is absent: legacy adds it only under
-    // `feature('BASH_CLASSIFIER')`, measured FALSE in this tree.
-];
+/// Legacy `FOREGROUND_529_RETRY_SOURCES` / `shouldRetry529`
+/// (`src/services/api/withRetry.ts:62-88`) now live in `retry.rs`; the live
+/// loop and the reference loop share ONE implementation instead of two
+/// drifting copies. `retry::should_retry_529` is the feature-gate-free default
+/// (legacy's `BASH_CLASSIFIER` is measured FALSE in this tree).
+pub use crate::retry::{FOREGROUND_529_RETRY_SOURCES, should_retry_529};
 
 /// Legacy's default `querySource` for the interactive REPL,
 /// `getQuerySourceForREPL()` (`src/utils/promptCategory.ts:36-42`): the default
@@ -3161,30 +3374,9 @@ const FOREGROUND_529_RETRY_SOURCES: &[&str] = &[
 /// overrides it with [`ApiClient::with_query_source`].
 pub const QUERY_SOURCE_REPL_MAIN_THREAD: &str = "repl_main_thread";
 
-/// Legacy `shouldRetry529` (`src/services/api/withRetry.ts:84-88`).
-///
-/// `None` (an untagged call path) retries — legacy's explicit conservative
-/// default. A tagged source retries only when it is on
-/// [`FOREGROUND_529_RETRY_SOURCES`], and membership is exact: no prefix
-/// matching. That matters for the built-in agents: the only producer of an
-/// agent tag is `getQuerySourceForAgent` (`src/utils/promptCategory.ts:16-28`),
-/// which emits `agent:builtin:<agentType>` for a built-in — never the bare
-/// `agent:builtin` that legacy's list carries (that string appears in no
-/// assignment site in `src/`, only in this and two other allowlists) — so a
-/// real built-in agent (e.g. `agent:builtin:fork`) is NOT in the foreground set
-/// and bails on the first 529, whereas `agent:custom` and `agent:default`
-/// retry. (`AgentTool.tsx:609` prefers an inherited
-/// `toolUseContext.options.querySource` over that builder, so which of the two
-/// a given subagent reports is the caller's wiring, not this function's.)
-/// Ported verbatim, quirk included: a prefix rule here would silently grant
-/// retries to every built-in agent during exactly the capacity cascade the list
-/// exists to damp.
-pub fn should_retry_529(query_source: Option<&str>) -> bool {
-    match query_source {
-        None => true,
-        Some(source) => FOREGROUND_529_RETRY_SOURCES.contains(&source),
-    }
-}
+// `should_retry_529` and `FOREGROUND_529_RETRY_SOURCES` are re-exported above
+// from `retry.rs`; see that module for the edge-case docs (exact membership,
+// the built-in-agent tag, and the `bash_classifier` feature gate).
 
 /// Legacy `isNonCustomOpusModel` (`src/utils/model/model.ts:57-64`): the model
 /// equals the first-party Opus string for one of the four Opus generations
@@ -3423,26 +3615,161 @@ fn rate_limit_reset(headers: &HeaderMap) -> Option<Duration> {
     (delay > 0).then(|| Duration::from_secs(delay))
 }
 
+/// Typed caller cancellation. The message is unchanged so every renderer and
+/// test that printed `provider request cancelled` keeps its exact text, while
+/// retry decisions can now see [`ProviderErrorKind::Cancelled`] without
+/// sniffing the string.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProviderCancelled;
+
+impl std::fmt::Display for ProviderCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("provider request cancelled")
+    }
+}
+
+impl std::error::Error for ProviderCancelled {}
+
+impl ProviderCancelled {
+    pub fn kind(self) -> ProviderErrorKind {
+        ProviderErrorKind::Cancelled
+    }
+}
+
+/// A typed provider SSE `error` frame. `api.rs` builds these for named error
+/// frames; `providers.rs`'s body-shape check still bails with a string, which
+/// [`classify_stream_error_text`] handles at the same classification point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProviderSseError {
+    message: String,
+    kind: ProviderErrorKind,
+}
+
+impl ProviderSseError {
+    fn new(message: String, data: &str) -> Self {
+        Self {
+            message,
+            kind: classify_sse_error_data(data),
+        }
+    }
+
+    fn kind(&self) -> ProviderErrorKind {
+        self.kind
+    }
+}
+
+impl std::fmt::Display for ProviderSseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProviderSseError {}
+
+/// The typed error behind one SSE error frame, from the frame's own body.
+fn classify_sse_error_data(data: &str) -> ProviderErrorKind {
+    let text = data.to_ascii_lowercase();
+    if text.contains("overloaded_error") {
+        return ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded);
+    }
+    if text.contains("rate_limit_error") {
+        return ProviderErrorKind::Retryable(RetryableErrorKind::RateLimited);
+    }
+    if text.contains("api_error") {
+        return ProviderErrorKind::Retryable(RetryableErrorKind::Server);
+    }
+    match classify_status_kind(400, data) {
+        ProviderErrorKind::Protocol(kind)
+            if matches!(
+                kind,
+                ProtocolErrorKind::PromptTooLong
+                    | ProtocolErrorKind::ContextOverflow
+                    | ProtocolErrorKind::InvalidModel
+            ) =>
+        {
+            ProviderErrorKind::Protocol(kind)
+        }
+        _ => ProviderErrorKind::Protocol(ProtocolErrorKind::MalformedSse),
+    }
+}
+
+/// Find a typed error anywhere in an `anyhow` context chain.
+fn find_typed<'a, T>(error: &'a anyhow::Error) -> Option<&'a T>
+where
+    T: std::error::Error + Send + Sync + 'static,
+{
+    error
+        .downcast_ref::<T>()
+        .or_else(|| error.chain().find_map(|cause| cause.downcast_ref::<T>()))
+}
+
+/// The one classifier for errors raised while consuming a stream. Typed
+/// errors win; only messages from `providers.rs` (which this lane may not edit)
+/// need the fallback text pass.
+fn stream_error_kind(error: &anyhow::Error) -> ProviderErrorKind {
+    if let Some(provider) = find_typed::<ProviderError>(error) {
+        return provider.kind();
+    }
+    if find_typed::<ProviderCancelled>(error).is_some() {
+        return ProviderErrorKind::Cancelled;
+    }
+    if find_typed::<StreamIdleTimeout>(error).is_some() {
+        return ProviderErrorKind::Retryable(RetryableErrorKind::Transport);
+    }
+    if let Some(failure) = find_typed::<ProviderTransportFailure>(error) {
+        return failure.kind();
+    }
+    if let Some(overload) = find_typed::<StreamOverload>(error) {
+        return overload.kind;
+    }
+    if let Some(sse) = find_typed::<ProviderSseError>(error) {
+        return sse.kind();
+    }
+    // `StreamIterationFailure` deliberately hides its source; recurse into the
+    // wrapped error so an overload keeps its kind after the provenance tag.
+    if let Some(iteration) = error.downcast_ref::<StreamIterationFailure>() {
+        return stream_error_kind(&iteration.0);
+    }
+    classify_stream_error_text(&error.to_string())
+}
+
+/// Text fallback for errors created outside this module (`providers.rs`
+/// bails). Kept in ONE place, and only reached after every typed downcast.
+fn classify_stream_error_text(text: &str) -> ProviderErrorKind {
+    if text == "Request was aborted." || text == "provider request cancelled" {
+        return ProviderErrorKind::Cancelled;
+    }
+    if text.contains("overloaded_error") {
+        return ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded);
+    }
+    if text.contains("rate_limit_error") {
+        return ProviderErrorKind::Retryable(RetryableErrorKind::RateLimited);
+    }
+    if text.contains("api_error") {
+        return ProviderErrorKind::Retryable(RetryableErrorKind::Server);
+    }
+    if text.contains("provider SSE error")
+        || text.contains("invalid provider SSE JSON")
+        || text.contains("unsupported provider stream")
+    {
+        return ProviderErrorKind::Protocol(ProtocolErrorKind::MalformedSse);
+    }
+    ProviderErrorKind::Protocol(ProtocolErrorKind::Other)
+}
+
 /// A provider `error` frame that arrived before any output. Legacy retries these
-/// because they signal capacity, not a request defect.
+/// because they signal capacity, not a request defect. Reads the typed kind.
 fn is_retryable_stream_error(error: &anyhow::Error) -> bool {
-    let text = error.to_string();
-    text.contains("overloaded_error")
-        || text.contains("rate_limit_error")
-        || text.contains("api_error")
+    stream_error_kind(error).retryable()
 }
 
 /// Legacy `is529Error` (`withRetry.ts:610-621`) applied to the error a streaming
 /// attempt returned, for the `initialConsecutive529Errors` seed at
-/// `claude.ts:2697`. Both spellings are checked: a live `ProviderError` carries
-/// the status, and a mid-stream overload arrives as text in the rendered error.
+/// `claude.ts:2697`. Both spellings resolve through [`stream_error_kind`]:
+/// a live `ProviderError` carries the status, a mid-stream overload is typed by
+/// the SSE frame.
 fn stream_error_is_overload(error: &anyhow::Error) -> bool {
-    if let Some(provider) = error.downcast_ref::<ProviderError>() {
-        if provider.status == 529 {
-            return true;
-        }
-    }
-    error.to_string().contains("\"type\":\"overloaded_error\"")
+    stream_error_kind(error).is_overload()
 }
 
 /// Result of one successful HTTP response: a finished value, or a request to
@@ -3457,6 +3784,7 @@ struct StreamOverload {
     reason: String,
     before_output: bool,
     previously_retryable: bool,
+    kind: ProviderErrorKind,
 }
 
 impl std::fmt::Display for StreamOverload {
@@ -3468,10 +3796,16 @@ impl std::fmt::Display for StreamOverload {
 impl std::error::Error for StreamOverload {}
 
 fn terminal_overload(error: &anyhow::Error) -> bool {
-    error.is::<StreamOverload>()
-        || error
-            .downcast_ref::<ProviderError>()
-            .is_some_and(|error| error.status == 529)
+    if error.downcast_ref::<StreamOverload>().is_some() {
+        return true;
+    }
+    if find_typed::<ProviderError>(error).is_some_and(|error| error.kind().is_overload()) {
+        return true;
+    }
+    if let Some(iteration) = error.downcast_ref::<StreamIterationFailure>() {
+        return terminal_overload(&iteration.0);
+    }
+    false
 }
 
 /// Refreshes a rejected OAuth credential and returns the token to rebuild the
@@ -5275,7 +5609,8 @@ impl ApiClient {
             let response = match send_request_cancelable(request, cancel)? {
                 Ok(response) => response,
                 Err(error)
-                    if attempt < self.retry.max_retries && retryable_request_error(&error) =>
+                    if attempt < self.retry.max_retries
+                        && request_error_kind(&error).retryable() =>
                 {
                     cancellable_wait(self.retry.delay(attempt + 1), cancel)?;
                     continue;
@@ -5353,8 +5688,7 @@ impl ApiClient {
             // lane r101-fallbackmodel while testing the fallback switch; it is a
             // correctness bug independent of that flag.
             if let Some(delay) =
-                self.retry
-                    .status_delay(response.status(), response.headers(), attempt)
+                self.plan_status_retry(response.status(), response.headers(), attempt)
             {
                 // Consume and discard the unsuccessful response before waiting/retrying.
                 drop(response);
@@ -5532,6 +5866,97 @@ impl ApiClient {
         })
     }
 
+    /// Wire `retry.rs::plan_retry_step` into the live loop for the ordinary
+    /// status/header/backoff decision. The stateful arms (fast-mode, 529
+    /// counting, model fallback, overflow downgrade, credential refresh) are
+    /// decided BEFORE this call, exactly as legacy orders them.
+    ///
+    /// `retry.rs`'s policy counts attempts as `attempt > max_retries` while
+    /// this loop's index is 0-based, hence `attempt + 1`.
+    fn plan_status_retry(
+        &self,
+        status: StatusCode,
+        headers: &HeaderMap,
+        attempt: usize,
+    ) -> Option<Duration> {
+        if status.is_success() {
+            return None;
+        }
+        let code = status.as_u16();
+        let kind = classify_status_kind(code, "");
+        let (subscriber, enterprise) = crate::auth::stored_subscriber_flags_from_process();
+        let subscriber_not_enterprise = subscriber && !enterprise;
+        let directive = headers
+            .get(SHOULD_RETRY_HEADER)
+            .and_then(|value| value.to_str().ok());
+        // A Permission failure belongs to the credential-refresh branch below,
+        // which runs at most once; only an explicit server directive lifts it
+        // into the ordinary budget. This matches `status_delay`.
+        if kind.needs_reauth()
+            && directive_allows_retry(
+                status,
+                directive,
+                user_type_is_ant(),
+                subscriber_not_enterprise,
+            ) != Some(true)
+        {
+            return None;
+        }
+        let mut failure = crate::retry::ApiFailure::api(code, "");
+        failure.headers = headers
+            .iter()
+            .filter_map(|(name, value)| {
+                let value = value.to_str().ok()?;
+                // `status_delay` matches the directive case-insensitively;
+                // `retry.rs::should_retry` uses `===` on the lowercase form.
+                let value = if name.as_str().eq_ignore_ascii_case(SHOULD_RETRY_HEADER) {
+                    value.to_ascii_lowercase()
+                } else {
+                    value.to_owned()
+                };
+                Some((name.as_str().to_ascii_lowercase(), value))
+            })
+            .collect();
+        let env = crate::retry::RetryEnv {
+            claude_ai_subscriber: subscriber,
+            enterprise_subscriber: enterprise,
+            user_type: std::env::var("USER_TYPE").ok(),
+            ..crate::retry::RetryEnv::from_process()
+        };
+        let plan = crate::retry::RetryPlan::from_env(env)
+            .with_max_retries(self.retry.max_retries)
+            .with_max_delay_ms(self.retry.max_backoff.as_millis().min(i64::MAX as u128) as i64)
+            .with_cloud(crate::retry::CloudCredentialScope::None);
+        let mut clock = LiveRetryClock;
+        let mut cache = crate::retry::NoCredentialCache;
+        match crate::retry::plan_retry_step(
+            &failure,
+            attempt.saturating_add(1),
+            &plan,
+            &mut clock,
+            &mut cache,
+        ) {
+            crate::retry::RetryStep::Retry { delay_ms, .. } => {
+                let planned = Duration::from_millis(delay_ms.max(0) as u64);
+                // Server-directed waits are capped exactly as `status_delay`
+                // does; the exponential term is already capped by
+                // `max_backoff` and is not re-capped here.
+                if let Some(server) = retry_after(headers) {
+                    Some(server.min(self.retry.max_server_wait))
+                } else if code == 429 {
+                    Some(
+                        rate_limit_reset(headers)
+                            .unwrap_or(planned)
+                            .min(self.retry.max_server_wait),
+                    )
+                } else {
+                    Some(planned)
+                }
+            }
+            crate::retry::RetryStep::Stop { .. } => None,
+        }
+    }
+
     fn counted_overload(
         &self,
         count: &mut usize,
@@ -5573,6 +5998,7 @@ impl ApiClient {
                     reason: error.to_string(),
                     before_output: !emitted,
                     previously_retryable: legacy_stream_retry && is_retryable_stream_error(&error),
+                    kind: stream_error_kind(&error),
                 }
                 .into()
             } else {
@@ -5591,6 +6017,11 @@ impl ApiClient {
     /// installed — an API-key session, or a signed third-party provider — this
     /// returns `false` so the auth error surfaces exactly as it did before.
     fn refresh_rejected_credential(&self, error: &ProviderError) -> Result<bool> {
+        // The typed kind decides whether a new credential could help; the
+        // revoked/bedrock legs are legacy's narrower refresh triggers.
+        if !error.needs_reauth() {
+            return Ok(false);
+        }
         let revoked = error.message.contains("OAuth token has been revoked");
         let auth_failure =
             error.status == 401 || (error.status == 403 && (revoked || self.bedrock_auth_error()));
@@ -5652,13 +6083,16 @@ impl ApiClient {
             .context("provider error body is not UTF-8")?;
         let (provider_type, message) = provider_error(&body);
         let error_kind = assistant_error_kind(status, &body);
+        // One classification produces both the typed kind and the legacy
+        // coarse class; the rest of the loop reads `ProviderError::kind()`.
+        let kind = classify_status_kind(status, &message);
         Ok(ProviderError {
             status,
             provider_type,
             message,
             request_id,
             error_kind,
-            class: classify_status(status),
+            class: kind.class(),
             fallback: None,
         })
     }
@@ -5680,6 +6114,7 @@ impl ApiClient {
         let (provider_type, message) = provider_error(&body);
         let error_kind = assistant_error_kind(status, &body);
         let overflow = parse_max_tokens_context_overflow(status, &body);
+        let kind = classify_status_kind(status, &message);
         Ok((
             ProviderError {
                 status,
@@ -5687,7 +6122,7 @@ impl ApiClient {
                 message,
                 request_id,
                 error_kind,
-                class: classify_status(status),
+                class: kind.class(),
                 fallback: None,
             },
             overflow,
@@ -6195,7 +6630,7 @@ impl ApiClient {
             let response = match send_request_cancelable(request, &cancel) {
                 Ok(Ok(response)) => response,
                 Ok(Err(error))
-                    if attempt < retry.max_retries && retryable_request_error(&error) =>
+                    if attempt < retry.max_retries && request_error_kind(&error).retryable() =>
                 {
                     attempt += 1;
                     let _ = cancellable_wait(retry.delay(attempt), &cancel);
@@ -7769,8 +8204,14 @@ fn send_request_cancelable(
     }
 }
 
-fn retryable_request_error(error: &reqwest::Error) -> bool {
-    error.is_connect() || error.is_timeout() || error.is_request()
+/// Typed classification for a failed transport send. `reqwest`'s typed
+/// predicates are the only input; no rendered message is inspected.
+fn request_error_kind(error: &reqwest::Error) -> ProviderErrorKind {
+    if error.is_connect() || error.is_timeout() || error.is_request() {
+        ProviderErrorKind::Retryable(RetryableErrorKind::Transport)
+    } else {
+        ProviderErrorKind::Protocol(ProtocolErrorKind::Other)
+    }
 }
 
 /// Read a response body off the caller thread. The worker checks the shared
@@ -8032,6 +8473,12 @@ pub struct ProviderTransportFailure {
 impl ProviderTransportFailure {
     pub(crate) fn new(display: String, code: Option<String>) -> Self {
         Self { display, code }
+    }
+
+    /// Every transport failure is retryable; the live loop reads this kind
+    /// instead of matching the rendered cause text.
+    pub fn kind(&self) -> ProviderErrorKind {
+        ProviderErrorKind::Retryable(RetryableErrorKind::Transport)
     }
 
     /// The `APIConnectionError` shape `formatAPIError` receives. The SDK's
@@ -8377,7 +8824,10 @@ pub(crate) fn provider_sse_error(data: &str) -> anyhow::Error {
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| data.trim().to_owned());
-    anyhow::anyhow!("provider SSE error: {message}")
+    anyhow::Error::new(ProviderSseError::new(
+        format!("provider SSE error: {message}"),
+        data,
+    ))
 }
 
 /// Incremental SSE decoder: event boundaries are blank lines, not network reads.
@@ -10950,6 +11400,162 @@ mod tests {
             fallback: None,
         };
         assert!(rate_limited.to_string().contains("Request rejected (429)"));
+    }
+
+    /// Every statuses -> kind pairing the retry loop relies on, plus the hint
+    /// each kind carries. `classify_status` is now a projection of the same
+    /// table, so the two can never disagree.
+    #[test]
+    fn provider_error_kinds_cover_statuses_and_carry_hints() {
+        let error = |status: u16, message: &str| ProviderError {
+            status,
+            provider_type: "error".into(),
+            message: message.into(),
+            request_id: None,
+            class: classify_status(status),
+            error_kind: None,
+            fallback: None,
+        };
+
+        let permission = error(401, "invalid x-api-key");
+        assert_eq!(permission.kind(), ProviderErrorKind::Permission);
+        assert!(permission.needs_reauth());
+        assert!(!permission.retryable());
+        assert!(permission.user_message().contains("/login"));
+        assert_eq!(
+            error(403, "forbidden").kind(),
+            ProviderErrorKind::Permission
+        );
+
+        let rate_limited = error(429, "slow down");
+        assert_eq!(
+            rate_limited.kind(),
+            ProviderErrorKind::Retryable(RetryableErrorKind::RateLimited)
+        );
+        assert!(rate_limited.retryable());
+        assert!(rate_limited.user_message().contains("Rate limited"));
+
+        assert_eq!(
+            error(529, "Overloaded").kind(),
+            ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded)
+        );
+        assert_eq!(
+            error(500, "upstream down").kind(),
+            ProviderErrorKind::Retryable(RetryableErrorKind::Server)
+        );
+
+        let prompt = error(400, "prompt is too long: 137500 tokens > 135000 maximum");
+        assert_eq!(
+            prompt.kind(),
+            ProviderErrorKind::Protocol(ProtocolErrorKind::PromptTooLong)
+        );
+        assert_eq!(prompt.user_message(), PROMPT_TOO_LONG_ERROR_MESSAGE);
+        assert_eq!(prompt.to_string(), PROMPT_TOO_LONG_ERROR_MESSAGE);
+        assert!(!prompt.retryable());
+
+        assert_eq!(
+            error(
+                400,
+                "input length and `max_tokens` exceed context limit: 100000 + 20000 > 200000"
+            )
+            .kind(),
+            ProviderErrorKind::Protocol(ProtocolErrorKind::ContextOverflow)
+        );
+        assert_eq!(
+            error(400, "invalid model name").kind(),
+            ProviderErrorKind::Protocol(ProtocolErrorKind::InvalidModel)
+        );
+        assert_eq!(
+            error(400, "bad request").kind(),
+            ProviderErrorKind::Protocol(ProtocolErrorKind::Other)
+        );
+    }
+
+    /// SSE `error` frames carry their capacity class through the typed error,
+    /// not through `is_retryable_stream_error`'s old text scan; cancellation is
+    /// its own kind so the loop can never retry an aborted turn.
+    #[test]
+    fn sse_error_frames_and_cancellation_produce_typed_kinds() {
+        let overloaded = provider_sse_error(r#"{"type":"overloaded_error"}"#);
+        assert_eq!(
+            stream_error_kind(&overloaded),
+            ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded)
+        );
+        assert!(is_retryable_stream_error(&overloaded));
+
+        let rate = provider_sse_error("rate_limit_error");
+        assert_eq!(
+            stream_error_kind(&rate),
+            ProviderErrorKind::Retryable(RetryableErrorKind::RateLimited)
+        );
+        assert!(is_retryable_stream_error(&rate));
+
+        let server = provider_sse_error("api_error");
+        assert_eq!(
+            stream_error_kind(&server),
+            ProviderErrorKind::Retryable(RetryableErrorKind::Server)
+        );
+        assert!(is_retryable_stream_error(&server));
+
+        let malformed = provider_sse_error("invalid_request_error");
+        assert_eq!(
+            stream_error_kind(&malformed),
+            ProviderErrorKind::Protocol(ProtocolErrorKind::MalformedSse)
+        );
+        assert!(!is_retryable_stream_error(&malformed));
+        assert!(
+            malformed
+                .to_string()
+                .contains("provider SSE error: invalid_request_error")
+        );
+
+        let transport = ProviderTransportFailure::new("connection reset".into(), None);
+        assert_eq!(
+            transport.kind(),
+            ProviderErrorKind::Retryable(RetryableErrorKind::Transport)
+        );
+
+        let token = CancellationToken::new();
+        token.cancel();
+        let cancelled = token.check().unwrap_err();
+        assert_eq!(stream_error_kind(&cancelled), ProviderErrorKind::Cancelled);
+        assert!(!ProviderErrorKind::Cancelled.retryable());
+        assert!(!ProviderErrorKind::Cancelled.needs_reauth());
+        assert_eq!(cancelled.to_string(), "provider request cancelled");
+    }
+
+    /// The counted-529 switch is raised exactly once, on the third overload,
+    /// and the raised error is typed as the overload family the caller reads.
+    #[test]
+    fn a_counted_529_raises_the_fallback_switch_once() {
+        let client = local_client(ApiFormat::Anthropic, "http://127.0.0.1:1".into())
+            .with_fallback_model(Some("claude-sonnet-4-5".into()));
+        let mut count = 0usize;
+        assert!(
+            client
+                .counted_overload(&mut count, "claude-opus-4-6", Some("claude-sonnet-4-5"))
+                .is_none()
+        );
+        assert!(
+            client
+                .counted_overload(&mut count, "claude-opus-4-6", Some("claude-sonnet-4-5"))
+                .is_none()
+        );
+        let error = client
+            .counted_overload(&mut count, "claude-opus-4-6", Some("claude-sonnet-4-5"))
+            .expect("the third counted overload raises the switch");
+        assert_eq!(
+            error.kind(),
+            ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded)
+        );
+        assert_eq!(error.status, 529);
+        assert_eq!(
+            error
+                .model_fallback()
+                .expect("the switch rides on the error")
+                .fallback_model,
+            "claude-sonnet-4-5"
+        );
     }
 
     /// The 401/403 copy is legacy's `getAssistantMessageFromError` text

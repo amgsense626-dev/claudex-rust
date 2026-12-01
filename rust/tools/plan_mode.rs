@@ -483,6 +483,13 @@ mod tests {
 
     #[test]
     fn exit_accepts_an_edited_plan_from_the_input_and_labels_it() {
+        // An edited plan is written to disk and, when another test (or the
+        // ambient environment) has the remote kind set, queued for a snapshot.
+        // Both the environment kind and the queue are process-wide, so this
+        // test holds the same lock as the remote-mode snapshot test; otherwise
+        // it could observe that test's transient `byoc` value and push its own
+        // path into the shared queue.
+        let _guard = crate::plans::snapshot_test_lock();
         let (_dir, mut state) = new_state();
         enter(&mut state, false, &json!({})).unwrap();
         let outcome = exit(
@@ -526,6 +533,10 @@ mod tests {
 
     #[test]
     fn team_hint_appears_only_when_the_agent_tool_is_available() {
+        // Same process-wide queue/environment contract as
+        // `exit_snapshots_the_edited_plan_only_in_remote_mode`: an input plan
+        // can be queued, so serialize with every other test that touches it.
+        let _guard = crate::plans::snapshot_test_lock();
         let (_dir, mut state) = new_state();
         enter(&mut state, false, &json!({})).unwrap();
         let outcome = exit(&mut state, true, &json!({"plan": "# P\n"})).unwrap();
@@ -592,7 +603,12 @@ mod tests {
     /// (the pre-permission `normalizeToolInput` call is a different site).
     #[test]
     fn exit_snapshots_the_edited_plan_only_in_remote_mode() {
-        let _guard = crate::plans::snapshot_test_lock();
+        // The environment kind and the pending-snapshot queue are process-wide.
+        // The lock is the one from `test_support` (reached through
+        // `plans::snapshot_test_lock`), shared by every test that reads or
+        // writes either; without it another plan test can observe the transient
+        // `byoc` value below and queue its own path.
+        let guard = crate::plans::snapshot_test_lock();
         let (_dir, mut state) = new_state();
         enter(&mut state, false, &json!({})).unwrap();
         let path = state.plan_file_path().unwrap();
@@ -637,5 +653,10 @@ mod tests {
                 None => std::env::remove_var("CLAUDE_CODE_ENVIRONMENT_KIND"),
             }
         };
+        // Release the process-wide lock before the test returns and prove a
+        // later test can take it. The mutex is not reentrant, so this must run
+        // only after the guard is dropped.
+        drop(guard);
+        crate::test_support::assert_process_env_guard_released();
     }
 }
