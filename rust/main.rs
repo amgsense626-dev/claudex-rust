@@ -84,6 +84,7 @@ mod extract_memories;
 mod file_history;
 mod files_api;
 mod format;
+mod fs_atomic;
 mod fs_operations;
 // The pure parsers behind `src/utils/gitDiff.ts` (`parseShortstat`,
 // `parseGitNumstat`, `parseGitDiff` and the single-file `ToolUseDiff` builders).
@@ -124,6 +125,7 @@ mod mcp_claudeai;
 mod mcp_registry;
 mod memory_file_detection;
 mod messages;
+mod model_catalog;
 mod model_runtime;
 mod model_tiers;
 mod native_installer;
@@ -409,6 +411,12 @@ fn main() {
         std::process::exit(code);
     }
     diagnostics::install_panic_hook();
+    // Attach the default file sink as early as possible so the events queued
+    // before this point are replayed into it. A missing config dir or unwritable
+    // log is non-fatal: the in-memory ring and the bounded queue keep working.
+    if let Ok(config_dir) = auth::config_dir() {
+        error_log::attach_default_file_sink(config_dir.join("error.log"));
+    }
     let result = run();
     // `disposeDebugLogging` (`debug.ts:190-194`): flush the buffered writer on
     // every normal return. Fast paths that call `process::exit` still bypass

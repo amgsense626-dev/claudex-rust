@@ -18,12 +18,13 @@
 //! HTTP / SSE MCP servers, command and HTTP hooks) is validated and loaded
 //! here. Components that need a runner this CLI does not have (LSP servers,
 //! prompt/agent hooks) fail explicitly instead of being silently skipped.
+use crate::fs_atomic::WriteOptions;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -3335,6 +3336,7 @@ fn parse_zip_entries(data: &[u8]) -> Result<Vec<BundleEntry>> {
 /// is written, so a zip-slip archive leaves no partial extraction behind.
 fn validate_bundle_entries(entries: &[BundleEntry], archive_len: usize) -> Result<()> {
     let mut total_uncompressed = 0u64;
+    let mut names = ZipEntryIndex::default();
     for (index, entry) in entries.iter().enumerate() {
         if index + 1 > MCPB_MAX_FILE_COUNT {
             bail!(
@@ -3342,11 +3344,21 @@ fn validate_bundle_entries(entries: &[BundleEntry], archive_len: usize) -> Resul
                 index + 1
             );
         }
-        if !bundle_entry_path_is_safe(&entry.name) {
-            bail!(
-                "Unsafe file path detected: \"{}\". Path traversal or absolute paths are not allowed.",
+        let parts = match zip_entry_parts(&entry.name) {
+            Some(parts) => parts,
+            None => bail!(
+                "Unsafe file path detected: \"{}\". Path traversal, absolute paths, Windows reserved device names, alternate data streams, control characters, and trailing dots/spaces are not allowed.",
                 entry.name
-            );
+            ),
+        };
+        // A root-ish directory entry (`./`, `dir/.`) has no components and is
+        // skipped by every extractor; it cannot collide with anything.
+        if !parts.is_empty() {
+            names.insert(
+                &entry.name,
+                &parts,
+                entry.name.ends_with('/') || entry.name.ends_with('\\'),
+            )?;
         }
         if entry.flags & 0x1 != 0 {
             bail!(
@@ -3388,21 +3400,155 @@ fn validate_bundle_entries(entries: &[BundleEntry], archive_len: usize) -> Resul
     Ok(())
 }
 
-/// Legacy's `isPathSafe` (`zip.ts:44-58`) with the traversal regex
-/// `containsPathTraversal` (`src/utils/path.ts:133-135`) and Node's
-/// `path.isAbsolute`. Drive-letter spellings are rejected even where
-/// `Path::is_absolute` says no (`C:server.js` is drive-relative on Windows).
-fn bundle_entry_path_is_safe(name: &str) -> bool {
+/// Split one archive entry into normalized path components, or `None` when the
+/// name is unsafe to extract on Windows.
+///
+/// Legacy's `isPathSafe` (`zip.ts:44-58`) rejects traversal, absolute paths and
+/// drive-relative names. This adds the Windows-only hazards a POSIX zip reader
+/// does not have to care about:
+///
+/// * device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`),
+///   case-insensitively and before the first dot (`CON.txt` still names CON),
+///   including the `COM¹`/`COM²`/`COM³`/`LPT¹`/`LPT²`/`LPT³` spellings Windows
+///   treats as digits;
+/// * `:` anywhere (NTFS alternate data streams and drive-relative spellings);
+/// * control characters, including NUL;
+/// * components ending in `.` or ` `, which Windows silently strips so
+///   `evil.txt.` would overwrite `evil.txt`.
+///
+/// `.` components are dropped and both separators are accepted, so callers all
+/// see the same component list extraction will use. An entry made only of
+/// separators/`.` yields an empty vector: it is a root-ish directory entry that
+/// extractors skip.
+fn zip_entry_parts(name: &str) -> Option<Vec<String>> {
     if name.is_empty()
-        || name.contains('\0')
         || name.starts_with('/')
         || name.starts_with('\\')
         || Path::new(name).is_absolute()
         || has_windows_drive_prefix(name)
     {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in name.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || !zip_component_is_safe(part) {
+            return None;
+        }
+        parts.push(part.to_owned());
+    }
+    Some(parts)
+}
+
+/// One path component, checked against the Windows filename rules that make a
+/// zip entry resolve somewhere other than the name it declares.
+fn zip_component_is_safe(part: &str) -> bool {
+    if part.ends_with('.') || part.ends_with(' ') {
         return false;
     }
-    !name.split(['/', '\\']).any(|part| part == "..")
+    if part.chars().any(|ch| ch.is_control() || ch == ':') {
+        return false;
+    }
+    !is_windows_device_name(part)
+}
+
+/// `CON`/`PRN`/`AUX`/`NUL` and `COM`/`LPT` followed by 1-9 (or the superscript
+/// ¹/²/³, which Windows also accepts). The check is on the stem before the
+/// first dot because `CON.txt` still opens the CON device.
+fn is_windows_device_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    let stem = stem.trim_end_matches(|ch| ch == ' ' || ch == '.');
+    let upper = stem.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
+        || upper
+            .strip_prefix("COM")
+            .or_else(|| upper.strip_prefix("LPT"))
+            .is_some_and(|rest| {
+                matches!(
+                    rest,
+                    "1" | "2"
+                        | "3"
+                        | "4"
+                        | "5"
+                        | "6"
+                        | "7"
+                        | "8"
+                        | "9"
+                        | "\u{00b9}"
+                        | "\u{00b2}"
+                        | "\u{00b3}"
+                )
+            })
+}
+
+/// Case-insensitive, separator-normalized view of the archive's names.
+///
+/// `explicit` records the type an entry declared (true = it ended in a
+/// separator, so it is a directory entry); `implied_directories` accumulates
+/// every strict prefix of a processed path, which is what catches a later file
+/// that claims a name an earlier entry already used as a directory.
+#[derive(Default)]
+struct ZipEntryIndex {
+    explicit: HashMap<String, bool>,
+    implied_directories: HashSet<String>,
+}
+
+impl ZipEntryIndex {
+    fn insert(&mut self, original: &str, parts: &[String], is_directory: bool) -> Result<()> {
+        let key = parts
+            .iter()
+            .map(|part| part.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("/");
+        if let Some(&existing_is_directory) = self.explicit.get(&key) {
+            let kind = if existing_is_directory {
+                "directory"
+            } else {
+                "file"
+            };
+            if existing_is_directory == is_directory {
+                bail!(
+                    "Unsafe file path detected: \"{original}\". Duplicate entry after case-insensitive path normalization (normalized \"{key}\")."
+                );
+            }
+            bail!(
+                "Unsafe file path detected: \"{original}\". Entry is both a file and a directory after case-insensitive path normalization (first seen as a {kind}, normalized \"{key}\")."
+            );
+        }
+        if !is_directory && self.implied_directories.contains(&key) {
+            bail!(
+                "Unsafe file path detected: \"{original}\". A file cannot also be a directory prefix of another entry (normalized \"{key}\")."
+            );
+        }
+        let prefixes = proper_path_prefixes(&key);
+        for prefix in &prefixes {
+            if self.explicit.get(prefix) == Some(&false) {
+                bail!(
+                    "Unsafe file path detected: \"{original}\". Entry traverses through the file \"{prefix}\"."
+                );
+            }
+        }
+        self.explicit.insert(key.clone(), is_directory);
+        if is_directory {
+            self.implied_directories.insert(key);
+        }
+        self.implied_directories.extend(prefixes);
+        Ok(())
+    }
+}
+
+/// Every proper directory prefix of a normalized `a/b/c` key: `a`, `a/b`.
+fn proper_path_prefixes(key: &str) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    let mut search_from = 0;
+    while let Some(offset) = key[search_from..].find('/') {
+        let boundary = search_from + offset;
+        prefixes.push(key[..boundary].to_owned());
+        search_from = boundary + 1;
+    }
+    prefixes
 }
 
 /// Inflate (method 8) or copy (method 0) one entry. The output is capped at the
@@ -3539,7 +3685,7 @@ fn extract_bundle_entries(
     destination: &Path,
 ) -> Result<()> {
     for entry in entries {
-        if entry.name.ends_with('/') {
+        if entry.name.ends_with('/') || entry.name.ends_with('\\') {
             continue;
         }
         let mut relative = PathBuf::new();
@@ -8125,13 +8271,12 @@ pub fn save_installed_plugins(config_root: &Path, installed: &InstalledPlugins) 
     Ok(())
 }
 
+/// Atomically replace one plugin state/document file through
+/// [`crate::fs_atomic::write_atomic`]. The old fixed `path.with_extension("tmp")`
+/// name was predictable: two writers could race on the same temp file, and a
+/// leftover `.tmp` was indistinguishable from content to a later reader.
 fn write_atomic(path: &Path, text: &str) -> Result<()> {
-    let temporary = path.with_extension("tmp");
-    fs::write(&temporary, text)
-        .with_context(|| format!("could not write {}", temporary.display()))?;
-    fs::rename(&temporary, path)
-        .with_context(|| format!("could not replace {}", path.display()))?;
-    Ok(())
+    crate::fs_atomic::write_atomic(path, text.as_bytes(), &WriteOptions::default())
 }
 
 /// Copy a plugin tree, refusing symlinks so an installed plugin can never
@@ -12196,29 +12341,39 @@ fn fetch_official_marketplace_gcs_inner(
     validate_bundle_entries(&entries, archive.len())
         .map_err(|error| gcs_failure_from_error(&error))?;
 
-    // Crash-mid-extract leaves `<install>.staging` behind, which the next run
-    // removes; the install location itself is only replaced at the end.
-    let mut staging_name = install_location.as_os_str().to_owned();
-    staging_name.push(".staging");
-    let staging = PathBuf::from(staging_name);
-    remove_tree(&staging).map_err(|error| gcs_failure_from_error(&error))?;
-    fs::create_dir_all(&staging).map_err(gcs_failure_from_io)?;
+    // Stage under a unique sibling directory, not a fixed `<install>.staging`.
+    // The fixed name let two concurrent refreshes extract into the same tree,
+    // so one process could publish a half-written file from the other. The
+    // install location itself is only replaced at the end.
+    let staging_parent = install_location.parent().ok_or((
+        MarketplaceGcsFailureKind::FsOther,
+        format!(
+            "install location has no parent directory: {}",
+            install_location.display()
+        ),
+    ))?;
+    fs::create_dir_all(staging_parent).map_err(gcs_failure_from_io)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".gcs-marketplace-staging-")
+        .tempdir_in(staging_parent)
+        .map_err(gcs_failure_from_io)?;
+    let staging_path = staging.path().to_path_buf();
     for entry in &entries {
         let Some(relative) = entry.name.strip_prefix(GCS_MARKETPLACE_ARC_PREFIX) else {
             continue;
         };
-        if relative.is_empty() || relative.ends_with('/') {
+        if relative.is_empty() || relative.ends_with('/') || relative.ends_with('\\') {
             // The prefix directory entry and any subdirectory entry.
             continue;
         }
-        let mut target = staging.clone();
+        let mut target = staging_path.clone();
         for part in relative.split(['/', '\\']) {
             if part.is_empty() || part == "." {
                 continue;
             }
             target.push(part);
         }
-        if !target.starts_with(&staging) {
+        if !target.starts_with(&staging_path) {
             return Err((
                 MarketplaceGcsFailureKind::ZipParse,
                 format!(
@@ -12234,13 +12389,17 @@ fn fetch_official_marketplace_gcs_inner(
             bundle_entry_data(&archive, entry).map_err(|error| gcs_failure_from_error(&error))?;
         fs::write(&target, data).map_err(gcs_failure_from_io)?;
     }
-    fs::write(staging.join(GCS_MARKETPLACE_SENTINEL), &sha).map_err(gcs_failure_from_io)?;
+    fs::write(staging_path.join(GCS_MARKETPLACE_SENTINEL), &sha).map_err(gcs_failure_from_io)?;
 
     // The atomic swap: remove the old tree, then rename the staging tree in.
     // Brief window without an install location, acceptable for a background
     // refresh — a crash here is repaired by the next startup.
     remove_tree(install_location).map_err(|error| gcs_failure_from_error(&error))?;
-    fs::rename(&staging, install_location).map_err(gcs_failure_from_io)?;
+    let staging_path = staging.keep();
+    if let Err(error) = fs::rename(&staging_path, install_location) {
+        let _ = remove_tree(&staging_path);
+        return Err(gcs_failure_from_io(error));
+    }
 
     Ok(MarketplaceGcsDownload {
         sha,
@@ -12274,8 +12433,8 @@ fn install_location_inside_cache(install_location: &Path, cache_dir: &Path) -> O
 /// `fetchOfficialMarketplaceFromGcs` (`officialMarketplaceGcs.ts:47-170`).
 ///
 /// Fetches the `latest` pointer, compares it with the `.gcs-sha` sentinel,
-/// downloads and extracts `{sha}.zip` into `<installLocation>.staging` and
-/// swaps it into place. The returned record is the telemetry payload; callers
+/// downloads and extracts `{sha}.zip` into a unique staging directory beside
+/// the install location and swaps it into place. The returned record is the telemetry payload; callers
 /// decide the fallback from [`MarketplaceGcsFetch::succeeded`].
 ///
 /// `waitForScrollIdle` (`:70`) has no counterpart here: the mount runs this on
@@ -14806,6 +14965,59 @@ mod tests {
             "{diagnostics:?}"
         );
         assert_eq!(load_plugin_mcp_servers(&plugin).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn mcpb_bundle_rejects_hostile_names_before_extraction() {
+        let manifest = mcpb_manifest("hostile", r#"{"command":"node","args":[]}"#, "");
+        let cases: &[&[&str]] = &[
+            &["CON"],
+            &["nul"],
+            &["COM1"],
+            &["COM\u{00b9}"],
+            &["LPT9.log"],
+            &["file:stream"],
+            &["bad\u{0007}.txt"],
+            &["trailing."],
+            &["trailing "],
+            &["A.txt", "a.txt"],
+            &["dir/f.txt", "dir\\f.txt"],
+            &["a", "a/b"],
+            &["a/b", "a"],
+            &["a/", "a"],
+        ];
+        for names in cases {
+            let mut files = vec![("manifest.json", manifest.clone().into_bytes(), false)];
+            for name in *names {
+                files.push((*name, b"owned".to_vec(), false));
+            }
+            let archive = zip_bundle(&files);
+            let root = tempfile::tempdir().unwrap();
+            fs::write(root.path().join("evil.mcpb"), &archive).unwrap();
+            let error = load_mcpb_bundle(root.path(), "evil.mcpb", None)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Unsafe file path detected"),
+                "{names:?}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcpb_bundle_accepts_directory_entries_and_case_distinct_siblings() {
+        let manifest = mcpb_manifest("ok", r#"{"command":"node","args":[]}"#, "");
+        let archive = zip_bundle(&[
+            ("manifest.json", manifest.into_bytes(), false),
+            ("server.js", b"x".to_vec(), false),
+            ("dir/", Vec::new(), false),
+            ("dir/file.txt", b"x".to_vec(), false),
+            ("a/one.txt", b"x".to_vec(), false),
+            ("A/two.txt", b"x".to_vec(), false),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("ok.mcpb"), &archive).unwrap();
+        assert!(load_mcpb_bundle(root.path(), "ok.mcpb", None).is_ok());
     }
 
     #[test]

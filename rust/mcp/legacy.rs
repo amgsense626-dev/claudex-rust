@@ -23207,7 +23207,7 @@ mod verb_tests {
     impl FixtureHome {
         pub(super) fn new() -> Self {
             let guard = crate::test_support::process_env_guard();
-            let dir = tempfile::tempdir().expect("fixture tempdir");
+            let dir = crate::test_support::tempdir();
             let mut previous = Vec::new();
             for name in [
                 "CLAUDEX_CONFIG_DIR",
@@ -26005,7 +26005,7 @@ mod tests {
         assert_eq!(fallback.name, "file://b");
         assert!(normalize_resource("srv", &json!({"name":"x"})).is_err());
     }
-    /// [`BLOB_OUTPUT_DIR_GUARD`] serialises the tests that WRITE through
+    /// [`crate::test_support::process_env_guard`] serialises the tests that WRITE through
     /// `persist_binary_content` and lets a fixture pin `CLAUDEX_MCP_OUTPUT_DIR`
     /// for its duration. It changes no assertion and no expectation; it exists
     /// because the environment is process state shared by every test thread.
@@ -26018,8 +26018,6 @@ mod tests {
     /// therefore a property of the SANDBOXED runner, not of the code or of every
     /// shell — the test is left exactly as it was, and only a caller that needs
     /// hermetic output uses [`BlobOutputDir::new`].
-    static BLOB_OUTPUT_DIR_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     struct BlobOutputDir {
         directory: tempfile::TempDir,
         _guard: std::sync::MutexGuard<'static, ()>,
@@ -26032,9 +26030,7 @@ mod tests {
         /// payloads the writer must be *observed* to accept; the pre-existing
         /// test keeps `%TEMP%` untouched.
         fn new() -> Self {
-            let guard = BLOB_OUTPUT_DIR_GUARD
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = crate::test_support::process_env_guard();
             // `tempfile::tempdir()` is broken on this host when it resolves
             // outside the checkout (round 83's `RESUME_NEXT` standing rule), so
             // keep the fixture under `target/`.
@@ -26044,7 +26040,7 @@ mod tests {
                 .prefix("mcp-blob-test-")
                 .tempdir_in(fixture_root)
                 .expect("blob fixture dir");
-            // SAFETY: `BLOB_OUTPUT_DIR_GUARD` is held for this value's whole
+            // SAFETY: `process_env_guard` is held for this value's whole
             // lifetime, so no other guarded reader is running.
             unsafe {
                 std::env::set_var("CLAUDEX_MCP_OUTPUT_DIR", directory.path());
@@ -30634,6 +30630,9 @@ for line in sys.stdin:
 
     #[test]
     fn env_expansion_supports_defaults_and_reports_missing() {
+        // `set_var` is process-global; hold the one binary-wide lock for the
+        // whole mutation window.
+        let _env = crate::test_support::process_env_guard();
         struct Guard(Option<std::ffi::OsString>);
         impl Drop for Guard {
             fn drop(&mut self) {
@@ -40429,11 +40428,11 @@ for line in sys.stdin:
 
     /// cargo runs a target's tests on threads that share ONE process environment, so
     /// every test here that writes or depends on the two large-output knobs needs the
-    /// same critical section — the discipline `config.rs`'s `PROCESS_ENV_GUARD`
-    /// documents. Without it, `new_installs_a_cap_that_caps_a_real_call` reads a cap
-    /// another test just set to `99` and its assertion fails for a reason that has
-    /// nothing to do with the code under test.
-    static LARGE_OUTPUT_ENV_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    /// same critical section as every other env test
+    /// (`test_support::process_env_guard`). Without it,
+    /// `new_installs_a_cap_that_caps_a_real_call` reads a cap another test just
+    /// set to `99` and its assertion fails for a reason that has nothing to do
+    /// with the code under test.
 
     /// Pins BOTH large-output knobs to fixed values for one test's duration and
     /// restores the process store on drop, so a test's verdict never depends on
@@ -40488,9 +40487,7 @@ for line in sys.stdin:
     /// asserted here.
     #[test]
     fn new_reads_both_knobs_from_the_environment_exactly_once() {
-        let _serial = LARGE_OUTPUT_ENV_GUARD
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _serial = crate::test_support::process_env_guard();
         struct Guard(Option<std::ffi::OsString>, Option<std::ffi::OsString>);
         impl Drop for Guard {
             fn drop(&mut self) {
@@ -40591,9 +40588,7 @@ for line in sys.stdin:
         // The installed policy comes from the process store (`from_env`), and which
         // of the two over-cap branches fires depends on `ENABLE_MCP_LARGE_OUTPUT_FILES`,
         // so this test cannot run concurrently with the one that writes it.
-        let _serial = LARGE_OUTPUT_ENV_GUARD
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _serial = crate::test_support::process_env_guard();
         let home = tempfile::tempdir().unwrap();
         let project = home.path().join("projects").join("-fixture-cwd");
         let mut registry = McpRegistry::new();
@@ -40846,9 +40841,7 @@ for line in sys.stdin:
     /// captured request, not the result, is the discriminating evidence.
     #[test]
     fn an_under_cap_mcp_result_makes_no_counting_request() {
-        let _serial = LARGE_OUTPUT_ENV_GUARD
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _serial = crate::test_support::process_env_guard();
         let _knobs = LargeOutputEnvGuard::set(&[
             ("MAX_MCP_OUTPUT_TOKENS", "25000"),
             ("ENABLE_MCP_LARGE_OUTPUT_FILES", "1"),
@@ -40899,9 +40892,7 @@ for line in sys.stdin:
     /// (`mcpValidation.ts:165-172`, `client.ts:2744-2792`).
     #[test]
     fn an_over_cap_mcp_result_asks_the_real_counting_client_once_and_persists_the_file() {
-        let _serial = LARGE_OUTPUT_ENV_GUARD
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _serial = crate::test_support::process_env_guard();
         let _knobs = LargeOutputEnvGuard::set(&[
             ("MAX_MCP_OUTPUT_TOKENS", "25000"),
             ("ENABLE_MCP_LARGE_OUTPUT_FILES", "1"),
@@ -40974,9 +40965,7 @@ for line in sys.stdin:
     /// client's own `maxRetries: 1` is visible as exactly two attempts.
     #[test]
     fn a_failed_counting_request_leaves_the_result_whole_and_persists_nothing() {
-        let _serial = LARGE_OUTPUT_ENV_GUARD
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _serial = crate::test_support::process_env_guard();
         let _knobs = LargeOutputEnvGuard::set(&[
             ("MAX_MCP_OUTPUT_TOKENS", "25000"),
             ("ENABLE_MCP_LARGE_OUTPUT_FILES", "1"),

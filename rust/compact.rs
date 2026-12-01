@@ -1923,7 +1923,9 @@ pub fn model_context_window(model: &str) -> i64 {
             }
         }
     }
-    200_000
+    crate::model_catalog::catalog()
+        .lookup_known(model, crate::api::ProviderKind::Anthropic)
+        .map_or(200_000, |descriptor| descriptor.context_window as i64)
 }
 
 /// `MAX_OUTPUT_TOKENS_DEFAULT` / `MAX_OUTPUT_TOKENS_UPPER_LIMIT`
@@ -1940,6 +1942,14 @@ const MAX_OUTPUT_TOKENS_UPPER_LIMIT: i64 = 64_000;
 /// sessions populate.
 pub fn model_output_token_limits(model: &str) -> (i64, i64) {
     let m = crate::prompt_environment::get_canonical_name(model, &Default::default());
+    if let Some(descriptor) =
+        crate::model_catalog::catalog().lookup_known(model, crate::api::ProviderKind::Anthropic)
+    {
+        return (
+            descriptor.max_output_default as i64,
+            descriptor.max_output_upper as i64,
+        );
+    }
     if m.contains("opus-4-6") {
         (64_000, 128_000)
     } else if m.contains("sonnet-4-6") {
@@ -6796,5 +6806,43 @@ mod orchestration_tests {
             strip_images_from_messages(&plain)[0].content.as_slice(),
             [ContentBlock::Text(text)] if text.as_str() == "nothing to strip"
         ));
+    }
+}
+
+#[cfg(test)]
+mod model_catalog_compact_differential_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_limits_match_the_legacy_output_table() {
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        for (id, expected) in [
+            ("claude-opus-4-6", (64_000, 128_000)),
+            ("claude-sonnet-4-6", (32_000, 128_000)),
+            ("claude-opus-4-5-20251101", (32_000, 64_000)),
+            ("claude-sonnet-4-5-20250929", (32_000, 64_000)),
+            ("claude-haiku-4-5-20251001", (32_000, 64_000)),
+            ("claude-opus-4-1-20250805", (32_000, 32_000)),
+            ("claude-3-5-haiku-20241022", (8_192, 8_192)),
+            ("claude-3-opus-20240229", (4_096, 4_096)),
+            (
+                "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                (32_000, 64_000),
+            ),
+            ("claude-sonnet-4-5@20250929", (32_000, 64_000)),
+        ] {
+            let descriptor = catalog
+                .lookup_known(id, crate::api::ProviderKind::Anthropic)
+                .unwrap();
+            assert_eq!(
+                (
+                    descriptor.max_output_default as i64,
+                    descriptor.max_output_upper as i64
+                ),
+                expected,
+                "{id}"
+            );
+            assert_eq!(descriptor.context_window, 200_000, "{id}");
+        }
     }
 }

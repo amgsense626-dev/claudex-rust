@@ -614,6 +614,107 @@ pub fn parse_permission_rule(rule: &str) -> ShellPermissionRule<'_> {
     ShellPermissionRule::Exact(rule)
 }
 
+/// How many compiled rule regexes to keep. Permission rules are evaluated on
+/// every tool call; without a cache each evaluation paid a fresh
+/// `regex::Regex::new`, which is the expensive part of both the wildcard and
+/// the gitignore-path matchers. The bound keeps a hostile or generated settings
+/// file from growing the cache without limit.
+const REGEX_CACHE_CAPACITY: usize = 1024;
+
+/// One cached compile, keyed by the exact pattern source (flags included).
+/// `None` is a cached compile failure: a malformed rule must keep matching
+/// nothing and should not be recompiled on every tool call either.
+struct CompiledRegexCache {
+    entries: std::collections::HashMap<String, Option<std::sync::Arc<regex::Regex>>>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl CompiledRegexCache {
+    fn new() -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// `Some(value)` means the key was present (with `value == None` for a
+    /// cached failure); `None` means it must be compiled.
+    fn get(&mut self, key: &str) -> Option<Option<std::sync::Arc<regex::Regex>>> {
+        let value = self.entries.get(key)?.clone();
+        if let Some(position) = self.order.iter().position(|entry| entry == key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key.to_owned());
+        Some(value)
+    }
+
+    fn put(&mut self, key: String, value: Option<std::sync::Arc<regex::Regex>>) {
+        if self.entries.insert(key.clone(), value).is_none() {
+            self.order.push_back(key);
+        }
+        while self.order.len() > REGEX_CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+}
+
+static REGEX_CACHE: std::sync::OnceLock<std::sync::Mutex<CompiledRegexCache>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+std::thread_local! {
+    /// Per-thread so one test's compiles cannot perturb another test running in
+    /// parallel; the cache itself stays process-wide like production.
+    static REGEX_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_regex_compilation() {
+    REGEX_COMPILATIONS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn regex_compilation_count() -> usize {
+    REGEX_COMPILATIONS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_regex_compilation_count() {
+    REGEX_COMPILATIONS.with(|count| count.set(0));
+}
+
+fn compile_regex(source: &str) -> Option<std::sync::Arc<regex::Regex>> {
+    #[cfg(test)]
+    note_regex_compilation();
+    regex::Regex::new(source).ok().map(std::sync::Arc::new)
+}
+
+/// Return the compiled form of `source`, compiling at most once per source (and
+/// caching failures as non-matches). A poisoned lock is recovered rather than
+/// propagated: a panic elsewhere must not turn every later rule into a
+/// non-match.
+fn cached_regex(source: &str) -> Option<std::sync::Arc<regex::Regex>> {
+    let cache = REGEX_CACHE.get_or_init(|| std::sync::Mutex::new(CompiledRegexCache::new()));
+    let mut guard = match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(cached) = guard.get(source) {
+        return cached;
+    }
+    drop(guard);
+
+    let compiled = compile_regex(source);
+    let mut guard = match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.put(source.to_owned(), compiled.clone());
+    compiled
+}
+
 /// `matchWildcardPattern` (`shellRuleMatching.ts:90-154`), reproduced with the
 /// same transformation order so the accepted language is identical:
 ///
@@ -670,12 +771,11 @@ pub fn match_wildcard_pattern(pattern: &str, command: &str, case_insensitive: bo
     }
 
     let flags = if case_insensitive { "(?si)" } else { "(?s)" };
-    match regex::Regex::new(&format!("{flags}^{regex_pattern}$")) {
-        Ok(regex) => regex.is_match(command),
-        // The pattern is fully escaped, so a compile error is unreachable; a
-        // rule that cannot compile must not match rather than grant.
-        Err(_) => false,
-    }
+    let source = format!("{flags}^{regex_pattern}$");
+    // The pattern is fully escaped, so a compile error is unreachable; a rule
+    // that cannot compile must not match rather than grant. The cache makes the
+    // normal path compile once per rule rather than once per tool call.
+    cached_regex(&source).is_some_and(|regex| regex.is_match(command))
 }
 
 /// `SkillTool.checkPermissions` rule matching (`SkillTool.ts:451-467`).
@@ -3045,7 +3145,7 @@ pub fn file_rule_matches(
     } else {
         body
     };
-    let Ok(regex) = regex::Regex::new(&source) else {
+    let Some(regex) = cached_regex(&source) else {
         // An uncompilable rule grants nothing, same as the wildcard matcher.
         return false;
     };
@@ -10721,5 +10821,66 @@ mod tests {
         assert_eq!(composed.decision, expected);
         assert!(composed.consult_can_use_tool);
         assert_eq!(composed.input, call.input);
+    }
+}
+
+#[cfg(test)]
+mod regex_cache_tests {
+    use super::*;
+
+    /// DISCRIMINATES: the same wildcard rule evaluated repeatedly compiles its
+    /// regex once. Before the cache each call ran `Regex::new`, which is the
+    /// allocation/parse cost this fixes.
+    #[test]
+    fn wildcard_pattern_compiles_once_per_rule() {
+        reset_regex_compilation_count();
+        // A source no other test uses, so a cache hit cannot be inherited.
+        let pattern = "cache-unique-wildcard-9f3a7c*";
+        let command = "cache-unique-wildcard-9f3a7c value";
+        for _ in 0..8 {
+            assert!(match_wildcard_pattern(pattern, command, false));
+        }
+        assert_eq!(
+            regex_compilation_count(),
+            1,
+            "eight evaluations must compile the rule once"
+        );
+    }
+
+    /// The gitignore path matcher (`file_rule_matches`) has its own compile call;
+    /// it must share the same one-compile-per-rule property.
+    #[test]
+    fn file_rule_pattern_compiles_once_per_rule() {
+        reset_regex_compilation_count();
+        let roots = FilePathRoots {
+            cwd: "C:/cache-probe-9f3a".into(),
+            home: "C:/Users/probe".into(),
+            settings_root: "C:/cache-probe-9f3a".into(),
+        };
+        let pattern = "cache-probe-dir-9f3a/**";
+        let subject = "C:/cache-probe-9f3a/cache-probe-dir-9f3a/nested/file.txt";
+        for _ in 0..6 {
+            assert!(file_rule_matches(pattern, subject, &roots, true));
+        }
+        assert_eq!(
+            regex_compilation_count(),
+            1,
+            "six evaluations must compile the path rule once"
+        );
+    }
+
+    /// DISCRIMINATES: an uncompilable source caches `None`, so it stays a
+    /// non-match without being recompiled on every call.
+    #[test]
+    fn compile_failure_is_cached_and_matches_nothing() {
+        reset_regex_compilation_count();
+        let source = "(?i)[unclosed-cache-probe-9f3a";
+        assert!(cached_regex(source).is_none());
+        assert!(cached_regex(source).is_none());
+        assert_eq!(
+            regex_compilation_count(),
+            1,
+            "a failed compile is cached, not retried"
+        );
     }
 }

@@ -1676,7 +1676,10 @@ mod tests {
 
     #[test]
     fn add_rule_row_opens_an_input_and_emits_a_save_request() {
-        let project = tempfile::tempdir().unwrap();
+        // `from_rules` reads settings under `project`; hold the process cwd
+        // lock so a parallel `set_current_dir` cannot move relative resolution.
+        let _process = crate::test_support::CwdGuard::hold();
+        let project = crate::test_support::tempdir();
         let mut state = PermissionsDialogState::from_rules(project.path(), Vec::new());
         assert_eq!(
             state.apply(OverlayKey::Down),
@@ -1709,7 +1712,8 @@ mod tests {
 
     #[test]
     fn rule_save_destination_can_be_changed_to_project_settings() {
-        let project = tempfile::tempdir().unwrap();
+        let _process = crate::test_support::CwdGuard::hold();
+        let project = crate::test_support::tempdir();
         let mut state = PermissionsDialogState::from_rules(project.path(), Vec::new());
         state.apply(OverlayKey::Down);
         state.apply(OverlayKey::Submit);
@@ -1924,8 +1928,9 @@ mod tests {
 
     #[test]
     fn workspace_directory_input_validates_persists_and_escapes() {
-        let project = tempfile::tempdir().unwrap();
-        let extra = tempfile::tempdir().unwrap();
+        let _process = crate::test_support::CwdGuard::hold();
+        let project = crate::test_support::tempdir();
+        let extra = crate::test_support::tempdir();
         let mut state = PermissionsDialogState::from_rules(project.path(), Vec::new());
         state.select_tab(PermissionsTab::Workspace);
         assert_eq!(
@@ -1971,8 +1976,9 @@ mod tests {
 
     #[test]
     fn workspace_directory_removal_confirms_then_deletes_and_escapes() {
-        let project = tempfile::tempdir().unwrap();
-        let extra = tempfile::tempdir().unwrap();
+        let _process = crate::test_support::CwdGuard::hold();
+        let project = crate::test_support::tempdir();
+        let extra = crate::test_support::tempdir();
         let mut state = PermissionsDialogState::from_rules(project.path(), Vec::new());
         state.workspace_dirs = vec![extra.path().to_path_buf()];
         state.select_tab(PermissionsTab::Workspace);

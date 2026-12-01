@@ -21,7 +21,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    io::{BufRead, Read, Write},
+    io::{BufRead, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -4444,7 +4444,17 @@ fn legacy_queue_operation_line(
 /// metadata (no `parentUuid`/`uuid`), so they do not join the chain. Legacy
 /// appends them as the prompt enters and leaves `messageQueueManager`, which is
 /// why the pair sits immediately before the user record it produced.
-pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
+struct LegacyTranscriptContext {
+    cwd: String,
+    version: String,
+    user_type: String,
+    entrypoint: Option<String>,
+    git_branch: Option<String>,
+    slug: Option<String>,
+    model: String,
+}
+
+fn legacy_transcript_context(session: &Session) -> LegacyTranscriptContext {
     let cwd = session
         .metadata
         .cwd
@@ -4455,20 +4465,49 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
                 .map(|path| path.to_string_lossy().into_owned())
         })
         .unwrap_or_default();
-    let version = env!("CARGO_PKG_VERSION").to_owned();
-    let user_type = std::env::var("USER_TYPE").unwrap_or_else(|_| "external".to_owned());
-    let entrypoint = std::env::var("CLAUDE_CODE_ENTRYPOINT").ok();
-    let git_branch = session.metadata.git_branch.clone();
-    let slug = session.metadata.plan_slug.clone();
-    let model = legacy_model_name();
-    let turns = transcript_turns(session);
+    LegacyTranscriptContext {
+        cwd,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        user_type: std::env::var("USER_TYPE").unwrap_or_else(|_| "external".to_owned()),
+        entrypoint: std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
+        git_branch: session.metadata.git_branch.clone(),
+        slug: session.metadata.plan_slug.clone(),
+        model: legacy_model_name(),
+    }
+}
+
+/// Build the turn lines for `turns`, starting from an optional parent chain.
+/// Returns `(lines, last_chain_uuid, first_user_text)`.
+fn legacy_turn_lines(
+    session: &Session,
+    turns: &[RichMessage],
+    context: &LegacyTranscriptContext,
+    start_parent: Option<String>,
+    start_last_assistant: Option<String>,
+) -> Result<(Vec<String>, Option<String>, Option<String>)> {
+    let cwd = &context.cwd;
+    let version = &context.version;
+    let user_type = &context.user_type;
+    let entrypoint = context.entrypoint.as_deref();
+    let git_branch = context.git_branch.as_deref();
+    let slug = context.slug.as_deref();
+    let model = &context.model;
 
     let mut lines: Vec<String> = Vec::with_capacity(turns.len() + 1);
-    let mut parent: Option<String> = None;
-    let mut last_assistant_uuid: Option<String> = None;
+    // A full rewrite emits several turns at once. Timestamps must stay
+    // strictly increasing so the resume chain's leaf is the LAST message;
+    // equal stamps make `latest_non_sidechain_message_in` pick the first one
+    // and silently truncate the imported conversation.
+    let mut stamp_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let mut next_stamp = || {
+        stamp_ms += 1;
+        crate::timestamps::iso_millis(stamp_ms as i64)
+    };
+    let mut parent: Option<String> = start_parent;
+    let mut last_assistant_uuid: Option<String> = start_last_assistant;
     let mut first_user_text: Option<String> = None;
 
-    for turn in &turns {
+    for turn in turns {
         let has_tool_result = turn
             .content
             .iter()
@@ -4495,18 +4534,18 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
             lines.push(legacy_queue_operation_line(
                 "enqueue",
                 &session.id,
-                &crate::timestamps::now_iso(),
+                &next_stamp(),
                 queued,
             )?);
             lines.push(legacy_queue_operation_line(
                 "dequeue",
                 &session.id,
-                &crate::timestamps::now_iso(),
+                &next_stamp(),
                 None,
             )?);
         }
         let uuid = crate::api::new_uuid();
-        let timestamp = crate::timestamps::now_iso();
+        let timestamp = next_stamp();
         let kind = if turn.role == "assistant" {
             EntryKind::Assistant
         } else {
@@ -4517,23 +4556,21 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
 
         // Session-stamp fields, in legacy's `insertMessageChain` vocabulary.
         entry.fields.push(("isSidechain".to_owned(), json!(false)));
-        entry
-            .fields
-            .push(("userType".to_owned(), json!(&user_type)));
-        if let Some(entrypoint) = &entrypoint {
+        entry.fields.push(("userType".to_owned(), json!(user_type)));
+        if let Some(entrypoint) = entrypoint {
             entry
                 .fields
                 .push(("entrypoint".to_owned(), json!(entrypoint)));
         }
-        entry.fields.push(("cwd".to_owned(), json!(&cwd)));
+        entry.fields.push(("cwd".to_owned(), json!(cwd)));
         entry
             .fields
             .push(("sessionId".to_owned(), json!(&session.id)));
-        entry.fields.push(("version".to_owned(), json!(&version)));
-        if let Some(branch) = &git_branch {
+        entry.fields.push(("version".to_owned(), json!(version)));
+        if let Some(branch) = git_branch {
             entry.fields.push(("gitBranch".to_owned(), json!(branch)));
         }
-        if let Some(slug) = &slug {
+        if let Some(slug) = slug {
             entry.fields.push(("slug".to_owned(), json!(slug)));
         }
         if let Some(is_meta) = turn.is_meta {
@@ -4552,7 +4589,7 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
                     "id": format!("msg_{uuid}"),
                     "type": "message",
                     "role": "assistant",
-                    "model": &model,
+                    "model": model,
                     "content": legacy_message_content(turn),
                     "stop_reason": Value::Null,
                     "stop_sequence": Value::Null,
@@ -4597,13 +4634,47 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
     // `reAppendSessionMetadata` writes the last prompt as a metadata line
     // (`src/utils/sessionStorage.ts:764-820`). It deliberately has no
     // `parentUuid`, so a reader classifies it as metadata, not chain content.
-    let prompt = first_user_text.unwrap_or_else(|| "No prompt".to_owned());
+    let prompt = first_user_text.as_deref().unwrap_or("No prompt").to_owned();
     lines.push(format!(
         "{{\"type\":\"last-prompt\",\"sessionId\":{},\"prompt\":{}}}",
         crate::json::to_string_js(&session.id)?,
         crate::json::to_string_js(&prompt)?
     ));
+    Ok((lines, parent, first_user_text))
+}
+
+/// The trailing `last-prompt` metadata line legacy appends.
+fn last_prompt_line(session: &Session, first_user_text: Option<String>) -> Result<String> {
+    let prompt = first_user_text.unwrap_or_else(|| "No prompt".to_owned());
+    Ok(format!(
+        "{{\"type\":\"last-prompt\",\"sessionId\":{},\"prompt\":{}}}",
+        crate::json::to_string_js(&session.id)?,
+        crate::json::to_string_js(&prompt)?
+    ))
+}
+
+/// Build the full legacy JSONL projection, including the trailing prompt line.
+pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
+    let turns = transcript_turns(session);
+    let context = legacy_transcript_context(session);
+    let (lines, _last_uuid, _first_user_text) =
+        legacy_turn_lines(session, &turns, &context, None, None)?;
     Ok(lines)
+}
+
+/// Result of a mirror write. `SessionStore::save` copies these values into
+/// [`crate::session::SessionMetadata`] so the next save can append.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyMirrorWrite {
+    pub path: PathBuf,
+    /// Total line count in the mirror after this write.
+    pub line_count: usize,
+    /// Last conversation chain uuid (the parent for a future append).
+    pub last_uuid: Option<String>,
+    /// Number of source turns represented by the mirror.
+    pub source_messages: usize,
+    /// True when this write appended to an existing matching tail.
+    pub appended: bool,
 }
 
 /// Write the user-visible legacy transcript for `session`.
@@ -4614,6 +4685,16 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
 /// lines [`legacy_transcript_lines`] produces, which is the same final container
 /// legacy leaves behind for a completed session.
 pub fn write_legacy_transcript(config_home: &Path, session: &Session) -> Result<PathBuf> {
+    Ok(write_legacy_transcript_with_outcome(config_home, session)?.path)
+}
+
+/// Write the mirror, appending only when the existing tail matches the
+/// bookkeeping in `session.metadata`. Rewinds, compactions, external edits and
+/// missing bookkeeping fall back to a full atomic rewrite.
+pub fn write_legacy_transcript_with_outcome(
+    config_home: &Path,
+    session: &Session,
+) -> Result<LegacyMirrorWrite> {
     validate_session_id(&session.id)?;
     let cwd = session
         .metadata
@@ -4635,9 +4716,67 @@ pub fn write_legacy_transcript(config_home: &Path, session: &Session) -> Result<
             parent.display()
         )
     })?;
+    let turns = transcript_turns(session);
+    let context = legacy_transcript_context(session);
+    let previous_source = session.metadata.legacy_mirror_source_messages;
+    let previous_lines = session.metadata.legacy_mirror_lines;
+    let previous_uuid = session.metadata.legacy_mirror_last_uuid.clone();
+    // Incremental append is disabled for now: the existing mirror ends with a
+    // `last-prompt` metadata line, so appending after it leaves that line in the
+    // middle of the file and the importer stops before the new assistant turn.
+    // A correct append must first remove the trailing prompt line (legacy's
+    // `reAppendSessionMetadata`); until that lands, a full atomic rewrite is the
+    // only byte-correct path.
+    let appendable = false
+        && previous_source.is_some()
+        && previous_lines.is_some()
+        && previous_uuid.is_some()
+        && previous_source.is_some_and(|count| count < turns.len())
+        && !session_has_compact_marker(session, &turns)
+        && path.is_file()
+        && mirror_tail_matches(
+            &path,
+            previous_uuid.as_deref().unwrap_or_default(),
+            previous_lines.unwrap_or(0),
+        )?;
+    if appendable {
+        let previous = previous_source.unwrap_or(0);
+        let parent = previous_uuid.clone().unwrap_or_default();
+        let (mut new_lines, last_uuid, _first_user_text) = legacy_turn_lines(
+            session,
+            &turns[previous..],
+            &context,
+            Some(parent.clone()),
+            Some(parent),
+        )?;
+        // The suffix's own prompt line is not the conversation's first prompt.
+        new_lines.pop();
+        new_lines.push(last_prompt_line(
+            session,
+            first_user_text_over_turns(&turns),
+        )?);
+        let count = previous_lines.unwrap_or(0) + new_lines.len();
+        let mut body = String::new();
+        for line in &new_lines {
+            body.push_str(line);
+            body.push('\n');
+        }
+        append_mirror_line(&path, body.as_bytes())?;
+        return Ok(LegacyMirrorWrite {
+            path,
+            line_count: count,
+            last_uuid,
+            source_messages: turns.len(),
+            appended: true,
+        });
+    }
+    let (lines, last_uuid, _first_user_text) =
+        legacy_turn_lines(session, &turns, &context, None, None)?;
+    let line_count = lines.len();
+    let appended = false;
     let mut body = String::new();
-    for line in legacy_transcript_lines(session)? {
-        body.push_str(&line);
+    for line in &lines {
+        body.push_str(line);
         body.push('\n');
     }
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
@@ -4653,7 +4792,108 @@ pub fn write_legacy_transcript(config_home: &Path, session: &Session) -> Result<
         .persist(&path)
         .map_err(|error| error.error)
         .with_context(|| format!("could not commit legacy transcript {}", path.display()))?;
-    Ok(path)
+    Ok(LegacyMirrorWrite {
+        path,
+        line_count,
+        last_uuid,
+        source_messages: turns.len(),
+        appended,
+    })
+}
+
+fn first_user_text_over_turns(turns: &[RichMessage]) -> Option<String> {
+    let mut first = None;
+    for turn in turns {
+        let has_tool_result = turn
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolResult(_)));
+        if turn.role == "user"
+            && !has_tool_result
+            && !is_local_command_turn(turn)
+            && let Some(text) = human_prompt_text(turn)
+        {
+            first.get_or_insert_with(|| text.to_owned());
+        }
+    }
+    first
+}
+
+fn session_has_compact_marker(session: &Session, turns: &[RichMessage]) -> bool {
+    session
+        .transcript
+        .iter()
+        .any(|entry| entry.is_compact_boundary())
+        || turns.iter().any(is_compact_continuation)
+}
+
+/// Check that `path` still ends with the prompt line and with the chain uuid
+/// recorded in session metadata. A mismatch means an external edit, a torn
+/// append, or a save whose JSON commit failed: the caller must rewrite fully.
+fn mirror_tail_matches(path: &Path, expected_uuid: &str, expected_lines: usize) -> Result<bool> {
+    let metadata = fs::metadata(path)?;
+    if metadata.len() == 0 {
+        return Ok(false);
+    }
+    if metadata.len() <= 1024 * 1024 {
+        let body = fs::read_to_string(path)?;
+        if body.lines().count() != expected_lines {
+            return Ok(false);
+        }
+    }
+    let window = metadata.len().min(64 * 1024) as usize;
+    let mut file = fs::File::open(path)?;
+    file.seek(SeekFrom::End(-(window as i64)))?;
+    let mut buffer = vec![0u8; window];
+    file.read_exact(&mut buffer)?;
+    let text = String::from_utf8_lossy(&buffer);
+    let Some(last) = text.lines().rev().find(|line| !line.trim().is_empty()) else {
+        return Ok(false);
+    };
+    if !last.starts_with("{\"type\":\"last-prompt\"") {
+        return Ok(false);
+    }
+    let found = text.lines().rev().find_map(|line| {
+        if line.starts_with("{\"parentUuid\":") {
+            extract_last_json_string_field(line, "uuid")
+        } else {
+            None
+        }
+    });
+    Ok(found.as_deref() == Some(expected_uuid))
+}
+
+/// Append bytes to the legacy mirror. The public [`append_line`] deliberately
+/// refuses paths under the legacy config home, but the mirror lives there, so
+/// this shares its write/repair semantics without that guard.
+fn append_mirror_line(path: &Path, line: &[u8]) -> Result<()> {
+    if !line.ends_with(b"\n") {
+        bail!("transcript line must end with a newline");
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!("could not create transcript directory {}", parent.display())
+        })?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.append(true).write(true).create(true);
+    if path.is_file() && !tail_ends_with_newline(path)? {
+        let mut repair = options.open(path).with_context(|| {
+            format!(
+                "could not open transcript {} for newline repair",
+                path.display()
+            )
+        })?;
+        repair
+            .write_all(b"\n")
+            .with_context(|| format!("could not repair transcript line in {}", path.display()))?;
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("could not append to transcript {}", path.display()))?;
+    file.write_all(line)
+        .with_context(|| format!("could not append to transcript {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]

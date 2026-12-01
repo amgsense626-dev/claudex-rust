@@ -1122,11 +1122,18 @@ mod tests {
     /// actionable if the model can name the tool it is told to use instead.
     #[test]
     fn headless_description_uses_legacy_sdk_bytes() {
+        // `SESSION_PREVIEW_FORMAT` is process-global. Hold the one lock the
+        // hash test also takes and put the previous verdict back, so neither
+        // test can observe the other's stamp (the hash test's last assertion
+        // compares the fallback against the current environment).
+        let _serial = crate::test_support::process_env_guard();
+        let previous = session_preview_format();
         set_session_preview_format(PreviewFormat::for_session_cell(None, Some("sdk-cli")));
         let description = definition().description;
         assert_eq!(description.as_bytes().len(), 1074);
         assert_eq!(description, ASK_USER_QUESTION_PROMPT);
         assert!(!description.contains("Preview feature:"));
+        set_session_preview_format(previous);
     }
 
     #[test]

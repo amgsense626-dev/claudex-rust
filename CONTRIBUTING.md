@@ -200,6 +200,12 @@ cargo test -- --nocapture
 cargo test -- --ignored
 ```
 
+#### Clean Test Environment
+
+Tests that resolve model names, effort, fast mode, or credentials read the process environment. A desktop host that injects `CLAUDE_*`, `ANTHROPIC_*`, or `CLAUDEX_*` variables (for example `CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS=1`, `CLAUDE_CODE_DISABLE_FAST_MODE=1`, or `CLAUDE_CODE_EFFORT_LEVEL=max`) will make unrelated tests fail before the product code runs. Unset those variables for a representative run; on Windows PowerShell use `Remove-Item Env:NAME` rather than `env -i`.
+
+Some suites use process-global state (current directory, background task registry, hook stores) and must run serially: `tools::worktree_session`, `tty::permissions_dialog`, `tools::ask_user`, `tools::shell_tools`, `voice`, and the MCP elicitation tests. Use `cargo test --bin claudex -- --test-threads=1` for those groups, or keep them in a serial CI lane.
+
 ## Contribution Workflow
 
 ### 1. Issue Discussion

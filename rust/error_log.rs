@@ -11,7 +11,8 @@
 //! `utils/bufferedWriter.ts` write sink the debug/error log paths share.
 
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, Write};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,12 @@ use time::OffsetDateTime;
 
 /// `MAX_IN_MEMORY_ERRORS` (`log.ts:63`).
 pub const MAX_IN_MEMORY_ERRORS: usize = 100;
+
+/// Cap on events buffered while no sink is attached. Legacy's queue is
+/// unbounded, which lets an early failure storm grow without limit; a bounded
+/// ring keeps the events a late-attached sink can still replay while
+/// [`dropped_event_count`] reports the evictions.
+pub const MAX_QUEUED_ERROR_EVENTS: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorLogEntry {
@@ -55,7 +62,11 @@ struct ErrorLogState {
     entries: VecDeque<ErrorLogEntry>,
     next_seq: u64,
     sink: Option<Arc<dyn ErrorLogSink>>,
-    queue: Vec<QueuedErrorEvent>,
+    queue: VecDeque<QueuedErrorEvent>,
+    /// Events evicted from the bounded queue, oldest first. Reported by
+    /// [`dropped_event_count`] so an operator can tell "no sink was attached"
+    /// from "the sink was attached only after a flood".
+    dropped_events: u64,
     last_api_request: Option<String>,
 }
 
@@ -68,6 +79,16 @@ fn now_iso() -> String {
     OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap()
+}
+
+/// Append to the pre-sink queue, dropping the oldest event once the cap is
+/// reached and counting the eviction.
+fn enqueue_event(state: &mut ErrorLogState, event: QueuedErrorEvent) {
+    if state.queue.len() >= MAX_QUEUED_ERROR_EVENTS {
+        state.queue.pop_front();
+        state.dropped_events = state.dropped_events.saturating_add(1);
+    }
+    state.queue.push_back(event);
 }
 
 fn push_entry(state: &mut ErrorLogState, error: &str) {
@@ -89,10 +110,15 @@ pub fn log_error(error: &str) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     push_entry(&mut state, error);
-    if let Some(sink) = state.sink.clone() {
+    // Clone under the lock, invoke after it is dropped: a sink that logs, reads
+    // the ring, or attaches a sink must not deadlock against this mutex.
+    let sink = state.sink.clone();
+    if sink.is_none() {
+        enqueue_event(&mut state, QueuedErrorEvent::Error(error.to_owned()));
+    }
+    drop(state);
+    if let Some(sink) = sink {
         sink.log_error(error);
-    } else {
-        state.queue.push(QueuedErrorEvent::Error(error.to_owned()));
     }
 }
 
@@ -101,13 +127,16 @@ pub fn log_mcp_error(server_name: &str, error: &str) {
     let mut state = state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(sink) = state.sink.clone() {
+    let sink = state.sink.clone();
+    if sink.is_none() {
+        enqueue_event(
+            &mut state,
+            QueuedErrorEvent::McpError(server_name.to_owned(), error.to_owned()),
+        );
+    }
+    drop(state);
+    if let Some(sink) = sink {
         sink.log_mcp_error(server_name, error);
-    } else {
-        state.queue.push(QueuedErrorEvent::McpError(
-            server_name.to_owned(),
-            error.to_owned(),
-        ));
     }
 }
 
@@ -116,13 +145,16 @@ pub fn log_mcp_debug(server_name: &str, message: &str) {
     let mut state = state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(sink) = state.sink.clone() {
+    let sink = state.sink.clone();
+    if sink.is_none() {
+        enqueue_event(
+            &mut state,
+            QueuedErrorEvent::McpDebug(server_name.to_owned(), message.to_owned()),
+        );
+    }
+    drop(state);
+    if let Some(sink) = sink {
         sink.log_mcp_debug(server_name, message);
-    } else {
-        state.queue.push(QueuedErrorEvent::McpDebug(
-            server_name.to_owned(),
-            message.to_owned(),
-        ));
     }
 }
 
@@ -136,13 +168,129 @@ pub fn attach_error_log_sink(sink: Arc<dyn ErrorLogSink>) {
         return;
     }
     state.sink = Some(Arc::clone(&sink));
-    for event in std::mem::take(&mut state.queue) {
+    // Take the queue and release the lock before replaying: a sink that logs
+    // during the drain (or calls back into this module) must not deadlock.
+    let queued = std::mem::take(&mut state.queue);
+    drop(state);
+    for event in queued {
         match event {
             QueuedErrorEvent::Error(error) => sink.log_error(&error),
             QueuedErrorEvent::McpError(server, error) => sink.log_mcp_error(&server, &error),
             QueuedErrorEvent::McpDebug(server, message) => sink.log_mcp_debug(&server, &message),
         }
     }
+}
+
+/// Number of events dropped from the pre-sink queue because it was full. Stays
+/// monotonic for the process lifetime (the queue is only drained, never reset
+/// in production).
+pub fn dropped_event_count() -> u64 {
+    state()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .dropped_events
+}
+
+/// Default file sink: append-only JSONL at `path` (normally the config
+/// directory's `error.log`).
+struct FileErrorLogSink {
+    path: PathBuf,
+    /// Serializes appends so concurrent callbacks cannot interleave one JSONL
+    /// line with another. This is the sink's own lock, distinct from the module
+    /// state mutex (which callbacks no longer hold).
+    write_lock: Mutex<()>,
+}
+
+impl FileErrorLogSink {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    fn append(&self, entry: Value) {
+        let _guard = self
+            .write_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Ok(mut line) = serde_json::to_string(&entry) else {
+            return;
+        };
+        line.push('\n');
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+
+    fn now_seconds() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0)
+    }
+}
+
+impl ErrorLogSink for FileErrorLogSink {
+    fn log_error(&self, error: &str) {
+        self.append(json!({
+            "timestamp": Self::now_seconds(),
+            "type": "error",
+            "message": error,
+        }));
+    }
+
+    fn log_mcp_error(&self, server_name: &str, error: &str) {
+        self.append(json!({
+            "timestamp": Self::now_seconds(),
+            "type": "mcp_error",
+            "server": server_name,
+            "message": error,
+        }));
+    }
+
+    fn log_mcp_debug(&self, server_name: &str, message: &str) {
+        self.append(json!({
+            "timestamp": Self::now_seconds(),
+            "type": "mcp_debug",
+            "server": server_name,
+            "message": message,
+        }));
+    }
+
+    fn get_errors_path(&self) -> String {
+        self.path.display().to_string()
+    }
+
+    fn get_mcp_logs_path(&self, server_name: &str) -> String {
+        let safe: String = server_name
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        self.path
+            .with_file_name(format!("mcp-{safe}.log"))
+            .display()
+            .to_string()
+    }
+}
+
+/// Install the append-only JSONL sink at `path`, replaying anything queued
+/// before this call. Idempotent like [`attach_error_log_sink`].
+pub fn attach_default_file_sink(path: PathBuf) {
+    attach_error_log_sink(Arc::new(FileErrorLogSink::new(path)));
 }
 
 /// `getInMemoryErrors` (`log.ts:160-170`): the ring in chronological order.
@@ -399,7 +547,7 @@ pub fn errors_since(watermark: ErrorLogWatermark) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// Serialises the ring tests and gives each one a clean global state.
     ///
@@ -470,6 +618,81 @@ mod tests {
         assert!(second.errors.lock().unwrap().is_empty());
         log_error("after-sink");
         assert_eq!(first.errors.lock().unwrap().len(), 2);
+    }
+
+    /// With no sink attached the queue keeps the newest
+    /// [`MAX_QUEUED_ERROR_EVENTS`] events, evicting the oldest and counting
+    /// every eviction instead of growing without bound.
+    #[test]
+    fn the_pre_sink_queue_is_bounded_and_counts_evictions() {
+        let _guard = fresh_state();
+        let total = MAX_QUEUED_ERROR_EVENTS + 7;
+        for index in 0..total {
+            log_mcp_debug("server", &format!("m{index}"));
+        }
+        assert_eq!(
+            dropped_event_count(),
+            7,
+            "only the overflow past the cap is reported as dropped"
+        );
+
+        let sink = Arc::new(RecordingSink::default());
+        attach_error_log_sink(sink.clone());
+        let mcp = sink.mcp.lock().unwrap();
+        assert_eq!(mcp.len(), MAX_QUEUED_ERROR_EVENTS);
+        assert_eq!(
+            mcp.first().map(String::as_str),
+            Some("server:m7"),
+            "the oldest events are the ones evicted"
+        );
+        let last = format!("server:m{}", total - 1);
+        assert_eq!(mcp.last().map(String::as_str), Some(last.as_str()));
+    }
+
+    /// A sink may call back into this module from inside its callback. Both the
+    /// normal path and the attach drain must have released the state mutex before
+    /// invoking it, or this test deadlocks.
+    #[derive(Default)]
+    struct ReentrantSink {
+        calls: AtomicUsize,
+        reentered: AtomicBool,
+    }
+
+    impl ErrorLogSink for ReentrantSink {
+        fn log_error(&self, _error: &str) {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            // Taking the module's lock from inside the callback is the
+            // deadlock probe: this returns only if the callback runs unlocked.
+            let _ = in_memory_errors();
+            if !self.reentered.swap(true, Ordering::SeqCst) {
+                log_error("reentrant");
+            }
+        }
+        fn log_mcp_error(&self, _server_name: &str, _error: &str) {}
+        fn log_mcp_debug(&self, _server_name: &str, _message: &str) {}
+        fn get_errors_path(&self) -> String {
+            String::new()
+        }
+        fn get_mcp_logs_path(&self, _server_name: &str) -> String {
+            String::new()
+        }
+    }
+
+    #[test]
+    fn a_sink_can_reenter_the_module_without_deadlocking() {
+        let _guard = fresh_state();
+        // A queued event makes `attach` exercise the drain path, which used to
+        // hold the lock while calling the sink.
+        log_error("queued-before-attach");
+        let sink = Arc::new(ReentrantSink::default());
+        attach_error_log_sink(sink.clone());
+        // The normal path used to hold the lock across the callback.
+        log_error("after-attach");
+        assert_eq!(
+            sink.calls.load(Ordering::SeqCst),
+            3,
+            "queued event, its reentrant echo, and the post-attach event"
+        );
     }
 
     #[test]

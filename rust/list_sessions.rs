@@ -114,6 +114,9 @@ pub struct Candidate {
     pub mtime: u64,
     /// Project path used as the `cwd` fallback when the file has no `cwd`.
     pub project_path: Option<String>,
+    /// Resolved, case-normalized path used as the stable tie-break when two
+    /// copies of a session share an mtime.
+    pub normalized_path: String,
 }
 
 /// Legacy `READ_BATCH_SIZE` (`src/utils/listSessionsImpl.ts:224`): candidates
@@ -286,11 +289,13 @@ pub fn list_candidates(
         } else {
             0
         };
+        let normalized_path = normalized_path_key(&file_path);
         candidates.push(Candidate {
             session_id: stem.to_owned(),
             file_path,
             mtime,
             project_path: project_path.map(ToOwned::to_owned),
+            normalized_path,
         });
     }
     candidates
@@ -325,6 +330,7 @@ fn compare_desc(left: &Candidate, right: &Candidate) -> std::cmp::Ordering {
         .mtime
         .cmp(&left.mtime)
         .then_with(|| right.session_id.cmp(&left.session_id))
+        .then_with(|| right.normalized_path.cmp(&left.normalized_path))
 }
 
 /// Legacy `applySortAndLimit` (`src/utils/listSessionsImpl.ts:235-271`).
@@ -384,7 +390,11 @@ fn read_all_and_sort(candidates: &[Candidate]) -> Vec<SessionInfo> {
     for info in candidates.iter().filter_map(read_candidate) {
         match by_id.entry(info.session_id.clone()) {
             Entry::Occupied(mut existing) => {
-                if info.last_modified > existing.get().last_modified {
+                let better = info.last_modified > existing.get().last_modified
+                    || (info.last_modified == existing.get().last_modified
+                        && normalized_path_key(&info.file_path)
+                            > normalized_path_key(&existing.get().file_path));
+                if better {
                     existing.insert(info);
                 }
             }
@@ -399,6 +409,9 @@ fn read_all_and_sort(candidates: &[Candidate]) -> Vec<SessionInfo> {
             .last_modified
             .cmp(&left.last_modified)
             .then_with(|| right.session_id.cmp(&left.session_id))
+            .then_with(|| {
+                normalized_path_key(&right.file_path).cmp(&normalized_path_key(&left.file_path))
+            })
     });
     sessions
 }
@@ -419,6 +432,18 @@ pub fn canonicalize_path(dir: &Path) -> PathBuf {
     match fs::canonicalize(dir) {
         Ok(resolved) => crate::config::normalize_path_nfc(&plain_path(&resolved)),
         Err(_) => crate::config::normalize_path_nfc(dir),
+    }
+}
+
+/// Stable, case-normalized key for deterministic same-mtime tie-breaks.
+fn normalized_path_key(path: &Path) -> String {
+    let text = crate::config::normalize_path_nfc(path)
+        .to_string_lossy()
+        .into_owned();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
     }
 }
 
@@ -1202,6 +1227,39 @@ mod tests {
         assert_eq!(sessions[0].summary, "newer copy");
         assert_eq!(sessions[0].file_path, newer);
         assert_ne!(sessions[0].file_path, older);
+    }
+
+    #[test]
+    fn equal_mtime_copies_are_deduped_by_normalized_path() {
+        let home = tempfile::tempdir().unwrap();
+        let alpha = home.path().join("alpha");
+        let beta = home.path().join("beta");
+        fs::create_dir_all(&alpha).unwrap();
+        fs::create_dir_all(&beta).unwrap();
+        write_session(
+            home.path(),
+            &alpha,
+            ID_1,
+            1_700_000_100,
+            &session_line("alpha copy"),
+        );
+        let beta_path = write_session(
+            home.path(),
+            &beta,
+            ID_1,
+            1_700_000_100,
+            &session_line("beta copy"),
+        );
+
+        // Repeating the listing must choose the same copy every time: the
+        // normalized path breaks the mtime tie, so HashMap iteration order
+        // cannot decide the winner.
+        for _ in 0..3 {
+            let sessions = list_sessions_in_home(home.path(), &ListSessionsOptions::default());
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].summary, "beta copy");
+            assert_eq!(sessions[0].file_path, beta_path);
+        }
     }
 
     #[test]

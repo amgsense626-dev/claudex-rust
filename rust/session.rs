@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -21,6 +21,24 @@ use crate::session_jsonl::{self, EntryKind, LegacySessionFile, LegacyTranscript,
 use crate::tools::tool_result_budget::ToolResultReplacementRecord;
 
 const SESSION_VERSION: u32 = 2;
+
+#[cfg(test)]
+thread_local! {
+    /// Number of full session-body parses performed on this test thread. The
+    /// index tests reset it to prove a warm index serves `list` without
+    /// touching a single transcript.
+    static SESSION_FULL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_session_full_reads() {
+    SESSION_FULL_READS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn session_full_reads() -> usize {
+    SESSION_FULL_READS.with(std::cell::Cell::get)
+}
 
 /// Legacy config-home override. `src/utils/envUtils.ts` reads the same variable
 /// and falls back to `~/.doge`.
@@ -570,6 +588,19 @@ pub struct SessionMetadata {
     /// after a resume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_usage: Option<Value>,
+    /// Bookkeeping for the user-visible legacy JSONL mirror: number of lines
+    /// the mirror held when it was last written (the trailing `last-prompt`
+    /// metadata line included). `None` on sessions that were never mirrored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_mirror_lines: Option<usize>,
+    /// UUID of the last conversation entry written to the mirror, i.e. the
+    /// `parentUuid` the next incremental append must chain from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_mirror_last_uuid: Option<String>,
+    /// Number of source turns represented by the mirror. A smaller current
+    /// turn count means a rewind happened and the mirror must be rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_mirror_source_messages: Option<usize>,
 }
 
 /// One turn-boundary permission mode. `message_count` is
@@ -4089,6 +4120,87 @@ fn parse_todo_list(value: Option<&Value>) -> Vec<crate::tools::TodoItem> {
     todos
 }
 
+/// One visibility-preserving record of a session that could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionReadError {
+    pub id: String,
+    pub path: PathBuf,
+    pub detail: String,
+}
+
+impl std::fmt::Display for SessionReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "could not read Rust session {} ({}): {}",
+            self.id,
+            self.path.display(),
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for SessionReadError {}
+
+impl SessionReadError {
+    fn new(id: &str, path: &Path, error: &anyhow::Error) -> Self {
+        Self {
+            id: id.to_owned(),
+            path: path.to_path_buf(),
+            detail: format!("{error:#}"),
+        }
+    }
+}
+
+/// Schema version of [`SessionIndexEntry`] and of the index file.
+pub const SESSION_INDEX_VERSION: u32 = 1;
+
+/// Sidecar index file. Hidden and explicitly skipped by session scans.
+const SESSION_INDEX_FILE_NAME: &str = ".sessions-index.json";
+
+/// One session's cached, list-relevant projection.
+///
+/// The index is only ever a cache: each lookup validates the entry against the
+/// session file's size and mtime (and its content hash when those moved) and
+/// rebuilds the entry from a full read when they disagree.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SessionIndexEntry {
+    /// Schema version of this entry. A mismatching entry is rebuilt.
+    pub version: u32,
+    pub id: String,
+    pub file_size: u64,
+    pub file_mtime_ms: u64,
+    /// FNV-1a hash of the serialized session. Used to recognize unchanged
+    /// content whose mtime alone moved.
+    pub content_hash: u64,
+    pub name: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub tag: Option<String>,
+    pub first_prompt: Option<String>,
+    pub git_branch: Option<String>,
+    pub cwd: Option<String>,
+    /// Normalized cwd used for the deterministic same-timestamp tie-break.
+    pub normalized_cwd: Option<String>,
+    pub worktree: Option<String>,
+    pub message_count: usize,
+    pub rich_message_count: usize,
+    pub checkpoint_count: usize,
+    pub migration_warning_count: usize,
+    pub transcript_entry_count: usize,
+    pub has_compact_boundary: bool,
+}
+
+/// On-disk envelope for the index. `version` covers the whole file; individual
+/// entries carry their own version so a partial upgrade also rebuilds cleanly.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SessionIndex {
+    version: u32,
+    entries: Vec<SessionIndexEntry>,
+}
+
 pub struct SessionStore {
     root: PathBuf,
     /// Legacy config home whose `projects/<slug>/<id>.jsonl` receives the
@@ -4098,6 +4210,10 @@ pub struct SessionStore {
     /// Fingerprints for sessions read/written by this store instance. A second
     /// process changing the same file is detected before an update is committed.
     known: RefCell<std::collections::HashMap<String, Vec<u8>>>,
+    /// Read failures observed by the most recent discovery operation
+    /// (`latest_matching`, `list`, `search`). Kept so callers can surface
+    /// corruption without changing those methods' long-standing return types.
+    read_errors: RefCell<Vec<SessionReadError>>,
 }
 
 pub struct SessionLocator {
@@ -4369,6 +4485,7 @@ impl SessionStore {
             root,
             legacy_home,
             known: RefCell::new(std::collections::HashMap::new()),
+            read_errors: RefCell::new(Vec::new()),
         })
     }
 
@@ -4389,6 +4506,8 @@ impl SessionStore {
     }
 
     fn read_session(&self, id: &str) -> Result<(Session, Vec<u8>)> {
+        #[cfg(test)]
+        SESSION_FULL_READS.with(|count| count.set(count.get() + 1));
         let path = self.resolve_path(id)?;
         self.ensure_regular_session_file(&path)?;
         let contents = fs::read_to_string(&path)
@@ -4444,51 +4563,46 @@ impl SessionStore {
         // Atomic replacement and coarse filesystem clocks can otherwise make an
         // older conversation win --continue even though its Session::updated_at
         // is newer. Keep the path/id as a deterministic tie breaker.
-        let mut latest: Option<(Session, Vec<u8>)> = None;
-        let entries = match fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("could not list session directory {}", self.root.display())
-                });
-            }
-        };
-        let mut last_error = None;
-        for entry in entries {
-            let path = entry?.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            match self.read_session(id) {
-                Ok((session, contents)) => {
-                    let owned_by_cwd = cwd.is_none_or(|directory| {
-                        session.metadata.cwd.as_deref().is_some_and(|stored| {
-                            same_working_directory(Path::new(stored), directory)
-                        })
-                    });
-                    let newest = latest.as_ref().is_none_or(|(previous, _)| {
-                        (session.updated_at, &session.id) > (previous.updated_at, &previous.id)
-                    });
-                    if owned_by_cwd && newest {
-                        latest = Some((session, contents));
-                    }
+        let (entries, mut errors) = self.refresh_index()?;
+        let mut candidates: Vec<SessionIndexEntry> = entries
+            .into_values()
+            .filter(|entry| {
+                cwd.is_none_or(|directory| {
+                    entry
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|stored| same_working_directory(Path::new(stored), directory))
+                })
+            })
+            .collect();
+        candidates.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.normalized_cwd.cmp(&left.normalized_cwd))
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        for candidate in candidates {
+            match self.read_session(&candidate.id) {
+                Ok((mut session, contents)) => {
+                    Self::reconcile_loaded_history(&mut session);
+                    self.known.borrow_mut().insert(session.id.clone(), contents);
+                    self.record_read_errors(errors.clone());
+                    return Ok(Some(session));
                 }
-                Err(error) => last_error = Some(error),
+                Err(error) => errors.push(SessionReadError::new(
+                    &candidate.id,
+                    &self.path_for(&candidate.id),
+                    &error,
+                )),
             }
         }
-        if let Some((mut session, contents)) = latest {
-            Self::reconcile_loaded_history(&mut session);
-            self.known.borrow_mut().insert(session.id.clone(), contents);
-            return Ok(Some(session));
-        }
-        if cwd.is_none() {
-            if let Some(error) = last_error {
-                return Err(error.context("no valid Rust-native session was found"));
-            }
+        self.record_read_errors(errors.clone());
+        if cwd.is_none()
+            && let Some(error) = errors.last()
+        {
+            return Err(anyhow::anyhow!(error.to_string())
+                .context("no valid Rust-native session was found"));
         }
         Ok(None)
     }
@@ -4536,6 +4650,39 @@ impl SessionStore {
             // back to the text track.
             consistent.rich_history =
                 resume_rich_history(&consistent.messages, &consistent.rich_history);
+        }
+        // The caller may be holding a session object that was created before
+        // the first save, so it does not yet carry the mirror bookkeeping that
+        // the previous save persisted. The on-disk file is authoritative for
+        // what the mirror currently contains.
+        if let Some((lines, last_uuid, source_messages)) =
+            existing.as_deref().and_then(Self::persisted_mirror_state)
+        {
+            consistent.metadata.legacy_mirror_lines = lines;
+            consistent.metadata.legacy_mirror_last_uuid = last_uuid;
+            consistent.metadata.legacy_mirror_source_messages = source_messages;
+        }
+        // The mirror is written before the session JSON is committed so the
+        // bookkeeping recorded in the JSON describes bytes that actually exist.
+        // If the JSON commit then fails, the next save sees a tail mismatch and
+        // rewrites the mirror from scratch instead of appending duplicates.
+        if consistent.metadata.migration_source.is_none()
+            && let Some(home) = &self.legacy_home
+        {
+            match session_jsonl::write_legacy_transcript_with_outcome(home, &consistent) {
+                Ok(outcome) => {
+                    consistent.metadata.legacy_mirror_lines = Some(outcome.line_count);
+                    consistent.metadata.legacy_mirror_last_uuid = outcome.last_uuid.clone();
+                    consistent.metadata.legacy_mirror_source_messages =
+                        Some(outcome.source_messages);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "claudex: could not write the legacy session transcript for {}: {error:#}",
+                        consistent.id
+                    );
+                }
+            }
         }
         // Temp file in the destination's own directory, fsync, then `persist` as
         // the single commit step — the shape `doge_config.rs:247-274` already
@@ -4594,37 +4741,20 @@ impl SessionStore {
             .persist(&path)
             .map_err(|error| error.error)
             .with_context(|| format!("could not commit session {}", path.display()))?;
-        self.known.borrow_mut().insert(session.id.clone(), bytes);
-        // PROTO-015: the user-visible session file is legacy's JSONL container,
-        // not the Rust JSON. The JSON above stays the source of truth (the
-        // resume path, permission modes, rich history); this mirror is rewritten
-        // atomically from it on every save, so the file at
-        // `<config home>/projects/<slug>/<id>.jsonl` always describes the same
-        // conversation legacy would have written. A mirror failure must not
-        // lose the session, so it is reported and the save still succeeds.
-        // An imported legacy session already HAS the user-visible file at that
-        // path; rewriting it from the Rust projection would drop the entries
-        // the import does not model (queue operations, titles, summaries). The
-        // source is the authoritative legacy transcript, so leave it alone.
-        if consistent.metadata.migration_source.is_none()
-            && let Some(home) = &self.legacy_home
-            && let Err(error) = session_jsonl::write_legacy_transcript(home, &consistent)
-        {
+        if let Err(error) = self.update_index_after_save(&consistent, &bytes, &path) {
+            // The index is a cache; a failed update must never fail a save.
             eprintln!(
-                "claudex: could not write the legacy session transcript for {}: {error:#}",
+                "claudex: could not update the session index after saving {}: {error:#}",
                 consistent.id
             );
         }
+        self.known.borrow_mut().insert(session.id.clone(), bytes);
         Ok(())
     }
 
     pub(crate) fn visit_for_stats(&self, mut visit: impl FnMut(Session)) -> Result<()> {
-        for entry in fs::read_dir(&self.root)? {
-            let path = entry?.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("json")
-                && let Some(id) = path.file_stem().and_then(|id| id.to_str())
-                && let Ok((session, _)) = self.read_session(id)
-            {
+        for (id, _path) in self.session_files()? {
+            if let Ok((session, _)) = self.read_session(&id) {
                 visit(session);
             }
         }
@@ -4632,48 +4762,17 @@ impl SessionStore {
     }
 
     pub fn list(&self) -> Result<Vec<SessionSummary>> {
-        let mut sessions = Vec::new();
-        let entries = match fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
-            Err(error) => return Err(error.into()),
-        };
-        for entry in entries {
-            let path = entry?.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let id = path
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default();
-            if let Ok((mut session, _)) = self.read_session(id) {
-                Self::reconcile_loaded_history(&mut session);
-                let first_prompt = first_meaningful_user_prompt(&session.messages);
-                sessions.push(SessionSummary {
-                    id: session.id,
-                    name: session.name,
-                    created_at: session.created_at,
-                    updated_at: session.updated_at,
-                    tag: session.metadata.tag,
-                    first_prompt,
-                    git_branch: session.metadata.git_branch,
-                    message_count: session.messages.len(),
-                    rich_message_count: session.rich_history.len(),
-                    working_directory: session.metadata.cwd,
-                    worktree: session.metadata.worktree,
-                    checkpoint_count: session.checkpoints.len(),
-                    migration_warning_count: session.metadata.migration_warnings.len(),
-                    transcript_entry_count: session.transcript.len(),
-                    has_compact_boundary: session
-                        .transcript
-                        .iter()
-                        .any(|entry| entry.is_compact_boundary()),
-                });
-            }
-        }
-        sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-        Ok(sessions)
+        let (entries, errors) = self.refresh_index()?;
+        self.record_read_errors(errors);
+        let mut entries: Vec<SessionIndexEntry> = entries.into_values().collect();
+        entries.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.normalized_cwd.cmp(&left.normalized_cwd))
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        Ok(entries.into_iter().map(SessionSummary::from).collect())
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<Session>> {
@@ -4681,46 +4780,266 @@ impl SessionStore {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let entries = match fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
+        let (entries, mut errors) = self.refresh_index()?;
+        let mut candidates: Vec<SessionIndexEntry> = entries
+            .into_values()
+            .filter(|entry| index_entry_matches(entry, &query))
+            .collect();
+        candidates.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.normalized_cwd.cmp(&left.normalized_cwd))
+                .then_with(|| right.id.cmp(&left.id))
+        });
         let mut sessions = Vec::new();
-        for entry in entries {
-            let path = entry?.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            let Ok((mut session, contents)) = self.read_session(id) else {
-                continue;
-            };
-            let fields = [
-                Some(session.id.as_str()),
-                session.name.as_deref(),
-                session.metadata.tag.as_deref(),
-                session.metadata.cwd.as_deref(),
-            ];
-            if fields
-                .into_iter()
-                .flatten()
-                .any(|field| field.to_ascii_lowercase().contains(&query))
-            {
-                Self::reconcile_loaded_history(&mut session);
-                self.known.borrow_mut().insert(session.id.clone(), contents);
-                sessions.push(session);
+        for candidate in candidates {
+            match self.read_session(&candidate.id) {
+                Ok((mut session, contents)) => {
+                    let fields = [
+                        Some(session.id.as_str()),
+                        session.name.as_deref(),
+                        session.metadata.tag.as_deref(),
+                        session.metadata.cwd.as_deref(),
+                    ];
+                    if !fields
+                        .into_iter()
+                        .flatten()
+                        .any(|field| field.to_ascii_lowercase().contains(&query))
+                    {
+                        continue;
+                    }
+                    Self::reconcile_loaded_history(&mut session);
+                    self.known.borrow_mut().insert(session.id.clone(), contents);
+                    sessions.push(session);
+                }
+                Err(error) => errors.push(SessionReadError::new(
+                    &candidate.id,
+                    &self.path_for(&candidate.id),
+                    &error,
+                )),
             }
         }
+        self.record_read_errors(errors);
         sessions.sort_by(|left, right| {
             right
                 .updated_at
                 .cmp(&left.updated_at)
+                .then_with(|| normalized_session_cwd(right).cmp(&normalized_session_cwd(left)))
                 .then_with(|| right.id.cmp(&left.id))
         });
         Ok(sessions)
+    }
+
+    /// Read failures from the most recent `latest`/`list`/`search` call.
+    pub fn last_read_errors(&self) -> Vec<SessionReadError> {
+        self.read_errors.borrow().clone()
+    }
+
+    fn record_read_errors(&self, errors: Vec<SessionReadError>) {
+        *self.read_errors.borrow_mut() = errors;
+    }
+
+    pub(crate) fn index_path(&self) -> PathBuf {
+        self.root.join(SESSION_INDEX_FILE_NAME)
+    }
+
+    /// Session JSON files, excluding the index sidecar. A missing root is an
+    /// empty set, matching the old directory walk's behaviour.
+    fn session_files(&self) -> Result<Vec<(String, PathBuf)>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("could not list session directory {}", self.root.display())
+                });
+            }
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name == SESSION_INDEX_FILE_NAME {
+                continue;
+            }
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(id) = path.file_stem().and_then(|value| value.to_str()) {
+                files.push((id.to_owned(), path));
+            }
+        }
+        Ok(files)
+    }
+
+    fn refresh_index(&self) -> Result<(HashMap<String, SessionIndexEntry>, Vec<SessionReadError>)> {
+        let (mut index, valid_file) = self.load_index();
+        let mut changed = !valid_file;
+        if !valid_file {
+            index = SessionIndex {
+                version: SESSION_INDEX_VERSION,
+                entries: Vec::new(),
+            };
+        }
+        let mut map: HashMap<String, SessionIndexEntry> = index
+            .entries
+            .into_iter()
+            .map(|entry| (entry.id.clone(), entry))
+            .collect();
+        let mut errors = Vec::new();
+        let mut seen = HashSet::new();
+        for (id, path) in self.session_files()? {
+            seen.insert(id.clone());
+            let (size, mtime) = match file_stamp(&path) {
+                Ok(stamp) => stamp,
+                Err(error) => {
+                    map.remove(&id);
+                    changed = true;
+                    errors.push(SessionReadError {
+                        id,
+                        path,
+                        detail: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if let Some(entry) = map.get(&id) {
+                if entry.version == SESSION_INDEX_VERSION
+                    && entry.file_size == size
+                    && entry.file_mtime_ms == mtime
+                {
+                    continue;
+                }
+            }
+            match self.read_session(&id) {
+                Ok((mut session, contents)) => {
+                    Self::reconcile_loaded_history(&mut session);
+                    let hash = content_fingerprint(&contents);
+                    let same_body = map.get(&id).is_some_and(|entry| {
+                        entry.version == SESSION_INDEX_VERSION && entry.content_hash == hash
+                    });
+                    if same_body {
+                        if let Some(mut entry) = map.remove(&id) {
+                            entry.file_size = size;
+                            entry.file_mtime_ms = mtime;
+                            map.insert(id, entry);
+                        }
+                    } else {
+                        let entry =
+                            SessionIndexEntry::from_session(&id, &session, size, mtime, hash);
+                        map.insert(id, entry);
+                    }
+                    changed = true;
+                }
+                Err(error) => {
+                    map.remove(&id);
+                    changed = true;
+                    errors.push(SessionReadError::new(&id, &path, &error));
+                }
+            }
+        }
+        let before = map.len();
+        map.retain(|id, _| seen.contains(id));
+        if map.len() != before {
+            changed = true;
+        }
+        if changed && let Err(error) = self.write_index(&map) {
+            eprintln!("claudex: could not write the session index: {error:#}");
+        }
+        Ok((map, errors))
+    }
+
+    fn load_index(&self) -> (SessionIndex, bool) {
+        let empty = || SessionIndex {
+            version: SESSION_INDEX_VERSION,
+            entries: Vec::new(),
+        };
+        let Ok(bytes) = fs::read(self.index_path()) else {
+            return (empty(), false);
+        };
+        match serde_json::from_slice::<SessionIndex>(&bytes) {
+            Ok(index) if index.version == SESSION_INDEX_VERSION => (index, true),
+            _ => (empty(), false),
+        }
+    }
+
+    fn write_index(&self, map: &HashMap<String, SessionIndexEntry>) -> Result<()> {
+        let mut entries: Vec<SessionIndexEntry> = map.values().cloned().collect();
+        entries.sort_by(|left, right| left.id.cmp(&right.id));
+        let index = SessionIndex {
+            version: SESSION_INDEX_VERSION,
+            entries,
+        };
+        let bytes = serde_json::to_vec_pretty(&index)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(&self.root).with_context(|| {
+            format!(
+                "could not create a temporary index file in {}",
+                self.root.display()
+            )
+        })?;
+        temporary
+            .write_all(&bytes)
+            .with_context(|| format!("could not write {}", temporary.path().display()))?;
+        temporary.as_file().sync_all().ok();
+        temporary
+            .persist(self.index_path())
+            .map_err(|error| error.error)
+            .with_context(|| {
+                format!(
+                    "could not commit the session index at {}",
+                    self.index_path().display()
+                )
+            })?;
+        Ok(())
+    }
+
+    fn update_index_after_save(&self, session: &Session, bytes: &[u8], path: &Path) -> Result<()> {
+        let (size, mtime) = file_stamp(path)?;
+        let entry = SessionIndexEntry::from_session(
+            &session.id,
+            session,
+            size,
+            mtime,
+            content_fingerprint(bytes),
+        );
+        let (index, valid) = self.load_index();
+        let mut map: HashMap<String, SessionIndexEntry> = if valid {
+            index
+                .entries
+                .into_iter()
+                .map(|entry| (entry.id.clone(), entry))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        map.insert(entry.id.clone(), entry);
+        self.write_index(&map)
+    }
+
+    /// Mirror bookkeeping from an existing session JSON. The caller may not
+    /// have reloaded since the previous save, so the file is authoritative.
+    fn persisted_mirror_state(
+        bytes: &[u8],
+    ) -> Option<(Option<usize>, Option<String>, Option<usize>)> {
+        let value: Value = serde_json::from_slice(bytes).ok()?;
+        let metadata = value.get("metadata")?;
+        Some((
+            metadata
+                .get("legacy_mirror_lines")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize),
+            metadata
+                .get("legacy_mirror_last_uuid")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            metadata
+                .get("legacy_mirror_source_messages")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize),
+        ))
     }
 
     pub(crate) fn path_for(&self, id: &str) -> PathBuf {
@@ -6004,6 +6323,112 @@ pub struct SessionSummary {
     pub has_compact_boundary: bool,
 }
 
+impl From<SessionIndexEntry> for SessionSummary {
+    fn from(entry: SessionIndexEntry) -> Self {
+        Self {
+            id: entry.id,
+            name: entry.name,
+            created_at: entry.created_at,
+            updated_at: entry.updated_at,
+            tag: entry.tag,
+            first_prompt: entry.first_prompt,
+            git_branch: entry.git_branch,
+            message_count: entry.message_count,
+            rich_message_count: entry.rich_message_count,
+            working_directory: entry.cwd,
+            worktree: entry.worktree,
+            checkpoint_count: entry.checkpoint_count,
+            migration_warning_count: entry.migration_warning_count,
+            transcript_entry_count: entry.transcript_entry_count,
+            has_compact_boundary: entry.has_compact_boundary,
+        }
+    }
+}
+
+impl SessionIndexEntry {
+    fn from_session(
+        id: &str,
+        session: &Session,
+        file_size: u64,
+        file_mtime_ms: u64,
+        content_hash: u64,
+    ) -> Self {
+        Self {
+            version: SESSION_INDEX_VERSION,
+            id: id.to_owned(),
+            file_size,
+            file_mtime_ms,
+            content_hash,
+            name: session.name.clone(),
+            created_at: session.created_at,
+            updated_at: session.updated_at,
+            tag: session.metadata.tag.clone(),
+            first_prompt: first_meaningful_user_prompt(&session.messages),
+            git_branch: session.metadata.git_branch.clone(),
+            cwd: session.metadata.cwd.clone(),
+            normalized_cwd: session.metadata.cwd.as_deref().map(normalized_cwd_key),
+            worktree: session.metadata.worktree.clone(),
+            message_count: session.messages.len(),
+            rich_message_count: session.rich_history.len(),
+            checkpoint_count: session.checkpoints.len(),
+            migration_warning_count: session.metadata.migration_warnings.len(),
+            transcript_entry_count: session.transcript.len(),
+            has_compact_boundary: session
+                .transcript
+                .iter()
+                .any(|entry| entry.is_compact_boundary()),
+        }
+    }
+}
+
+fn content_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn file_stamp(path: &Path) -> std::io::Result<(u64, u64)> {
+    let metadata = fs::metadata(path)?;
+    Ok((
+        metadata.len(),
+        session_jsonl::stat_millis(metadata.modified()).unwrap_or(0),
+    ))
+}
+
+fn normalized_cwd_key(value: &str) -> String {
+    let normalized = normalize_working_directory(Path::new(value));
+    let text = normalized.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+fn normalized_session_cwd(session: &Session) -> String {
+    session
+        .metadata
+        .cwd
+        .as_deref()
+        .map(normalized_cwd_key)
+        .unwrap_or_default()
+}
+
+fn index_entry_matches(entry: &SessionIndexEntry, query: &str) -> bool {
+    [
+        Some(entry.id.as_str()),
+        entry.name.as_deref(),
+        entry.tag.as_deref(),
+        entry.cwd.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|field| field.to_ascii_lowercase().contains(query))
+}
+
 /// The `gitBranch` a legacy `LogOption` records for this session: the
 /// checked-out branch of `cwd`, or `None` when git is unavailable, the
 /// directory is not a repository, or HEAD is detached.
@@ -6282,6 +6707,121 @@ mod tests {
         assert_eq!(latest.id, "older");
         assert!(dir.path().join("sessions/newer.json").exists());
         assert!(!dir.path().join("sessions/newer.corrupt").exists());
+    }
+
+    #[test]
+    fn session_index_rebuilds_when_missing_or_version_mismatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("indexed".into()));
+        session.id = "indexed".into();
+        session.messages = vec![Message::user("hello")];
+        store.save(&session).unwrap();
+        assert!(store.index_path().is_file());
+
+        fs::remove_file(store.index_path()).unwrap();
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name.as_deref(), Some("indexed"));
+        assert!(store.index_path().is_file());
+
+        fs::write(store.index_path(), "{\"version\":999,\"entries\":[]}").unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(index["version"], json!(SESSION_INDEX_VERSION));
+    }
+
+    #[test]
+    fn a_stale_index_entry_is_rebuilt_from_the_session_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("old".into()));
+        session.id = "stale".into();
+        session.messages = vec![Message::user("hello")];
+        store.save(&session).unwrap();
+
+        let mut changed = store.load("stale").unwrap();
+        changed.name = Some("a much longer new name".into());
+        let bytes = serde_json::to_vec_pretty(&changed).unwrap();
+        fs::write(store.path_for("stale"), bytes).unwrap();
+
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name.as_deref(), Some("a much longer new name"));
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(index["entries"][0]["name"], json!("a much longer new name"));
+    }
+
+    #[test]
+    fn a_warm_index_lists_a_thousand_sessions_without_body_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        for index in 0..1000 {
+            let mut session = Session::default();
+            session.id = format!("perf-{index:04}");
+            session.updated_at = index as u64;
+            session.messages = vec![Message::user("prompt")];
+            let bytes = serde_json::to_vec_pretty(&session).unwrap();
+            fs::write(store.path_for(&session.id), bytes).unwrap();
+        }
+        assert_eq!(store.list().unwrap().len(), 1000);
+
+        reset_session_full_reads();
+        let started = Instant::now();
+        let rows = store.list().unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(rows.len(), 1000);
+        assert_eq!(session_full_reads(), 0, "warm index must not parse bodies");
+        assert!(elapsed < Duration::from_secs(5), "list took {elapsed:?}");
+    }
+
+    #[test]
+    fn mirror_rewrites_fully_and_rewind_rewrites_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let store = SessionStore::new_with_legacy_home(dir.path().join("data"), Some(home.clone()))
+            .unwrap();
+        let mut session = store.create(None);
+        let cwd = dir.path().join("work");
+        session.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+        session.messages = vec![Message::user("first"), Message::assistant("answer".into())];
+        store.save(&session).unwrap();
+        let path = session_jsonl::legacy_transcript_path(&home, &cwd, &session.id);
+        let first = fs::read_to_string(&path).unwrap();
+        assert_eq!(first.lines().count(), 5);
+
+        session.messages.push(Message::user("second"));
+        session.messages.push(Message::assistant("again".into()));
+        store.save(&session).unwrap();
+        let second = fs::read_to_string(&path).unwrap();
+        assert_eq!(second.lines().count(), 9);
+        assert!(second.contains("again"));
+        let imported = session_jsonl::import(&path, Some(session.id.as_str())).unwrap();
+        let expected: Vec<&str> = session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        let actual: Vec<&str> = imported
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(actual, expected, "resume must reproduce the messages");
+
+        session.rewind_to(2).unwrap();
+        store.save(&session).unwrap();
+        let rewound = fs::read_to_string(&path).unwrap();
+        assert_eq!(rewound.lines().count(), 5);
+        assert!(!rewound.contains("second"));
+        assert_eq!(
+            store
+                .load(&session.id)
+                .unwrap()
+                .metadata
+                .legacy_mirror_source_messages,
+            Some(2)
+        );
     }
 
     #[test]

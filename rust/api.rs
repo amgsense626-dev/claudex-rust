@@ -7028,7 +7028,12 @@ fn model_betas(
 ) -> Vec<String> {
     let mut betas: Vec<String> = Vec::new();
     let canonical = canonical_model_name(model);
-    if !canonical.contains("haiku") {
+    let descriptor = crate::model_catalog::catalog().lookup_known(model, kind);
+    let standard_beta = descriptor.map_or_else(
+        || !canonical.contains("haiku"),
+        |descriptor| descriptor.capabilities.standard_beta,
+    );
+    if standard_beta {
         betas.push(CLAUDE_CODE_BETA_HEADER.to_owned());
         if gates.user_type_ant && gates.entrypoint_cli {
             betas.push(CLI_INTERNAL_BETA_HEADER.to_owned());
@@ -7037,7 +7042,11 @@ fn model_betas(
     if subscriber {
         betas.push(OAUTH_BETA_HEADER.to_owned());
     }
-    if !gates.disable_1m_context && has_context_suffix(model) && canonical.contains("claude-") {
+    let one_million_context = descriptor.map_or_else(
+        || canonical.contains("claude-"),
+        |descriptor| descriptor.capabilities.one_million_context,
+    );
+    if !gates.disable_1m_context && has_context_suffix(model) && one_million_context {
         betas.push(CONTEXT_1M_BETA_HEADER.to_owned());
     }
     if !gates.disable_interleaved_thinking && model_supports_isp(&canonical, kind) {
@@ -19744,5 +19753,45 @@ mod advisor_tests {
         );
         // The rest of the history is byte-identical to the input.
         assert_eq!(wire["messages"][0], body["messages"][0]);
+    }
+}
+
+#[cfg(test)]
+mod model_catalog_beta_differential_tests {
+    use super::*;
+
+    #[test]
+    fn catalog_beta_gates_match_the_legacy_predicates() {
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        let ids = [
+            "claude-opus-4-6",
+            "claude-sonnet-4-6[1m]",
+            "claude-haiku-4-5",
+            "claude-3-5-sonnet-20241022",
+            "claude-3-5-haiku-20241022",
+            "claude-opus-4-5-20251101",
+            "us.anthropic.claude-3-5-haiku-20241022-v1:0",
+            "claude-sonnet-4-5@20250929",
+        ];
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+        ] {
+            for id in ids {
+                let descriptor = catalog.lookup_known(id, kind).unwrap();
+                let canonical = canonical_model_name(id);
+                assert_eq!(
+                    descriptor.capabilities.standard_beta,
+                    !canonical.contains("haiku"),
+                    "{id} {kind:?}"
+                );
+                assert_eq!(
+                    descriptor.capabilities.one_million_context,
+                    canonical.contains("claude-"),
+                    "{id} {kind:?}"
+                );
+            }
+        }
     }
 }

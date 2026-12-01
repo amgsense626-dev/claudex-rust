@@ -1143,6 +1143,15 @@ fn supports_effort(model: &str, kind: ProviderKind, gates: &ThinkingGates) -> bo
     if let Some(supported) = gates.capability(model, kind, "effort") {
         return supported;
     }
+    if let Some(descriptor) = crate::model_catalog::catalog().lookup_known(model, kind) {
+        return descriptor.capabilities.effort;
+    }
+    supports_effort_legacy(model, kind)
+}
+
+/// Pre-catalog heuristic, retained as the unknown-model fallback and as the
+/// oracle the catalog differential test compares against.
+fn supports_effort_legacy(model: &str, kind: ProviderKind) -> bool {
     if matches!(
         kind,
         ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
@@ -1321,14 +1330,14 @@ fn thinking_parameters(
     };
     let canonical = super::canonical_model_name(model);
     let third_party = matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex);
+    let descriptor = crate::model_catalog::catalog().lookup_known(model, kind);
     let supported = gates
         .capability(model, kind, "thinking")
         .unwrap_or_else(|| {
-            if third_party {
-                canonical.contains("sonnet-4") || canonical.contains("opus-4")
-            } else {
-                !canonical.contains("claude-3-")
-            }
+            descriptor.map_or_else(
+                || legacy_thinking_support(&canonical, third_party),
+                |descriptor| descriptor.capabilities.thinking,
+            )
         });
     if !supported {
         return Ok(None);
@@ -1336,16 +1345,10 @@ fn thinking_parameters(
     let adaptive = gates
         .capability(model, kind, "adaptive_thinking")
         .unwrap_or_else(|| {
-            if canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6") {
-                true
-            } else if ["opus", "sonnet", "haiku"]
-                .iter()
-                .any(|v| canonical.contains(v))
-            {
-                false
-            } else {
-                !third_party
-            }
+            descriptor.map_or_else(
+                || legacy_thinking_adaptive(&canonical, third_party),
+                |descriptor| descriptor.capabilities.adaptive_thinking,
+            )
         });
     // `claude.ts:1611-1619`: when the model supports adaptive thinking and
     // `CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING` is unset, legacy emits
@@ -1368,6 +1371,7 @@ fn thinking_parameters(
     } else {
         64_000
     };
+    let upper_limit = descriptor.map_or(upper_limit, |d| d.thinking_budget_upper);
     let budget = match intent {
         ThinkingIntent::Budget(tokens) => tokens,
         _ => upper_limit - 1,
@@ -1379,6 +1383,30 @@ fn thinking_parameters(
         json!({"type":"enabled","budget_tokens":budget.min(u64::from(cap))}),
     ))
 }
+
+/// Pre-catalog half of `thinking_parameters`, retained for unknown ids and as
+/// the differential-test oracle.
+fn legacy_thinking_support(canonical: &str, third_party: bool) -> bool {
+    if third_party {
+        canonical.contains("sonnet-4") || canonical.contains("opus-4")
+    } else {
+        !canonical.contains("claude-3-")
+    }
+}
+
+fn legacy_thinking_adaptive(canonical: &str, third_party: bool) -> bool {
+    if canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6") {
+        true
+    } else if ["opus", "sonnet", "haiku"]
+        .iter()
+        .any(|v| canonical.contains(v))
+    {
+        false
+    } else {
+        !third_party
+    }
+}
+
 struct ChatThinking {
     enabled: bool,
     budget: Option<u64>,
@@ -8816,5 +8844,125 @@ mod tests {
                 .unwrap(),
             "us.anthropic.own-region"
         );
+    }
+}
+
+#[cfg(test)]
+mod model_catalog_differential_tests {
+    use super::*;
+
+    const IDS: &[&str] = &[
+        "claude-opus-4-6",
+        "claude-opus-4-6-20260101",
+        "claude-opus-4-6[1m]",
+        "claude-sonnet-4-6",
+        "claude-opus-4-5-20251101",
+        "claude-sonnet-4-5-20250929",
+        "claude-sonnet-4-20250514",
+        "claude-opus-4-1-20250805",
+        "claude-opus-4-20250514",
+        "claude-haiku-4-5-20251001",
+        "claude-3-7-sonnet-20250219",
+        "claude-3-5-sonnet-20241022",
+        "claude-3-5-haiku-20241022",
+        "claude-3-opus-20240229",
+        "claude-3-sonnet-20240229",
+        "claude-3-haiku-20240307",
+        "us.anthropic.claude-opus-4-6-v1:0",
+        "claude-sonnet-4-5@20250929",
+    ];
+
+    #[test]
+    fn effort_matches_the_legacy_heuristic_for_shipped_ids() {
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+        ] {
+            for id in IDS {
+                let descriptor = catalog.lookup_known(id, kind).unwrap();
+                assert_eq!(
+                    descriptor.capabilities.effort,
+                    supports_effort_legacy(id, kind),
+                    "{id} {kind:?}"
+                );
+            }
+        }
+        for id in [
+            "gpt-4o",
+            "gpt-4o-mini",
+            "gpt-4.1",
+            "gpt-4-turbo",
+            "gpt-5.4",
+            "o3-mini",
+        ] {
+            for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses] {
+                let descriptor = catalog.lookup_known(id, kind).unwrap();
+                assert_eq!(
+                    descriptor.capabilities.effort,
+                    supports_effort_legacy(id, kind),
+                    "{id} {kind:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thinking_profile_matches_the_legacy_heuristic_for_shipped_ids() {
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+        ] {
+            let third_party = matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex);
+            for id in IDS {
+                let descriptor = catalog.lookup_known(id, kind).unwrap();
+                let canonical = crate::api::canonical_model_name(id);
+                assert_eq!(
+                    descriptor.capabilities.thinking,
+                    legacy_thinking_support(&canonical, third_party),
+                    "{id} {kind:?}"
+                );
+                assert_eq!(
+                    descriptor.capabilities.adaptive_thinking,
+                    legacy_thinking_adaptive(&canonical, third_party),
+                    "{id} {kind:?}"
+                );
+                assert_eq!(
+                    descriptor.thinking_budget_upper,
+                    legacy_upper(&canonical),
+                    "{id} {kind:?}"
+                );
+            }
+        }
+        for id in ["gpt-4o", "gpt-5.4", "o3-mini"] {
+            for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses] {
+                let descriptor = catalog.lookup_known(id, kind).unwrap();
+                let canonical = crate::api::canonical_model_name(id);
+                assert_eq!(
+                    descriptor.capabilities.thinking,
+                    legacy_thinking_support(&canonical, false)
+                );
+                assert_eq!(
+                    descriptor.capabilities.adaptive_thinking,
+                    legacy_thinking_adaptive(&canonical, false)
+                );
+                assert_eq!(descriptor.thinking_budget_upper, 64_000);
+            }
+        }
+    }
+
+    fn legacy_upper(canonical: &str) -> u64 {
+        if canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6") {
+            128_000
+        } else if canonical.contains("opus-4-1")
+            || (canonical.contains("opus-4") && !canonical.contains("opus-4-5"))
+        {
+            32_000
+        } else {
+            64_000
+        }
     }
 }

@@ -3111,16 +3111,47 @@ fn is_managed_oauth_context() -> bool {
 ///    another process still yields a usable credential
 ///    (`:1549-1560`, `tengu_oauth_token_refresh_race_recovered`).
 ///
-/// Legacy also takes a lockfile over the config dir (`:1488-1520`) because
-/// several CC processes refresh concurrently. Rust's single-writer
-/// `persist_oauth` rename makes a torn read impossible, and the cross-process
-/// recovery above is what actually keeps the two in sync, so no lock is taken.
-/// The in-flight dedup legacy does per failed token (`:1342-1375`) lives in
-/// `api::ApiClient`, which refreshes at most once per request run.
+/// Legacy takes a cross-process lockfile over the config dir (`:1488-1520`)
+/// because several CC processes refresh concurrently. This port keeps that
+/// cross-process answer in the race-recovery arms below (and in the CAS check
+/// before the write), and adds an in-process single-flight keyed by the config
+/// dir: concurrent callers in one process queue on a shared mutex, re-read
+/// `oauth.json` after acquiring it, adopt a token another caller just wrote, and
+/// otherwise perform exactly one exchange. A cross-process lock file remains
+/// unimplemented; the remaining window is another process writing between this
+/// call's final read and its rename, which the CAS re-read keeps narrow and the
+/// 401 retry path recovers from. The in-flight dedup legacy does per failed
+/// token (`:1342-1375`) lives in `api::ApiClient`, which refreshes at most once
+/// per request run.
 pub fn refresh_stored_oauth(
     config_dir: &Path,
     failed_access_token: &str,
 ) -> Result<Option<RefreshedCredential>> {
+    // Process-wide table of per-config-dir refresh mutexes. `Weak` entries let a
+    // directory fall out once no refresh is in flight, so a long-lived process
+    // does not pin one mutex per config dir it has ever seen.
+    static REFRESH_FLIGHTS: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+
+    let flight_lock = |config_dir: &Path| -> std::sync::Arc<Mutex<()>> {
+        let registry = REFRESH_FLIGHTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let mut flights = registry
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = flights.get(config_dir).and_then(|weak| weak.upgrade()) {
+            return existing;
+        }
+        let flight = std::sync::Arc::new(Mutex::new(()));
+        flights.insert(config_dir.to_path_buf(), std::sync::Arc::downgrade(&flight));
+        flight
+    };
+
+    let adopt = |record: &StoredOAuth| RefreshedCredential {
+        access_token: record.access_token.clone(),
+        expires_at: record.expires_at,
+    };
+
     let stored = match read_stored_oauth(config_dir) {
         Ok(stored) => stored,
         // No credential file at all: nothing to refresh, and reading it again
@@ -3129,12 +3160,43 @@ pub fn refresh_stored_oauth(
     };
 
     if !stored.access_token.is_empty() && stored.access_token != failed_access_token {
-        return Ok(Some(RefreshedCredential {
-            access_token: stored.access_token.clone(),
-            expires_at: stored.expires_at,
-        }));
+        return Ok(Some(adopt(&stored)));
     }
 
+    // The token itself is re-read under the lock; here only its presence (and
+    // the local gates) decide whether a network exchange is even possible.
+    let Some(_refresh_token) = stored
+        .refresh_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(None);
+    };
+    if !should_use_claude_ai_auth(&stored.scopes) {
+        return Ok(None);
+    }
+    if !oauth_expired_with_buffer(stored.expires_at) {
+        return Ok(None);
+    }
+
+    // Everything below may hit the network, so collapse concurrent callers for
+    // this store. The fast path above is lock-free: a token somebody already
+    // refreshed is adopted without ever contending.
+    let flight = flight_lock(config_dir);
+    let _flight_guard = flight
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // Second read under the lock. While this call waited, the winner may have
+    // completed the exchange; adopt that token rather than posting again.
+    let stored = match read_stored_oauth(config_dir) {
+        Ok(stored) => stored,
+        Err(_) => return Ok(None),
+    };
+    if !stored.access_token.is_empty() && stored.access_token != failed_access_token {
+        return Ok(Some(adopt(&stored)));
+    }
     let Some(refresh_token) = stored
         .refresh_token
         .as_deref()
@@ -3159,7 +3221,25 @@ pub fn refresh_stored_oauth(
                 .clone_from(&stored.subscription_type);
             fresh.rate_limit_tier.clone_from(&stored.rate_limit_tier);
             let fresh = attach_profile_and_roles(&fresh, None)?;
-            persist_oauth(&fresh)?;
+
+            // Compare-and-set before writing. The exchange above is slow enough
+            // for another process to have stored a newer token; that token is
+            // neither the one this call failed on nor the one just minted, so it
+            // wins and this stale response is discarded instead of overwriting
+            // it.
+            let current = read_stored_oauth(config_dir).ok();
+            if let Some(current) = current.as_ref()
+                && !current.access_token.is_empty()
+                && current.access_token != failed_access_token
+                && current.access_token != fresh.access_token
+            {
+                return Ok(Some(adopt(current)));
+            }
+            // Persist to the SAME directory this call read: `persist_oauth`
+            // resolves the process-wide config dir, which would write a
+            // refreshed token to a different store when the caller supplied an
+            // explicit one.
+            persist_account_info(config_dir, &fresh)?;
             Ok(Some(RefreshedCredential {
                 access_token: fresh.access_token,
                 expires_at: fresh.expires_at,
@@ -3174,10 +3254,7 @@ pub fn refresh_stored_oauth(
                     if !current.access_token.is_empty()
                         && current.access_token != failed_access_token =>
                 {
-                    Ok(Some(RefreshedCredential {
-                        access_token: current.access_token,
-                        expires_at: current.expires_at,
-                    }))
+                    Ok(Some(adopt(&current)))
                 }
                 // Nothing recoverable. The provider's own 401/403 is the real
                 // failure (legacy logs this and returns false), so it is
@@ -6701,6 +6778,152 @@ mod tests {
             refresh_stored_oauth(no_expiry.path(), "the-failed-token").unwrap(),
             None
         );
+    }
+
+    /// 16 concurrent refreshers of the same expired credential must produce
+    /// exactly one token POST, and every caller must come away with the token
+    /// that POST minted. The losers are not supposed to fail (or post a second
+    /// refresh token): they re-read under the per-config-dir single-flight lock
+    /// and adopt the winner's record.
+    ///
+    /// A tiny loopback server stands in for both the token endpoint and the
+    /// profile/roles endpoints `attach_profile_and_roles` dials, so no request
+    /// leaves the machine. The POST counter is the assertion: the legacy
+    /// cross-process arms alone would let all 16 exchange the same refresh
+    /// token.
+    #[test]
+    fn concurrent_refreshes_share_one_token_post() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("oauth.json"),
+            serde_json::json!({
+                "access_token": "old-token",
+                "refresh_token": "old-refresh",
+                "expires_at": 1,
+                "scopes": ["user:inference"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let posts = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let posts = Arc::clone(&posts);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            // Accepted sockets may inherit the listener's
+                            // non-blocking mode; a request read must not see
+                            // `WouldBlock` and be mistaken for an empty GET.
+                            let _ = stream.set_nonblocking(false);
+                            let _ =
+                                stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                            // Read through the end of the request line; the
+                            // method and path are all this fixture needs.
+                            let mut request = Vec::new();
+                            let mut chunk = [0u8; 1024];
+                            while request.len() < 16 * 1024 {
+                                match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(size) => {
+                                        request.extend_from_slice(&chunk[..size]);
+                                        if request.windows(2).any(|window| window == b"\r\n") {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            let request = String::from_utf8_lossy(&request);
+                            let body = if request.starts_with("POST ")
+                                && request.contains("/v1/oauth/token")
+                            {
+                                posts.fetch_add(1, Ordering::SeqCst);
+                                r#"{"access_token":"new-token","refresh_token":"new-refresh","expires_in":3600,"scope":"user:inference"}"#
+                            } else {
+                                // `/api/oauth/profile` and the roles endpoint:
+                                // an empty object is accepted and derives nothing.
+                                "{}"
+                            };
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                        }
+                        Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        let old_url = env::var_os("CLAUDE_CODE_OAUTH_TOKEN_URL");
+        let old_base = env::var_os("CLAUDE_CODE_OAUTH_API_BASE_URL");
+        // SAFETY: process-global mutation serialized by `env_guard()` and
+        // restored below after every worker thread has joined.
+        unsafe {
+            env::set_var(
+                "CLAUDE_CODE_OAUTH_TOKEN_URL",
+                format!("http://{address}/v1/oauth/token"),
+            );
+            env::set_var(
+                "CLAUDE_CODE_OAUTH_API_BASE_URL",
+                format!("http://{address}"),
+            );
+        }
+
+        let barrier = Arc::new(Barrier::new(16));
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let path = dir.path().to_path_buf();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    refresh_stored_oauth(&path, "old-token")
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("refresh thread"))
+            .collect();
+
+        stop.store(true, Ordering::SeqCst);
+        server.join().unwrap();
+        restore_env("CLAUDE_CODE_OAUTH_TOKEN_URL", old_url);
+        restore_env("CLAUDE_CODE_OAUTH_API_BASE_URL", old_base);
+
+        assert_eq!(
+            posts.load(Ordering::SeqCst),
+            1,
+            "single-flight must collapse 16 callers into one token POST"
+        );
+        for result in results {
+            let credential = result
+                .expect("every caller must succeed")
+                .expect("every caller must receive the refreshed token");
+            assert_eq!(credential.access_token, "new-token");
+        }
+        let stored = fs::read_to_string(dir.path().join("oauth.json")).unwrap();
+        assert!(stored.contains("new-token"));
+        assert!(!stored.contains("old-token"));
     }
 
     #[test]
