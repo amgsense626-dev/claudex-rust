@@ -2350,16 +2350,48 @@ fn agents_create_edit_and_delete_round_trip_through_agent_files() {
     assert!(contents.contains("tools: Read, Grep"), "{contents}");
 
     let tiered = run(&["agents", "edit", "parity-reviewer", "--model-tier", "fast"]);
-    assert!(tiered.status.success(), "{}", String::from_utf8_lossy(&tiered.stderr));
-    let touched = run(&["agents", "edit", "parity-reviewer", "--description", "New description"]);
+    assert!(
+        tiered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tiered.stderr)
+    );
+    let touched = run(&[
+        "agents",
+        "edit",
+        "parity-reviewer",
+        "--description",
+        "New description",
+    ]);
     assert!(touched.status.success());
     let before = std::fs::read_to_string(&path).unwrap();
-    assert!(before.contains("modelTier: fast\n") && !before.contains("\nmodel:"), "{before}");
-    assert!(!run(&["agents", "edit", "parity-reviewer", "--model", "raw", "--model-tier", "balance"]).status.success());
+    assert!(
+        before.contains("modelTier: fast\n") && !before.contains("\nmodel:"),
+        "{before}"
+    );
+    assert!(
+        !run(&[
+            "agents",
+            "edit",
+            "parity-reviewer",
+            "--model",
+            "raw",
+            "--model-tier",
+            "balance"
+        ])
+        .status
+        .success()
+    );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
-    assert!(run(&["agents", "edit", "parity-reviewer", "--model", "fast"]).status.success());
+    assert!(
+        run(&["agents", "edit", "parity-reviewer", "--model", "fast"])
+            .status
+            .success()
+    );
     let raw = std::fs::read_to_string(&path).unwrap();
-    assert!(raw.contains("model: fast\n") && !raw.contains("modelTier:"), "{raw}");
+    assert!(
+        raw.contains("model: fast\n") && !raw.contains("modelTier:"),
+        "{raw}"
+    );
     let refused = run(&["agents", "delete", "parity-reviewer"]);
     assert!(!refused.status.success());
     let deleted = run(&["agents", "delete", "parity-reviewer", "--yes"]);
@@ -2414,10 +2446,10 @@ fn agents_command_lists_project_definitions_and_shadowed_builtins() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("Project agents:"));
-    assert!(stdout.contains("reviewer · sonnet · project memory"));
+    assert!(stdout.contains("reviewer · balance tier · project memory"));
     assert!(stdout.contains("tier-reviewer · fast tier"), "{stdout}");
-    assert!(stdout.contains("Explore · sonnet"));
-    assert!(stdout.contains("statusline-setup · haiku"));
+    assert!(stdout.contains("Explore · balance tier"));
+    assert!(stdout.contains("statusline-setup · fast tier"));
     assert!(stdout.contains("(shadowed by project) statusline-setup · inherit"));
     assert!(stdout.contains("Built-in agents:"));
 }
@@ -2578,7 +2610,7 @@ fn agents_command_respects_the_process_wide_setting_sources_flag() {
     let stdout = String::from_utf8_lossy(&listed.stdout);
     assert!(stdout.contains("Project agents:"), "stdout={stdout:?}");
     assert!(
-        stdout.contains("probe-reviewer · sonnet"),
+        stdout.contains("probe-reviewer · balance tier"),
         "stdout={stdout:?}"
     );
 

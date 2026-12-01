@@ -34,10 +34,10 @@
 
 #[path = "support/chat_effort_cases.rs"]
 mod chat_effort_cases;
-#[path = "support/live_permission_cases.rs"]
-mod live_permission_cases;
 #[path = "support/hanging_provider.rs"]
 mod hanging_provider;
+#[path = "support/live_permission_cases.rs"]
+mod live_permission_cases;
 use hanging_provider::{HangingProvider, read_http_request};
 use std::io::Write;
 use std::net::TcpListener;
@@ -140,7 +140,10 @@ fn replay_treats_dcs_as_control_data_but_never_hides_a_bare_tmux_prefix() {
     let dcs = "\x1bPtmux;\x1b\x1b]52;c;Zm9v\x07";
     let frame = |s: &str| screen_view_at(s.as_bytes(), PtySize::new(40, 4).unwrap());
     assert_eq!(frame(&format!("a{dcs}\x1b\\b")), "ab");
-    assert_eq!(frame("a\x1bPtmux;\x1b\x1b]52;c;Zm9v\x1b\x1b\\xx\x1b\\b"), "ab");
+    assert_eq!(
+        frame("a\x1bPtmux;\x1b\x1b]52;c;Zm9v\x1b\x1b\\xx\x1b\\b"),
+        "ab"
+    );
     assert_eq!(frame(&format!("a{dcs}")), "a");
     assert_eq!(frame(&format!("a{dcs}\x1b[2;1HFind:")), "a\nFind:");
     assert_eq!(frame("tmux;]52;c;Zm9v"), "tmux;]52;c;Zm9v");
@@ -181,7 +184,9 @@ fn sample(bytes: &[u8]) -> String {
 
 fn binary() -> PathBuf {
     match std::env::var_os("CLAUDEX_PTY_TEST_BINARY") {
-        Some(path) => std::fs::canonicalize(path).expect("CLAUDEX_PTY_TEST_BINARY must be an existing binary"),
+        Some(path) => {
+            std::fs::canonicalize(path).expect("CLAUDEX_PTY_TEST_BINARY must be an existing binary")
+        }
         None => PathBuf::from(env!("CARGO_BIN_EXE_claudex")),
     }
 }
@@ -203,11 +208,13 @@ fn scratch(tag: &str) -> PathBuf {
 
 #[test]
 fn scratch_directories_are_isolated_and_removed_with_their_owner() {
-    let make = || std::thread::spawn(|| {
-        let path = scratch("same-name");
-        std::fs::write(path.join("marker"), b"private").unwrap();
-        path
-    });
+    let make = || {
+        std::thread::spawn(|| {
+            let path = scratch("same-name");
+            std::fs::write(path.join("marker"), b"private").unwrap();
+            path
+        })
+    };
     let (first, second) = (make(), make());
     let (first, second) = (first.join().unwrap(), second.join().unwrap());
     assert_ne!(first, second);
@@ -267,20 +274,22 @@ fn isolated_env(config_home: &Path, home: &Path) -> Option<Vec<u16>> {
 fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) -> Option<Vec<u16>> {
     let mut pairs: Vec<(String, String)> = std::env::vars()
         .filter(|(key, _)| {
-            !key.eq_ignore_ascii_case("TMUX") && !key.eq_ignore_ascii_case("STY") && !matches!(
-                key.as_str(),
-                "CLAUDEX_API_KEY"
-                    | "ANTHROPIC_API_KEY"
-                    | "ANTHROPIC_AUTH_TOKEN"
-                    | "ANTHROPIC_BASE_URL"
-                    | "CLAUDE_CODE_OAUTH_TOKEN"
-                    | "OPENAI_API_KEY"
-                    | "DOGE_API_KEY"
-                    | "CLAUDE_CONFIG_DIR"
-                    | "USER_TYPE"
-                    | "CLAUDE_CODE_USE_BEDROCK"
-                    | "CLAUDE_CODE_USE_VERTEX"
-            )
+            !key.eq_ignore_ascii_case("TMUX")
+                && !key.eq_ignore_ascii_case("STY")
+                && !matches!(
+                    key.as_str(),
+                    "CLAUDEX_API_KEY"
+                        | "ANTHROPIC_API_KEY"
+                        | "ANTHROPIC_AUTH_TOKEN"
+                        | "ANTHROPIC_BASE_URL"
+                        | "CLAUDE_CODE_OAUTH_TOKEN"
+                        | "OPENAI_API_KEY"
+                        | "DOGE_API_KEY"
+                        | "CLAUDE_CONFIG_DIR"
+                        | "USER_TYPE"
+                        | "CLAUDE_CODE_USE_BEDROCK"
+                        | "CLAUDE_CODE_USE_VERTEX"
+                )
         })
         .collect();
     pairs.push((
@@ -614,23 +623,35 @@ fn ctrl_c_interrupts_a_running_slash_prompt_turn() {
     .expect("a pseudo-console child must spawn");
     let mut relayed = Vec::new();
     assert!(
-        pump_until(&mut session, &mut relayed, Duration::from_secs(30), |bytes| {
-            screen_view(bytes).contains(PROMPT_FOOTER)
-        }),
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(30),
+            |bytes| { screen_view(bytes).contains(PROMPT_FOOTER) }
+        ),
         "TUI never reached its ready prompt; screen:\n{}",
         screen_view(&relayed)
     );
-    session.write_input(b"/slo").expect("type custom slash prefix");
+    session
+        .write_input(b"/slo")
+        .expect("type custom slash prefix");
     assert!(
-        pump_until(&mut session, &mut relayed, Duration::from_secs(20), |bytes| {
-            screen_view(bytes)
-                .lines()
-                .any(|line| line.contains("/slow") && line.contains(SLOW_DESCRIPTION))
-        }),
+        pump_until(
+            &mut session,
+            &mut relayed,
+            Duration::from_secs(20),
+            |bytes| {
+                screen_view(bytes)
+                    .lines()
+                    .any(|line| line.contains("/slow") && line.contains(SLOW_DESCRIPTION))
+            }
+        ),
         "/slow was not present in the command typeahead; screen:\n{}",
         screen_view(&relayed)
     );
-    session.write_input(b"w\r").expect("submit confirmed /slow command");
+    session
+        .write_input(b"w\r")
+        .expect("submit confirmed /slow command");
     assert!(
         pump_until(&mut session, &mut relayed, Duration::from_secs(90), |_| {
             provider.received_turn()
@@ -644,13 +665,24 @@ fn ctrl_c_interrupts_a_running_slash_prompt_turn() {
     // the turn is interruptible the moment the mock sees it.
     session.write_input(b"\x03").expect("send Ctrl+C");
     let mut bytes = Vec::new();
-    assert!(pump_until(&mut session, &mut bytes, Duration::from_secs(15), |output| {
-        screen_text(output).contains("Request cancelled by user")
-    }), "cancel never returned to the prompt: {}", sample(&bytes));
+    assert!(
+        pump_until(
+            &mut session,
+            &mut bytes,
+            Duration::from_secs(15),
+            |output| { screen_text(output).contains("Request cancelled by user") }
+        ),
+        "cancel never returned to the prompt: {}",
+        sample(&bytes)
+    );
     session.write_input(b"\x03").expect("arm the exit hint");
-    assert!(pump_until(&mut session, &mut bytes, Duration::from_secs(2), |output| {
-        screen_text(output).contains("Press Ctrl-C again to exit")
-    }), "the prompt did not handle the first idle Ctrl+C: {}", sample(&bytes));
+    assert!(
+        pump_until(&mut session, &mut bytes, Duration::from_secs(2), |output| {
+            screen_text(output).contains("Press Ctrl-C again to exit")
+        }),
+        "the prompt did not handle the first idle Ctrl+C: {}",
+        sample(&bytes)
+    );
     session.write_input(b"\x03").expect("second Ctrl+C exits");
 
     let (tail, code) = session
@@ -1044,7 +1076,10 @@ fn trust_gate_fixture(tag: &str, trusted: bool) -> (PathBuf, PathBuf, PathBuf) {
 
 fn trust_probe_args(marker: &Path) -> [String; 4] {
     [
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mcp_stdio_fixture.py").to_string_lossy().into_owned(),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/mcp_stdio_fixture.py")
+            .to_string_lossy()
+            .into_owned(),
         "trust_gate".into(),
         "trust-gate-probe".into(),
         marker.to_string_lossy().into_owned(),
@@ -1074,12 +1109,19 @@ fn trust_marker_probe_handles_a_spaced_absolute_path() {
     writeln!(child.stdin.take().unwrap(), "{initialize}").unwrap();
     let output = child.wait_with_output().expect("fixture exits on EOF");
     assert!(output.status.success(), "{}", sample(&output.stderr));
-    let response: serde_json::Value = serde_json::from_slice(&output.stdout).expect("one JSON-RPC reply");
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON-RPC reply");
     assert_eq!(response["id"], initialize["id"]);
     assert_eq!(response["result"]["protocolVersion"], "2025-03-26");
     let trace = std::fs::read_to_string(marker).unwrap();
-    let events: Vec<serde_json::Value> = trace.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-    assert_eq!(events, [serde_json::json!({"event": "spawned"}), initialize]);
+    let events: Vec<serde_json::Value> = trace
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        [serde_json::json!({"event": "spawned"}), initialize]
+    );
 }
 
 /// Spawn the shipped binary in a real console with the isolated fixture env.
@@ -1230,19 +1272,31 @@ fn a_trusted_workspace_skips_the_dialog_and_spawns_the_mcp_server() {
     let mut session = spawn_trust_gate_child(&cwd, &config, PtySize::default_size());
 
     let mut capture = ResizeCapture::new(PtySize::default_size());
-    capture.wait(&mut session, "trusted workspace reaches the composer", |view| {
-        view.contains(PROMPT_FOOTER)
-    });
+    capture.wait(
+        &mut session,
+        "trusted workspace reaches the composer",
+        |view| view.contains(PROMPT_FOOTER),
+    );
     let (bytes, code) = quit_with_exit_command(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&bytes));
     let trace = std::fs::read_to_string(marker).expect("MCP fixture started");
-    let events: Vec<serde_json::Value> = trace.lines()
+    let events: Vec<serde_json::Value> = trace
+        .lines()
         .map(|line| serde_json::from_str(line).expect("fixture trace is JSONL"))
         .collect();
-    assert_eq!(events.first(), Some(&serde_json::json!({"event": "spawned"})));
-    let methods: Vec<_> = events.iter().filter_map(|event| event["method"].as_str()).collect();
+    assert_eq!(
+        events.first(),
+        Some(&serde_json::json!({"event": "spawned"}))
+    );
+    let methods: Vec<_> = events
+        .iter()
+        .filter_map(|event| event["method"].as_str())
+        .collect();
     assert_eq!(methods.first(), Some(&"initialize"), "{methods:?}");
-    assert!(methods.contains(&"notifications/initialized"), "{methods:?}");
+    assert!(
+        methods.contains(&"notifications/initialized"),
+        "{methods:?}"
+    );
     let text = screen_text(&bytes);
     assert!(
         !text.contains("Accessing workspace:"),
@@ -1714,34 +1768,57 @@ fn rewind_picker_restores_the_selected_message_point() {
     let mut session = spawn_tui(&cwd, &config, &["--resume", session_id], &[]);
     let mut relay = Vec::new();
     wait_for_overlay_frame(&mut session, &mut relay, &[PROMPT_FOOTER]);
-    session.write_input(b"/rewind\r").expect("type the rewind command");
-    wait_for_overlay_frame(&mut session, &mut relay, &[
-        "Restore the code and/or conversation to the point before",
-        "second live prompt",
-        "❯ (current)",
-    ]);
+    session
+        .write_input(b"/rewind\r")
+        .expect("type the rewind command");
+    wait_for_overlay_frame(
+        &mut session,
+        &mut relay,
+        &[
+            "Restore the code and/or conversation to the point before",
+            "second live prompt",
+            "❯ (current)",
+        ],
+    );
     eprintln!("Rewind initial picker:\n{}", screen_view(&relay));
-    session.write_input(b"k").expect("focus the second saved prompt");
+    session
+        .write_input(b"k")
+        .expect("focus the second saved prompt");
     wait_for_overlay_frame(&mut session, &mut relay, &["❯ second live prompt"]);
     eprintln!("Rewind after moving focus:\n{}", screen_view(&relay));
-    session.write_input(b"\r").expect("open restore confirmation");
-    wait_for_overlay_frame(&mut session, &mut relay, &[
-        "Confirm you want to restore to the point before you sent this message:",
-        "second live prompt",
-        "Restore conversation",
-    ]);
+    session
+        .write_input(b"\r")
+        .expect("open restore confirmation");
+    wait_for_overlay_frame(
+        &mut session,
+        &mut relay,
+        &[
+            "Confirm you want to restore to the point before you sent this message:",
+            "second live prompt",
+            "Restore conversation",
+        ],
+    );
     eprintln!("Rewind confirmation:\n{}", screen_view(&relay));
-    session.write_input(b"\r").expect("restore the conversation");
+    session
+        .write_input(b"\r")
+        .expect("restore the conversation");
     let saved_rewind = pump_until(&mut session, &mut relay, Duration::from_secs(30), |_| {
         std::fs::read(&session_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .is_some_and(|saved| saved["messages"].as_array().is_some_and(|messages| messages.len() == 2))
+            .is_some_and(|saved| {
+                saved["messages"]
+                    .as_array()
+                    .is_some_and(|messages| messages.len() == 2)
+            })
     });
     let screen = screen_view(&relay);
     eprintln!("Rewind after accepting restore:\n{screen}");
     let _ = finish_killed(&mut session, relay);
-    assert!(saved_rewind, "rewind did not commit the selected conversation point; screen:\n{screen}");
+    assert!(
+        saved_rewind,
+        "rewind did not commit the selected conversation point; screen:\n{screen}"
+    );
 
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&session_path).unwrap())
@@ -2218,7 +2295,8 @@ fn resume_picker_previews_and_renames_a_legacy_transcript() {
         Duration::from_secs(30),
         |bytes| {
             let view = screen_view(bytes);
-            view.contains(PICKER_TITLE) && view.contains("Ctrl+R to rename")
+            view.contains(PICKER_TITLE)
+                && view.contains("Ctrl+R to rename")
                 && view.contains("legacy pty prompt")
         },
     );
@@ -2322,7 +2400,10 @@ fn agents_command_lists_the_built_in_agents() {
     });
     let screen = screen_view(&relay);
     let _ = finish_killed(&mut session, relay);
-    assert!(listed, "the Agents overlay did not list the built-in general-purpose agent; screen:\n{screen}");
+    assert!(
+        listed,
+        "the Agents overlay did not list the built-in general-purpose agent; screen:\n{screen}"
+    );
 }
 
 /// `/ide open` with two reachable IDEs mounts the selector, launches the
@@ -2927,7 +3008,11 @@ fn slash_typeahead_lists_an_ancestor_command() {
     pump(&mut session, &mut relay, Duration::from_secs(3));
     session.write_input(b"/").expect("type a bare slash");
     let live = pump_until(&mut session, &mut relay, Duration::from_secs(20), |bytes| {
-        screen_view(bytes).lines().filter(|line| line.starts_with("  /")).count() >= 2
+        screen_view(bytes)
+            .lines()
+            .filter(|line| line.starts_with("  /"))
+            .count()
+            >= 2
     });
     assert!(
         live,
@@ -2941,7 +3026,8 @@ fn slash_typeahead_lists_an_ancestor_command() {
         .expect("narrow the typeahead to the ancestor command");
     let found = pump_until(&mut session, &mut relay, Duration::from_secs(20), |bytes| {
         screen_view(bytes).lines().any(|line| {
-            line.contains("/r144-ancestor-typeahead") && line.contains("Ancestor command from lane r144")
+            line.contains("/r144-ancestor-typeahead")
+                && line.contains("Ancestor command from lane r144")
         })
     });
     assert!(
@@ -2999,16 +3085,26 @@ fn at_typeahead_lists_a_config_directory_file() {
         screen_view_at(&relay, size)
     );
     session.write_input(b"\x1b").unwrap();
-    assert!(pump_until(&mut session, &mut relay, Duration::from_secs(10), |bytes| {
-        let view = screen_view_at(bytes, size);
-        composer_row(&view, '❯', "@r144-at") && !view.contains(&candidate)
-    }), "Esc reopened the menu or changed the draft:\n{}", screen_view_at(&relay, size));
+    assert!(
+        pump_until(&mut session, &mut relay, Duration::from_secs(10), |bytes| {
+            let view = screen_view_at(bytes, size);
+            composer_row(&view, '❯', "@r144-at") && !view.contains(&candidate)
+        }),
+        "Esc reopened the menu or changed the draft:\n{}",
+        screen_view_at(&relay, size)
+    );
     session.write_input(b".").unwrap();
-    assert!(pump_until(&mut session, &mut relay, Duration::from_secs(10), |bytes| {
-        let view = screen_view_at(bytes, size);
-        composer_row(&view, '❯', "@r144-at.") && view.contains(&candidate)
-    }), "editing the dismissed query did not restore its match:\n{}", screen_view_at(&relay, size));
-    session.write_input(b"\t").expect("complete the file reference");
+    assert!(
+        pump_until(&mut session, &mut relay, Duration::from_secs(10), |bytes| {
+            let view = screen_view_at(bytes, size);
+            composer_row(&view, '❯', "@r144-at.") && view.contains(&candidate)
+        }),
+        "editing the dismissed query did not restore its match:\n{}",
+        screen_view_at(&relay, size)
+    );
+    session
+        .write_input(b"\t")
+        .expect("complete the file reference");
     let completed = format!("@{path}");
     assert!(
         pump_until(&mut session, &mut relay, Duration::from_secs(10), |bytes| {
@@ -3164,9 +3260,16 @@ fn overlay_theme_picker_moves_saves_and_escapes_to_the_main_view() {
                 && text.contains("Esc to cancel")
         },
     );
-    assert!(opened, "theme picker initial page was not visible; screen:\n{}", screen_view(&relayed));
+    assert!(
+        opened,
+        "theme picker initial page was not visible; screen:\n{}",
+        screen_view(&relayed)
+    );
     let frame = screen_view(&relayed);
-    assert!(frame.contains("Dark mode") && frame.contains("✔"), "seeded dark theme was not marked: {frame}");
+    assert!(
+        frame.contains("Dark mode") && frame.contains("✔"),
+        "seeded dark theme was not marked: {frame}"
+    );
 
     session.write_input(b"j").expect("move the focus down");
     assert!(
@@ -3209,8 +3312,14 @@ fn overlay_theme_picker_moves_saves_and_escapes_to_the_main_view() {
         .expect("Enter saves the focused theme");
     wait_for_overlay_frame(&mut session, &mut relayed, &["Theme set to light"]);
     session.write_input(b"/theme\r").expect("reopen the picker");
-    wait_for_overlay_frame(&mut session, &mut relayed, &["❯ 2. Light mode ✔", "Enter to select"]);
-    session.write_input(b"\x1b").expect("Esc closes the reopened picker");
+    wait_for_overlay_frame(
+        &mut session,
+        &mut relayed,
+        &["❯ 2. Light mode ✔", "Enter to select"],
+    );
+    session
+        .write_input(b"\x1b")
+        .expect("Esc closes the reopened picker");
     wait_for_overlay_frame(&mut session, &mut relayed, &["Theme picker dismissed"]);
 
     let (bytes, code) = quit_with_double_ctrl_c(&mut session, relayed);
@@ -3265,7 +3374,8 @@ fn overlay_hooks_menu_reports_an_empty_configuration_and_escapes() {
             Duration::from_secs(30),
             |bytes| {
                 let text = screen_view(bytes);
-                text.contains("0 hooks configured") && text.contains("PreToolUse")
+                text.contains("0 hooks configured")
+                    && text.contains("PreToolUse")
                     && text.contains("Enter to confirm")
             }
         ),
@@ -3273,9 +3383,20 @@ fn overlay_hooks_menu_reports_an_empty_configuration_and_escapes() {
         sample(&relayed)
     );
     session.write_input(b"\r").expect("open the focused event");
-    wait_for_overlay_frame(&mut session, &mut relayed, &["PreToolUse - Matchers", "No hooks configured for this event."]);
+    wait_for_overlay_frame(
+        &mut session,
+        &mut relayed,
+        &[
+            "PreToolUse - Matchers",
+            "No hooks configured for this event.",
+        ],
+    );
     session.write_input(b"\x1b").expect("back to events");
-    wait_for_overlay_frame(&mut session, &mut relayed, &["0 hooks configured", "Enter to confirm"]);
+    wait_for_overlay_frame(
+        &mut session,
+        &mut relayed,
+        &["0 hooks configured", "Enter to confirm"],
+    );
     session.write_input(b"\x1b").expect("dismiss hooks");
     wait_for_overlay_frame(&mut session, &mut relayed, &["Hooks dialog dismissed"]);
 
@@ -3328,23 +3449,69 @@ fn overlay_hooks_menu_enters_details_and_escapes_back_to_the_list() {
         sample(&relayed)
     );
 
-    session.write_input(b"/hooks\r").expect("type the hooks command");
-    wait_for_overlay_frame(&mut session, &mut relayed, &["1 hook configured", "PreToolUse (1)"]);
+    session
+        .write_input(b"/hooks\r")
+        .expect("type the hooks command");
+    wait_for_overlay_frame(
+        &mut session,
+        &mut relayed,
+        &["1 hook configured", "PreToolUse (1)"],
+    );
     session.write_input(b"\r").expect("open the focused event");
-    wait_for_overlay_frame(&mut session, &mut relayed, &["PreToolUse - Matchers", "Bash · 1 hook"]);
+    wait_for_overlay_frame(
+        &mut session,
+        &mut relayed,
+        &["PreToolUse - Matchers", "Bash · 1 hook"],
+    );
     session.write_input(b"\r").expect("open the Bash matcher");
-    wait_for_overlay_frame(&mut session, &mut relayed, &["PreToolUse - Matcher: Bash", "pty hook"]);
-    session.write_input(b"\r").expect("open the hook detail page");
-    wait_for_overlay_frame(&mut session, &mut relayed, &["Hook details", "Event:", "PreToolUse", "Matcher:", "Bash", "Type:", "command", "Command:", "echo pty hook"]);
+    wait_for_overlay_frame(
+        &mut session,
+        &mut relayed,
+        &["PreToolUse - Matcher: Bash", "pty hook"],
+    );
+    session
+        .write_input(b"\r")
+        .expect("open the hook detail page");
+    wait_for_overlay_frame(
+        &mut session,
+        &mut relayed,
+        &[
+            "Hook details",
+            "Event:",
+            "PreToolUse",
+            "Matcher:",
+            "Bash",
+            "Type:",
+            "command",
+            "Command:",
+            "echo pty hook",
+        ],
+    );
 
     let mut after_esc = Vec::new();
-    session.write_input(b"\x1b").expect("Esc leaves hook detail");
-    wait_for_overlay_frame(&mut session, &mut after_esc, &["PreToolUse - Matcher: Bash"]);
-    session.write_input(b"\x1b").expect("Esc leaves matcher hooks");
+    session
+        .write_input(b"\x1b")
+        .expect("Esc leaves hook detail");
+    wait_for_overlay_frame(
+        &mut session,
+        &mut after_esc,
+        &["PreToolUse - Matcher: Bash"],
+    );
+    session
+        .write_input(b"\x1b")
+        .expect("Esc leaves matcher hooks");
     wait_for_overlay_frame(&mut session, &mut after_esc, &["PreToolUse - Matchers"]);
-    session.write_input(b"\x1b").expect("Esc leaves matcher list");
-    wait_for_overlay_frame(&mut session, &mut after_esc, &["1 hook configured", "PreToolUse (1)"]);
-    session.write_input(b"\x1b").expect("Esc closes the hooks dialog");
+    session
+        .write_input(b"\x1b")
+        .expect("Esc leaves matcher list");
+    wait_for_overlay_frame(
+        &mut session,
+        &mut after_esc,
+        &["1 hook configured", "PreToolUse (1)"],
+    );
+    session
+        .write_input(b"\x1b")
+        .expect("Esc closes the hooks dialog");
     wait_for_overlay_frame(&mut session, &mut after_esc, &["Hooks dialog dismissed"]);
 
     let (bytes, code) = quit_with_double_ctrl_c(&mut session, after_esc);
@@ -3508,7 +3675,11 @@ struct ScriptedReply {
 
 impl ScriptedReply {
     fn ok(body: serde_json::Value) -> Self {
-        Self { status: "200 OK", request_id: None, body }
+        Self {
+            status: "200 OK",
+            request_id: None,
+            body,
+        }
     }
 }
 
@@ -3570,8 +3741,12 @@ impl DelayedSseProvider {
                 }
                 match listener.accept() {
                     Ok((mut socket, _)) => {
-                        socket.set_nonblocking(false).expect("blocking request socket");
-                        socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        socket
+                            .set_nonblocking(false)
+                            .expect("blocking request socket");
+                        socket
+                            .set_read_timeout(Some(Duration::from_secs(2)))
+                            .unwrap();
                         if let Some(body) = read_http_request(&mut socket) {
                             break (socket, body);
                         }
@@ -3609,8 +3784,12 @@ impl DelayedSseProvider {
                         let _ = observer.send(socket.try_clone().unwrap());
                     }
                     Ok(SseGate::Delta(text, ack)) => {
-                        if let Err(error) = socket.write_all(delta(&text).as_bytes()).and_then(|()| socket.flush()) {
-                            let _ = error_tx.send(format!("writing intermediate SSE batch failed: {error}"));
+                        if let Err(error) = socket
+                            .write_all(delta(&text).as_bytes())
+                            .and_then(|()| socket.flush())
+                        {
+                            let _ = error_tx
+                                .send(format!("writing intermediate SSE batch failed: {error}"));
                             return;
                         }
                         let _ = ack.send(());
@@ -3647,8 +3826,12 @@ impl DelayedSseProvider {
 
     fn send_delta(&self, text: &str) {
         let (ack, flushed) = mpsc::channel();
-        self.release_final.send(SseGate::Delta(text.into(), ack)).unwrap();
-        flushed.recv_timeout(Duration::from_secs(5)).expect("SSE delta flushed to client");
+        self.release_final
+            .send(SseGate::Delta(text.into(), ack))
+            .unwrap();
+        flushed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("SSE delta flushed to client");
     }
 
     fn release_final(&self) {
@@ -3683,7 +3866,10 @@ impl ScriptedProvider {
     }
 
     fn on_listener(listener: TcpListener, replies: Vec<serde_json::Value>) -> Self {
-        Self::with_responses(listener, replies.into_iter().map(ScriptedReply::ok).collect())
+        Self::with_responses(
+            listener,
+            replies.into_iter().map(ScriptedReply::ok).collect(),
+        )
     }
 
     fn with_responses(listener: TcpListener, replies: Vec<ScriptedReply>) -> Self {
@@ -3723,7 +3909,8 @@ impl ScriptedProvider {
                 if let Some(id) = reply.request_id {
                     let _ = write!(socket, "request-id: {id}\r\n");
                 }
-                let _ = write!(socket,
+                let _ = write!(
+                    socket,
                     "content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     text.len()
                 );
@@ -3805,31 +3992,63 @@ fn terminal_copy_receiver() -> (PathBuf, std::ffi::OsString) {
         .arg(source)
         .env("TMP", &tools)
         .env("TEMP", &tools)
-        .output().unwrap();
-    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
     let old_path = std::env::var_os("PATH").unwrap();
-    let path = std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&old_path))).unwrap();
+    let path = std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&old_path)))
+        .unwrap();
     (receipt, path)
 }
 
-fn open_transcript_for_mouse_copy(code: &str, size: PtySize) -> (PtySession, ResizeCapture, PathBuf) {
+fn open_transcript_for_mouse_copy(
+    code: &str,
+    size: PtySize,
+) -> (PtySession, ResizeCapture, PathBuf) {
     let base_url = "http://127.0.0.1:9";
     let (cwd, config) = trusted_tui_scratch("transcript-mouse-copy");
     let (receipt, path) = terminal_copy_receiver();
     let id = "e1234567-0000-4000-8000-00000000000c";
-    seed_native_session(&config, &cwd, id, "copy fixture", None, 10, 10, serde_json::json!([
-        {"role": "user", "content": "saved question"},
-        {"role": "assistant", "content": format!("```text\n{code}\n```")}
-    ]));
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", base_url], &[
-        ("CLAUDEX_BASE_URL", base_url), ("ANTHROPIC_BASE_URL", base_url),
-        ("CLAUDE_CODE_NO_FLICKER", "1"), ("CLAUDE_CODE_DISABLE_MOUSE", "0"),
-        ("CLAUDE_CODE_DISABLE_MOUSE_CLICKS", "0"), ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
-        ("SSH_CONNECTION", "isolated-copy-fixture"), ("TMUX", "isolated-copy-fixture"),
-        ("PATH", path.to_str().unwrap()), ("CLAUDEX_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
-    ], size);
+    seed_native_session(
+        &config,
+        &cwd,
+        id,
+        "copy fixture",
+        None,
+        10,
+        10,
+        serde_json::json!([
+            {"role": "user", "content": "saved question"},
+            {"role": "assistant", "content": format!("```text\n{code}\n```")}
+        ]),
+    );
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--resume", id, "--base-url", base_url],
+        &[
+            ("CLAUDEX_BASE_URL", base_url),
+            ("ANTHROPIC_BASE_URL", base_url),
+            ("CLAUDE_CODE_NO_FLICKER", "1"),
+            ("CLAUDE_CODE_DISABLE_MOUSE", "0"),
+            ("CLAUDE_CODE_DISABLE_MOUSE_CLICKS", "0"),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+            ("SSH_CONNECTION", "isolated-copy-fixture"),
+            ("TMUX", "isolated-copy-fixture"),
+            ("PATH", path.to_str().unwrap()),
+            ("CLAUDEX_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "prompt before reading view", |view| view.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "prompt before reading view", |view| {
+        view.contains(PROMPT_FOOTER)
+    });
     session.write_input(b"\x0f").unwrap();
     (session, capture, receipt)
 }
@@ -3845,38 +4064,81 @@ fn stats_ctrl_s_copies_the_selected_source_and_range_without_closing() {
         "message":{"role":"assistant", "model":model, "content":[], "usage":{"input_tokens":12345,"output_tokens":7}}});
     std::fs::write(log_dir.join("historical.jsonl"), log.to_string()).unwrap();
     let size = PtySize::new(32, 26).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", "http://127.0.0.1:9"], &[
-        ("SSH_CONNECTION", "isolated-copy-fixture"), ("TMUX", "isolated-copy-fixture"),
-        ("PATH", path.to_str().unwrap()), ("CLAUDEX_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", "http://127.0.0.1:9"],
+        &[
+            ("SSH_CONNECTION", "isolated-copy-fixture"),
+            ("TMUX", "isolated-copy-fixture"),
+            ("PATH", path.to_str().unwrap()),
+            ("CLAUDEX_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "prompt before /stats", |view| view.contains(PROMPT_FOOTER));
-    session.write_input(b"/stats\r").unwrap();
-    capture.wait(&mut session, "native overview and usable shortcuts at 32 columns", |view| {
-        ["Rust sessions · All time", "Sessions: 1", "s source", "Ctrl+S copy", "Esc back"]
-            .iter().all(|label| view.contains(label))
+    capture.wait(&mut session, "prompt before /stats", |view| {
+        view.contains(PROMPT_FOOTER)
     });
+    session.write_input(b"/stats\r").unwrap();
+    capture.wait(
+        &mut session,
+        "native overview and usable shortcuts at 32 columns",
+        |view| {
+            [
+                "Rust sessions · All time",
+                "Sessions: 1",
+                "s source",
+                "Ctrl+S copy",
+                "Esc back",
+            ]
+            .iter()
+            .all(|label| view.contains(label))
+        },
+    );
     let copy = |session: &mut PtySession, capture: &mut ResizeCapture| {
         session.write_input(b"\x13").unwrap();
-        assert!(pump_until(session, &mut capture.bytes, Duration::from_secs(5), |_| receipt.is_file()),
-            "Ctrl+S did not deliver a report; screen:\n{}", screen_view_at(&capture.bytes, size));
+        assert!(
+            pump_until(session, &mut capture.bytes, Duration::from_secs(5), |_| {
+                receipt.is_file()
+            }),
+            "Ctrl+S did not deliver a report; screen:\n{}",
+            screen_view_at(&capture.bytes, size)
+        );
         let text = std::fs::read_to_string(&receipt).unwrap();
         std::fs::remove_file(&receipt).unwrap();
         text
     };
     let native = copy(&mut session, &mut capture);
-    assert!(native.contains("Rust sessions · All time") && native.contains("Sessions: 1")
-        && native.contains("Total tokens: 0 (input + output)") && !native.contains(model), "{native}");
+    assert!(
+        native.contains("Rust sessions · All time")
+            && native.contains("Sessions: 1")
+            && native.contains("Total tokens: 0 (input + output)")
+            && !native.contains(model),
+        "{native}"
+    );
     session.write_input(b"sr").unwrap();
-    capture.wait(&mut session, "legacy stats, last week", |view| view.contains("Legacy logs · Last 7 days"));
+    capture.wait(&mut session, "legacy stats, last week", |view| {
+        view.contains("Legacy logs · Last 7 days")
+    });
     let legacy = copy(&mut session, &mut capture);
-    assert!(legacy.contains("Legacy logs · Last 7 days") && legacy.contains("Total tokens: 12,352 (input + output)")
-        && legacy.contains(&format!("{model}: In: 12,345 · Out: 7")), "{legacy}");
+    assert!(
+        legacy.contains("Legacy logs · Last 7 days")
+            && legacy.contains("Total tokens: 12,352 (input + output)")
+            && legacy.contains(&format!("{model}: In: 12,345 · Out: 7")),
+        "{legacy}"
+    );
     for text in [&native, &legacy] {
-        assert!(!text.contains('\x1b') && !text.contains("to cancel") && !text.contains("to copy"), "{text:?}");
+        assert!(
+            !text.contains('\x1b') && !text.contains("to cancel") && !text.contains("to copy"),
+            "{text:?}"
+        );
     }
     session.write_input(b"\x1b").unwrap();
-    capture.wait(&mut session, "Esc from stats", |view| view.contains("Stats dialog dismissed"));
+    capture.wait(&mut session, "Esc from stats", |view| {
+        view.contains("Stats dialog dismissed")
+    });
     let (bytes, code) = quit_with_exit_command(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&bytes));
 }
@@ -3890,17 +4152,46 @@ fn transcript_mouse_copy_delivers_wrapped_code_to_the_terminal_receiver() {
         view.contains("copy_anchor_") && view.contains("copy_end!")
     });
     let lines: Vec<_> = view.lines().collect();
-    let first = lines.iter().position(|row| row.contains("copy_anchor_")).unwrap();
-    let last = lines.iter().position(|row| row.contains("copy_end!")).unwrap();
+    let first = lines
+        .iter()
+        .position(|row| row.contains("copy_anchor_"))
+        .unwrap();
+    let last = lines
+        .iter()
+        .position(|row| row.contains("copy_end!"))
+        .unwrap();
     assert!(last >= first + 2, "{view}");
-    let end_column: usize = lines[last].split_once('!').unwrap().0.chars().map(char_width).sum::<usize>() + 1;
-    let drag = format!("\x1b[<0;3;{}M\x1b[<32;{end_column};{}M\x1b[<0;{end_column};{}m", first + 1, last + 1, last + 1);
+    let end_column: usize = lines[last]
+        .split_once('!')
+        .unwrap()
+        .0
+        .chars()
+        .map(char_width)
+        .sum::<usize>()
+        + 1;
+    let drag = format!(
+        "\x1b[<0;3;{}M\x1b[<32;{end_column};{}M\x1b[<0;{end_column};{}m",
+        first + 1,
+        last + 1,
+        last + 1
+    );
     session.write_input(drag.as_bytes()).unwrap();
-    assert!(pump_until(&mut session, &mut capture.bytes, Duration::from_secs(10), |_| receipt.is_file()),
-        "copy receiver started={}, drag={drag:?}, screen:\n{}", receipt.with_extension("started").exists(), screen_view_at(&capture.bytes, size));
+    assert!(
+        pump_until(
+            &mut session,
+            &mut capture.bytes,
+            Duration::from_secs(10),
+            |_| receipt.is_file()
+        ),
+        "copy receiver started={}, drag={drag:?}, screen:\n{}",
+        receipt.with_extension("started").exists(),
+        screen_view_at(&capture.bytes, size)
+    );
     assert_eq!(std::fs::read(&receipt).unwrap(), CODE.as_bytes());
     session.write_input(b"\x0f").unwrap();
-    capture.wait(&mut session, "back to the prompt", |view| view.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "back to the prompt", |view| {
+        view.contains(PROMPT_FOOTER)
+    });
     let (bytes, code) = quit_with_exit_command(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&bytes));
 }
@@ -3912,43 +4203,80 @@ fn saved_long_prompt_expands_and_copies_its_hidden_middle_in_the_reading_view() 
     const BEGIN: &str = "BEGIN hidden excerpt";
     const END: &str = "END hidden excerpt!";
     let excerpt = format!("{BEGIN}\n    中段保留  两个空格  \n    {END}");
-    let prompt = format!("{HEAD}\n{}\n{excerpt}\n{}\n{TAIL}", "a".repeat(8_000), "z".repeat(2_600));
+    let prompt = format!(
+        "{HEAD}\n{}\n{excerpt}\n{}\n{TAIL}",
+        "a".repeat(8_000),
+        "z".repeat(2_600)
+    );
     let (cwd, config) = trusted_tui_scratch("saved-long-question");
     let id = "e1234567-0000-4000-8000-000000000050";
-    seed_native_session(&config, &cwd, id, "long question", None, 10, 10, serde_json::json!([
-        {"role": "user", "content": prompt},
-        {"role": "assistant", "content": "Saved answer"}
-    ]));
+    seed_native_session(
+        &config,
+        &cwd,
+        id,
+        "long question",
+        None,
+        10,
+        10,
+        serde_json::json!([
+            {"role": "user", "content": prompt},
+            {"role": "assistant", "content": "Saved answer"}
+        ]),
+    );
     let (receipt, path) = terminal_copy_receiver();
     let size = PtySize::new(160, 44).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", "http://127.0.0.1:9"], &[
-        ("CLAUDE_CODE_NO_FLICKER", "1"), ("CLAUDE_CODE_DISABLE_MOUSE", "0"),
-        ("CLAUDE_CODE_DISABLE_MOUSE_CLICKS", "0"), ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
-        ("SSH_CONNECTION", "isolated-copy-fixture"), ("TMUX", "isolated-copy-fixture"),
-        ("PATH", path.to_str().unwrap()), ("CLAUDEX_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--resume", id, "--base-url", "http://127.0.0.1:9"],
+        &[
+            ("CLAUDE_CODE_NO_FLICKER", "1"),
+            ("CLAUDE_CODE_DISABLE_MOUSE", "0"),
+            ("CLAUDE_CODE_DISABLE_MOUSE_CLICKS", "0"),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+            ("SSH_CONNECTION", "isolated-copy-fixture"),
+            ("TMUX", "isolated-copy-fixture"),
+            ("PATH", path.to_str().unwrap()),
+            ("CLAUDEX_TEST_COPY_RECEIPT", receipt.to_str().unwrap()),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "resumed composer", |v| v.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "resumed composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     session.write_input(b"\x0f").unwrap();
-    let compact = |view: &str| {
-        view.contains("to show all") && view.contains(HEAD) && view.contains(TAIL)
-    };
+    let compact =
+        |view: &str| view.contains("to show all") && view.contains(HEAD) && view.contains(TAIL);
     let check_preview = |view: &str| {
         let (_, body) = view.split_once(HEAD).unwrap();
         let (preview, _) = body.split_once(TAIL).unwrap();
-        assert!(preview.contains('…') || preview.contains("hidden"), "missing omission indicator:\n{view}");
-        assert!(!preview.contains(BEGIN) && !preview.contains(END), "middle leaked into compact view:\n{view}");
+        assert!(
+            preview.contains('…') || preview.contains("hidden"),
+            "missing omission indicator:\n{view}"
+        );
+        assert!(
+            !preview.contains(BEGIN) && !preview.contains(END),
+            "middle leaked into compact view:\n{view}"
+        );
     };
     let preview = capture.wait(&mut session, "compact preview with both ends", compact);
     check_preview(&preview);
 
     session.write_input(b"\x05\x1b[1;5F").unwrap(); // Ctrl+E, Ctrl+End
-    let expanded = capture.wait(&mut session, "expanded last page", |v| v.contains("to collapse") && v.contains(TAIL));
+    let expanded = capture.wait(&mut session, "expanded last page", |v| {
+        v.contains("to collapse") && v.contains(TAIL)
+    });
     let cell_of = |needle: &str| {
-        expanded.lines().enumerate().find_map(|(y, row)| {
-            let (prefix, _) = row.split_once(needle)?;
-            Some((1 + prefix.chars().map(char_width).sum::<usize>(), y + 1))
-        }).unwrap_or_else(|| panic!("expanded last page still missing {needle:?}:\n{expanded}"))
+        expanded
+            .lines()
+            .enumerate()
+            .find_map(|(y, row)| {
+                let (prefix, _) = row.split_once(needle)?;
+                Some((1 + prefix.chars().map(char_width).sum::<usize>(), y + 1))
+            })
+            .unwrap_or_else(|| panic!("expanded last page still missing {needle:?}:\n{expanded}"))
     };
     let (x1, y1) = cell_of(BEGIN);
     let (x2, y2) = cell_of(END);
@@ -3956,8 +4284,15 @@ fn saved_long_prompt_expands_and_copies_its_hidden_middle_in_the_reading_view() 
     let x2 = x2 + END.chars().map(char_width).sum::<usize>() - 1;
     let drag = format!("\x1b[<0;{x1};{y1}M\x1b[<32;{x2};{y2}M\x1b[<0;{x2};{y2}m");
     session.write_input(drag.as_bytes()).unwrap();
-    assert!(pump_until(&mut session, &mut capture.bytes, Duration::from_secs(10), |_| receipt.is_file()),
-        "no terminal copy receipt for {drag:?}:\n{expanded}");
+    assert!(
+        pump_until(
+            &mut session,
+            &mut capture.bytes,
+            Duration::from_secs(10),
+            |_| receipt.is_file()
+        ),
+        "no terminal copy receipt for {drag:?}:\n{expanded}"
+    );
     assert_eq!(std::fs::read(receipt).unwrap(), excerpt.as_bytes());
 
     session.write_input(b"\x05").unwrap();
@@ -3965,7 +4300,9 @@ fn saved_long_prompt_expands_and_copies_its_hidden_middle_in_the_reading_view() 
     check_preview(&folded);
     session.write_input(b"\x0f").unwrap();
     session.write_input(b"draft after fold").unwrap();
-    capture.wait(&mut session, "editable composer after fold", |v| composer_row(v, '❯', "draft after fold"));
+    capture.wait(&mut session, "editable composer after fold", |v| {
+        composer_row(v, '❯', "draft after fold")
+    });
     session.write_input(b"\x15").unwrap();
     capture.wait(&mut session, "draft cleared", |v| composer_row(v, '❯', ""));
     let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
@@ -3981,21 +4318,39 @@ fn retention_setting_controls_interactive_command_and_prompt_history() {
         let history = config.join("history.jsonl");
         let old = "{\"project\":\"other\",\"display\":\"prior entry\",\"timestamp\":1}\n";
         std::fs::write(&history, old).unwrap();
-        std::fs::write(config.join("settings.json"), serde_json::json!({"cleanupPeriodDays": days}).to_string()).unwrap();
+        std::fs::write(
+            config.join("settings.json"),
+            serde_json::json!({"cleanupPeriodDays": days}).to_string(),
+        )
+        .unwrap();
         let provider = ScriptedProvider::start(vec![assistant_text(REPLY)]);
         let size = PtySize::new(100, 30).unwrap();
-        let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", &provider.address], &[
-            ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
-            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
-        ], size);
+        let mut session = spawn_tui_at(
+            &cwd,
+            &cwd,
+            &config,
+            &["--base-url", &provider.address],
+            &[
+                ("CLAUDEX_BASE_URL", &provider.address),
+                ("ANTHROPIC_BASE_URL", &provider.address),
+                ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+            ],
+            size,
+        );
         let mut capture = ResizeCapture::new(size);
-        capture.wait(&mut session, "initial composer", |v| v.contains(PROMPT_FOOTER));
-        session.write_input(format!("{PROMPT}\r").as_bytes()).unwrap();
+        capture.wait(&mut session, "initial composer", |v| {
+            v.contains(PROMPT_FOOTER)
+        });
+        session
+            .write_input(format!("{PROMPT}\r").as_bytes())
+            .unwrap();
         let request = provider.next_request(&mut session, &mut capture.bytes, "retention probe");
         assert_wire_user_turns(&request, &[PROMPT]);
         wait_for_multiline_reply(&mut session, &mut capture, REPLY);
         session.write_input(b"/cost\r").unwrap();
-        capture.wait(&mut session, "local cost report", |v| v.contains("Total cost:"));
+        capture.wait(&mut session, "local cost report", |v| {
+            v.contains("Total cost:")
+        });
         let (out, code) = quit_with_exit_command(&mut session, capture.bytes);
         assert_eq!(code, 0, "{}", sample(&out));
         let saved = std::fs::read_to_string(&history).unwrap();
@@ -4005,8 +4360,18 @@ fn retention_setting_controls_interactive_command_and_prompt_history() {
             assert!(!db_path.exists());
         } else {
             assert!(saved.starts_with(old) && saved.contains(PROMPT));
-            let db = rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
-            let count: i64 = db.query_row("SELECT COUNT(*) FROM commands WHERE command='/cost'", [], |row| row.get(0)).unwrap();
+            let db = rusqlite::Connection::open_with_flags(
+                db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .unwrap();
+            let count: i64 = db
+                .query_row(
+                    "SELECT COUNT(*) FROM commands WHERE command='/cost'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
             assert_eq!(count, 1);
         }
         assert_no_prompt_request(&provider, "after the local cost command");
@@ -4025,38 +4390,55 @@ fn history_only_reading_view_expands_only_cached_text_for_the_exact_project() {
     let native_cwd = cwd.canonicalize().unwrap();
     let native_cwd = native_cwd.to_str().unwrap();
     let project = native_cwd.strip_prefix(r"\\?\").unwrap_or(native_cwd);
-    let body = format!("cache-body-start\n    中文缩进  保留\n{}\ncache-body-end", "x".repeat(1024));
+    let body = format!(
+        "cache-body-start\n    中文缩进  保留\n{}\ncache-body-end",
+        "x".repeat(1024)
+    );
     let hash = format!("{:x}", Sha256::digest(body.as_bytes()));
     let cache_dir = config.join("paste-cache");
     std::fs::create_dir(&cache_dir).unwrap();
     let cache_file = cache_dir.join(format!("{}.txt", &hash[..16]));
     std::fs::write(&cache_file, body.as_bytes()).unwrap();
     let display = format!("inspect {TEXT}\nmissing {MISSING}\nimage {IMAGE}");
-    let history = format!("{}\n{}\n",
+    let history = format!(
+        "{}\n{}\n",
         serde_json::json!({"project": project, "timestamp": 1, "display": display, "pastedContents": {
             "1": {"id": 1, "type": "text", "contentHash": &hash[..16]},
             "2": {"id": 2, "type": "text", "contentHash": "cccccccccccccccc"},
             "3": {"id": 3, "type": "image", "content": IMAGE_BODY}
         }}),
-        serde_json::json!({"project": format!("{project}-other"), "timestamp": 2, "display": FOREIGN}));
+        serde_json::json!({"project": format!("{project}-other"), "timestamp": 2, "display": FOREIGN})
+    );
     let history_file = config.join("history.jsonl");
     std::fs::write(&history_file, history.as_bytes()).unwrap();
 
     let size = PtySize::new(110, 32).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", "http://127.0.0.1:9"],
-        &[("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0")], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", "http://127.0.0.1:9"],
+        &[("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0")],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "new, empty composer", |v| v.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "new, empty composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     session.write_input(b"\x0f").unwrap();
     let compact = |v: &str| v.contains("to show all") && v.contains("image [Image #3]");
     let preview = capture.wait(&mut session, "compact history", compact);
     session.write_input(b"\x05").unwrap();
-    let expanded = capture.wait(&mut session, "expanded history", |v| v.contains("to collapse") && v.contains("image [Image #3]"));
+    let expanded = capture.wait(&mut session, "expanded history", |v| {
+        v.contains("to collapse") && v.contains("image [Image #3]")
+    });
     session.write_input(b"\x05").unwrap();
     let folded = capture.wait(&mut session, "compact history again", compact);
     session.write_input(b"\x0f").unwrap();
     session.write_input(b"editable draft").unwrap();
-    capture.wait(&mut session, "editable composer", |v| composer_row(v, '❯', "editable draft"));
+    capture.wait(&mut session, "editable composer", |v| {
+        composer_row(v, '❯', "editable draft")
+    });
     session.write_input(b"\x15").unwrap();
     capture.wait(&mut session, "draft cleared", |v| composer_row(v, '❯', ""));
     let (output, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
@@ -4064,19 +4446,44 @@ fn history_only_reading_view_expands_only_cached_text_for_the_exact_project() {
 
     assert_eq!(std::fs::read(&history_file).unwrap(), history.as_bytes());
     assert_eq!(std::fs::read(&cache_file).unwrap(), body.as_bytes());
-    assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 1, "missing cache entry was created");
+    assert_eq!(
+        std::fs::read_dir(&cache_dir).unwrap().count(),
+        1,
+        "missing cache entry was created"
+    );
     for view in [&preview, &expanded, &folded] {
-        assert!(!view.contains(FOREIGN) && !view.contains(IMAGE_BODY), "{view}");
-        assert!(view.lines().any(|r| r == format!("  missing {MISSING}")), "{view}");
-        assert!(view.lines().any(|r| r == format!("  image {IMAGE}")), "{view}");
+        assert!(
+            !view.contains(FOREIGN) && !view.contains(IMAGE_BODY),
+            "{view}"
+        );
+        assert!(
+            view.lines().any(|r| r == format!("  missing {MISSING}")),
+            "{view}"
+        );
+        assert!(
+            view.lines().any(|r| r == format!("  image {IMAGE}")),
+            "{view}"
+        );
     }
     for view in [&preview, &folded] {
-        assert!(view.lines().any(|r| r == format!("❯ inspect {TEXT}")), "{view}");
-        assert!(!view.contains("cache-body-") && !view.contains("中文缩进"), "{view}");
+        assert!(
+            view.lines().any(|r| r == format!("❯ inspect {TEXT}")),
+            "{view}"
+        );
+        assert!(
+            !view.contains("cache-body-") && !view.contains("中文缩进"),
+            "{view}"
+        );
     }
-    assert!(!expanded.contains(TEXT) && expanded.contains("❯ inspect cache-body-start\n      中文缩进  保留\n"),
-        "expanded history must replace the available chip and retain its line break and indentation:\n{expanded}");
-    assert!(expanded.lines().any(|r| r == "  cache-body-end"), "{expanded}");
+    assert!(
+        !expanded.contains(TEXT)
+            && expanded.contains("❯ inspect cache-body-start\n      中文缩进  保留\n"),
+        "expanded history must replace the available chip and retain its line break and indentation:\n{expanded}"
+    );
+    assert!(
+        expanded.lines().any(|r| r == "  cache-body-end"),
+        "{expanded}"
+    );
 }
 
 #[test]
@@ -4084,79 +4491,155 @@ fn session_find_keeps_offscreen_code_hit_copyable_verbatim_after_resize() {
     const START: &str = "    COPY86";
     const QUERY: &str = "命中86";
     const END: &str = "END86!";
-    let excerpt = format!("{START}  中文  =  {QUERY}  abcdefghijklmnopqrstuvwxyz  \n    终点  {END}");
+    let excerpt =
+        format!("{START}  中文  =  {QUERY}  abcdefghijklmnopqrstuvwxyz  \n    终点  {END}");
     let mut lines: Vec<_> = (0..76).map(|n| format!("code row {n:02}")).collect();
     lines[49] = excerpt.clone();
     let provider = ScriptedProvider::start(vec![]);
     let (cwd, config) = trusted_tui_scratch("find-osc52-copy");
     let id = "e1234567-0000-4000-8000-000000000086";
-    seed_native_session(&config, &cwd, id, "find and copy", None, 10, 10, serde_json::json!([
-        {"role": "user", "content": "saved question"},
-        {"role": "assistant", "content": format!("```text\n{}\n```", lines.join("\n"))},
-    ]));
+    seed_native_session(
+        &config,
+        &cwd,
+        id,
+        "find and copy",
+        None,
+        10,
+        10,
+        serde_json::json!([
+            {"role": "user", "content": "saved question"},
+            {"role": "assistant", "content": format!("```text\n{}\n```", lines.join("\n"))},
+        ]),
+    );
     let size = PtySize::new(80, 22).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", &provider.address], &[
-        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
-        ("CLAUDE_CODE_NO_FLICKER", "1"), ("CLAUDE_CODE_DISABLE_MOUSE", "0"),
-        ("CLAUDE_CODE_DISABLE_MOUSE_CLICKS", "0"), ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
-        ("SSH_CONNECTION", "isolated-osc52-receiver"),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--resume", id, "--base-url", &provider.address],
+        &[
+            ("CLAUDEX_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_NO_FLICKER", "1"),
+            ("CLAUDE_CODE_DISABLE_MOUSE", "0"),
+            ("CLAUDE_CODE_DISABLE_MOUSE_CLICKS", "0"),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+            ("SSH_CONNECTION", "isolated-osc52-receiver"),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "prompt before reading view", |v| v.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "prompt before reading view", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     session.write_input(b"\x0f").unwrap();
-    capture.wait(&mut session, "end of saved code", |v| v.contains("code row 75"));
+    capture.wait(&mut session, "end of saved code", |v| {
+        v.contains("code row 75")
+    });
     session.write_input(b"\x1b[1;5H").unwrap(); // Ctrl+Home
-    let top = capture.wait(&mut session, "first page before search", |v| v.contains("saved question") && v.contains("code row 00"));
-    assert!(!top.contains(START) && !top.contains(QUERY) && !top.contains(END), "{top}");
+    let top = capture.wait(&mut session, "first page before search", |v| {
+        v.contains("saved question") && v.contains("code row 00")
+    });
+    assert!(
+        !top.contains(START) && !top.contains(QUERY) && !top.contains(END),
+        "{top}"
+    );
     let footer = |v: &str, text: &str| v.lines().last().is_some_and(|r| r.contains(text));
     session.write_input(b"/").unwrap();
     capture.wait(&mut session, "find bar before jump", |v| footer(v, "Find:"));
     session.write_input(QUERY.as_bytes()).unwrap();
-    capture.wait(&mut session, "literal Chinese query", |v| footer(v, &format!("Find: {QUERY}")));
-    session.write_input(b"\r").unwrap();
-    capture.wait(&mut session, "offscreen target on one wide code line", |v| {
-        footer(v, "1/1") && v.lines().any(|r| r.contains(START) && r.contains(QUERY) && r.contains("xyz"))
+    capture.wait(&mut session, "literal Chinese query", |v| {
+        footer(v, &format!("Find: {QUERY}"))
     });
+    session.write_input(b"\r").unwrap();
+    capture.wait(
+        &mut session,
+        "offscreen target on one wide code line",
+        |v| {
+            footer(v, "1/1")
+                && v.lines()
+                    .any(|r| r.contains(START) && r.contains(QUERY) && r.contains("xyz"))
+        },
+    );
     capture.resize(&mut session, PtySize::new(32, 22).unwrap());
     let view = capture.wait(&mut session, "same hit after reflow", |v| {
-        footer(v, "1/1") && v.lines().any(|r| r.contains(START) && r.contains(QUERY) && !r.contains("xyz"))
-            && v.lines().any(|r| r.trim_end().ends_with("xyz")) && v.contains(END)
+        footer(v, "1/1")
+            && v.lines()
+                .any(|r| r.contains(START) && r.contains(QUERY) && !r.contains("xyz"))
+            && v.lines().any(|r| r.trim_end().ends_with("xyz"))
+            && v.contains(END)
     });
     let mut body = view.lines();
     body.next_back(); // Never use the find/result footer as a mouse target.
     let rows: Vec<_> = body.collect();
-    let cell_of = |text: &str| rows.iter().enumerate().find_map(|(y, line)| {
-        let (prefix, _) = line.split_once(text)?;
-        Some((1 + prefix.chars().map(char_width).sum::<usize>(), y + 1))
-    }).unwrap_or_else(|| panic!("missing {text:?} in resized code:\n{view}"));
+    let cell_of = |text: &str| {
+        rows.iter()
+            .enumerate()
+            .find_map(|(y, line)| {
+                let (prefix, _) = line.split_once(text)?;
+                Some((1 + prefix.chars().map(char_width).sum::<usize>(), y + 1))
+            })
+            .unwrap_or_else(|| panic!("missing {text:?} in resized code:\n{view}"))
+    };
     let (x1, y1) = cell_of(START);
     let (end_col, y2) = cell_of(END);
-    assert!(y2 >= y1 + 2, "selection must span a soft and a hard line break:\n{view}");
+    assert!(
+        y2 >= y1 + 2,
+        "selection must span a soft and a hard line break:\n{view}"
+    );
     let x2 = end_col + END.len() - 1; // END is ASCII, inclusive SGR mouse column.
     let drag = format!("\x1b[<0;{x1};{y1}M\x1b[<32;{x2};{y2}M\x1b[<0;{x2};{y2}m");
     let start = capture.bytes.len();
     session.write_input(drag.as_bytes()).unwrap();
     const HEADER: &[u8] = b"\x1b]52;c;";
     let mut copy = None;
-    assert!(pump_until(&mut session, &mut capture.bytes, Duration::from_secs(5), |all| {
-        let bytes = &all[start..];
-        let Some(pos) = bytes.windows(HEADER.len()).position(|w| w == HEADER) else { return false; };
-        assert!(!bytes[..pos].ends_with(b"\x1bPtmux;\x1b") && !bytes[..pos].ends_with(b"\x1bP"), "expected a direct OSC 52 frame");
-        let data = &bytes[pos + HEADER.len()..];
-        let Some(end) = data.iter().position(|&c| c == 7 || c == 27) else { return false; };
-        if !data[end..].starts_with(b"\x07") && !data[end..].starts_with(b"\x1b\\") { return false; }
-        use base64::Engine as _;
-        copy = Some(base64::engine::general_purpose::STANDARD.decode(&data[..end]).expect("OSC 52 base64"));
-        true
-    }), "no OSC 52 frame on the ConPTY pipe: {}", escape(&capture.bytes[start..]));
+    assert!(
+        pump_until(
+            &mut session,
+            &mut capture.bytes,
+            Duration::from_secs(5),
+            |all| {
+                let bytes = &all[start..];
+                let Some(pos) = bytes.windows(HEADER.len()).position(|w| w == HEADER) else {
+                    return false;
+                };
+                assert!(
+                    !bytes[..pos].ends_with(b"\x1bPtmux;\x1b") && !bytes[..pos].ends_with(b"\x1bP"),
+                    "expected a direct OSC 52 frame"
+                );
+                let data = &bytes[pos + HEADER.len()..];
+                let Some(end) = data.iter().position(|&c| c == 7 || c == 27) else {
+                    return false;
+                };
+                if !data[end..].starts_with(b"\x07") && !data[end..].starts_with(b"\x1b\\") {
+                    return false;
+                }
+                use base64::Engine as _;
+                copy = Some(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(&data[..end])
+                        .expect("OSC 52 base64"),
+                );
+                true
+            }
+        ),
+        "no OSC 52 frame on the ConPTY pipe: {}",
+        escape(&capture.bytes[start..])
+    );
     assert_eq!(copy.unwrap(), excerpt.as_bytes());
 
     session.write_input(b"/").unwrap();
-    capture.wait(&mut session, "editing find again", |v| v.lines().last().is_some_and(|line| line.trim() == "Find:"));
+    capture.wait(&mut session, "editing find again", |v| {
+        v.lines().last().is_some_and(|line| line.trim() == "Find:")
+    });
     session.write_input(b"\x1b").unwrap();
-    capture.wait(&mut session, "Esc leaves find editing in the reader", |v| !footer(v, "Find:") && v.contains(START));
+    capture.wait(&mut session, "Esc leaves find editing in the reader", |v| {
+        !footer(v, "Find:") && v.contains(START)
+    });
     session.write_input(b"\x0f").unwrap();
-    capture.wait(&mut session, "prompt restored", |v| v.contains(PROMPT_FOOTER) && composer_row(v, '❯', ""));
+    capture.wait(&mut session, "prompt restored", |v| {
+        v.contains(PROMPT_FOOTER) && composer_row(v, '❯', "")
+    });
     let (output, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&output));
     assert_no_prompt_request(&provider, "after finding and copying saved code");
@@ -4178,67 +4661,132 @@ fn session_find_starts_at_viewport_wraps_between_soft_wrapped_hits_and_preserves
     let answer = lines.join("\n");
     let (cwd, config) = trusted_tui_scratch("session-find-wrap");
     let id = "e1234567-0000-4000-8000-000000000085";
-    let record = seed_native_session(&config, &cwd, id, "find fixture", None, 10, 10, serde_json::json!([
-        {"role":"user", "content":PRIOR}, {"role":"assistant", "content":answer}
-    ]));
+    let record = seed_native_session(
+        &config,
+        &cwd,
+        id,
+        "find fixture",
+        None,
+        10,
+        10,
+        serde_json::json!([
+            {"role":"user", "content":PRIOR}, {"role":"assistant", "content":answer}
+        ]),
+    );
     let provider = ScriptedProvider::start(vec![]);
     let size = PtySize::new(80, 18).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", &provider.address], &[
-        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
-        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--resume", id, "--base-url", &provider.address],
+        &[
+            ("CLAUDEX_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "initial composer", |v| v.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "initial composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     session.write_input(DRAFT.as_bytes()).unwrap();
-    capture.wait(&mut session, "draft before reading", |v| composer_row(v, '❯', DRAFT));
+    capture.wait(&mut session, "draft before reading", |v| {
+        composer_row(v, '❯', DRAFT)
+    });
     session.write_input(b"\x0f").unwrap();
-    capture.wait(&mut session, "last page of the session", |v| v.contains("record line 89"));
+    capture.wait(&mut session, "last page of the session", |v| {
+        v.contains("record line 89")
+    });
     capture.resize(&mut session, PtySize::new(28, 18).unwrap());
     session.write_input(b"\x1b[1;5H").unwrap(); // Ctrl+Home
     let wrapped_at = |view: &str, anchor: &str| {
         let mut body = view.lines();
         body.next_back(); // Don't let a query shown in the footer count as a body hit.
         body.collect::<Vec<_>>().windows(2).any(|pair| {
-            pair[0].contains(anchor) && pair[0].trim_end().ends_with("Case") && pair[1].trim() == "qv蓝句"
+            pair[0].contains(anchor)
+                && pair[0].trim_end().ends_with("Case")
+                && pair[1].trim() == "qv蓝句"
         })
     };
-    capture.wait(&mut session, "top of narrow transcript with the phrase visibly wrapped", |v| v.contains(PRIOR) && wrapped_at(v, FIRST));
+    capture.wait(
+        &mut session,
+        "top of narrow transcript with the phrase visibly wrapped",
+        |v| v.contains(PRIOR) && wrapped_at(v, FIRST),
+    );
     session.write_input(b"\x1b[6~\x1b[6~").unwrap(); // PageDown twice
-    capture.wait(&mut session, "begin search between the hits", |v| v.contains(PIVOT) && !v.contains(FIRST) && !v.contains(SECOND));
+    capture.wait(&mut session, "begin search between the hits", |v| {
+        v.contains(PIVOT) && !v.contains(FIRST) && !v.contains(SECOND)
+    });
 
     let footer = |v: &str, s: &str| v.lines().last().is_some_and(|line| line.contains(s));
     session.write_input(b"/").unwrap();
-    capture.wait(&mut session, "find input replaces reader footer", |v| footer(v, "Find:"));
+    capture.wait(&mut session, "find input replaces reader footer", |v| {
+        footer(v, "Find:")
+    });
     session.write_input(QUERY.as_bytes()).unwrap();
-    capture.wait(&mut session, "q/v and Chinese belong to the find input", |v| footer(v, &format!("Find: {QUERY}")));
+    capture.wait(
+        &mut session,
+        "q/v and Chinese belong to the find input",
+        |v| footer(v, &format!("Find: {QUERY}")),
+    );
     session.write_input(b"\r").unwrap();
     let hit = |view: &str, position: &str, anchor: &str, other: &str| {
         footer(view, position) && !view.contains(other) && wrapped_at(view, anchor)
     };
-    capture.wait(&mut session, "first submit finds the later hit from this viewport", |v| hit(v, "2/2", SECOND, FIRST));
-    for (key, index, here, away) in [(b'n', "1/2", FIRST, SECOND), (b'n', "2/2", SECOND, FIRST),
-        (b'N', "1/2", FIRST, SECOND), (b'N', "2/2", SECOND, FIRST)] {
+    capture.wait(
+        &mut session,
+        "first submit finds the later hit from this viewport",
+        |v| hit(v, "2/2", SECOND, FIRST),
+    );
+    for (key, index, here, away) in [
+        (b'n', "1/2", FIRST, SECOND),
+        (b'n', "2/2", SECOND, FIRST),
+        (b'N', "1/2", FIRST, SECOND),
+        (b'N', "2/2", SECOND, FIRST),
+    ] {
         session.write_input(&[key]).unwrap();
-        capture.wait(&mut session, "result counter and wrapped body follow the same hit", |v| hit(v, index, here, away));
+        capture.wait(
+            &mut session,
+            "result counter and wrapped body follow the same hit",
+            |v| hit(v, index, here, away),
+        );
     }
 
     session.write_input(b"/").unwrap();
     capture.wait(&mut session, "reopen find", |v| footer(v, "Find:"));
     session.write_input(b"NoSuchTerm85\r").unwrap();
-    capture.wait(&mut session, "no match in this session", |v| footer(v, "No matches"));
-    session.write_input(b"/").unwrap();
-    capture.wait(&mut session, "start editing another find", |v| footer(v, "Find:"));
-    session.write_input(b"qv85").unwrap();
-    capture.wait(&mut session, "uncommitted find text visible", |v| footer(v, "Find:") && footer(v, "qv85"));
-    session.write_input(b"\x1b").unwrap();
-    capture.wait(&mut session, "Esc cancels editing without leaving transcript", |v| {
-        v.lines().any(|r| r.trim_start().starts_with("rows ") && r.contains(" of ")) && !footer(v, "qv85")
-            && !composer_row(v, '❯', DRAFT)
+    capture.wait(&mut session, "no match in this session", |v| {
+        footer(v, "No matches")
     });
+    session.write_input(b"/").unwrap();
+    capture.wait(&mut session, "start editing another find", |v| {
+        footer(v, "Find:")
+    });
+    session.write_input(b"qv85").unwrap();
+    capture.wait(&mut session, "uncommitted find text visible", |v| {
+        footer(v, "Find:") && footer(v, "qv85")
+    });
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(
+        &mut session,
+        "Esc cancels editing without leaving transcript",
+        |v| {
+            v.lines()
+                .any(|r| r.trim_start().starts_with("rows ") && r.contains(" of "))
+                && !footer(v, "qv85")
+                && !composer_row(v, '❯', DRAFT)
+        },
+    );
     session.write_input(b"\x0f").unwrap();
-    capture.wait(&mut session, "original draft restored", |v| composer_row(v, '❯', DRAFT));
+    capture.wait(&mut session, "original draft restored", |v| {
+        composer_row(v, '❯', DRAFT)
+    });
     session.write_input(b"!").unwrap();
-    capture.wait(&mut session, "draft remains editable", |v| composer_row(v, '❯', "unsent find draft 85!"));
+    capture.wait(&mut session, "draft remains editable", |v| {
+        composer_row(v, '❯', "unsent find draft 85!")
+    });
     session.write_input(b"\x15").unwrap();
     capture.wait(&mut session, "clear draft", |v| composer_row(v, '❯', ""));
     let (output, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
@@ -4256,26 +4804,58 @@ fn reading_view_keys_neither_edit_nor_submit_the_hidden_composer_draft() {
     const REPLY: &str = "local reply 63fa";
     let (cwd, config) = trusted_tui_scratch("reading-view-draft");
     let id = "e1234567-0000-4000-8000-000000000052";
-    let mut answer = (0..32).map(|n| format!("reader line {n:02}\n")).collect::<String>();
+    let mut answer = (0..32)
+        .map(|n| format!("reader line {n:02}\n"))
+        .collect::<String>();
     answer.push_str(ANSWER);
-    let record = seed_native_session(&config, &cwd, id, "read-only transcript", None, 10, 10, serde_json::json!([
-        {"role":"user", "content":PRIOR}, {"role":"assistant", "content":answer}
-    ]));
+    let record = seed_native_session(
+        &config,
+        &cwd,
+        id,
+        "read-only transcript",
+        None,
+        10,
+        10,
+        serde_json::json!([
+            {"role":"user", "content":PRIOR}, {"role":"assistant", "content":answer}
+        ]),
+    );
     let provider = ScriptedProvider::start(vec![assistant_text(REPLY)]);
     let size = PtySize::new(100, 24).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", &provider.address], &[
-        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
-        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--resume", id, "--base-url", &provider.address],
+        &[
+            ("CLAUDEX_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "resumed prompt", |v| v.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "resumed prompt", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     session.write_input(DRAFT.as_bytes()).unwrap();
-    capture.wait(&mut session, "draft visible before opening transcript", |v| composer_row(v, '❯', DRAFT));
+    capture.wait(
+        &mut session,
+        "draft visible before opening transcript",
+        |v| composer_row(v, '❯', DRAFT),
+    );
     session.write_input(b"\x0f").unwrap();
     let compact = |v: &str| v.contains(ANSWER) && v.contains("to show all");
     let bottom = capture.wait(&mut session, "compact transcript", compact);
     let first_row = |view: &str| -> Option<usize> {
-        view.lines().find_map(|row| row.trim_start().strip_prefix("rows ")?.split_once('-')?.0.parse().ok())
+        view.lines().find_map(|row| {
+            row.trim_start()
+                .strip_prefix("rows ")?
+                .split_once('-')?
+                .0
+                .parse()
+                .ok()
+        })
     };
     let last_page = first_row(&bottom).expect("transcript range");
     assert!(last_page > 1, "{bottom}");
@@ -4288,38 +4868,69 @@ fn reading_view_keys_neither_edit_nor_submit_the_hidden_composer_draft() {
         first_row(v) == Some(last_page) && compact(v)
     });
     session.write_input(b"\x05").unwrap();
-    capture.wait(&mut session, "expanded transcript", |v| v.contains(ANSWER) && v.contains("to collapse"));
-    session.write_input(b"\x1b[200~pasted52\x1b[201~xyz\x7f\r\x05").unwrap();
-
-    assert!(pump_until(&mut session, &mut capture.bytes, Duration::from_secs(15), |bytes| {
-        if let Ok(body) = provider.requests.try_recv() {
-            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-            let last = request["messages"].as_array().unwrap().last().unwrap();
-            let content = &last["content"];
-            let prompt = content.as_str().or_else(|| content.as_array()?.iter().find_map(|p| {
-                p["text"].as_str().filter(|s| !s.starts_with("<system-reminder>"))
-            }));
-            panic!("received a provider POST before returning to the composer: {prompt:?}");
-        }
-        compact(&screen_view_at(bytes, size))
-    }), "did not fold back after reader input:\n{}", screen_view_at(&capture.bytes, size));
-    session.write_input(b"\x0f").unwrap();
-    capture.wait(&mut session, "original draft visible after leaving the reader", |v| {
-        !v.contains("to show all") && composer_row(v, '❯', DRAFT)
+    capture.wait(&mut session, "expanded transcript", |v| {
+        v.contains(ANSWER) && v.contains("to collapse")
     });
+    session
+        .write_input(b"\x1b[200~pasted52\x1b[201~xyz\x7f\r\x05")
+        .unwrap();
+
+    assert!(
+        pump_until(
+            &mut session,
+            &mut capture.bytes,
+            Duration::from_secs(15),
+            |bytes| {
+                if let Ok(body) = provider.requests.try_recv() {
+                    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let last = request["messages"].as_array().unwrap().last().unwrap();
+                    let content = &last["content"];
+                    let prompt = content.as_str().or_else(|| {
+                        content.as_array()?.iter().find_map(|p| {
+                            p["text"]
+                                .as_str()
+                                .filter(|s| !s.starts_with("<system-reminder>"))
+                        })
+                    });
+                    panic!("received a provider POST before returning to the composer: {prompt:?}");
+                }
+                compact(&screen_view_at(bytes, size))
+            }
+        ),
+        "did not fold back after reader input:\n{}",
+        screen_view_at(&capture.bytes, size)
+    );
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(
+        &mut session,
+        "original draft visible after leaving the reader",
+        |v| !v.contains("to show all") && composer_row(v, '❯', DRAFT),
+    );
     session.write_input(SUFFIX.as_bytes()).unwrap();
     let explicit = format!("{DRAFT}{SUFFIX}");
-    capture.wait(&mut session, "draft edited after return", |v| composer_row(v, '❯', &explicit));
+    capture.wait(&mut session, "draft edited after return", |v| {
+        composer_row(v, '❯', &explicit)
+    });
     session.write_input(b"\r").unwrap();
-    let first = provider.next_request(&mut session, &mut capture.bytes, "explicit send after reading");
+    let first = provider.next_request(
+        &mut session,
+        &mut capture.bytes,
+        "explicit send after reading",
+    );
     assert_wire_user_turns(&first, &[PRIOR, &explicit]);
     wait_for_multiline_reply(&mut session, &mut capture, REPLY);
     let (output, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&output));
     assert_no_prompt_request(&provider, "after the explicit send and clean exit");
-    assert_saved_turns(&record, &[
-        ("user", PRIOR), ("assistant", &answer), ("user", &explicit), ("assistant", REPLY),
-    ]);
+    assert_saved_turns(
+        &record,
+        &[
+            ("user", PRIOR),
+            ("assistant", &answer),
+            ("user", &explicit),
+            ("assistant", REPLY),
+        ],
+    );
 }
 
 #[test]
@@ -4335,10 +4946,13 @@ fn transcript_mouse_copy_keeps_the_offscreen_anchor_across_pages() {
 
     // Mouse reports use one-based terminal cells, not bytes or frame-relative rows.
     let cell_of = |view: &str, marker: &str| {
-        view.lines().enumerate().find_map(|(y, line)| {
-            let (before, _) = line.split_once(marker)?;
-            Some((1 + before.chars().map(char_width).sum::<usize>(), y + 1))
-        }).unwrap_or_else(|| panic!("missing {marker:?}:\n{view}"))
+        view.lines()
+            .enumerate()
+            .find_map(|(y, line)| {
+                let (before, _) = line.split_once(marker)?;
+                Some((1 + before.chars().map(char_width).sum::<usize>(), y + 1))
+            })
+            .unwrap_or_else(|| panic!("missing {marker:?}:\n{view}"))
     };
     session.write_input(b"\x1b[1;5H").unwrap(); // Ctrl+Home
     let top = capture.wait(&mut session, "first transcript page", |v| {
@@ -4351,20 +4965,35 @@ fn transcript_mouse_copy_keeps_the_offscreen_anchor_across_pages() {
     session.write_input(hold.as_bytes()).unwrap();
 
     // Wait for the last page, so a timer tick cannot move the release target.
-    let bottom = capture.wait(&mut session, "held drag reached last transcript page", |v| {
-        !v.contains(anchor) && v.contains(end) && v.contains("row_39 中文!")
-    });
+    let bottom = capture.wait(
+        &mut session,
+        "held drag reached last transcript page",
+        |v| !v.contains(anchor) && v.contains(end) && v.contains("row_39 中文!"),
+    );
     let (start_x, end_y) = cell_of(&bottom, end);
     let end_x = start_x + end.chars().map(char_width).sum::<usize>() - 1;
     let release = format!("\x1b[<32;{end_x};{end_y}M\x1b[<0;{end_x};{end_y}m");
     session.write_input(release.as_bytes()).unwrap();
-    assert!(pump_until(&mut session, &mut capture.bytes, Duration::from_secs(10), |_| receipt.is_file()),
-        "no receipt; hold={hold:?}, release={release:?}\n{bottom}");
+    assert!(
+        pump_until(
+            &mut session,
+            &mut capture.bytes,
+            Duration::from_secs(10),
+            |_| receipt.is_file()
+        ),
+        "no receipt; hold={hold:?}, release={release:?}\n{bottom}"
+    );
     let actual = std::fs::read(&receipt).unwrap();
-    assert_eq!(actual, expected.as_bytes(), "received {:?}\nfirst page:\n{top}\nlast page:\n{bottom}",
-        String::from_utf8_lossy(&actual));
+    assert_eq!(
+        actual,
+        expected.as_bytes(),
+        "received {:?}\nfirst page:\n{top}\nlast page:\n{bottom}",
+        String::from_utf8_lossy(&actual)
+    );
     session.write_input(b"\x0f").unwrap();
-    capture.wait(&mut session, "back to the prompt", |view| view.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "back to the prompt", |view| {
+        view.contains(PROMPT_FOOTER)
+    });
     let (bytes, code) = quit_with_exit_command(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&bytes));
 }
@@ -4378,34 +5007,58 @@ fn provider_denial_is_readable_and_not_sent_in_the_next_turn() {
     const HINT: &str = "Check the provider credentials and model access";
     let (cwd, config) = trusted_tui_scratch("provider-denial");
     let id = "e1234567-0000-4000-8000-000000000071";
-    seed_native_session(&config, &cwd, id, "denial recovery", None, 10, 10, serde_json::json!([
-        {"role": "user", "content": "previous accepted question"},
-        {"role": "assistant", "content": PRIOR}
-    ]));
-    let provider = ScriptedProvider::with_responses(TcpListener::bind("127.0.0.1:0").unwrap(), vec![
-        ScriptedReply {
-            status: "403 Forbidden",
-            request_id: Some(REQUEST_ID),
-            body: serde_json::json!({"type": "error", "error": {
-                "type": "permission_error", "message": "This model is not enabled for this account"
-            }}),
-        },
-        ScriptedReply::ok(assistant_text("Successful answer after denial")),
-    ]);
+    seed_native_session(
+        &config,
+        &cwd,
+        id,
+        "denial recovery",
+        None,
+        10,
+        10,
+        serde_json::json!([
+            {"role": "user", "content": "previous accepted question"},
+            {"role": "assistant", "content": PRIOR}
+        ]),
+    );
+    let provider = ScriptedProvider::with_responses(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        vec![
+            ScriptedReply {
+                status: "403 Forbidden",
+                request_id: Some(REQUEST_ID),
+                body: serde_json::json!({"type": "error", "error": {
+                    "type": "permission_error", "message": "This model is not enabled for this account"
+                }}),
+            },
+            ScriptedReply::ok(assistant_text("Successful answer after denial")),
+        ],
+    );
     let size = PtySize::default_size();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", &provider.address], &[
-        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--resume", id, "--base-url", &provider.address],
+        &[("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0")],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "ready for rejected turn", |view| view.contains(PROMPT_FOOTER));
-    session.write_input(format!("{DENIED}\r").as_bytes()).unwrap();
+    capture.wait(&mut session, "ready for rejected turn", |view| {
+        view.contains(PROMPT_FOOTER)
+    });
+    session
+        .write_input(format!("{DENIED}\r").as_bytes())
+        .unwrap();
     let diagnosis = |view: &str| {
-        ["Request failed:", HINT, "HTTP 403", REQUEST_ID].iter().all(|part| view.contains(part))
+        ["Request failed:", HINT, "HTTP 403", REQUEST_ID]
+            .iter()
+            .all(|part| view.contains(part))
     };
     capture.wait(&mut session, "actionable denial and live prompt", |view| {
         diagnosis(view) && view.contains(PROMPT_FOOTER)
     });
-    let first: serde_json::Value = serde_json::from_slice(&provider.requests.try_recv().unwrap()).unwrap();
+    let first: serde_json::Value =
+        serde_json::from_slice(&provider.requests.try_recv().unwrap()).unwrap();
     assert!(first["messages"].to_string().contains(DENIED));
 
     session.write_input(b"\x0f").unwrap();
@@ -4416,17 +5069,31 @@ fn provider_denial_is_readable_and_not_sent_in_the_next_turn() {
     capture.wait(&mut session, "returned from the transcript", |view| {
         view.contains(PROMPT_FOOTER) && !view.contains("Showing detailed transcript")
     });
-    session.write_input(format!("{FOLLOW_UP}\r").as_bytes()).unwrap();
-    capture.wait(&mut session, "successful follow-up and live prompt", |view| {
-        view.contains("Successful answer after denial") && view.contains(PROMPT_FOOTER)
-    });
-    let next: serde_json::Value = serde_json::from_slice(&provider.requests.try_recv().unwrap()).unwrap();
+    session
+        .write_input(format!("{FOLLOW_UP}\r").as_bytes())
+        .unwrap();
+    capture.wait(
+        &mut session,
+        "successful follow-up and live prompt",
+        |view| view.contains("Successful answer after denial") && view.contains(PROMPT_FOOTER),
+    );
+    let next: serde_json::Value =
+        serde_json::from_slice(&provider.requests.try_recv().unwrap()).unwrap();
     let sent = next["messages"].to_string();
-    assert!(sent.contains(PRIOR) && sent.contains(FOLLOW_UP), "lost committed history or follow-up");
-    assert!(!sent.contains(DENIED) && !sent.contains(REQUEST_ID), "sent a failed turn or UI diagnostic to the model");
+    assert!(
+        sent.contains(PRIOR) && sent.contains(FOLLOW_UP),
+        "lost committed history or follow-up"
+    );
+    assert!(
+        !sent.contains(DENIED) && !sent.contains(REQUEST_ID),
+        "sent a failed turn or UI diagnostic to the model"
+    );
     let (bytes, code) = quit_with_exit_command(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&bytes));
-    assert!(provider.requests.try_recv().is_err(), "unexpected extra provider request");
+    assert!(
+        provider.requests.try_recv().is_err(),
+        "unexpected extra provider request"
+    );
 }
 
 #[test]
@@ -4434,10 +5101,7 @@ fn responsive_conversation_renders_markdown_and_restores_the_active_history() {
     let (cwd, config) = trusted_tui_scratch("responsive-conversation");
     let original = "e1234567-0000-4000-8000-000000000001";
     let selected = "e1234567-0000-4000-8000-000000000002";
-    for (id, answer) in [
-        (original, "First saved answer"),
-        (selected, "已恢复的回答"),
-    ] {
+    for (id, answer) in [(original, "First saved answer"), (selected, "已恢复的回答")] {
         seed_native_session(
             &config,
             &cwd,
@@ -4486,31 +5150,57 @@ fn responsive_conversation_renders_markdown_and_restores_the_active_history() {
 
     wait_screen(&mut session, &mut relayed, &[PROMPT_FOOTER]);
     session.write_input(b"\x0f").unwrap();
-    wait_screen(&mut session, &mut relayed, &["First saved answer", transcript_footer]);
+    wait_screen(
+        &mut session,
+        &mut relayed,
+        &["First saved answer", transcript_footer],
+    );
     session.write_input(b"\x0f").unwrap();
     wait_screen(&mut session, &mut relayed, &[PROMPT_FOOTER]);
 
-    session.write_input(format!("/resume {selected}\r").as_bytes()).unwrap();
-    wait_screen(&mut session, &mut relayed, &["Resumed session:", PROMPT_FOOTER]);
+    session
+        .write_input(format!("/resume {selected}\r").as_bytes())
+        .unwrap();
+    wait_screen(
+        &mut session,
+        &mut relayed,
+        &["Resumed session:", PROMPT_FOOTER],
+    );
     session.write_input(b"\x0f").unwrap();
-    wait_screen(&mut session, &mut relayed, &["已恢复的回答", transcript_footer]);
+    wait_screen(
+        &mut session,
+        &mut relayed,
+        &["已恢复的回答", transcript_footer],
+    );
     assert!(!screen_view_at(&relayed, size).contains("First saved answer"));
     session.write_input(b"\x0f").unwrap();
     wait_screen(&mut session, &mut relayed, &[PROMPT_FOOTER]);
 
-    session.write_input(b"continue this conversation\r").unwrap();
+    session
+        .write_input(b"continue this conversation\r")
+        .unwrap();
     let request = provider.next_request(&mut session, &mut relayed, "the resumed turn");
     let request = String::from_utf8(request).unwrap();
     assert!(request.contains("已恢复的回答") && !request.contains("First saved answer"));
-    wait_screen(&mut session, &mut relayed, &["对话完整显示。", PROMPT_FOOTER]);
+    wait_screen(
+        &mut session,
+        &mut relayed,
+        &["对话完整显示。", PROMPT_FOOTER],
+    );
     let painted = screen_view_at(&relayed, size);
-    assert!(painted.contains("回答标题") && painted.contains("    保存代码缩进"), "{painted}");
+    assert!(
+        painted.contains("回答标题") && painted.contains("    保存代码缩进"),
+        "{painted}"
+    );
     assert!(!painted.contains("```"), "{painted}");
 
     session.write_input(b"\x0f").unwrap();
     wait_screen(&mut session, &mut relayed, &[transcript_footer]);
     let transcript = screen_view_at(&relayed, size);
-    assert!(transcript.contains("已恢复的回答") && transcript.contains("对话完整显示。"), "{transcript}");
+    assert!(
+        transcript.contains("已恢复的回答") && transcript.contains("对话完整显示。"),
+        "{transcript}"
+    );
     session.write_input(b"\x0f").unwrap();
     wait_screen(&mut session, &mut relayed, &[PROMPT_FOOTER]);
     let (bytes, code) = quit_with_exit_command(&mut session, relayed);
@@ -4525,9 +5215,13 @@ fn live_and_frozen_fenced_code_keep_markdown_context_after_tail_eviction() {
     const CODE: &str = "    print(\"**CODE97**\")";
     const CLOSE: &str = "\n```\n\n**POST97**";
     const FINAL: &str = "\n\nDONE97";
-    let filler = (0..256).map(|i| format!("\n    value_{i:03} = '0123456789abcdefghijklmnopqrstuvwxyz'")).collect::<String>();
+    let filler = (0..256)
+        .map(|i| format!("\n    value_{i:03} = '0123456789abcdefghijklmnopqrstuvwxyz'"))
+        .collect::<String>();
     assert!(filler.len() > 8192);
-    let growth = format!("{filler}\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n{HELD}\n    pass  # tail\n{CODE}");
+    let growth = format!(
+        "{filler}\n    a = 1\n    b = 2\n    c = 3\n    d = 4\n{HELD}\n    pass  # tail\n{CODE}"
+    );
     let expected = format!("{EARLY}{growth}{CLOSE}{FINAL}");
     let (cwd, config) = trusted_tui_scratch("fence-tail-eviction");
     let id = "e1234567-0000-4000-8000-000000000097";
@@ -4535,49 +5229,105 @@ fn live_and_frozen_fenced_code_keep_markdown_context_after_tail_eviction() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let sse = DelayedSseProvider::on_listener(listener.try_clone().unwrap(), EARLY, FINAL);
     let size = PtySize::new(80, 24).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--session-id", id, "--base-url", &sse.address], &[
-        ("CLAUDEX_BASE_URL", &sse.address), ("ANTHROPIC_BASE_URL", &sse.address),
-        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"), ("FORCE_COLOR", "0"),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--session-id", id, "--base-url", &sse.address],
+        &[
+            ("CLAUDEX_BASE_URL", &sse.address),
+            ("ANTHROPIC_BASE_URL", &sse.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+            ("FORCE_COLOR", "0"),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "initial composer", |v| v.contains(PROMPT_FOOTER));
-    session.write_input(format!("{QUESTION}\r").as_bytes()).unwrap();
+    capture.wait(&mut session, "initial composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
+    session
+        .write_input(format!("{QUESTION}\r").as_bytes())
+        .unwrap();
     let early = capture.wait(&mut session, "opened code fence", |v| v.contains("EARLY97"));
-    assert!(early.lines().any(|r| r == "●     print(\"**EARLY97**\")"), "{early}");
-    assert_wire_user_turns(&sse.requests.recv_timeout(Duration::from_secs(2)).unwrap(), &[QUESTION]);
+    assert!(
+        early.lines().any(|r| r == "●     print(\"**EARLY97**\")"),
+        "{early}"
+    );
+    assert_wire_user_turns(
+        &sse.requests.recv_timeout(Duration::from_secs(2)).unwrap(),
+        &[QUESTION],
+    );
     let extra = ScriptedProvider::on_listener(listener, vec![]);
     sse.send_delta(&growth);
-    let live = capture.wait(&mut session, "tail after opening fence evicted", |v| v.contains("CODE97"));
+    let live = capture.wait(&mut session, "tail after opening fence evicted", |v| {
+        v.contains("CODE97")
+    });
     session.write_input(b"\x1b[5~").unwrap();
-    let held = capture.wait(&mut session, "previous code line in frozen review", |v| v.contains("HELD97") && !v.contains("CODE97"));
+    let held = capture.wait(&mut session, "previous code line in frozen review", |v| {
+        v.contains("HELD97") && !v.contains("CODE97")
+    });
     capture.resize(&mut session, PtySize::new(42, 20).unwrap());
     let narrow = capture.wait(&mut session, "frozen marker after real reflow", |v| {
-        v.lines().any(|r| r.contains("HELD97") && !r.contains("xyz")) && !v.contains("CODE97")
+        v.lines()
+            .any(|r| r.contains("HELD97") && !r.contains("xyz"))
+            && !v.contains("CODE97")
     });
     session.write_input(&b"\x1b[6~".repeat(3)).unwrap();
-    let resumed = capture.wait(&mut session, "PgDn back to live code tail", |v| v.contains("CODE97") && !v.contains("HELD97"));
+    let resumed = capture.wait(&mut session, "PgDn back to live code tail", |v| {
+        v.contains("CODE97") && !v.contains("HELD97")
+    });
     sse.send_delta(CLOSE);
-    let post = capture.wait(&mut session, "normal prose after closing fence", |v| v.contains("POST97"));
+    let post = capture.wait(&mut session, "normal prose after closing fence", |v| {
+        v.contains("POST97")
+    });
 
     let marked = |v: &str, tag: &str| v.lines().find(|r| r.contains(tag)).unwrap().to_owned();
     let code_row = format!("  {CODE}");
-    assert_eq!([marked(&live,"CODE97"), marked(&held,"HELD97"), marked(&resumed,"CODE97"), marked(&post,"POST97")],
-        [code_row.clone(), format!("  {HELD}"), code_row.clone(), "  POST97".into()], "captured before final SSE release");
-    assert!(marked(&narrow,"HELD97").starts_with("      print(\"**HELD97**\")"), "{narrow}");
+    assert_eq!(
+        [
+            marked(&live, "CODE97"),
+            marked(&held, "HELD97"),
+            marked(&resumed, "CODE97"),
+            marked(&post, "POST97")
+        ],
+        [
+            code_row.clone(),
+            format!("  {HELD}"),
+            code_row.clone(),
+            "  POST97".into()
+        ],
+        "captured before final SSE release"
+    );
+    assert!(
+        marked(&narrow, "HELD97").starts_with("      print(\"**HELD97**\")"),
+        "{narrow}"
+    );
     assert_no_prompt_request(&extra, "before final release");
     sse.release_final();
-    capture.wait(&mut session, "finished answer and idle composer", |v| v.contains("DONE97") && v.contains(PROMPT_FOOTER));
-    session.write_input(b"\x0f").unwrap();
-    let transcript = capture.wait(&mut session, "committed transcript tail", |v| v.contains("ctrl+o") && v.contains("DONE97") && v.contains("POST97"));
-    assert_eq!(marked(&transcript,"CODE97"), code_row);
-    assert_eq!(marked(&transcript,"POST97"), "  POST97");
-    assert!(marked(&transcript,"HELD97").starts_with("      print(\"**HELD97**\")"), "{transcript}");
-    session.write_input(b"\x1b[1;5H").unwrap();
-    capture.wait(&mut session, "transcript includes original fence opening", |v| {
-        v.lines().any(|r| r == "●     print(\"**EARLY97**\")") && v.contains("ctrl+o")
+    capture.wait(&mut session, "finished answer and idle composer", |v| {
+        v.contains("DONE97") && v.contains(PROMPT_FOOTER)
     });
     session.write_input(b"\x0f").unwrap();
-    capture.wait(&mut session, "idle after reader", |v| v.contains(PROMPT_FOOTER));
+    let transcript = capture.wait(&mut session, "committed transcript tail", |v| {
+        v.contains("ctrl+o") && v.contains("DONE97") && v.contains("POST97")
+    });
+    assert_eq!(marked(&transcript, "CODE97"), code_row);
+    assert_eq!(marked(&transcript, "POST97"), "  POST97");
+    assert!(
+        marked(&transcript, "HELD97").starts_with("      print(\"**HELD97**\")"),
+        "{transcript}"
+    );
+    session.write_input(b"\x1b[1;5H").unwrap();
+    capture.wait(
+        &mut session,
+        "transcript includes original fence opening",
+        |v| v.lines().any(|r| r == "●     print(\"**EARLY97**\")") && v.contains("ctrl+o"),
+    );
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "idle after reader", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     let (out, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&out));
     sse.assert_server_ok();
@@ -4597,28 +5347,52 @@ fn resized_pinned_live_review_cancels_without_sending_the_busy_draft() {
     let (cwd, config) = trusted_tui_scratch("live-review-resize-cancel");
     let id = "e1234567-0000-4000-8000-000000000092";
     let record = config.join("data/sessions").join(format!("{id}.json"));
-    let lines: Vec<_> = (1..=36).map(|n| format!("frozen-{n:02} amber birch cedar maple willow end-{n:02}")).collect();
+    let lines: Vec<_> = (1..=36)
+        .map(|n| format!("frozen-{n:02} amber birch cedar maple willow end-{n:02}"))
+        .collect();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let stream = DelayedSseProvider::on_listener(listener.try_clone().unwrap(), &lines[0], NEVER);
     let size = PtySize::new(80, 24).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", &stream.address, "--session-id", id], &[
-        ("CLAUDEX_BASE_URL", &stream.address), ("ANTHROPIC_BASE_URL", &stream.address),
-        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", &stream.address, "--session-id", id],
+        &[
+            ("CLAUDEX_BASE_URL", &stream.address),
+            ("ANTHROPIC_BASE_URL", &stream.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "initial composer", |v| v.contains(PROMPT_FOOTER));
-    session.write_input(format!("{FIRST}\r").as_bytes()).unwrap();
-    capture.wait(&mut session, "first partial assistant text", |v| v.contains(&lines[0]));
+    capture.wait(&mut session, "initial composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
+    session
+        .write_input(format!("{FIRST}\r").as_bytes())
+        .unwrap();
+    capture.wait(&mut session, "first partial assistant text", |v| {
+        v.contains(&lines[0])
+    });
     assert_wire_user_turns(&stream.requests.try_recv().unwrap(), &[FIRST]);
     let next = ScriptedProvider::on_listener(listener, vec![assistant_text(REPLY)]);
     stream.send_delta(&format!("\n{}", lines[1..].join("\n")));
     let numbered = |v: &str| -> Vec<usize> {
-        v.lines().filter_map(|row| {
-            let label = row.trim().trim_start_matches("● ").split_whitespace().next()?;
-            label.strip_prefix("frozen-")?.parse().ok()
-        }).collect()
+        v.lines()
+            .filter_map(|row| {
+                let label = row
+                    .trim()
+                    .trim_start_matches("● ")
+                    .split_whitespace()
+                    .next()?;
+                label.strip_prefix("frozen-")?.parse().ok()
+            })
+            .collect()
     };
-    let bottom = capture.wait(&mut session, "partial stream at tail", |v| numbered(v).contains(&36));
+    let bottom = capture.wait(&mut session, "partial stream at tail", |v| {
+        numbered(v).contains(&36)
+    });
     let tail_top = numbered(&bottom)[0];
     session.write_input(b"\x1b[5~").unwrap();
     let page = capture.wait(&mut session, "pinned numbered page before resize", |v| {
@@ -4627,63 +5401,117 @@ fn resized_pinned_live_review_cancels_without_sending_the_busy_draft() {
     let anchor = numbered(&page)[0];
     let pinned = |v: &str| {
         let rows = numbered(v);
-        rows.first() == Some(&anchor) && !rows.contains(&36) && rows.windows(2).all(|w| w[0] + 1 == w[1])
+        rows.first() == Some(&anchor)
+            && !rows.contains(&36)
+            && rows.windows(2).all(|w| w[0] + 1 == w[1])
     };
     capture.resize(&mut session, PtySize::new(42, 18).unwrap());
     session.write_input(DRAFT.as_bytes()).unwrap();
-    let resized = capture.wait(&mut session, "same review anchor and a single busy draft after resize", |v| {
-        pinned(v) && !v.contains(&lines[anchor - 1]) && composer_row(v, '>', DRAFT) && v.matches(DRAFT).count() == 1
-    });
+    let resized = capture.wait(
+        &mut session,
+        "same review anchor and a single busy draft after resize",
+        |v| {
+            pinned(v)
+                && !v.contains(&lines[anchor - 1])
+                && composer_row(v, '❯', DRAFT)
+                && v.matches(DRAFT).count() == 1
+        },
+    );
     for n in numbered(&resized) {
-        assert_eq!(resized.matches(&format!("frozen-{n:02}")).count(), 1, "duplicate anchor after resize:\n{resized}");
+        assert_eq!(
+            resized.matches(&format!("frozen-{n:02}")).count(),
+            1,
+            "duplicate anchor after resize:\n{resized}"
+        );
     }
     assert_no_prompt_request(&next, "while reading and drafting");
     let (observe, socket) = mpsc::channel();
-    stream.release_final.send(SseGate::ObserveSocket(observe)).unwrap();
+    stream
+        .release_final
+        .send(SseGate::ObserveSocket(observe))
+        .unwrap();
     let mut socket = socket.recv_timeout(Duration::from_secs(3)).unwrap();
     session.write_input(b"\x03").unwrap();
-    capture.wait(&mut session, "keyboard cancellation returns exactly the unsent draft", |v| {
-        v.contains("Request cancelled by user") && composer_row(v, '❯', DRAFT) && v.matches(DRAFT).count() == 1
-    });
+    capture.wait(
+        &mut session,
+        "keyboard cancellation returns exactly the unsent draft",
+        |v| {
+            v.contains("Request cancelled by user")
+                && composer_row(v, '❯', DRAFT)
+                && v.matches(DRAFT).count() == 1
+        },
+    );
     // A cancelled blocking reader can still be parked on response.read(). A
     // comment wakes it without completing the response or adding assistant text.
-    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     if let Err(e) = socket.write_all(b": probe after cancel\n\n") {
-        assert!(matches!(e.kind(), ConnectionReset | ConnectionAborted | BrokenPipe), "heartbeat: {e}");
+        assert!(
+            matches!(e.kind(), ConnectionReset | ConnectionAborted | BrokenPipe),
+            "heartbeat: {e}"
+        );
     } else {
         match socket.peek(&mut [0; 1]) {
-            Ok(0) => {},
-            Err(e) if matches!(e.kind(), ConnectionReset | ConnectionAborted) => {},
-            other => panic!("client did not close the uncompleted SSE request after cancelling: {other:?}"),
+            Ok(0) => {}
+            Err(e) if matches!(e.kind(), ConnectionReset | ConnectionAborted) => {}
+            other => panic!(
+                "client did not close the uncompleted SSE request after cancelling: {other:?}"
+            ),
         }
     }
     assert_no_prompt_request(&next, "after cancellation but before explicit send");
     session.write_input(b"!").unwrap();
-    capture.wait(&mut session, "edit the restored draft", |v| composer_row(v, '❯', &format!("{DRAFT}!")));
+    capture.wait(&mut session, "edit the restored draft", |v| {
+        composer_row(v, '❯', &format!("{DRAFT}!"))
+    });
     session.write_input(b"\x15").unwrap();
-    capture.wait(&mut session, "discard edited draft", |v| composer_row(v, '❯', ""));
+    capture.wait(&mut session, "discard edited draft", |v| {
+        composer_row(v, '❯', "")
+    });
     session.write_input(format!("{NEXT}\r").as_bytes()).unwrap();
-    let follow = next.next_request(&mut session, &mut capture.bytes, "explicit request after cancelling pinned review");
+    let follow = next.next_request(
+        &mut session,
+        &mut capture.bytes,
+        "explicit request after cancelling pinned review",
+    );
     let req: serde_json::Value = serde_json::from_slice(&follow).unwrap();
     let messages = req["messages"].as_array().unwrap();
     let last = messages.last().unwrap();
     assert_eq!(last["role"], "user");
     let user_text: Vec<_> = match &last["content"] {
         serde_json::Value::String(text) => vec![text.as_str()],
-        blocks => blocks.as_array().unwrap().iter().filter_map(|p| p["text"].as_str()).filter(|s| !s.starts_with("<system-reminder>")).collect(),
+        blocks => blocks
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["text"].as_str())
+            .filter(|s| !s.starts_with("<system-reminder>"))
+            .collect(),
     };
     // The API can merge the interruption marker and the next prompt into
     // one user message. It must not merge any of the unsubmitted busy draft.
-    assert!(user_text == [NEXT] || user_text == ["[Request interrupted by user]\n", NEXT], "unexpected follow-up text: {user_text:?}");
+    assert!(
+        user_text == [NEXT] || user_text == ["[Request interrupted by user]\n", NEXT],
+        "unexpected follow-up text: {user_text:?}"
+    );
     assert!(!req["messages"].to_string().contains(DRAFT));
-    capture.wait(&mut session, "normal reply and empty idle composer", |v| v.contains(REPLY) && composer_row(v, '❯', ""));
+    capture.wait(&mut session, "normal reply and empty idle composer", |v| {
+        v.contains(REPLY) && composer_row(v, '❯', "")
+    });
     let (out, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&out));
     assert_no_prompt_request(&next, "after successful follow-up and exit");
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
     let turns = saved["messages"].as_array().unwrap();
-    assert!(turns.ends_with(&[serde_json::json!({"role":"user", "content":NEXT}), serde_json::json!({"role":"assistant", "content":REPLY})]));
-    assert!(!saved["messages"].to_string().contains(DRAFT) && !saved["messages"].to_string().contains(NEVER));
+    assert!(turns.ends_with(&[
+        serde_json::json!({"role":"user", "content":NEXT}),
+        serde_json::json!({"role":"assistant", "content":REPLY})
+    ]));
+    assert!(
+        !saved["messages"].to_string().contains(DRAFT)
+            && !saved["messages"].to_string().contains(NEVER)
+    );
 }
 
 #[test]
@@ -4706,80 +5534,144 @@ fn assert_live_review(tag: &str, size: PtySize) {
     let id = "e1234567-0000-4000-8000-000000000091";
     let record = config.join("data/sessions").join(format!("{id}.json"));
     let first = "row-01-live";
-    let opening = (2..=32).map(|i| format!("\nrow-{i:02}-live")).collect::<String>();
+    let opening = (2..=32)
+        .map(|i| format!("\nrow-{i:02}-live"))
+        .collect::<String>();
     let latest = "newest-live-anchor";
-    let growth = format!("{}\n{latest}", (0..180).map(|i| format!("\nextra-{i:03} {}", "新".repeat(14))).collect::<String>());
+    let growth = format!(
+        "{}\n{latest}",
+        (0..180)
+            .map(|i| format!("\nextra-{i:03} {}", "新".repeat(14)))
+            .collect::<String>()
+    );
     assert!(growth.len() > 8192);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let provider = DelayedSseProvider::on_listener(listener.try_clone().unwrap(), first, FINAL);
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", &provider.address, "--session-id", id], &[
-        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
-        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", &provider.address, "--session-id", id],
+        &[
+            ("CLAUDEX_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "initial composer", |v| v.contains(PROMPT_FOOTER));
-    session.write_input(format!("{QUESTION}\r").as_bytes()).unwrap();
+    capture.wait(&mut session, "initial composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
+    session
+        .write_input(format!("{QUESTION}\r").as_bytes())
+        .unwrap();
     let body = |v: &str| -> Vec<usize> {
-        v.lines().filter_map(|row| {
-            let text = row.trim().trim_start_matches("● ");
-            text.strip_prefix("row-")?.strip_suffix("-live")?.parse().ok()
-        }).collect()
+        v.lines()
+            .filter_map(|row| {
+                let text = row.trim().trim_start_matches("● ");
+                text.strip_prefix("row-")?
+                    .strip_suffix("-live")?
+                    .parse()
+                    .ok()
+            })
+            .collect()
     };
     capture.wait(&mut session, "first delta on screen", |v| body(v) == [1]);
-    assert_wire_user_turns(&provider.requests.recv_timeout(Duration::from_secs(2)).unwrap(), &[QUESTION]);
+    assert_wire_user_turns(
+        &provider
+            .requests
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap(),
+        &[QUESTION],
+    );
     let extra = ScriptedProvider::on_listener(listener, vec![]);
     provider.send_delta(&opening);
-    let tail = capture.wait(&mut session, "live tail displaced the opening line", |v| body(v).contains(&32) && !body(v).contains(&1));
+    let tail = capture.wait(&mut session, "live tail displaced the opening line", |v| {
+        body(v).contains(&32) && !body(v).contains(&1)
+    });
     let tail_top = body(&tail)[0];
     session.write_input(UP).unwrap();
-    let moved = capture.wait(&mut session, "PgUp reveals older assistant text while final SSE is held", |v| {
-        body(v).first().is_some_and(|n| *n < tail_top)
-    });
+    let moved = capture.wait(
+        &mut session,
+        "PgUp reveals older assistant text while final SSE is held",
+        |v| body(v).first().is_some_and(|n| *n < tail_top),
+    );
     let mut top = body(&moved)[0];
     while top > 1 {
         session.write_input(UP).unwrap();
-        top = body(&capture.wait(&mut session, "PgUp reaches an earlier numbered row", |v| {
-            body(v).first().is_some_and(|n| *n < top)
-        }))[0];
+        top = body(
+            &capture.wait(&mut session, "PgUp reaches an earlier numbered row", |v| {
+                body(v).first().is_some_and(|n| *n < top)
+            }),
+        )[0];
     }
     session.write_input(DOWN).unwrap();
-    let next_page = capture.wait(&mut session, "measure one page from the top before growth", |v| {
-        body(v).first().is_some_and(|n| (2..32).contains(n))
-    });
+    let next_page = capture.wait(
+        &mut session,
+        "measure one page from the top before growth",
+        |v| body(v).first().is_some_and(|n| (2..32).contains(n)),
+    );
     let next_top = body(&next_page)[0];
     session.write_input(UP).unwrap();
-    capture.wait(&mut session, "pin the opening again", |v| body(v).first() == Some(&1));
+    capture.wait(&mut session, "pin the opening again", |v| {
+        body(v).first() == Some(&1)
+    });
     assert_no_prompt_request(&extra, "while reviewing first line");
     provider.send_delta(&growth);
     // The socket flush is a server fence. The next visible page change is
     // the keyboard fence: the same step must land on the same body row.
     session.write_input(DOWN).unwrap();
-    capture.wait(&mut session, "PgDn from the pinned position after 8 KiB of growth", |v| {
-        body(v).first() == Some(&next_top) && !v.contains(latest)
-    });
+    capture.wait(
+        &mut session,
+        "PgDn from the pinned position after 8 KiB of growth",
+        |v| body(v).first() == Some(&next_top) && !v.contains(latest),
+    );
     session.write_input(UP).unwrap();
-    capture.wait(&mut session, "PgUp restores the same first line after growth", |v| body(v).first() == Some(&1));
+    capture.wait(
+        &mut session,
+        "PgUp restores the same first line after growth",
+        |v| body(v).first() == Some(&1),
+    );
     // All rows fit at either width; even a one-row page reaches the end.
     session.write_input(&DOWN.repeat(32 + 180 + 2)).unwrap();
-    capture.wait(&mut session, "PgDn restores the actual latest body row", |v| {
-        v.lines().any(|r| r.trim() == latest) && !body(v).contains(&1)
-    });
+    capture.wait(
+        &mut session,
+        "PgDn restores the actual latest body row",
+        |v| v.lines().any(|r| r.trim() == latest) && !body(v).contains(&1),
+    );
     session.write_input(DRAFT.as_bytes()).unwrap();
-    capture.wait(&mut session, "only explicitly typed text entered the busy draft", |v| composer_row(v, '>', DRAFT));
+    capture.wait(
+        &mut session,
+        "only explicitly typed text entered the busy draft",
+        |v| composer_row(v, '❯', DRAFT),
+    );
     assert_no_prompt_request(&extra, "before SSE completion");
     provider.release_final();
-    capture.wait(&mut session, "completed reply and original unsent draft", |v| {
-        composer_row(v, '❯', DRAFT) && v.contains(FINAL.trim_start())
-    });
+    capture.wait(
+        &mut session,
+        "completed reply and original unsent draft",
+        |v| composer_row(v, '❯', DRAFT) && v.contains(FINAL.trim_start()),
+    );
     session.write_input(b"!").unwrap();
-    capture.wait(&mut session, "returned draft is editable", |v| composer_row(v, '❯', "unsent review draft!"));
+    capture.wait(&mut session, "returned draft is editable", |v| {
+        composer_row(v, '❯', "unsent review draft!")
+    });
     session.write_input(b"\x15").unwrap();
-    capture.wait(&mut session, "clear without submitting", |v| composer_row(v, '❯', ""));
+    capture.wait(&mut session, "clear without submitting", |v| {
+        composer_row(v, '❯', "")
+    });
     let (out, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&out));
     provider.assert_server_ok();
     assert_no_prompt_request(&extra, "after clean exit");
-    assert_saved_turns(&record, &[("user", QUESTION), ("assistant", &format!("{first}{opening}{growth}{FINAL}"))]);
+    assert_saved_turns(
+        &record,
+        &[
+            ("user", QUESTION),
+            ("assistant", &format!("{first}{opening}{growth}{FINAL}")),
+        ],
+    );
 }
 
 /// Observe the first half of a delayed loopback SSE response in the live
@@ -4798,7 +5690,10 @@ fn delayed_sse_text_is_visible_before_completion_and_saved_once() {
         ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
     ];
     let id = "e1234567-0000-4000-8000-000000000003";
-    let record = config.join("data").join("sessions").join(format!("{id}.json"));
+    let record = config
+        .join("data")
+        .join("sessions")
+        .join(format!("{id}.json"));
     let mut session = spawn_tui(
         &cwd,
         &config,
@@ -4822,20 +5717,16 @@ fn delayed_sse_text_is_visible_before_completion_and_saved_once() {
         .expect("submit the delayed SSE prompt");
     let mut request = None;
     assert!(
-        pump_until(
-            &mut session,
-            &mut relayed,
-            Duration::from_secs(30),
-            |_| {
-                request = provider.requests.try_recv().ok();
-                request.is_some()
-            },
-        ),
+        pump_until(&mut session, &mut relayed, Duration::from_secs(30), |_| {
+            request = provider.requests.try_recv().ok();
+            request.is_some()
+        },),
         "the delayed SSE request never reached the loopback provider; screen:\n{}",
         screen_view(&relayed)
     );
     assert!(
-        String::from_utf8_lossy(request.as_deref().unwrap()).contains("stream the answer in two batches"),
+        String::from_utf8_lossy(request.as_deref().unwrap())
+            .contains("stream the answer in two batches"),
         "the provider received an unexpected prompt"
     );
     provider
@@ -4931,7 +5822,10 @@ fn delayed_sse_text_is_visible_before_completion_and_saved_once() {
         .map(|message| message["content"].as_str().expect("assistant text"))
         .collect();
     assert_eq!(assistants, [final_answer.as_str()]);
-    assert!(messages.contains(FIRST) && messages.contains(LAST), "{transcript}");
+    assert!(
+        messages.contains(FIRST) && messages.contains(LAST),
+        "{transcript}"
+    );
     assert_eq!(
         messages.matches(FIRST).count(),
         1,
@@ -4969,7 +5863,10 @@ fn legacy_resume_preview_preserves_literal_xml_and_only_visible_main_chain_text(
     let (cwd, config) = trusted_tui_scratch("legacy-xml-preview");
     let id = "e1234567-0000-4000-8000-000000000108";
     let source = seed_legacy_transcript(&config, &cwd, id, TITLE, ANSWER);
-    let mut file = std::fs::OpenOptions::new().append(true).open(&source).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&source)
+        .unwrap();
     let mut parent = "pty-legacy-assistant".to_owned();
     for (i, (role, content, meta)) in [
         ("user", json!([{"type":"text","text":"<ide_selection>IDE_SECRET_108"},
@@ -4995,41 +5892,92 @@ fn legacy_resume_preview_preserves_literal_xml_and_only_visible_main_chain_text(
     let original = std::fs::read(&source).unwrap();
     let provider = ScriptedProvider::start(vec![]);
     let size = PtySize::new(110, 30).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", &provider.address], &[
-        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
-        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"), ("FORCE_COLOR", "0"),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", &provider.address],
+        &[
+            ("CLAUDEX_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+            ("FORCE_COLOR", "0"),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
     capture.wait(&mut session, "new composer", |v| v.contains(PROMPT_FOOTER));
     session.write_input(b"/resume\r").unwrap();
-    let selected = |v: &str| v.contains("Ctrl+R to rename") && v.lines().any(|r| r.trim() == format!("❯ {TITLE}"));
+    let selected = |v: &str| {
+        v.contains("Ctrl+R to rename") && v.lines().any(|r| r.trim() == format!("❯ {TITLE}"))
+    };
     capture.wait(&mut session, "selected legacy row", selected);
     let native_dir = config.join("data/sessions");
     let native_files = || -> std::collections::BTreeSet<_> {
-        if !native_dir.exists() { return Default::default(); }
-        std::fs::read_dir(&native_dir).unwrap().map(|e| e.unwrap().file_name()).collect()
+        if !native_dir.exists() {
+            return Default::default();
+        }
+        std::fs::read_dir(&native_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
     };
     let before = native_files();
     session.write_input(b"\x16").unwrap();
-    let preview = capture.wait(&mut session, "legacy Ctrl+V preview", |v| v.contains("Enter to resume"));
+    let preview = capture.wait(&mut session, "legacy Ctrl+V preview", |v| {
+        v.contains("Enter to resume")
+    });
     assert_eq!(std::fs::read(&source).unwrap(), original);
     assert_eq!(native_files(), before, "preview imported a session");
     session.write_input(b"\x1b").unwrap();
     capture.wait(&mut session, "Esc returns to legacy list", selected);
     session.write_input(b"\x1b").unwrap();
-    capture.wait(&mut session, "Esc returns to composer", |v| !v.contains("Ctrl+R to rename") && composer_row(v, '❯', ""));
+    capture.wait(&mut session, "Esc returns to composer", |v| {
+        !v.contains("Ctrl+R to rename") && composer_row(v, '❯', "")
+    });
     let (out, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&out));
     assert_eq!(std::fs::read(source).unwrap(), original);
     assert_eq!(native_files(), before);
-    assert_no_prompt_request(&provider, "after previewing a legacy transcript without resuming");
+    assert_no_prompt_request(
+        &provider,
+        "after previewing a legacy transcript without resuming",
+    );
 
-    let rows: Vec<_> = preview.lines().filter(|&r| r != "❯ /resume" && (r.starts_with("❯ ") || r.starts_with("● ") || r.trim_start().starts_with("⎿ "))).collect();
-    assert_eq!(rows, [format!("❯ {TITLE}"), format!("● {ANSWER}"), format!("❯ {BODY}"),
-        "● Saved answer 108".into(), "❯ /cost".into(), "  ⎿  Saved cost: $0.0108".into()], "{preview}");
-    for hidden in ["IDE_SECRET_108", "across blocks", "</ide_selection>", "META_SECRET_108", "TOOL_SECRET_108",
-        "RESULT_SIBLING_108", "aW1hZ2UxMDg=", "bWVkaWEtMTA4", "COMMAND_CAVEAT_108"] {
-        assert!(!preview.contains(hidden), "legacy preview exposed {hidden}:\n{preview}");
+    let rows: Vec<_> = preview
+        .lines()
+        .filter(|&r| {
+            r != "❯ /resume"
+                && (r.starts_with("❯ ") || r.starts_with("● ") || r.trim_start().starts_with("⎿ "))
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            format!("❯ {TITLE}"),
+            format!("● {ANSWER}"),
+            format!("❯ {BODY}"),
+            "● Saved answer 108".into(),
+            "❯ /cost".into(),
+            "  ⎿  Saved cost: $0.0108".into()
+        ],
+        "{preview}"
+    );
+    for hidden in [
+        "IDE_SECRET_108",
+        "across blocks",
+        "</ide_selection>",
+        "META_SECRET_108",
+        "TOOL_SECRET_108",
+        "RESULT_SIBLING_108",
+        "aW1hZ2UxMDg=",
+        "bWVkaWEtMTA4",
+        "COMMAND_CAVEAT_108",
+    ] {
+        assert!(
+            !preview.contains(hidden),
+            "legacy preview exposed {hidden}:\n{preview}"
+        );
     }
 }
 
@@ -5057,36 +6005,68 @@ fn native_resume_preview_preserves_literal_xml_roles_and_local_command_output() 
         {"role":"assistant", "content":[{"Text":"Next answer 106"}]},
     ]);
     let record = seed_native_session(&config, &cwd, id, TITLE, None, 10, 10, messages.clone());
-    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
     saved["rich_history"] = rich.clone();
     let original = serde_json::to_vec(&saved).unwrap();
     std::fs::write(&record, &original).unwrap();
 
     let provider = ScriptedProvider::start(vec![]);
     let size = PtySize::new(110, 30).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--base-url", &provider.address], &[
-        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
-        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"), ("FORCE_COLOR", "0"),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--base-url", &provider.address],
+        &[
+            ("CLAUDEX_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+            ("FORCE_COLOR", "0"),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
     capture.wait(&mut session, "new composer", |v| v.contains(PROMPT_FOOTER));
     session.write_input(b"/resume\r").unwrap();
-    capture.wait(&mut session, "selected native XML session", |v| v.lines().any(|r| r.trim() == format!("❯ {TITLE}")));
-    let session_files = || std::fs::read_dir(record.parent().unwrap()).unwrap()
-        .map(|entry| entry.unwrap().file_name()).collect::<std::collections::BTreeSet<_>>();
+    capture.wait(&mut session, "selected native XML session", |v| {
+        v.lines().any(|r| r.trim() == format!("❯ {TITLE}"))
+    });
+    let session_files = || {
+        std::fs::read_dir(record.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
     let before = session_files();
     session.write_input(b"\x16").unwrap();
-    let preview = capture.wait(&mut session, "Ctrl+V preview", |v| v.contains("Enter to resume"));
-    assert_eq!(session_files(), before, "preview created or removed a session");
-    assert_eq!(std::fs::read(&record).unwrap(), original, "preview rewrote the source record");
+    let preview = capture.wait(&mut session, "Ctrl+V preview", |v| {
+        v.contains("Enter to resume")
+    });
+    assert_eq!(
+        session_files(),
+        before,
+        "preview created or removed a session"
+    );
+    assert_eq!(
+        std::fs::read(&record).unwrap(),
+        original,
+        "preview rewrote the source record"
+    );
     session.write_input(b"\r").unwrap();
-    capture.wait(&mut session, "resumed the previewed session", |v| v.contains(&format!("Resumed session: {id}")) && composer_row(v, '❯', ""));
+    capture.wait(&mut session, "resumed the previewed session", |v| {
+        v.contains(&format!("Resumed session: {id}")) && composer_row(v, '❯', "")
+    });
     session.write_input(b"\x0f").unwrap();
     capture.wait(&mut session, "reading view", |v| v.contains("to show all"));
     session.write_input(b"\x05").unwrap();
-    let reader = capture.wait(&mut session, "expanded reading view", |v| v.contains("to collapse"));
+    let reader = capture.wait(&mut session, "expanded reading view", |v| {
+        v.contains("to collapse")
+    });
     session.write_input(b"\x0f").unwrap();
-    capture.wait(&mut session, "returned composer", |v| composer_row(v, '❯', "") && !v.contains("to collapse"));
+    capture.wait(&mut session, "returned composer", |v| {
+        composer_row(v, '❯', "") && !v.contains("to collapse")
+    });
     let (out, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&out));
     assert_no_prompt_request(&provider, "after preview, resume and exit");
@@ -5094,13 +6074,33 @@ fn native_resume_preview_preserves_literal_xml_roles_and_local_command_output() 
     assert_eq!(after["messages"], messages);
     assert_eq!(after["rich_history"], rich);
 
-    let expected = [format!("❯ {USER}"), format!("● {ANSWER}"), "❯ /cost".into(), format!("  ⎿  {STDOUT}"),
-        "❯ Next question 106".into(), "● Next answer 106".into()];
+    let expected = [
+        format!("❯ {USER}"),
+        format!("● {ANSWER}"),
+        "❯ /cost".into(),
+        format!("  ⎿  {STDOUT}"),
+        "❯ Next question 106".into(),
+        "● Next answer 106".into(),
+    ];
     for (stage, view) in [("Ctrl+O expanded", &reader), ("Ctrl+V preview", &preview)] {
-        for hidden in ["HIDDEN_CAVEAT_106", "<local-command-caveat>", "<local-command-stdout>", "<command-message>", "<command-args>"] {
+        for hidden in [
+            "HIDDEN_CAVEAT_106",
+            "<local-command-caveat>",
+            "<local-command-stdout>",
+            "<command-message>",
+            "<command-args>",
+        ] {
             assert!(!view.contains(hidden), "{stage} leaked {hidden}:\n{view}");
         }
-        let rows: Vec<_> = view.lines().filter(|&r| r != "❯ /resume" && (r.starts_with("❯ ") || r.starts_with("● ") || r.trim_start().starts_with("⎿ "))).collect();
+        let rows: Vec<_> = view
+            .lines()
+            .filter(|&r| {
+                r != "❯ /resume"
+                    && (r.starts_with("❯ ")
+                        || r.starts_with("● ")
+                        || r.trim_start().starts_with("⎿ "))
+            })
+            .collect();
         assert_eq!(rows, expected, "{stage} body and roles:\n{view}");
     }
 }
@@ -5131,38 +6131,82 @@ fn resumed_user_text_blocks_follow_canonical_turns_without_exposing_attachments(
             {"InstructionAttachment":{"path":"rules98.txt", "content":"INSTRUCTION_ONLY_98"}}]},
         {"role":"assistant", "content":[{"Text":A2}]},
     ]);
-    let record = seed_native_session(&config, &cwd, id, "canonical text blocks", None, 10, 10, messages.clone());
-    let mut source: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let record = seed_native_session(
+        &config,
+        &cwd,
+        id,
+        "canonical text blocks",
+        None,
+        10,
+        10,
+        messages.clone(),
+    );
+    let mut source: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
     source["rich_history"] = rich.clone();
     std::fs::write(&record, serde_json::to_vec(&source).unwrap()).unwrap();
 
     let provider = ScriptedProvider::start(vec![]);
     let size = PtySize::new(100, 24).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", &provider.address], &[
-        ("CLAUDEX_BASE_URL", &provider.address), ("ANTHROPIC_BASE_URL", &provider.address),
-        ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"), ("FORCE_COLOR", "0"),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--resume", id, "--base-url", &provider.address],
+        &[
+            ("CLAUDEX_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+            ("FORCE_COLOR", "0"),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "resumed composer", |v| v.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "resumed composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     session.write_input(DRAFT.as_bytes()).unwrap();
-    capture.wait(&mut session, "draft before opening transcript", |v| composer_row(v, '❯', DRAFT));
+    capture.wait(&mut session, "draft before opening transcript", |v| {
+        composer_row(v, '❯', DRAFT)
+    });
     session.write_input(b"\x0f").unwrap();
-    let compact = capture.wait(&mut session, "both resumed turns", |v| v.contains(A2) && v.contains("to show all"));
+    let compact = capture.wait(&mut session, "both resumed turns", |v| {
+        v.contains(A2) && v.contains("to show all")
+    });
     session.write_input(b"\x05").unwrap();
-    let expanded = capture.wait(&mut session, "expanded rich transcript", |v| v.contains(A2) && v.contains("to collapse"));
-    assert!(expanded.lines().any(|r| r == "Tool: Read(sample98.txt)") && expanded.lines().any(|r| r == "  ⎿  tool proof 98"),
-        "rich track was not restored:\n{expanded}");
+    let expanded = capture.wait(&mut session, "expanded rich transcript", |v| {
+        v.contains(A2) && v.contains("to collapse")
+    });
+    assert!(
+        expanded.lines().any(|r| r == "Tool: Read(sample98.txt)")
+            && expanded.lines().any(|r| r == "  ⎿  tool proof 98"),
+        "rich track was not restored:\n{expanded}"
+    );
 
     session.write_input(b"/").unwrap();
-    capture.wait(&mut session, "current session find", |v| v.lines().last().is_some_and(|r| r.trim() == "Find:"));
+    capture.wait(&mut session, "current session find", |v| {
+        v.lines().last().is_some_and(|r| r.trim() == "Find:")
+    });
     session.write_input(QUERY.as_bytes()).unwrap();
-    capture.wait(&mut session, "query literal", |v| v.lines().last().is_some_and(|r| r.trim() == format!("Find: {QUERY}")));
+    capture.wait(&mut session, "query literal", |v| {
+        v.lines()
+            .last()
+            .is_some_and(|r| r.trim() == format!("Find: {QUERY}"))
+    });
     session.write_input(b"\r").unwrap();
-    let search = capture.wait(&mut session, "search completed", |v| v.lines().last().is_some_and(|r| r.contains("1/1") || r.contains("No matches")));
+    let search = capture.wait(&mut session, "search completed", |v| {
+        v.lines()
+            .last()
+            .is_some_and(|r| r.contains("1/1") || r.contains("No matches"))
+    });
     session.write_input(b"\x0f").unwrap();
-    capture.wait(&mut session, "same unsent draft", |v| composer_row(v, '❯', DRAFT));
+    capture.wait(&mut session, "same unsent draft", |v| {
+        composer_row(v, '❯', DRAFT)
+    });
     session.write_input(b"!").unwrap();
-    capture.wait(&mut session, "draft still editable", |v| composer_row(v, '❯', "unsent resume check 98!"));
+    capture.wait(&mut session, "draft still editable", |v| {
+        composer_row(v, '❯', "unsent resume check 98!")
+    });
     session.write_input(b"\x15").unwrap();
     capture.wait(&mut session, "clear draft", |v| composer_row(v, '❯', ""));
     let (out, code) = quit_with_double_ctrl_c(&mut session, capture.bytes);
@@ -5173,17 +6217,40 @@ fn resumed_user_text_blocks_follow_canonical_turns_without_exposing_attachments(
     assert_eq!(saved["rich_history"], rich);
 
     for (view, show_result) in [(&compact, false), (&expanded, true)] {
-        let mut rows = view.lines().skip_while(|r| !r.trim_start().starts_with("rows 1-"));
+        let mut rows = view
+            .lines()
+            .skip_while(|r| !r.trim_start().starts_with("rows 1-"));
         rows.next().expect("all saved turns fit on one page");
         let mut body: Vec<_> = rows.take_while(|r| !r.contains("ctrl+o")).collect();
-        while body.last() == Some(&"") { body.pop(); }
-        let mut expected = vec!["❯ Shared prompt 98  第一行", "      正文  qv第二段 末尾", "Tool: Read(sample98.txt)"];
-        if show_result { expected.push("  ⎿  tool proof 98"); }
-        expected.extend(["● Saved first answer", "", "❯ Shared prompt 98", "● Saved second answer"]);
-        assert_eq!(body, expected, "reconstructed prompts or role markers differ:\n{view}\nfind footer: {:?}", search.lines().last());
+        while body.last() == Some(&"") {
+            body.pop();
+        }
+        let mut expected = vec![
+            "❯ Shared prompt 98  第一行",
+            "      正文  qv第二段 末尾",
+            "Tool: Read(sample98.txt)",
+        ];
+        if show_result {
+            expected.push("  ⎿  tool proof 98");
+        }
+        expected.extend([
+            "● Saved first answer",
+            "",
+            "❯ Shared prompt 98",
+            "● Saved second answer",
+        ]);
+        assert_eq!(
+            body,
+            expected,
+            "reconstructed prompts or role markers differ:\n{view}\nfind footer: {:?}",
+            search.lines().last()
+        );
     }
-    assert!(search.lines().last().is_some_and(|r| r.contains("1/1")) && search.lines().any(|r| r == "      正文  qv第二段 末尾"),
-        "only the second text block of the first user turn should match:\n{search}");
+    assert!(
+        search.lines().last().is_some_and(|r| r.contains("1/1"))
+            && search.lines().any(|r| r == "      正文  qv第二段 末尾"),
+        "only the second text block of the first user turn should match:\n{search}"
+    );
 }
 
 #[test]
@@ -5193,11 +6260,21 @@ fn monochrome_reading_view_distinguishes_tool_calls_at_the_48_column_boundary() 
     const RESULT: &str = "sample result";
     let (cwd, config) = trusted_tui_scratch("monochrome-conversation-roles");
     let id = "e1234567-0000-4000-8000-000000000048";
-    let record = seed_native_session(&config, &cwd, id, "role markers", None, 10, 10, serde_json::json!([
-        {"role": "user", "content": QUESTION},
-        {"role": "assistant", "content": CALL},
-    ]));
-    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let record = seed_native_session(
+        &config,
+        &cwd,
+        id,
+        "role markers",
+        None,
+        10,
+        10,
+        serde_json::json!([
+            {"role": "user", "content": QUESTION},
+            {"role": "assistant", "content": CALL},
+        ]),
+    );
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
     saved["rich_history"] = serde_json::json!([
         {"role": "user", "content": [{"Text": QUESTION}]},
         {"role": "assistant", "content": [{"ToolUse": {"id": "read-48", "name": "Read", "input": {"file_path": "sample.txt"}}}]},
@@ -5207,13 +6284,25 @@ fn monochrome_reading_view_distinguishes_tool_calls_at_the_48_column_boundary() 
     std::fs::write(record, serde_json::to_vec(&saved).unwrap()).unwrap();
 
     let size = PtySize::new(48, 22).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config, &["--resume", id, "--base-url", "http://127.0.0.1:9"], &[
-        ("FORCE_COLOR", "0"), ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
-    ], size);
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--resume", id, "--base-url", "http://127.0.0.1:9"],
+        &[
+            ("FORCE_COLOR", "0"),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "resumed composer", |v| v.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "resumed composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     session.write_input(b"\x0f").unwrap();
-    capture.wait(&mut session, "48-column reading view", |v| v.contains("ctrl+e show all"));
+    capture.wait(&mut session, "48-column reading view", |v| {
+        v.contains("ctrl+e show all")
+    });
     let expanded = |v: &str| {
         v.contains("ctrl+e collapse") && v.contains(RESULT) && v.matches(CALL).count() >= 2
     };
@@ -5221,14 +6310,18 @@ fn monochrome_reading_view_distinguishes_tool_calls_at_the_48_column_boundary() 
     let wide = capture.wait(&mut session, "48-column expanded reading view", expanded);
     capture.resize(&mut session, PtySize::new(47, 20).unwrap());
     session.write_input(b"\x05").unwrap();
-    capture.wait(&mut session, "collapsed after resize", |v| v.contains("ctrl+e show all") && !v.contains(RESULT));
+    capture.wait(&mut session, "collapsed after resize", |v| {
+        v.contains("ctrl+e show all") && !v.contains(RESULT)
+    });
     session.write_input(b"\x05").unwrap();
     let narrow = capture.wait(&mut session, "47-column expanded reading view", expanded);
     session.write_input(b"\x0f").unwrap();
     session.write_input(b"draft after resize").unwrap();
-    capture.wait(&mut session, "editable composer after closing the reading view", |v| {
-        composer_row(v, '❯', "draft after resize") && !v.contains("ctrl+e collapse")
-    });
+    capture.wait(
+        &mut session,
+        "editable composer after closing the reading view",
+        |v| composer_row(v, '❯', "draft after resize") && !v.contains("ctrl+e collapse"),
+    );
     session.write_input(b"\x15").unwrap();
     capture.wait(&mut session, "draft cleared", |v| composer_row(v, '❯', ""));
     let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
@@ -5238,11 +6331,24 @@ fn monochrome_reading_view_distinguishes_tool_calls_at_the_48_column_boundary() 
         // Ignore retained scrollback above the current transcript header.
         let rows: Vec<_> = view.lines().collect();
         let footer = rows.iter().rposition(|r| r.contains("ctrl+e")).unwrap();
-        let header = rows[..footer].iter().rposition(|r| r.trim_start().starts_with("rows ") && r.contains(" of ")).unwrap();
-        let roles: Vec<_> = rows[header + 1..footer].iter().copied()
-            .filter(|r| r.contains(QUESTION) || r.contains(CALL)).collect();
-        assert_eq!(roles, [format!("❯ {QUESTION}"), format!("{prefix}{CALL}"), format!("● {CALL}")],
-            "monochrome roles at 48 and 47 columns respectively:\n{wide}\n--- resized ---\n{narrow}");
+        let header = rows[..footer]
+            .iter()
+            .rposition(|r| r.trim_start().starts_with("rows ") && r.contains(" of "))
+            .unwrap();
+        let roles: Vec<_> = rows[header + 1..footer]
+            .iter()
+            .copied()
+            .filter(|r| r.contains(QUESTION) || r.contains(CALL))
+            .collect();
+        assert_eq!(
+            roles,
+            [
+                format!("❯ {QUESTION}"),
+                format!("{prefix}{CALL}"),
+                format!("● {CALL}")
+            ],
+            "monochrome roles at 48 and 47 columns respectively:\n{wide}\n--- resized ---\n{narrow}"
+        );
     }
 }
 
@@ -5252,38 +6358,79 @@ fn markdown_table_wraps_joined_emoji_like_equal_width_ascii_after_resize() {
     let id = "e1234567-0000-4000-8000-000000000028";
     // Both cells use 34 columns: 2 + 16 + 2 + 14. At 28 columns the
     // assistant gutter, grid and safety margin leave 18 for the cell.
-    let answer = concat!("| Payload |\n| --- |\n",
+    let answer = concat!(
+        "| Payload |\n| --- |\n",
         "| AB1234567890123456CDabcdefgh_END-A |\n",
-        "| 👩‍💻1234567890123456👩‍💻abcdefgh_END-B |");
-    seed_native_session(&config, &cwd, id, "table wrap", None, 10, 10, serde_json::json!([
-        {"role": "user", "content": "Show the table"},
-        {"role": "assistant", "content": answer},
-    ]));
+        "| 👩‍💻1234567890123456👩‍💻abcdefgh_END-B |"
+    );
+    seed_native_session(
+        &config,
+        &cwd,
+        id,
+        "table wrap",
+        None,
+        10,
+        10,
+        serde_json::json!([
+            {"role": "user", "content": "Show the table"},
+            {"role": "assistant", "content": answer},
+        ]),
+    );
     let size = PtySize::new(80, 22).unwrap();
-    let mut session = spawn_tui_at(&cwd, &cwd, &config,
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
         &["--resume", id, "--base-url", "http://127.0.0.1:9"],
-        &[("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0")], size);
+        &[("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0")],
+        size,
+    );
     let mut capture = ResizeCapture::new(size);
-    capture.wait(&mut session, "resumed composer", |v| v.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "resumed composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     session.write_input(b"\x0f").unwrap();
-    let wide = capture.wait(&mut session, "wide table", |v| v.contains("to show all") && v.contains("END-B"));
+    let wide = capture.wait(&mut session, "wide table", |v| {
+        v.contains("to show all") && v.contains("END-B")
+    });
     capture.resize(&mut session, PtySize::new(28, 22).unwrap());
-    let narrow = capture.wait(&mut session, "narrow table", |v| v.lines().any(|r| r.starts_with("ctrl+o back")) && v.contains("Payload"));
+    let narrow = capture.wait(&mut session, "narrow table", |v| {
+        v.lines().any(|r| r.starts_with("ctrl+o back")) && v.contains("Payload")
+    });
 
     // This ASCII range is the application's own logical row count, not
     // a count of cells or visual wraps in the ConPTY replay of the emoji.
     let total = |view: &str| -> usize {
-        view.lines().find_map(|r| r.trim().strip_prefix("rows 1-")?.split_once(" of ")?.1.parse().ok())
+        view.lines()
+            .find_map(|r| {
+                r.trim()
+                    .strip_prefix("rows 1-")?
+                    .split_once(" of ")?
+                    .1
+                    .parse()
+                    .ok()
+            })
             .unwrap_or_else(|| panic!("no complete transcript range:\n{view}"))
     };
     for view in [&wide, &narrow] {
-        assert!(view.contains("┌") && view.contains("└") && view.contains("END-A"), "{view}");
+        assert!(
+            view.contains("┌") && view.contains("└") && view.contains("END-A"),
+            "{view}"
+        );
     }
-    assert_eq!(total(&narrow), total(&wide) + 2,
-        "each equal-width table cell should gain just one continuation row:\n{wide}\n--- 28 columns ---\n{narrow}");
-    assert!(narrow.contains("abcdefgh_END-B"), "emoji row lost its intact ASCII tail:\n{narrow}");
+    assert_eq!(
+        total(&narrow),
+        total(&wide) + 2,
+        "each equal-width table cell should gain just one continuation row:\n{wide}\n--- 28 columns ---\n{narrow}"
+    );
+    assert!(
+        narrow.contains("abcdefgh_END-B"),
+        "emoji row lost its intact ASCII tail:\n{narrow}"
+    );
     session.write_input(b"\x0f").unwrap();
-    capture.wait(&mut session, "back to prompt", |v| v.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "back to prompt", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     let (output, code) = quit_with_exit_command(&mut session, capture.bytes);
     assert_eq!(code, 0, "{}", sample(&output));
 }
@@ -5299,11 +6446,22 @@ fn assistant_markdown_matches_in_live_output_committed_history_and_ctrl_o() {
         let mut rows = view.lines();
         let title = rows.find(|row| row.contains("TuiBold")).unwrap();
         assert!(
-            title == TITLE || (metadata && title.strip_prefix(TITLE).is_some_and(|s| s.starts_with(' '))),
+            title == TITLE
+                || (metadata
+                    && title
+                        .strip_prefix(TITLE)
+                        .is_some_and(|s| s.starts_with(' '))),
             "{stage} lost the role marker, Markdown rendering, or literal spacing:\n{view}"
         );
-        assert!(!title.contains(['*', '`']) && !view.contains("```"), "{stage}:\n{view}");
-        assert_eq!(view.matches("codepoint").count(), usize::from(code_visible), "{stage}:\n{view}");
+        assert!(
+            !title.contains(['*', '`']) && !view.contains("```"),
+            "{stage}:\n{view}"
+        );
+        assert_eq!(
+            view.matches("codepoint").count(),
+            usize::from(code_visible),
+            "{stage}:\n{view}"
+        );
         if code_visible {
             assert_eq!(
                 rows.find(|row| row.contains("codepoint")),
@@ -5315,7 +6473,10 @@ fn assistant_markdown_matches_in_live_output_committed_history_and_ctrl_o() {
 
     let (cwd, config) = trusted_tui_scratch("assistant-markdown-three-views");
     let id = "e1234567-0000-4000-8000-000000000004";
-    let record = config.join("data").join("sessions").join(format!("{id}.json"));
+    let record = config
+        .join("data")
+        .join("sessions")
+        .join(format!("{id}.json"));
     let provider = DelayedSseProvider::with_chunks(FIRST, LAST);
     let mut session = spawn_tui(
         &cwd,
@@ -5328,15 +6489,18 @@ fn assistant_markdown_matches_in_live_output_committed_history_and_ctrl_o() {
         ],
     );
     let mut capture = ResizeCapture::new(PtySize::default_size());
-    capture.wait(&mut session, "initial composer", |v| v.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "initial composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     session.write_input(b"show the format\r").unwrap();
     let live = capture.wait(&mut session, "first SSE batch before release", |v| {
-        v.lines().any(|row| row.contains("TuiBold") && row.contains("check"))
+        v.lines()
+            .any(|row| row.contains("TuiBold") && row.contains("check"))
     });
     assert_answer(&live, "live band", false, false);
     session.write_input(DRAFT.as_bytes()).unwrap();
     capture.wait(&mut session, "busy editor before final batch", |view| {
-        composer_row(view, '>', DRAFT)
+        composer_row(view, '❯', DRAFT)
     });
 
     provider.release_final();
@@ -5345,9 +6509,11 @@ fn assistant_markdown_matches_in_live_output_committed_history_and_ctrl_o() {
     });
     session.write_input(b"!").unwrap();
     let edited = format!("{DRAFT}!");
-    let committed = capture.wait(&mut session, "edited idle composer after completion", |view| {
-        composer_row(view, '❯', &edited)
-    });
+    let committed = capture.wait(
+        &mut session,
+        "edited idle composer after completion",
+        |view| composer_row(view, '❯', &edited),
+    );
     assert_answer(&committed, "permanent terminal history", true, false);
     session.write_input(b"\x15").unwrap();
     capture.wait(&mut session, "idle editor cleared", |v| {
@@ -5359,8 +6525,13 @@ fn assistant_markdown_matches_in_live_output_committed_history_and_ctrl_o() {
         v.contains("Showing detailed transcript")
     });
     let rows: Vec<_> = detail.lines().collect();
-    let footer = rows.iter().rposition(|r| r.contains("Showing detailed transcript")).unwrap();
-    let header = rows[..footer].iter().rposition(|r| r.trim_start().starts_with("rows ") && r.contains(" of "))
+    let footer = rows
+        .iter()
+        .rposition(|r| r.contains("Showing detailed transcript"))
+        .unwrap();
+    let header = rows[..footer]
+        .iter()
+        .rposition(|r| r.trim_start().starts_with("rows ") && r.contains(" of "))
         .expect("the transcript row range precedes its footer");
     assert_answer(
         &rows[header + 1..footer].join("\n"),
@@ -5377,7 +6548,10 @@ fn assistant_markdown_matches_in_live_output_committed_history_and_ctrl_o() {
     provider.assert_server_ok();
 
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
-    let assistants: Vec<_> = saved["messages"].as_array().unwrap().iter()
+    let assistants: Vec<_> = saved["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
         .filter(|m| m["role"] == "assistant")
         .map(|m| m["content"].as_str().expect("stored assistant text"))
         .collect();
@@ -5395,9 +6569,13 @@ fn status_uses_the_started_model_and_build_version() {
     );
     assert_eq!(code, 0, "{}", sample(&bytes));
     let version_line = screen_view(&bytes);
-    let cli_version = version_line.split_whitespace().next().expect("CLI compatibility version");
+    let cli_version = version_line
+        .split_whitespace()
+        .next()
+        .expect("CLI compatibility version");
     let path = config.join("config.json");
-    let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     settings["current_provider_id"] = "fixture".into();
     settings["customApiKeyStored"] = "rootValueCanary".into();
     settings["providers"] = serde_json::json!([{
@@ -5406,20 +6584,32 @@ fn status_uses_the_started_model_and_build_version() {
         "api_key_env": "CLAUDEX_TEST_CONFIG_REFERENCE"
     }]);
     std::fs::write(path, serde_json::to_vec(&settings).unwrap()).unwrap();
-    let mut session = spawn_tui(&cwd, &config, &["--base-url", "http://127.0.0.1:9"], &[
-        ("CLAUDEX_TEST_CONFIG_REFERENCE", "shortKeyCanary"),
-    ]);
+    let mut session = spawn_tui(
+        &cwd,
+        &config,
+        &["--base-url", "http://127.0.0.1:9"],
+        &[("CLAUDEX_TEST_CONFIG_REFERENCE", "shortKeyCanary")],
+    );
     let mut capture = ResizeCapture::new(PtySize::default_size());
     let welcome = capture.wait(&mut session, "initial composer", |view| {
         view.contains(PROMPT_FOOTER) && view.contains("Claudex v")
     });
-    let build_version = welcome.split_once("Claudex v").unwrap().1
-        .split_whitespace().next().expect("welcome build version");
+    let build_version = welcome
+        .split_once("Claudex v")
+        .unwrap()
+        .1
+        .split_whitespace()
+        .next()
+        .expect("welcome build version");
     assert_eq!(build_version, env!("CARGO_PKG_VERSION"));
     session.write_input(b"/status\r").unwrap();
     let status = capture.wait(&mut session, "Status tab model and version", |view| {
         let mut body = view.lines();
-        if !body.any(|row| ["Status", "Config", "Usage"].iter().all(|t| row.contains(*t))) {
+        if !body.any(|row| {
+            ["Status", "Config", "Usage"]
+                .iter()
+                .all(|t| row.contains(*t))
+        }) {
             return false;
         }
         let field = |label: &str, value: &str| {
@@ -5429,19 +6619,33 @@ fn status_uses_the_started_model_and_build_version() {
                 })
             })
         };
-        field("Model", "claude-opus-5") && field("Rust build", build_version)
+        field("Model", "claude-opus-5")
+            && field("Rust build", build_version)
             && field("CLI compatibility", cli_version)
             && view.contains("Authentication: API key configured")
-            && view.contains("API protocol: anthropic") && view.contains("0 connected")
+            && view.contains("API protocol: anthropic")
+            && view.contains("0 connected")
     });
     assert!(!status.contains("Fixture profile"));
     session.write_input(b"\t").unwrap();
     let config_view = capture.wait(&mut session, "configured credential and endpoint", |view| {
         view.contains("Environment reference configured") && view.contains("http://127.0.0.1:9")
     });
-    for needle in ["shortKeyCanary", "rootValueCanary", "pwdCanary", "pathCanary", "queryCanary"] {
-        assert!(!config_view.contains(needle), "configuration field exposed {needle}");
-        assert!(!String::from_utf8_lossy(&capture.bytes).contains(needle), "terminal stream exposed {needle}");
+    for needle in [
+        "shortKeyCanary",
+        "rootValueCanary",
+        "pwdCanary",
+        "pathCanary",
+        "queryCanary",
+    ] {
+        assert!(
+            !config_view.contains(needle),
+            "configuration field exposed {needle}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&capture.bytes).contains(needle),
+            "terminal stream exposed {needle}"
+        );
     }
     session.write_input(b"\x1b").unwrap();
     capture.wait(&mut session, "close Status tab", |view| {
@@ -5537,7 +6741,7 @@ fn resizing_during_delayed_sse_preserves_the_question_answer_and_editable_draft(
     assert!(request["messages"].to_string().contains(QUESTION));
 
     session.write_input(DRAFT.as_bytes()).unwrap();
-    let before = capture.wait(&mut session, "busy draft", |v| composer_row(v, '>', DRAFT));
+    let before = capture.wait(&mut session, "busy draft", |v| composer_row(v, '❯', DRAFT));
     let visible_once = |v: &str, draft: &str| {
         for text in [QUESTION, FIRST, draft] {
             assert_eq!(v.matches(text).count(), 1, "expected one {text:?}:\n{v}");
@@ -5551,7 +6755,7 @@ fn resizing_during_delayed_sse_preserves_the_question_answer_and_editable_draft(
     session.write_input(PROBE.as_bytes()).unwrap();
     let marked = format!("{DRAFT}{PROBE}");
     let after = capture.wait(&mut session, "busy draft after resize", |v| {
-        composer_row(v, '>', &marked)
+        composer_row(v, '❯', &marked)
     });
     visible_once(&after, &marked);
     assert_eq!(
@@ -5561,7 +6765,7 @@ fn resizing_during_delayed_sse_preserves_the_question_answer_and_editable_draft(
     );
     session.write_input(b"\x7f").unwrap();
     let restored = capture.wait(&mut session, "remove resize probe", |v| {
-        composer_row(v, '>', DRAFT) && !v.contains(PROBE)
+        composer_row(v, '❯', DRAFT) && !v.contains(PROBE)
     });
     visible_once(&restored, DRAFT);
 
@@ -5617,7 +6821,10 @@ fn a_draft_typed_during_streaming_stays_visible_and_returns_to_the_composer() {
     wait(&mut session, &mut bytes, &[QUESTION]);
     session.write_input(b"\r").unwrap();
     wait(&mut session, &mut bytes, &["首批流式正文"]);
-    let request = provider.requests.recv_timeout(Duration::from_secs(1)).unwrap();
+    let request = provider
+        .requests
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
     let request: serde_json::Value = serde_json::from_slice(&request).unwrap();
     assert_eq!(request["model"], "claude-opus-5");
     assert!(request["messages"].to_string().contains(QUESTION));
@@ -5630,7 +6837,9 @@ fn a_draft_typed_during_streaming_stays_visible_and_returns_to_the_composer() {
         pump_until(&mut session, &mut bytes, Duration::from_secs(20), |raw| {
             let screen = screen_view(raw);
             screen.contains("最终补全")
-                && screen.lines().any(|row| row.trim_start().starts_with('❯') && row.contains(DRAFT))
+                && screen
+                    .lines()
+                    .any(|row| row.trim_start().starts_with('❯') && row.contains(DRAFT))
         }),
         "the completed turn must return the draft to the idle composer:\n{}",
         screen_view(&bytes)
@@ -5644,29 +6853,73 @@ fn a_draft_typed_during_streaming_stays_visible_and_returns_to_the_composer() {
 #[test]
 fn reference_windows_chat_shows_the_created_file_preview_and_full_transcript() {
     let (cwd, config) = trusted_tui_scratch("reference-write-preview");
-    let content = (1..=12).map(|i| format!("<div>line-{i:02}</div>\n")).collect::<String>();
-    let provider = ScriptedProvider::start(vec![tool_use("write-ref", "Write", serde_json::json!({"file_path":"preview.html","content":content})), assistant_text("文件已创建。")]);
-    let mut session = spawn_tui(&cwd, &config, &["--base-url", &provider.address, "--allowed-tools", "Write", "--permission-mode", "acceptEdits"], &[("FORCE_COLOR", "3"), ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0")]);
+    let content = (1..=12)
+        .map(|i| format!("<div>line-{i:02}</div>\n"))
+        .collect::<String>();
+    let provider = ScriptedProvider::start(vec![
+        tool_use(
+            "write-ref",
+            "Write",
+            serde_json::json!({"file_path":"preview.html","content":content}),
+        ),
+        assistant_text("文件已创建。"),
+    ]);
+    let mut session = spawn_tui(
+        &cwd,
+        &config,
+        &[
+            "--base-url",
+            &provider.address,
+            "--allowed-tools",
+            "Write",
+            "--permission-mode",
+            "acceptEdits",
+        ],
+        &[
+            ("FORCE_COLOR", "3"),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+        ],
+    );
     let mut cap = ResizeCapture::new(session.size());
-    let idle_composer = |v: &str| composer_row(v, '❯', "") && v.contains("accept edits on") && !v.contains("to interrupt");
+    let idle_composer = |v: &str| {
+        composer_row(v, '❯', "") && v.contains("accept edits on") && !v.contains("to interrupt")
+    };
     cap.wait(&mut session, "ready for file preview", idle_composer);
     session.write_input("生成页面\r".as_bytes()).unwrap();
-    let idle = cap.wait(&mut session, "file result and answer committed", |v| v.contains("文件已创建。") && idle_composer(v));
+    let idle = cap.wait(&mut session, "file result and answer committed", |v| {
+        v.contains("文件已创建。") && idle_composer(v)
+    });
     let rows: Vec<_> = idle.lines().collect();
-    let at = |s: &str| rows.iter().position(|r| r.contains(s)).unwrap_or_else(|| panic!("missing {s}:\n{idle}"));
-    assert_eq!(at("Tool: Write(preview.html)"), at("❯ 生成页面")+2, "{idle}");
-    assert_eq!(at("⎿  Wrote 12 lines to preview.html"), at("Tool: Write(preview.html)")+1);
+    let at = |s: &str| {
+        rows.iter()
+            .position(|r| r.contains(s))
+            .unwrap_or_else(|| panic!("missing {s}:\n{idle}"))
+    };
+    assert_eq!(
+        at("Tool: Write(preview.html)"),
+        at("❯ 生成页面") + 2,
+        "{idle}"
+    );
+    assert_eq!(
+        at("⎿  Wrote 12 lines to preview.html"),
+        at("Tool: Write(preview.html)") + 1
+    );
     assert!(at("10 <div>line-10</div>") < at("… +2 lines (ctrl+o to expand)"));
     assert!(!idle.contains("line-11") && !idle.contains("line-12"));
-    assert!(at("● 文件已创建。") > at("… +2 lines (ctrl+o to expand)")+1);
-    assert_eq!(std::fs::read_to_string(cwd.join("preview.html")).unwrap(), content);
+    assert!(at("● 文件已创建。") > at("… +2 lines (ctrl+o to expand)") + 1);
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("preview.html")).unwrap(),
+        content
+    );
     let _first = provider.next_request(&mut session, &mut cap.bytes, "first tool request");
     let result = provider.next_request(&mut session, &mut cap.bytes, "returning the write receipt");
     let body = String::from_utf8(result).unwrap();
     assert!(body.contains("File created successfully at:"));
     assert!(!body.contains("ctrl+o to expand"));
     session.write_input(b"\x0f").unwrap();
-    cap.wait(&mut session, "expanded file has line twelve", |v| v.contains("12 <div>line-12</div>") && v.contains("Showing detailed transcript"));
+    cap.wait(&mut session, "expanded file has line twelve", |v| {
+        v.contains("12 <div>line-12</div>") && v.contains("Showing detailed transcript")
+    });
     session.write_input(b"\x0f").unwrap();
     cap.wait(&mut session, "back to the composer", idle_composer);
     let (_, code) = quit_with_exit_command(&mut session, cap.bytes);
@@ -5679,28 +6932,47 @@ fn hiding_the_footer_hint_keeps_shortcuts_and_drafts_working_after_restart() {
     let start = || spawn_tui(&cwd, &config, &["--base-url", "http://127.0.0.1:9"], &[]);
     let mut session = start();
     let mut capture = ResizeCapture::new(session.size());
-    capture.wait(&mut session, "hint enabled by default", |v| v.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "hint enabled by default", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     session.write_input(b"/config\r").unwrap();
-    capture.wait(&mut session, "config search box", |v| v.contains("Search settings"));
+    capture.wait(&mut session, "config search box", |v| {
+        v.contains("Search settings")
+    });
     session.write_input(b"show shortcut hint").unwrap();
-    capture.wait(&mut session, "filter to hint setting", |v| v.contains("Show shortcut hint") && !v.contains("Auto-compact"));
+    capture.wait(&mut session, "filter to hint setting", |v| {
+        v.contains("Show shortcut hint") && !v.contains("Auto-compact")
+    });
     session.write_input(b"\r \r").unwrap();
-    capture.wait(&mut session, "config saved", |v| !v.contains("Space to change") && composer_row(v, '❯', ""));
-    let settings: serde_json::Value = serde_json::from_slice(&std::fs::read(config.join("config.json")).unwrap()).unwrap();
+    capture.wait(&mut session, "config saved", |v| {
+        !v.contains("Space to change") && composer_row(v, '❯', "")
+    });
+    let settings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(config.join("config.json")).unwrap()).unwrap();
     assert_eq!(settings["showShortcutHint"], false);
     let (_, code) = quit_with_exit_command(&mut session, capture.bytes);
     assert_eq!(code, 0);
     let mut session = start();
     let mut capture = ResizeCapture::new(session.size());
-    capture.wait(&mut session, "clean footer after restart", |v| composer_row(v, '❯', "") && v.contains("/effort") && !v.contains("for shortcuts"));
+    capture.wait(&mut session, "clean footer after restart", |v| {
+        composer_row(v, '❯', "") && v.contains("/effort") && !v.contains("for shortcuts")
+    });
     session.write_input(b"Hi?").unwrap();
-    capture.wait(&mut session, "literal punctuation", |v| composer_row(v, '❯', "Hi?") && !v.contains("for shortcuts"));
+    capture.wait(&mut session, "literal punctuation", |v| {
+        composer_row(v, '❯', "Hi?") && !v.contains("for shortcuts")
+    });
     session.write_input(b"\x1bOP").unwrap();
-    capture.wait(&mut session, "help still works", |v| v.contains("F1 to close") && composer_row(v, '❯', "Hi?"));
+    capture.wait(&mut session, "help still works", |v| {
+        v.contains("F1 to close") && composer_row(v, '❯', "Hi?")
+    });
     session.write_input(b"\x1b").unwrap();
-    capture.wait(&mut session, "draft restored", |v| composer_row(v, '❯', "Hi?") && !v.contains("F1 to close"));
+    capture.wait(&mut session, "draft restored", |v| {
+        composer_row(v, '❯', "Hi?") && !v.contains("F1 to close")
+    });
     session.write_input(b"\x15").unwrap();
-    capture.wait(&mut session, "editable prompt", |v| composer_row(v, '❯', "") && !v.contains("Hi?"));
+    capture.wait(&mut session, "editable prompt", |v| {
+        composer_row(v, '❯', "") && !v.contains("Hi?")
+    });
     let (_, code) = quit_with_exit_command(&mut session, capture.bytes);
     assert_eq!(code, 0);
 }
@@ -5711,36 +6983,65 @@ fn queued_followup_keeps_the_composer_live_across_both_replies() {
     let first = DelayedSseProvider::on_listener(listener.try_clone().unwrap(), "第一段", "已完成");
     let (mut session, mut capture, _) = multiline_fixture("continuous-composer", &first.address);
     session.write_input(b"?").unwrap();
-    capture.wait(&mut session, "shortcut key opens menu", |v| v.contains("Shortcuts") && v.contains("to close"));
+    capture.wait(&mut session, "shortcut key opens menu", |v| {
+        v.contains("Shortcuts") && v.contains("to close")
+    });
     session.write_input(b"\x1b").unwrap();
-    capture.wait(&mut session, "back to empty composer", |v| v.contains(PROMPT_FOOTER));
+    capture.wait(&mut session, "back to empty composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
     session.write_input("问题一".as_bytes()).unwrap();
-    capture.wait(&mut session, "help stays discoverable while typing", |v| v.contains("F1 for shortcuts"));
+    capture.wait(&mut session, "help stays discoverable while typing", |v| {
+        v.contains("F1 for shortcuts")
+    });
     session.write_input(b"\x1bOP").unwrap();
-    capture.wait(&mut session, "F1 opens help without eating draft", |v| v.contains("Shortcuts") && composer_row(v, '❯', "问题一"));
+    capture.wait(&mut session, "F1 opens help without eating draft", |v| {
+        v.contains("Shortcuts") && composer_row(v, '❯', "问题一")
+    });
     session.write_input(b"\x1b").unwrap();
-    capture.wait(&mut session, "draft editor restored", |v| v.contains("F1 for shortcuts") && composer_row(v, '❯', "问题一"));
+    capture.wait(&mut session, "draft editor restored", |v| {
+        v.contains("F1 for shortcuts") && composer_row(v, '❯', "问题一")
+    });
     session.write_input("\r问题二".as_bytes()).unwrap();
     capture.wait(&mut session, "type immediately after sending", |v| {
-        v.contains("第一段") && composer_row(v, '>', "问题二")
+        v.contains("第一段") && composer_row(v, '❯', "问题二")
     });
     let second = DelayedSseProvider::on_listener(listener, "第二段", "已完成");
     session.write_input(b"\r").unwrap();
-    capture.wait(&mut session, "follow-up queued and editor still visible", |v| {
-        v.contains("queued for next turn") && composer_row(v, '>', "")
-    });
+    capture.wait(
+        &mut session,
+        "follow-up queued and editor still visible",
+        |v| v.contains("queued for next turn") && composer_row(v, '❯', ""),
+    );
     first.release_final();
-    capture.wait(&mut session, "queued provider turn started", |v| v.contains("第二段"));
+    capture.wait(&mut session, "queued provider turn started", |v| {
+        v.contains("第二段")
+    });
     session.write_input("A中C\x1b[DB".as_bytes()).unwrap();
     let live = capture.wait(&mut session, "edit inside a queued turn", |v| {
-        composer_row(v, '>', "A中BC") && v.contains("第二段")
+        composer_row(v, '❯', "A中BC") && v.contains("第二段")
     });
-    assert!(live.contains("第一段已完成") && live.contains("问题二"), "{live}");
+    assert!(
+        live.contains("第一段已完成") && live.contains("问题二"),
+        "{live}"
+    );
     let size = session.size();
-    assert!(pump_until(&mut session, &mut capture.bytes, Duration::from_secs(5), |bytes| {
-        let (screen, (x, y)) = terminal_view::screen_and_cursor_at(bytes, size);
-        x == 6 && screen.lines().nth(y).is_some_and(|line| composer_row(line, '>', "A中BC"))
-    }), "the cursor must stay between B and C on the editable row");
+    assert!(
+        pump_until(
+            &mut session,
+            &mut capture.bytes,
+            Duration::from_secs(5),
+            |bytes| {
+                let (screen, (x, y)) = terminal_view::screen_and_cursor_at(bytes, size);
+                x == 6
+                    && screen
+                        .lines()
+                        .nth(y)
+                        .is_some_and(|line| composer_row(line, '❯', "A中BC"))
+            }
+        ),
+        "the cursor must stay between B and C on the editable row"
+    );
     second.release_final();
     let idle = capture.wait(&mut session, "draft returned without another Enter", |v| {
         v.contains("第二段已完成") && composer_row(v, '❯', "A中BC")
@@ -5750,10 +7051,15 @@ fn queued_followup_keeps_the_composer_live_across_both_replies() {
     assert_eq!(row("问题二"), row("第一段已完成") + 2, "{idle}");
     assert!(rows[row("问题二") - 1].trim().is_empty(), "{idle}");
     assert!(!idle.contains("Run /login"), "{idle}");
-    let body = second.requests.recv_timeout(Duration::from_secs(1)).unwrap();
+    let body = second
+        .requests
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
     assert_wire_user_turns(&body, &["问题一", "问题二"]);
     session.write_input("文".as_bytes()).unwrap();
-    capture.wait(&mut session, "caret preserved into idle", |v| composer_row(v, '❯', "A中B文C"));
+    capture.wait(&mut session, "caret preserved into idle", |v| {
+        composer_row(v, '❯', "A中B文C")
+    });
     session.write_input(b"\x15\x05\x15").unwrap();
     capture.wait(&mut session, "draft cleared", |v| composer_row(v, '❯', ""));
     first.assert_server_ok();
@@ -5785,37 +7091,59 @@ fn multiline_fixture(tag: &str, address: &str) -> (PtySession, ResizeCapture, Pa
     capture.wait(&mut session, "normal prompt before F6", |v| {
         v.contains(PROMPT_FOOTER) && composer_row(v, '❯', "") && !v.contains(MULTILINE_HINT)
     });
-    let record = config.join("data").join("sessions").join(format!("{id}.json"));
+    let record = config
+        .join("data")
+        .join("sessions")
+        .join(format!("{id}.json"));
     (session, capture, record)
 }
 
 fn draft_lines(view: &str, marker: char, expected: &[&str]) -> bool {
-    view.lines().collect::<Vec<_>>().windows(expected.len()).any(|rows| {
-        composer_row(rows[0], marker, expected[0])
-            && rows[1..].iter().map(|row| row.trim_start()).eq(expected[1..].iter().copied())
-    })
+    view.lines()
+        .collect::<Vec<_>>()
+        .windows(expected.len())
+        .any(|rows| {
+            composer_row(rows[0], marker, expected[0])
+                && rows[1..]
+                    .iter()
+                    .map(|row| row.trim_start())
+                    .eq(expected[1..].iter().copied())
+        })
 }
 
 fn assert_no_prompt_request(provider: &ScriptedProvider, phase: &str) {
     match provider.requests.try_recv() {
         Err(mpsc::TryRecvError::Empty) => {}
-        Ok(body) => panic!("unexpected POST {phase}: {}", String::from_utf8_lossy(&body)),
+        Ok(body) => panic!(
+            "unexpected POST {phase}: {}",
+            String::from_utf8_lossy(&body)
+        ),
         Err(error) => panic!("provider stopped {phase}: {error}"),
     }
 }
 
 fn assert_wire_user_turns(body: &[u8], expected: &[&str]) {
     let request: serde_json::Value = serde_json::from_slice(body).expect("Messages request JSON");
-    let users: Vec<_> = request["messages"].as_array().unwrap().iter()
+    let users: Vec<_> = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
         .filter(|m| m["role"] == "user")
         .collect();
-    assert_eq!(users.len(), expected.len(), "unexpected user turns: {users:?}");
+    assert_eq!(
+        users.len(),
+        expected.len(),
+        "unexpected user turns: {users:?}"
+    );
     for (user, &prompt) in users.iter().zip(expected) {
         let content = &user["content"];
         if let Some(text) = content.as_str() {
             assert_eq!(text, prompt);
         } else {
-            let parts: Vec<_> = content.as_array().expect("user content blocks").iter()
+            let parts: Vec<_> = content
+                .as_array()
+                .expect("user content blocks")
+                .iter()
                 .map(|part| part["text"].as_str().expect("text-only request"))
                 .filter(|text| !text.starts_with("<system-reminder>"))
                 .collect();
@@ -5827,10 +7155,15 @@ fn assert_wire_user_turns(body: &[u8], expected: &[&str]) {
 fn wait_for_multiline_reply(session: &mut PtySession, capture: &mut ResizeCapture, reply: &str) {
     let size = session.size();
     assert!(
-        pump_until(session, &mut capture.bytes, Duration::from_secs(20), |bytes| {
-            let view = screen_view_at(bytes, size);
-            view.contains(reply) && view.contains(PROMPT_FOOTER) && composer_row(&view, '❯', "")
-        }),
+        pump_until(
+            session,
+            &mut capture.bytes,
+            Duration::from_secs(20),
+            |bytes| {
+                let view = screen_view_at(bytes, size);
+                view.contains(reply) && view.contains(PROMPT_FOOTER) && composer_row(&view, '❯', "")
+            }
+        ),
         "missing reply or idle composer:\n{}",
         screen_view_at(&capture.bytes, size)
     );
@@ -5838,7 +7171,10 @@ fn wait_for_multiline_reply(session: &mut PtySession, capture: &mut ResizeCaptur
 
 fn assert_saved_turns(record: &Path, expected: &[(&str, &str)]) {
     let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(record).unwrap()).unwrap();
-    let turns: Vec<_> = saved["messages"].as_array().unwrap().iter()
+    let turns: Vec<_> = saved["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
         .map(|m| (m["role"].as_str().unwrap(), m["content"].as_str().unwrap()))
         .collect();
     assert_eq!(turns.as_slice(), expected, "{}", record.display());
@@ -5852,7 +7188,9 @@ fn idle_f6_multiline_paste_submits_one_exact_turn_only_after_leaving_the_mode() 
     let provider = ScriptedProvider::start(vec![assistant_text(REPLY)]);
     let (mut session, mut capture, record) = multiline_fixture("multiline-idle", &provider.address);
     session.write_input(F6).unwrap();
-    capture.wait(&mut session, "F6 entered multiline", |v| v.contains(MULTILINE_HINT));
+    capture.wait(&mut session, "F6 entered multiline", |v| {
+        v.contains(MULTILINE_HINT)
+    });
     let paste = format!("\x1b[200~{FIRST}\r\n{SECOND}\x1b[201~");
     session.write_input(paste.as_bytes()).unwrap();
     capture.wait(&mut session, "both pasted lines in multiline editor", |v| {
@@ -5894,38 +7232,54 @@ fn busy_f6_multiline_draft_folds_into_the_idle_editor_without_auto_submitting() 
     const SECOND: &str = "beta  乙";
     const NEXT_REPLY: &str = "follow-up multiline accepted";
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let delayed = DelayedSseProvider::on_listener(listener.try_clone().unwrap(), "SSE opening", " complete");
+    let delayed =
+        DelayedSseProvider::on_listener(listener.try_clone().unwrap(), "SSE opening", " complete");
     let (mut session, mut capture, record) = multiline_fixture("multiline-fold", &delayed.address);
-    session.write_input(format!("{QUESTION}\r").as_bytes()).unwrap();
+    session
+        .write_input(format!("{QUESTION}\r").as_bytes())
+        .unwrap();
     capture.wait(&mut session, "in-flight first SSE chunk", |v| {
         v.contains("SSE opening") && !v.contains("SSE opening complete")
     });
-    let opening = delayed.requests.recv_timeout(Duration::from_secs(1)).unwrap();
+    let opening = delayed
+        .requests
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap();
     assert_wire_user_turns(&opening, &[QUESTION]);
     let follow = ScriptedProvider::on_listener(listener, vec![assistant_text(NEXT_REPLY)]);
 
     session.write_input(F6).unwrap();
-    capture.wait(&mut session, "F6 entered busy multiline", |v| v.contains(MULTILINE_HINT));
+    capture.wait(&mut session, "F6 entered busy multiline", |v| {
+        v.contains(MULTILINE_HINT)
+    });
     let paste = format!("\x1b[200~{FIRST}\r\n{SECOND}\x1b[201~");
     session.write_input(paste.as_bytes()).unwrap();
     capture.wait(&mut session, "pasted draft held while streaming", |v| {
-        v.contains(MULTILINE_HINT) && draft_lines(v, '>', &[FIRST, SECOND])
+        v.contains(MULTILINE_HINT) && draft_lines(v, '❯', &[FIRST, SECOND])
     });
     assert_no_prompt_request(&follow, "after paste while SSE was held");
     session.write_input(b"\rbusy-tail").unwrap();
-    capture.wait(&mut session, "busy Enter inserted a line, not a queued prompt", |v| {
-        v.contains(MULTILINE_HINT) && v.lines().any(|row| row.trim_start() == "busy-tail")
-    });
+    capture.wait(
+        &mut session,
+        "busy Enter inserted a line, not a queued prompt",
+        |v| v.contains(MULTILINE_HINT) && v.lines().any(|row| row.trim_start() == "busy-tail"),
+    );
     assert_no_prompt_request(&follow, "after busy Enter");
     delayed.release_final();
-    capture.wait(&mut session, "multiline mode and draft returned to idle", |v| {
-        v.contains("SSE opening complete") && v.contains(MULTILINE_HINT)
-            && draft_lines(v, '❯', &[FIRST, SECOND, "busy-tail"])
-    });
+    capture.wait(
+        &mut session,
+        "multiline mode and draft returned to idle",
+        |v| {
+            v.contains("SSE opening complete")
+                && v.contains(MULTILINE_HINT)
+                && draft_lines(v, '❯', &[FIRST, SECOND, "busy-tail"])
+        },
+    );
     assert_no_prompt_request(&follow, "after the busy-to-idle fold");
     session.write_input(b"\ridle-tail").unwrap();
     capture.wait(&mut session, "Enter still edits the folded draft", |v| {
-        v.contains(MULTILINE_HINT) && draft_lines(v, '❯', &[FIRST, SECOND, "busy-tail", "idle-tail"])
+        v.contains(MULTILINE_HINT)
+            && draft_lines(v, '❯', &[FIRST, SECOND, "busy-tail", "idle-tail"])
     });
     assert_no_prompt_request(&follow, "after editing the folded draft");
     session.write_input(b"\x1b").unwrap();
@@ -5950,10 +7304,15 @@ fn busy_f6_multiline_draft_folds_into_the_idle_editor_without_auto_submitting() 
     assert_eq!(code, 0, "{}", sample(&output));
     delayed.assert_server_ok();
     assert_no_prompt_request(&follow, "after the folded session exited");
-    assert_saved_turns(&record, &[
-        ("user", QUESTION), ("assistant", "SSE opening complete"),
-        ("user", &prompt), ("assistant", NEXT_REPLY),
-    ]);
+    assert_saved_turns(
+        &record,
+        &[
+            ("user", QUESTION),
+            ("assistant", "SSE opening complete"),
+            ("user", &prompt),
+            ("assistant", NEXT_REPLY),
+        ],
+    );
 }
 
 /// Two single-select questions, answered by digits: the first digit advances to

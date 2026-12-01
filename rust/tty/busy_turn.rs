@@ -99,8 +99,8 @@ use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
 use super::{
-    InputEvent, InteractiveState, MultiLineInput, cursor::MeasuredText, keybindings, map_key,
-    live_review::Direction, multiline, prompt_editor,
+    InputEvent, InteractiveState, MultiLineInput, cursor::MeasuredText, keybindings,
+    live_review::Direction, map_key, multiline, prompt_editor,
 };
 use crate::command_queue::TurnQueue;
 
@@ -280,7 +280,13 @@ impl BusyKeyboard {
                     mapped = InputEvent::ToggleMultiline;
                 }
                 keybindings::ResolveResult::Match(_) | keybindings::ResolveResult::Unbound
-                    if page || matches!(mapped, InputEvent::ToggleMultiline | InputEvent::CycleMode | InputEvent::ThinkingToggle) =>
+                    if page
+                        || matches!(
+                            mapped,
+                            InputEvent::ToggleMultiline
+                                | InputEvent::CycleMode
+                                | InputEvent::ThinkingToggle
+                        ) =>
                 {
                     return InputEvent::Unhandled;
                 }
@@ -311,9 +317,15 @@ impl BusyKeyboard {
     /// `useCancelRequest.ts:129-153`: Ctrl+C and ordinary-mode Esc abort a live
     /// task without touching the queue. In multiline mode Esc finishes editing.
     pub fn handle(&mut self, event: InputEvent, task_live: bool) -> BusyKeyAction {
-        if self.input.is_empty() { self.pasted_draft = false; }
-        if matches!(&event, InputEvent::Paste(_)) { self.pasted_draft = true; }
-        let event = if self.multiline.active() && matches!(event, InputEvent::PageUp | InputEvent::PageDown) {
+        if self.input.is_empty() {
+            self.pasted_draft = false;
+        }
+        if matches!(&event, InputEvent::Paste(_)) {
+            self.pasted_draft = true;
+        }
+        let event = if self.multiline.active()
+            && matches!(event, InputEvent::PageUp | InputEvent::PageDown)
+        {
             InputEvent::Unhandled
         } else {
             event
@@ -322,11 +334,16 @@ impl BusyKeyboard {
             if event == InputEvent::Unhandled {
                 return BusyKeyAction::Redraw;
             }
-            self.literal_draft = self.multiline.active() || self.input.row_count() != 1 || !self.input.is_empty();
+            self.literal_draft =
+                self.multiline.active() || self.input.row_count() != 1 || !self.input.is_empty();
             self.status = None;
             return self.bump();
         }
-        if self.literal_draft && !self.multiline.active() && self.input.row_count() == 1 && self.input.is_empty() {
+        if self.literal_draft
+            && !self.multiline.active()
+            && self.input.row_count() == 1
+            && self.input.is_empty()
+        {
             // The old literal was erased. A new ordinary draft can contain a control again.
             self.literal_draft = false;
         }
@@ -334,7 +351,9 @@ impl BusyKeyboard {
             BusyRoute::NonPrompt => BusyKeyAction::Redraw,
             BusyRoute::Prompt(event) => match event {
                 InputEvent::CycleMode => {
-                    let Some(live) = self.live.as_ref() else { return BusyKeyAction::Redraw };
+                    let Some(live) = self.live.as_ref() else {
+                        return BusyKeyAction::Redraw;
+                    };
                     let mode = live.cycle();
                     self.status = None;
                     self.bump();
@@ -389,11 +408,19 @@ impl BusyKeyboard {
                     self.bump()
                 }
                 InputEvent::Up | InputEvent::Down => {
-                    if event == InputEvent::Up { self.input.move_up(); } else { self.input.move_down(); }
+                    if event == InputEvent::Up {
+                        self.input.move_up();
+                    } else {
+                        self.input.move_down();
+                    }
                     self.bump()
                 }
                 InputEvent::WordLeft | InputEvent::WordRight => {
-                    if event == InputEvent::WordLeft { self.input.word_left(); } else { self.input.word_right(); }
+                    if event == InputEvent::WordLeft {
+                        self.input.word_left();
+                    } else {
+                        self.input.word_right();
+                    }
                     self.bump()
                 }
                 InputEvent::KillToStart | InputEvent::KillToEnd | InputEvent::KillWordBefore => {
@@ -409,7 +436,9 @@ impl BusyKeyboard {
                     self.bump()
                 }
                 InputEvent::BackspaceToken => {
-                    if self.input.delete_token_before().is_none() { self.input.backspace(); }
+                    if self.input.delete_token_before().is_none() {
+                        self.input.backspace();
+                    }
                     self.bump()
                 }
                 InputEvent::Resize(width, _) => {
@@ -437,18 +466,28 @@ impl BusyKeyboard {
                     if trimmed.is_empty() || trimmed == "/" {
                         return self.bump();
                     }
-                    if !self.literal_draft && !raw.contains(['\n', '\r'])
+                    if !self.literal_draft
+                        && !raw.contains(['\n', '\r'])
                         && let Some(command) = crate::slash::parse(trimmed)
-                        && command.name == "bypass" && !command.is_mcp
+                        && command.name == "bypass"
+                        && !command.is_mcp
                     {
                         self.input.clear();
                         let Some(live) = &self.live else {
-                            self.status = Some("Bypass requires a local interactive session.".into());
+                            self.status =
+                                Some("Bypass requires a local interactive session.".into());
                             return self.bump();
                         };
-                        let change = match command.arguments.trim() { "on" => Some(true), "off" => Some(false), _ => None };
+                        let change = match command.arguments.trim() {
+                            "on" => Some(true),
+                            "off" => Some(false),
+                            _ => None,
+                        };
                         if !live.slash_enabled || (self.pasted_draft && change == Some(true)) {
-                            self.status = Some("Bypass not changed. Type /bypass on in a local prompt to opt in.".into());
+                            self.status = Some(
+                                "Bypass not changed. Type /bypass on in a local prompt to opt in."
+                                    .into(),
+                            );
                         } else if let Some(on) = change {
                             match live.set_bypass(on) {
                                 Ok(mode) => {
@@ -459,14 +498,19 @@ impl BusyKeyboard {
                                 Err(error) => self.status = Some(error.to_string()),
                             }
                         } else {
-                            self.status = Some(format!("Permission: {}. Usage: /bypass on | /bypass off", live.mode().as_str()));
+                            self.status = Some(format!(
+                                "Permission: {}. Usage: /bypass on | /bypass off",
+                                live.mode().as_str()
+                            ));
                         }
                         return self.bump();
                     }
-                    if !self.literal_draft && !raw.contains(['\n', '\r'])
+                    if !self.literal_draft
+                        && !raw.contains(['\n', '\r'])
                         && self.live.as_ref().is_none_or(|live| live.slash_enabled)
                         && let Some(command) = crate::slash::parse(trimmed)
-                        && command.name == "effort" && !command.is_mcp
+                        && command.name == "effort"
+                        && !command.is_mcp
                     {
                         self.status = Some(self.live.as_ref().map_or_else(
                             || "Busy effort controls unavailable".into(),
@@ -540,7 +584,8 @@ pub(super) fn next_turn_draft(width: u16) -> (Vec<String>, bool, Option<(u16, us
         kb.painted_version = kb.version;
         let (rows, caret) = snapshot.layout(width);
         (rows, snapshot.multiline, caret)
-    }).unwrap_or_default()
+    })
+    .unwrap_or_default()
 }
 
 /// What a finished turn hands back to the main loop.
@@ -919,7 +964,9 @@ fn pump_loop() {
         if let Some(action) = with_keyboard(|kb| kb.pump_event(ev, live)).flatten() {
             match action {
                 BusyKeyAction::ModeChanged(mode) => super::publish_busy_mode(mode),
-                BusyKeyAction::PageStreamPreview(direction) => super::page_stream_preview(direction),
+                BusyKeyAction::PageStreamPreview(direction) => {
+                    super::page_stream_preview(direction)
+                }
                 BusyKeyAction::Interrupt => {
                     cancel_registered_turn();
                 }
@@ -984,10 +1031,15 @@ impl DraftSnapshot {
                 rows.push(status.line_text(index).to_owned());
             }
         }
+        // The busy draft uses the same marker as the idle composer
+        // (`❯` + NBSP), so the input line does not change shape when a turn
+        // starts or ends. `input_prefix` already encodes the narrow-terminal
+        // case (no marker below five columns).
+        let marker = super::input_prefix(width, true);
+        let marker_width = super::band_width(marker);
         if self.text.is_empty() {
-            let prefix = if super::input_prefix(width, true).is_empty() { "" } else { "> " };
-            cursor = Some((prefix.len() as u16, rows.len()));
-            rows.push(prefix.to_owned());
+            cursor = Some((marker_width as u16, rows.len()));
+            rows.push(marker.to_owned());
         } else {
             let caret = self.caret
                 + 3 * self
@@ -1004,16 +1056,21 @@ impl DraftSnapshot {
             // The band can trim this window from the head again on a short screen.
             let (caret_row, caret_col) = measured.position(caret);
             let end = caret_row + 1;
+            let continuation = " ".repeat(marker_width);
             for index in end.saturating_sub(room)..end {
-                let prefix = if super::input_prefix(width, true).is_empty() {
+                let prefix: &str = if marker.is_empty() {
                     ""
                 } else if index == 0 {
-                    "> "
+                    marker
                 } else {
-                    "  "
+                    &continuation
                 };
                 if index == caret_row {
-                    let column = (prefix.len() + caret_col).min(usize::from(width.saturating_sub(1)));
+                    // `caret_col` is a display-cell offset, so the marker must
+                    // be measured in cells too: `❯` + NBSP is two cells but
+                    // five UTF-8 bytes.
+                    let column = (super::band_width(prefix) + caret_col)
+                        .min(usize::from(width.saturating_sub(1)));
                     cursor = Some((column as u16, rows.len()));
                 }
                 rows.push(format!("{prefix}{}", measured.line_text(index)));
@@ -1143,7 +1200,10 @@ mod tests {
         let toggle = KeyCode::F(6);
         let ctrl_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
         drive(&mut kb, vec![press(toggle)], true);
-        assert_eq!(kb.draft_snapshot().rows(80), [multiline::HINT, "> "]);
+        assert_eq!(
+            kb.draft_snapshot().rows(80),
+            [multiline::HINT, "\u{276f}\u{a0}"]
+        );
         assert!(kb.draft_snapshot().rows(12)[0].contains("Esc"));
         let events = vec![
             key_record(toggle, KeyEventKind::Repeat),
@@ -1228,15 +1288,29 @@ mod tests {
         kb.pump_event(press(KeyCode::Left), true);
         kb.status = Some("keep".into());
         let version = kb.version;
-        for (key, direction) in [(KeyCode::PageUp, Direction::Older), (KeyCode::PageDown, Direction::Newer)] {
+        for (key, direction) in [
+            (KeyCode::PageUp, Direction::Older),
+            (KeyCode::PageDown, Direction::Newer),
+        ] {
             for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
-                assert_eq!(kb.pump_event(key_record(key, kind), true), Some(BusyKeyAction::PageStreamPreview(direction)));
-                for mods in [KeyModifiers::SHIFT, KeyModifiers::CONTROL, KeyModifiers::ALT, KeyModifiers::SUPER] {
+                assert_eq!(
+                    kb.pump_event(key_record(key, kind), true),
+                    Some(BusyKeyAction::PageStreamPreview(direction))
+                );
+                for mods in [
+                    KeyModifiers::SHIFT,
+                    KeyModifiers::CONTROL,
+                    KeyModifiers::ALT,
+                    KeyModifiers::SUPER,
+                ] {
                     let ev = Event::Key(KeyEvent::new_with_kind(key, mods, kind));
                     assert_eq!(kb.pump_event(ev, true), Some(BusyKeyAction::Redraw));
                 }
             }
-            assert_eq!(kb.pump_event(key_record(key, KeyEventKind::Release), true), None);
+            assert_eq!(
+                kb.pump_event(key_record(key, KeyEventKind::Release), true),
+                None
+            );
         }
         assert_eq!(kb.version, version);
         assert_eq!(kb.input.offset(), 1);
@@ -1244,9 +1318,15 @@ mod tests {
         assert_eq!(kb.status.as_deref(), Some("keep"));
         assert!(queue.is_empty() && kb.commits.is_empty() && !kb.interrupted());
         kb.pump_event(press(KeyCode::Char('x')), true);
-        assert_eq!(kb.pump_event(press(KeyCode::Enter), true), Some(BusyKeyAction::Queued("axb".into())));
+        assert_eq!(
+            kb.pump_event(press(KeyCode::Enter), true),
+            Some(BusyKeyAction::Queued("axb".into()))
+        );
         let interrupt = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
-        assert_eq!(kb.pump_event(interrupt, true), Some(BusyKeyAction::Interrupt));
+        assert_eq!(
+            kb.pump_event(interrupt, true),
+            Some(BusyKeyAction::Interrupt)
+        );
         assert_eq!(queued_texts(&queue), ["axb"]);
     }
 
@@ -1261,46 +1341,99 @@ mod tests {
         for context in ["Chat", "Global"] {
             for action in [None, Some("chat:stash"), Some("unknown:action")] {
                 kb.user_bindings = vec![binding(context, action)];
-                assert_eq!(kb.pump_event(press(KeyCode::PageUp), true), Some(BusyKeyAction::Redraw));
+                assert_eq!(
+                    kb.pump_event(press(KeyCode::PageUp), true),
+                    Some(BusyKeyAction::Redraw)
+                );
                 assert_eq!(kb.version, 0);
             }
         }
         kb.user_bindings = vec![binding("Transcript", None)];
-        assert_eq!(kb.pump_event(press(KeyCode::PageUp), true), Some(BusyKeyAction::PageStreamPreview(Direction::Older)));
-        kb.user_bindings.push(binding("Chat", Some("chat:toggleMultiline")));
+        assert_eq!(
+            kb.pump_event(press(KeyCode::PageUp), true),
+            Some(BusyKeyAction::PageStreamPreview(Direction::Older))
+        );
+        kb.user_bindings
+            .push(binding("Chat", Some("chat:toggleMultiline")));
         kb.pump_event(press(KeyCode::PageUp), true);
         assert!(kb.multiline.active());
         kb.user_bindings.clear();
-        drive(&mut kb, vec![press(KeyCode::Char('x')), press(KeyCode::Enter)], true);
+        drive(
+            &mut kb,
+            vec![press(KeyCode::Char('x')), press(KeyCode::Enter)],
+            true,
+        );
         let version = kb.version;
         for key in [KeyCode::PageUp, KeyCode::PageDown] {
             assert_eq!(kb.pump_event(press(key), true), Some(BusyKeyAction::Redraw));
         }
         assert_eq!(kb.version, version);
-        kb.pump_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)), true);
+        kb.pump_event(
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            true,
+        );
         assert_eq!(kb.input.text(), "x\n");
         assert!(kb.multiline.active() && queue.is_empty());
-        assert_eq!(kb.pump_event(press(KeyCode::Esc), true), Some(BusyKeyAction::Redraw));
+        assert_eq!(
+            kb.pump_event(press(KeyCode::Esc), true),
+            Some(BusyKeyAction::Redraw)
+        );
         assert!(!kb.multiline.active() && !kb.interrupted());
-        assert_eq!(kb.pump_event(press(KeyCode::PageUp), true), Some(BusyKeyAction::PageStreamPreview(Direction::Older)));
-        assert_eq!(kb.pump_event(press(KeyCode::Esc), true), Some(BusyKeyAction::Interrupt));
+        assert_eq!(
+            kb.pump_event(press(KeyCode::PageUp), true),
+            Some(BusyKeyAction::PageStreamPreview(Direction::Older))
+        );
+        assert_eq!(
+            kb.pump_event(press(KeyCode::Esc), true),
+            Some(BusyKeyAction::Interrupt)
+        );
     }
 
     #[test]
     fn busy_effort_is_a_control_not_a_queued_prompt() {
         let (mut kb, queue) = keyboard();
-        let live = super::super::LiveControls::new(crate::permissions::PermissionMode::Default, false, true);
+        let live = super::super::LiveControls::new(
+            crate::permissions::PermissionMode::Default,
+            false,
+            true,
+        );
         kb.live = Some(live.clone());
-        for arg in ["high", "low", "medium", "max", "none", "auto", "status", "bad argument"] {
+        for arg in [
+            "high",
+            "low",
+            "medium",
+            "max",
+            "none",
+            "auto",
+            "status",
+            "bad argument",
+        ] {
             drive(&mut kb, typed(&format!("/effort {arg}")), true);
-            assert_eq!(kb.pump_event(press(KeyCode::Enter), true), Some(BusyKeyAction::Redraw));
+            assert_eq!(
+                kb.pump_event(press(KeyCode::Enter), true),
+                Some(BusyKeyAction::Redraw)
+            );
             assert!(kb.input().is_empty());
             assert!(kb.status.as_deref().unwrap().contains("next request"));
         }
         let mut saved = Vec::new();
-        live.effort.commit(|level| { saved.push(level.map(str::to_owned)); Ok::<_, ()>(()) }).unwrap();
-        assert_eq!(saved.iter().map(Option::as_deref).collect::<Vec<_>>(),
-            [Some("high"), Some("low"), Some("medium"), Some("max"), Some("none"), None]);
+        live.effort
+            .commit(|level| {
+                saved.push(level.map(str::to_owned));
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert_eq!(
+            saved.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [
+                Some("high"),
+                Some("low"),
+                Some("medium"),
+                Some("max"),
+                Some("none"),
+                None
+            ]
+        );
         assert!(queue.is_empty() && kb.commits().is_empty() && !kb.interrupted());
 
         drive(&mut kb, typed("keep draft"), true);
@@ -1308,7 +1441,12 @@ mod tests {
         let caret = kb.input().offset();
         let alt_t = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT);
         kb.pump_event(Event::Key(alt_t), true);
-        assert!(kb.status.as_deref().unwrap().contains("thinking switch off"));
+        assert!(
+            kb.status
+                .as_deref()
+                .unwrap()
+                .contains("thinking switch off")
+        );
         assert_eq!(kb.input().text(), "keep draft");
         assert_eq!(kb.input().offset(), caret);
         assert!(queue.is_empty() && kb.commits().is_empty() && !kb.interrupted());
@@ -1317,18 +1455,53 @@ mod tests {
     #[test]
     fn busy_effort_preserves_f6_literals_multiline_and_lookalikes() {
         let (mut kb, queue) = keyboard();
-        drive(&mut kb, vec![press(KeyCode::F(6)), Event::Paste("/effort high".into()),
-            press(KeyCode::Esc), press(KeyCode::Enter)], true);
-        for raw in ["/effort high\ncontext", "/effort medium\n", "//effort auto", "/effortful low"] {
-            drive(&mut kb, vec![Event::Paste(raw.into()), press(KeyCode::Enter)], true);
+        drive(
+            &mut kb,
+            vec![
+                press(KeyCode::F(6)),
+                Event::Paste("/effort high".into()),
+                press(KeyCode::Esc),
+                press(KeyCode::Enter),
+            ],
+            true,
+        );
+        for raw in [
+            "/effort high\ncontext",
+            "/effort medium\n",
+            "//effort auto",
+            "/effortful low",
+        ] {
+            drive(
+                &mut kb,
+                vec![Event::Paste(raw.into()), press(KeyCode::Enter)],
+                true,
+            );
         }
-        assert_eq!(queued_texts(&queue), ["/effort high", "/effort high\ncontext", "/effort medium", "//effort auto", "/effortful low"]);
+        assert_eq!(
+            queued_texts(&queue),
+            [
+                "/effort high",
+                "/effort high\ncontext",
+                "/effort medium",
+                "//effort auto",
+                "/effortful low"
+            ]
+        );
         let before = kb.commits().len();
         // Erasing the previous literal starts a new ordinary draft. Even a host
         // without live controls must never submit that control as model input.
-        drive(&mut kb, vec![press(KeyCode::F(6)), press(KeyCode::Char('x')),
-            press(KeyCode::Esc), press(KeyCode::Backspace),
-            Event::Paste("/effort high".into()), press(KeyCode::Enter)], true);
+        drive(
+            &mut kb,
+            vec![
+                press(KeyCode::F(6)),
+                press(KeyCode::Char('x')),
+                press(KeyCode::Esc),
+                press(KeyCode::Backspace),
+                Event::Paste("/effort high".into()),
+                press(KeyCode::Enter),
+            ],
+            true,
+        );
         assert_eq!(kb.commits().len(), before);
         assert!(kb.status.as_deref().unwrap().contains("unavailable"));
     }
@@ -1523,16 +1696,32 @@ mod tests {
         kb.live = Some(live.clone());
         drive(&mut kb, typed("next"), true);
         let mut key = KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT);
-        assert_eq!(kb.pump_event(Event::Key(key), true), Some(BusyKeyAction::ModeChanged(Mode::BypassPermissions)));
+        assert_eq!(
+            kb.pump_event(Event::Key(key), true),
+            Some(BusyKeyAction::ModeChanged(Mode::BypassPermissions))
+        );
         key.kind = KeyEventKind::Repeat;
-        assert_eq!(kb.pump_event(Event::Key(key), true), Some(BusyKeyAction::Redraw));
+        assert_eq!(
+            kb.pump_event(Event::Key(key), true),
+            Some(BusyKeyAction::Redraw)
+        );
         assert_eq!(live.mode(), Mode::BypassPermissions);
         key.kind = KeyEventKind::Release;
         assert_eq!(kb.pump_event(Event::Key(key), true), None);
-        assert_eq!(kb.pump_event(press(KeyCode::BackTab), true), Some(BusyKeyAction::ModeChanged(Mode::Default)));
+        assert_eq!(
+            kb.pump_event(press(KeyCode::BackTab), true),
+            Some(BusyKeyAction::ModeChanged(Mode::Default))
+        );
         assert_eq!(kb.input().text(), "next");
         assert!(queue.is_empty());
-        drive(&mut kb, vec![press(KeyCode::F(6)), Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT))], true);
+        drive(
+            &mut kb,
+            vec![
+                press(KeyCode::F(6)),
+                Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)),
+            ],
+            true,
+        );
         assert_eq!(live.mode(), Mode::Default);
     }
 
@@ -1546,9 +1735,15 @@ mod tests {
         kb.handle(InputEvent::Submit, true);
         assert_eq!(live.mode(), Mode::Default);
         drive(&mut kb, typed("/bypass on"), true);
-        assert_eq!(kb.handle(InputEvent::Submit, true), BusyKeyAction::ModeChanged(Mode::BypassPermissions));
+        assert_eq!(
+            kb.handle(InputEvent::Submit, true),
+            BusyKeyAction::ModeChanged(Mode::BypassPermissions)
+        );
         drive(&mut kb, typed("/bypass off"), true);
-        assert_eq!(kb.handle(InputEvent::Submit, true), BusyKeyAction::ModeChanged(Mode::Default));
+        assert_eq!(
+            kb.handle(InputEvent::Submit, true),
+            BusyKeyAction::ModeChanged(Mode::Default)
+        );
         assert!(queue.is_empty());
     }
 
@@ -1574,7 +1769,10 @@ mod tests {
         let (mut kb, _) = keyboard();
         assert!(kb.draft_snapshot().rows(40).is_empty());
         kb.handle(InputEvent::Cancel, true);
-        assert_eq!(kb.draft_snapshot().rows(40), ["interrupting...", "> "]);
+        assert_eq!(
+            kb.draft_snapshot().rows(40),
+            ["interrupting...", "\u{276f}\u{a0}"]
+        );
 
         kb.status = None;
         for c in "a long queued note with several words that will wrap around".chars() {
@@ -1599,11 +1797,11 @@ mod tests {
         kb.handle(InputEvent::Left, true);
         kb.handle(InputEvent::Char('B'), true);
         let (rows, cursor) = kb.draft_snapshot().layout(40);
-        assert_eq!(rows, ["> A中BC"]);
+        assert_eq!(rows, ["❯\u{a0}A中BC"]);
         assert_eq!(cursor, Some((6, 0)));
         kb.handle(InputEvent::Submit, true);
         let (rows, cursor) = kb.draft_snapshot().layout(40);
-        assert_eq!(rows, ["queued for next turn", "> "]);
+        assert_eq!(rows, ["queued for next turn", "❯\u{a0}"]);
         assert_eq!(cursor, Some((2, 1)));
     }
 
@@ -1624,7 +1822,7 @@ mod tests {
         }
         assert_eq!(
             snapshot.rows(24),
-            ["> if  ok:", "  ", "      e\u{301}👩‍💻  中文"]
+            ["\u{276f}\u{a0}if  ok:", "  ", "      e\u{301}👩‍💻  中文"]
         );
         assert_eq!(kb.input().text(), text);
 
@@ -1645,7 +1843,7 @@ mod tests {
             kb.handle(InputEvent::Left, true);
         }
         let rows = kb.draft_snapshot().rows(24);
-        assert_eq!(rows, ["> first editing area"]);
+        assert_eq!(rows, ["\u{276f}\u{a0}first editing area"]);
 
         kb.painted_version = kb.version;
         assert_eq!(

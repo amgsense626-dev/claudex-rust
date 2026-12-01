@@ -13,7 +13,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -21,18 +21,28 @@ use std::{
 // A single tool executor is already serial, but this process-wide lock also
 // prevents two executors from read-check-write racing on the same path.
 // Cross-process locking remains an integration concern.
-static PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+// Weak handles let a long-lived REPL/bridge process forget paths once no tool
+// holds their lock, instead of growing one entry per path ever touched.
+static PATH_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
 static READ_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// Prune dead registry entries once the table grows past this size.
+const PATH_LOCK_PRUNE_THRESHOLD: usize = 4096;
 
 pub(crate) fn path_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
     let locks = PATH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut locks = locks
         .lock()
         .map_err(|_| anyhow::anyhow!("tool path lock registry is poisoned"))?;
-    Ok(locks
-        .entry(path.to_path_buf())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone())
+    if let Some(lock) = locks.get(path).and_then(Weak::upgrade) {
+        return Ok(lock);
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(path.to_path_buf(), Arc::downgrade(&lock));
+    if locks.len() > PATH_LOCK_PRUNE_THRESHOLD {
+        locks.retain(|_, weak| weak.strong_count() > 0);
+    }
+    Ok(lock)
 }
 
 /// `semanticNumber`'s coercion test (`src/utils/semanticNumber.ts`):
@@ -1657,5 +1667,21 @@ mod tests {
         std::fs::write(&big, vec![b'a'; 2048]).unwrap();
         let error = Workspace::read_utf8(&big, 1024, "Read").expect_err("over the cap");
         assert_eq!(error.to_string(), "Read requires a file of at most 0 MiB");
+    }
+
+    #[test]
+    fn path_locks_share_live_handles_and_do_not_accumulate_dead_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("shared.txt");
+        let first = path_lock(&path).unwrap();
+        let second = path_lock(&path).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        drop(first);
+        drop(second);
+
+        // The registry entry is weak, so a new acquisition gets a fresh lock
+        // rather than permanently retaining the dropped one.
+        let third = path_lock(&path).unwrap();
+        assert_eq!(Arc::strong_count(&third), 1);
     }
 }

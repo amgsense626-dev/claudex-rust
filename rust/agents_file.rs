@@ -44,7 +44,9 @@ pub fn format_agent_as_markdown(
         // Keep ordinary IDs byte-compatible with the old writer. A number, YAML
         // keyword or punctuation-led deployment name needs to be a quoted string.
         let plain = model.starts_with(|c: char| c.is_ascii_alphabetic())
-            && model.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
+            && model
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
             && !model.ends_with(':')
             && !matches!(
                 model.to_ascii_lowercase().as_str(),
@@ -239,7 +241,9 @@ fn validate_selector(model: Option<&str>, tier: Option<ModelTier>) -> Result<()>
     if model.is_some() && tier.is_some() {
         bail!("Choose either --model or --model-tier, not both");
     }
-    if model.is_some_and(|id| id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control())) {
+    if model
+        .is_some_and(|id| id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
         bail!("Agent model must be a non-empty ID without whitespace or control characters");
     }
     Ok(())
@@ -297,19 +301,66 @@ mod tests {
     fn opaque_deployment_ids_survive_create_and_edit() {
         let root = tempfile::tempdir().unwrap();
         let path = save_agent_to_file(
-            AgentSource::Project, root.path(), "reviewer", "desc", None, "prompt", None,
-            Some("0007"), None, None, None, false,
+            AgentSource::Project,
+            root.path(),
+            "reviewer",
+            "desc",
+            None,
+            "prompt",
+            None,
+            Some("0007"),
+            None,
+            None,
+            None,
+            false,
         )
         .unwrap();
         let read = || crate::agents::parse_agent_markdown(&path, AgentSource::Project).unwrap();
         assert_eq!(read().model.as_deref(), Some("0007"));
-        for id in ["true", "null", "~", "#Prod", "[private]", "\"quoted\"", "Org/V2:7", "sonnet", "fast"] {
-            update_agent_file(&read(), "desc", None, "prompt", None, Some(id), None, None, None)
-                .unwrap();
+        for id in [
+            "true",
+            "null",
+            "~",
+            "#Prod",
+            "[private]",
+            "\"quoted\"",
+            "Org/V2:7",
+            "fast",
+        ] {
+            update_agent_file(
+                &read(),
+                "desc",
+                None,
+                "prompt",
+                None,
+                Some(id),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
             let agent = read();
             assert_eq!(agent.model.as_deref(), Some(id));
             assert_eq!(agent.model_tier, None);
         }
+
+        update_agent_file(
+            &read(),
+            "desc",
+            None,
+            "prompt",
+            None,
+            Some("sonnet"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let rewritten = read();
+        // A legacy family name is still an opaque deployment reference; it is
+        // written and read back on `model`, never rewritten into a tier.
+        assert_eq!(rewritten.model.as_deref(), Some("sonnet"));
+        assert_eq!(rewritten.model_tier, None);
     }
 
     #[test]

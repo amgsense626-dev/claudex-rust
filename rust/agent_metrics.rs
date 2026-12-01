@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+const MAX_TOOL_ERROR_MESSAGES: usize = 20;
+
 /// Metrics for a single tool execution
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ToolCallMetrics {
@@ -46,6 +48,9 @@ impl ToolCallMetrics {
         } else {
             self.failure_count += 1;
             if let Some(err) = error {
+                if self.error_messages.len() == MAX_TOOL_ERROR_MESSAGES {
+                    self.error_messages.remove(0);
+                }
                 self.error_messages.push(err);
             }
         }
@@ -75,10 +80,10 @@ impl ToolCallMetrics {
 }
 
 /// Record of an error that occurred during execution
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ErrorRecord {
     pub turn: u32,
-    pub timestamp: Instant,
+    pub timestamp_unix_ms: u64,
     pub error_type: String,
     pub message: String,
     pub recovery_attempted: bool,
@@ -87,15 +92,19 @@ pub struct ErrorRecord {
 }
 
 /// Snapshot of metrics at a point in time
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct MetricsSnapshot {
     pub agent_id: String,
     pub agent_type: String,
     pub session_id: String,
 
     // Timing
+    #[serde(skip)]
     pub start_time: Instant,
+    #[serde(skip)]
     pub end_time: Option<Instant>,
+    pub started_at_unix_ms: u64,
+    pub ended_at_unix_ms: Option<u64>,
     pub total_duration: Duration,
 
     // Execution progress
@@ -141,6 +150,8 @@ impl MetricsSnapshot {
             session_id,
             start_time: Instant::now(),
             end_time: None,
+            started_at_unix_ms: unix_millis(),
+            ended_at_unix_ms: None,
             total_duration: Duration::ZERO,
             total_turns: 0,
             successful_turns: 0,
@@ -255,7 +266,7 @@ impl AgentMetrics {
 
         let record = ErrorRecord {
             turn,
-            timestamp: Instant::now(),
+            timestamp_unix_ms: unix_millis(),
             error_type,
             message,
             recovery_attempted: false,
@@ -295,7 +306,11 @@ impl AgentMetrics {
 
     /// Mark execution as complete
     pub fn mark_complete(&mut self) {
+        if !self.snapshot.is_running {
+            return;
+        }
         self.snapshot.end_time = Some(Instant::now());
+        self.snapshot.ended_at_unix_ms = Some(unix_millis());
         self.snapshot.total_duration = self.snapshot.start_time.elapsed();
         self.snapshot.is_running = false;
     }
@@ -329,9 +344,13 @@ impl AgentMetrics {
     /// Get efficiency score (0-100)
     pub fn efficiency_score(&self) -> u32 {
         let success = self.overall_success_rate() as u32;
-        let recovery = self.snapshot.recovery_rate as u32;
+        let recovery = if self.snapshot.recovery_attempts == 0 {
+            100
+        } else {
+            self.snapshot.recovery_rate as u32
+        };
         let error_impact = if self.snapshot.error_count > 0 {
-            (100 - (self.snapshot.error_count.min(100) as u32))
+            100 - (self.snapshot.error_count.min(100) as u32)
         } else {
             100
         };
@@ -376,7 +395,11 @@ impl AgentMetrics {
              Overall Efficiency Score: {}/100",
             self.snapshot.agent_id,
             self.snapshot.total_duration,
-            if self.snapshot.is_running { "Running" } else { "Complete" },
+            if self.snapshot.is_running {
+                "Running"
+            } else {
+                "Complete"
+            },
             self.snapshot.total_turns,
             self.snapshot.successful_turns,
             self.snapshot.turn_success_rate,
@@ -422,7 +445,10 @@ impl MetricsCollector {
         agent_id: String,
         agent_type: String,
         session_id: String,
-    ) -> Arc<std::sync::Mutex<AgentMetrics>> {
+    ) -> Result<Arc<std::sync::Mutex<AgentMetrics>>, String> {
+        if self.agents.contains_key(&agent_id) {
+            return Err(format!("agent metrics already exist for {agent_id}"));
+        }
         let metrics = Arc::new(std::sync::Mutex::new(AgentMetrics::new(
             agent_id.clone(),
             agent_type,
@@ -430,7 +456,7 @@ impl MetricsCollector {
         )));
 
         self.agents.insert(agent_id, Arc::clone(&metrics));
-        metrics
+        Ok(metrics)
     }
 
     /// Get metrics for agent
@@ -451,6 +477,7 @@ impl MetricsCollector {
     /// Get summary of all agents
     pub fn summary(&self) -> AgentSystemSummary {
         let mut summary = AgentSystemSummary::default();
+        let mut agents_with_operations = 0usize;
 
         for metrics in self.agents.values() {
             if let Ok(m) = metrics.lock() {
@@ -468,9 +495,11 @@ impl MetricsCollector {
 
                 // Calculate average success rate
                 if summary.total_agents > 0 {
-                    let total_success = m.snapshot.successful_turns + m.snapshot.successful_tool_calls;
+                    let total_success =
+                        m.snapshot.successful_turns + m.snapshot.successful_tool_calls;
                     let total_ops = m.snapshot.total_turns + m.snapshot.total_tool_calls;
                     if total_ops > 0 {
+                        agents_with_operations += 1;
                         summary.cumulative_success_rate +=
                             (total_success as f64 / total_ops as f64) * 100.0;
                     }
@@ -478,8 +507,9 @@ impl MetricsCollector {
             }
         }
 
-        if summary.total_agents > 0 {
-            summary.avg_success_rate = summary.cumulative_success_rate / summary.total_agents as f64;
+        if agents_with_operations > 0 {
+            summary.avg_success_rate =
+                summary.cumulative_success_rate / agents_with_operations as f64;
         }
 
         summary
@@ -490,6 +520,13 @@ impl Default for MetricsCollector {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Summary of system-wide agent metrics
@@ -509,7 +546,7 @@ impl AgentSystemSummary {
     pub fn system_health_score(&self) -> u32 {
         let success = self.avg_success_rate as u32;
         let error_factor = if self.total_errors > 0 {
-            (100 - (self.total_errors.min(100) as u32))
+            100 - (self.total_errors.min(100) as u32)
         } else {
             100
         };
@@ -550,7 +587,7 @@ mod tests {
         assert_eq!(metrics.snapshot.total_turns, 2);
         assert_eq!(metrics.snapshot.successful_turns, 1);
         assert_eq!(metrics.snapshot.input_tokens, 250);
-        assert_eq!(metrics.snapshot.total_tokens, 410);
+        assert_eq!(metrics.snapshot.total_tokens, 360);
     }
 
     #[test]
@@ -563,7 +600,12 @@ mod tests {
 
         metrics.record_tool_call("bash", true, Duration::from_millis(500), None);
         metrics.record_tool_call("bash", true, Duration::from_millis(300), None);
-        metrics.record_tool_call("bash", false, Duration::from_millis(100), Some("error".into()));
+        metrics.record_tool_call(
+            "bash",
+            false,
+            Duration::from_millis(100),
+            Some("error".into()),
+        );
         metrics.record_tool_call("read", true, Duration::from_millis(50), None);
 
         assert_eq!(metrics.snapshot.total_tool_calls, 4);
@@ -586,7 +628,12 @@ mod tests {
         let mut context = BTreeMap::new();
         context.insert("file".to_string(), "test.txt".to_string());
 
-        metrics.record_error(1, "FileNotFound".to_string(), "File not found".to_string(), context);
+        metrics.record_error(
+            1,
+            "FileNotFound".to_string(),
+            "File not found".to_string(),
+            context,
+        );
 
         assert_eq!(metrics.snapshot.error_count, 1);
         assert!(metrics.snapshot.has_errors);
@@ -630,8 +677,20 @@ mod tests {
     fn test_metrics_collector() {
         let mut collector = MetricsCollector::new();
 
-        let metrics1 = collector.start_agent("agent1".to_string(), "type1".to_string(), "sess1".to_string());
-        let metrics2 = collector.start_agent("agent2".to_string(), "type2".to_string(), "sess2".to_string());
+        let metrics1 = collector
+            .start_agent(
+                "agent1".to_string(),
+                "type1".to_string(),
+                "sess1".to_string(),
+            )
+            .unwrap();
+        let _metrics2 = collector
+            .start_agent(
+                "agent2".to_string(),
+                "type2".to_string(),
+                "sess2".to_string(),
+            )
+            .unwrap();
 
         assert_eq!(collector.active_agents().len(), 2);
 

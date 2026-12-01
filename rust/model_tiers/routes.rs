@@ -1,4 +1,4 @@
-use super::ModelTier;
+use super::{ModelAliasTarget, ModelTier};
 use crate::{
     api::ProviderKind,
     config::{ProviderCatalog, Settings},
@@ -48,6 +48,7 @@ impl AgentModelRoutes {
             })
             .collect();
         json!({"providers":providers, "modelSelection":config["modelSelection"],
+            "modelAliases":config["modelAliases"],
             "modelOverrides":config["modelOverrides"], "availableModels":config["availableModels"]})
     }
 
@@ -84,6 +85,7 @@ impl AgentModelRoutes {
         let mut routes = Self {
             settings: json!({
                 "modelSelection": config["modelSelection"],
+                "modelAliases": config["modelAliases"],
                 "modelOverrides": config["modelOverrides"],
                 "availableModels": config["availableModels"]
             }),
@@ -105,7 +107,7 @@ impl AgentModelRoutes {
     ) -> Result<String> {
         let model = match (tier, id) {
             (Some(_), Some(_)) => bail!("Agent request cannot specify both model and model_tier"),
-            (Some(tier), None) => self.resolve_tier(tier, parent)?,
+            (Some(tier), None) => self.resolve_tier_for_kind(tier, parent, kind)?,
             (None, id) => self.resolve(id, parent, kind)?,
         };
         if model != parent {
@@ -130,7 +132,12 @@ impl AgentModelRoutes {
         let kind = active
             .provider
             .unwrap_or_else(|| ProviderKind::from_format(active.api_format));
-        let select = |tier, id| self.select(tier, id, "", kind, &active.config_dir);
+        let parent = if tier.is_some() || id.is_some() {
+            active.model.as_str()
+        } else {
+            ""
+        };
+        let select = |tier, id| self.select(tier, id, parent, kind, &active.config_dir);
         let model = select(tier, id)?;
         let model = if model.is_empty() && tier != Some(ModelTier::Balance) {
             select(Some(ModelTier::Balance), None)?
@@ -145,9 +152,9 @@ impl AgentModelRoutes {
         Ok(model)
     }
 
-    fn mapped_model(&self, tier: ModelTier) -> Result<Option<&str>> {
-        let tier = tier.as_str();
-        let setting = &self.settings["modelSelection"][tier];
+    fn mapped_model(&self, tier: ModelTier) -> Result<Option<String>> {
+        let tier_name = tier.as_str();
+        let setting = &self.settings["modelSelection"][tier_name];
         if setting.is_null() {
             return Ok(None);
         }
@@ -155,10 +162,10 @@ impl AgentModelRoutes {
             let provider = provider
                 .as_str()
                 .filter(|id| !id.is_empty())
-                .with_context(|| format!("Agent tier '{tier}' has an invalid providerId"))?;
+                .with_context(|| format!("Agent tier '{tier_name}' has an invalid providerId"))?;
             if Some(provider) != self.profile_id.as_deref() {
                 bail!(
-                    "Agent tier '{tier}' selects a different or unverified provider; specify a model on the current provider instead"
+                    "Agent tier '{tier_name}' selects a different or unverified provider; specify a model on the current provider instead"
                 );
             }
         }
@@ -168,16 +175,72 @@ impl AgentModelRoutes {
             .filter(|id| {
                 !id.is_empty() && !id.chars().any(|ch| ch.is_whitespace() || ch.is_control())
             })
-            .with_context(|| format!("Agent tier '{tier}' must map to a non-empty model ID"))?;
-        Ok(Some(model))
+            .with_context(|| {
+                format!("Agent tier '{tier_name}' must map to a non-empty model ID")
+            })?;
+        Ok(Some(model.to_owned()))
     }
 
     pub(crate) fn resolve_tier(&self, tier: ModelTier, parent: &str) -> Result<String> {
-        Ok(self
-            .mapped_model(tier)?
-            .filter(|id| !id.eq_ignore_ascii_case("inherit"))
-            .unwrap_or(parent)
-            .to_owned())
+        self.resolve_tier_for_kind(tier, parent, ProviderKind::Anthropic)
+    }
+
+    fn resolve_tier_for_kind(
+        &self,
+        tier: ModelTier,
+        parent: &str,
+        kind: ProviderKind,
+    ) -> Result<String> {
+        self.resolve_tier_inner(tier, parent, kind)
+    }
+
+    fn resolve_tier_inner(
+        &self,
+        tier: ModelTier,
+        parent: &str,
+        kind: ProviderKind,
+    ) -> Result<String> {
+        let Some(mapped) = self.mapped_model(tier)? else {
+            return Ok(parent.to_owned());
+        };
+        if mapped.eq_ignore_ascii_case("inherit") {
+            return Ok(parent.to_owned());
+        }
+        if !kind.is_anthropic_messages() {
+            return Ok(mapped);
+        }
+        // `modelSelection.<tier>` names a deployment, not another alias. A
+        // deployment literally named "fast" must stay "fast" even though
+        // `fast` is also a capability name.
+        Ok(mapped)
+    }
+
+    fn resolve_reference(
+        &self,
+        reference: &str,
+        parent: &str,
+        kind: ProviderKind,
+    ) -> Result<String> {
+        let (base, suffix) = super::split_context_suffix(reference);
+        // Only an explicitly configured `modelAliases` entry is interpreted.
+        // Built-in capability names are selectors (`model_tier`), not values
+        // for the opaque `model` field.
+        match super::configured_alias(&self.settings, base) {
+            Some(ModelAliasTarget::Tier(tier)) => {
+                let resolved = self.resolve_tier_inner(tier, parent, kind)?;
+                Ok(super::with_context(&resolved, suffix))
+            }
+            Some(ModelAliasTarget::Best) => {
+                let resolved = self.resolve_tier_inner(ModelTier::Quality, parent, kind)?;
+                Ok(super::with_context(&resolved, suffix))
+            }
+            Some(ModelAliasTarget::Plan) => {
+                let resolved = self.resolve_tier_inner(ModelTier::Balance, parent, kind)?;
+                Ok(super::with_context(&resolved, suffix))
+            }
+            Some(ModelAliasTarget::Model { model, .. }) => Ok(super::with_context(&model, suffix)),
+            None => Ok(super::with_context(base, suffix)),
+        }
     }
 
     pub(crate) fn resolve(
@@ -189,14 +252,111 @@ impl AgentModelRoutes {
         let Some(id) = id.filter(|value| !value.eq_ignore_ascii_case("inherit")) else {
             return Ok(parent.to_owned());
         };
-        // `model` is a literal deployment ID on the current provider. Capability
-        // selection is `model_tier`; a name such as `sonnet` is never rewritten
-        // into a vendor model or another tier's mapping.
+        let model = self.resolve_reference(id, parent, kind)?;
         Ok(crate::agents::bedrock_inherit_parent_region_prefix(
-            id,
-            id,
+            &model,
+            &model,
             crate::agents::bedrock_region_prefix(parent),
             kind,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn settings() -> Settings {
+        Settings {
+            api_format: crate::config::ApiFormat::Anthropic,
+            provider: Some(ProviderKind::Anthropic),
+            base_url: "https://example.invalid".into(),
+            model: "Parent/Model".into(),
+            max_tokens: None,
+            api_key: "fixture".into(),
+            bearer_auth: false,
+            headers: Default::default(),
+            config_dir: std::path::PathBuf::new(),
+            data_dir: std::path::PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn agent_model_names_are_opaque_until_an_alias_is_configured() {
+        let routes = AgentModelRoutes::from_settings(
+            &json!({
+                "modelSelection": {
+                    "fast": "Org/Fast",
+                    "balance": "Org/Balance",
+                    "quality": "Org/Quality"
+                }
+            }),
+            &settings(),
+        );
+        for reference in [
+            "haiku",
+            "sonnet[1m]",
+            "claude-opus-4-1-20250805",
+            "fable",
+            "fast",
+        ] {
+            assert_eq!(
+                routes
+                    .resolve(Some(reference), "Parent/Model", ProviderKind::Anthropic)
+                    .unwrap(),
+                reference,
+                "{reference} must not be rewritten without a configured alias"
+            );
+        }
+    }
+
+    #[test]
+    fn configured_aliases_support_capabilities_and_opaque_models() {
+        let routes = AgentModelRoutes::from_settings(
+            &json!({
+                "modelAliases": {
+                    "review": "quality",
+                    "fast-lane": "Org/Fast-v2"
+                },
+                "modelSelection": {"quality": "Org/Quality-v3"}
+            }),
+            &settings(),
+        );
+        assert_eq!(
+            routes
+                .resolve(Some("review"), "Parent/Model", ProviderKind::Anthropic)
+                .unwrap(),
+            "Org/Quality-v3"
+        );
+        assert_eq!(
+            routes
+                .resolve(Some("fast-lane"), "Parent/Model", ProviderKind::Anthropic)
+                .unwrap(),
+            "Org/Fast-v2"
+        );
+    }
+
+    #[test]
+    fn custom_model_ids_remain_literal_and_unmapped_tiers_inherit() {
+        // `model` is an opaque deployment reference; only `model_tier` (or a
+        // configured alias) selects a capability.
+        let routes = AgentModelRoutes::from_settings(&json!({}), &settings());
+        assert_eq!(
+            routes
+                .resolve(
+                    Some("Org/Custom:Suffix"),
+                    "Parent/Model",
+                    ProviderKind::Anthropic
+                )
+                .unwrap(),
+            "Org/Custom:Suffix"
+        );
+        assert_eq!(
+            routes
+                .resolve(Some("sonnet"), "Parent/Model", ProviderKind::Anthropic)
+                .unwrap(),
+            "sonnet"
+        );
     }
 }

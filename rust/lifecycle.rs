@@ -1130,28 +1130,27 @@ impl BackgroundSessionRegistry {
 
     fn write_unlocked(&self, record: &BackgroundSessionRecord) -> Result<()> {
         let path = self.path_for(&record.id);
-        let temporary = self
-            .root
-            .join(format!(".{}.json.tmp.{}", record.id, std::process::id()));
         let bytes =
             serde_json::to_vec_pretty(record).context("could not encode background record")?;
-        {
-            let mut file = File::create(&temporary)
-                .with_context(|| format!("could not create {}", temporary.display()))?;
-            file.write_all(&bytes)
-                .with_context(|| format!("could not write {}", temporary.display()))?;
-            file.sync_all().ok();
+        let mut temporary = tempfile::NamedTempFile::new_in(&self.root).with_context(|| {
+            format!(
+                "could not create a temporary file in {}",
+                self.root.display()
+            )
+        })?;
+        temporary
+            .write_all(&bytes)
+            .with_context(|| format!("could not write {}", temporary.path().display()))?;
+        if let Ok(metadata) = fs::metadata(&path) {
+            temporary
+                .as_file()
+                .set_permissions(metadata.permissions())?;
         }
-        if let Err(error) = fs::rename(&temporary, &path) {
-            // Windows does not replace an existing destination with rename.
-            if path.exists() {
-                fs::remove_file(&path)
-                    .with_context(|| format!("could not replace {}", path.display()))?;
-                fs::rename(&temporary, &path)?;
-            } else {
-                return Err(error).with_context(|| format!("could not commit {}", path.display()));
-            }
-        }
+        temporary.as_file().sync_all().ok();
+        temporary
+            .persist(&path)
+            .map_err(|error| error.error)
+            .with_context(|| format!("could not commit {}", path.display()))?;
         Ok(())
     }
 }
@@ -5884,6 +5883,38 @@ mod tests {
         assert_eq!(stale.state, BackgroundState::Failed);
         assert!(stale.error.unwrap().contains("no process identity"));
         assert!(process_is_alive(std::process::id()));
+    }
+
+    #[test]
+    fn a_failed_background_record_commit_preserves_the_previous_record() {
+        let directory = tempdir().unwrap();
+        let registry = BackgroundSessionRegistry::new(directory.path()).unwrap();
+        let mut record = BackgroundSessionRecord::new("protected-job", vec![]).unwrap();
+        registry.register(&record).unwrap();
+        let path = directory.path().join("protected-job.json");
+        let original = fs::read(&path).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions.clone()).unwrap();
+
+        record.touch();
+        record.state = BackgroundState::Failed;
+        let result = registry.update(&record);
+
+        if cfg!(windows) {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("could not commit"), "{error}");
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                original,
+                "a failed commit must leave the registry record intact"
+            );
+        } else {
+            result.unwrap();
+        }
+        permissions.set_readonly(false);
+        fs::set_permissions(&path, permissions).unwrap();
+        assert!(!directory.path().join(".protected-job.lock").exists());
     }
 
     #[test]

@@ -9,18 +9,21 @@ use ratatui::{
 };
 
 use super::{
-    CONTINUATION_PREFIX, ExitKey, InputMode, InteractiveState,
-    MAX_TRANSCRIPT_SOURCE_ENTRIES, Screen, SuggestionKind,
-    TranscriptEntry, TranscriptKind, input_line_budget, input_mode, input_prefix, transcript_body_rows, transcript_footer,
-    transcript_frame_height, transcript_has_chrome, truncate_to_width,
+    CONTINUATION_PREFIX, ExitKey, InputMode, InteractiveState, MAX_TRANSCRIPT_SOURCE_ENTRIES,
+    Screen, SuggestionKind, TranscriptEntry, TranscriptKind, input_line_budget, input_mode,
+    input_prefix, transcript_body_rows, transcript_footer, transcript_frame_height,
+    transcript_has_chrome, truncate_to_width,
 };
+pub(super) mod design;
 mod find_bar;
 mod messages;
 mod transcript_cache;
 use super::copy_layout::{CopyLayout, MessageRow, RowBreak};
-pub(super) use messages::{assistant_rows, assistant_tail_rows, plain_rows as literal_message_rows, tool_activity};
 #[cfg(test)]
 pub(super) use messages::assistant_themed_rows as assistant_review_rows;
+pub(super) use messages::{
+    assistant_rows, assistant_tail_rows, plain_rows as literal_message_rows, tool_activity,
+};
 pub(super) use transcript_cache::TranscriptCache;
 
 use crate::tty::markdown;
@@ -112,12 +115,13 @@ impl ExpandedLayout {
         }
         // Collapsed grouping reads live agent progress; fallback history has separate writers.
         let expanded = state.show_all_in_transcript && !state.transcript.is_empty();
-        let cache_hit = expanded && self.0.as_ref().is_some_and(|cached| {
-            cached.revision == state.transcript_revision
-                && cached.width == width
-                && cached.theme.shares_palette(&state.theme)
-                && cached.session == state.session_id
-        });
+        let cache_hit = expanded
+            && self.0.as_ref().is_some_and(|cached| {
+                cached.revision == state.transcript_revision
+                    && cached.width == width
+                    && cached.theme.shares_palette(&state.theme)
+                    && cached.session == state.session_id
+            });
         if !cache_hit {
             self.0 = None;
             let rows = transcript_rows_tagged(state, width, state.show_all_in_transcript);
@@ -132,7 +136,9 @@ impl ExpandedLayout {
                 rows,
             });
         }
-        self.0.as_ref().map(|cached| Cow::Borrowed(cached.rows.as_slice()))
+        self.0
+            .as_ref()
+            .map(|cached| Cow::Borrowed(cached.rows.as_slice()))
     }
 
     fn fits(rows: &[TranscriptRow], capacity: usize) -> bool {
@@ -216,7 +222,7 @@ pub(super) fn render_with_transcript_rows(
         };
         return fit_to_viewport(
             dialog,
-            surface_row_limit(state),
+            LayoutPlan::for_state(state).limit,
             state.overlay_scroll,
             paging_keys,
         );
@@ -240,7 +246,7 @@ pub(super) fn render_with_transcript_rows(
 
 fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
     let width = width.max(1);
-    let limit = surface_row_limit(state);
+    let limit = LayoutPlan::for_state(state).limit;
     let dialog_height = state.size.1.min((limit + 1) as u16);
     let indent = if width >= 12 { 2 } else { 0 };
     let rule = |rendered| {
@@ -417,6 +423,33 @@ fn surface_row_limit(state: &InteractiveState) -> usize {
     }
 }
 
+/// The inline surface's row budget, derived in one place so [`render`] and
+/// [`viewport_height`] cannot disagree about how many rows the frame occupies.
+///
+/// When rows are scarce the order of sacrifice is, highest priority first:
+/// transcript, status, composer, progress, footer, header. The status row and
+/// the composer's frame are therefore the last body chrome dropped.
+///
+/// TODO(layout): move the per-section split currently derived inside
+/// [`prompt_layout`] (`input_budget`, `progress_rows`, `panel_rows`,
+/// `footer_budget`) onto this type. Until then those caps are still computed by
+/// the renderer, but they are fed by the same `limit` this plan hands out.
+struct LayoutPlan {
+    /// Rows the whole inline surface may occupy.
+    limit: usize,
+    /// Rows the composer may grow to before it starts windowing.
+    input_rows: usize,
+}
+
+impl LayoutPlan {
+    fn for_state(state: &InteractiveState) -> Self {
+        Self {
+            limit: surface_row_limit(state),
+            input_rows: input_line_budget(state.size.1),
+        }
+    }
+}
+
 pub(super) fn dialog_frame(lines: Vec<Line<'static>>, width: u16) -> Rendered {
     dialog_frame_with_focus(lines, width, None)
 }
@@ -493,10 +526,11 @@ fn prompt_layout(
     width: u16,
     now: Instant,
 ) -> (Vec<Line<'static>>, Option<(u16, u16)>, usize) {
-    let limit = surface_row_limit(state);
+    let plan = LayoutPlan::for_state(state);
+    let limit = plan.limit;
     let layout = state.input.visual_layout_for(width, state.chrome);
-    let desired_input_rows = layout.rows.len().min(input_line_budget(state.size.1));
-    let progress = state.progress.render_lines_at(now, usize::from(width));
+    let desired_input_rows = layout.rows.len().min(plan.input_rows);
+    let progress = progress_lines(state, now, width);
     let panel = panel_lines(state).unwrap_or_default();
     let suggestions = state.chrome && !state.multiline.active() && suggestion_menu_active(state);
     let minimum_footer = if state.help_open {
@@ -538,15 +572,10 @@ fn prompt_layout(
     };
     let header_rows = header.len();
     spare -= header_rows;
-    let borders = state.chrome && spare >= 2;
+    let borders = state.chrome && design::show_editor_frame(width) && spare >= 2;
     spare -= usize::from(borders) * 2;
     let mut lines = header;
-    lines.extend(
-        progress
-            .into_iter()
-            .take(progress_rows)
-            .map(|text| Line::from(Span::styled(format!("  {text}"), dim_style(state)))),
-    );
+    lines.extend(progress.into_iter().take(progress_rows));
     lines.extend(panel.into_iter().take(panel_rows));
     if borders {
         lines.push(chrome_rule(state, width));
@@ -589,7 +618,10 @@ fn prompt_layout(
         };
         let prefix_width = Span::raw(marker).width();
         let overflow = if state.chrome && prefix_width == 2 && row_index != 0 {
-            match (offset == 0 && window > 0, offset + 1 == input_rows && row_index + 1 < layout.rows.len()) {
+            match (
+                offset == 0 && window > 0,
+                offset + 1 == input_rows && row_index + 1 < layout.rows.len(),
+            ) {
                 (true, true) => Some("↕ "),
                 (true, false) => Some("↑ "),
                 (false, true) => Some("↓ "),
@@ -611,7 +643,11 @@ fn prompt_layout(
         } else if should_strip_bash {
             state.theme.style("bashBorder").unwrap_or_default()
         } else if state.chrome && row_index == 0 {
-            state.theme.style("suggestion").unwrap_or_default().add_modifier(Modifier::BOLD)
+            state
+                .theme
+                .style("suggestion")
+                .unwrap_or_default()
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
         };
@@ -666,34 +702,109 @@ fn prompt_layout(
     (lines, caret, header_rows)
 }
 
-fn status_rows(state: &InteractiveState, width: u16, budget: usize, input: &str) -> Vec<Line<'static>> {
+/// Running tools share one visual rail: an animated accent glyph, a readable
+/// tool name and a quiet elapsed time. Compact terminals show fewer calls.
+fn progress_lines(state: &InteractiveState, now: Instant, width: u16) -> Vec<Line<'static>> {
+    let room = usize::from(width.max(1));
+    let indent = design::content_inset(width);
+    let budget = design::progress_row_budget(width).min(super::TOOL_PROGRESS_LINE_BUDGET);
+    let mut active: Vec<_> = state.progress.active().iter().rev().take(budget).collect();
+    active.reverse();
+    let mut lines = Vec::with_capacity(active.len() + 1);
+    for entry in &active {
+        let glyph = if room >= indent + 3 {
+            "◇ ".to_owned()
+        } else {
+            String::new()
+        };
+        let name = entry.tool_name.trim();
+        let name = if name.is_empty() { "Tool" } else { name };
+        let elapsed = format!(" · {:.0}s", entry.elapsed(now));
+        let glyph_width = Span::raw(glyph.as_str()).width();
+        let name_room = room
+            .saturating_sub(indent + glyph_width + Span::raw(elapsed.as_str()).width())
+            .max(1);
+        let visible_name = truncate_to_width(name, name_room);
+        let used = indent + glyph_width + Span::raw(visible_name.as_str()).width();
+        let elapsed = if used + Span::raw(elapsed.as_str()).width() <= room {
+            elapsed
+        } else {
+            String::new()
+        };
+        let line = Line::from(vec![
+            Span::raw(" ".repeat(indent)),
+            Span::styled(
+                glyph,
+                design::message_marker(&state.theme, design::MessageRole::Tool),
+            ),
+            Span::styled(
+                visible_name,
+                design::primary_text(&state.theme).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(elapsed, design::secondary_text(&state.theme)),
+        ]);
+        lines.push(trim_line(&line, room));
+    }
+    let hidden = state.progress.len().saturating_sub(active.len());
+    if hidden > 0 {
+        lines.push(trim_line(
+            &Line::from(Span::styled(
+                format!("{}… {hidden} more running", " ".repeat(indent)),
+                design::secondary_text(&state.theme),
+            )),
+            room,
+        ));
+    }
+    lines
+}
+
+fn status_rows(
+    state: &InteractiveState,
+    width: u16,
+    budget: usize,
+    input: &str,
+) -> Vec<Line<'static>> {
     if budget == 0 {
         return Vec::new();
     }
     let room = usize::from(width);
     if state.multiline.active() {
-        let hint = super::multiline::hint(room);
+        let padding = if state.chrome {
+            design::content_inset(width)
+        } else {
+            0
+        };
+        let hint = super::multiline::hint(room.saturating_sub(padding));
         let (row, _) = state.input.cursor();
         let position = format!("  Ln {}/{}", row + 1, state.input.row_count());
-        let mut line = Line::from(Span::styled(hint, state.theme.style("suggestion").unwrap_or_default()));
+        let mut line = Line::from(vec![
+            Span::raw(" ".repeat(padding)),
+            Span::styled(hint, design::interactive_text(&state.theme)),
+        ]);
         if line.width() + position.len() <= room {
             line.spans.push(Span::styled(position, dim_style(state)));
         }
         return vec![line];
     }
     let dim = dim_style(state);
-    let padding = if state.chrome && width >= 18 { "  " } else { "" };
+    let padding = if state.chrome {
+        " ".repeat(design::content_inset(width))
+    } else {
+        String::new()
+    };
     let effort = state.chrome.then(|| state.identity.effort_line());
     let right = effort.as_deref().map_or(0, |s| Span::raw(s).width() + 3);
-    let mut status = status_line(state, input, room - padding.len(), right);
+    let mut status = status_line(state, input, room.saturating_sub(padding.len()), right);
     let mut effort_row = None;
     if let Some(effort) = effort {
-        status.spans.insert(0, Span::raw(padding));
+        status.spans.insert(0, Span::raw(padding.clone()));
         if status.width() + right <= room {
             status = chrome_row(width, status, &[(effort, dim)]);
         } else {
             effort_row = Some(Line::from(Span::styled(format!("{padding}{effort}"), dim)));
         }
+    } else if !padding.is_empty() {
+        status.spans.insert(0, Span::raw(padding));
     }
     let mut lines = vec![status];
     if lines.len() < budget {
@@ -760,10 +871,14 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
     // without the footer spelling it out.
     let chrome = transcript_has_chrome(height);
     if chrome {
-        let mut header = Line::styled(transcript_header(state, start, window.len(), total, room), dim_style(state));
+        let mut header = transcript_header(state, start, window.len(), total, room);
         // Leave the actual text of a selected header alone; copy is cell-based.
         if selection::selection_bounds(&state.selection).is_some_and(|(first, _)| first.row > 0) {
-            let style = state.theme.style("suggestion").unwrap_or_default().add_modifier(Modifier::BOLD);
+            let style = state
+                .theme
+                .style("suggestion")
+                .unwrap_or_default()
+                .add_modifier(Modifier::BOLD);
             let badge = "Selected";
             if header.width() + badge.len() + 3 <= room {
                 header = chrome_row(width, header, &[(badge.to_owned(), style)]);
@@ -783,7 +898,10 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
     for (index, row) in window.iter().enumerate() {
         layouts[body_row + index] = row.copy;
         if let Some(bg) = row.line.style.bg {
-            buffer.set_style(Rect::new(0, (body_row + index) as u16, width, 1), Style::default().bg(bg));
+            buffer.set_style(
+                Rect::new(0, (body_row + index) as u16, width, 1),
+                Style::default().bg(bg),
+            );
         }
         if !row.linkable {
             continue;
@@ -798,8 +916,8 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
         }
     }
     state.set_frame_links(links);
-    let find_available = !state.transcript.is_empty()
-        && super::transcript_find::has_bar((width, state.size.1));
+    let find_available =
+        !state.transcript.is_empty() && super::transcript_find::has_bar((width, state.size.1));
     let marks = if find_available
         && state.transcript_find.editing().is_none()
         && let Some(hit) = state.transcript_find.hit()
@@ -817,10 +935,20 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
     }
     if chrome {
         let mut footer = find_bar::footer(state, room, find_available);
-        if total > visible && state.transcript_find.editing().is_none() && state.transcript_find.result().is_none() {
-            let hint = if start + visible >= total { " · Latest" } else { " · Reading" };
+        if total > visible
+            && state.transcript_find.editing().is_none()
+            && state.transcript_find.result().is_none()
+        {
+            let hint = if start + visible >= total {
+                " · Latest"
+            } else {
+                " · Reading"
+            };
             if footer.width() + Span::raw(hint).width() <= room {
-                footer.spans.push(Span::styled(hint, state.theme.style("suggestion").unwrap_or_default()));
+                footer.spans.push(Span::styled(
+                    hint,
+                    state.theme.style("suggestion").unwrap_or_default(),
+                ));
             }
         }
         lines.push(footer);
@@ -861,29 +989,73 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
 
 /// The transcript's first row: where in the conversation you are, rather
 /// than the bare message count this renderer used to print over blanks.
-fn transcript_header(state: &InteractiveState, start: usize, shown: usize, total: usize, room: usize) -> String {
+fn transcript_header(
+    state: &InteractiveState,
+    start: usize,
+    shown: usize,
+    total: usize,
+    room: usize,
+) -> Line<'static> {
     let suffix = if state.show_all_in_transcript {
         " (all)"
     } else {
         ""
     };
+    // The transcript body starts at column 0; the header must share that
+    // gutter or "Conversation" appears to float two columns to the left.
+    let indent = 0;
+    let pad = "";
+    let dim = dim_style(state);
     if total == 0 {
-        // Nothing reported yet: keep the wording the stub used, so an
-        // un-wired host still shows a meaningful line.
-        return format!("  {} message(s) shown{suffix}", state.history.len());
+        let count = format!("{} message(s) shown{suffix}", state.history.len());
+        let classes = design::ViewportClass::from_width(u16::try_from(room).unwrap_or(u16::MAX));
+        if state.chrome
+            && classes != design::ViewportClass::Compact
+            && indent + "Conversation".len() + 3 + count.len() <= room
+        {
+            return Line::from(vec![
+                Span::raw(pad),
+                Span::styled(
+                    "Conversation",
+                    design::message_marker(&state.theme, design::MessageRole::Assistant)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  ·  {count}"), dim),
+            ]);
+        }
+        return Line::styled(truncate_to_width(&format!("{pad}{count}"), room), dim);
     }
     if shown == 0 {
-        return format!("  no rows to show ({total} total){suffix}");
+        let text = format!("{pad}no rows to show ({total} total){suffix}");
+        return Line::styled(truncate_to_width(&text, room), dim);
     }
     let (from, to) = (start + 1, start + shown);
     let range = format!("rows {from}-{to} of {total}{suffix}");
-    if range.len() + 2 <= room {
-        format!("  {range}")
-    } else if range.len() <= room {
-        range
+    let compact = format!("rows {from}-{to}/{total}{suffix}");
+    let narrowest = format!("{to}/{total}");
+    let classes = design::ViewportClass::from_width(u16::try_from(room).unwrap_or(u16::MAX));
+    if state.chrome && classes != design::ViewportClass::Compact {
+        let used = indent + "Conversation".len() + 3 + range.len();
+        if used <= room {
+            return Line::from(vec![
+                Span::raw(pad),
+                Span::styled(
+                    "Conversation",
+                    design::message_marker(&state.theme, design::MessageRole::Assistant)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("  ·  {range}"), dim),
+            ]);
+        }
+    }
+    if indent + range.len() <= room {
+        Line::styled(format!("{pad}{range}"), dim)
+    } else if indent + compact.len() <= room {
+        Line::styled(format!("{pad}{compact}"), dim)
+    } else if indent + narrowest.len() <= room {
+        Line::styled(format!("{pad}{narrowest}"), dim)
     } else {
-        let compact = format!("{from}-{to}/{total}{suffix}");
-        if compact.len() <= room { compact } else { truncate_to_width(&format!("{to}/{total}"), room) }
+        Line::styled(truncate_to_width(&narrowest, room), dim)
     }
 }
 
@@ -967,7 +1139,15 @@ fn styled_markdown_rows(
     width: u16,
 ) -> Vec<MessageRow> {
     let (marker, body) = if entry.kind == TranscriptKind::Assistant {
-        (Style::default(), Style::default())
+        (
+            design::message_marker(&state.theme, design::MessageRole::Assistant),
+            Style::default(),
+        )
+    } else if entry.kind == TranscriptKind::Thinking {
+        (
+            design::message_marker(&state.theme, design::MessageRole::Thinking),
+            entry.body_style(&state.theme),
+        )
     } else {
         (
             entry.marker_style(&state.theme),
@@ -986,9 +1166,15 @@ fn styled_markdown_rows(
         ),
     };
     if state.screen == Screen::Transcript {
-        state
-            .transcript_cache
-            .rows(text, entry.kind, width, marker, body, state.theme.name, render)
+        state.transcript_cache.rows(
+            text,
+            entry.kind,
+            width,
+            marker,
+            body,
+            state.theme.name,
+            render,
+        )
     } else {
         render()
     }
@@ -1057,7 +1243,16 @@ pub(super) fn transcript_rows_tagged(
             super::group_agent_tool_uses(entries)
         })
     };
-    let mut after_reply = false;
+    let tool_results: std::collections::HashMap<&str, bool> = entries
+        .iter()
+        .filter_map(|entry| {
+            (entry.kind == TranscriptKind::ToolResult)
+                .then_some(entry.id.as_deref())
+                .flatten()
+                .map(|id| (id, !entry.error))
+        })
+        .collect();
+    let mut previous_visible = None;
     for entry in entries.iter() {
         if entry.kind == TranscriptKind::ToolResult && entry.created_file.is_some() {
             rows.extend(
@@ -1070,6 +1265,14 @@ pub(super) fn transcript_rows_tagged(
         if !show_all && entry.kind == TranscriptKind::ToolResult && !entry.error {
             continue;
         }
+        if state.chrome
+            && previous_visible
+                .is_some_and(|previous| design::needs_block_gap(previous, entry.kind))
+            && rows.last().is_some_and(|row| row.line.width() != 0)
+        {
+            rows.push(TranscriptRow::hard(Line::default(), false, 0));
+        }
+        previous_visible = Some(entry.kind);
         // `createHyperlink` runs on the assistant/thinking markdown path,
         // never on a user prompt or a tool row.
         let linkable = matches!(
@@ -1082,7 +1285,6 @@ pub(super) fn transcript_rows_tagged(
         //   <MessageTimestamp /> <MessageModel />
         // </Box>
         if entry.kind == TranscriptKind::Assistant && !entry.text.trim().is_empty() {
-            after_reply = true;
             let mut metadata_parts = Vec::new();
 
             if let Some(time) = entry.timestamp.and_then(format_timestamp) {
@@ -1110,6 +1312,13 @@ pub(super) fn transcript_rows_tagged(
                         false,
                         room - metadata_width,
                     ));
+                } else if state.chrome && room > 2 {
+                    let text = truncate_to_width(&metadata_text, room - 2);
+                    rows.push(TranscriptRow::hard(
+                        Line::from(vec![Span::raw("  "), Span::styled(text, dim_style(state))]),
+                        false,
+                        2,
+                    ));
                 }
             }
         }
@@ -1123,6 +1332,7 @@ pub(super) fn transcript_rows_tagged(
         if entry.kind == TranscriptKind::GroupedToolUse {
             let marker = entry.kind.marker_for_width(room);
             let pad = " ".repeat(Span::raw(marker).width());
+            let marker_style = design::message_marker(&state.theme, design::MessageRole::Tool);
             for (index, line) in entry.display_text().split('\n').enumerate() {
                 let prefix = if index == 0 {
                     marker.to_owned()
@@ -1132,7 +1342,7 @@ pub(super) fn transcript_rows_tagged(
                 let skip = Span::raw(prefix.as_str()).width();
                 rows.push(TranscriptRow::hard(
                     Line::from(vec![
-                        Span::styled(prefix, entry.marker_style(&state.theme)),
+                        Span::styled(prefix, marker_style),
                         Span::styled(line.to_owned(), entry.body_style(&state.theme)),
                     ]),
                     linkable,
@@ -1165,15 +1375,19 @@ pub(super) fn transcript_rows_tagged(
             if message.is_empty() {
                 continue;
             }
-            if std::mem::take(&mut after_reply) && rows.last().is_some_and(|row| row.line.width() != 0) {
-                rows.push(TranscriptRow::hard(Line::default(), false, 0));
-            }
-            rows.extend(message.into_iter().map(|row| TranscriptRow::message(row, linkable)));
+            rows.extend(
+                message
+                    .into_iter()
+                    .map(|row| TranscriptRow::message(row, linkable)),
+            );
             continue;
         }
         let mut text = entry.display_text();
         if !show_all && entry.kind == TranscriptKind::ToolResult && entry.error {
-            text = super::compact_tool_error(&text, &shortcut(state, "transcript:toggleShowAll", "Transcript", "ctrl+e"));
+            text = super::compact_tool_error(
+                &text,
+                &shortcut(state, "transcript:toggleShowAll", "Transcript", "ctrl+e"),
+            );
         }
         if !show_all && !state.chrome && entry.kind == TranscriptKind::Thinking {
             text = text.lines().next().unwrap_or_default().to_owned();
@@ -1188,20 +1402,37 @@ pub(super) fn transcript_rows_tagged(
         let marker_width = Span::raw(marker).width();
         let pad = " ".repeat(marker_width);
         let body_room = room.saturating_sub(marker_width).max(1);
+        let marker_style = match entry.kind {
+            TranscriptKind::Assistant => {
+                design::message_marker(&state.theme, design::MessageRole::Assistant)
+            }
+            TranscriptKind::ToolUse => design::tool_marker(
+                &state.theme,
+                entry
+                    .id
+                    .as_deref()
+                    .and_then(|id| tool_results.get(id).copied())
+                    .or_else(|| entry.error.then_some(false)),
+            ),
+            TranscriptKind::Thinking => {
+                design::message_marker(&state.theme, design::MessageRole::Thinking)
+            }
+            _ => entry.marker_style(&state.theme),
+        };
         // A blank system notice is a spacer: emit one row rather than
         // silently swallowing it, so the view matches what was stored.
         if text.trim().is_empty() {
             rows.push(TranscriptRow::hard(
-                Line::from(vec![Span::styled(
-                    marker.to_owned(),
-                    entry.marker_style(&state.theme),
-                )]),
+                Line::from(vec![Span::styled(marker.to_owned(), marker_style)]),
                 linkable,
                 marker_width,
             ));
             continue;
         }
-        let body_style = entry.body_style(&state.theme);
+        let body_style = match entry.kind {
+            TranscriptKind::ToolUse => design::primary_text(&state.theme),
+            _ => entry.body_style(&state.theme),
+        };
         // `AssistantToolUseMessage.tsx:200` renders the tool name in its own
         // `<Text bold>` box with the `(summary)` as a sibling, so the two
         // halves of `Bash(ls -la)` carry different styles. The boundary is
@@ -1217,10 +1448,7 @@ pub(super) fn transcript_rows_tagged(
         for paragraph in text.split('\n') {
             for (chunk, before) in wrap_words(paragraph, body_room) {
                 let prefix = if first { marker } else { &pad };
-                let mut spans = vec![Span::styled(
-                    prefix.to_owned(),
-                    entry.marker_style(&state.theme),
-                )];
+                let mut spans = vec![Span::styled(prefix.to_owned(), marker_style)];
                 match (first && entry.kind == TranscriptKind::ToolUse).then_some(name_end) {
                     // The whole row is still inside the tool name.
                     Some(Some(end)) if end >= chunk.len() => {
@@ -1245,13 +1473,12 @@ pub(super) fn transcript_rows_tagged(
             }
         }
         // Wrap the patch inside the call's gutter, not at the full terminal width.
-        if let Some(diff_rows) = entry.edit_diff_body(body_room) {
+        if let Some(diff_rows) = entry.edit_diff_styled(body_room, &state.theme) {
             for diff_row in diff_rows {
+                let mut spans = vec![Span::styled(pad.clone(), marker_style)];
+                spans.extend(diff_row.spans);
                 rows.push(TranscriptRow::hard(
-                    Line::from(vec![
-                        Span::styled(pad.clone(), entry.marker_style(&state.theme)),
-                        Span::styled(diff_row, entry.body_style(&state.theme)),
-                    ]),
+                    Line::from(spans).style(diff_row.style),
                     linkable,
                     marker_width,
                 ));
@@ -2119,7 +2346,10 @@ fn suggestion_menu_lines(
                 return Line::from(Span::styled(
                     format!(
                         "{gutter}{}",
-                        truncate_to_width(&name, content_width.saturating_sub(Span::raw(gutter).width()))
+                        truncate_to_width(
+                            &name,
+                            content_width.saturating_sub(Span::raw(gutter).width())
+                        )
                     ),
                     name_style,
                 ));
@@ -2198,7 +2428,11 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
         || state.search.is_some()
         || !state.suggestions.is_empty()
         || (state.vim.enabled && state.vim.mode == super::vim::VimMode::Normal);
-    let budget = if editing_overlay { budget.min(3) } else { budget };
+    let budget = if editing_overlay {
+        budget.min(3)
+    } else {
+        budget
+    };
     let data = super::logo_full::FullLogoData {
         version: env!("CARGO_PKG_VERSION").to_owned(),
         cwd: state.project.clone(),
@@ -2206,9 +2440,15 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
         billing: state.identity.billing.clone(),
         agent: state.identity.agent.clone(),
         tips: if state.show_full_logo && budget >= 4 {
-            state.welcome_tips.iter().filter(|tip| {
-                !tip.trim_start().starts_with('/') || !crate::commands::slash_disable_slash_commands()
-            }).cloned().collect()
+            state
+                .welcome_tips
+                .iter()
+                .filter(|tip| {
+                    !tip.trim_start().starts_with('/')
+                        || !crate::commands::slash_disable_slash_commands()
+                })
+                .cloned()
+                .collect()
         } else {
             Vec::new()
         },
@@ -2322,18 +2562,48 @@ fn submit_key(state: &InteractiveState) -> Option<String> {
     use super::keybindings::{self, ResolveResult};
     let contexts = ["Global", "Chat"];
     for binding in state.user_bindings.iter().rev() {
-        let [key] = binding.chord.as_slice() else { continue };
+        let [key] = binding.chord.as_slice() else {
+            continue;
+        };
         if binding.action.as_deref() == Some("chat:submit")
-            && binding.context.as_deref().is_some_and(|c| contexts.contains(&c))
+            && binding
+                .context
+                .as_deref()
+                .is_some_and(|c| contexts.contains(&c))
             && matches!(keybindings::resolve_key(key, &contexts, &state.user_bindings), ResolveResult::Match(a) if a == "chat:submit")
         {
             return Some(keybindings::chord_to_string(&binding.chord));
         }
     }
-    (state.user_bindings.is_empty() || matches!(
-        keybindings::resolve_key(&keybindings::parse_keystroke("enter"), &contexts, &state.user_bindings),
-        ResolveResult::None
-    )).then(|| "Enter".to_owned())
+    (state.user_bindings.is_empty()
+        || matches!(
+            keybindings::resolve_key(
+                &keybindings::parse_keystroke("enter"),
+                &contexts,
+                &state.user_bindings
+            ),
+            ResolveResult::None
+        ))
+    .then(|| "Enter".to_owned())
+}
+
+/// Status messages carry severity without widening every setter's signature.
+/// Failure prefixes the CLI already emits (`Failed to save …`, `history not
+/// saved: …`, `Voice error: …`) render in the error role instead of the
+/// interactive accent; everything else keeps the neutral suggestion colour.
+fn status_style(state: &InteractiveState, status: &str) -> Style {
+    let role = if status.starts_with("Failed")
+        || status.starts_with("Error")
+        || status.starts_with("Voice error")
+        || status.starts_with("history not saved")
+    {
+        "error"
+    } else if status.starts_with("Warning") || status.contains("not saved") {
+        "warning"
+    } else {
+        "suggestion"
+    };
+    state.theme.style(role).unwrap_or_default()
 }
 
 fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize) -> Line<'static> {
@@ -2346,7 +2616,13 @@ fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize)
             "search prompts: "
         };
         return Line::from(vec![
-            Span::styled(label, state.theme.style(if search.failed { "error" } else { "permission" }).unwrap_or_default()),
+            Span::styled(
+                label,
+                state
+                    .theme
+                    .style(if search.failed { "error" } else { "permission" })
+                    .unwrap_or_default(),
+            ),
             Span::styled(
                 format!("{}: ", search.query),
                 state.theme.style("suggestion").unwrap_or_default(),
@@ -2355,10 +2631,7 @@ fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize)
         ]);
     }
     if let Some(status) = &state.status {
-        return Line::from(Span::styled(
-            status.clone(),
-            state.theme.style("suggestion").unwrap_or_default(),
-        ));
+        return Line::from(Span::styled(status.clone(), status_style(state, status)));
     }
     if let Some(index) = state.selected_suggestion {
         if let Some(suggestion) = state.suggestions.get(index) {
@@ -2387,7 +2660,10 @@ fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize)
     }
     if state.pending_file_suggestions && !state.busy {
         let cancel = shortcut(state, "chat:cancel", "Chat", "esc");
-        return Line::from(Span::styled(format!("Finding files… · {cancel} to dismiss"), dim_style(state)));
+        return Line::from(Span::styled(
+            format!("Finding files… · {cancel} to dismiss"),
+            dim_style(state),
+        ));
     }
     if state.busy {
         // `getSpinnerHintParts` appends the `ctrl+T` hint to the same row
@@ -2434,6 +2710,7 @@ fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize)
     }
     let empty = state.input.is_empty();
     let toggle = empty.then(|| toggle_hint(state)).flatten();
+    let full_labels = design::show_full_status_labels(u16::try_from(room).unwrap_or(u16::MAX));
     let mut base = permission_mode_segment(state).unwrap_or_else(|| {
         if !state.show_shortcut_hint {
             return Line::default();
@@ -2447,26 +2724,60 @@ fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize)
             ""
         };
         Line::from(vec![
-            Span::styled(key, state.theme.style("suggestion").unwrap_or_default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                key,
+                state
+                    .theme
+                    .style("suggestion")
+                    .unwrap_or_default()
+                    .add_modifier(Modifier::BOLD),
+            ),
             Span::styled(label, state.theme.style("text").unwrap_or_default()),
         ])
     });
     if let Some(hint) = toggle {
         let separator = if base.width() == 0 { "" } else { " · " };
-        base.spans.push(Span::styled(format!("{separator}{hint}"), dim_style(state)));
+        base.spans
+            .push(Span::styled(format!("{separator}{hint}"), dim_style(state)));
     }
     // These are optional editor labels. Never push working controls onto another row.
-    if state.chrome && state.permission_mode == crate::permissions::PermissionMode::Default {
-        let tag = if input.trim().is_empty() { "Ready" } else if input_mode(input) == InputMode::Bash {
+    if state.chrome
+        && full_labels
+        && state.permission_mode == crate::permissions::PermissionMode::Default
+    {
+        let tag = if input.trim().is_empty() {
+            "Ready"
+        } else if input_mode(input) == InputMode::Bash {
             "Shell"
-        } else if input.trim_start().starts_with('/') { "Command" } else { "Draft" };
-        let available = if base.width() + right <= room { room - right } else { room };
+        } else if input.trim_start().starts_with('/') {
+            "Command"
+        } else {
+            "Draft"
+        };
+        let available = if base.width() + right <= room {
+            room - right
+        } else {
+            room
+        };
         let separator = if base.width() == 0 { "" } else { " · " };
         if tag.len() + Span::raw(separator).width() + base.width() <= available {
-            base.spans.insert(0, Span::styled(separator, dim_style(state)));
-            base.spans.insert(0, Span::styled(tag, state.theme.style("text").unwrap_or_default().add_modifier(Modifier::BOLD)));
+            base.spans
+                .insert(0, Span::styled(separator, dim_style(state)));
+            base.spans.insert(
+                0,
+                Span::styled(
+                    tag,
+                    state
+                        .theme
+                        .style("text")
+                        .unwrap_or_default()
+                        .add_modifier(Modifier::BOLD),
+                ),
+            );
         }
-        if tag == "Draft" && state.show_shortcut_hint && super::trailing_backslashes(input) % 2 == 0
+        if tag == "Draft"
+            && state.show_shortcut_hint
+            && super::trailing_backslashes(input) % 2 == 0
             && let Some(key) = submit_key(state)
         {
             let hint = format!(" · {key} to send");
@@ -2483,10 +2794,18 @@ fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize)
 /// map to the ansi theme's magenta / cyan / red
 /// (`src/utils/theme.ts:198-206`).
 pub(super) fn permission_mode_segment(state: &InteractiveState) -> Option<Line<'static>> {
-    mode_segment(state.permission_mode, &shortcut(state, "chat:cycleMode", "Chat", "shift+tab"), &state.theme)
+    mode_segment(
+        state.permission_mode,
+        &shortcut(state, "chat:cycleMode", "Chat", "shift+tab"),
+        &state.theme,
+    )
 }
 
-pub(super) fn mode_segment(mode: crate::permissions::PermissionMode, shortcut: &str, theme: &super::theme::Theme) -> Option<Line<'static>> {
+pub(super) fn mode_segment(
+    mode: crate::permissions::PermissionMode,
+    shortcut: &str,
+    theme: &super::theme::Theme,
+) -> Option<Line<'static>> {
     use crate::permissions::PermissionMode as Mode;
     let text = super::permission_mode_indicator_text(mode, shortcut)?;
     // `getModeColor` returns a theme KEY (`PermissionMode.ts:36-92`): plan ->
@@ -2731,7 +3050,7 @@ pub fn viewport_height(state: &InteractiveState, now: Instant) -> u16 {
             .buffer
             .area
             .height
-            .min(surface_row_limit(state) as u16);
+            .min(LayoutPlan::for_state(state).limit as u16);
     }
     if state.screen == Screen::Transcript {
         return transcript_frame_height(state.size.1);
@@ -2940,7 +3259,8 @@ mod transcript_frame_tests {
 
     #[test]
     fn expanded_layout_invalidation_and_budget() {
-        let mut state = InteractiveState::with_history(HistoryStore::in_memory("layout", None), (60, 20));
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("layout", None), (60, 20));
         state.screen = Screen::Transcript;
         state.show_all_in_transcript = true;
         state.push_transcript(TranscriptEntry::user("alpha beta"));
@@ -2956,7 +3276,10 @@ mod transcript_frame_tests {
         let narrow = transcript_rows_tagged(&state, 5, true);
         assert_eq!(&*layout.frame_rows(&state, 5).unwrap(), narrow.as_slice());
         state.show_all_in_transcript = false;
-        assert!(matches!(layout.frame_rows(&state, 5), Some(std::borrow::Cow::Owned(_))));
+        assert!(matches!(
+            layout.frame_rows(&state, 5),
+            Some(std::borrow::Cow::Owned(_))
+        ));
         assert!(layout.0.is_none());
         let enormous = TranscriptRow::hard(Line::from("x".repeat(4 * 1024 * 1024)), false, 0);
         assert!(!ExpandedLayout::fits(&[enormous], 1));
@@ -2967,10 +3290,19 @@ mod transcript_frame_tests {
         let mut renderer = crate::tty::InlineRenderer::new(Vec::new());
         let mut frame = Rendered::new(Buffer::empty(Rect::new(0, 0, 8, 1)), None);
         frame.buffer[(0, 0)].set_symbol("a");
-        let mut link = Hyperlink { row: 0, start: 0, end: 1, url: "https://a.test".into() };
-        let draw = |renderer: &mut crate::tty::InlineRenderer<Vec<u8>>, frame: &Rendered, link: &Hyperlink| {
+        let mut link = Hyperlink {
+            row: 0,
+            start: 0,
+            end: 1,
+            url: "https://a.test".into(),
+        };
+        let draw = |renderer: &mut crate::tty::InlineRenderer<Vec<u8>>,
+                    frame: &Rendered,
+                    link: &Hyperlink| {
             renderer.out.clear();
-            renderer.draw_in_viewport(frame, 3, std::slice::from_ref(link), (8, 4)).unwrap();
+            renderer
+                .draw_in_viewport(frame, 3, std::slice::from_ref(link), (8, 4))
+                .unwrap();
             String::from_utf8(renderer.out.clone()).unwrap()
         };
         assert!(draw(&mut renderer, &frame, &link).contains(&link.url));
@@ -2989,46 +3321,79 @@ mod transcript_frame_tests {
         use crate::tty::InlineRenderer;
         use std::hint::black_box;
         fn measure(name: &str, mut op: impl FnMut(usize)) {
-            for i in 0..8 { op(i); }
-            let mut ns: Vec<_> = (0..101).map(|i| {
-                let start = Instant::now();
+            for i in 0..8 {
                 op(i);
-                start.elapsed().as_nanos()
-            }).collect();
+            }
+            let mut ns: Vec<_> = (0..101)
+                .map(|i| {
+                    let start = Instant::now();
+                    op(i);
+                    start.elapsed().as_nanos()
+                })
+                .collect();
             ns.sort_unstable();
-            println!("{name}: median={} us p95={} us", ns[50] / 1000, ns[95] / 1000);
+            println!(
+                "{name}: median={} us p95={} us",
+                ns[50] / 1000,
+                ns[95] / 1000
+            );
         }
         let size = (100, 30);
-        let mut state = InteractiveState::with_history(HistoryStore::in_memory("bench", None), size);
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("bench", None), size);
         state.screen = Screen::Transcript;
         state.show_all_in_transcript = true;
         for i in 0..500 {
-            state.push_transcript(TranscriptEntry::assistant(format!("**message {i}** https://example.test/{i}\n{}", "wrapped text ".repeat(14))));
+            state.push_transcript(TranscriptEntry::assistant(format!(
+                "**message {i}** https://example.test/{i}\n{}",
+                "wrapped text ".repeat(14)
+            )));
         }
         let mut renderer = InlineRenderer::new(std::io::sink());
         measure("expanded scroll/layout+ink", |i| {
             state.scroll_offset = 300 + i;
             let rows = transcript_rows_tagged(&state, size.0, true);
             let frame = render_with_transcript_rows(&state, size.0, Instant::now(), Some(&rows));
-            renderer.draw_in_viewport(black_box(&frame), 3, &state.frame_links(), (100, 30)).unwrap();
+            renderer
+                .draw_in_viewport(black_box(&frame), 3, &state.frame_links(), (100, 30))
+                .unwrap();
         });
         let mut layout = ExpandedLayout::default();
         measure("expanded scroll/cached layout+ink", |i| {
             state.scroll_offset = 300 + i;
             let rows = layout.frame_rows(&state, size.0).unwrap();
             let frame = render_with_transcript_rows(&state, size.0, Instant::now(), Some(&rows));
-            renderer.draw_in_viewport(black_box(&frame), 3, &state.frame_links(), (100, 30)).unwrap();
+            renderer
+                .draw_in_viewport(black_box(&frame), 3, &state.frame_links(), (100, 30))
+                .unwrap();
         });
         let frame = render(&state, size.0, Instant::now());
         let mut changed = frame.clone();
         changed.buffer[(0, 0)].set_symbol("!");
         let links = state.frame_links();
         measure("unchanged ink (force conversion)", |_| {
-            if let Some((_, _, palette, _)) = &mut renderer.previous_input { *palette = -1; }
-            renderer.draw_in_viewport(black_box(&frame), 3, &links, (100, 30)).unwrap();
+            if let Some((_, _, palette, _)) = &mut renderer.previous_input {
+                *palette = -1;
+            }
+            renderer
+                .draw_in_viewport(black_box(&frame), 3, &links, (100, 30))
+                .unwrap();
         });
-        measure("unchanged ink", |_| renderer.draw_in_viewport(black_box(&frame), 3, &links, (100, 30)).unwrap());
-        measure("one cell ink", |i| renderer.draw_in_viewport(black_box(if i % 2 == 0 { &changed } else { &frame }), 3, &links, (100, 30)).unwrap());
+        measure("unchanged ink", |_| {
+            renderer
+                .draw_in_viewport(black_box(&frame), 3, &links, (100, 30))
+                .unwrap()
+        });
+        measure("one cell ink", |i| {
+            renderer
+                .draw_in_viewport(
+                    black_box(if i % 2 == 0 { &changed } else { &frame }),
+                    3,
+                    &links,
+                    (100, 30),
+                )
+                .unwrap()
+        });
     }
 
     #[test]
@@ -3208,7 +3573,8 @@ mod composer_frame_tests {
     use crate::tty::{HistoryStore, InputEvent, Suggestion, colour, keybindings, theme::Theme};
 
     fn editor() -> InteractiveState {
-        let mut state = InteractiveState::with_history(HistoryStore::in_memory("composer", None), (90, 12));
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("composer", None), (90, 12));
         state.chrome = true;
         state.show_welcome = false;
         state.theme = Theme::from_name("dark");
@@ -3224,7 +3590,10 @@ mod composer_frame_tests {
         assert_eq!(rows, plain_rows(&frame.buffer));
         assert_eq!(frame.buffer.area.height, viewport_height(state, now));
         assert!(rows.len() <= inline_row_limit(state.size.1));
-        assert!(rows.iter().all(|s| Span::raw(s).width() <= usize::from(state.size.0)));
+        assert!(
+            rows.iter()
+                .all(|s| Span::raw(s).width() <= usize::from(state.size.0))
+        );
         (frame, rows)
     }
 
@@ -3247,12 +3616,17 @@ mod composer_frame_tests {
             let (x, y) = frame.caret.unwrap();
             assert_eq!(x as usize, Span::raw(input_prefix(w, true)).width());
             assert!(usize::from(y) >= header.len());
-            if w >= 5 { assert_eq!(rows[y as usize], "❯"); }
+            if w >= 5 {
+                assert_eq!(rows[y as usize], "❯");
+            }
             match h {
                 24 => {
                     assert_eq!(header[0], format!("Claudex v{}", env!("CARGO_PKG_VERSION")));
                     let project_column = header[1].find("Project").unwrap();
-                    assert_eq!(header[1].trim_start().split_whitespace().next(), Some("Model"));
+                    assert_eq!(
+                        header[1].trim_start().split_whitespace().next(),
+                        Some("Model")
+                    );
                     let (before, _) = header[2].split_once(&state.project).unwrap();
                     assert_eq!(Span::raw(before).width(), project_column);
                     assert!(header[2].starts_with("Sonnet 4.6 · Team API"));
@@ -3283,15 +3657,24 @@ mod composer_frame_tests {
         state.resize(80, 24);
         state.project = "C:\\a\n东".into();
         state.identity.model = "模型👩‍💻".into();
-        state.identity.billing = "Work\x1b]8;;https://private.invalid/secret\x07\x1b]8;;\x07".into();
+        state.identity.billing =
+            "Work\x1b]8;;https://private.invalid/secret\x07\x1b]8;;\x07".into();
         let now = Instant::now();
         let header = |s: &InteractiveState| header_plain_rows(s, now).join("\n");
-        state.user_bindings.push(keybindings::Binding { context: Some("Chat".into()), chord: keybindings::parse_chord("enter"), action: None });
+        state.user_bindings.push(keybindings::Binding {
+            context: Some("Chat".into()),
+            chord: keybindings::parse_chord("enter"),
+            action: None,
+        });
         let hidden = header(&state);
         assert!(hidden.contains("Start · Type a question") && !hidden.contains("to send"));
         assert!(hidden.contains("模型👩‍💻 · Work") && hidden.contains("C:\\a 东"));
         assert!(!hidden.contains("private.invalid") && !hidden.contains('\x1b'));
-        state.user_bindings.push(keybindings::Binding { context: Some("Chat".into()), chord: keybindings::parse_chord("f8"), action: Some("chat:submit".into()) });
+        state.user_bindings.push(keybindings::Binding {
+            context: Some("Chat".into()),
+            chord: keybindings::parse_chord("f8"),
+            action: Some("chat:submit".into()),
+        });
         assert!(header(&state).contains("F8 to send"));
         state.show_shortcut_hint = false;
         assert!(!header(&state).contains("to send"));
@@ -3308,19 +3691,38 @@ mod composer_frame_tests {
         let (frame, rows) = draw(&state);
         let (x, y) = frame.caret.unwrap();
         assert_eq!(x, 2);
-        assert_eq!(frame.buffer[(0, y)].fg, state.theme.color("suggestion").unwrap());
-        assert!(rows.iter().any(|s| s.contains("Ready · ? for shortcuts") && s.contains("/effort")));
+        assert_eq!(
+            frame.buffer[(0, y)].fg,
+            state.theme.color("suggestion").unwrap()
+        );
+        assert!(
+            rows.iter()
+                .any(|s| s.contains("Ready · ? for shortcuts") && s.contains("/effort"))
+        );
         state.input.set_text("界e\u{301}");
         let (frame, rows) = draw(&state);
         assert_eq!(frame.caret.unwrap().0, 5);
-        assert!(rows.iter().any(|s| s.contains("Draft · F1 for shortcuts · Enter to send")));
-        state.user_bindings.push(keybindings::Binding { context: Some("Chat".into()), chord: keybindings::parse_chord("enter"), action: None });
+        assert!(
+            rows.iter()
+                .any(|s| s.contains("Draft · F1 for shortcuts · Enter to send"))
+        );
+        state.user_bindings.push(keybindings::Binding {
+            context: Some("Chat".into()),
+            chord: keybindings::parse_chord("enter"),
+            action: None,
+        });
         assert!(!draw(&state).1.join("\n").contains("to send"));
-        state.user_bindings.push(keybindings::Binding { context: Some("Chat".into()), chord: keybindings::parse_chord("f9"), action: Some("chat:submit".into()) });
+        state.user_bindings.push(keybindings::Binding {
+            context: Some("Chat".into()),
+            chord: keybindings::parse_chord("f9"),
+            action: Some("chat:submit".into()),
+        });
         assert!(draw(&state).1.join("\n").contains("F9 to send"));
         state.status = Some("host notice".into());
         let rows = draw(&state).1.join("\n");
-        assert!(rows.contains("host notice") && !rows.contains("Draft") && !rows.contains("to send"));
+        assert!(
+            rows.contains("host notice") && !rows.contains("Draft") && !rows.contains("to send")
+        );
         state.status = None;
         state.show_shortcut_hint = false;
         let rows = draw(&state).1.join("\n");
@@ -3343,7 +3745,10 @@ mod composer_frame_tests {
         assert_eq!(state.input.text(), draft);
 
         state.input.set_text("/");
-        state.set_suggestions(vec![Suggestion::command("alpha", "first"), Suggestion::command("界面", "second")]);
+        state.set_suggestions(vec![
+            Suggestion::command("alpha", "first"),
+            Suggestion::command("界面", "second"),
+        ]);
         state.apply(InputEvent::Down, now);
         for (width, height) in [(32, 10), (12, 5), (6, 4), (1, 3)] {
             state.resize(width, height);
@@ -3351,8 +3756,13 @@ mod composer_frame_tests {
             let (x, y) = frame.caret.unwrap();
             let focus = rows.iter().position(|s| s.starts_with(['›', '>'])).unwrap();
             assert!(focus > y as usize && x < width);
-            if width > 1 { assert!(rows[focus].contains("界面"), "{rows:?}"); }
-            assert_eq!(frame.buffer[(0, focus as u16)].fg, state.theme.color("suggestion").unwrap());
+            if width > 1 {
+                assert!(rows[focus].contains("界面"), "{rows:?}");
+            }
+            assert_eq!(
+                frame.buffer[(0, focus as u16)].fg,
+                state.theme.color("suggestion").unwrap()
+            );
         }
     }
 
@@ -3360,22 +3770,38 @@ mod composer_frame_tests {
     fn composer_frame_reader_shows_position_and_selection_without_changing_copy_or_links() {
         let mut state = editor();
         state.resize(70, 6);
-        state.set_transcript((0..18).map(|_| TranscriptEntry::assistant("界 https://a.test")).collect());
+        state.set_transcript(
+            (0..18)
+                .map(|_| TranscriptEntry::assistant("界 https://a.test"))
+                .collect(),
+        );
         state.set_screen(Screen::Transcript);
         state.scroll_offset = 0;
         let (reading, rows) = draw(&state);
         assert!(reading.caret.is_none());
-        assert!(rows[0].trim_start().starts_with("rows 1-") && rows[0].contains(" of 18"));
+        assert!(rows[0].contains("Conversation"));
+        assert!(rows[0].contains("rows 1-") && rows[0].contains(" of 18"));
         let links = state.frame_links().clone();
         assert!(!links.is_empty());
         let link = &links[0];
-        selection::start_selection(&mut state.selection, i32::from(link.start), i32::from(link.row));
-        selection::update_selection(&mut state.selection, i32::from(link.end - 1), i32::from(link.row));
+        selection::start_selection(
+            &mut state.selection,
+            i32::from(link.start),
+            i32::from(link.row),
+        );
+        selection::update_selection(
+            &mut state.selection,
+            i32::from(link.end - 1),
+            i32::from(link.row),
+        );
         let (_, selected) = draw(&state);
         assert!(selected[0].contains("Selected"));
         assert_eq!(rows[1..], selected[1..]);
         assert_eq!(state.frame_links().as_slice(), links.as_slice());
-        assert_eq!(state.selected_text(&selected).as_deref(), Some("https://a.test"));
+        assert_eq!(
+            state.selected_text(&selected).as_deref(),
+            Some("https://a.test")
+        );
         selection::clear_selection(&mut state.selection);
         state.resize(96, 6);
         assert!(draw(&state).1.last().unwrap().ends_with("Reading"));
@@ -3385,6 +3811,99 @@ mod composer_frame_tests {
         assert!(draw(&state).1[0].contains('/'));
         state.resize(9, 2);
         assert_eq!(draw(&state).1.len(), 1);
+    }
+
+    #[test]
+    fn compact_chrome_removes_editor_rules_before_the_prompt() {
+        let mut state = editor();
+        state.resize(32, 8);
+        state.input.set_text("hello");
+        let (frame, rows) = draw(&state);
+        assert!(frame.caret.is_some());
+        assert!(!rows.join("\n").contains("Ready"));
+        assert!(!rows.iter().any(|row| {
+            row.chars().count() >= usize::from(state.size.0) && row.chars().all(|ch| ch == '─')
+        }));
+    }
+
+    #[test]
+    fn running_tools_share_a_semantic_rail_and_compact_budget() {
+        let mut state = editor();
+        state.resize(32, 12);
+        let now = Instant::now();
+        for name in ["Read", "Search", "Bash", "PowerShell"] {
+            state.progress.begin(format!("tool-{name}"), name, now);
+        }
+        let lines = progress_lines(&state, now + std::time::Duration::from_secs(2), 32);
+        assert_eq!(lines.len(), 3);
+        let text = lines.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(!text.iter().any(|line| line.contains("Read")));
+        assert!(text.iter().any(|line| line.contains("Bash")));
+        assert!(text.last().unwrap().contains("2 more running"));
+        assert!(lines.iter().all(|line| line.width() <= 32));
+        assert_eq!(
+            lines[0].spans[1].style.fg,
+            state.theme.color("professionalBlue")
+        );
+    }
+
+    #[test]
+    fn chrome_transcript_spaces_blocks_and_marks_completed_tools() {
+        let mut state = editor();
+        state.resize(80, 16);
+        state.set_transcript(vec![
+            TranscriptEntry::user("请检查"),
+            TranscriptEntry::assistant("先运行测试"),
+            TranscriptEntry::tool_call("Bash", &serde_json::json!({"command": "cargo test"}))
+                .with_id("tool-1"),
+            TranscriptEntry::tool_result("test result: ok").with_id("tool-1"),
+            TranscriptEntry::assistant("测试通过"),
+        ]);
+        state.show_all_in_transcript = true;
+        state.set_screen(Screen::Transcript);
+        let rows = transcript_rows_tagged(&state, 80, true);
+        let text = rows
+            .iter()
+            .map(|row| row.line.to_string())
+            .collect::<Vec<_>>();
+        let user = text.iter().position(|row| row.contains("请检查")).unwrap();
+        let assistant = text
+            .iter()
+            .position(|row| row.contains("先运行测试"))
+            .unwrap();
+        let tool = text
+            .iter()
+            .position(|row| row.contains("Bash(cargo test)"))
+            .unwrap();
+        let final_reply = text
+            .iter()
+            .position(|row| row.contains("测试通过"))
+            .unwrap();
+        assert!(user < assistant && assistant < tool && tool < final_reply);
+        assert_eq!(text[assistant - 1], "");
+        assert_eq!(text[final_reply - 1], "");
+        assert_eq!(
+            rows[tool].line.spans[0].style.fg,
+            state.theme.color("success")
+        );
+
+        let (_, frame_rows) = draw(&state);
+        assert!(frame_rows[0].contains("Conversation"));
+    }
+
+    #[test]
+    fn narrow_assistant_metadata_stays_visible_without_overflow() {
+        let mut state = editor();
+        state.resize(32, 10);
+        state.set_transcript(vec![
+            TranscriptEntry::assistant("answer")
+                .with_timestamp(1_700_000_000_000)
+                .with_model("a-very-long-model-name-that-needs-truncation"),
+        ]);
+        state.set_screen(Screen::Transcript);
+        let rows = draw(&state).1;
+        assert!(rows.iter().any(|row| row.contains("a-very-long-model")));
+        assert!(rows.iter().all(|row| Span::raw(row.as_str()).width() <= 32));
     }
 }
 

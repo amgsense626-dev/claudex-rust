@@ -1,4 +1,6 @@
-use super::{TranscriptEntry, TranscriptKind, display_multiline_text, saved_transcript::saved_user_entry};
+use super::{
+    TranscriptEntry, TranscriptKind, display_multiline_text, saved_transcript::saved_user_entry,
+};
 use crate::session_jsonl::{self, EntryKind};
 
 #[derive(Default)]
@@ -10,8 +12,12 @@ pub(super) struct PreviewBody {
 impl PreviewBody {
     pub(super) fn push(&mut self, entry: &TranscriptEntry) {
         match entry.kind {
-            TranscriptKind::User | TranscriptKind::Assistant => self.push_text(entry.kind, &entry.text),
-            TranscriptKind::ToolResult if entry.id.is_none() => self.push_text(entry.kind, &entry.text),
+            TranscriptKind::User | TranscriptKind::Assistant => {
+                self.push_text(entry.kind, &entry.text)
+            }
+            TranscriptKind::ToolResult if entry.id.is_none() => {
+                self.push_text(entry.kind, &entry.text)
+            }
             _ => {}
         }
     }
@@ -36,7 +42,11 @@ impl PreviewBody {
                 self.lines.push(format!("{marker}{line}"));
             }
         } else {
-            self.lines.push(format!("{}{}", kind.marker(), text.trim().replace('\n', " ")));
+            self.lines.push(format!(
+                "{}{}",
+                kind.marker(),
+                text.trim().replace('\n', " ")
+            ));
         }
     }
 
@@ -57,7 +67,9 @@ impl PreviewBody {
             return;
         }
         match entry.kind {
-            EntryKind::Assistant => self.push_text(TranscriptKind::Assistant, &entry.text_content()),
+            EntryKind::Assistant => {
+                self.push_text(TranscriptKind::Assistant, &entry.text_content())
+            }
             EntryKind::User if !entry.has_tool_result() => {
                 self.push_body("user", &legacy_prompt_text(entry));
             }
@@ -67,7 +79,11 @@ impl PreviewBody {
 }
 
 fn legacy_prompt_text(entry: &session_jsonl::TranscriptEntry) -> String {
-    let parts = entry.blocks.iter().filter_map(session_jsonl::TranscriptBlock::as_text).collect();
+    let parts = entry
+        .blocks
+        .iter()
+        .filter_map(session_jsonl::TranscriptBlock::as_text)
+        .collect();
     session_jsonl::visible_prompt_blocks(parts).concat()
 }
 
@@ -85,18 +101,33 @@ mod tests {
             "private tail</ide_selection>\n正文",
         ]));
         preview.push_legacy(&user(&[
-            "<ide_selection>unclosed", "Docs: <ide_sel", "ection>literal</ide_selection>.",
+            "<ide_selection>unclosed",
+            "Docs: <ide_sel",
+            "ection>literal</ide_selection>.",
         ]));
-        assert_eq!(preview.lines, ["❯ 正文", "❯ Docs: <ide_selection>literal</ide_selection>."]);
+        assert_eq!(
+            preview.lines,
+            ["❯ 正文", "❯ Docs: <ide_selection>literal</ide_selection>."]
+        );
     }
 
     fn entry(role: &str, content: Value) -> session_jsonl::TranscriptEntry {
         let line = json!({"type":role, "message":{"role":role, "content":content}}).to_string();
-        session_jsonl::parse_transcript(Path::new("preview.jsonl"), &line).entries.remove(0)
+        session_jsonl::parse_transcript(Path::new("preview.jsonl"), &line)
+            .entries
+            .remove(0)
     }
 
     fn user(parts: &[&str]) -> session_jsonl::TranscriptEntry {
-        entry("user", json!(parts.iter().map(|text| json!({"type":"text", "text":text})).collect::<Vec<_>>()))
+        entry(
+            "user",
+            json!(
+                parts
+                    .iter()
+                    .map(|text| json!({"type":"text", "text":text}))
+                    .collect::<Vec<_>>()
+            ),
+        )
     }
 
     #[test]
@@ -105,12 +136,21 @@ mod tests {
             for i in 1..=open.len() {
                 for j in 0..=close.len() {
                     let message = user(&[
-                        "prefix: ", &open[..i], &format!("{}private", &open[i..]), " continuation ",
-                        &close[..j], &format!("{}\n  public <entry>literal</entry>", &close[j..]), " end",
+                        "prefix: ",
+                        &open[..i],
+                        &format!("{}private", &open[i..]),
+                        " continuation ",
+                        &close[..j],
+                        &format!("{}\n  public <entry>literal</entry>", &close[j..]),
+                        " end",
                     ]);
                     let mut preview = PreviewBody::default();
                     preview.push_legacy(&message);
-                    assert_eq!(preview.lines, ["❯ prefix:   public <entry>literal</entry> end"], "{open} split at {i}/{j}");
+                    assert_eq!(
+                        preview.lines,
+                        ["❯ prefix:   public <entry>literal</entry> end"],
+                        "{open} split at {i}/{j}"
+                    );
                     assert_eq!(preview.messages, 1);
                 }
             }
@@ -119,21 +159,42 @@ mod tests {
 
     #[test]
     fn adjacent_text_and_nonprefix_markup_remain_literal() {
-        let parts = ["One ", "<ide_selection>first</ide_selection><ide_opened_file>second",
-            "</ide_opened_file>\nTwo  ", "words: <system-reminder>literal", " XML</system-reminder>",
-            " + <ide_selection>documentation</ide_selection> <entry>keep</entry>"];
+        let parts = [
+            "One ",
+            "<ide_selection>first</ide_selection><ide_opened_file>second",
+            "</ide_opened_file>\nTwo  ",
+            "words: <system-reminder>literal",
+            " XML</system-reminder>",
+            " + <ide_selection>documentation</ide_selection> <entry>keep</entry>",
+        ];
         let mut preview = PreviewBody::default();
         preview.push_legacy(&user(&parts));
-        assert_eq!(preview.lines, ["❯ One Two  words: <system-reminder>literal XML</system-reminder> + <ide_selection>documentation</ide_selection> <entry>keep</entry>"]);
+        assert_eq!(
+            preview.lines,
+            [
+                "❯ One Two  words: <system-reminder>literal XML</system-reminder> + <ide_selection>documentation</ide_selection> <entry>keep</entry>"
+            ]
+        );
     }
 
     #[test]
     fn unterminated_prefix_does_not_consume_a_sibling_or_a_later_message() {
         let mut preview = PreviewBody::default();
-        preview.push_legacy(&user(&["<ide_selection>private", "Actual prompt. ", " <ide_selection>next context", "</ide_selection>Next prompt."]));
+        preview.push_legacy(&user(&[
+            "<ide_selection>private",
+            "Actual prompt. ",
+            " <ide_selection>next context",
+            "</ide_selection>Next prompt.",
+        ]));
         preview.push_legacy(&user(&["<system-reminder>dangling"]));
         preview.push_legacy(&user(&["Show the literal </system-reminder> here."]));
-        assert_eq!(preview.lines, ["❯ Actual prompt. Next prompt.", "❯ Show the literal </system-reminder> here."]);
+        assert_eq!(
+            preview.lines,
+            [
+                "❯ Actual prompt. Next prompt.",
+                "❯ Show the literal </system-reminder> here."
+            ]
+        );
         assert_eq!(preview.messages, 2);
     }
 
@@ -147,14 +208,29 @@ mod tests {
         meta.is_compact_summary = true;
         preview.push_legacy(&meta);
         preview.push_legacy(&entry("user", json!([{"type":"tool_result","content":"private result"}, {"type":"text","text":"private sibling"}])));
-        preview.push_legacy(&entry("user", json!([{"type":"document","source":{"data":"private document"}}])));
+        preview.push_legacy(&entry(
+            "user",
+            json!([{"type":"document","source":{"data":"private document"}}]),
+        ));
         preview.push_legacy(&entry("user", json!([
             {"type":"text","text":"<local-command-caveat>private"}, {"type":"image","source":{"data":"private image"}},
             {"type":"text","text":"</local-command-caveat>\n<command-name>/cost</command-name>"}
         ])));
-        preview.push_legacy(&user(&["<local-command-stdout>Saved cost</local-command-stdout>"]));
-        preview.push_legacy(&entry("assistant", json!("<ide_selection>literal answer</ide_selection>")));
-        assert_eq!(preview.lines, ["❯ /cost", "  ⎿  Saved cost", "● <ide_selection>literal answer</ide_selection>"]);
+        preview.push_legacy(&user(&[
+            "<local-command-stdout>Saved cost</local-command-stdout>",
+        ]));
+        preview.push_legacy(&entry(
+            "assistant",
+            json!("<ide_selection>literal answer</ide_selection>"),
+        ));
+        assert_eq!(
+            preview.lines,
+            [
+                "❯ /cost",
+                "  ⎿  Saved cost",
+                "● <ide_selection>literal answer</ide_selection>"
+            ]
+        );
         assert_eq!(preview.messages, 3);
     }
 }

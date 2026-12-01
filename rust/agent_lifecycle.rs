@@ -7,10 +7,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 /// Lifecycle state of an agent during execution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AgentLifecycleState {
     /// Definition loaded, not yet started
     Created,
@@ -112,6 +112,7 @@ pub struct AgentLifecycle {
     state_history: Vec<(AgentLifecycleState, Instant)>,
     pause_token: Option<PauseToken>,
     cleanup_handlers: Vec<Box<dyn CleanupHandler>>,
+    cleanup_completed: Vec<bool>,
 }
 
 impl AgentLifecycle {
@@ -123,6 +124,7 @@ impl AgentLifecycle {
             state_history: vec![(AgentLifecycleState::Created, now)],
             pause_token: None,
             cleanup_handlers: Vec::new(),
+            cleanup_completed: Vec::new(),
         }
     }
 
@@ -161,26 +163,38 @@ impl AgentLifecycle {
             // Terminal states can't transition
             (Failed, _) | (Stopped, _) | (Cancelled, _) => false,
 
-            // Created -> Starting
-            (Created, Starting) => true,
+            // Cancellation and startup failure are terminal outcomes even if a
+            // worker never reached Running.
+            (Created, Starting)
+            | (Created, Stopping)
+            | (Created, Failed)
+            | (Created, Cancelled) => true,
 
-            // Starting -> Running or Failed
-            (Starting, Running) | (Starting, Failed) => true,
+            // Startup may finish, be interrupted, or fail.
+            (Starting, Running)
+            | (Starting, Stopping)
+            | (Starting, Failed)
+            | (Starting, Cancelled) => true,
 
             // Running -> anything except Created/Starting
-            (Running, Paused) | (Running, WaitingForInput) | (Running, Stopping)
-            | (Running, Failed) | (Running, Cancelled) => true,
+            (Running, Paused)
+            | (Running, WaitingForInput)
+            | (Running, Stopping)
+            | (Running, Failed)
+            | (Running, Cancelled) => true,
 
             // Paused -> Running, Stopping, Failed, Cancelled
-            (Paused, Running) | (Paused, Stopping) | (Paused, Failed)
-            | (Paused, Cancelled) => true,
+            (Paused, Running) | (Paused, Stopping) | (Paused, Failed) | (Paused, Cancelled) => true,
 
             // WaitingForInput -> Running, Stopping, Failed, Cancelled
-            (WaitingForInput, Running) | (WaitingForInput, Stopping)
-            | (WaitingForInput, Failed) | (WaitingForInput, Cancelled) => true,
+            (WaitingForInput, Running)
+            | (WaitingForInput, Stopping)
+            | (WaitingForInput, Failed)
+            | (WaitingForInput, Cancelled) => true,
 
-            // Stopping -> Stopped, Failed
-            (Stopping, Stopped) | (Stopping, Failed) => true,
+            // Cleanup can finish normally or report a failure/cancellation
+            // without pretending the run is still active.
+            (Stopping, Stopped) | (Stopping, Failed) | (Stopping, Cancelled) => true,
 
             _ => false,
         }
@@ -257,16 +271,33 @@ impl AgentLifecycle {
     /// Register cleanup handler
     pub fn register_cleanup(&mut self, handler: Box<dyn CleanupHandler>) {
         self.cleanup_handlers.push(handler);
+        self.cleanup_completed.push(false);
     }
 
-    /// Execute all cleanup handlers
-    pub fn cleanup(&self) -> Result<()> {
-        for handler in &self.cleanup_handlers {
-            handler
-                .cleanup(&self.agent_id, self.state)
-                .with_context(|| format!("Cleanup handler '{}' failed", handler.name()))?;
+    /// Execute every cleanup handler that has not already succeeded.
+    ///
+    /// A failing handler must not prevent later resources from being released.
+    /// Successful handlers are marked complete so a retry after a partial
+    /// failure only runs the remaining work.
+    pub fn cleanup(&mut self) -> Result<()> {
+        let mut failures = Vec::new();
+        for (index, handler) in self.cleanup_handlers.iter().enumerate() {
+            if self.cleanup_completed[index] {
+                continue;
+            }
+            match handler.cleanup(&self.agent_id, self.state) {
+                Ok(()) => self.cleanup_completed[index] = true,
+                Err(error) => failures.push(format!(
+                    "Cleanup handler '{}' failed: {error:#}",
+                    handler.name()
+                )),
+            }
         }
-        Ok(())
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            bail!("{}", failures.join("; "))
+        }
     }
 
     /// Get state history
@@ -313,20 +344,26 @@ impl AgentLifecycleManager {
 
     /// Transition agent to new state
     pub fn transition(&mut self, agent_id: &str, to: AgentLifecycleState) -> Result<()> {
-        let lifecycle = self
-            .agents
-            .get_mut(agent_id)
-            .with_context(|| format!("Agent {} not found in lifecycle manager", agent_id))?;
-
-        let event = lifecycle.transition(to)?;
-
-        // Run cleanup if transitioning to terminal state
-        if to.is_terminal() {
-            lifecycle.cleanup()?;
+        let (mut event, cleanup_result) = {
+            let lifecycle = self
+                .agents
+                .get_mut(agent_id)
+                .with_context(|| format!("Agent {} not found in lifecycle manager", agent_id))?;
+            let event = lifecycle.transition(to)?;
+            let cleanup_result = if to.is_terminal() {
+                lifecycle.cleanup()
+            } else {
+                Ok(())
+            };
+            (event, cleanup_result)
+        };
+        if let Err(error) = &cleanup_result {
+            event
+                .metadata
+                .insert("cleanup_error".to_owned(), format!("{error:#}"));
         }
-
         self.log_event(event);
-        Ok(())
+        cleanup_result
     }
 
     /// Pause agent execution
@@ -417,7 +454,7 @@ impl AgentLifecycleManager {
     pub fn remove_agent(&mut self, agent_id: &str) -> Result<AgentLifecycle> {
         let lifecycle = self
             .agents
-            .remove(agent_id)
+            .get(agent_id)
             .with_context(|| format!("Agent {} not found", agent_id))?;
 
         if !lifecycle.state().is_terminal() {
@@ -428,7 +465,9 @@ impl AgentLifecycleManager {
             );
         }
 
-        Ok(lifecycle)
+        self.agents
+            .remove(agent_id)
+            .with_context(|| format!("Agent {} disappeared during removal", agent_id))
     }
 
     /// Log lifecycle event
@@ -454,11 +493,7 @@ impl AgentLifecycleManager {
 
     /// Get all recent events
     pub fn get_all_events(&self, limit: usize) -> Vec<&LifecycleEvent> {
-        self.event_log
-            .iter()
-            .rev()
-            .take(limit)
-            .collect()
+        self.event_log.iter().rev().take(limit).collect()
     }
 
     /// Count agents by state
@@ -570,10 +605,17 @@ mod tests {
         let mut manager = AgentLifecycleManager::new();
 
         manager.create_agent("agent1".to_string()).unwrap();
-        assert_eq!(manager.get_state("agent1"), Some(AgentLifecycleState::Created));
+        assert_eq!(
+            manager.get_state("agent1"),
+            Some(AgentLifecycleState::Created)
+        );
 
-        manager.transition("agent1", AgentLifecycleState::Starting).unwrap();
-        manager.transition("agent1", AgentLifecycleState::Running).unwrap();
+        manager
+            .transition("agent1", AgentLifecycleState::Starting)
+            .unwrap();
+        manager
+            .transition("agent1", AgentLifecycleState::Running)
+            .unwrap();
 
         assert_eq!(manager.active_count(), 1);
 
@@ -587,14 +629,24 @@ mod tests {
         let mut manager = AgentLifecycleManager::new();
 
         manager.create_agent("agent1".to_string()).unwrap();
-        manager.transition("agent1", AgentLifecycleState::Starting).unwrap();
-        manager.transition("agent1", AgentLifecycleState::Running).unwrap();
+        manager
+            .transition("agent1", AgentLifecycleState::Starting)
+            .unwrap();
+        manager
+            .transition("agent1", AgentLifecycleState::Running)
+            .unwrap();
 
         let token = manager.pause_agent("agent1").unwrap();
-        assert_eq!(manager.get_state("agent1"), Some(AgentLifecycleState::Paused));
+        assert_eq!(
+            manager.get_state("agent1"),
+            Some(AgentLifecycleState::Paused)
+        );
 
         manager.resume_agent("agent1", token).unwrap();
-        assert_eq!(manager.get_state("agent1"), Some(AgentLifecycleState::Running));
+        assert_eq!(
+            manager.get_state("agent1"),
+            Some(AgentLifecycleState::Running)
+        );
     }
 
     #[test]

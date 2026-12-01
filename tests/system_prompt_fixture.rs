@@ -256,6 +256,30 @@ fn user_text_blocks(body: &Value) -> impl Iterator<Item = &str> {
         .map(|block| block["text"].as_str().unwrap())
 }
 
+fn request_text(body: &Value) -> String {
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|message| match &message["content"] {
+            Value::String(text) => vec![text.as_str()],
+            Value::Array(blocks) => blocks
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn reminders<'a>(body: &'a Value, heading: &str) -> Vec<&'a str> {
+    user_text_blocks(body)
+        .filter_map(reminder_body)
+        .filter(|text| text.lines().next() == Some(heading))
+        .collect()
+}
+
 fn reminder_body(text: &str) -> Option<&str> {
     text.strip_prefix("<system-reminder>\n")?
         .trim_end_matches('\n')
@@ -615,7 +639,13 @@ fn default_append_is_two_newlines_and_only_suffix_metadata_survives_resume() {
         );
         assert_current_date_context(&body);
         assert_eq!(prompt.lines().filter(|line| *line == "# System").count(), 1);
-        assert_eq!(prompt.lines().filter(|line| *line == "# Environment").count(), 1);
+        assert_eq!(
+            prompt
+                .lines()
+                .filter(|line| *line == "# Environment")
+                .count(),
+            1
+        );
     }
     assert_no_default_or_meta_snapshot(&stored(root, "d5e6f7a8-d3e4-4cb9-8ed5-e6f708192a3b"));
     let rejected = cli(

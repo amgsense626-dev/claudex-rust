@@ -33,7 +33,10 @@ const LANGUAGES: &[&str] = &[
     "python",
     "py",
     "json",
-    "html", "htm", "svg", "xml",
+    "html",
+    "htm",
+    "svg",
+    "xml",
 ];
 
 #[derive(Clone, Copy, Debug, Default)]

@@ -50,7 +50,6 @@ use serde_json::{Value, json};
 use crate::agents::{
     AgentDefinition, AgentToolInput, BackgroundAgentHandle, SubagentOutcome, SubagentRequest,
     SubagentRunOptions, SubagentRunner, SubagentTextBlock, SubagentUsage, build_subagent_request,
-    keep_or_remove_agent_worktree,
 };
 use crate::api::{
     ApiClient, CancellationToken, ContentBlock, CredentialRefresher,
@@ -604,25 +603,50 @@ struct ParentTurn {
 
 impl ParentTurn {
     fn child_options(&self, child_effort: Option<&str>, tools: Vec<ToolDefinition>) -> RichOptions {
-        let off = self.thinking_mode.as_deref() == Some("disabled")
+        let disabled = |tools: Vec<ToolDefinition>| RichOptions {
+            tools,
+            thinking_mode: Some("disabled".into()),
+            ..Default::default()
+        };
+        // The parent's hard close is absolute: env cannot re-enable it.
+        if self.thinking_mode.as_deref() == Some("disabled")
             || self.effort.as_deref() == Some("none")
-            || child_effort == Some("none")
-            || crate::config::env_truthy("CLAUDE_CODE_DISABLE_THINKING");
-        if off {
-            return RichOptions {
-                tools,
-                thinking_mode: Some("disabled".into()),
-                ..Default::default()
-            };
+            || crate::config::env_truthy("CLAUDE_CODE_DISABLE_THINKING")
+        {
+            return disabled(tools);
         }
+        // A child request is resolved like a fresh one, so `EffortEnv` is
+        // reapplied here instead of inheriting the parent's already-resolved
+        // value. `auto` suppresses every level; a concrete env level outranks
+        // the agent's explicit effort; only when the env is unset do the agent
+        // and then the parent get a say.
+        let reasoning_effort = match crate::model_runtime::EffortEnv::from_env() {
+            Some(crate::model_runtime::EffortEnv::Auto) => None,
+            Some(crate::model_runtime::EffortEnv::Level(level)) => Some(level),
+            None => {
+                let chosen = child_effort.or(self.effort.as_deref());
+                if chosen == Some("none") {
+                    return disabled(tools);
+                }
+                chosen.map(str::to_owned)
+            }
+        };
         RichOptions {
             tools,
             thinking_mode: self.thinking_mode.clone(),
             thinking_budget_tokens: self.budget,
-            reasoning_effort: child_effort.or(self.effort.as_deref()).map(str::to_owned),
+            reasoning_effort,
             ..Default::default()
         }
     }
+}
+
+fn resolve_max_turns(requested: Option<u32>, fallback: Option<u32>) -> Result<Option<u32>> {
+    let max_turns = requested.or(fallback);
+    if max_turns == Some(0) {
+        bail!("subagent max_turns must be greater than zero");
+    }
+    Ok(max_turns)
 }
 
 /// The production runner. Injected with
@@ -671,6 +695,9 @@ pub struct SubagentRunnerImpl {
     /// carries it onto the detached thread — before that, a background run had
     /// no hook set at all and its tool calls fired nothing.
     hooks: Option<crate::hooks::ProcessHooks>,
+    /// Lifecycle, resource, health and diagnostics state shared by inline and
+    /// background runs.
+    runtime_monitor: Arc<Mutex<crate::agent_diagnostics::AgentRuntimeMonitor>>,
 }
 
 impl SubagentRunnerImpl {
@@ -693,6 +720,9 @@ impl SubagentRunnerImpl {
             output_mirror: None,
             notification_sink: None,
             hooks: None,
+            runtime_monitor: Arc::new(Mutex::new(
+                crate::agent_diagnostics::AgentRuntimeMonitor::new(),
+            )),
         }
     }
 
@@ -771,6 +801,36 @@ impl SubagentRunnerImpl {
         self
     }
 
+    /// Configure the limits enforced by the production runtime monitor. The
+    /// runner enforces the request's own `max_turns` separately because output
+    /// token recovery does not consume a requested turn.
+    pub fn with_agent_resource_limits(
+        mut self,
+        limits: crate::agent_execution::ResourceLimits,
+    ) -> Self {
+        self.runtime_monitor = Arc::new(Mutex::new(
+            crate::agent_diagnostics::AgentRuntimeMonitor::new().with_resource_limits(limits),
+        ));
+        self
+    }
+
+    /// The latest text diagnostic for a completed or failed run.
+    pub fn agent_diagnostics_text(&self, agent_id: &str) -> Option<String> {
+        self.runtime_monitor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last_diagnostics(agent_id)
+            .map(str::to_owned)
+    }
+
+    /// System-wide metrics/health summary for all runs observed by this runner.
+    pub fn agent_system_summary(&self) -> String {
+        self.runtime_monitor
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .system_summary()
+    }
+
     /// A copy of this runner for one detached background run, carrying the
     /// host, client factory, credential plumbing and cancel probe, with the
     /// handle's output file installed as the transcript mirror.
@@ -791,6 +851,7 @@ impl SubagentRunnerImpl {
             // The detached run fires the same hook set the inline one would;
             // without this the background thread had no hooks at all.
             hooks: self.hooks.clone(),
+            runtime_monitor: Arc::clone(&self.runtime_monitor),
         }
     }
 
@@ -899,6 +960,54 @@ fn child_tool_requires_interaction(tool_name: &str) -> bool {
     matches!(tool_name, "AskUserQuestion" | "ExitPlanMode")
 }
 
+/// One tool-call timeout. On expiry it flips the run's in-flight cancellation
+/// flag, which both local hosts and child MCP tools poll.
+struct ToolTimeout {
+    expired: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    monitor: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ToolTimeout {
+    fn new(duration: std::time::Duration, cancelled: Arc<AtomicBool>) -> Self {
+        let expired = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let thread_expired = Arc::clone(&expired);
+        let thread_done = Arc::clone(&done);
+        let monitor = std::thread::spawn(move || {
+            let deadline = Instant::now() + duration;
+            while !thread_done.load(Ordering::Acquire) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    thread_expired.store(true, Ordering::Release);
+                    cancelled.store(true, Ordering::Release);
+                    break;
+                }
+                std::thread::park_timeout(remaining.min(std::time::Duration::from_millis(20)));
+            }
+        });
+        Self {
+            expired,
+            done,
+            monitor: Some(monitor),
+        }
+    }
+
+    fn expired(&self) -> bool {
+        self.expired.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for ToolTimeout {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(thread) = self.monitor.take() {
+            thread.thread().unpark();
+            let _ = thread.join();
+        }
+    }
+}
+
 impl SubagentRunner for SubagentRunnerImpl {
     fn set_parent_turn(&self, model: String, options: &RichOptions) {
         *self.parent_turn.lock().unwrap_or_else(|e| e.into_inner()) = ParentTurn {
@@ -955,6 +1064,61 @@ impl SubagentRunnerImpl {
         if cancelled() {
             bail!("subagent run cancelled");
         }
+        let max_turns = resolve_max_turns(request.max_turns, self.default_max_turns)?;
+        let monitor =
+            crate::agent_diagnostics::AgentRuntimeMonitor::start(&self.runtime_monitor, request)?;
+        let result = self.run_with_seed_inner(
+            request,
+            granted_tools,
+            seed,
+            foreground_cancel,
+            max_turns,
+            &monitor,
+        );
+        match result {
+            Ok(outcome) => {
+                let report = monitor.finish(
+                    crate::agent_diagnostics::AgentTerminalOutcome::Completed,
+                    None,
+                )?;
+                if let Some(cleanup_error) = report.cleanup_error {
+                    bail!("subagent completed but lifecycle cleanup failed: {cleanup_error}");
+                }
+                Ok(outcome)
+            }
+            Err(error) => {
+                let externally_cancelled = cancelled();
+                if externally_cancelled {
+                    monitor.cancel();
+                }
+                monitor.record_error("agent_execution", &format!("{error:#}"));
+                let outcome = if externally_cancelled {
+                    crate::agent_diagnostics::AgentTerminalOutcome::Cancelled
+                } else {
+                    crate::agent_diagnostics::AgentTerminalOutcome::Failed
+                };
+                let report = monitor.finish(outcome, Some(format!("{error:#}")));
+                if let Err(settlement_error) = report {
+                    return Err(error.context(format!(
+                        "agent lifecycle settlement also failed: {settlement_error:#}"
+                    )));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn run_with_seed_inner(
+        &self,
+        request: &SubagentRequest,
+        granted_tools: &[String],
+        seed: Option<ResumedSeed>,
+        foreground_cancel: Option<&CancellationToken>,
+        max_turns: Option<u32>,
+        monitor: &crate::agent_diagnostics::AgentRunMonitor,
+    ) -> Result<SubagentOutcome> {
+        let cancelled =
+            || self.cancelled() || foreground_cancel.is_some_and(CancellationToken::is_cancelled);
         let (resumed_messages, mut budget_state, budget, hook_contexts) = match seed {
             Some(seed) => (seed.messages, seed.state, seed.budget, seed.hook_contexts),
             None => (Vec::new(), None, ResumeBudget::default(), Vec::new()),
@@ -1009,12 +1173,14 @@ impl SubagentRunnerImpl {
         let cancel = CancellationToken::new();
         let session_cancel = self.cancel.clone();
         let call_cancel = foreground_cancel.cloned();
-        let cancellation_probe: Option<CancelProbe> = match call_cancel {
-            Some(call_cancel) => Some(Arc::new(move || {
-                call_cancel.is_cancelled() || session_cancel.as_ref().is_some_and(|probe| probe())
-            })),
-            None => session_cancel,
-        };
+        let monitor_for_cancel = monitor.clone();
+        let cancellation_probe: Option<CancelProbe> = Some(Arc::new(move || {
+            call_cancel
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+                || session_cancel.as_ref().is_some_and(|probe| probe())
+                || monitor_for_cancel.is_timed_out()
+        }));
         let cancellation = RunCancellation::new(cancellation_probe, Some(cancel.clone()));
         let mut child_mcp = child_mcp::ChildMcp::connect(
             &self.mcp_entries,
@@ -1111,7 +1277,6 @@ impl SubagentRunnerImpl {
             messages.push(RichMessage::meta_blocks(vec![ContentBlock::Text(context)]));
         }
 
-        let max_turns = request.max_turns.or(self.default_max_turns);
         let mut turns: u32 = 0;
         let mut output_limit_recoveries: usize = 0;
         let mut total_tool_use_count: u64 = 0;
@@ -1123,6 +1288,7 @@ impl SubagentRunnerImpl {
                 cancel.cancel();
             }
             cancel.check()?;
+            monitor.begin_turn()?;
             turns += 1;
             options.tools = crate::tool_discovery::request_tools(
                 &all_definitions,
@@ -1162,16 +1328,28 @@ impl SubagentRunnerImpl {
                     )),
                 );
             }
-            let turn = client.send_rich(&request_messages, &options, &cancel)?;
+            let turn_started = Instant::now();
+            let mut turn = client.send_rich(&request_messages, &options, &cancel)?;
+            let turn_duration = turn_started.elapsed();
+            let turn_usage = turn
+                .usage
+                .as_ref()
+                .map(usage_from_value)
+                .unwrap_or_default();
             // Same withheld-output-limit recovery as the parent's turn loop: a
             // subagent runs legacy's `query()` too, so an output cut is resumed
             // rather than reported as a failure. See `api::is_output_limit_stop`
             // for which stop reasons qualify.
-            let mut turn = turn;
             if let Some(resume) = turn.status.output_limit_recovery() {
                 if turn.tool_calls.is_empty()
                     && output_limit_recoveries >= MAX_OUTPUT_TOKENS_RECOVERY_LIMIT
                 {
+                    let _ = monitor.complete_turn(
+                        turn_usage.input_tokens,
+                        turn_usage.output_tokens,
+                        turn_duration,
+                        false,
+                    );
                     bail!(turn.status.exhausted_recovery_message(
                         client.settings_snapshot().effective_max_tokens()
                     ));
@@ -1181,9 +1359,7 @@ impl SubagentRunnerImpl {
                     output_limit_recoveries += 1;
                     // The cut turn still billed its tokens, so account for them
                     // exactly as the completed path below does.
-                    if let Some(value) = &turn.usage {
-                        usage = usage_from_value(value);
-                    }
+                    usage.add_assign(&turn_usage);
                     if let Some(parent) = &parent_tool_use_id {
                         crate::tty::note_agent_tokens(parent, usage.total_tokens());
                     }
@@ -1202,20 +1378,53 @@ impl SubagentRunnerImpl {
                 }
             }
             match &turn.status {
-                TurnStatus::Completed => {}
-                TurnStatus::Cancelled => bail!("subagent run cancelled"),
-                status => bail!(
-                    "subagent provider turn failed: {}",
-                    status.failure_reason().expect("incomplete turn")
-                ),
+                TurnStatus::Completed => {
+                    monitor.complete_turn(
+                        turn_usage.input_tokens,
+                        turn_usage.output_tokens,
+                        turn_duration,
+                        true,
+                    )?;
+                }
+                TurnStatus::Cancelled => {
+                    let _ = monitor.complete_turn(
+                        turn_usage.input_tokens,
+                        turn_usage.output_tokens,
+                        turn_duration,
+                        false,
+                    );
+                    monitor.record_error("provider_cancelled", "subagent run cancelled");
+                    bail!("subagent run cancelled");
+                }
+                TurnStatus::Failed(reason) | TurnStatus::Incomplete(reason) => {
+                    let _ = monitor.complete_turn(
+                        turn_usage.input_tokens,
+                        turn_usage.output_tokens,
+                        turn_duration,
+                        false,
+                    );
+                    monitor.record_error("provider_failure", reason);
+                    bail!("subagent provider turn failed: {reason}")
+                }
+                TurnStatus::TruncatedToolBatch => {
+                    let _ = monitor.complete_turn(
+                        turn_usage.input_tokens,
+                        turn_usage.output_tokens,
+                        turn_duration,
+                        false,
+                    );
+                    monitor.record_error("provider_failure", crate::api::TRUNCATED_TOOL_BATCH);
+                    bail!(
+                        "subagent provider turn failed: {}",
+                        crate::api::TRUNCATED_TOOL_BATCH
+                    )
+                }
             }
             transcript
                 .append_turn(&turn, &request.cwd)
                 .context("could not write a subagent assistant turn to its transcript")?;
             assistant_texts.push(text_blocks(&turn));
-            if let Some(value) = &turn.usage {
-                usage = usage_from_value(value);
-            }
+            usage.add_assign(&turn_usage);
             if let Some(parent) = &parent_tool_use_id {
                 crate::tty::note_agent_tokens(parent, usage.total_tokens());
             }
@@ -1236,6 +1445,8 @@ impl SubagentRunnerImpl {
                     cancel.cancel();
                 }
                 cancel.check()?;
+                monitor.begin_tool_call()?;
+                let tool_started = Instant::now();
                 // Legacy's child runs the same `toolExecution` the parent does,
                 // so a session hook's `PreToolUse` answer decides a subagent's
                 // call exactly as it decides the parent's. The parent's shape is
@@ -1266,6 +1477,12 @@ impl SubagentRunnerImpl {
                             hook_permission = permission;
                             match outcome {
                                 crate::hooks::HookOutcome::Block { reason } => {
+                                    monitor.complete_tool_call(
+                                        &call.name,
+                                        tool_started.elapsed(),
+                                        false,
+                                        Some(reason.clone()),
+                                    )?;
                                     results.push(ContentBlock::ToolResult(ToolResult::failure(
                                         &call.id,
                                         format!("tool blocked by hook: {reason}"),
@@ -1274,6 +1491,15 @@ impl SubagentRunnerImpl {
                                 }
                                 crate::hooks::HookOutcome::Modified { payload } => {
                                     if !payload.is_object() {
+                                        monitor.complete_tool_call(
+                                            &call.name,
+                                            tool_started.elapsed(),
+                                            false,
+                                            Some(
+                                                "hook modification requires object tool input"
+                                                    .to_owned(),
+                                            ),
+                                        )?;
                                         results.push(ContentBlock::ToolResult(
                                             ToolResult::failure(
                                                 &call.id,
@@ -1289,6 +1515,12 @@ impl SubagentRunnerImpl {
                             }
                         }
                         Err(error) => {
+                            monitor.complete_tool_call(
+                                &call.name,
+                                tool_started.elapsed(),
+                                false,
+                                Some(format!("{error:#}")),
+                            )?;
                             results.push(ContentBlock::ToolResult(ToolResult::failure(
                                 &call.id,
                                 format!("pre-tool hook failed: {error:#}"),
@@ -1298,6 +1530,13 @@ impl SubagentRunnerImpl {
                     }
                 }
                 if !advertised {
+                    let error = format!("No such tool available: {}", actual.name);
+                    monitor.complete_tool_call(
+                        &call.name,
+                        tool_started.elapsed(),
+                        false,
+                        Some(error),
+                    )?;
                     results.push(ContentBlock::ToolResult(ToolResult::failure(
                         &actual.id,
                         format!(
@@ -1368,39 +1607,93 @@ impl SubagentRunnerImpl {
                         &deferred,
                         &[],
                     ) {
-                        Ok(raw) => {
-                            let value: Value = serde_json::from_str(&raw)?;
-                            let names: Vec<_> = value["matches"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|v| v.as_str().map(str::to_owned))
-                                .collect();
-                            if names.is_empty() {
-                                results.push(ContentBlock::ToolResult(ToolResult::success(
-                                    &call.id,
-                                    "No matching deferred tools found",
-                                )));
-                            } else {
-                                results.push(ContentBlock::ToolReferences {
-                                    id: call.id.clone(),
-                                    names,
-                                });
+                        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                            Ok(value) => {
+                                let names: Vec<_> = value["matches"]
+                                    .as_array()
+                                    .into_iter()
+                                    .flatten()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect();
+                                if names.is_empty() {
+                                    results.push(ContentBlock::ToolResult(ToolResult::success(
+                                        &call.id,
+                                        "No matching deferred tools found",
+                                    )));
+                                } else {
+                                    results.push(ContentBlock::ToolReferences {
+                                        id: call.id.clone(),
+                                        names,
+                                    });
+                                }
+                                monitor.complete_tool_call(
+                                    &actual.name,
+                                    tool_started.elapsed(),
+                                    true,
+                                    None,
+                                )?;
                             }
+                            Err(error) => {
+                                let error = format!("ToolSearch returned invalid JSON: {error}");
+                                monitor.complete_tool_call(
+                                    &actual.name,
+                                    tool_started.elapsed(),
+                                    false,
+                                    Some(error.clone()),
+                                )?;
+                                results.push(ContentBlock::ToolResult(ToolResult::failure(
+                                    &call.id, error,
+                                )));
+                            }
+                        },
+                        Err(error) => {
+                            monitor.complete_tool_call(
+                                &actual.name,
+                                tool_started.elapsed(),
+                                false,
+                                Some(error.clone()),
+                            )?;
+                            results.push(ContentBlock::ToolResult(ToolResult::failure(
+                                &call.id, error,
+                            )));
                         }
-                        Err(error) => results.push(ContentBlock::ToolResult(ToolResult::failure(
-                            &call.id, error,
-                        ))),
                     }
                 } else {
-                    let result = dispatch_one(&actual, decision, |call| {
+                    let timeout =
+                        ToolTimeout::new(monitor.tool_timeout(), Arc::clone(&cancellation.flag));
+                    let mut result = dispatch_one(&actual, decision, |call| {
                         child_mcp
                             .execute(call, &cancellation.flag)
                             .unwrap_or_else(|| {
-                                host.execute_with_cancel(call, &|| cancel.check().is_err())
+                                host.execute_with_cancel(call, &|| {
+                                    cancellation.flag.load(Ordering::Acquire)
+                                        || cancel.check().is_err()
+                                })
                             })
                     })
                     .result;
+                    if timeout.expired() && !result.is_error {
+                        result = ToolResult::failure(
+                            &actual.id,
+                            format!(
+                                "tool execution timed out after {:?}",
+                                monitor.tool_timeout()
+                            ),
+                        );
+                    }
+                    monitor.complete_tool_call(
+                        &actual.name,
+                        tool_started.elapsed(),
+                        !result.is_error,
+                        result.is_error.then(|| result.content.clone()),
+                    )?;
+                    drop(timeout);
+                    if cancellation.flag.load(Ordering::Acquire) && !cancelled() {
+                        bail!(
+                            "tool execution timed out after {:?}",
+                            monitor.tool_timeout()
+                        );
+                    }
                     // `PostToolUse` / `PostToolUseFailure` (`toolExecution.ts`):
                     // the same event pair the parent's executor fires for its own
                     // results. A blocking post-hook ends the turn, so this run
@@ -1645,7 +1938,11 @@ impl BackgroundAgentRun {
 /// lifecycle (`AgentTool.tsx:976-1035`).
 fn cleanup_unspawned_worktree(worktree: Option<&crate::agents::AgentWorktree>) {
     if let Some(worktree) = worktree {
-        let _ = keep_or_remove_agent_worktree(worktree);
+        if let crate::agents::AgentWorktreeCleanup::RemovalFailed { message, .. } =
+            crate::agents::cleanup_agent_worktree(worktree)
+        {
+            crate::error_log::log_error(&message);
+        }
     }
 }
 
@@ -2009,9 +2306,27 @@ impl SubagentRunnerImpl {
                 let settled = task_lease.finish(proposed, result.clone(), error.clone());
                 // Unblock TaskOutput before potentially slow git cleanup; keep the lease
                 // until cleanup and notification finish so a resume cannot overlap them.
-                let worktree = thread_worktree
-                    .as_ref()
-                    .and_then(keep_or_remove_agent_worktree);
+                let (worktree, cleanup_error) = match thread_worktree.as_ref() {
+                    Some(worktree) => match crate::agents::cleanup_agent_worktree(worktree) {
+                        crate::agents::AgentWorktreeCleanup::Removed => (None, None),
+                        crate::agents::AgentWorktreeCleanup::Kept { path, branch } => {
+                            (Some((path, branch)), None)
+                        }
+                        crate::agents::AgentWorktreeCleanup::RemovalFailed {
+                            path,
+                            branch,
+                            message,
+                        } => (
+                            Some((path, branch)),
+                            Some(format!("agent worktree cleanup failed: {message}")),
+                        ),
+                    },
+                    None => (None, None),
+                };
+                if let Some(cleanup_error) = &cleanup_error {
+                    let _ = task_lease.append_error(cleanup_error.clone());
+                    crate::error_log::log_error(cleanup_error);
+                }
                 let status = match settled {
                     Ok(Some(status)) => status,
                     Ok(None) => return,
@@ -2033,7 +2348,13 @@ impl SubagentRunnerImpl {
                             None,
                             None,
                         ),
-                        _ => unreachable!("lease returned a non-terminal agent status"),
+                        other => {
+                            crate::error_log::log_error(&format!(
+                                "Background agent {thread_agent_id} returned unexpected \
+                                 terminal status {other}"
+                            ));
+                            return;
+                        }
                     };
                     sink(&task_notification_message(&AgentNotification {
                         task_id: thread_agent_id,
@@ -3142,6 +3463,7 @@ mod tests {
     fn request(prompt: &str) -> SubagentRequest {
         SubagentRequest {
             agent_id: "agent-test".to_owned(),
+            session_id: "parent-session".to_owned(),
             parent_tool_use_id: None,
             agent_type: "general-purpose".to_owned(),
             system_prompt: "You are a subagent.".to_owned(),
@@ -4363,8 +4685,8 @@ mod tests {
         );
         assert_eq!(outcome.total_tool_use_count, 1);
         assert_eq!(outcome.last_assistant_message.as_deref(), Some("done"));
-        assert_eq!(outcome.usage.input_tokens, 20);
-        assert_eq!(outcome.usage.output_tokens, 7);
+        assert_eq!(outcome.usage.input_tokens, 30);
+        assert_eq!(outcome.usage.output_tokens, 12);
         assert_eq!(outcome.usage.cache_read_input_tokens, Some(3));
         assert_eq!(outcome.usage.web_search_requests, 1);
 
@@ -4549,6 +4871,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn zero_max_turns_is_rejected_before_the_provider_is_called() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SubagentRunnerImpl::new(
+            settings_for("http://127.0.0.1:9".to_owned(), dir.path().to_path_buf()),
+            Arc::new(RecordingHost::new("unused")),
+            dir.path().to_path_buf(),
+        );
+        let mut req = request("must not run");
+        req.max_turns = Some(0);
+
+        let error = runner
+            .run(&req)
+            .expect_err("max_turns=0 must be rejected before building or calling the client");
+
+        assert!(
+            error
+                .to_string()
+                .contains("subagent max_turns must be greater than zero"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn zero_default_max_turns_is_rejected_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SubagentRunnerImpl::new(
+            settings_for("http://127.0.0.1:9".to_owned(), dir.path().to_path_buf()),
+            Arc::new(RecordingHost::new("unused")),
+            dir.path().to_path_buf(),
+        )
+        .with_default_max_turns(Some(0));
+
+        let error = runner
+            .run(&request("must not run"))
+            .expect_err("a zero default must not silently become a one-turn run");
+
+        assert!(
+            error
+                .to_string()
+                .contains("subagent max_turns must be greater than zero"),
+            "{error:#}"
+        );
+    }
+
     /// A subagent runs legacy's `query()` too, so an output-token cut must be
     /// resumed there, not reported as a failure. Before this the child loop
     /// bailed with `subagent provider turn failed: max_tokens` on the same
@@ -4707,14 +5074,14 @@ mod tests {
         let active = settings_for("http://127.0.0.1:1".into(), PathBuf::new());
         let profile = json!({"id":"one", "api_format":"anthropic", "base_url":active.base_url});
         let mut config = json!({"providers":[profile], "modelSelection":{
-            "fast":{"providerId":"one","model":"quality"},
+            "fast":{"providerId":"one","model":"Org/Fast:V2"},
             "balance":"Org/Balance:V2",
             "quality":{"providerId":"elsewhere","model":"private-deployment"}
         }});
         let routes = AgentModelRoutes::from_settings(&config, &active);
         assert_eq!(
             routes.resolve_tier(ModelTier::Fast, "main").unwrap(),
-            "quality"
+            "Org/Fast:V2"
         );
         assert_eq!(
             routes.resolve_tier(ModelTier::Balance, "main").unwrap(),
@@ -4725,7 +5092,8 @@ mod tests {
             routes
                 .resolve(Some("fast"), "main", ProviderKind::OpenAiChat)
                 .unwrap(),
-            "fast"
+            "fast",
+            "a model value is an opaque id; capability selection uses model_tier"
         );
         config["providers"]
             .as_array_mut()
@@ -4757,7 +5125,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_model_values_are_literal_provider_deployment_ids() {
+    fn agent_model_values_are_opaque_and_only_configured_aliases_resolve() {
         let kind = ProviderKind::OpenAiChat;
         let mut active = settings_for("http://127.0.0.1:1".into(), PathBuf::new());
         active.provider = Some(kind);
@@ -4772,10 +5140,22 @@ mod tests {
         assert_eq!(
             resolve("opus").unwrap(),
             "opus",
-            "a tier's mapping must not rewrite a literal model ID"
+            "a model value is an opaque deployment id"
         );
-        assert_eq!(resolve("OpUs").unwrap(), "OpUs", "case is preserved");
+        assert_eq!(resolve("OpUs").unwrap(), "OpUs");
         assert_eq!(resolve("Lab/Fable-A").unwrap(), "Lab/Fable-A");
+        let aliased = AgentModelRoutes::from_settings(
+            &json!({
+                "modelAliases": {"review": "quality"},
+                "modelSelection": {"quality": "Deploy/Opaque:V2"}
+            }),
+            &active,
+        );
+        assert_eq!(
+            aliased.resolve(Some("review"), "parent", kind).unwrap(),
+            "Deploy/Opaque:V2",
+            "an explicit modelAliases entry still selects a capability"
+        );
         let routes = AgentModelRoutes::default();
         for kind in [
             ProviderKind::Anthropic,
@@ -4827,6 +5207,48 @@ mod tests {
         assert_eq!(new.model.as_deref(), Some("new-live-model"));
         assert_eq!(new.thinking_mode.as_deref(), Some("adaptive"));
         assert_eq!(new.effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn child_effort_reapplies_the_environment_and_keeps_the_parent_hard_close() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = crate::test_support::EnvGuard::remove(&[
+            "CLAUDE_CODE_EFFORT_LEVEL",
+            "CLAUDE_CODE_DISABLE_THINKING",
+        ]);
+        let parent = ParentTurn {
+            thinking_mode: Some("adaptive".into()),
+            effort: Some("low".into()),
+            ..Default::default()
+        };
+        // No env: the agent's explicit value wins, then the parent's.
+        let options = parent.child_options(Some("high"), Vec::new());
+        assert_eq!(options.reasoning_effort.as_deref(), Some("high"));
+        let options = parent.child_options(None, Vec::new());
+        assert_eq!(options.reasoning_effort.as_deref(), Some("low"));
+        // `auto` suppresses every level, including the agent's.
+        unsafe { std::env::set_var("CLAUDE_CODE_EFFORT_LEVEL", "auto") };
+        let options = parent.child_options(Some("high"), Vec::new());
+        assert!(options.reasoning_effort.is_none());
+        // A concrete env level outranks the agent's explicit effort.
+        unsafe { std::env::set_var("CLAUDE_CODE_EFFORT_LEVEL", "medium") };
+        let options = parent.child_options(Some("low"), Vec::new());
+        assert_eq!(options.reasoning_effort.as_deref(), Some("medium"));
+        // A child `none` is still a hard close when the env is unset, and the
+        // parent's `none` is a hard close regardless of the env.
+        unsafe { std::env::remove_var("CLAUDE_CODE_EFFORT_LEVEL") };
+        let options = parent.child_options(Some("none"), Vec::new());
+        assert_eq!(options.thinking_mode.as_deref(), Some("disabled"));
+        assert!(options.reasoning_effort.is_none());
+        unsafe { std::env::set_var("CLAUDE_CODE_EFFORT_LEVEL", "medium") };
+        let disabled_parent = ParentTurn {
+            thinking_mode: Some("adaptive".into()),
+            effort: Some("none".into()),
+            ..Default::default()
+        };
+        let options = disabled_parent.child_options(Some("high"), Vec::new());
+        assert_eq!(options.thinking_mode.as_deref(), Some("disabled"));
+        assert!(options.reasoning_effort.is_none());
     }
 
     /// The factory installs the parent's credential refresher and signer.
@@ -5804,7 +6226,7 @@ mod tests {
         let messages = notified.lock().unwrap();
         assert_eq!(messages.len(), 1);
         let expected = format!(
-            "<task-notification>\n<task-id>agent-bg-notify</task-id>\n<output-file>{}</output-file>\n<status>completed</status>\n<summary>Agent \"bg test\" completed</summary>\n<result>done</result>\n<usage><total_tokens>27</total_tokens><tool_uses>1</tool_uses><duration_ms>{}</duration_ms></usage>\n</task-notification>",
+            "<task-notification>\n<task-id>agent-bg-notify</task-id>\n<output-file>{}</output-file>\n<status>completed</status>\n<summary>Agent \"bg test\" completed</summary>\n<result>done</result>\n<usage><total_tokens>42</total_tokens><tool_uses>1</tool_uses><duration_ms>{}</duration_ms></usage>\n</task-notification>",
             output_file.to_string_lossy(),
             {
                 // The duration is measured by the runner; only its presence in

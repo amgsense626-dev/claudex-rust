@@ -848,15 +848,22 @@ pub const TRUNCATED_TOOL_BATCH: &str = "Tool arguments were cut off. No tools fr
 impl TurnStatus {
     pub(crate) fn output_limit_recovery(&self) -> Option<&'static str> {
         match self {
-            Self::TruncatedToolBatch => Some("Output token limit hit during a tool call. No tools from that batch ran. Reissue the required calls with complete arguments, in smaller independent pieces. Do not continue a partial JSON string."),
-            Self::Incomplete(reason) if is_output_limit_stop(reason) => Some(OUTPUT_TOKEN_LIMIT_RECOVERY_MESSAGE),
+            Self::TruncatedToolBatch => Some(
+                "Output token limit hit during a tool call. No tools from that batch ran. Reissue the required calls with complete arguments, in smaller independent pieces. Do not continue a partial JSON string.",
+            ),
+            Self::Incomplete(reason) if is_output_limit_stop(reason) => {
+                Some(OUTPUT_TOKEN_LIMIT_RECOVERY_MESSAGE)
+            }
             _ => None,
         }
     }
 
     pub(crate) fn exhausted_recovery_message(&self, max_tokens: u32) -> String {
         if self == &Self::TruncatedToolBatch {
-            format!("API Error: The provider reached the {} output token maximum. {TRUNCATED_TOOL_BATCH} Split the work into smaller edits.", providers::compat_max_tokens(max_tokens))
+            format!(
+                "API Error: The provider reached the {} output token maximum. {TRUNCATED_TOOL_BATCH} Split the work into smaller edits.",
+                providers::compat_max_tokens(max_tokens)
+            )
         } else {
             output_limit_error(max_tokens)
         }
@@ -1064,6 +1071,7 @@ mod chat_effort;
 pub(crate) use chat_effort::EffortReport;
 #[path = "providers.rs"]
 mod providers;
+pub(crate) use providers::model_supports_effort_for_provider;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Message {
@@ -2202,7 +2210,12 @@ pub fn parse_max_tokens_context_overflow(status: u16, body: &str) -> Option<Cont
         regex::Regex::new(
             r"input length and `max_tokens` exceed context limit: (\d+) \+ (\d+) > (\d+)",
         )
-        .unwrap_or_else(|e| panic!("context-overflow regex pattern is invalid (this is a bug): {}", e))
+        .unwrap_or_else(|e| {
+            panic!(
+                "context-overflow regex pattern is invalid (this is a bug): {}",
+                e
+            )
+        })
     });
     let captures = PATTERN.captures(body)?;
     let group = |index: usize| captures.get(index)?.as_str().parse::<i64>().ok();
@@ -2382,8 +2395,12 @@ fn legacy_429_detail(message: &str) -> &str {
 fn extract_inner_message(text: &str) -> Option<&str> {
     static PATTERN: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         const WS: &str = r"[\x09\x0A\x0B\x0C\x0D\x20\xA0\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}]";
-        regex::Regex::new(&format!(r#""message"{WS}*:{WS}*"([^"]*)""#))
-            .unwrap_or_else(|e| panic!("inner-message regex pattern is invalid (this is a bug): {}", e))
+        regex::Regex::new(&format!(r#""message"{WS}*:{WS}*"([^"]*)""#)).unwrap_or_else(|e| {
+            panic!(
+                "inner-message regex pattern is invalid (this is a bug): {}",
+                e
+            )
+        })
     });
     PATTERN
         .captures(text)
@@ -2597,7 +2614,12 @@ pub fn parse_prompt_too_long_token_counts(text: &str) -> PromptTooLongTokens {
             "[pP][rR][oO][mM][pP][tT] [iI][sS] [tT][oO][oO] [lL][oO][nN][gG][^0-9]*([0-9]+){WS}*{}{WS}*>{WS}*([0-9]+)",
             "[tT][oO][kK][eE][nN][sS]?"
         );
-        regex::Regex::new(&pattern).unwrap_or_else(|e| panic!("prompt-too-long regex pattern is invalid (this is a bug): {}", e))
+        regex::Regex::new(&pattern).unwrap_or_else(|e| {
+            panic!(
+                "prompt-too-long regex pattern is invalid (this is a bug): {}",
+                e
+            )
+        })
     });
     let Some(captures) = PATTERN.captures(text) else {
         return PromptTooLongTokens::default();
@@ -2852,9 +2874,11 @@ fn has_thinking_for_context_management(
     match thinking_mode {
         Some("disabled") => false,
         Some("adaptive" | "enabled") => true,
-        None => max_thinking_env.filter(|value| !value.is_empty()).is_none_or(|raw| {
-            crate::compact::js_parse_int_radix10(raw).is_some_and(|tokens| tokens > 0)
-        }),
+        None => max_thinking_env
+            .filter(|value| !value.is_empty())
+            .is_none_or(|raw| {
+                crate::compact::js_parse_int_radix10(raw).is_some_and(|tokens| tokens > 0)
+            }),
         Some(other) => {
             // Unsupported modes fail closed at body construction
             // (providers::thinking_intent); be conservative here.
@@ -3198,7 +3222,8 @@ pub fn is_non_custom_opus_model(model: &str) -> bool {
 /// and comes from the same stored-credential seam
 /// [`RetryPolicy::status_delay`] uses.
 pub fn counted_529_gate(model: &str) -> bool {
-    fallback_for_all_primary_models() || (is_non_custom_opus_model(model) && !claude_ai_subscriber())
+    fallback_for_all_primary_models()
+        || (is_non_custom_opus_model(model) && !claude_ai_subscriber())
 }
 
 fn fallback_for_all_primary_models() -> bool {
@@ -3444,7 +3469,9 @@ impl std::error::Error for StreamOverload {}
 
 fn terminal_overload(error: &anyhow::Error) -> bool {
     error.is::<StreamOverload>()
-        || error.downcast_ref::<ProviderError>().is_some_and(|error| error.status == 529)
+        || error
+            .downcast_ref::<ProviderError>()
+            .is_some_and(|error| error.status == 529)
 }
 
 /// Refreshes a rejected OAuth credential and returns the token to rebuild the
@@ -3801,11 +3828,19 @@ impl ApiClient {
         self.kind == ProviderKind::OpenAiResponses || self.chat_effort.is_standard()
     }
 
-    fn request_options<'a>(&self, options: &'a RichOptions, extra: &serde_json::Map<String, Value>) -> Result<std::borrow::Cow<'a, RichOptions>> {
+    fn request_options<'a>(
+        &self,
+        options: &'a RichOptions,
+        extra: &serde_json::Map<String, Value>,
+    ) -> Result<std::borrow::Cow<'a, RichOptions>> {
         use std::borrow::Cow;
         let operator_off = match self.kind {
-            ProviderKind::OpenAiChat if !self.chat_effort.is_standard() => extra.get("enable_thinking") == Some(&Value::Bool(false)),
-            k if k.is_anthropic_messages() => extra.get("thinking").and_then(|v| v["type"].as_str()) == Some("disabled"),
+            ProviderKind::OpenAiChat if !self.chat_effort.is_standard() => {
+                extra.get("enable_thinking") == Some(&Value::Bool(false))
+            }
+            k if k.is_anthropic_messages() => {
+                extra.get("thinking").and_then(|v| v["type"].as_str()) == Some("disabled")
+            }
             _ => false,
         };
         if operator_off || chat_effort::explicitly_off(options) {
@@ -3818,8 +3853,15 @@ impl ApiClient {
         if options.thinking_budget_tokens == Some(0) {
             bail!("thinking budget must represent at least one whole token");
         }
-        if self.kind.is_anthropic_messages() && options.reasoning_effort.as_deref().is_some_and(|s| s.parse::<i64>().is_ok()) {
-            bail!("Anthropic output_config.effort requires a named level, not a token count; use --max-thinking-tokens for a budget");
+        if self.kind.is_anthropic_messages()
+            && options
+                .reasoning_effort
+                .as_deref()
+                .is_some_and(|s| s.parse::<i64>().is_ok())
+        {
+            bail!(
+                "Anthropic output_config.effort requires a named level, not a token count; use --max-thinking-tokens for a budget"
+            );
         }
         if self.standard_effort() && options.thinking_budget_tokens.is_some() {
             let mut normalized = options.clone();
@@ -3829,20 +3871,31 @@ impl ApiClient {
         Ok(Cow::Borrowed(options))
     }
 
-    fn rich_request_body(&self, messages: &[RichMessage], options: &RichOptions, stream: bool) -> Result<Value> {
+    fn rich_request_body(
+        &self,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        stream: bool,
+    ) -> Result<Value> {
         let settings = self.settings_snapshot();
         let options = self.request_options(options, &extra_body_params(&[]))?;
         let mut body = adapter_for(self.kind).rich_body_with_source(
-            &settings.model, settings.effective_max_tokens(), messages, &options, stream, self.query_source(),
+            &settings.model,
+            settings.effective_max_tokens(),
+            messages,
+            &options,
+            stream,
+            self.query_source(),
         )?;
         if self.standard_effort() {
-            chat_effort::apply_standard(self.kind, &mut body, &options)?;
+            chat_effort::apply_standard(self.kind, &settings.model, &mut body, &options)?;
         }
         Ok(body)
     }
 
     pub(crate) fn effort_report(&self, options: &RichOptions) -> EffortReport {
-        self.resolve_effort_report(options).unwrap_or(EffortReport::Unavailable)
+        self.resolve_effort_report(options)
+            .unwrap_or(EffortReport::Unavailable)
     }
 
     fn resolve_effort_report(&self, options: &RichOptions) -> Result<EffortReport> {
@@ -3852,44 +3905,97 @@ impl ApiClient {
         }
         let options = self.request_options(options, &extra)?;
         if self.standard_effort() {
-            return chat_effort::standard_report(&options);
+            return chat_effort::standard_report(self.kind, &self.model_owned(), &options);
         }
         let settings = self.settings_snapshot();
         let max_tokens = settings.effective_max_tokens();
-        let report = |opts| providers::effort_report(self.kind, &settings.model, max_tokens, opts, self.chat_switch_only(&settings.model));
+        let report = |opts| {
+            providers::effort_report(
+                self.kind,
+                &settings.model,
+                max_tokens,
+                opts,
+                self.chat_switch_only(&settings.model),
+            )
+        };
         let mut result = report(&options)?;
         if self.kind.is_anthropic_messages() {
             if let EffortReport::Requested(level) = &result {
                 let budget_only = RichOptions {
                     thinking_mode: options.thinking_mode.clone().or_else(|| {
-                        std::env::var("MAX_THINKING_TOKENS").unwrap_or_default().is_empty().then(|| "adaptive".into())
+                        std::env::var("MAX_THINKING_TOKENS")
+                            .unwrap_or_default()
+                            .is_empty()
+                            .then(|| "adaptive".into())
                     }),
                     thinking_budget_tokens: options.thinking_budget_tokens,
                     ..Default::default()
                 };
                 if let EffortReport::Budget(tokens) = report(&budget_only)? {
-                    result = EffortReport::RequestedWithBudget { level: level.clone(), tokens };
+                    result = EffortReport::RequestedWithBudget {
+                        level: level.clone(),
+                        tokens,
+                    };
                 }
-            } else if extra.get("output_config").and_then(|v| v.get("effort")).is_some() {
+            } else if extra
+                .get("output_config")
+                .and_then(|v| v.get("effort"))
+                .is_some()
+            {
                 return Ok(EffortReport::CustomBody);
             }
         }
-        let tokens = match &mut result {
-            EffortReport::Budget(n) if self.kind != ProviderKind::Gemini => n,
-            EffortReport::RequestedWithBudget { tokens, .. } => tokens,
+        let current = match &result {
+            EffortReport::Budget(n) if self.kind != ProviderKind::Gemini => *n,
+            EffortReport::RequestedWithBudget { tokens, .. } => *tokens,
             _ => return Ok(result),
         };
         let cap = json!(max_tokens);
-        *tokens = chat_effort::bound_budget(*tokens, extra.get("max_tokens").unwrap_or(&cap), self.minimum_thinking_budget())?;
+        match chat_effort::bound_budget(
+            current,
+            extra.get("max_tokens").unwrap_or(&cap),
+            self.minimum_thinking_budget(),
+        )? {
+            Some(bounded) => match &mut result {
+                EffortReport::Budget(n) => *n = bounded,
+                EffortReport::RequestedWithBudget { tokens, .. } => *tokens = bounded,
+                _ => {}
+            },
+            None => {
+                // The cap cannot hold a valid budget, so the wire drops it.
+                // Keep the report honest: a level still travels, the budget
+                // does not.
+                result = match result {
+                    EffortReport::Budget(_) => EffortReport::Auto,
+                    EffortReport::RequestedWithBudget { level, .. } => {
+                        EffortReport::Requested(level)
+                    }
+                    other => other,
+                };
+            }
+        }
         Ok(result)
     }
 
     fn minimum_thinking_budget(&self) -> u64 {
-        if self.kind == ProviderKind::Anthropic && self.is_first_party_endpoint() { 1024 } else { 1 }
+        // Anthropic Messages first party and both cloud providers enforce the
+        // same 1024-token floor; every other wire accepts any positive budget.
+        match self.kind {
+            ProviderKind::Bedrock | ProviderKind::Vertex => 1024,
+            ProviderKind::Anthropic if self.is_first_party_endpoint() => 1024,
+            _ => 1,
+        }
     }
 
     pub(crate) fn chat_switch_only(&self, model: &str) -> bool {
         self.kind == ProviderKind::OpenAiChat && self.chat_effort.switch_only(model)
+    }
+
+    /// Forget the gateway's remembered `reasoning_effort` rejection. An
+    /// explicit `/effort` change asks the user to try the level again, and a
+    /// model/provider swap is a different negotiation, so both clear this.
+    pub(crate) fn clear_effort_rejections(&self) {
+        self.chat_effort.clear_rejections();
     }
 
     pub fn api_format(&self) -> ApiFormat {
@@ -4347,6 +4453,10 @@ impl ApiClient {
         if model.trim().is_empty() || model.chars().any(char::is_whitespace) {
             bail!("model name must be nonempty and must not contain whitespace");
         }
+        // A rejection was negotiated against the previous model id. Clearing
+        // the cache lets the new model try the level (the key also includes the
+        // model, so this is the model-switch half of the recovery path).
+        self.chat_effort.clear_rejections();
         *self
             .model_override
             .lock()
@@ -4376,7 +4486,11 @@ impl ApiClient {
             settings,
             model_override: Mutex::new(None),
             kind,
-            chat_effort: chat_effort::GatewaySupport::for_client(kind, base.host_str())?,
+            chat_effort: chat_effort::GatewaySupport::for_client(
+                kind,
+                base.host_str(),
+                base.as_str(),
+            )?,
             base,
             signer,
             retry: RetryPolicy::default(),
@@ -4799,11 +4913,11 @@ impl ApiClient {
             })?;
         } else {
             let bytes = read_response_cancelable(response, cancel)?;
-            let looks_sse = declared_stream
-                || bytes.starts_with(b"event:")
-                || bytes.starts_with(b"data:");
+            let looks_sse =
+                declared_stream || bytes.starts_with(b"event:") || bytes.starts_with(b"data:");
             if !looks_sse {
-                let text = String::from_utf8(bytes).context("provider response body is not UTF-8")?;
+                let text =
+                    String::from_utf8(bytes).context("provider response body is not UTF-8")?;
                 let value: Value =
                     serde_json::from_str(&text).context("provider returned invalid JSON")?;
                 return Ok(Attempt::Done(adapter_for(self.kind).turn(&value)?));
@@ -4940,11 +5054,17 @@ impl ApiClient {
                             // `SseFrame::classify` is applied inside and the two
                             // readers (`StreamState`, `RichStream`) share one
                             // rule instead of two call sites of it.
-                            let accepted = self.accept_stream_frame(frame, state.emitted_any_content(), true, |frame| {
-                                state.accept(frame, emit)
-                            });
+                            let accepted = self.accept_stream_frame(
+                                frame,
+                                state.emitted_any_content(),
+                                true,
+                                |frame| state.accept(frame, emit),
+                            );
                             if let Err(error) = accepted {
-                                if !error.is::<StreamOverload>() && !state.emitted_any_content() && is_retryable_stream_error(&error) {
+                                if !error.is::<StreamOverload>()
+                                    && !state.emitted_any_content()
+                                    && is_retryable_stream_error(&error)
+                                {
                                     retry_reason = Some(error.to_string());
                                     return Ok(ChunkFlow::Stop);
                                 }
@@ -5012,7 +5132,9 @@ impl ApiClient {
         // `stream_rich` distinguish legacy's iteration-catch fallback from a
         // creation error the outer catch rethrows (`claude.ts:2600-2720`).
         match outcome {
-            Err(error) if started && !terminal_overload(&error) => Err(StreamIterationFailure(error).into()),
+            Err(error) if started && !terminal_overload(&error) => {
+                Err(StreamIterationFailure(error).into())
+            }
             other => other,
         }
     }
@@ -5112,24 +5234,38 @@ impl ApiClient {
         let extra = extra_body_params(&[]);
         let active_model = self.model_owned();
         // An operator-pinned wire model would override the backup on the next POST too.
-        let fallback = self.distinct_fallback(&active_model).filter(|_| {
-            body.get("model").is_none() || !extra.contains_key("model")
-        });
-        let chat_model = extra.get("model").or_else(|| body.get("model")).and_then(Value::as_str).filter(|_| {
-            self.kind == ProviderKind::OpenAiChat && !self.chat_effort.is_standard()
-                && body.get("reasoning_effort").is_some() && !extra.contains_key("reasoning_effort")
-                && extra.get("enable_thinking").and_then(Value::as_bool) != Some(false)
-        });
+        let fallback = self
+            .distinct_fallback(&active_model)
+            .filter(|_| body.get("model").is_none() || !extra.contains_key("model"));
+        let chat_model = extra
+            .get("model")
+            .or_else(|| body.get("model"))
+            .and_then(Value::as_str)
+            .filter(|_| {
+                self.kind == ProviderKind::OpenAiChat
+                    && !self.chat_effort.is_standard()
+                    && body.get("reasoning_effort").is_some()
+                    && !extra.contains_key("reasoning_effort")
+                    && extra.get("enable_thinking").and_then(Value::as_bool) != Some(false)
+            });
         while let Some(attempt) = same_attempt.take().or_else(|| attempts.next()) {
             cancel.check()?;
             if downgraded.is_none() && chat_model.is_some_and(|m| self.chat_effort.switch_only(m)) {
                 let mut compatible = body.clone();
-                compatible.as_object_mut().expect("provider request object").remove("reasoning_effort");
+                compatible
+                    .as_object_mut()
+                    .expect("provider request object")
+                    .remove("reasoning_effort");
                 downgraded = Some(compatible);
             }
             let was_fast_mode_active = self.is_fast_mode_active();
-            let request =
-                self.request(downgraded.as_ref().unwrap_or(body), stream, agentic_query, thinking, max_tokens_override)?;
+            let request = self.request(
+                downgraded.as_ref().unwrap_or(body),
+                stream,
+                agentic_query,
+                thinking,
+                max_tokens_override,
+            )?;
             // From here on the request is real: even a cancellation or a
             // connection failure spent wall-clock time against the provider,
             // which is what legacy bills (`logAPIError` records duration for an
@@ -5196,7 +5332,9 @@ impl ApiClient {
             }
             if response.status().as_u16() == 529 {
                 cancel.check()?;
-                if let Some(overload) = self.counted_overload(&mut overloads, &active_model, fallback) {
+                if let Some(overload) =
+                    self.counted_overload(&mut overloads, &active_model, fallback)
+                {
                     if overload.model_fallback().is_some() {
                         return Err(overload.into());
                     }
@@ -5228,21 +5366,58 @@ impl ApiClient {
                 // (`withRetry.ts:384-427`) sits ABOVE the `shouldRetry` verdict
                 // at `:379`, so it fires on a 400 that `shouldRetry` would
                 // otherwise reject.
-                let (error, overflow, rejects_effort) = self.error_with_context_overflow(response, cancel)?;
-                if rejects_effort && downgraded.is_none() && let Some(model) = chat_model {
-                    self.chat_effort.record_rejection(model);
-                    if !std::io::stdout().is_terminal() {
-                        eprintln!("claudex: gateway rejected reasoning_effort; retrying without the level (other request fields are unchanged)");
+                let (error, overflow, rejects_effort) =
+                    self.error_with_context_overflow(response, cancel)?;
+                if rejects_effort && downgraded.is_none() {
+                    if let Some(model) = chat_model {
+                        // Non-standard Chat gateway: remember the rejection and
+                        // retry this same attempt without the level (the
+                        // existing switch-only negotiation).
+                        self.chat_effort.record_rejection(model);
+                        if !std::io::stdout().is_terminal() {
+                            eprintln!(
+                                "claudex: gateway rejected reasoning_effort; retrying without the level (other request fields are unchanged)"
+                            );
+                        }
+                        same_attempt = Some(attempt);
+                        continue;
                     }
-                    same_attempt = Some(attempt);
-                    continue;
+                    if self.standard_effort() {
+                        // Standard Chat/Responses: one transient retry without
+                        // the rejected effort field. Nothing is cached, so a
+                        // later request tries the level again. Standard wires
+                        // never send a budget, so the toggle/level is the only
+                        // thing this changes.
+                        let field = if self.kind == ProviderKind::OpenAiResponses {
+                            "reasoning"
+                        } else {
+                            "reasoning_effort"
+                        };
+                        let mut compatible = body.clone();
+                        compatible
+                            .as_object_mut()
+                            .expect("provider request object")
+                            .remove(field);
+                        downgraded = Some(compatible);
+                        if !std::io::stdout().is_terminal() {
+                            eprintln!(
+                                "claudex: provider rejected the effort field; retrying once without it"
+                            );
+                        }
+                        same_attempt = Some(attempt);
+                        continue;
+                    }
                 }
                 if let Some(overflow) = overflow {
                     // Generated budgets can shrink with the retry's new cap. A
                     // raw CLI budget may have been clamped, or never sent at all.
                     let fixed_budget = match self.kind {
-                        ProviderKind::OpenAiChat if !self.chat_effort.is_standard() => extra.get("thinking_budget"),
-                        kind if kind.is_anthropic_messages() => extra.get("thinking").and_then(|v| v.get("budget_tokens")),
+                        ProviderKind::OpenAiChat if !self.chat_effort.is_standard() => {
+                            extra.get("thinking_budget")
+                        }
+                        kind if kind.is_anthropic_messages() => {
+                            extra.get("thinking").and_then(|v| v.get("budget_tokens"))
+                        }
                         _ => None,
                     };
                     match overflow.max_tokens_override_for(fixed_budget.and_then(Value::as_u64)) {
@@ -5321,10 +5496,15 @@ impl ApiClient {
                     if !overload.before_output || !should_retry_529(self.query_source()) {
                         return Err(error);
                     }
-                    if !overload.previously_retryable && fallback.is_none() && !fallback_for_all_primary_models() {
+                    if !overload.previously_retryable
+                        && fallback.is_none()
+                        && !fallback_for_all_primary_models()
+                    {
                         return Err(error);
                     }
-                    if let Some(verdict) = self.counted_overload(&mut overloads, &active_model, fallback) {
+                    if let Some(verdict) =
+                        self.counted_overload(&mut overloads, &active_model, fallback)
+                    {
                         return Err(verdict.into());
                     }
                     if attempt >= self.retry.max_retries {
@@ -5345,13 +5525,19 @@ impl ApiClient {
 
     fn distinct_fallback(&self, model: &str) -> Option<&str> {
         self.retry.model_fallback.as_deref().filter(|&target| {
-            !target.is_empty() && target != model
+            !target.is_empty()
+                && target != model
                 && !target.chars().any(|c| c.is_whitespace() || c.is_control())
                 && adapter_for(self.kind).endpoint_path(target, true).is_ok()
         })
     }
 
-    fn counted_overload(&self, count: &mut usize, model: &str, target: Option<&str>) -> Option<ProviderError> {
+    fn counted_overload(
+        &self,
+        count: &mut usize,
+        model: &str,
+        target: Option<&str>,
+    ) -> Option<ProviderError> {
         if target.is_none() && !counted_529_gate(model) {
             return None;
         }
@@ -5387,7 +5573,8 @@ impl ApiClient {
                     reason: error.to_string(),
                     before_output: !emitted,
                     previously_retryable: legacy_stream_retry && is_retryable_stream_error(&error),
-                }.into()
+                }
+                .into()
             } else {
                 error
             }
@@ -5504,7 +5691,13 @@ impl ApiClient {
                 fallback: None,
             },
             overflow,
-            self.kind == ProviderKind::OpenAiChat && chat_effort::field_rejected(status, &body),
+            match self.kind {
+                ProviderKind::OpenAiChat => chat_effort::field_rejected(status, &body),
+                ProviderKind::OpenAiResponses => {
+                    chat_effort::field_rejected_for(status, &body, "reasoning")
+                }
+                _ => false,
+            },
         ))
     }
 
@@ -5611,9 +5804,16 @@ impl ApiClient {
         // `effective_max_tokens()` untouched.
         if let Some(max_tokens) = max_tokens_override {
             match self.kind {
-                ProviderKind::OpenAiResponses => wire_body["max_output_tokens"] = json!(providers::compat_max_tokens(max_tokens)),
-                ProviderKind::OpenAiChat if self.chat_effort.is_standard() => wire_body["max_completion_tokens"] = json!(providers::compat_max_tokens(max_tokens)),
-                ProviderKind::OpenAiChat => wire_body["max_tokens"] = json!(providers::compat_max_tokens(max_tokens)),
+                ProviderKind::OpenAiResponses => {
+                    wire_body["max_output_tokens"] = json!(providers::compat_max_tokens(max_tokens))
+                }
+                ProviderKind::OpenAiChat if self.chat_effort.is_standard() => {
+                    wire_body["max_completion_tokens"] =
+                        json!(providers::compat_max_tokens(max_tokens))
+                }
+                ProviderKind::OpenAiChat => {
+                    wire_body["max_tokens"] = json!(providers::compat_max_tokens(max_tokens))
+                }
                 _ => wire_body["max_tokens"] = json!(max_tokens),
             }
         }
@@ -5807,7 +6007,12 @@ impl ApiClient {
         };
         let extra = extra_body_params(&extra_beta_headers);
         merge_extra_body_params(&mut wire_body, &extra);
-        chat_effort::limit_generated_budget(self.kind, &mut wire_body, &extra, self.minimum_thinking_budget())?;
+        chat_effort::limit_generated_budget(
+            self.kind,
+            &mut wire_body,
+            &extra,
+            self.minimum_thinking_budget(),
+        )?;
         let request = self.authorize(request, &endpoint, &wire_body, &credential)?;
         // Legacy hands the provider a `JSON.stringify`ed body: the Anthropic SDK
         // serializes `body` itself, and the OpenAI-compatible adapters build the
@@ -6136,22 +6341,47 @@ pub(crate) fn is_first_party_base_url(base: &Url) -> bool {
     }
 }
 
-fn should_preconnect(kind: ProviderKind, base: &Url, lookup: impl Fn(&str) -> Option<String>) -> bool {
+fn should_preconnect(
+    kind: ProviderKind,
+    base: &Url,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> bool {
     kind == ProviderKind::Anthropic
         && is_first_party_base_url(base)
         && !crate::analytics::is_essential_traffic_only(&lookup)
         && proxy_env_var(&lookup).is_none()
-        && !["ALL_PROXY", "all_proxy", "ANTHROPIC_UNIX_SOCKET", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY"]
-            .iter().any(|name| lookup(name).is_some_and(|value| !value.is_empty()))
-        && !["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]
-            .iter().any(|name| lookup(name).as_deref().is_some_and(crate::config::is_env_truthy))
+        && ![
+            "ALL_PROXY",
+            "all_proxy",
+            "ANTHROPIC_UNIX_SOCKET",
+            "CLAUDE_CODE_CLIENT_CERT",
+            "CLAUDE_CODE_CLIENT_KEY",
+        ]
+        .iter()
+        .any(|name| lookup(name).is_some_and(|value| !value.is_empty()))
+        && ![
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ]
+        .iter()
+        .any(|name| {
+            lookup(name)
+                .as_deref()
+                .is_some_and(crate::config::is_env_truthy)
+        })
 }
 
 impl ApiClient {
     pub(crate) fn preconnect(&self) {
         if should_preconnect(self.kind, &self.base, |name| std::env::var(name).ok()) {
-            let request = self.http.head(self.base.clone()).timeout(self.timeout.min(Duration::from_secs(10)));
-            std::thread::spawn(move || { let _ = request.send(); });
+            let request = self
+                .http
+                .head(self.base.clone())
+                .timeout(self.timeout.min(Duration::from_secs(10)));
+            std::thread::spawn(move || {
+                let _ = request.send();
+            });
         }
     }
 }
@@ -8018,7 +8248,9 @@ impl SseFrame {
         };
         match error["type"].as_str().or_else(|| error["code"].as_str()) {
             Some(kind) => kind == "overloaded_error",
-            None => error.as_str().or_else(|| error["message"].as_str()) == Some("overloaded_error"),
+            None => {
+                error.as_str().or_else(|| error["message"].as_str()) == Some("overloaded_error")
+            }
         }
     }
 
@@ -12111,8 +12343,14 @@ mod tests {
 
     fn tool_schema_env(eager: bool, disable_betas: bool) -> crate::env_guard::EnvGuard {
         crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING", if eager { "1" } else { "0" }),
-            ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", if disable_betas { "1" } else { "0" }),
+            (
+                "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING",
+                if eager { "1" } else { "0" },
+            ),
+            (
+                "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS",
+                if disable_betas { "1" } else { "0" },
+            ),
         ])
     }
 
@@ -13027,7 +13265,12 @@ mod tests {
         const OK_FRAME: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"capacity receipt\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
 
         #[derive(Clone, Copy, Debug)]
-        enum Wire { Http, Sse, LegacySse, Partial }
+        enum Wire {
+            Http,
+            Sse,
+            LegacySse,
+            Partial,
+        }
 
         impl Wire {
             fn reply(self) -> (u16, Vec<(String, String)>, String) {
@@ -13035,8 +13278,18 @@ mod tests {
                 let (status, ty, body) = match self {
                     Self::Http => (529, "application/json", data),
                     Self::Sse => (200, "text/event-stream", format!("data: {data}\n\n")),
-                    Self::LegacySse => (200, "text/event-stream", "data: {\"type\":\"error\",\"error\":\"overloaded_error\"}\n\n".into()),
-                    Self::Partial => (200, "text/event-stream", format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}}}}]}}\n\ndata: {data}\n\n")),
+                    Self::LegacySse => (
+                        200,
+                        "text/event-stream",
+                        "data: {\"type\":\"error\",\"error\":\"overloaded_error\"}\n\n".into(),
+                    ),
+                    Self::Partial => (
+                        200,
+                        "text/event-stream",
+                        format!(
+                            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"partial\"}}}}]}}\n\ndata: {data}\n\n"
+                        ),
+                    ),
                 };
                 (status, vec![("Content-Type".into(), ty.into())], body)
             }
@@ -13047,73 +13300,144 @@ mod tests {
             const CHILD: &str = "CLAUDEX_TEST_OVERLOAD_CASE";
             let thread = std::thread::current();
             let name = thread.name().expect("named libtest case");
-            if std::env::var(CHILD).as_deref() == Ok(name) { return true; }
+            if std::env::var(CHILD).as_deref() == Ok(name) {
+                return true;
+            }
             let home = tempfile::tempdir().unwrap();
-            std::fs::write(home.path().join("oauth.json"), r#"{"scopes":["user:inference"],"subscriptionType":"max"}"#).unwrap();
+            std::fs::write(
+                home.path().join("oauth.json"),
+                r#"{"scopes":["user:inference"],"subscriptionType":"max"}"#,
+            )
+            .unwrap();
             let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
             cmd.env_clear();
             for key in ["SystemRoot", "WINDIR", "PATH", "TEMP", "TMP"] {
-                if let Some(value) = std::env::var_os(key) { cmd.env(key, value); }
+                if let Some(value) = std::env::var_os(key) {
+                    cmd.env(key, value);
+                }
             }
-            for key in ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "CLAUDEX_CONFIG_DIR"] {
+            for key in [
+                "HOME",
+                "USERPROFILE",
+                "APPDATA",
+                "LOCALAPPDATA",
+                "CLAUDEX_CONFIG_DIR",
+            ] {
                 cmd.env(key, home.path());
             }
             for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"] {
                 cmd.env(key, "http://127.0.0.1:9");
             }
-            let child = cmd.current_dir(home.path()).env(CHILD, name)
+            let child = cmd
+                .current_dir(home.path())
+                .env(CHILD, name)
                 .env("CLAUDE_CONFIG_DIR", home.path().join("legacy"))
-                .env("NO_PROXY", "127.0.0.1,localhost").env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-                .env("FALLBACK_FOR_ALL_PRIMARY_MODELS", gate).env("CLAUDE_CODE_EXTRA_BODY", extra)
-                .args(["--exact", name, "--test-threads=1"]).output().unwrap();
-            assert!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed;"),
-                "{}\n{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+                .env("NO_PROXY", "127.0.0.1,localhost")
+                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+                .env("FALLBACK_FOR_ALL_PRIMARY_MODELS", gate)
+                .env("CLAUDE_CODE_EXTRA_BODY", extra)
+                .args(["--exact", name, "--test-threads=1"])
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success()
+                    && String::from_utf8_lossy(&child.stdout).contains("1 passed;"),
+                "{}\n{}",
+                String::from_utf8_lossy(&child.stdout),
+                String::from_utf8_lossy(&child.stderr)
+            );
             false
         }
 
-        fn client(url: String, model: &str, target: Option<&str>, source: &str, max_retries: usize) -> ApiClient {
+        fn client(
+            url: String,
+            model: &str,
+            target: Option<&str>,
+            source: &str,
+            max_retries: usize,
+        ) -> ApiClient {
             let mut client = local_client(ApiFormat::Openai, url)
-                .with_nonstreaming_fallback(true).with_query_source(source);
+                .with_nonstreaming_fallback(true)
+                .with_query_source(source);
             client.set_model(model).unwrap();
             client.set_retry_policy(RetryPolicy {
-                max_retries, base_delay: Duration::ZERO, max_backoff: Duration::ZERO,
+                max_retries,
+                base_delay: Duration::ZERO,
+                max_backoff: Duration::ZERO,
                 ..RetryPolicy::default()
             });
             client.with_fallback_model(target.map(str::to_owned))
         }
 
         fn turn(client: &ApiClient, cancel: &CancellationToken) -> Result<ProviderTurn> {
-            client.stream_rich(&[RichMessage::user("check capacity")], &RichOptions::default(), cancel, |event| {
-                assert!(!matches!(event, RichEvent::StreamingFallback), "an overload must not replay in blocking mode");
-            })
+            client.stream_rich(
+                &[RichMessage::user("check capacity")],
+                &RichOptions::default(),
+                cancel,
+                |event| {
+                    assert!(
+                        !matches!(event, RichEvent::StreamingFallback),
+                        "an overload must not replay in blocking mode"
+                    );
+                },
+            )
         }
 
         fn models(requests: &[String]) -> Vec<String> {
-            requests.iter().map(|raw| {
-                let body = captured_body(raw);
-                assert!(raw.starts_with("POST /v1/chat/completions HTTP/1.1"));
-                assert_eq!(body["stream"], true);
-                body["model"].as_str().unwrap().to_owned()
-            }).collect()
+            requests
+                .iter()
+                .map(|raw| {
+                    let body = captured_body(raw);
+                    assert!(raw.starts_with("POST /v1/chat/completions HTTP/1.1"));
+                    assert_eq!(body["stream"], true);
+                    body["model"].as_str().unwrap().to_owned()
+                })
+                .collect()
         }
 
         #[test]
         fn explicit_private_pair_switches_on_the_third_http_sse_or_mixed_overload() {
-            if !in_test_home("", "{}") { return; }
+            if !in_test_home("", "{}") {
+                return;
+            }
             assert!(claude_ai_subscriber());
             use Wire::{Http, Sse};
-            for (series, blocking_reader) in [([Http; 3], false), ([Sse; 3], false), ([Sse, Http, Sse], false), ([Sse; 3], true)] {
+            for (series, blocking_reader) in [
+                ([Http; 3], false),
+                ([Sse; 3], false),
+                ([Sse, Http, Sse], false),
+                ([Sse; 3], true),
+            ] {
                 let mut replies: Vec<_> = series.into_iter().map(Wire::reply).collect();
-                replies.push((200, vec![("Content-Type".into(), "text/event-stream".into())], OK_FRAME.into()));
+                replies.push((
+                    200,
+                    vec![("Content-Type".into(), "text/event-stream".into())],
+                    OK_FRAME.into(),
+                ));
                 let (url, server) = recorded_loopback_server(replies);
                 let client = client(url, MAIN, Some(BACKUP), "agent:custom", 5);
                 let cancel = CancellationToken::new();
-                let send = || if blocking_reader {
-                    client.send_rich(&[RichMessage::user("check capacity")], &RichOptions::default(), &cancel)
-                } else { turn(&client, &cancel) };
-                let error = send().expect_err("the transport must return the switch, not send a fourth request");
-                let switch = error.downcast_ref::<ProviderError>().and_then(ProviderError::model_fallback).unwrap();
-                assert_eq!((&*switch.original_model, &*switch.fallback_model), (MAIN, BACKUP));
+                let send = || {
+                    if blocking_reader {
+                        client.send_rich(
+                            &[RichMessage::user("check capacity")],
+                            &RichOptions::default(),
+                            &cancel,
+                        )
+                    } else {
+                        turn(&client, &cancel)
+                    }
+                };
+                let error = send()
+                    .expect_err("the transport must return the switch, not send a fourth request");
+                let switch = error
+                    .downcast_ref::<ProviderError>()
+                    .and_then(ProviderError::model_fallback)
+                    .unwrap();
+                assert_eq!(
+                    (&*switch.original_model, &*switch.fallback_model),
+                    (MAIN, BACKUP)
+                );
                 assert_eq!(client.model(), MAIN);
                 client.set_model(switch.fallback_model.clone()).unwrap();
                 assert_eq!(send().unwrap().text(), "capacity receipt");
@@ -13123,35 +13447,70 @@ mod tests {
 
         #[test]
         fn absent_self_invalid_background_and_limited_overloads_do_not_switch() {
-            use Wire::{Http, Sse, LegacySse, Partial};
-            if !in_test_home("", "{}") { return; }
+            use Wire::{Http, LegacySse, Partial, Sse};
+            if !in_test_home("", "{}") {
+                return;
+            }
             for (wire, target, source, retries, count) in [
-                (Http, None, "sdk", 3, 4), (Http, Some(MAIN), "sdk", 3, 4),
-                (Http, Some(""), "sdk", 3, 4), (Http, Some(" bad"), "sdk", 3, 4),
-                (Sse, None, "sdk", 3, 1), (Sse, Some(MAIN), "sdk", 3, 1),
-                (LegacySse, None, "sdk", 3, 1), (Sse, Some("bad\nmodel"), "sdk", 3, 1),
-                (Http, Some(BACKUP), "session_memory", 5, 1), (Sse, Some(BACKUP), "session_memory", 5, 1),
-                (Http, Some(BACKUP), "sdk", 1, 2), (Sse, Some(BACKUP), "sdk", 1, 2),
+                (Http, None, "sdk", 3, 4),
+                (Http, Some(MAIN), "sdk", 3, 4),
+                (Http, Some(""), "sdk", 3, 4),
+                (Http, Some(" bad"), "sdk", 3, 4),
+                (Sse, None, "sdk", 3, 1),
+                (Sse, Some(MAIN), "sdk", 3, 1),
+                (LegacySse, None, "sdk", 3, 1),
+                (Sse, Some("bad\nmodel"), "sdk", 3, 1),
+                (Http, Some(BACKUP), "session_memory", 5, 1),
+                (Sse, Some(BACKUP), "session_memory", 5, 1),
+                (Http, Some(BACKUP), "sdk", 1, 2),
+                (Sse, Some(BACKUP), "sdk", 1, 2),
                 (Partial, Some(BACKUP), "sdk", 5, 1),
             ] {
                 let (url, server) = recorded_loopback_server(vec![wire.reply(); count + 1]);
                 let client = client(url, MAIN, target, source, retries);
                 let error = turn(&client, &CancellationToken::new()).unwrap_err();
-                assert!(error.downcast_ref::<ProviderError>().and_then(ProviderError::model_fallback).is_none(), "{error}");
-                assert_eq!(models(&server.join().unwrap()), vec![MAIN; count], "{wire:?} target={target:?} source={source} retries={retries}");
+                assert!(
+                    error
+                        .downcast_ref::<ProviderError>()
+                        .and_then(ProviderError::model_fallback)
+                        .is_none(),
+                    "{error}"
+                );
+                assert_eq!(
+                    models(&server.join().unwrap()),
+                    vec![MAIN; count],
+                    "{wire:?} target={target:?} source={source} retries={retries}"
+                );
             }
         }
 
         #[test]
         fn legacy_gate_still_caps_a_private_deployment_without_switching_to_itself() {
-            if !in_test_home("0", "{}") { return; }
-            for (wire, target) in [(Wire::Http, None), (Wire::Http, Some(BACKUP)), (Wire::Sse, Some(BACKUP)), (Wire::LegacySse, Some(BACKUP))] {
+            if !in_test_home("0", "{}") {
+                return;
+            }
+            for (wire, target) in [
+                (Wire::Http, None),
+                (Wire::Http, Some(BACKUP)),
+                (Wire::Sse, Some(BACKUP)),
+                (Wire::LegacySse, Some(BACKUP)),
+            ] {
                 let (url, server) = recorded_loopback_server(vec![wire.reply(); 4]);
                 let client = client(url, BACKUP, target, "sdk", 6);
                 let error = if matches!(wire, Wire::LegacySse) {
-                    client.stream(&[Message::user("check capacity")], &CancellationToken::new(), |_| {}).unwrap_err()
-                } else { turn(&client, &CancellationToken::new()).unwrap_err() };
-                let provider = error.downcast_ref::<ProviderError>().expect("counted overload");
+                    client
+                        .stream(
+                            &[Message::user("check capacity")],
+                            &CancellationToken::new(),
+                            |_| {},
+                        )
+                        .unwrap_err()
+                } else {
+                    turn(&client, &CancellationToken::new()).unwrap_err()
+                };
+                let provider = error
+                    .downcast_ref::<ProviderError>()
+                    .expect("counted overload");
                 assert_eq!(provider.status, 529);
                 assert!(provider.model_fallback().is_none());
                 assert_eq!(models(&server.join().unwrap()), [BACKUP; 3]);
@@ -13160,37 +13519,65 @@ mod tests {
 
         #[test]
         fn an_operator_pinned_wire_model_cannot_switch_to_itself() {
-            if !in_test_home("", r#"{"model":"Lab/Capacity-v3"}"#) { return; }
+            if !in_test_home("", r#"{"model":"Lab/Capacity-v3"}"#) {
+                return;
+            }
             for (wire, count) in [(Wire::Http, 4), (Wire::Sse, 1)] {
                 let (url, server) = recorded_loopback_server(vec![wire.reply(); count + 1]);
                 let client = client(url, MAIN, Some(BACKUP), "sdk", 3);
                 let error = turn(&client, &CancellationToken::new()).unwrap_err();
-                assert!(error.downcast_ref::<ProviderError>().and_then(ProviderError::model_fallback).is_none());
+                assert!(
+                    error
+                        .downcast_ref::<ProviderError>()
+                        .and_then(ProviderError::model_fallback)
+                        .is_none()
+                );
                 assert_eq!(models(&server.join().unwrap()), vec![BACKUP; count]);
             }
         }
 
         #[test]
         fn mentioning_overload_in_assistant_text_or_in_a_validation_error_is_not_a_switch() {
-            if !in_test_home("", "{}") { return; }
-            let not_overload = SseFrame::unnamed(r#"{"error":{"type":"invalid_request_error","message":"overloaded_error"}}"#);
+            if !in_test_home("", "{}") {
+                return;
+            }
+            let not_overload = SseFrame::unnamed(
+                r#"{"error":{"type":"invalid_request_error","message":"overloaded_error"}}"#,
+            );
             assert!(!not_overload.is_overload());
-            let (url, server) = recorded_loopback_server(vec![(200, vec![("Content-Type".into(), "text/event-stream".into())],
-                OK_FRAME.replace("capacity receipt", "overloaded_error"))]);
+            let (url, server) = recorded_loopback_server(vec![(
+                200,
+                vec![("Content-Type".into(), "text/event-stream".into())],
+                OK_FRAME.replace("capacity receipt", "overloaded_error"),
+            )]);
             let client = client(url, MAIN, Some(BACKUP), "sdk", 3).with_initial_overloads(2);
-            assert_eq!(turn(&client, &CancellationToken::new()).unwrap().text(), "overloaded_error");
+            assert_eq!(
+                turn(&client, &CancellationToken::new()).unwrap().text(),
+                "overloaded_error"
+            );
             assert_eq!(models(&server.join().unwrap()), [MAIN]);
         }
 
         #[test]
         fn cancellation_beats_a_seeded_private_switch() {
-            if !in_test_home("", "{}") { return; }
+            if !in_test_home("", "{}") {
+                return;
+            }
             let (url, server) = recorded_loopback_server(vec![Wire::Sse.reply(); 2]);
             let client = client(url, MAIN, Some(BACKUP), "sdk", 5).with_initial_overloads(2);
             let cancel = CancellationToken::new();
-            let error = client.stream_rich(&[RichMessage::user("hi")], &RichOptions::default(), &cancel, |event| {
-                if matches!(event, RichEvent::Start) { cancel.cancel(); }
-            }).unwrap_err();
+            let error = client
+                .stream_rich(
+                    &[RichMessage::user("hi")],
+                    &RichOptions::default(),
+                    &cancel,
+                    |event| {
+                        if matches!(event, RichEvent::Start) {
+                            cancel.cancel();
+                        }
+                    },
+                )
+                .unwrap_err();
             assert!(error.to_string().contains("cancelled"), "{error}");
             assert_eq!(models(&server.join().unwrap()), [MAIN]);
         }
@@ -13776,17 +14163,17 @@ mod tests {
                 },
             )
         });
-        assert_eq!(
-            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-            "中文首段"
-        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "中文首段");
         assert!(!query.is_finished(), "query returned before completion");
         release.send(()).unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), "末段");
         let turn = query.join().unwrap().unwrap();
         assert_eq!(turn.text(), "中文首段末段");
         assert!(rx.try_iter().next().is_none(), "a text delta was repeated");
-        assert_eq!(captured_body(&server.join().unwrap())["stream"], json!(true));
+        assert_eq!(
+            captured_body(&server.join().unwrap())["stream"],
+            json!(true)
+        );
     }
 
     #[test]
@@ -13794,7 +14181,8 @@ mod tests {
         let (base_url, server) = recorded_loopback_server(vec![(
             200,
             vec![("Content-Type".into(), "application/json".into())],
-            r#"{"content":[{"type":"text","text":"json ok"}],"stop_reason":"end_turn","usage":{}}"#.into(),
+            r#"{"content":[{"type":"text","text":"json ok"}],"stop_reason":"end_turn","usage":{}}"#
+                .into(),
         )]);
         let client = local_client(ApiFormat::Anthropic, base_url);
         let turn = client
@@ -13811,7 +14199,9 @@ mod tests {
 
     #[test]
     fn rich_tui_observer_does_not_replay_a_partial_reply() {
-        let (partial, _) = TEXT_SSE_REPLY.split_once("event: content_block_stop").unwrap();
+        let (partial, _) = TEXT_SSE_REPLY
+            .split_once("event: content_block_stop")
+            .unwrap();
         let sse = vec![("Content-Type".into(), "text/event-stream".into())];
         let (base_url, server) = recorded_loopback_server(vec![
             (200, sse.clone(), partial.into()),
@@ -13837,7 +14227,10 @@ mod tests {
                 },
             )
             .unwrap_err();
-        assert!(error.to_string().contains("missing completion marker"), "{error:#}");
+        assert!(
+            error.to_string().contains("missing completion marker"),
+            "{error:#}"
+        );
         assert_eq!(observed, ["hello"]);
         assert_eq!(server.join().unwrap().len(), 1, "partial reply was retried");
     }
@@ -18394,10 +18787,27 @@ mod preconnect_tests {
         let first_party = Url::parse("https://api.anthropic.com").unwrap();
         let gateway = Url::parse("https://gateway.example.test").unwrap();
         let stale = [("ANTHROPIC_BASE_URL", first_party.as_str())];
-        assert!(should_preconnect(ProviderKind::Anthropic, &first_party, env(&[])));
-        assert!(!should_preconnect(ProviderKind::Anthropic, &gateway, env(&stale)));
-        for kind in [ProviderKind::OpenAiChat, ProviderKind::OpenAiResponses, ProviderKind::Gemini, ProviderKind::Bedrock, ProviderKind::Vertex] {
-            assert!(!should_preconnect(kind, &first_party, env(&stale)), "{kind:?}");
+        assert!(should_preconnect(
+            ProviderKind::Anthropic,
+            &first_party,
+            env(&[])
+        ));
+        assert!(!should_preconnect(
+            ProviderKind::Anthropic,
+            &gateway,
+            env(&stale)
+        ));
+        for kind in [
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+            ProviderKind::Bedrock,
+            ProviderKind::Vertex,
+        ] {
+            assert!(
+                !should_preconnect(kind, &first_party, env(&stale)),
+                "{kind:?}"
+            );
         }
     }
 
@@ -18407,13 +18817,23 @@ mod preconnect_tests {
         for (name, value) in [
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
             ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "0"),
-            ("CLAUDE_CODE_USE_BEDROCK", "1"), ("CLAUDE_CODE_USE_VERTEX", "1"),
-            ("CLAUDE_CODE_USE_FOUNDRY", "1"), ("HTTPS_PROXY", "proxy"), ("https_proxy", "proxy"),
-            ("HTTP_PROXY", "proxy"), ("http_proxy", "proxy"), ("ALL_PROXY", "proxy"),
-            ("CLAUDEX_PROXY", "proxy"), ("ANTHROPIC_UNIX_SOCKET", "path"),
-            ("CLAUDE_CODE_CLIENT_CERT", "path"), ("CLAUDE_CODE_CLIENT_KEY", "path"),
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("CLAUDE_CODE_USE_VERTEX", "1"),
+            ("CLAUDE_CODE_USE_FOUNDRY", "1"),
+            ("HTTPS_PROXY", "proxy"),
+            ("https_proxy", "proxy"),
+            ("HTTP_PROXY", "proxy"),
+            ("http_proxy", "proxy"),
+            ("ALL_PROXY", "proxy"),
+            ("CLAUDEX_PROXY", "proxy"),
+            ("ANTHROPIC_UNIX_SOCKET", "path"),
+            ("CLAUDE_CODE_CLIENT_CERT", "path"),
+            ("CLAUDE_CODE_CLIENT_KEY", "path"),
         ] {
-            assert!(!should_preconnect(ProviderKind::Anthropic, &base, env(&[(name, value)])), "{name}");
+            assert!(
+                !should_preconnect(ProviderKind::Anthropic, &base, env(&[(name, value)])),
+                "{name}"
+            );
         }
     }
 }

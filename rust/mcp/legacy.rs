@@ -70,6 +70,7 @@ pub const MCP_REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MCP_HTTP_TIMEOUT_SLACK: Duration = Duration::from_secs(5);
 const MCP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 const MCP_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+const MCP_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Default deadline for one MCP *tool* call, matching
 /// `DEFAULT_MCP_TOOL_TIMEOUT_MS` (effectively infinite -- ~27.8 hours). A tool
@@ -1139,6 +1140,12 @@ pub trait McpClient: Send {
             return Err(error(McpErrorKind::Cancelled, "MCP tool call cancelled"));
         }
         Ok(result)
+    }
+    /// Clear transport state that made a request fail and report whether the
+    /// next call must re-run `initialize`. Stateless transports keep the
+    /// default, while a streamable-HTTP client clears its expired session.
+    fn reset_transport_session(&mut self) -> bool {
+        false
     }
     fn close(&mut self) -> Result<()> {
         Ok(())
@@ -8581,6 +8588,12 @@ fn answer_elicitation_request(
 }
 
 fn decode_frame(line: &str) -> Result<Value> {
+    if line.len() > MCP_MAX_FRAME_BYTES {
+        return Err(error(
+            McpErrorKind::Protocol,
+            "MCP JSON-RPC frame exceeded the maximum size",
+        ));
+    }
     serde_json::from_str(line.trim()).map_err(|parse_error| {
         error(
             McpErrorKind::Protocol,
@@ -8634,13 +8647,75 @@ fn build_http_client() -> Result<reqwest::blocking::Client> {
         .context("could not create MCP HTTP client")
 }
 
+fn read_http_body_limited(response: reqwest::blocking::Response, limit: usize) -> Result<String> {
+    let mut bytes = Vec::with_capacity(limit.min(64 * 1024));
+    response
+        .take(limit.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
+        .context("MCP HTTP response body read failed")?;
+    if bytes.len() > limit {
+        bail!("MCP HTTP response exceeded the maximum frame size");
+    }
+    String::from_utf8(bytes).context("MCP HTTP response was not valid UTF-8")
+}
+
 fn validate_remote_url(url: &str, label: &str) -> Result<reqwest::Url> {
-    let parsed =
-        reqwest::Url::parse(url).with_context(|| format!("invalid MCP {label} URL: {url}"))?;
+    let parsed = reqwest::Url::parse(url)
+        .with_context(|| format!("invalid MCP {label} URL: {}", redact_url_for_error(url)))?;
     if !matches!(parsed.scheme(), "http" | "https") || !parsed.username().is_empty() {
         bail!("MCP {label} URL must use http/https without embedded credentials");
     }
     Ok(parsed)
+}
+
+fn redact_url_for_error(url: &str) -> String {
+    get_logging_safe_mcp_base_url(url)
+        .or_else(|| {
+            let head = url.split(['?', '#']).next().unwrap_or_default();
+            (!head.is_empty()).then(|| head.to_owned())
+        })
+        .unwrap_or_else(|| "<redacted-url>".to_owned())
+}
+
+/// Read one line without allowing a server to grow the buffer past the MCP
+/// frame limit. The terminator is retained so an empty protocol line remains
+/// distinguishable from EOF.
+fn read_bounded_utf8_line<R: BufRead + ?Sized>(
+    reader: &mut R,
+    limit: usize,
+) -> io::Result<Option<String>> {
+    let mut bytes = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if bytes.is_empty() {
+                return Ok(None);
+            }
+            return String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()));
+        }
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let consumed = newline.map_or(available.len(), |index| index + 1);
+        let line_bytes = if newline.is_some() {
+            consumed.saturating_sub(1)
+        } else {
+            consumed
+        };
+        if bytes.len().saturating_add(line_bytes) > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "MCP response line exceeded the maximum frame size",
+            ));
+        }
+        bytes.extend_from_slice(&available[..consumed]);
+        reader.consume(consumed);
+        if newline.is_some() {
+            return String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()));
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8704,8 +8779,8 @@ impl StdioMcpClient {
         let reader = thread::spawn(move || {
             let mut stdout = BufReader::new(stdout);
             loop {
-                let mut line = String::new();
-                let outcome = stdout.read_line(&mut line).map(|_| line);
+                let outcome = read_bounded_utf8_line(&mut stdout, MCP_MAX_FRAME_BYTES)
+                    .map(|line| line.unwrap_or_default());
                 let done = outcome.as_ref().map_or(true, String::is_empty);
                 if let Ok(line) = &outcome
                     && !line.is_empty()
@@ -9051,7 +9126,7 @@ impl McpClient for StdioMcpClient {
     fn list_resources_cancelable(&mut self, cancelled: &AtomicBool) -> Result<Vec<Value>> {
         let response = self.request_with_cancel(
             "resources/list",
-            Value::Null,
+            serde_json::json!({}),
             MCP_REQUEST_TIMEOUT,
             Some(cancelled),
         )?;
@@ -9352,9 +9427,12 @@ impl HttpMcpClient {
         if let Some(session) = &self.session_id {
             request = request.header("mcp-session-id", session.as_str());
         }
-        let response = request
-            .send()
-            .with_context(|| format!("MCP HTTP request to {} failed", self.url))?;
+        let response = request.send().with_context(|| {
+            format!(
+                "MCP HTTP request to {} failed",
+                redact_url_for_error(&self.url)
+            )
+        })?;
         if let Some(session) = response
             .headers()
             .get("mcp-session-id")
@@ -9373,7 +9451,7 @@ impl HttpMcpClient {
             if content_type.contains("text/event-stream") {
                 return Ok(HttpReply::Frames(read_sse_frames(response, stop_id)?));
             }
-            let text = response.text().context("MCP HTTP response read failed")?;
+            let text = read_http_body_limited(response, MCP_MAX_FRAME_BYTES)?;
             if text.trim().is_empty() {
                 return Ok(HttpReply::Accepted);
             }
@@ -9386,7 +9464,6 @@ impl HttpMcpClient {
         // when it also carries JSON-RPC `-32001`, matching
         // `isMcpSessionExpiredError`. A generic 404 (wrong URL, server gone)
         // must not be reported as a recoverable session.
-        let body = response.text().unwrap_or_default();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(error(
                 McpErrorKind::Auth,
@@ -9396,6 +9473,7 @@ impl HttpMcpClient {
                 ),
             ));
         }
+        let body = read_http_body_limited(response, MCP_HTTP_ERROR_BODY_BYTES).unwrap_or_default();
         if is_mcp_session_expired_error(Some(status.as_u16()), &body) {
             self.session_id = None;
             return Err(error(
@@ -9674,6 +9752,10 @@ impl McpClient for HttpMcpClient {
     fn take_progress(&mut self) -> Vec<McpProgressEvent> {
         self.progress.take()
     }
+    fn reset_transport_session(&mut self) -> bool {
+        self.reset_session_for_retry();
+        true
+    }
     fn initialize(&mut self) -> Result<()> {
         self.initialize_cancelable(&AtomicBool::new(false))
     }
@@ -9688,7 +9770,7 @@ impl McpClient for HttpMcpClient {
                 "capabilities": client_capabilities(),
                 "clientInfo": mcp_client_info(),
             }),
-            MCP_REMOTE_REQUEST_TIMEOUT,
+            mcp_connection_timeout(),
             Some(cancelled),
         )?;
         let protocol_version = response
@@ -9783,7 +9865,8 @@ fn read_sse_frames(
     stop_id: Option<u64>,
 ) -> Result<Vec<String>> {
     let mut frames = Vec::new();
-    let mut pending = String::new();
+    let mut frame_bytes = 0usize;
+    let mut decoder = crate::remote_transport::SseByteDecoder::new();
     let mut chunk = [0u8; 8192];
     loop {
         let size = response
@@ -9792,28 +9875,32 @@ fn read_sse_frames(
         if size == 0 {
             break;
         }
-        pending.push_str(&String::from_utf8_lossy(&chunk[..size]));
-        if pending.len() > MCP_MAX_FRAME_BYTES {
+        for frame in decoder.push(&chunk[..size]) {
+            let Some(data) = frame.data else {
+                continue;
+            };
+            frame_bytes = frame_bytes.saturating_add(data.len());
+            if frame_bytes > MCP_MAX_FRAME_BYTES {
+                return Err(error(
+                    McpErrorKind::Protocol,
+                    "MCP HTTP event stream exceeded the maximum aggregate size",
+                ));
+            }
+            let done = stop_id.is_some_and(|id| frame_matches_id(&data, id));
+            frames.push(data);
+            if done {
+                return Ok(frames);
+            }
+        }
+        if decoder.pending_text().len() > MCP_MAX_FRAME_BYTES {
             return Err(error(
                 McpErrorKind::Protocol,
                 "MCP HTTP event stream exceeded the maximum frame size",
             ));
         }
-        while let Some(index) = pending.find("\n\n") {
-            let block = pending[..index].to_owned();
-            pending.drain(..index + 2);
-            if let Some(data) = sse_event_data(&block) {
-                let done = stop_id.is_some_and(|id| frame_matches_id(&data, id));
-                frames.push(data);
-                if done {
-                    return Ok(frames);
-                }
-            }
-        }
     }
-    if !pending.trim().is_empty()
-        && let Some(data) = sse_event_data(&pending)
-    {
+    let (tail, _) = crate::remote_transport::parse_sse_frames(decoder.pending_text());
+    if let Some(data) = tail.into_iter().find_map(|frame| frame.data) {
         frames.push(data);
     }
     Ok(frames)
@@ -9940,7 +10027,8 @@ impl SseMcpClient {
                 Ok(response) => response,
                 Err(send_error) => {
                     let _ = sender.send(Err(io::Error::other(format!(
-                        "MCP SSE connection to {url} failed: {send_error}"
+                        "MCP SSE connection to {} failed: {send_error}",
+                        redact_url_for_error(&url)
                     ))));
                     return;
                 }
@@ -9952,24 +10040,24 @@ impl SseMcpClient {
                 ))));
                 return;
             }
-            let mut lines = BufReader::new(response).lines();
+            let mut lines = BufReader::new(response);
             let mut block = String::new();
             loop {
                 if reader_stop.load(Ordering::Acquire) {
                     return;
                 }
-                let line = match lines.next() {
-                    Some(Ok(line)) => line,
-                    Some(Err(read_error)) => {
-                        reader_closed.store(true, Ordering::Release);
-                        let _ = sender.send(Err(read_error));
-                        return;
-                    }
-                    None => {
+                let line = match read_bounded_utf8_line(&mut lines, MCP_MAX_FRAME_BYTES) {
+                    Ok(Some(line)) => line.trim_end_matches(['\r', '\n']).to_owned(),
+                    Ok(None) => {
                         // The server closed the stream. `stop` is not set, so this
                         // is a remote close and starts the backoff loop.
                         reader_closed.store(true, Ordering::Release);
                         let _ = sender.send(Ok(String::new()));
+                        return;
+                    }
+                    Err(read_error) => {
+                        reader_closed.store(true, Ordering::Release);
+                        let _ = sender.send(Err(read_error));
                         return;
                     }
                 };
@@ -10097,9 +10185,12 @@ impl SseMcpClient {
             .timeout(MCP_REMOTE_REQUEST_TIMEOUT)
             .body(body);
         request = apply_headers(request, &self.headers)?;
-        let response = request
-            .send()
-            .with_context(|| format!("MCP SSE message POST to {} failed", self.endpoint))?;
+        let response = request.send().with_context(|| {
+            format!(
+                "MCP SSE message POST to {} failed",
+                redact_url_for_error(&self.endpoint)
+            )
+        })?;
         if !response.status().is_success() {
             return Err(error(
                 McpErrorKind::Transport,
@@ -10387,7 +10478,7 @@ impl McpClient for SseMcpClient {
                 "capabilities": client_capabilities(),
                 "clientInfo": mcp_client_info(),
             }),
-            MCP_REMOTE_REQUEST_TIMEOUT,
+            mcp_connection_timeout(),
             Some(cancelled),
         )?;
         if response
@@ -11062,7 +11153,12 @@ fn resolve_endpoint(base: &reqwest::Url, endpoint: &str) -> Result<String> {
     }
     base.join(endpoint)
         .map(|url| url.to_string())
-        .with_context(|| format!("invalid MCP SSE endpoint: {endpoint}"))
+        .with_context(|| {
+            format!(
+                "invalid MCP SSE endpoint: {}",
+                redact_url_for_error(endpoint)
+            )
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -11672,6 +11768,9 @@ pub struct McpRegistry {
     /// and released when the run ends, which gives the async path the same
     /// one-run-per-server property.
     reconnect_inflight: BTreeSet<String>,
+    /// Set by registry teardown so detached reconnect workers cannot install a
+    /// new client after their owning session has closed.
+    reconnect_cancelled: bool,
     /// The `MAX_MCP_OUTPUT_TOKENS` / large-output-file machinery, inert until a
     /// caller installs it with [`McpRegistry::set_large_output`].
     ///
@@ -11867,6 +11966,7 @@ impl McpRegistry {
             collisions: Vec::new(),
             reconnect: BTreeMap::new(),
             reconnect_inflight: BTreeSet::new(),
+            reconnect_cancelled: false,
             large_output: None,
             progress_enabled: false,
         }
@@ -11927,22 +12027,12 @@ impl McpRegistry {
     /// `tools/call` negotiates a fresh `mcp-session-id`.
     fn reset_session_for_retry(&mut self, server: &str, cancelled: &AtomicBool) -> Result<()> {
         if let Some(client) = self.clients.get_mut(server) {
-            // `HttpMcpClient::reconnect` clears `session_id` and marks the
-            // client uninitialized, then re-handshakes. We cannot downcast
-            // `Box<dyn McpClient>` without an `Any` bound, so we use the
-            // trait's `initialize_cancelable` as the reconnect seam: for
-            // HTTP it re-sends `initialize` (now without a stale session
-            // header, because `post` clears `session_id` on the 404/-32001
-            // path at :6420-6434), and for non-HTTP transports
-            // `initialize_cancelable` is a no-op when already initialized,
-            // preserving the single-shot guarantee.
-            //
-            // In practice the HTTP reset is performed inside `reconnect`
-            // below; the trait-level `initialize_cancelable` here is the
-            // HTTP re-handshake entry point that `HttpMcpClient` overrides
-            // to send a fresh `initialize` request. For stdio/WS the same
-            // call is idempotent and does not re-spawn the process.
-            client.initialize_cancelable(cancelled)?;
+            // The trait hook clears the expired HTTP session and marks the
+            // client uninitialized. Stateless transports answer `false`, so a
+            // generic session error cannot re-spawn a stdio/WS connection.
+            if client.reset_transport_session() {
+                client.initialize_cancelable(cancelled)?;
+            }
         }
         Ok(())
     }
@@ -12507,8 +12597,12 @@ impl McpRegistry {
             if !client.capabilities().prompts {
                 continue;
             }
-            let Ok(items) = client.list_prompts() else {
-                continue;
+            let items = match client.list_prompts() {
+                Ok(items) => items,
+                Err(list_error) => {
+                    crate::error_log::log_mcp_error(&name, &list_error.to_string());
+                    continue;
+                }
             };
             // Legacy validates the whole reply through the SDK schema inside
             // `fetchCommandsForClient`'s try/catch, so one malformed prompt
@@ -12958,8 +13052,12 @@ impl McpRegistry {
             if !client.capabilities().resources {
                 continue;
             }
-            let Ok(items) = client.list_resources() else {
-                continue;
+            let items = match client.list_resources() {
+                Ok(items) => items,
+                Err(list_error) => {
+                    crate::error_log::log_mcp_error(&name, &list_error.to_string());
+                    continue;
+                }
             };
             // Same per-server isolation as [`Self::list_prompts`]: legacy's
             // SDK parse of a `resources/list` reply fails as a unit inside
@@ -13108,8 +13206,11 @@ impl McpRegistry {
             if !client.capabilities().resources {
                 continue;
             }
-            if let Ok(items) = client.list_resource_templates() {
-                templates.extend(items);
+            match client.list_resource_templates() {
+                Ok(items) => templates.extend(items),
+                Err(list_error) => {
+                    crate::error_log::log_mcp_error(&name, &list_error.to_string());
+                }
             }
         }
         Ok(templates)
@@ -13637,6 +13738,9 @@ impl McpRegistry {
         F: FnMut(u32) -> Result<Box<dyn McpClient>>,
         S: FnMut(Duration),
     {
+        if self.reconnect_cancelled {
+            return McpReconnectOutcome::Cancelled { attempts: 0 };
+        }
         if self.is_disabled(server) {
             crate::error_log::log_mcp_debug(
                 server,
@@ -13900,6 +14004,12 @@ impl McpRegistry {
                 let mut guard = registry
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.reconnect_cancelled {
+                    guard.reconnect_inflight.remove(server);
+                    return McpReconnectOutcome::Cancelled {
+                        attempts: attempt.saturating_sub(1),
+                    };
+                }
                 if guard.is_disabled(server) {
                     crate::error_log::log_mcp_debug(
                         server,
@@ -13921,6 +14031,21 @@ impl McpRegistry {
             let started = Instant::now();
             let attempted = match connect(attempt) {
                 Ok(mut client) => {
+                    let cancelled = registry
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .reconnect_cancelled;
+                    if cancelled {
+                        let _ = client.close();
+                        registry
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .reconnect_inflight
+                            .remove(server);
+                        return McpReconnectOutcome::Cancelled {
+                            attempts: attempt.saturating_sub(1),
+                        };
+                    }
                     let handshake = client
                         .initialize()
                         .and_then(|_| client.list_tool_definitions());
@@ -14296,6 +14421,7 @@ impl McpRegistry {
     }
 
     pub fn close(&mut self) -> Result<()> {
+        self.reconnect_cancelled = true;
         let mut first_error = None;
         for client in self.clients.values_mut() {
             if let Err(error) = client.close() {
@@ -25361,6 +25487,25 @@ mod tests {
         assert_eq!(MCP_REMOTE_REQUEST_TIMEOUT, Duration::from_secs(60));
         assert_eq!(MCP_REQUEST_TIMEOUT, Duration::from_secs(60));
     }
+
+    #[test]
+    fn http_sse_framing_accepts_crlf_delimiters_and_strips_crlf_data() {
+        let body = "event: message\r\ndata: {\"jsonrpc\":\"2.0\"}\r\n\r\n";
+        let (frames, remaining) = crate::remote_transport::parse_sse_frames(body);
+        assert_eq!(remaining, "");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].data.as_deref(), Some("{\"jsonrpc\":\"2.0\"}"));
+    }
+
+    #[test]
+    fn bounded_line_reader_rejects_oversized_frames() {
+        let oversized = vec![b'x'; 17];
+        let mut reader = BufReader::new(std::io::Cursor::new(oversized));
+        let error = read_bounded_utf8_line(&mut reader, 16).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("maximum frame size"));
+    }
+
     struct Fixture {
         name: String,
     }
@@ -26208,6 +26353,79 @@ mod tests {
         fn call_tool(&mut self, _name: &str, _arguments: Value) -> Result<Value> {
             Ok(json!({"ok":true}))
         }
+    }
+
+    struct SessionResetFixture {
+        initializes: Arc<std::sync::atomic::AtomicUsize>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl McpClient for SessionResetFixture {
+        fn server_name(&self) -> &str {
+            "session-reset"
+        }
+
+        fn initialize(&mut self) -> Result<()> {
+            self.initializes.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn list_tools(&mut self) -> Result<Vec<Value>> {
+            Ok(vec![json!({
+                "name": "echo",
+                "inputSchema": {"type": "object"}
+            })])
+        }
+
+        fn call_tool(&mut self, _name: &str, _arguments: Value) -> Result<Value> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(error(
+                    McpErrorKind::SessionExpired,
+                    "scripted expired session",
+                ));
+            }
+            Ok(json!({
+                "content": [{"type": "text", "text": "recovered"}]
+            }))
+        }
+
+        fn reset_transport_session(&mut self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn expired_http_session_reinitializes_before_the_retry() {
+        let initializes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = McpRegistry::new();
+        registry
+            .register(
+                "session-reset",
+                Box::new(SessionResetFixture {
+                    initializes: Arc::clone(&initializes),
+                    calls: Arc::clone(&calls),
+                }),
+            )
+            .unwrap();
+        assert_eq!(initializes.load(Ordering::SeqCst), 1);
+
+        let result = registry
+            .call_cancelable(
+                "session-call",
+                &public_tool_name("session-reset", "echo"),
+                json!({}),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            initializes.load(Ordering::SeqCst),
+            2,
+            "the retry must perform a fresh initialize after session expiry"
+        );
+        assert_eq!(result.content["content"][0]["text"], "recovered");
     }
 
     #[test]
@@ -28759,6 +28977,9 @@ for line in sys.stdin:
         );
         hooks.set_session_id("session-from-runner");
         let base = crate::hooks::HookBaseInput::current("");
+        // Snapshot the data home before the hook runs: another parallel test may
+        // change the process environment while the child is alive.
+        let lifecycle_paths = crate::bootstrap::LifecyclePaths::resolve().ok();
         let request = ElicitationRequest::Form {
             message: "m".to_owned(),
             requested_schema: json!({"type":"object","properties":{}}),
@@ -28781,17 +29002,15 @@ for line in sys.stdin:
             std::fs::canonicalize(&session).ok(),
             "the elicitation base names the session cwd: {payload}"
         );
-        let expected = crate::bootstrap::LifecyclePaths::resolve()
-            .ok()
-            .map(|paths| {
-                crate::git_operation::session_transcript_path(
-                    &paths.data_dir,
-                    &session,
-                    "session-from-runner",
-                )
-                .to_string_lossy()
-                .into_owned()
-            });
+        let expected = lifecycle_paths.map(|paths| {
+            crate::git_operation::session_transcript_path(
+                &paths.data_dir,
+                &session,
+                "session-from-runner",
+            )
+            .to_string_lossy()
+            .into_owned()
+        });
         assert_eq!(
             payload["transcript_path"].as_str().unwrap_or_default(),
             expected.unwrap_or_default(),
@@ -40454,17 +40673,37 @@ for line in sys.stdin:
         let reply = json!({"content":[{"type":"text", "text":"x".repeat(200_000)}]});
         {
             let mut registry = host.mcp.lock().unwrap();
-            registry.register("structsrv", Box::new(RawReplyFixture { reply: reply.clone() })).unwrap();
+            registry
+                .register(
+                    "structsrv",
+                    Box::new(RawReplyFixture {
+                        reply: reply.clone(),
+                    }),
+                )
+                .unwrap();
             registry.set_large_output(Some(config));
         }
         let call = |host: &crate::ToolRegistry, id| {
             let mut registry = host.mcp.lock().unwrap();
-            let result = registry.call(id, &public_tool_name("structsrv", "big"), json!({})).unwrap();
-            assert!(result.content.as_str().unwrap().contains("Output has been saved to "));
-            let files: Vec<_> = std::fs::read_dir(&registry.large_output().unwrap().directory).unwrap()
-                .map(|entry| entry.unwrap().path()).collect();
+            let result = registry
+                .call(id, &public_tool_name("structsrv", "big"), json!({}))
+                .unwrap();
+            assert!(
+                result
+                    .content
+                    .as_str()
+                    .unwrap()
+                    .contains("Output has been saved to ")
+            );
+            let files: Vec<_> = std::fs::read_dir(&registry.large_output().unwrap().directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
             assert_eq!(files.len(), 1);
-            assert_eq!(serde_json::from_slice::<Value>(&std::fs::read(&files[0]).unwrap()).unwrap(), reply["content"]);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&std::fs::read(&files[0]).unwrap()).unwrap(),
+                reply["content"]
+            );
         };
         call(&host, "one");
         assert!(!crate::bind_private_agent_files(&mut host, "first".into()).unwrap());
@@ -40473,9 +40712,15 @@ for line in sys.stdin:
         let second = host.budget.tool_results_dir.clone().unwrap();
         assert_ne!(first, second);
         assert!(!first.exists() && !second.exists());
-        assert_eq!(host.mcp.lock().unwrap().large_output().unwrap().directory, second);
+        assert_eq!(
+            host.mcp.lock().unwrap().large_output().unwrap().directory,
+            second
+        );
         call(&host, "two");
-        assert!(!first.exists(), "a new MCP call must not recreate the old directory");
+        assert!(
+            !first.exists(),
+            "a new MCP call must not recreate the old directory"
+        );
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
         drop(host);
         assert!(!second.exists());
@@ -43823,9 +44068,9 @@ mod reconnect_tests {
     #[test]
     fn a_background_reconnect_returns_before_the_connect_finishes() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-        use std::sync::{Arc, Mutex, mpsc};
+        use std::sync::{Arc, mpsc};
 
-        let registry = Arc::new(Mutex::new(McpRegistry::new()));
+        let registry = Arc::new(std::sync::Mutex::new(McpRegistry::new()));
         registry
             .lock()
             .unwrap()
@@ -43940,6 +44185,55 @@ mod reconnect_tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(!registry.lock().unwrap().is_reconnect_in_flight("remote"));
+    }
+
+    #[test]
+    fn registry_close_prevents_a_detached_reconnect_from_reinstalling() {
+        use std::sync::mpsc;
+
+        let registry = Arc::new(std::sync::Mutex::new(McpRegistry::new()));
+        registry
+            .lock()
+            .unwrap()
+            .register("remote", Box::new(ClosingClient::healthy("remote")))
+            .unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        assert!(McpRegistry::spawn_background_reconnect(
+            &registry,
+            "remote",
+            "HTTP",
+            McpReconnectPolicy::default(),
+            move |_| {
+                started_tx.send(()).ok();
+                let _ = release_rx.recv();
+                Ok(Box::new(ClosingClient::healthy("remote")) as Box<dyn McpClient>)
+            },
+            |_| {},
+        ));
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the worker never entered connect");
+
+        {
+            let mut guard = registry.lock().unwrap();
+            guard.close().unwrap();
+            guard.remove_server("remote");
+        }
+        release_tx.send(()).unwrap();
+
+        for _ in 0..2_000 {
+            if !registry.lock().unwrap().is_reconnect_in_flight("remote") {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let guard = registry.lock().unwrap();
+        assert!(!guard.is_reconnect_in_flight("remote"));
+        assert!(
+            !guard.has_server("remote"),
+            "teardown must not be undone by a reconnect that was already in connect()"
+        );
     }
 }
 

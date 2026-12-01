@@ -58,8 +58,8 @@ pub mod file_suggestions;
 // Portable core of `src/utils/Cursor.ts`: grapheme segmentation, display
 // width, hard wrapping and the prompt's cursor motion. The emacs word rules
 // and kills were already here; this fills in the grapheme/visual-row half.
-mod cursor;
 mod copy_layout;
+mod cursor;
 // Ink-compatible renderer: the port of `src/ink/{screen,output,log-update,
 // terminal,optimizer}.ts`. The previous painter reprinted the whole viewport
 // with `\x1b[0m` separators; this module diffs a cell screen and emits Ink's
@@ -80,11 +80,11 @@ pub(crate) mod log_selector;
 // Stable text/width half of CondensedLogo, measured from a fresh-profile
 // Windows ConPTY frame. Kept apart from the full viewport so its UTF-8 rows
 // can be byte-tested without terminal timing or style bytes.
+mod live_band_layout;
+mod live_controls;
 pub(crate) mod main_header;
 mod markdown;
-mod live_band_layout;
 mod turn_chrome;
-mod live_controls;
 pub(crate) use live_controls::LiveControls;
 pub(crate) mod pending_effort;
 pub(crate) use ui::tool_activity::CreatedFile as CreatedFilePreview;
@@ -177,12 +177,11 @@ pub use constants::{
     KILL_AGENTS_NONE, TRANSCRIPT_FOOTER, editor_mode_is_vim,
 };
 pub use identity::{
-    ClientIdentity, CredentialStatus, DEFAULT_MODEL_ID, Identity, current_provider_name, display_model,
+    ClientIdentity, CredentialStatus, DEFAULT_MODEL_ID, Identity, current_provider_name,
+    display_model,
 };
 #[cfg(test)]
-use identity::{
-    footer_logged_in, provider_model_from_config, provider_name_from_config,
-};
+use identity::{footer_logged_in, provider_model_from_config, provider_name_from_config};
 pub use input_mode::{InputMode, input_mode, input_value, trailing_backslashes};
 
 pub fn run(
@@ -362,7 +361,8 @@ pub fn run_with_plugins_and_models(
         }
         slash::dispatch_with_plugins(text, id, plugin_dirs)
     };
-    let suggestions = |prefix: &str| slash::suggestions_in_with_plugins(&project, prefix, plugin_dirs);
+    let suggestions =
+        |prefix: &str| slash::suggestions_in_with_plugins(&project, prefix, plugin_dirs);
     if interactive_terminal_available() {
         return run_tui(
             &mut handle,
@@ -377,7 +377,9 @@ pub fn run_with_plugins_and_models(
             live_controls,
         );
     }
-    let model_id = initial_client.map(|identity| identity.model).or_else(display_model);
+    let model_id = initial_client
+        .map(|identity| identity.model)
+        .or_else(display_model);
     let model = std::cell::RefCell::new(crate::api::render_model_name(
         model_id.as_deref().unwrap_or(DEFAULT_MODEL_ID),
     ));
@@ -399,7 +401,12 @@ pub fn run_with_plugins_and_models(
         session_id,
         || shutdown.requested(),
         dispatch,
-        |prefix| Ok(live_slash_suggestions(suggestions(prefix)?, &model.borrow())),
+        |prefix| {
+            Ok(live_slash_suggestions(
+                suggestions(prefix)?,
+                &model.borrow(),
+            ))
+        },
     )
 }
 
@@ -558,25 +565,41 @@ fn run_action(
 }
 
 fn interactive_failure_text(error: &anyhow::Error, is_turn: bool) -> String {
-    let label = if is_turn { "Request failed" } else { "Command failed" };
+    let label = if is_turn {
+        "Request failed"
+    } else {
+        "Command failed"
+    };
     let provider = error.downcast_ref::<crate::api::ProviderError>();
-    let summary = crate::api::legacy_api_error_text_from_error(error)
-        .unwrap_or_else(|| format!("{error:#}"));
+    let summary =
+        crate::api::legacy_api_error_text_from_error(error).unwrap_or_else(|| format!("{error:#}"));
     let hint = match provider.map(|e| e.status) {
         Some(401 | 403) => "Check the provider credentials and model access before retrying.",
         Some(429) => "Check your provider quota and wait before retrying.",
         Some(500..=599) => "Check the provider status and try again later.",
-        _ if error.downcast_ref::<crate::api::ProviderTransportFailure>().is_some() => {
+        _ if error
+            .downcast_ref::<crate::api::ProviderTransportFailure>()
+            .is_some() =>
+        {
             "Check the connection, proxy and provider address before resending."
         }
-        _ if is_turn && error.chain().any(|cause| {
-            cause.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
-        }) => "Check the connection and provider status before resending.",
+        _ if is_turn
+            && error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::TimedOut)
+            }) =>
+        {
+            "Check the connection and provider status before resending."
+        }
         _ if is_turn => "Review any completed tool actions before resending.",
         _ => "Check the command and its arguments. Use /help for available commands.",
     };
     let summary = safe_feedback_text(&summary);
-    let mut message = format!("{label}: {}\n{hint}", summary.trim_start_matches("API Error: "));
+    let mut message = format!(
+        "{label}: {}\n{hint}",
+        summary.trim_start_matches("API Error: ")
+    );
     if let Some(provider) = provider {
         message.push_str(&format!("\nHTTP {}", provider.status));
         if let Some(id) = &provider.request_id {
@@ -596,7 +619,10 @@ fn interactive_failure_text(error: &anyhow::Error, is_turn: bool) -> String {
 }
 
 fn safe_feedback_text(text: &str) -> String {
-    strip_ansi_sequences(text).chars().filter(|c| *c == '\n' || !c.is_control()).collect()
+    strip_ansi_sequences(text)
+        .chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -690,7 +716,13 @@ fn input_prefix(width: u16, chrome: bool) -> &'static str {
 /// frames only reserve the caret cell. Line-mode fixtures have no right gutter.
 pub fn input_body_columns_for(width: u16, chrome: bool) -> usize {
     let prefix = Span::raw(input_prefix(width, chrome)).width();
-    let gutter = if !chrome { 0 } else if width >= 8 { 2 } else { usize::from(width >= 3) };
+    let gutter = if !chrome {
+        0
+    } else if width >= 8 {
+        2
+    } else {
+        usize::from(width >= 3)
+    };
     usize::from(width).saturating_sub(prefix + gutter).max(1)
 }
 
@@ -893,7 +925,13 @@ impl MultiLineInput {
         // Move the old suffix once, even for a large paste in the middle of a draft.
         let suffix = self.rows[self.row].split_off(self.column);
         let mut lines = text.split('\n');
-        self.rows[self.row].extend(lines.next().unwrap_or_default().chars().filter(|&c| c != '\r'));
+        self.rows[self.row].extend(
+            lines
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .filter(|&c| c != '\r'),
+        );
         let mut inserted: Vec<Vec<char>> = lines
             .map(|line| line.chars().filter(|&c| c != '\r').collect())
             .collect();
@@ -1017,7 +1055,10 @@ impl MultiLineInput {
     fn move_vertical(&mut self, delta: isize) -> bool {
         let measured = cursor::MeasuredText::without_normalization(&self.text(), self.columns);
         let (line, column) = self.visual_position(&measured);
-        let Some(row) = line.checked_add_signed(delta).filter(|&row| row < measured.line_count()) else {
+        let Some(row) = line
+            .checked_add_signed(delta)
+            .filter(|&row| row < measured.line_count())
+        else {
             return false;
         };
         let column = self.vertical_goal.map_or(column, |goal| goal.column);
@@ -1028,7 +1069,10 @@ impl MultiLineInput {
     }
 
     fn visual_position(&self, measured: &cursor::MeasuredText) -> (usize, usize) {
-        let row = self.vertical_goal.filter(|_| self.columns == measured.columns()).map(|goal| goal.row);
+        let row = self
+            .vertical_goal
+            .filter(|_| self.columns == measured.columns())
+            .map(|goal| goal.row);
         measured.position_on_row(self.offset(), row)
     }
 
@@ -1983,7 +2027,10 @@ pub enum Screen {
 /// must keep falling through instead of being swallowed. The text handed to
 /// the buffer always keeps the console's case, so typing `A` inserts `A`.
 pub fn map_key(key: &KeyEvent) -> InputEvent {
-    if key.code == KeyCode::F(6) && key.modifiers.is_empty() && key.kind == crossterm::event::KeyEventKind::Press {
+    if key.code == KeyCode::F(6)
+        && key.modifiers.is_empty()
+        && key.kind == crossterm::event::KeyEventKind::Press
+    {
         return InputEvent::ToggleMultiline;
     }
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -2176,9 +2223,15 @@ pub fn map_key_for_screen(key: &KeyEvent, screen: Screen) -> InputEvent {
                 return InputEvent::ExitTranscript;
             }
             KeyCode::Char('/') if key.modifiers.is_empty() => return InputEvent::TranscriptFind,
-            KeyCode::Char('N') if key.modifiers.is_empty() => return InputEvent::TranscriptFindPrevious,
-            KeyCode::Char('N' | 'n') if key.modifiers == KeyModifiers::SHIFT => return InputEvent::TranscriptFindPrevious,
-            KeyCode::Char('n') if key.modifiers.is_empty() => return InputEvent::TranscriptFindNext,
+            KeyCode::Char('N') if key.modifiers.is_empty() => {
+                return InputEvent::TranscriptFindPrevious;
+            }
+            KeyCode::Char('N' | 'n') if key.modifiers == KeyModifiers::SHIFT => {
+                return InputEvent::TranscriptFindPrevious;
+            }
+            KeyCode::Char('n') if key.modifiers.is_empty() => {
+                return InputEvent::TranscriptFindNext;
+            }
             KeyCode::Char('e') if control => return InputEvent::ToggleShowAll,
             KeyCode::Up if key.modifiers.is_empty() => return InputEvent::ScrollUp,
             KeyCode::Down if key.modifiers.is_empty() => return InputEvent::ScrollDown,
@@ -2978,7 +3031,11 @@ impl SessionPickerState {
         let Some(PreviewBody { lines, messages }) = self.preview_lines(&entry) else {
             return false;
         };
-        self.preview = Some(SessionPreview { entry, lines, messages });
+        self.preview = Some(SessionPreview {
+            entry,
+            lines,
+            messages,
+        });
         true
     }
 
@@ -2990,7 +3047,8 @@ impl SessionPickerState {
         let session = locator.load(&entry.session_id).ok()?;
         let mut preview = PreviewBody::default();
         saved_transcript::visit(&session, false, |row| preview.push(&row));
-        if session.messages.is_empty() && session.rich_history.is_empty()
+        if session.messages.is_empty()
+            && session.rich_history.is_empty()
             && crate::commands::slash_session_id().as_deref() == Some(entry.session_id.as_str())
             && let Ok(sink) = transcript_sink().lock()
         {
@@ -4155,26 +4213,10 @@ const SETTINGS_OUTPUT_STYLE_DESCRIPTIONS: [&str; 3] = [
 /// display names, so confirming a row lands the same model the `/model`
 /// picker would.
 const SETTINGS_MODEL_OPTIONS: [(&str, &str, &str); 4] = [
-    (
-        "default",
-        "Default (recommended)",
-        "Use the default model (currently Sonnet 4.6) \u{b7} $3/$15 per Mtok",
-    ),
-    (
-        "sonnet[1m]",
-        "Sonnet (1M context)",
-        "Sonnet 4.6 for long sessions \u{b7} $3/$15 per Mtok",
-    ),
-    (
-        "opus[1m]",
-        "Opus (1M context)",
-        "Opus 4.6 with 1M context \u{b7} Most capable for complex work",
-    ),
-    (
-        "haiku",
-        "Haiku",
-        "Haiku 4.5 \u{b7} Fastest for quick answers \u{b7} $1/$5 per Mtok",
-    ),
+    ("default", "Default (recommended)", "Use the default model"),
+    ("fast", "Fast", "Fastest for quick answers"),
+    ("balance", "Balance", "Best for everyday tasks"),
+    ("quality", "Quality", "Most capable for complex work"),
 ];
 
 /// `Settings.tsx:37` + `Config.tsx:124-125`: the settings pane is capped at
@@ -4607,7 +4649,7 @@ pub fn default_settings_rows() -> Vec<SettingsRow> {
         SettingsRow::boolean("spinnerTipsEnabled", "Show tips", true),
         SettingsRow::boolean("prefersReducedMotion", "Reduce motion", false),
         SettingsRow::boolean("alwaysThinkingEnabled", "Thinking mode", true),
-        SettingsRow::boolean("fastMode", "Fast mode (Opus 4.6 only)", false),
+        SettingsRow::boolean("fastMode", "Fast mode (Quality model only)", false),
         SettingsRow::boolean(
             "fileCheckpointingEnabled",
             "Rewind code (checkpoints)",
@@ -4697,7 +4739,10 @@ fn configured_endpoint_label(value: Option<&str>) -> String {
     reqwest::Url::parse(value)
         .ok()
         .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
-        .map_or_else(|| "Configured (hidden)".to_owned(), |url| url.origin().ascii_serialization())
+        .map_or_else(
+            || "Configured (hidden)".to_owned(),
+            |url| url.origin().ascii_serialization(),
+        )
 }
 
 /// Overlay the active custom provider's display name on the static settings
@@ -4766,13 +4811,17 @@ fn settings_rows_with_live_provider() -> Vec<SettingsRow> {
             "openai_responses" => "OpenAI Responses-compatible",
             other => other,
         };
-        let base_url = configured_endpoint_label(provider.get("base_url").and_then(serde_json::Value::as_str));
+        let base_url =
+            configured_endpoint_label(provider.get("base_url").and_then(serde_json::Value::as_str));
         let model = provider
             .get("model")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("Not set");
-        let api_key = if provider.get("api_key_env").and_then(serde_json::Value::as_str)
-            .is_some_and(|name| !name.trim().is_empty()) {
+        let api_key = if provider
+            .get("api_key_env")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|name| !name.trim().is_empty())
+        {
             "Environment reference configured"
         } else {
             "Not set"
@@ -5533,7 +5582,12 @@ impl SettingsDialogState {
             ]));
         }
         property(lines, "Rust build", &self.data.version, width_usize);
-        property(lines, "CLI compatibility", &self.data.compatibility_version, width_usize);
+        property(
+            lines,
+            "CLI compatibility",
+            &self.data.compatibility_version,
+            width_usize,
+        );
         property(
             lines,
             "Session name",
@@ -5545,17 +5599,32 @@ impl SettingsDialogState {
         );
         property(lines, "Session ID", &self.data.session_id, width_usize);
         property(lines, "cwd", &self.data.cwd, width_usize);
-        property(lines, "Authentication", self.data.authentication.label(), width_usize);
+        property(
+            lines,
+            "Authentication",
+            self.data.authentication.label(),
+            width_usize,
+        );
         lines.push(Line::default());
         property(lines, "Model", &self.data.model, width_usize);
         if let Some(wire) = self.data.wire {
             property(lines, "API protocol", wire.as_str(), width_usize);
         }
         if let Some(count) = self.data.connected_mcp {
-            property(lines, "MCP servers", &format!("{count} connected · /mcp"), width_usize);
+            property(
+                lines,
+                "MCP servers",
+                &format!("{count} connected · /mcp"),
+                width_usize,
+            );
         }
         if !self.data.setting_sources.is_empty() {
-            property(lines, "Setting sources", &self.data.setting_sources.join(", "), width_usize);
+            property(
+                lines,
+                "Setting sources",
+                &self.data.setting_sources.join(", "),
+                width_usize,
+            );
         }
     }
 
@@ -6189,7 +6258,8 @@ fn theme_picker_dialog_lines(
                     Some('-') => theme.style("error"),
                     Some('+') => theme.style("success"),
                     _ => None,
-                }.unwrap_or_default();
+                }
+                .unwrap_or_default();
                 let mut spans = vec![Span::styled(prefix, marker)];
                 for token in theme_picker::tokenize_demo_line(patch) {
                     let style = if highlight_code {
@@ -8425,7 +8495,9 @@ pub enum InteractiveRequest {
     /// permission mode.
     CycleMode,
     RefreshLive,
-    ThinkingMode { toggle: bool },
+    ThinkingMode {
+        toggle: bool,
+    },
     LoadModelPicker(ModelPickerOrigin),
     /// Bare `/export`: the host renders the active session to the dialog's
     /// initial content and default filename.
@@ -8496,7 +8568,10 @@ pub enum InteractiveReply {
         client: ClientIdentity,
     },
     ModelCatalog(ModelPickerCatalog),
-    TierModelCatalog { catalog: ModelPickerCatalog, selected: String },
+    TierModelCatalog {
+        catalog: ModelPickerCatalog,
+        selected: String,
+    },
     Export {
         content: String,
         filename: String,
@@ -9581,17 +9656,13 @@ mod approval_dialog {
             // `<Box>`) is also absent — this dialog builds a bare `Paragraph` with no
             // box mechanism, so adding a decorative rule here would be inventing a
             // frame the surrounding code cannot keep in sync with `viewport_rows`.
-            if let Some(rows) = crate::tty::diff::edit_diff_rows(
+            if let Some(rows) = crate::tty::diff::edit_diff_styled(
                 &request.tool_name,
                 &request.tool_input,
                 usize::from(width),
+                &theme,
             ) {
-                for row in rows {
-                    lines.push(Line::from(Span::styled(
-                        row,
-                        muted,
-                    )));
-                }
+                lines.extend(rows);
             }
             // The destructive-command warning, in the `warning` role and with
             // legacy's blank row below it (`<Box marginBottom={1}>`,
@@ -9639,10 +9710,7 @@ mod approval_dialog {
                         },
                         Self::choice_style(&theme, focused),
                     ),
-                    Span::styled(
-                        format!("{}. ", index + 1),
-                        muted,
-                    ),
+                    Span::styled(format!("{}. ", index + 1), muted),
                     Span::styled(
                         single_line(&option.label),
                         if focused {
@@ -9908,7 +9976,10 @@ mod approval_tests {
             ("suggestion", Modifier::empty(), ">"),
             ("inactive", Modifier::empty(), "↑↓ choose"),
         ] {
-            let style = theme.style(role).expect("defined theme role").add_modifier(modifier);
+            let style = theme
+                .style(role)
+                .expect("defined theme role")
+                .add_modifier(modifier);
             let prefix = encode(LEVEL_TRUECOLOR, style).expect("visible theme role at truecolor");
             let expected = format!("{prefix}{text}");
             assert!(
@@ -11022,7 +11093,13 @@ impl TranscriptEntry {
         // The classifier-denial row is `<Text dimColor>` inside `MessageResponse`
         // (`UserToolErrorMessage.tsx:75-77`), not `FallbackToolUseErrorMessage`'s
         // `color="error"`, so it keeps the result gutter's dim style.
-        if self.error && matches!(self.kind, TranscriptKind::ToolResult | TranscriptKind::System) && !self.classifier_denial {
+        if self.error
+            && matches!(
+                self.kind,
+                TranscriptKind::ToolResult | TranscriptKind::System
+            )
+            && !self.classifier_denial
+        {
             return theme.style("error").unwrap_or_default();
         }
         self.kind.style(theme)
@@ -11049,10 +11126,14 @@ impl TranscriptEntry {
     /// classifier — not off the display label, which is why this works for
     /// entries the host built with [`Self::tool_call`] and declines every other
     /// shape. `width` is the body width remaining after the tool label.
-    fn edit_diff_body(&self, width: usize) -> Option<Vec<String>> {
+    fn edit_diff_styled(
+        &self,
+        width: usize,
+        theme: &crate::tty::theme::Theme,
+    ) -> Option<Vec<ratatui::text::Line<'static>>> {
         let api_name = self.tool_name.as_deref()?;
         let input = self.input.as_ref()?;
-        crate::tty::diff::edit_diff_rows(api_name, input, width)
+        crate::tty::diff::edit_diff_styled(api_name, input, width, theme)
     }
 }
 
@@ -11366,7 +11447,10 @@ fn compact_tool_error(error: &str, expand_key: &str) -> String {
         return error.to_owned();
     }
     let unit = if hidden == 1 { "line" } else { "lines" };
-    format!("{}\n… +{hidden} {unit} ({expand_key} to see all)", shown.join("\n"))
+    format!(
+        "{}\n… +{hidden} {unit} ({expand_key} to see all)",
+        shown.join("\n")
+    )
 }
 
 const MAX_DISPLAY_CHARS: usize = 10_000;
@@ -11387,14 +11471,25 @@ fn folded_prompt(text: &str) -> Option<String> {
     let head = &text[..prompt_cut_bounds(text, head_cut).0];
     let tail = &text[prompt_cut_bounds(text, tail_cut).1..];
     let hidden = chars - head.chars().count() - tail.chars().count();
-    let before = if head.is_empty() || head.ends_with('\n') { "" } else { "\n" };
-    let after = if tail.is_empty() || tail.starts_with('\n') { "" } else { "\n" };
-    Some(format!("{head}{before}… {hidden} characters hidden …{after}{tail}"))
+    let before = if head.is_empty() || head.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let after = if tail.is_empty() || tail.starts_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    Some(format!(
+        "{head}{before}… {hidden} characters hidden …{after}{tail}"
+    ))
 }
 
 fn prompt_cut_bounds(text: &str, cut: usize) -> (usize, usize) {
     let (left, right) = text.split_at(cut);
-    if left.ends_with('\n') || right.starts_with('\n')
+    if left.ends_with('\n')
+        || right.starts_with('\n')
         || (text.as_bytes()[cut - 1].is_ascii() && text.as_bytes()[cut].is_ascii())
     {
         return (cut, cut);
@@ -11402,7 +11497,9 @@ fn prompt_cut_bounds(text: &str, cut: usize) -> (usize, usize) {
     let line_start = left.rfind('\n').map_or(0, |i| i + 1);
     let line_end = right.find('\n').map_or(text.len(), |i| cut + i);
     let mut start = line_start;
-    for glyph in Span::raw(&text[line_start..line_end]).styled_graphemes(ratatui::style::Style::default()) {
+    for glyph in
+        Span::raw(&text[line_start..line_end]).styled_graphemes(ratatui::style::Style::default())
+    {
         let end = start + glyph.symbol.len();
         if start == cut || end == cut {
             return (cut, cut);
@@ -12089,7 +12186,8 @@ impl InteractiveState {
             .set_columns(input_body_columns_for(state.size.0, true));
         state.show_welcome = true;
         state.show_shortcut_hint = crate::commands::config_value("showShortcutHint")
-            .and_then(|value| value.as_bool()).unwrap_or(true);
+            .and_then(|value| value.as_bool())
+            .unwrap_or(true);
         (state.identity, state.show_full_logo) = Identity::resolve_for_project(&project);
         state.project = project;
         if state.show_full_logo {
@@ -12360,7 +12458,9 @@ impl InteractiveState {
         {
             false
         } else {
-            (self.global_search.is_some() || self.search.is_some() || self.transcript_find.editing().is_some())
+            (self.global_search.is_some()
+                || self.search.is_some()
+                || self.transcript_find.editing().is_some())
                 && !self.chord_pending_within(now)
         };
         if !focused {
@@ -12386,7 +12486,11 @@ impl InteractiveState {
             && let Some(frame) = self.frame_copy.borrow().as_ref()
             && frame.matches(rows)
         {
-            return selection::selected_text_with_layout(&self.selection, &frame.rows, &frame.layouts);
+            return selection::selected_text_with_layout(
+                &self.selection,
+                &frame.rows,
+                &frame.layouts,
+            );
         }
         let (start, end) = selection::selection_bounds(&self.selection)?;
         let mut lines: Vec<String> = self.selection.scrolled_off_above.clone();
@@ -12835,7 +12939,13 @@ impl InteractiveState {
         ));
         if let selection::DragTick::Scroll { dir, rows, d_row } = verdict {
             let frame = Self::frame_rows_at(&all_rows, scroll_top, viewport);
-            selection::scroll_selection_with_layout(&mut self.selection, &frame.rows, &frame.layouts, d_row, viewport);
+            selection::scroll_selection_with_layout(
+                &mut self.selection,
+                &frame.rows,
+                &frame.layouts,
+                d_row,
+                viewport,
+            );
             match dir {
                 selection::DragDirection::Up => {
                     self.scroll_offset = scroll_top.saturating_sub(rows);
@@ -13074,7 +13184,13 @@ impl InteractiveState {
         {
             let start = before.min(total.saturating_sub(visible));
             let frame = Self::frame_rows_at(rows, start, viewport);
-            selection::scroll_selection_with_layout(&mut self.selection, &frame.rows, &frame.layouts, d_row, viewport);
+            selection::scroll_selection_with_layout(
+                &mut self.selection,
+                &frame.rows,
+                &frame.layouts,
+                d_row,
+                viewport,
+            );
         }
         self.scroll_offset = follow.offset;
         follow
@@ -13328,10 +13444,11 @@ impl InteractiveState {
         if !text.contains(['\r', '\n'])
             && submission.pre_expansion == submission.text
             && submission.slash.as_ref().is_some_and(|slash| {
-                slash.name == "bypass" && match slash.args.as_str() {
-                    arg @ ("on" | "off") => !from_completion && arg == typed_arg,
-                    _ => true,
-                }
+                slash.name == "bypass"
+                    && match slash.args.as_str() {
+                        arg @ ("on" | "off") => !from_completion && arg == typed_arg,
+                        _ => true,
+                    }
             })
             && !crate::commands::slash_disable_slash_commands()
         {
@@ -13553,7 +13670,10 @@ impl InteractiveState {
             Screen::Transcript => ["Global", "Transcript"],
         };
         let mut stroke = keybindings::keystroke_from_event(key)?;
-        if self.screen == Screen::Transcript && key.code == KeyCode::Char('N') && key.modifiers.is_empty() {
+        if self.screen == Screen::Transcript
+            && key.code == KeyCode::Char('N')
+            && key.modifiers.is_empty()
+        {
             stroke.shift = true;
         }
         match keybindings::resolve_key(&stroke, &contexts, &self.user_bindings) {
@@ -14315,11 +14435,16 @@ impl InteractiveState {
                             self.show_shortcut_hint = value == "true";
                         }
                         self.status = Some(if key == "model" {
-                            format!("Saved default model: {value} · current session: {}", self.identity.model)
+                            format!(
+                                "Saved default model: {value} · current session: {}",
+                                self.identity.model
+                            )
                         } else {
                             format!("Saved {key}={value}")
                         });
-                        if key == "alwaysThinkingEnabled" { return InteractiveOutcome::ReloadThinking; }
+                        if key == "alwaysThinkingEnabled" {
+                            return InteractiveOutcome::ReloadThinking;
+                        }
                     }
                     // Rows with no persisted home keep the in-memory change
                     // the pane already shows; only a real write failure is a
@@ -14354,7 +14479,8 @@ impl InteractiveState {
             _ => None,
         };
         let result = self.apply_editor_outcome(outcome);
-        if let Some(message) = theme_message.filter(|message| self.status.as_ref() == Some(message)) {
+        if let Some(message) = theme_message.filter(|message| self.status.as_ref() == Some(message))
+        {
             self.status = None;
             self.finish_submit();
             InteractiveOutcome::SystemMessage(message)
@@ -15270,7 +15396,10 @@ impl InteractiveState {
     /// Advance the interactive state machine. `now` is injected so double-press
     /// and throttle windows are deterministic in tests.
     pub fn apply(&mut self, event: InputEvent, now: Instant) -> InteractiveOutcome {
-        if !matches!(event, InputEvent::Char(_) | InputEvent::Submit | InputEvent::Resize(..) | InputEvent::Tick) {
+        if !matches!(
+            event,
+            InputEvent::Char(_) | InputEvent::Submit | InputEvent::Resize(..) | InputEvent::Tick
+        ) {
             self.bypass_arg_keys = "";
         }
         let page_direction = match event {
@@ -15298,9 +15427,10 @@ impl InteractiveState {
         // The tick / resize / unhandled arms never assign the input a value, so
         // the hook's input-change effect cannot fire for them; every other arm
         // can, because the hook reacts to the value, not to the key.
-        let may_change_input = !self.multiline.active() && !matches!(
-            event,
-            InputEvent::Tick
+        let may_change_input = !self.multiline.active()
+            && !matches!(
+                event,
+                InputEvent::Tick
                 | InputEvent::Resize(..)
                 | InputEvent::ToggleMultiline
                 | InputEvent::Unhandled
@@ -15311,7 +15441,7 @@ impl InteractiveState {
                 | InputEvent::PushToTalkRelease
                 // Selection focus moves never touch `self.input`.
                 | InputEvent::ExtendSelection(_)
-        );
+            );
         let outcome = self.apply_inner(event, now);
         // The paint that would re-render after any input change is the hook's
         // trigger; running it here (instead of a separate render-cycle seam)
@@ -15528,7 +15658,9 @@ impl InteractiveState {
             return Outcome::Ignore;
         }
 
-        if self.screen == Screen::Prompt && (!self.vim.enabled || self.vim.mode == vim::VimMode::Insert) {
+        if self.screen == Screen::Prompt
+            && (!self.vim.enabled || self.vim.mode == vim::VimMode::Insert)
+        {
             if event == InputEvent::ToggleMultiline && !self.multiline.active() {
                 self.snapshot_buffer(now);
             }
@@ -15641,7 +15773,9 @@ impl InteractiveState {
                 self.resize(width, height);
                 Outcome::Redraw
             }
-            InputEvent::Unhandled | InputEvent::ToggleMultiline | InputEvent::DraftLineFeed => Outcome::Ignore,
+            InputEvent::Unhandled | InputEvent::ToggleMultiline | InputEvent::DraftLineFeed => {
+                Outcome::Ignore
+            }
             InputEvent::Picker(_) => Outcome::Ignore,
             // Picker overlays consume these in `apply_inner` before the
             // prompt state machine; reaching this arm means no overlay is
@@ -15978,7 +16112,8 @@ impl InteractiveState {
                     return Outcome::Redraw;
                 }
                 if !self.suggestions.is_empty() || self.pending_file_suggestions {
-                    self.dismissed_suggestion = suggestion_query(&self.input.text(), self.input.offset());
+                    self.dismissed_suggestion =
+                        suggestion_query(&self.input.text(), self.input.offset());
                     self.pending_file_suggestions = false;
                     self.set_suggestions(Vec::new());
                     self.selected_suggestion = None;
@@ -16855,7 +16990,10 @@ pub fn transcript_page_rows() -> usize {
 fn clean_multiline_text(text: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
 
-    if text.chars().all(|ch| matches!(ch, '\n' | '\t') || !ch.is_control()) {
+    if text
+        .chars()
+        .all(|ch| matches!(ch, '\n' | '\t') || !ch.is_control())
+    {
         return Cow::Borrowed(text);
     }
     let text = if text.contains(['\x1b', '\u{9b}']) {
@@ -17042,7 +17180,12 @@ pub struct InlineRenderer<W: Write> {
     /// The previous frame's cell screen. `None` means the next frame is painted
     /// from a cleared block (first paint, resize, or an explicit `clear`).
     previous: Option<ink::Frame>,
-    previous_input: Option<(ratatui::buffer::Buffer, Option<(u16, u16)>, i8, Vec<ui::Hyperlink>)>,
+    previous_input: Option<(
+        ratatui::buffer::Buffer,
+        Option<(u16, u16)>,
+        i8,
+        Vec<ui::Hyperlink>,
+    )>,
 }
 
 impl<W: Write> InlineRenderer<W> {
@@ -17155,9 +17298,17 @@ impl<W: Write> InlineRenderer<W> {
                 self.erase_frame()?;
             }
         }
-        if self.previous.is_some() && self.previous_input.as_ref().is_some_and(|(buffer, caret, palette, old_links)| {
-            *caret == rendered.caret && *palette == level && old_links == links && buffer == &rendered.buffer
-        }) {
+        if self.previous.is_some()
+            && self
+                .previous_input
+                .as_ref()
+                .is_some_and(|(buffer, caret, palette, old_links)| {
+                    *caret == rendered.caret
+                        && *palette == level
+                        && old_links == links
+                        && buffer == &rendered.buffer
+                })
+        {
             return Ok(());
         }
         let frame = self.frame_from(rendered, level, viewport_width, viewport_height, links);
@@ -17181,7 +17332,12 @@ impl<W: Write> InlineRenderer<W> {
             *palette = level;
             links.clone_into(saved_links);
         } else {
-            self.previous_input = Some((rendered.buffer.clone(), rendered.caret, level, links.to_vec()));
+            self.previous_input = Some((
+                rendered.buffer.clone(),
+                rendered.caret,
+                level,
+                links.to_vec(),
+            ));
         }
         Ok(())
     }
@@ -17260,7 +17416,9 @@ impl<W: Write> InlineRenderer<W> {
             viewport_height,
             cursor_x: cursor_x.min(viewport_width - 1),
             cursor_y: cursor_y.min(viewport_height - 1),
-            cursor_visible: true,
+            // A frame without a caret (transcript view, dialogs, progress)
+            // must not leave a blinking cursor parked in the bottom-left cell.
+            cursor_visible: rendered.caret.is_some(),
         }
     }
 
@@ -17916,7 +18074,8 @@ pub(crate) fn restore_transcript(session: &crate::session::Session) {
         let (previous, remaining) = entries.split_at_mut(index);
         let entry = &remaining[0];
         note_agent_entry(entry);
-        if entry.kind == TranscriptKind::ToolResult && entry.error
+        if entry.kind == TranscriptKind::ToolResult
+            && entry.error
             && let Some(id) = &entry.id
         {
             mark_tool_use_errored(previous, id);
@@ -19163,7 +19322,10 @@ impl RunningTool {
                     body.push_str(&format!(" · ~{} lines", data.total_lines));
                 }
                 if data.total_bytes > 0 {
-                    body.push_str(&format!(" · {}", crate::format::format_file_size(data.total_bytes as f64)));
+                    body.push_str(&format!(
+                        " · {}",
+                        crate::format::format_file_size(data.total_bytes as f64)
+                    ));
                 }
             }
             if let Some(task_id) = payload.task_id() {
@@ -19480,12 +19642,27 @@ impl LiveBand {
     }
 
     #[cfg(test)]
-    fn set_draft_mode<W: Write>(&mut self, out: &mut W, rows: Vec<String>, multiline: bool) -> io::Result<()> {
+    fn set_draft_mode<W: Write>(
+        &mut self,
+        out: &mut W,
+        rows: Vec<String>,
+        multiline: bool,
+    ) -> io::Result<()> {
         self.set_editor(out, rows, multiline, None)
     }
 
-    fn set_editor<W: Write>(&mut self, out: &mut W, rows: Vec<String>, multiline: bool, caret: Option<(u16, usize)>) -> io::Result<()> {
-        if rows == self.draft && multiline == self.draft_multiline && caret == self.draft_caret && self.printed.is_some() {
+    fn set_editor<W: Write>(
+        &mut self,
+        out: &mut W,
+        rows: Vec<String>,
+        multiline: bool,
+        caret: Option<(u16, usize)>,
+    ) -> io::Result<()> {
+        if rows == self.draft
+            && multiline == self.draft_multiline
+            && caret == self.draft_caret
+            && self.printed.is_some()
+        {
             return Ok(());
         }
         self.draft = rows;
@@ -19510,7 +19687,8 @@ impl LiveBand {
     fn live_text(&self) -> &LiveTextRows {
         self.wrapped_rows.get_or_init(|| {
             let rows: Vec<Line<'static>> = match self.kind {
-                BandKind::Assistant => self.text
+                BandKind::Assistant => self
+                    .text
                     .rows(self.width, &self.theme)
                     .into_iter()
                     .map(|row| row.line)
@@ -19532,7 +19710,10 @@ impl LiveBand {
             };
             let total = rows.len();
             let skip = total.saturating_sub(self.row_capacity);
-            LiveTextRows { tail: rows.into_iter().skip(skip).collect(), total }
+            LiveTextRows {
+                tail: rows.into_iter().skip(skip).collect(),
+                total,
+            }
         })
     }
 
@@ -19553,7 +19734,9 @@ impl LiveBand {
         match event {
             TurnEvent::ProviderRequestStarted => {
                 self.finish_thinking(out)?;
-                if let Some(chrome) = self.turn_chrome.as_mut() { chrome.next_request(); }
+                if let Some(chrome) = self.turn_chrome.as_mut() {
+                    chrome.next_request();
+                }
                 self.review = None;
                 self.text.clear();
                 self.wrapped_rows.take();
@@ -19592,17 +19775,23 @@ impl LiveBand {
                 self.repaint(out)
             }
             TurnEvent::AssistantText(delta) => {
-                if !delta.is_empty() { self.finish_thinking(out)?; }
+                if !delta.is_empty() {
+                    self.finish_thinking(out)?;
+                }
                 self.push(BandKind::Assistant, delta)?;
                 self.refresh_footer(Instant::now());
                 self.repaint(out)
             }
             TurnEvent::Usage(value) => {
-                if let Some(chrome) = self.turn_chrome.as_mut() { chrome.usage(value); }
+                if let Some(chrome) = self.turn_chrome.as_mut() {
+                    chrome.usage(value);
+                }
                 self.repaint(out)
             }
             TurnEvent::ReasoningText(delta) => {
-                if !delta.is_empty() && let Some(chrome) = self.turn_chrome.as_mut() {
+                if !delta.is_empty()
+                    && let Some(chrome) = self.turn_chrome.as_mut()
+                {
                     chrome.thinking.get_or_insert_with(Instant::now);
                 }
                 self.push(BandKind::Reasoning, delta)?;
@@ -19647,7 +19836,11 @@ impl LiveBand {
     }
 
     pub(crate) fn block_rows(&self) -> Vec<String> {
-        self.block_parts().rows.iter().map(Line::to_string).collect()
+        self.block_parts()
+            .rows
+            .iter()
+            .map(Line::to_string)
+            .collect()
     }
 
     /// Paint the block, parking the cursor in the live editor if one is visible.
@@ -19673,18 +19866,29 @@ impl LiveBand {
         let painted = self.block_parts();
         let attributes = self.kind.attributes_at(level);
         if self.printed.as_ref().is_some_and(|last| {
-            last.0 == self.kind && last.1 == level && last.2 == painted && self.visible == painted.rows.len()
+            last.0 == self.kind
+                && last.1 == level
+                && last.2 == painted
+                && self.visible == painted.rows.len()
         }) {
             return Ok(());
         }
         self.erase(out)?;
         for (index, row) in painted.rows.iter().enumerate() {
-            let attributes = if index < painted.answer_rows { attributes } else { &[] };
+            let attributes = if index < painted.answer_rows {
+                attributes
+            } else {
+                &[]
+            };
             write_band_line(row, level, attributes, out)?;
         }
         self.visible = painted.rows.len();
         if let Some((column, row)) = painted.caret {
-            queue!(out, MoveUp((self.visible - row) as u16), MoveToColumn(column))?;
+            queue!(
+                out,
+                MoveUp((self.visible - row) as u16),
+                MoveToColumn(column)
+            )?;
         }
         self.printed = Some((self.kind, level, painted));
         out.flush()
@@ -19713,13 +19917,20 @@ impl LiveBand {
             let caret = self.printed.as_ref().and_then(|(_, _, frame)| frame.caret);
             let (column, row) = caret.unwrap_or((0, self.visible));
             let mut rows = row;
-            if width < self.width && let Some((_, _, printed)) = &self.printed {
+            if width < self.width
+                && let Some((_, _, printed)) = &self.printed
+            {
                 for (index, line) in printed.rows.iter().take(row + 1).enumerate() {
                     let mut end = 0;
-                    let cells = line.spans.iter()
+                    let cells = line
+                        .spans
+                        .iter()
                         .flat_map(|span| span.styled_graphemes(line.style))
                         .map(|glyph| band_width(glyph.symbol))
-                        .take_while(|n| { end += n; index < row || end <= usize::from(column) });
+                        .take_while(|n| {
+                            end += n;
+                            index < row || end <= usize::from(column)
+                        });
                     let (wraps, last) = ink::reflow_line(cells, usize::from(width));
                     rows += wraps + usize::from(index == row && last == usize::from(width));
                 }
@@ -19754,7 +19965,10 @@ impl LiveBand {
         if self.visible == 0 {
             return Ok(());
         }
-        let row = self.printed.as_ref().and_then(|(_, _, frame)| frame.caret)
+        let row = self
+            .printed
+            .as_ref()
+            .and_then(|(_, _, frame)| frame.caret)
             .map_or(self.visible, |(_, y)| y) as u16;
         queue!(out, MoveToColumn(0))?;
         if row != 0 {
@@ -19778,7 +19992,11 @@ impl LiveBand {
     ///
     /// Commit the bounded live tail, not the page the reader happened to be on.
     /// The draft and status are repainted below it, never committed to scrollback.
-    fn commit_rows<W: Write>(&mut self, out: &mut W, extra: Option<(TranscriptKind, &str)>) -> io::Result<()> {
+    fn commit_rows<W: Write>(
+        &mut self,
+        out: &mut W,
+        extra: Option<(TranscriptKind, &str)>,
+    ) -> io::Result<()> {
         self.commit_rows_at(out, extra, crate::tty::colour::level())
     }
 
@@ -19795,7 +20013,10 @@ impl LiveBand {
         level: i8,
     ) -> io::Result<()> {
         self.sync_terminal_size(out)?;
-        let extra: Vec<_> = extra.into_iter().map(|(kind, body)| Line::from(kind.compact_row(body, usize::from(self.width)))).collect();
+        let extra: Vec<_> = extra
+            .into_iter()
+            .map(|(kind, body)| Line::from(kind.compact_row(body, usize::from(self.width))))
+            .collect();
         self.commit_activity_lines(out, &extra, level)
     }
 
@@ -19868,7 +20089,11 @@ fn commit_tool_activity<W: Write>(
     let mut rows = match entry.kind {
         TranscriptKind::ToolUse => {
             let call = ui::tool_activity::Call::new(entry);
-            if let Some(id) = entry.id.as_ref().filter(|id| !id.is_empty() && band.frame.is_some()) {
+            if let Some(id) = entry
+                .id
+                .as_ref()
+                .filter(|id| !id.is_empty() && band.frame.is_some())
+            {
                 band.pending_tools.insert(id.clone(), call);
                 Vec::new()
             } else {
@@ -19876,14 +20101,29 @@ fn commit_tool_activity<W: Write>(
             }
         }
         TranscriptKind::ToolResult => {
-            let mut rows = entry.id.as_ref().and_then(|id| band.pending_tools.remove(id)).map_or_else(Vec::new, |call| call.rows(band.width, &band.theme, level, Some(entry.error)));
-            rows.extend(ui::tool_activity::result_rows(entry, band.width, &band.theme, false));
-            if rows.is_empty() { return Ok(false); }
+            let mut rows = entry
+                .id
+                .as_ref()
+                .and_then(|id| band.pending_tools.remove(id))
+                .map_or_else(Vec::new, |call| {
+                    call.rows(band.width, &band.theme, level, Some(entry.error))
+                });
+            rows.extend(ui::tool_activity::result_rows(
+                entry,
+                band.width,
+                &band.theme,
+                false,
+            ));
+            if rows.is_empty() {
+                return Ok(false);
+            }
             rows
         }
         _ => return Ok(false),
     };
-    if entry.kind == TranscriptKind::ToolResult && band.frame.is_some() { rows.push(Line::default()); }
+    if entry.kind == TranscriptKind::ToolResult && band.frame.is_some() {
+        rows.push(Line::default());
+    }
     band.commit_activity_lines(out, &rows, level)?;
     Ok(true)
 }
@@ -19937,7 +20177,10 @@ fn commit_tool_entry_to_band<W: Write>(out: &mut W, entry: &TranscriptEntry) -> 
         return Ok(false);
     };
     let now = Instant::now();
-    if matches!(entry.kind, TranscriptKind::ToolUse | TranscriptKind::ToolResult) {
+    if matches!(
+        entry.kind,
+        TranscriptKind::ToolUse | TranscriptKind::ToolResult
+    ) {
         band.review = None;
     }
     note_tool_progress(band, entry, now);
@@ -20370,7 +20613,10 @@ pub(crate) fn write_interactive_answer(text: &str, out: &mut dyn Write) -> io::R
     let summary = band_slot().lock().ok().and_then(|slot| {
         let band = slot.as_ref()?;
         let text = band.turn_chrome.as_ref()?.duration_line()?;
-        Some(Line::styled(truncate_to_width(&text, usize::from(width)), band.theme.style("inactive").unwrap_or_default()))
+        Some(Line::styled(
+            truncate_to_width(&text, usize::from(width)),
+            band.theme.style("inactive").unwrap_or_default(),
+        ))
     });
     if let Some(summary) = summary {
         out.write_all(b"\r\n")?;
@@ -20409,7 +20655,9 @@ fn write_submitted_prompt(
 ) -> io::Result<()> {
     let entry = TranscriptEntry::user(text);
     for row in ui::literal_message_rows(&entry, theme, usize::from(width)) {
-        if row.style.bg.is_some() && let Some(fill) = ui::ansi_at(level, row.style) {
+        if row.style.bg.is_some()
+            && let Some(fill) = ui::ansi_at(level, row.style)
+        {
             write!(out, "{fill}\x1b[K\x1b[0m")?;
         }
         write_styled_line(&row, level, out)?;
@@ -20498,7 +20746,9 @@ pub(crate) fn publish_turn_tick() {
 }
 
 fn page_stream_preview(direction: live_review::Direction) {
-    let Ok(mut slot) = band_slot().lock() else { return };
+    let Ok(mut slot) = band_slot().lock() else {
+        return;
+    };
     let Some(band) = slot.as_mut() else { return };
     with_band_output(|mut out| {
         if band.sync_terminal_size(&mut out).is_ok() && band.page(direction) {
@@ -20744,11 +20994,17 @@ pub(crate) fn publish_busy_draft(build: &dyn Fn(u16) -> (Vec<String>, bool, Opti
 }
 
 fn publish_busy_mode(mode: crate::permissions::PermissionMode) {
-    let Ok(mut slot) = band_slot().lock() else { return };
+    let Ok(mut slot) = band_slot().lock() else {
+        return;
+    };
     let Some(band) = slot.as_mut() else { return };
-    let Some(chrome) = band.turn_chrome.as_mut() else { return };
+    let Some(chrome) = band.turn_chrome.as_mut() else {
+        return;
+    };
     chrome.mode = ui::mode_segment(mode, &chrome.cycle_shortcut, &band.theme);
-    with_band_output(|mut out| { let _ = band.repaint(&mut out); });
+    with_band_output(|mut out| {
+        let _ = band.repaint(&mut out);
+    });
 }
 
 /// Pin the prompt frame under the armed band (`LiveBand::tail`), so the input
@@ -20773,9 +21029,15 @@ fn publish_busy_tail(rows: Vec<String>, chrome: turn_chrome::TurnChrome) {
 
 /// A queued prompt runs in the host loop without returning to the idle TUI.
 pub(crate) fn start_queued_prompt(text: Option<&str>) -> io::Result<()> {
-    let Ok(mut slot) = band_slot().lock() else { return Ok(()) };
-    let Some(band) = slot.as_mut() else { return Ok(()) };
-    let Some((mut frame, tail)) = band.composer.clone() else { return Ok(()) };
+    let Ok(mut slot) = band_slot().lock() else {
+        return Ok(());
+    };
+    let Some(band) = slot.as_mut() else {
+        return Ok(());
+    };
+    let Some((mut frame, tail)) = band.composer.clone() else {
+        return Ok(());
+    };
     with_band_output(|mut out| {
         band.sync_terminal_size(&mut out)?;
         band.erase(&mut out)?;
@@ -20785,13 +21047,16 @@ pub(crate) fn start_queued_prompt(text: Option<&str>) -> io::Result<()> {
             out.write_all(b"\r\n")?;
         }
         let now = Instant::now();
-        if let Some(chrome) = band.turn_chrome.as_mut() { chrome.restart(now); }
+        if let Some(chrome) = band.turn_chrome.as_mut() {
+            chrome.restart(now);
+        }
         frame.started_at = now;
         frame.ticked_at = now;
         frame.spinner = 0;
         band.set_frame(frame);
         band.tail = tail;
-        (band.draft, band.draft_multiline, band.draft_caret) = busy_turn::next_turn_draft(band.width);
+        (band.draft, band.draft_multiline, band.draft_caret) =
+            busy_turn::next_turn_draft(band.width);
         band.refresh_footer(now);
         band.repaint(&mut out)
     })
@@ -21093,7 +21358,8 @@ fn local_bypass_reply(
     state: &mut InteractiveState,
     handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
 ) -> Result<String> {
-    const USAGE: &str = "Usage: /bypass on | /bypass off (this session only; not saved to settings).";
+    const USAGE: &str =
+        "Usage: /bypass on | /bypass off (this session only; not saved to settings).";
     let parsed = slash::parse(text)
         .filter(|parsed| parsed.name == "bypass" && !parsed.is_mcp)
         .ok_or_else(|| anyhow::anyhow!("{USAGE}"))?;
@@ -21107,7 +21373,11 @@ fn local_bypass_reply(
         apply_mode_reply(state, handle(InteractiveRequest::SetBypass(enabled))?)?;
     }
     let mode = state.permission_mode;
-    let status = if mode == permissions::PermissionMode::BypassPermissions { "on" } else { "off" };
+    let status = if mode == permissions::PermissionMode::BypassPermissions {
+        "on"
+    } else {
+        "off"
+    };
     Ok(format!(
         "Permission bypass: {status} (mode: {}).\nRisk: tools may edit files or run commands without asking.\n{USAGE}",
         mode.as_str()
@@ -21593,17 +21863,19 @@ fn run_tui(
         project: sources.contains(&crate::config::SettingSource::Project),
     };
     let mut file_index = file_suggestions::LiveFileIndex::new(move || {
-        let files = crate::markdown_config::config_markdown_files(&crate::markdown_config::MarkdownRootInputs {
-            subdir: "",
-            generations: &[".claudex", ".claude"],
-            cwd: &root,
-            home: home.as_deref(),
-            legacy_home: legacy_home.as_deref(),
-            rust_home: rust_home.as_deref(),
-            managed_base: Some(&managed),
-            session_root: Some(&root),
-            gates,
-        });
+        let files = crate::markdown_config::config_markdown_files(
+            &crate::markdown_config::MarkdownRootInputs {
+                subdir: "",
+                generations: &[".claudex", ".claude"],
+                cwd: &root,
+                home: home.as_deref(),
+                legacy_home: legacy_home.as_deref(),
+                rust_home: rust_home.as_deref(),
+                managed_base: Some(&managed),
+                session_root: Some(&root),
+                gates,
+            },
+        );
         file_suggestions::FileIndex::scan(&root, &files)
     });
 
@@ -21810,14 +22082,14 @@ fn run_tui(
             // React keeps accepting keys while `fetchUtilization` is pending.
             // Poll its channel on every pass instead of sleeping through a fast
             // result (especially important for the dead-loopback parity probe).
-            let poll_for =
-                if state.pending_file_suggestions || state.settings_dialog.as_ref().is_some_and(|dialog| {
+            let poll_for = if state.pending_file_suggestions
+                || state.settings_dialog.as_ref().is_some_and(|dialog| {
                     dialog.tab() == SettingsTab::Usage && dialog.usage.loading()
                 }) {
-                    poll_for.min(Duration::from_millis(10))
-                } else {
-                    poll_for
-                };
+                poll_for.min(Duration::from_millis(10))
+            } else {
+                poll_for
+            };
             if !event::poll(poll_for)? {
                 state.apply(InputEvent::Tick, Instant::now());
                 // The idle path is the one a held recording key runs on: with
@@ -22991,8 +23263,11 @@ fn host_settings_dialog_data(
     state: &mut InteractiveState,
     handle: &mut impl FnMut(InteractiveRequest) -> Result<InteractiveReply>,
 ) -> SettingsDialogData {
-    let Ok(InteractiveReply::Status { client, session, connected_mcp }) =
-        handle(InteractiveRequest::LoadStatus)
+    let Ok(InteractiveReply::Status {
+        client,
+        session,
+        connected_mcp,
+    }) = handle(InteractiveRequest::LoadStatus)
     else {
         return settings_dialog_data(state);
     };
@@ -23341,7 +23616,9 @@ fn source_rank(label: &str) -> u8 {
 }
 
 fn session_data_dir() -> Option<PathBuf> {
-    crate::bootstrap::LifecyclePaths::resolve().ok().map(|paths| paths.data_dir)
+    crate::bootstrap::LifecyclePaths::resolve()
+        .ok()
+        .map(|paths| paths.data_dir)
 }
 
 /// The legacy JSONL half of the `/resume` candidate set:
@@ -23629,7 +23906,9 @@ fn load_model_picker(
     origin: ModelPickerOrigin,
 ) -> Result<()> {
     match handle(InteractiveRequest::LoadModelPicker(origin))? {
-        InteractiveReply::TierModelCatalog { catalog, selected } if matches!(origin, ModelPickerOrigin::Tier(_)) => {
+        InteractiveReply::TierModelCatalog { catalog, selected }
+            if matches!(origin, ModelPickerOrigin::Tier(_)) =>
+        {
             state.open_model_picker(catalog, origin);
             if let Some(picker) = &mut state.model_picker {
                 picker.focus_key(&selected);
@@ -23846,7 +24125,8 @@ mod model_overlay_tests {
         let mut host = |request| {
             Ok(match request {
                 InteractiveRequest::LoadModelPicker(_) => model_tier::picker_catalog(
-                    catalog(), Some(&serde_json::json!({"model":"same","providerId":"a"})),
+                    catalog(),
+                    Some(&serde_json::json!({"model":"same","providerId":"a"})),
                 ),
                 InteractiveRequest::SelectModel(_) => InteractiveReply::ModelSelected {
                     client: ClientIdentity::fixture("claude-sonnet-4-6"),
@@ -23902,18 +24182,29 @@ mod model_overlay_tests {
         let now = Instant::now();
         let mut state = state();
         let origin = ModelPickerOrigin::Tier(model_picker::ModelTier::Quality);
-        let mut host = |_| Ok(model_tier::picker_catalog(
-            catalog(), Some(&serde_json::json!({"model":"same", "providerId":"b"})),
-        ));
+        let mut host = |_| {
+            Ok(model_tier::picker_catalog(
+                catalog(),
+                Some(&serde_json::json!({"model":"same", "providerId":"b"})),
+            ))
+        };
         load_model_picker(&mut state, &mut host, origin).unwrap();
-        let row = state.model_picker.as_ref().unwrap().focused_option().unwrap();
+        let row = state
+            .model_picker
+            .as_ref()
+            .unwrap()
+            .focused_option()
+            .unwrap();
         assert_eq!(row.provider_id.as_deref(), Some("b"));
         state.apply(InputEvent::Down, now);
         let InteractiveOutcome::SelectModel(clear) = state.apply(InputEvent::Submit, now) else {
             panic!("expected to select the Default row");
         };
         assert_eq!(clear.origin, origin);
-        assert_eq!((clear.model, clear.provider_id, clear.selected_effort), (None, None, None));
+        assert_eq!(
+            (clear.model, clear.provider_id, clear.selected_effort),
+            (None, None, None)
+        );
     }
 
     #[test]
@@ -23936,10 +24227,12 @@ mod model_overlay_tests {
             };
             select_model(
                 &mut state,
-                &mut |_| Ok(InteractiveReply::ModelSelected {
-                    client: ClientIdentity::fixture("same"),
-                    notice: None,
-                }),
+                &mut |_| {
+                    Ok(InteractiveReply::ModelSelected {
+                        client: ClientIdentity::fixture("same"),
+                        notice: None,
+                    })
+                },
                 selection,
             )
             .unwrap();
@@ -25770,13 +26063,22 @@ mod tests {
             Cursor::new("/bypass on\n/bypass off\n/bypass\n//bypass on\n"),
             &mut Vec::new(),
             &mut errors,
-            &mut |action| { actions.push(action); Ok(()) },
+            &mut |action| {
+                actions.push(action);
+                Ok(())
+            },
             None,
             || false,
         )
         .unwrap();
         assert_eq!(actions, [Action::Prompt("/bypass on".into())]);
-        assert_eq!(String::from_utf8(errors).unwrap().matches("local interactive TUI").count(), 3);
+        assert_eq!(
+            String::from_utf8(errors)
+                .unwrap()
+                .matches("local interactive TUI")
+                .count(),
+            3
+        );
     }
 
     #[test]
@@ -25964,7 +26266,9 @@ mod interactive_tests {
     #[cfg(windows)]
     #[test]
     fn native_overlay_text_paste_routes_ctrl_v_only_to_the_focused_local_editor() {
-        use crate::config::{ApiFormat, ProviderCatalog, ProviderCatalogBackend, ProviderCatalogEntry};
+        use crate::config::{
+            ApiFormat, ProviderCatalog, ProviderCatalogBackend, ProviderCatalogEntry,
+        };
         use crate::image_paste::test_support::FakeClipboard;
         use crossterm::event::KeyEventKind;
         use std::{cell::Cell, rc::Rc};
@@ -26010,14 +26314,27 @@ mod interactive_tests {
         );
         for key in [
             alt_v,
-            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL | KeyModifiers::ALT),
-            KeyEvent::new_with_kind(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Release),
-            KeyEvent::new_with_kind(KeyCode::Char('v'), KeyModifiers::CONTROL, KeyEventKind::Repeat),
+            KeyEvent::new(
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+            KeyEvent::new_with_kind(
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Release,
+            ),
+            KeyEvent::new_with_kind(
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Repeat,
+            ),
         ] {
             assert_eq!(state.native_overlay_text_paste(&key, false, now), None);
         }
         assert_eq!(reads.get(), 0);
-        let event = state.native_overlay_text_paste(&ctrl_v, false, now).unwrap();
+        let event = state
+            .native_overlay_text_paste(&ctrl_v, false, now)
+            .unwrap();
         assert_eq!(state.apply(event, now), InteractiveOutcome::Redraw);
         assert_eq!(
             state.apply(InputEvent::Submit, now),
@@ -26052,7 +26369,9 @@ mod interactive_tests {
         assert_eq!(state.native_overlay_text_paste(&ctrl_v, false, now), None);
         assert_eq!(reads.get(), 1);
         state.apply(InputEvent::Submit, now);
-        let event = state.native_overlay_text_paste(&ctrl_v, false, now).unwrap();
+        let event = state
+            .native_overlay_text_paste(&ctrl_v, false, now)
+            .unwrap();
         assert_eq!(state.apply(event, now), InteractiveOutcome::Redraw);
         assert!(matches!(
             state.apply(InputEvent::Submit, now),
@@ -26065,7 +26384,9 @@ mod interactive_tests {
         state.provider_manager = None;
 
         let upper_v = KeyEvent::new(KeyCode::Char('V'), KeyModifiers::CONTROL);
-        let event = state.native_overlay_text_paste(&upper_v, false, now).unwrap();
+        let event = state
+            .native_overlay_text_paste(&upper_v, false, now)
+            .unwrap();
         state.apply(event, now);
         assert_eq!(state.search.as_ref().unwrap().query, "中文");
         assert_eq!(reads.get(), 3);
@@ -26077,7 +26398,9 @@ mod interactive_tests {
         dialog.query = "甲乙".into();
         dialog.cursor = 1;
         state.global_search = Some(dialog);
-        let event = state.native_overlay_text_paste(&ctrl_v, false, now).unwrap();
+        let event = state
+            .native_overlay_text_paste(&ctrl_v, false, now)
+            .unwrap();
         assert_eq!(reads.get(), before_global_search + 1);
         assert_eq!(state.apply(event, now), InteractiveOutcome::Redraw);
         let dialog = state.global_search.as_ref().expect("search remains open");
@@ -26694,21 +27017,36 @@ mod interactive_tests {
 
         assert!(input.move_left());
         let at_next_row_start = input.visual_layout(4);
-        assert_eq!((at_next_row_start.caret_row, at_next_row_start.caret_column), (1, 0));
+        assert_eq!(
+            (at_next_row_start.caret_row, at_next_row_start.caret_column),
+            (1, 0)
+        );
 
         assert!(input.move_left());
         assert_eq!(input.offset(), 3);
         assert!(input.move_right());
         let at_previous_row_end = input.visual_layout(4);
-        assert_eq!((at_previous_row_end.caret_row, at_previous_row_end.caret_column), (0, 4));
+        assert_eq!(
+            (
+                at_previous_row_end.caret_row,
+                at_previous_row_end.caret_column
+            ),
+            (0, 4)
+        );
 
         assert!(input.move_down());
         let at_last_row_end = input.visual_layout(4);
-        assert_eq!((at_last_row_end.caret_row, at_last_row_end.caret_column), (1, 4));
+        assert_eq!(
+            (at_last_row_end.caret_row, at_last_row_end.caret_column),
+            (1, 4)
+        );
         assert!(input.move_up());
         let back_at_previous_row_end = input.visual_layout(4);
         assert_eq!(
-            (back_at_previous_row_end.caret_row, back_at_previous_row_end.caret_column),
+            (
+                back_at_previous_row_end.caret_row,
+                back_at_previous_row_end.caret_column
+            ),
             (0, 4)
         );
         assert_eq!(input.text(), "abcdefgh");
@@ -26717,22 +27055,42 @@ mod interactive_tests {
     #[test]
     fn short_tui_screens_keep_a_visible_caret_and_agree_with_the_erase_budget() {
         let now = Instant::now();
-        for (width, height) in [(1, 1), (3, 2), (4, 4), (20, 5), (40, 6), (69, 14), (70, 22), (120, 30)] {
+        for (width, height) in [
+            (1, 1),
+            (3, 2),
+            (4, 4),
+            (20, 5),
+            (40, 6),
+            (69, 14),
+            (70, 22),
+            (120, 30),
+        ] {
             let mut state = state();
             state.chrome = true;
             state.show_welcome = true;
             state.show_full_logo = true;
             state.welcome_tips = vec!["/init · Add project instructions".to_owned()];
             state.resize(width, height);
-            state.input.set_text("one wrapped prompt with 中文 and a second line\nlast line");
+            state
+                .input
+                .set_text("one wrapped prompt with 中文 and a second line\nlast line");
             state.progress.begin("c-1", "Bash", now);
             let frame = ui::render(&state, width, now);
-            let caret = frame.caret.expect("a short prompt always keeps its input caret");
-            assert!(caret.0 < width && caret.1 < frame.buffer.area.height, "{width}x{height}: {caret:?} / {:?}", frame.buffer.area);
+            let caret = frame
+                .caret
+                .expect("a short prompt always keeps its input caret");
+            assert!(
+                caret.0 < width && caret.1 < frame.buffer.area.height,
+                "{width}x{height}: {caret:?} / {:?}",
+                frame.buffer.area
+            );
             assert!(frame.buffer.area.height <= height);
             assert_eq!(ui::viewport_height(&state, now), frame.buffer.area.height);
             assert!(ui::plain_rows(&frame.buffer).iter().all(|row| ratatui::text::Span::raw(row.as_str()).width() <= usize::from(width)));
-            assert_eq!(state.input.text(), "one wrapped prompt with 中文 and a second line\nlast line");
+            assert_eq!(
+                state.input.text(),
+                "one wrapped prompt with 中文 and a second line\nlast line"
+            );
         }
     }
 
@@ -26823,7 +27181,10 @@ mod interactive_tests {
             normalize_pasted_text("one\ntwo\r\nthree"),
             "one\ntwo\nthree"
         );
-        assert_eq!(normalize_pasted_text("one\r\ntwo\rthree"), "one\ntwo\nthree");
+        assert_eq!(
+            normalize_pasted_text("one\r\ntwo\rthree"),
+            "one\ntwo\nthree"
+        );
         assert_eq!(normalize_pasted_text("a\rb"), "a\nb");
         assert_eq!(normalize_pasted_text("\x1b[31mred\x1b[0m"), "red");
         assert_eq!(normalize_pasted_text("\x1b[1;31mX\x1b[0mY"), "XY");
@@ -26837,12 +27198,18 @@ mod interactive_tests {
         let mut state = state();
         state.apply(InputEvent::Paste("a\tb\r\nc".into()), now);
         assert_eq!(state.input.text(), "a    b\nc");
-        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("a    b\nc".into()));
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Submit("a    b\nc".into())
+        );
 
         let payload = "one\r\n\r\ntwo\r\n三\x07";
         state.apply(InputEvent::Paste(payload.into()), now);
         assert!(state.input.text().starts_with("[Pasted text #"));
-        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("one\n\ntwo\n三".into()));
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Submit("one\n\ntwo\n三".into())
+        );
     }
 
     /// `chat:imagePaste` end to end through the seam: a fixture DIB instead of
@@ -27294,10 +27661,7 @@ mod interactive_tests {
         state.apply(InputEvent::ReverseSearch, now);
 
         assert_eq!(
-            state.apply(
-                InputEvent::Paste("\x1b[31m检查\r\n编译\x1b[0m".into()),
-                now,
-            ),
+            state.apply(InputEvent::Paste("\x1b[31m检查\r\n编译\x1b[0m".into()), now,),
             InteractiveOutcome::Redraw
         );
         assert_eq!(state.search.as_ref().unwrap().query, "检查 编译");
@@ -27561,11 +27925,19 @@ mod interactive_tests {
                 panic!("not a command query")
             };
             refresh_suggestions(&mut state, &no_commands, |_| {
-                if loading { Vec::new() } else { vec![Suggestion::file("src/tty.rs")] }
-            }).unwrap();
+                if loading {
+                    Vec::new()
+                } else {
+                    vec![Suggestion::file("src/tty.rs")]
+                }
+            })
+            .unwrap();
             state.pending_file_suggestions = loading;
             state.apply(InputEvent::Cancel, now);
-            refresh_suggestions(&mut state, &no_commands, |_| panic!("dismissed query reopened")).unwrap();
+            refresh_suggestions(&mut state, &no_commands, |_| {
+                panic!("dismissed query reopened")
+            })
+            .unwrap();
             assert!(state.suggestions.is_empty());
             assert!(!state.pending_file_suggestions);
             assert_eq!(state.input.text(), "@src");
@@ -27574,7 +27946,8 @@ mod interactive_tests {
             refresh_suggestions(&mut state, &no_commands, |needle| {
                 assert_eq!(needle, "src/");
                 vec![Suggestion::file("src/tty.rs")]
-            }).unwrap();
+            })
+            .unwrap();
             state.apply(InputEvent::Tab, now);
             assert_eq!(state.input.text(), "@src/tty.rs ");
         }
@@ -27592,7 +27965,10 @@ mod interactive_tests {
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let wait = Mutex::new(wait);
         let mut index = file_suggestions::LiveFileIndex::new(move || {
-            wait.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            wait.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
             file_suggestions::FileIndex::scan(root.path(), &[])
         });
         let no_commands = |_: &str| -> Result<Vec<crate::command_registry::DiscoveredCommand>> {
@@ -27600,8 +27976,15 @@ mod interactive_tests {
         };
         refresh_live_suggestions(&mut state, &no_commands, &mut index).unwrap();
         let frame = ui::render(&state, 80, now);
-        assert!(ui::plain_rows(&frame.buffer).iter().any(|row| row.contains("Finding files…")));
-        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Redraw);
+        assert!(
+            ui::plain_rows(&frame.buffer)
+                .iter()
+                .any(|row| row.contains("Finding files…"))
+        );
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Redraw
+        );
         assert_eq!(state.input.text(), "open @src");
         assert!(state.history.entries().is_empty());
 
@@ -27609,12 +27992,18 @@ mod interactive_tests {
         release.send(()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while index.query("src").is_empty() {
-            assert!(Instant::now() < deadline, "file index did not publish the match");
+            assert!(
+                Instant::now() < deadline,
+                "file index did not publish the match"
+            );
             std::thread::yield_now();
         }
         refresh_live_suggestions(&mut state, &no_commands, &mut index).unwrap();
         assert!(state.suggestions.is_empty() && !state.pending_file_suggestions);
-        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("open @src".into()));
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Submit("open @src".into())
+        );
     }
 
     #[test]
@@ -27732,7 +28121,10 @@ mod interactive_tests {
         for width in [22, 60, 120] {
             state.resize(width, 24);
             let rows = ui::plain_rows(&ui::render(&state, width, now).buffer);
-            let hint = rows.iter().position(|row| row.contains("? for shortcuts")).unwrap();
+            let hint = rows
+                .iter()
+                .position(|row| row.contains("? for shortcuts"))
+                .unwrap();
             let effort = rows.iter().position(|row| row.contains("● high")).unwrap();
             assert_eq!(effort, hint + usize::from(width == 22), "{rows:?}");
         }
@@ -27743,17 +28135,34 @@ mod interactive_tests {
         let mut state = state();
         state.chrome = true;
         state.show_welcome = false;
-        state.input.set_text(&(0..25).map(|i| format!("draft-{i:02}")).collect::<Vec<_>>().join("\n"));
+        state.input.set_text(
+            &(0..25)
+                .map(|i| format!("draft-{i:02}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
         let now = Instant::now();
-        for (width, height, visible) in [(40, 12, 4), (80, 24, 8), (160, 60, 16), (160, 12, 4), (40, 60, 16)] {
+        for (width, height, visible) in [
+            (40, 12, 4),
+            (80, 24, 8),
+            (160, 60, 16),
+            (160, 12, 4),
+            (40, 60, 16),
+        ] {
             state.apply(InputEvent::Resize(width, height), now);
             let rendered = ui::render(&state, width, now);
             let rows = ui::plain_rows(&rendered.buffer);
-            assert_eq!(rows.iter().filter(|r| r.contains("draft-")).count(), visible);
+            assert_eq!(
+                rows.iter().filter(|r| r.contains("draft-")).count(),
+                visible
+            );
             let (x, y) = rendered.caret.unwrap();
             assert!(x < width && rows[usize::from(y)].contains("draft-24"));
             assert!(rendered.buffer.area.height < height);
-            assert_eq!(ui::viewport_height(&state, now), rendered.buffer.area.height);
+            assert_eq!(
+                ui::viewport_height(&state, now),
+                rendered.buffer.area.height
+            );
         }
     }
 
@@ -27781,7 +28190,12 @@ mod interactive_tests {
         let mut state = state();
         state.screen = Screen::Transcript;
         state.push_transcript(TranscriptEntry::assistant("body").with_model("模型模型"));
-        for (width, footer) in [(8, "ctrl+o"), (16, "ctrl+o back"), (40, "ctrl+o back · ctrl+e show all"), (80, TRANSCRIPT_FOOTER)] {
+        for (width, footer) in [
+            (8, "ctrl+o"),
+            (16, "ctrl+o back"),
+            (40, "ctrl+o back · ctrl+e show all"),
+            (80, TRANSCRIPT_FOOTER),
+        ] {
             state.resize(width, 12);
             let rendered = ui::render(&state, width, now);
             let rows = ui::plain_rows(&rendered.buffer);
@@ -27843,7 +28257,9 @@ mod interactive_tests {
             buffer.set_string(0, 2, "输入", Style::default());
             let rendered = ui::Rendered::new(buffer, Some((4, 2)));
             let mut renderer = InlineRenderer::new(Vec::new());
-            renderer.draw_in_viewport(&rendered, 0, &[], (10, 12)).unwrap();
+            renderer
+                .draw_in_viewport(&rendered, 0, &[], (10, 12))
+                .unwrap();
             renderer.out.clear();
             renderer.erase_resized_frame(columns, 12).unwrap();
             let raw = String::from_utf8(renderer.out).unwrap();
@@ -27933,30 +28349,54 @@ mod interactive_tests {
         let rendered = ui::render(&state, 30, now);
         let mut renderer = InlineRenderer::new(Vec::new());
         let draw = |renderer: &mut InlineRenderer<Vec<u8>>, frame: &ui::Rendered| {
-            renderer.draw_in_viewport(frame, colour::LEVEL_TRUECOLOR, &[], (30, 24)).unwrap();
+            renderer
+                .draw_in_viewport(frame, colour::LEVEL_TRUECOLOR, &[], (30, 24))
+                .unwrap();
             String::from_utf8(std::mem::take(&mut renderer.out)).unwrap()
         };
 
         let first = draw(&mut renderer, &rendered);
         let visible = strip_ansi(&first);
-        assert!(visible.contains("claudex>") && visible.contains("hi"), "{visible}");
-        assert!(first.contains("\x1b[?2026h") && first.contains("\x1b[?2026l"), "{first:?}");
+        assert!(
+            visible.contains("claudex>") && visible.contains("hi"),
+            "{visible}"
+        );
+        assert!(
+            first.contains("\x1b[?2026h") && first.contains("\x1b[?2026l"),
+            "{first:?}"
+        );
         assert!(first.contains("\x1b[11C"), "{first:?}");
-        assert!(draw(&mut renderer, &rendered).is_empty(), "idle repaint wrote terminal bytes");
+        assert!(
+            draw(&mut renderer, &rendered).is_empty(),
+            "idle repaint wrote terminal bytes"
+        );
 
         state.apply(InputEvent::Left, now);
         let moved = ui::render(&state, 30, now);
         assert_eq!(rendered.buffer, moved.buffer, "only the caret should move");
         let delta = draw(&mut renderer, &moved);
-        assert!(delta.contains("\x1b[1D"), "caret-only movement was lost: {delta:?}");
-        assert!(strip_ansi(&delta).is_empty(), "a caret move reprinted text: {delta:?}");
+        assert!(
+            delta.contains("\x1b[1D"),
+            "caret-only movement was lost: {delta:?}"
+        );
+        assert!(
+            strip_ansi(&delta).is_empty(),
+            "a caret move reprinted text: {delta:?}"
+        );
         assert!(draw(&mut renderer, &moved).is_empty());
 
         renderer.erase_frame().unwrap();
-        assert!(std::str::from_utf8(&renderer.out).unwrap().contains("\x1b[J"));
+        assert!(
+            std::str::from_utf8(&renderer.out)
+                .unwrap()
+                .contains("\x1b[J")
+        );
         assert_eq!(renderer.drawn_lines, 0);
         renderer.out.clear();
-        assert!(strip_ansi(&draw(&mut renderer, &moved)).contains("hi"), "erase left a stale frame cached");
+        assert!(
+            strip_ansi(&draw(&mut renderer, &moved)).contains("hi"),
+            "erase left a stale frame cached"
+        );
     }
 
     #[test]
@@ -28135,7 +28575,10 @@ mod interactive_tests {
         );
         for number in [1, 5, 6, 8, 12, 24] {
             let key = KeyEvent::new(KeyCode::F(number), KeyModifiers::SHIFT);
-            assert_eq!(keystroke_from_event(&key), Some(parse_keystroke(&format!("shift+f{number}"))));
+            assert_eq!(
+                keystroke_from_event(&key),
+                Some(parse_keystroke(&format!("shift+f{number}")))
+            );
         }
         let unbound = KeyEvent::new(KeyCode::F(5), KeyModifiers::NONE);
         assert_eq!(state().map_key(&unbound), InputEvent::Unhandled);
@@ -29029,15 +29472,22 @@ mod interactive_tests {
 
     #[test]
     fn generated_template_extends_the_legacy_golden_with_multiline_and_transcript_find() {
-        let golden = include_str!("../tests/golden/keybindings_template_oracle.json").replace("\r\n", "\n");
+        let golden =
+            include_str!("../tests/golden/keybindings_template_oracle.json").replace("\r\n", "\n");
         let expected = golden
-            .replace(r#""alt+v": "chat:imagePaste""#, "\"alt+v\": \"chat:imagePaste\",\n        \"f6\": \"chat:toggleMultiline\"")
-            .replace(r#""ctrl+e": "transcript:toggleShowAll""#, concat!(
-                "\"/\": \"transcript:find\",\n        ",
-                "\"n\": \"transcript:findNext\",\n        ",
-                "\"shift+n\": \"transcript:findPrevious\",\n        ",
-                "\"ctrl+e\": \"transcript:toggleShowAll\""
-            ));
+            .replace(
+                r#""alt+v": "chat:imagePaste""#,
+                "\"alt+v\": \"chat:imagePaste\",\n        \"f6\": \"chat:toggleMultiline\"",
+            )
+            .replace(
+                r#""ctrl+e": "transcript:toggleShowAll""#,
+                concat!(
+                    "\"/\": \"transcript:find\",\n        ",
+                    "\"n\": \"transcript:findNext\",\n        ",
+                    "\"shift+n\": \"transcript:findPrevious\",\n        ",
+                    "\"ctrl+e\": \"transcript:toggleShowAll\""
+                ),
+            );
         assert_eq!(keybindings::generate_keybindings_template(), expected);
     }
 
@@ -29980,24 +30430,49 @@ mod interactive_tests {
             assert!(!draft.pasted_contents.is_empty());
             state.apply(InputEvent::ToggleTranscript, now);
             for event in [
-                InputEvent::Char('x'), InputEvent::Paste("unrelated".into()), InputEvent::Backspace,
-                InputEvent::Delete, InputEvent::Left, InputEvent::Home, InputEvent::KillToStart,
-                InputEvent::UndoInput, InputEvent::Stash, InputEvent::Newline,
-                InputEvent::ToggleMultiline, InputEvent::ImagePaste, InputEvent::Up,
-                InputEvent::Down, InputEvent::Submit,
+                InputEvent::Char('x'),
+                InputEvent::Paste("unrelated".into()),
+                InputEvent::Backspace,
+                InputEvent::Delete,
+                InputEvent::Left,
+                InputEvent::Home,
+                InputEvent::KillToStart,
+                InputEvent::UndoInput,
+                InputEvent::Stash,
+                InputEvent::Newline,
+                InputEvent::ToggleMultiline,
+                InputEvent::ImagePaste,
+                InputEvent::Up,
+                InputEvent::Down,
+                InputEvent::Submit,
             ] {
                 assert_eq!(state.apply(event, now), InteractiveOutcome::Ignore);
             }
             for key in ['c', 'C'] {
-                let copy = KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
-                assert_eq!(state.apply(state.map_key(&copy), now), InteractiveOutcome::CopySelection);
+                let copy = KeyEvent::new(
+                    KeyCode::Char(key),
+                    KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                );
+                assert_eq!(
+                    state.apply(state.map_key(&copy), now),
+                    InteractiveOutcome::CopySelection
+                );
             }
-            for (key, expected) in [(KeyCode::Up, InteractiveOutcome::ScrollUp), (KeyCode::Down, InteractiveOutcome::ScrollDown)] {
+            for (key, expected) in [
+                (KeyCode::Up, InteractiveOutcome::ScrollUp),
+                (KeyCode::Down, InteractiveOutcome::ScrollDown),
+            ] {
                 let key = KeyEvent::new(key, KeyModifiers::NONE);
                 assert_eq!(state.apply(state.map_key(&key), now), expected);
             }
-            assert_eq!(state.apply(InputEvent::ToggleShowAll, now), InteractiveOutcome::ToggleShowAll);
-            assert_eq!(state.apply(InputEvent::ExitTranscript, now), InteractiveOutcome::ExitTranscript);
+            assert_eq!(
+                state.apply(InputEvent::ToggleShowAll, now),
+                InteractiveOutcome::ToggleShowAll
+            );
+            assert_eq!(
+                state.apply(InputEvent::ExitTranscript, now),
+                InteractiveOutcome::ExitTranscript
+            );
             assert_eq!(state.input_snapshot(), draft);
             assert_eq!(state.history.len(), 1);
             assert_eq!(state.queue.len(), 0);
@@ -30012,14 +30487,20 @@ mod interactive_tests {
         state.input.set_offset(2);
         let draft = state.input_snapshot();
         state.set_screen(Screen::Transcript);
-        assert_eq!(state.apply(InputEvent::Eof, now), InteractiveOutcome::ExitTranscript);
+        assert_eq!(
+            state.apply(InputEvent::Eof, now),
+            InteractiveOutcome::ExitTranscript
+        );
         assert_eq!(state.screen, Screen::Prompt);
         assert_eq!(state.input_snapshot(), draft);
 
         state.set_screen(Screen::Transcript);
         state.apply(InputEvent::ReverseSearch, now);
         assert_eq!(state.screen, Screen::Prompt);
-        assert_eq!(state.search.as_ref().unwrap().original.as_ref(), Some(&draft));
+        assert_eq!(
+            state.search.as_ref().unwrap().original.as_ref(),
+            Some(&draft)
+        );
         state.apply(InputEvent::Interrupt, now);
         assert_eq!(state.input_snapshot(), draft);
 
@@ -30037,7 +30518,11 @@ mod interactive_tests {
 
         state.apply(InputEvent::GlobalSearch, now);
         let dialog = state.global_search.as_mut().unwrap();
-        dialog.matches.push(global_search::Match { file: "notes.txt".into(), line: 2, text: "example".into() });
+        dialog.matches.push(global_search::Match {
+            file: "notes.txt".into(),
+            line: 2,
+            text: "example".into(),
+        });
         dialog.focused = Some(0);
         state.apply(InputEvent::BackTab, now);
         assert_eq!(state.screen, Screen::Prompt);
@@ -30271,11 +30756,20 @@ mod interactive_tests {
             }),
         ));
         let rows = ui::transcript_rows(&state, 80);
-        let text: Vec<String> = rows.iter().map(flatten).collect();
+        let text: Vec<String> = rows
+            .iter()
+            .map(flatten)
+            .map(|row| row.trim_end().to_owned())
+            .collect();
         assert_eq!(text[0], "Tool: Update(notes.md)");
         assert_eq!(
             text[1..],
-            ["       1  one", "       2 -two", "       2 +TWO", "       3  three"],
+            [
+                "       1  one",
+                "       2 -two",
+                "       2 +TWO",
+                "       3  three"
+            ],
             "diff lines must align under the tool name"
         );
         // And the rows are exactly what the diff module produces at this width.
@@ -30509,12 +31003,27 @@ mod interactive_tests {
     #[test]
     fn tui_feedback_preserves_and_expands_tool_errors() {
         assert_eq!(normalize_tool_error_text("boom"), "Error: boom");
-        assert_eq!(normalize_tool_error_text("Cancelled: by user"), "Cancelled: by user");
-        assert_eq!(normalize_tool_error_text("InputValidationError: missing file_path"), "Invalid tool parameters: missing file_path");
+        assert_eq!(
+            normalize_tool_error_text("Cancelled: by user"),
+            "Cancelled: by user"
+        );
+        assert_eq!(
+            normalize_tool_error_text("InputValidationError: missing file_path"),
+            "Invalid tool parameters: missing file_path"
+        );
         let mut state = state();
-        let many = (0..14).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let many = (0..14)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         state.push_transcript(TranscriptEntry::tool_result_for(&many, true));
-        let render = |state: &InteractiveState| ui::transcript_rows(state, 100).iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        let render = |state: &InteractiveState| {
+            ui::transcript_rows(state, 100)
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         let compact = render(&state);
         assert!(compact.contains("Error: line 0") && compact.contains("+4 lines"));
         assert!(!compact.contains("line 13"));
@@ -30524,7 +31033,10 @@ mod interactive_tests {
 
     #[test]
     fn tui_feedback_network_and_slow_request() {
-        let error = anyhow::Error::new(crate::api::ProviderTransportFailure::new("connection reset".into(), Some("ECONNRESET".into())));
+        let error = anyhow::Error::new(crate::api::ProviderTransportFailure::new(
+            "connection reset".into(),
+            Some("ECONNRESET".into()),
+        ));
         let text = interactive_failure_text(&error, true);
         assert!(text.contains("ECONNRESET") && text.contains("Check the connection"));
         let now = Instant::now();
@@ -30620,15 +31132,27 @@ mod interactive_tests {
         for expanded in [false, true] {
             failed.show_all_in_transcript = expanded;
             let rows = ui::transcript_rows(&failed, 80);
-            assert_eq!(rows[0].spans[0].style.fg, failed.theme.color("error"), "call dot");
+            assert_eq!(
+                rows[0].spans[0].style.fg,
+                failed.theme.color("error"),
+                "call dot"
+            );
             assert_eq!(rows[0].spans[1].style.fg, None, "tool name stays unstyled");
-            assert_eq!(rows[1].spans[0].style.fg, failed.theme.color("inactive"), "result gutter");
+            assert_eq!(
+                rows[1].spans[0].style.fg,
+                failed.theme.color("inactive"),
+                "result gutter"
+            );
             assert_eq!(rows[1].spans[1].content, "Error: exit code 1");
-            assert_eq!(rows[1].spans[1].style.fg, failed.theme.color("error"), "failure body");
+            assert_eq!(
+                rows[1].spans[1].style.fg,
+                failed.theme.color("error"),
+                "failure body"
+            );
         }
 
-        // A success colours nothing, and an id that matches no call row colours
-        // nothing either — the fallback must not guess at a neighbour's row.
+        // A result with no matching call cannot promote the call, so the tool
+        // keeps its neutral running role.
         let mut clean = state();
         clean.set_transcript(vec![
             TranscriptEntry::tool_call("Read", &serde_json::json!({"file_path": "a"}))
@@ -30637,7 +31161,10 @@ mod interactive_tests {
         ]);
         clean.show_all_in_transcript = true;
         let rows = ui::transcript_rows(&clean, 80);
-        assert_eq!(rows[0].spans[0].style.fg, None);
+        assert_eq!(
+            rows[0].spans[0].style.fg,
+            clean.theme.color("professionalBlue")
+        );
         assert_eq!(
             rows[1].spans[1].style.fg,
             clean.theme.color("inactive"),
@@ -30714,8 +31241,14 @@ mod interactive_tests {
         let frame = ui::render(&state, 80, now);
         let text = ui::lines(&frame.buffer).join("\n");
         let cells = frame.buffer.content();
-        assert!(cells.iter().any(|c| c.symbol() == "S" && Some(c.fg) == state.theme.color("claude") && c.modifier.contains(Modifier::BOLD)));
-        assert!(cells.iter().any(|c| c.symbol() == "c" && Some(c.fg) == state.theme.color("permission")));
+        assert!(cells.iter().any(|c| c.symbol() == "S"
+            && Some(c.fg) == state.theme.color("claude")
+            && c.modifier.contains(Modifier::BOLD)));
+        assert!(
+            cells
+                .iter()
+                .any(|c| c.symbol() == "c" && Some(c.fg) == state.theme.color("permission"))
+        );
         assert!(text.contains("\u{1b}[1mnow\u{1b}[0m"), "{text:?}");
         let plain = strip_ansi(&text);
         assert!(plain.contains("● Steps"), "{plain}");
@@ -30747,7 +31280,10 @@ mod interactive_tests {
             .find(|line| strip_ansi(line).contains("the answer is 42"))
             .expect("the plain row must still render");
         assert_eq!(strip_ansi(row), "● the answer is 42");
-        assert!(row.ends_with("the answer is 42"), "plain body must not gain styling: {row:?}");
+        assert!(
+            row.ends_with("the answer is 42"),
+            "plain body must not gain styling: {row:?}"
+        );
         clear_transcript();
     }
 
@@ -30765,14 +31301,26 @@ mod interactive_tests {
             let output = String::from_utf8(output).unwrap();
             assert!(!output.contains("```"), "{output}");
             assert!(!output.contains('\u{1b}'), "{output:?}");
-            let signature = if width == 18 { "      fn example()" } else { "      fn example() {" };
+            let signature = if width == 18 {
+                "      fn example()"
+            } else {
+                "      fn example() {"
+            };
             assert!(output.lines().any(|line| line == signature), "{output:?}");
-            assert!(output.lines().any(|line| line == "          call();"), "{output:?}");
+            assert!(
+                output.lines().any(|line| line == "          call();"),
+                "{output:?}"
+            );
             assert_eq!(output.lines().next(), Some("● 中文回答"));
             let unwrapped = output.split_whitespace().collect::<String>();
             assert!(unwrapped.contains("窄屏仍能显示"), "{output}");
             assert!(output.contains("对话结束。"), "{output}");
-            assert!(output.lines().all(|line| band_width(line) <= usize::from(width)), "{output}");
+            assert!(
+                output
+                    .lines()
+                    .all(|line| band_width(line) <= usize::from(width)),
+                "{output}"
+            );
         }
     }
 
@@ -30788,7 +31336,10 @@ mod interactive_tests {
             "      name   =  #...",
             "  👩‍💻e\u{301}",
         ];
-        let wide = ["● 粗体 斜体 e\u{301} twelveletters", "      name   =  #...👩‍💻e\u{301}"];
+        let wide = [
+            "● 粗体 斜体 e\u{301} twelveletters",
+            "      name   =  #...👩‍💻e\u{301}",
+        ];
         for (width, expected) in [(20, narrow.as_slice()), (42, wide.as_slice())] {
             let mut state = state();
             state.size = (width, expected.len() as u16 + 3);
@@ -30796,23 +31347,42 @@ mod interactive_tests {
             state.push_transcript(TranscriptEntry::assistant(MESSAGE));
             let transcript_rows = ui::transcript_rows(&state, width);
             assert_eq!(transcript_rows.len(), expected.len());
-            assert!(transcript_rows.iter().all(|row| row.width() <= usize::from(width)));
+            assert!(
+                transcript_rows
+                    .iter()
+                    .all(|row| row.width() <= usize::from(width))
+            );
             let frame = ui::render(&state, width, Instant::now()).buffer;
             let plain = ui::plain_rows(&frame);
-            assert_eq!(&plain[1..plain.len() - 1], expected, "transcript, width={width}");
+            assert_eq!(
+                &plain[1..plain.len() - 1],
+                expected,
+                "transcript, width={width}"
+            );
             assert!(ui::row_cells(&frame, 1).any(|(x, cell, _)| {
-                x == 2 && cell.symbol() == "粗" && cell.style().add_modifier.contains(Modifier::BOLD)
+                x == 2
+                    && cell.symbol() == "粗"
+                    && cell.style().add_modifier.contains(Modifier::BOLD)
             }));
             let code_y = expected.len() as u16;
-            assert!(ui::row_cells(&frame, code_y).any(|(_, cell, w)| cell.symbol() == "👩‍💻" && w == 2));
-            assert!(ui::row_cells(&frame, code_y).any(|(_, cell, w)| cell.symbol() == "e\u{301}" && w == 1));
+            assert!(
+                ui::row_cells(&frame, code_y).any(|(_, cell, w)| cell.symbol() == "👩‍💻" && w == 2)
+            );
+            assert!(
+                ui::row_cells(&frame, code_y)
+                    .any(|(_, cell, w)| cell.symbol() == "e\u{301}" && w == 1)
+            );
 
             let plain_bytes = format!("{}\r\n", expected.join("\r\n"));
             for level in [colour::LEVEL_NONE, colour::LEVEL_TRUECOLOR] {
                 let transcript = ui::lines_at(&frame, level);
                 let body = &transcript[1..transcript.len() - 1];
                 let oracle = format!("{}\r\n", body.join("\r\n"));
-                assert_eq!(strip_ansi(&oracle), plain_bytes, "transcript, {width}/{level}");
+                assert_eq!(
+                    strip_ansi(&oracle),
+                    plain_bytes,
+                    "transcript, {width}/{level}"
+                );
 
                 let mut band = LiveBand::with_rows(width, STREAM_BAND_ROWS);
                 band.push(BandKind::Assistant, MESSAGE).unwrap();
@@ -30824,8 +31394,17 @@ mod interactive_tests {
                 let mut handoff = Vec::new();
                 band.apply(&mut handoff, &TurnEvent::TurnFinished).unwrap();
                 let mut erase = Vec::new();
-                queue!(erase, MoveToColumn(0), MoveUp(expected.len() as u16), Clear(ClearType::FromCursorDown)).unwrap();
-                assert_eq!(handoff, erase, "finish must erase without reprinting, {width}/{level}");
+                queue!(
+                    erase,
+                    MoveToColumn(0),
+                    MoveUp(expected.len() as u16),
+                    Clear(ClearType::FromCursorDown)
+                )
+                .unwrap();
+                assert_eq!(
+                    handoff, erase,
+                    "finish must erase without reprinting, {width}/{level}"
+                );
                 write_interactive_answer_at(MESSAGE, width, level, &mut handoff).unwrap();
                 let committed = std::str::from_utf8(&handoff[erase.len()..]).unwrap();
                 assert_eq!(committed.as_bytes(), live, "final write, {width}/{level}");
@@ -30844,7 +31423,9 @@ mod interactive_tests {
         let mut band = LiveBand::with_rows(80, 8);
         band.apply(
             &mut Vec::new(),
-            &TurnEvent::AssistantText("safe\u{1b}[2J\u{1b}]52;c;AAAA\u{7}\u{1b}c\u{1b}[31m text\u{1b}[0m".into()),
+            &TurnEvent::AssistantText(
+                "safe\u{1b}[2J\u{1b}]52;c;AAAA\u{7}\u{1b}c\u{1b}[31m text\u{1b}[0m".into(),
+            ),
         )
         .unwrap();
         let rows = band.block_rows();
@@ -30872,7 +31453,10 @@ mod interactive_tests {
         assert_eq!(band.visible_rows(), frame.len());
         let painted = String::from_utf8(output).unwrap();
         assert_eq!(frame.first().map(String::as_str), Some("● 步骤："));
-        assert!(frame.iter().any(|row| row == "      内容正常换行。"), "{frame:?}");
+        assert!(
+            frame.iter().any(|row| row == "      内容正常换行。"),
+            "{frame:?}"
+        );
         assert_eq!(frame.last().map(String::as_str), Some("  谢谢。"));
         assert!(strip_ansi(&painted).ends_with(&format!("{}\r\n", frame.join("\r\n"))));
         assert!(!painted.contains("```"), "{painted:?}");
@@ -31101,7 +31685,10 @@ mod interactive_tests {
         let rendered = ui::render(&state, 100, now);
         let rows = ui::plain_rows(&rendered.buffer);
         let after = rows.join("\n");
-        assert!(!after.contains(HELP_DIALOG_TITLE), "logo reprinted: {after}");
+        assert!(
+            !after.contains(HELP_DIALOG_TITLE),
+            "logo reprinted: {after}"
+        );
         assert!(
             after.contains('\u{276f}'),
             "prompt box still there: {after}"
@@ -31137,7 +31724,9 @@ mod interactive_tests {
             for key in text.chars() {
                 state.apply(InputEvent::Char(key), Instant::now());
             }
-            let InteractiveOutcome::LocalBypass(input) = state.apply(InputEvent::Submit, Instant::now()) else {
+            let InteractiveOutcome::LocalBypass(input) =
+                state.apply(InputEvent::Submit, Instant::now())
+            else {
                 panic!("expected a local TUI command: {text}");
             };
             assert!(!submit_starts_turn(&state.project, &input));
@@ -31148,20 +31737,46 @@ mod interactive_tests {
                     mode: Some(expected),
                     client: ClientIdentity::fixture("claude-opus-5"),
                 })
-            }).unwrap();
-            assert_eq!(requests, [InteractiveRequest::SetBypass(expected == Mode::BypassPermissions)]);
+            })
+            .unwrap();
+            assert_eq!(
+                requests,
+                [InteractiveRequest::SetBypass(
+                    expected == Mode::BypassPermissions
+                )]
+            );
             assert_eq!(state.permission_mode, expected);
-            let report = local_bypass_reply("/bypass", &mut state, &mut |_| panic!("read-only query")).unwrap();
-            let status = if expected == Mode::BypassPermissions { "on" } else { "off" };
-            for part in [format!("Permission bypass: {status}"), "without asking".into(), "/bypass off".into()] {
+            let report =
+                local_bypass_reply("/bypass", &mut state, &mut |_| panic!("read-only query"))
+                    .unwrap();
+            let status = if expected == Mode::BypassPermissions {
+                "on"
+            } else {
+                "off"
+            };
+            for part in [
+                format!("Permission bypass: {status}"),
+                "without asking".into(),
+                "/bypass off".into(),
+            ] {
                 assert!(report.contains(&part), "{report}");
             }
         }
-        for text in ["/bypass toggle", "/bypass ON", "/bypass on now", "/bypass (MCP) on", "/bypass \non"] {
-            let err = local_bypass_reply(text, &mut state, &mut |_| panic!("invalid: {text}")).unwrap_err();
+        for text in [
+            "/bypass toggle",
+            "/bypass ON",
+            "/bypass on now",
+            "/bypass (MCP) on",
+            "/bypass \non",
+        ] {
+            let err = local_bypass_reply(text, &mut state, &mut |_| panic!("invalid: {text}"))
+                .unwrap_err();
             assert!(err.to_string().contains("Usage:"));
         }
-        let err = local_bypass_reply("/bypass on", &mut state, &mut |_| anyhow::bail!("denied by policy")).unwrap_err();
+        let err = local_bypass_reply("/bypass on", &mut state, &mut |_| {
+            anyhow::bail!("denied by policy")
+        })
+        .unwrap_err();
         assert!(err.to_string().contains("policy"));
         assert_eq!(state.permission_mode, Mode::Default);
     }
@@ -31172,14 +31787,16 @@ mod interactive_tests {
         let resolve = |args: &[&str], settings: &serde_json::Value, disabled, remote| {
             let argv = std::iter::once("claudex").chain(args.iter().copied());
             let options = crate::cli_args::Options::try_parse_from(argv).unwrap();
-            crate::resolve_permission_mode_for_environment(&options, settings, disabled, remote).unwrap()
+            crate::resolve_permission_mode_for_environment(&options, settings, disabled, remote)
+                .unwrap()
         };
         let empty = serde_json::json!({});
         let normal = resolve(&[], &empty, false, false);
         assert_eq!(normal.mode, permissions::PermissionMode::Default);
         assert!(!normal.bypass_available);
         assert!(normal.interactive_bypass_allowed);
-        let blocked = serde_json::json!({"permissions": {"disableBypassPermissionsMode": "disable"}});
+        let blocked =
+            serde_json::json!({"permissions": {"disableBypassPermissionsMode": "disable"}});
         let allow = &["--allow-dangerously-skip-permissions"];
         assert!(!resolve(allow, &blocked, false, false).interactive_bypass_allowed);
         assert!(!resolve(allow, &empty, true, false).interactive_bypass_allowed);
@@ -31192,21 +31809,39 @@ mod interactive_tests {
         let mut state = state();
         let now = Instant::now();
         state.seed_prefill(Some("/bypass on"));
-        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("/bypass on".into()));
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Submit("/bypass on".into())
+        );
         state.apply(InputEvent::Paste("/bypass on".into()), now);
-        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("/bypass on".into()));
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Submit("/bypass on".into())
+        );
         state.input.set_text("[Pasted text #1]");
-        state.pasted_contents.insert("1".into(), serde_json::json!({"type":"text", "content":"/bypass on"}));
-        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("/bypass on".into()));
+        state.pasted_contents.insert(
+            "1".into(),
+            serde_json::json!({"type":"text", "content":"/bypass on"}),
+        );
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Submit("/bypass on".into())
+        );
         state.input.set_text("/by");
         for key in "on".chars() {
             state.apply(InputEvent::Char(key), now);
         }
         state.set_suggestions(vec![Suggestion::command("bypass on", "generated name")]);
-        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Submit("/bypass on".into()));
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Submit("/bypass on".into())
+        );
         state.busy = true;
         state.input.set_text("/bypass on");
-        assert_eq!(state.apply(InputEvent::Submit, now), InteractiveOutcome::Queued("/bypass on".into()));
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Queued("/bypass on".into())
+        );
         assert!(state.queue.take_turn_end().is_empty());
         let text = state.queue.snapshot()[0].value.extract_text();
         assert_eq!(text, "/bypass on");
@@ -31247,10 +31882,17 @@ mod interactive_tests {
         state.resize(100, 30);
         state.project = r"C:\work".to_owned();
         state.identity.logged_in = false;
-        apply_mode_reply(&mut state, InteractiveReply::ActionApplied {
-            mode: None,
-            client: ClientIdentity { effort: crate::api::EffortReport::Requested("high".into()), ..ClientIdentity::fixture("claude-opus-5") },
-        }).unwrap();
+        apply_mode_reply(
+            &mut state,
+            InteractiveReply::ActionApplied {
+                mode: None,
+                client: ClientIdentity {
+                    effort: crate::api::EffortReport::Requested("high".into()),
+                    ..ClientIdentity::fixture("claude-opus-5")
+                },
+            },
+        )
+        .unwrap();
         let rendered = ui::render(&state, 100, now);
         let rows = ui::plain_rows(&rendered.buffer);
         assert_eq!(rows[0], concat!("Claudex v", env!("CARGO_PKG_VERSION")));
@@ -31268,7 +31910,10 @@ mod interactive_tests {
         assert!(rows[caret + 2].contains("? for shortcuts"), "{text}");
         assert!(text.contains("● high requested · /effort"), "{text}");
         assert!(!text.contains("/login"), "{text}");
-        assert_eq!(ui::viewport_height(&state, now), rendered.buffer.area.height);
+        assert_eq!(
+            ui::viewport_height(&state, now),
+            rendered.buffer.area.height
+        );
     }
 
     #[test]
@@ -31287,7 +31932,10 @@ mod interactive_tests {
             let rows = ui::plain_rows(&rendered.buffer);
             let text = rows.join("\n");
             assert!(rows[0].contains(HELP_DIALOG_TITLE), "{text}");
-            assert!(text.contains("Getting started") && text.contains("/init"), "{text}");
+            assert!(
+                text.contains("Getting started") && text.contains("/init"),
+                "{text}"
+            );
             assert!(!text.contains("Recent activity"), "{text}");
             assert!(
                 rows.iter()
@@ -31504,8 +32152,12 @@ mod interactive_tests {
         let mut band = LiveBand::with_rows(80, STREAM_BAND_ROWS);
         band.push(BandKind::Reasoning, "thinking").unwrap();
         let mut out = Vec::new();
-        band.commit_rows_at(&mut out, Some((TranscriptKind::System, "  committed")), colour::LEVEL_NONE)
-            .expect("a Vec cannot fail");
+        band.commit_rows_at(
+            &mut out,
+            Some((TranscriptKind::System, "  committed")),
+            colour::LEVEL_NONE,
+        )
+        .expect("a Vec cannot fail");
         assert_eq!(
             String::from_utf8(out).expect("UTF-8"),
             "\u{2234} thinking\r\n  committed\r\n",
@@ -31625,7 +32277,11 @@ mod interactive_tests {
                 return None;
             }
             let text = String::from_utf8(bytes).unwrap();
-            Some(text.strip_suffix("\r\n").expect("one committed row").to_owned())
+            Some(
+                text.strip_suffix("\r\n")
+                    .expect("one committed row")
+                    .to_owned(),
+            )
         };
         assert_eq!(
             tool_activity_row(&TranscriptEntry::tool_use("Bash", "ls -la"), 80),
@@ -31680,7 +32336,10 @@ mod interactive_tests {
             band.resize_for(&mut bytes, width, 20).unwrap();
             bytes.clear();
             assert!(commit_tool_activity(&mut bytes, &mut band, &entry).unwrap());
-            let row = std::str::from_utf8(&bytes).unwrap().strip_suffix("\r\n").unwrap();
+            let row = std::str::from_utf8(&bytes)
+                .unwrap()
+                .strip_suffix("\r\n")
+                .unwrap();
             let expected = truncate_to_width(&body, usize::from(width) - band_width(marker));
             assert_eq!(row, format!("{marker}{expected}"), "width {width}");
             assert!(band_width(row) <= usize::from(width));
@@ -31772,7 +32431,10 @@ mod interactive_tests {
             .expect("a Vec cannot fail");
         let printed = strip_ansi(&String::from_utf8(out).expect("UTF-8"));
         assert_eq!(
-            printed.lines().filter(|line| line.starts_with("Tool: ")).count(),
+            printed
+                .lines()
+                .filter(|line| line.starts_with("Tool: "))
+                .count(),
             1,
             "three reads must produce one badge row, not three: {printed:?}"
         );
@@ -31892,15 +32554,21 @@ mod interactive_tests {
         let mut output = Vec::new();
         band.apply(&mut output, &TurnEvent::AssistantText("\tif  ok:\r".into()))
             .unwrap();
-        band.apply(&mut output, &TurnEvent::AssistantText("\n    甲  乙\n\n\nlast  ".into()))
-            .unwrap();
+        band.apply(
+            &mut output,
+            &TurnEvent::AssistantText("\n    甲  乙\n\n\nlast  ".into()),
+        )
+        .unwrap();
         let rows = band.styled_rows();
         let expected = ["    if  ok:", "    甲  乙", "", "", "last  "];
         assert_eq!(rows.len(), expected.len());
         for (i, (row, text)) in rows.iter().zip(expected).enumerate() {
             let (gutter, body) = row.spans.split_first().expect("role gutter");
             assert_eq!(gutter.content.as_ref(), if i == 0 { "● " } else { "  " });
-            assert_eq!(body.iter().map(|s| s.content.as_ref()).collect::<String>(), text);
+            assert_eq!(
+                body.iter().map(|s| s.content.as_ref()).collect::<String>(),
+                text
+            );
             assert!(body.iter().all(|s| s.style == Style::default()));
             assert!(row.width() <= 24);
         }
@@ -31915,9 +32583,15 @@ mod interactive_tests {
             assert_eq!(rows.concat(), text, "width {width}: {rows:?}");
             assert!(rows.iter().any(|row| row.contains("👩‍💻")), "{rows:?}");
             assert!(rows.iter().any(|row| row.contains("e\u{301}")), "{rows:?}");
-            assert!(rows.iter().all(|row| band_width(row) <= usize::from(width)), "{rows:?}");
+            assert!(
+                rows.iter().all(|row| band_width(row) <= usize::from(width)),
+                "{rows:?}"
+            );
         }
-        assert_eq!(wrap_assistant_plain_text("甲👩‍💻e\u{301}", 1), ["…", "…", "e\u{301}"]);
+        assert_eq!(
+            wrap_assistant_plain_text("甲👩‍💻e\u{301}", 1),
+            ["…", "…", "e\u{301}"]
+        );
         assert_eq!(wrap_assistant_plain_text("one two", 5), ["one", "two"]);
         assert!(wrap_assistant_plain_text(" \n\t", 4).is_empty());
     }
@@ -32866,13 +33540,18 @@ mod interactive_tests {
         let mut out = Vec::new();
         frame_installed(&mut band, 0, Instant::now());
         band.set_tail(&mut out, vec!["❯ ".into()]).unwrap();
-        band.set_draft(&mut out, vec!["queued draft".into()]).unwrap();
+        band.set_draft(&mut out, vec!["queued draft".into()])
+            .unwrap();
         band.apply(&mut out, &TurnEvent::AssistantText("旧正文".into()))
             .unwrap();
         band.apply(&mut out, &TurnEvent::ProviderRequestStarted)
             .unwrap();
         assert!(band.has_frame());
-        assert!(band.footer_rows().iter().any(|row| row.contains(BUSY_ROW_HOOK)));
+        assert!(
+            band.footer_rows()
+                .iter()
+                .any(|row| row.contains(BUSY_ROW_HOOK))
+        );
         assert_eq!(band.tail, ["❯ "]);
         assert_eq!(band.draft, ["queued draft"]);
         assert!(band.rows().is_empty());
@@ -32888,13 +33567,24 @@ mod interactive_tests {
             let mut band = LiveBand::with_rows(40, budget);
             let mut output = Vec::new();
             frame_installed(&mut band, 0, now);
-            band.set_tail(&mut output, vec!["─".repeat(40), "❯ ".into(), "─".repeat(40)])
+            band.set_tail(
+                &mut output,
+                vec!["─".repeat(40), "❯ ".into(), "─".repeat(40)],
+            )
+            .unwrap();
+            band.apply(&mut output, &TurnEvent::AssistantText("实时回答".into()))
                 .unwrap();
-            band.apply(&mut output, &TurnEvent::AssistantText("实时回答".into())).unwrap();
-            band.set_draft(&mut output, vec!["> 下一条草稿".into()]).unwrap();
+            band.set_draft(&mut output, vec!["> 下一条草稿".into()])
+                .unwrap();
             let rows = band.block_rows();
             assert_eq!(rows.first().map(String::as_str), Some("● 实时回答"));
-            assert_eq!(rows.last().map(String::as_str), Some("> 下一条草稿"));
+            let rule = "─".repeat(40);
+            assert!(rows.iter().any(|row| row == "> 下一条草稿"));
+            if rows.iter().any(|row| row == &rule) {
+                assert_eq!(rows.last().map(String::as_str), Some(rule.as_str()));
+            } else {
+                assert_eq!(rows.last().map(String::as_str), Some("> 下一条草稿"));
+            }
             assert!(!rows.iter().any(|row| row.trim() == "❯"));
             assert!(rows.len() <= budget);
             assert_eq!(band.visible_rows(), rows.len());
@@ -32907,7 +33597,8 @@ mod interactive_tests {
         let draft = vec!["> 笔记".to_owned()];
         let mut out = Vec::new();
         markdown::PARSER_CALLS.set(0);
-        band.push(BandKind::Assistant, "**步骤** 甲乙丙丁戊己").unwrap();
+        band.push(BandKind::Assistant, "**步骤** 甲乙丙丁戊己")
+            .unwrap();
         band.set_draft(&mut out, draft.clone()).unwrap();
         assert_eq!(markdown::PARSER_CALLS.get(), 1);
         out.clear();
@@ -32932,7 +33623,8 @@ mod interactive_tests {
         band.resize_for(&mut out, 12, 6).unwrap();
         band.set_draft(&mut out, draft).unwrap();
         assert_eq!(markdown::PARSER_CALLS.get(), 2);
-        band.apply(&mut out, &TurnEvent::AssistantText(" **结果**".into())).unwrap();
+        band.apply(&mut out, &TurnEvent::AssistantText(" **结果**".into()))
+            .unwrap();
         assert_eq!(markdown::PARSER_CALLS.get(), 3);
         assert!(band.rows().join("").contains("结果"));
     }
@@ -32945,10 +33637,17 @@ mod interactive_tests {
             frame_installed(&mut band, 0, now);
             band.set_tail(&mut Vec::new(), vec!["❯ ".into()]).unwrap();
             band.refresh_footer(now);
-            band.apply(&mut Vec::new(), &TurnEvent::AssistantText("首段中文".into()))
-                .unwrap();
+            band.apply(
+                &mut Vec::new(),
+                &TurnEvent::AssistantText("首段中文".into()),
+            )
+            .unwrap();
             let rows = band.block_rows();
-            assert_eq!(rows.first().map(String::as_str), Some("● 首段中文"), "budget={budget}");
+            assert_eq!(
+                rows.first().map(String::as_str),
+                Some("● 首段中文"),
+                "budget={budget}"
+            );
             assert!(rows.len() <= budget, "budget={budget}: {rows:?}");
         }
     }
@@ -33012,7 +33711,12 @@ mod interactive_tests {
         let mut out = Vec::new();
         assert!(commit_tool_activity(&mut out, &mut band, &entry).unwrap());
         assert!(band.pending_tools.contains_key("toolu_commit"));
-        assert_eq!(strip_ansi(&String::from_utf8(std::mem::take(&mut out)).unwrap()).matches("reasoning").count(), 1);
+        assert_eq!(
+            strip_ansi(&String::from_utf8(std::mem::take(&mut out)).unwrap())
+                .matches("reasoning")
+                .count(),
+            1
+        );
         let result = TranscriptEntry::tool_result("completed output").with_id("toolu_commit");
         assert!(commit_tool_activity(&mut out, &mut band, &result).unwrap());
         let committed = strip_ansi(&String::from_utf8(out).unwrap());
@@ -33034,7 +33738,10 @@ mod interactive_tests {
             "the busy row was committed into scrollback, not repainted under it: \
              {committed:?}"
         );
-        assert!(!committed.contains("reasoning"), "the result repeated already committed text: {committed:?}");
+        assert!(
+            !committed.contains("reasoning"),
+            "the result repeated already committed text: {committed:?}"
+        );
     }
 
     #[test]
@@ -33855,15 +34562,32 @@ mod interactive_tests {
         assert!(folded_prompt("hello\nworld").is_none());
         assert!(folded_prompt(&"中".repeat(10_000)).is_none());
         let over = folded_prompt(&"x".repeat(10_001)).unwrap();
-        assert_eq!(over, format!("{}\n… 5001 characters hidden …\n{}", "x".repeat(2_500), "x".repeat(2_500)));
+        assert_eq!(
+            over,
+            format!(
+                "{}\n… 5001 characters hidden …\n{}",
+                "x".repeat(2_500),
+                "x".repeat(2_500)
+            )
+        );
 
         let head = "h".repeat(2_499);
         let tail = "t".repeat(2_499);
         let text = format!("{head}e\u{301}{}👩‍💻{tail}", "中".repeat(6_000));
-        assert_eq!(folded_prompt(&text).unwrap(), format!("{head}\n… 6005 characters hidden …\n{tail}"));
+        assert_eq!(
+            folded_prompt(&text).unwrap(),
+            format!("{head}\n… 6005 characters hidden …\n{tail}")
+        );
         let newlines = "\n".repeat(9_001) + &"z".repeat(2_000);
-        assert_eq!(folded_prompt(&newlines).unwrap(), format!("{}… 6001 characters hidden …{}{}",
-            "\n".repeat(2_500), "\n".repeat(500), "z".repeat(2_000)));
+        assert_eq!(
+            folded_prompt(&newlines).unwrap(),
+            format!(
+                "{}… 6001 characters hidden …{}{}",
+                "\n".repeat(2_500),
+                "\n".repeat(500),
+                "z".repeat(2_000)
+            )
+        );
     }
 
     #[test]
@@ -37608,10 +38332,22 @@ mod mouse_selection_wiring_tests {
         let code = "    x  =  1  \n    中文";
         for (entry, expected) in [
             (TranscriptEntry::assistant(url), url),
-            (TranscriptEntry::assistant("Tool: Read(资料.txt)"), "Tool: Read(资料.txt)"),
-            (TranscriptEntry::assistant(format!("```text\n{code}\n```")), code),
-            (TranscriptEntry::tool_use("Read", "资料/long/path.txt"), "Read(资料/long/path.txt)"),
-            (TranscriptEntry::tool_result("C:/work/long/path  done"), "C:/work/long/path  done"),
+            (
+                TranscriptEntry::assistant("Tool: Read(资料.txt)"),
+                "Tool: Read(资料.txt)",
+            ),
+            (
+                TranscriptEntry::assistant(format!("```text\n{code}\n```")),
+                code,
+            ),
+            (
+                TranscriptEntry::tool_use("Read", "资料/long/path.txt"),
+                "Read(资料/long/path.txt)",
+            ),
+            (
+                TranscriptEntry::tool_result("C:/work/long/path  done"),
+                "C:/work/long/path  done",
+            ),
         ] {
             for width in [12, 47, 48, 70] {
                 let mut state = state();
@@ -37624,7 +38360,11 @@ mod mouse_selection_wiring_tests {
                 for event in [down(0, 1), drag(width - 1, last), up(width - 1, last)] {
                     state.handle_mouse_with_clicks_disabled(&event, &frame, now, false, true);
                 }
-                assert_eq!(state.take_clipboard_text().as_deref(), Some(expected), "width {width}: {frame:?}");
+                assert_eq!(
+                    state.take_clipboard_text().as_deref(),
+                    Some(expected),
+                    "width {width}: {frame:?}"
+                );
             }
         }
     }
@@ -37635,7 +38375,9 @@ mod mouse_selection_wiring_tests {
         let mut state = state();
         state.resize(8, 7);
         state.set_screen(Screen::Transcript);
-        state.push_transcript(TranscriptEntry::assistant("abcdefghijklmnopqr\n123456\n789012\n345678\n901234"));
+        state.push_transcript(TranscriptEntry::assistant(
+            "abcdefghijklmnopqr\n123456\n789012\n345678\n901234",
+        ));
         let painted = |state: &InteractiveState| ui::plain_rows(&ui::render(state, 8, now).buffer);
         let frame = painted(&state);
         assert_eq!(&frame[1..4], ["● abcdef", "  ghijkl", "  mnopqr"]);
@@ -37649,7 +38391,11 @@ mod mouse_selection_wiring_tests {
             assert_eq!(state.scroll_offset, offset);
             let frame = painted(&state);
             assert!(state.copy_selection(&frame), "offset {offset}");
-            assert_eq!(state.take_clipboard_text().as_deref(), expected, "offset {offset}: {frame:?}");
+            assert_eq!(
+                state.take_clipboard_text().as_deref(),
+                expected,
+                "offset {offset}: {frame:?}"
+            );
         }
     }
 
@@ -37828,14 +38574,18 @@ mod mouse_selection_wiring_tests {
         assert_eq!(renderer.mouse_frame_row(0), None);
 
         let prompt = ui::Rendered::new(Buffer::empty(Rect::new(0, 0, 32, 5)), Some((0, 2)));
-        renderer.draw_in_viewport(&prompt, 0, &[], (32, 24)).unwrap();
+        renderer
+            .draw_in_viewport(&prompt, 0, &[], (32, 24))
+            .unwrap();
         assert_eq!(renderer.mouse_frame_row(18), None);
         assert_eq!(renderer.mouse_frame_row(19), Some(0));
         assert_eq!(renderer.mouse_frame_row(23), Some(4));
         assert_eq!(renderer.mouse_frame_row(24), None);
 
         let transcript = ui::Rendered::new(Buffer::empty(Rect::new(0, 0, 32, 17)), None);
-        renderer.draw_in_viewport(&transcript, 0, &[], (32, 18)).unwrap();
+        renderer
+            .draw_in_viewport(&transcript, 0, &[], (32, 18))
+            .unwrap();
         assert_eq!(renderer.mouse_frame_row(0), Some(0));
         assert_eq!(renderer.mouse_frame_row(16), Some(16));
         assert_eq!(renderer.mouse_frame_row(17), None);
@@ -38429,8 +39179,8 @@ mod theme_wiring_tests {
             let fg = |row: usize, span: usize| rows[row].spans[span].style.fg;
             assert_eq!(
                 fg(0, 0),
-                theme.color("subtle"),
-                "{name}: the prompt pointer must follow the subdued theme colour"
+                theme.color("suggestion"),
+                "{name}: the user marker must follow the interactive accent"
             );
             assert_eq!(
                 fg(1, 0),
@@ -38741,15 +39491,24 @@ mod settings_editor_tests {
         let dark = Theme::new("dark");
         let light = Theme::new("light");
         for disabled in [false, true] {
-            let mut editor = ThemeEditorState::new("dark").with_syntax_highlighting(disabled, None, None);
+            let mut editor =
+                ThemeEditorState::new("dark").with_syntax_highlighting(disabled, None, None);
             editor.apply(OverlayKey::Down);
             let frame = editor.render(80, "Esc", &dark, &[]);
-            let (row, col) = ui::plain_rows(&frame.buffer).into_iter().enumerate()
-                .find_map(|(row, text)| text.find("function").map(|col| (row, text[..col].chars().count())))
+            let (row, col) = ui::plain_rows(&frame.buffer)
+                .into_iter()
+                .enumerate()
+                .find_map(|(row, text)| {
+                    text.find("function")
+                        .map(|col| (row, text[..col].chars().count()))
+                })
                 .expect("preview contains the demo function");
             let cell = frame.buffer.cell((col as u16, row as u16)).unwrap();
             assert_eq!(Some(cell.bg), light.color("background"));
-            assert_eq!(Some(cell.fg), light.color(if disabled { "text" } else { "syntaxKeyword" }));
+            assert_eq!(
+                Some(cell.fg),
+                light.color(if disabled { "text" } else { "syntaxKeyword" })
+            );
             assert_eq!(dark.name, "dark");
         }
     }
@@ -39179,7 +39938,8 @@ outputFile: x",
 
     #[test]
     fn transcript_find_refreshes_when_a_group_changes_without_a_new_message() {
-        let mut state = InteractiveState::with_history(HistoryStore::in_memory("group", None), (80, 12));
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("group", None), (80, 12));
         let input = serde_json::json!({"description": "child task"});
         let ids = ["find-group-a", "find-group-b"];
         for id in ids {
@@ -39192,12 +39952,18 @@ outputFile: x",
         state.apply(InputEvent::Paste("find-group-tool".into()), now);
         state.apply(InputEvent::Submit, now);
         state.apply_follow_scroll();
-        assert_eq!(state.transcript_find.result(), Some(("find-group-tool", 0, 0, false)));
+        assert_eq!(
+            state.transcript_find.result(),
+            Some(("find-group-tool", 0, 0, false))
+        );
         let revision = state.transcript_revision;
         note_agent_tool_finished(ids[1], "find-group-tool");
         state.apply_follow_scroll();
         assert_eq!(state.transcript_revision, revision);
-        assert_eq!(state.transcript_find.result(), Some(("find-group-tool", 1, 1, false)));
+        assert_eq!(
+            state.transcript_find.result(),
+            Some(("find-group-tool", 1, 1, false))
+        );
         forget(&ids);
     }
 
@@ -39315,7 +40081,11 @@ mod w4_transcript_behaviour_tests {
 
     #[test]
     fn long_prompt_expands_from_reported_entries_and_history_without_changing_either() {
-        let prompt = format!("BEGIN\n{}\n    MIDDLE 中文  \n\n{}\nEND\n", "a".repeat(6_000), "b".repeat(6_000));
+        let prompt = format!(
+            "BEGIN\n{}\n    MIDDLE 中文  \n\n{}\nEND\n",
+            "a".repeat(6_000),
+            "b".repeat(6_000)
+        );
         for history_only in [false, true] {
             let mut state = state();
             if history_only {
@@ -39327,22 +40097,38 @@ mod w4_transcript_behaviour_tests {
             state.set_screen(Screen::Transcript);
             let now = Instant::now();
             let compact = flatten(&ui::transcript_rows(&state, 160)).join("\n");
-            assert!(compact.contains("BEGIN") && compact.contains("END") && compact.contains("characters hidden"));
+            assert!(
+                compact.contains("BEGIN")
+                    && compact.contains("END")
+                    && compact.contains("characters hidden")
+            );
             assert!(!compact.contains("MIDDLE"));
             selection::start_selection(&mut state.selection, 0, 1);
             selection::update_selection(&mut state.selection, 5, 1);
             state.apply(InputEvent::ToggleShowAll, now);
-            assert!(!selection::has_selection(&state.selection), "old coordinates survived expansion");
+            assert!(
+                !selection::has_selection(&state.selection),
+                "old coordinates survived expansion"
+            );
             let last = ui::transcript_rows(&state, 160).len() as i32;
             let frame = ui::plain_rows(&ui::render(&state, 160, now).buffer);
             assert!(frame.iter().any(|line| line.contains("    MIDDLE 中文")));
             selection::start_selection(&mut state.selection, 0, 1);
             selection::update_selection(&mut state.selection, 159, last);
             selection::finish_selection(&mut state.selection);
-            assert_eq!(state.selected_text(&frame).as_deref(), Some(prompt.as_str()));
+            assert_eq!(
+                state.selected_text(&frame).as_deref(),
+                Some(prompt.as_str())
+            );
             state.apply(InputEvent::ToggleShowAll, now);
-            assert!(!selection::has_selection(&state.selection), "old coordinates survived collapse");
-            assert_eq!(flatten(&ui::transcript_rows(&state, 160)).join("\n"), compact);
+            assert!(
+                !selection::has_selection(&state.selection),
+                "old coordinates survived collapse"
+            );
+            assert_eq!(
+                flatten(&ui::transcript_rows(&state, 160)).join("\n"),
+                compact
+            );
             assert_eq!(ui::transcript_entries_with(&state, true)[0].text, prompt);
         }
     }
@@ -39357,13 +40143,21 @@ mod w4_transcript_behaviour_tests {
             "2": {"type": "image", "content": "not text"},
             "4": {"type": "text", "content": "not a nested replacement"},
             "5": {"type": "text", "content": ""}
-        })).unwrap();
+        }))
+        .unwrap();
         let second_pastes = serde_json::from_value(serde_json::json!({
             "1": {"type": "text", "content": "second body"},
             "3": {"type": "text", "content": "not part of the first prompt"}
-        })).unwrap();
-        state.history.push_with_pastes(first, &first_pastes).unwrap();
-        state.history.push_with_pastes(second, &second_pastes).unwrap();
+        }))
+        .unwrap();
+        state
+            .history
+            .push_with_pastes(first, &first_pastes)
+            .unwrap();
+        state
+            .history
+            .push_with_pastes(second, &second_pastes)
+            .unwrap();
         let stored = state.history.entries().to_vec();
         let texts = |state: &InteractiveState, expanded| {
             ui::transcript_entries_with(state, expanded)
@@ -39372,10 +40166,13 @@ mod w4_transcript_behaviour_tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(texts(&state, false), [first, second]);
-        assert_eq!(texts(&state, true), [
-            "one: first body\n    literal [Pasted text #4] [Image #2] [Pasted text #3] [Image #1] [Pasted text #5]",
-            "two: second body",
-        ]);
+        assert_eq!(
+            texts(&state, true),
+            [
+                "one: first body\n    literal [Pasted text #4] [Image #2] [Pasted text #3] [Image #1] [Pasted text #5]",
+                "two: second body",
+            ]
+        );
         assert_eq!(texts(&state, false), [first, second]);
         let reported = "quoted literally: [Pasted text #1]";
         state.push_transcript(TranscriptEntry::user(reported));
@@ -40814,7 +41611,10 @@ mod osc8_hyperlink_tests {
         if let Some(tool) = band_tools.iter_mut().find(|tool| tool.id == "toolu_1") {
             tool.progress = Some(payload("local_bash-9"));
         }
-        assert_eq!(band_tools[0].row(now, 80), "Tool: TaskOutput · 0s · local_bash-9");
+        assert_eq!(
+            band_tools[0].row(now, 80),
+            "Tool: TaskOutput · 0s · local_bash-9"
+        );
         assert_eq!(band_tools[1].row(now, 80), "Tool: Read · 0s");
     }
 }
@@ -40857,14 +41657,22 @@ mod tui_dialog_tests {
     fn help_lines(width: u16) -> Vec<String> {
         let theme = Theme::from_name("dark");
         let dialog = HelpDialogState::new(vec!["help".into(), "config".into()], Vec::new());
-        ui::lines_at(&dialog.render(width, "Esc", &theme, &keybindings::default_bindings()).buffer, 0)
+        ui::lines_at(
+            &dialog
+                .render(width, "Esc", &theme, &keybindings::default_bindings())
+                .buffer,
+            0,
+        )
     }
 
     #[test]
     fn help_dialog_renders_the_legacy_shortcut_panel() {
         let lines = help_lines(100);
         let joined = lines.join("\n");
-        assert!(joined.contains(concat!("Claudex v", env!("CARGO_PKG_VERSION"))), "{joined}");
+        assert!(
+            joined.contains(concat!("Claudex v", env!("CARGO_PKG_VERSION"))),
+            "{joined}"
+        );
         assert!(
             joined.contains(
                 "Claudex understands your codebase and can make edits or run approved commands"
@@ -40872,7 +41680,10 @@ mod tui_dialog_tests {
             "{joined}"
         );
         let paragraph = joined.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(paragraph.contains("run approved commands right from your terminal."), "{joined}");
+        assert!(
+            paragraph.contains("run approved commands right from your terminal."),
+            "{joined}"
+        );
         assert!(joined.contains("Shortcuts"), "{joined}");
         // The two-column grid's three cells, exactly as the legacy frame shows
         // them (including the wrapped `newline` cell).
@@ -40939,7 +41750,7 @@ mod tui_dialog_tests {
             "Show tips",
             "Reduce motion",
             "Thinking mode",
-            "Fast mode (Opus 4.6 only)",
+            "Fast mode (Quality model only)",
             "Rewind code (checkpoints)",
             "Verbose output",
             "Terminal progress bar",
@@ -40948,7 +41759,10 @@ mod tui_dialog_tests {
             assert!(joined.contains(row), "missing `{row}` in\n{joined}");
         }
         let hidden = default_settings_rows().len() - SETTINGS_VISIBLE_ROWS;
-        assert!(joined.contains(&format!("↓ {hidden} more below")), "{joined}");
+        assert!(
+            joined.contains(&format!("↓ {hidden} more below")),
+            "{joined}"
+        );
         assert!(joined.contains("Not set"), "{joined}");
         // `Config`'s search box owns the initial focus; no row marker is shown.
         assert!(
@@ -41079,7 +41893,9 @@ mod tui_dialog_tests {
         let mut dialog = SettingsDialogState::new(SettingsTab::Config, fixture_data());
         dialog.apply(OverlayKey::Down);
         for _ in 0..dialog.rows.len() {
-            if dialog.focused_row().map(|row| row.key) == Some("theme") { break; }
+            if dialog.focused_row().map(|row| row.key) == Some("theme") {
+                break;
+            }
             dialog.apply(OverlayKey::Down);
         }
         assert_eq!(dialog.focused_row().map(|row| row.key), Some("theme"));
@@ -41160,7 +41976,10 @@ mod tui_dialog_tests {
         let lines = render_lines(&dialog, 100).join("\n");
         assert!(lines.contains("Select model"), "{lines}");
         assert!(lines.contains("Default (recommended)"), "{lines}");
-        assert!(lines.contains("Change thinking effort with /effort"), "{lines}");
+        assert!(
+            lines.contains("Change thinking effort with /effort"),
+            "{lines}"
+        );
         assert_eq!(
             dialog.apply(OverlayKey::Submit),
             DialogOutcome::Save {

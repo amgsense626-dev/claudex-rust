@@ -75,12 +75,16 @@ impl EffortMirror {
         let mut fields = self.session.clone();
         // The snapshot already contains the environment- and model-resolved level.
         // Reapplying the raw override here can turn a clamped high back into max for a child.
-        if self.env.is_none() && let Some(level) = edit {
+        if self.env.is_none()
+            && let Some(level) = edit
+        {
             fields.level = (level != "auto").then(|| level.to_owned());
         }
         if let Some(enabled) = enabled {
             let mode = if !enabled {
                 "disabled"
+            } else if fields.thinking.as_deref() == Some("adaptive") {
+                "adaptive"
             } else if fields.budget.is_some() {
                 "enabled"
             } else {
@@ -321,9 +325,12 @@ mod tests {
     }
 
     #[test]
-    fn busy_effort_env_max_keeps_the_resolved_parent_level_for_a_new_child() {
+    fn busy_effort_env_max_preserves_the_request_level_for_a_new_child() {
         let mirror = EffortMirror::new(
-            RequestEffort { level: Some("high".into()), ..Default::default() },
+            RequestEffort {
+                level: Some("max".into()),
+                ..Default::default()
+            },
             EffortEnv::parse(" MAX "),
             false,
             |opt| EffortReport::Requested(opt.reasoning_effort.clone().unwrap()),
@@ -331,11 +338,45 @@ mod tests {
         let host = PendingEffort::default();
         host.refresh(mirror);
         let feedback = host.command("none");
-        assert!(feedback.contains("next request: high requested (session setting: none)"));
+        assert!(feedback.contains("next request: max requested (session setting: none)"));
         assert!(feedback.contains("CLAUDE_CODE_EFFORT_LEVEL=max"));
         let mut child = RichOptions::default();
         host.apply_to_new_child(&mut child);
-        assert_eq!(child.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(child.reasoning_effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn busy_effort_toggle_preserves_adaptive_mode_when_a_budget_is_present() {
+        let host = PendingEffort::default();
+        host.refresh(mirror_with_adaptive_budget());
+        assert!(host.toggle().contains("next request: off"));
+        assert!(host.toggle().contains("next request: medium requested"));
+        let mut next = RichOptions::default();
+        host.snapshot(mirror_with_adaptive_budget(), &mut next);
+        assert_eq!(next.thinking_mode.as_deref(), Some("adaptive"));
+        assert_eq!(next.thinking_budget_tokens, Some(2048));
+    }
+
+    fn mirror_with_adaptive_budget() -> EffortMirror {
+        EffortMirror::new(
+            RequestEffort {
+                level: Some("medium".into()),
+                thinking: Some("adaptive".into()),
+                budget: Some(2048),
+            },
+            None,
+            false,
+            |options| {
+                if options.thinking_mode.as_deref() == Some("disabled") {
+                    EffortReport::Off
+                } else {
+                    options
+                        .reasoning_effort
+                        .clone()
+                        .map_or(EffortReport::Auto, EffortReport::Requested)
+                }
+            },
+        )
     }
 
     #[test]

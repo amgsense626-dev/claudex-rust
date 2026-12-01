@@ -2188,7 +2188,11 @@ mod tests {
         )
         .expect_err("an MCP tool error must not be accepted as an approval");
         assert!(matches!(error, CanUseToolError::ToolCall(_)));
-        assert!(error.message().contains("MCP permission prompt tool failed"));
+        assert!(
+            error
+                .message()
+                .contains("MCP permission prompt tool failed")
+        );
     }
 
     #[test]

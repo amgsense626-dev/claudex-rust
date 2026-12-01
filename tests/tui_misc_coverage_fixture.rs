@@ -634,7 +634,10 @@ fn stats_source_and_date_switches_keep_native_totals_separate_from_legacy() {
         }}
     });
     fs::write(sessions.join(format!("{id}.json")), session.to_string()).unwrap();
-    for (filename, model, tokens) in [(id, "mirror-fixture", 777), ("legacy-only", "old-fixture", 32)] {
+    for (filename, model, tokens) in [
+        (id, "mirror-fixture", 777),
+        ("legacy-only", "old-fixture", 32),
+    ] {
         let row = serde_json::json!({"type":"assistant", "timestamp":now.to_rfc3339(),
             "message":{"role":"assistant", "model":model, "content":[], "usage":{"output_tokens":tokens}}});
         fs::write(logs.join(format!("{filename}.jsonl")), row.to_string()).unwrap();
@@ -642,28 +645,46 @@ fn stats_source_and_date_switches_keep_native_totals_separate_from_legacy() {
 
     let mut session = spawn_tui(&cwd, &config);
     let mut bytes = Vec::new();
-    wait_for_screen(&mut session, &mut bytes, "initial prompt", |view| view.contains(PROMPT_FOOTER));
+    wait_for_screen(&mut session, &mut bytes, "initial prompt", |view| {
+        view.contains(PROMPT_FOOTER)
+    });
     session.write_input(b"/stats\r").unwrap();
     wait_for_screen(&mut session, &mut bytes, "all Rust sessions", |view| {
-        view.contains("Rust sessions · All time") && row_is(view, "Sessions: 2")
-            && row_is(view, "Messages: 2") && row_is(view, "Total tokens: 17 (input + output)")
+        view.contains("Rust sessions · All time")
+            && row_is(view, "Sessions: 2")
+            && row_is(view, "Messages: 2")
+            && row_is(view, "Total tokens: 17 (input + output)")
     });
     session.write_input(b"r").unwrap();
     wait_for_screen(&mut session, &mut bytes, "recent Rust sessions", |view| {
-        view.contains("Rust sessions · Last 7 days") && row_is(view, "Sessions: 1")
+        view.contains("Rust sessions · Last 7 days")
+            && row_is(view, "Sessions: 1")
             && row_is(view, "Total tokens: 0 (input + output)")
     });
     session.write_input(b"s\t").unwrap();
-    wait_for_screen(&mut session, &mut bytes, "legacy models without native mirrors", |view| {
-        view.contains("Legacy logs · Last 7 days") && view.contains("old-fixture")
-            && view.contains("In: 0 · Out: 32") && !view.contains("mirror-fixture")
-            && !view.contains("native-fixture")
-    });
+    wait_for_screen(
+        &mut session,
+        &mut bytes,
+        "legacy models without native mirrors",
+        |view| {
+            view.contains("Legacy logs · Last 7 days")
+                && view.contains("old-fixture")
+                && view.contains("In: 0 · Out: 32")
+                && !view.contains("mirror-fixture")
+                && !view.contains("native-fixture")
+        },
+    );
     session.write_input(b"sr").unwrap();
-    wait_for_screen(&mut session, &mut bytes, "metered native model in 30-day range", |view| {
-        view.contains("Rust sessions · Last 30 days") && row_is(view, "native-fixture: In: 11 · Out: 6")
-            && !view.contains("old-fixture")
-    });
+    wait_for_screen(
+        &mut session,
+        &mut bytes,
+        "metered native model in 30-day range",
+        |view| {
+            view.contains("Rust sessions · Last 30 days")
+                && row_is(view, "native-fixture: In: 11 · Out: 6")
+                && !view.contains("old-fixture")
+        },
+    );
     cancel_to_prompt(&mut session, &mut bytes, "Stats dialog dismissed");
     let (all, code) = quit_with_double_ctrl_c(&mut session, bytes);
     assert_eq!(code, 0, "{}", sample(&all));

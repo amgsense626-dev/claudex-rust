@@ -311,7 +311,9 @@ fn dispatch_with_roots(
         if crate::commands::slash_disable_slash_commands() {
             bail!("unknown slash command /bypass");
         }
-        bail!("/bypass requires a local interactive TUI; type /bypass on or /bypass off at the prompt");
+        bail!(
+            "/bypass requires a local interactive TUI; type /bypass on or /bypass off at the prompt"
+        );
     }
     // The `(MCP)` marker belongs to the command name rather than the arguments:
     // legacy re-attaches it while parsing (`slashCommandParsing.ts:45-50`) and

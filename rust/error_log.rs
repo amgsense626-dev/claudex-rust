@@ -15,9 +15,9 @@ use std::io;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use time::OffsetDateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 
 /// `MAX_IN_MEMORY_ERRORS` (`log.ts:63`).
 pub const MAX_IN_MEMORY_ERRORS: usize = 100;
@@ -65,7 +65,9 @@ fn state() -> &'static Mutex<ErrorLogState> {
 }
 
 fn now_iso() -> String {
-    OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()
+    OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
 }
 
 fn push_entry(state: &mut ErrorLogState, error: &str) {

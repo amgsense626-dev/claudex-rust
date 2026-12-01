@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Capability-tier model selection (`fast` / `balance` / `quality`) with configured aliases, replacing the family-name model picker.
+- Keyboard-accessible bypass mode in the `Shift+Tab` permission cycle for local sessions, still subject to policy and remote-session restrictions.
+- Semantic diff colouring, surface contrast separation, and an extended theme resolver in the TUI.
+- Agent resource limits (turns, tokens, duration, tool timeout) and bounded diagnostics retention.
+
+### Changed
+- Agent `model` values are opaque deployment references; `modelTier` is the capability selector. Legacy family names are no longer rewritten for agent definitions.
+- Busy-turn composer uses the same prompt marker and keeps its bottom rule while a draft is present.
+- Thinking/effort resolution now respects provider capabilities, advertises ignored budgets, and degrades safely at budget boundaries.
+- Windows credential files for custom API keys and OAuth sidecars inherit the hardened DACL used by `oauth.json`.
+- File-history backups and factory reset now clean snapshots and backups; snapshot eviction is bounded and reference-safe.
+- Remote transport reads and retries observe idle timeouts, cancellation, and frame-size limits.
+
+### Fixed
+- Same-process subagent resume after completion (terminal state is released while diagnostics are retained).
+- Post-run hook or worktree-cleanup failures no longer discard a completed subagent report.
+- Session checkpoint IDs are unique across rewinds.
+- MCP `resources/list` omits an empty `params` object, matching the legacy wire.
+- `--effort max` / thinking budgets and provider-specific effort fields stay consistent between the status line and the request body.
+
 ### Documentation
 - Added ARCHITECTURE.md with system design documentation
 - Added CONTRIBUTING.md with development guidelines

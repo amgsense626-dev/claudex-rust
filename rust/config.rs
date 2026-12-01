@@ -726,7 +726,12 @@ impl<'a> SettingsResolver<'a> {
         // user-specified in that sense.
         let kind = provider.unwrap_or_else(|| ProviderKind::from_format(api_format));
         let model = specified_model.filter(|model| {
-            crate::model_runtime::user_model_allowed(model, &settings_chain_document, kind, &config_dir)
+            crate::model_runtime::user_model_allowed(
+                model,
+                &settings_chain_document,
+                kind,
+                &config_dir,
+            )
         });
         let model = match model {
             Some(model) if model.trim().is_empty() => bail!("model cannot be empty"),
@@ -1088,17 +1093,30 @@ impl<'a> SettingsResolver<'a> {
             data_dir,
             config_dir,
         };
-        let profile_id = doge.as_ref().map(|entry| entry.id.clone()).or_else(|| native_id.map(str::to_owned));
+        let profile_id = doge
+            .as_ref()
+            .map(|entry| entry.id.clone())
+            .or_else(|| native_id.map(str::to_owned));
         if let Some(session_profile) = session_profile {
             *session_profile = profile_id;
         } else if resolved.model.is_empty() {
             let paths = SettingsPaths::resolve_with_settings(self.options.settings.as_deref())?;
-            let policy = load_settings_with_errors(&paths, &enabled_setting_sources(), &local_policy_sources(&paths), None);
+            let policy = load_settings_with_errors(
+                &paths,
+                &enabled_setting_sources(),
+                &local_policy_sources(&paths),
+                None,
+            );
             let mut catalog = self.provider_catalog()?;
             catalog.current_provider_id = profile_id;
-            let snapshot = crate::model_tiers::AgentModelRoutes::catalog_settings(&policy.settings, &resolved, &catalog);
-            resolved.model = crate::model_tiers::AgentModelRoutes::from_settings(&snapshot, &resolved)
-                .without_parent(None, None, &resolved)?;
+            let snapshot = crate::model_tiers::AgentModelRoutes::catalog_settings(
+                &policy.settings,
+                &resolved,
+                &catalog,
+            );
+            resolved.model =
+                crate::model_tiers::AgentModelRoutes::from_settings(&snapshot, &resolved)
+                    .without_parent(None, None, &resolved)?;
         }
         Ok(resolved)
     }
@@ -1382,11 +1400,15 @@ impl Settings {
     pub(crate) fn has_native_model_defaults(kind: ProviderKind, base_url: &str) -> bool {
         matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex)
             || (kind == ProviderKind::Anthropic
-                && reqwest::Url::parse(base_url).is_ok_and(|base| crate::api::is_first_party_base_url(&base)))
+                && reqwest::Url::parse(base_url)
+                    .is_ok_and(|base| crate::api::is_first_party_base_url(&base)))
     }
 
     /// Only session startup may defer selection until its CLI/settings/resumed Agent is known.
-    pub(crate) fn load_for_session(options: &Options, interactive: bool) -> Result<(Self, ProviderCatalog)> {
+    pub(crate) fn load_for_session(
+        options: &Options,
+        interactive: bool,
+    ) -> Result<(Self, ProviderCatalog)> {
         let resolver = SettingsResolver::new(options);
         let mut active_id = None;
         let settings = resolver.resolve_selection(None, None, interactive, Some(&mut active_id))?;
@@ -4583,6 +4605,7 @@ pub const SETTINGS_FIELD_KINDS: &[(&str, FieldKind)] = &[
     ("permissions", FieldKind::Object),
     ("model", FieldKind::String),
     ("modelSelection", FieldKind::Object),
+    ("modelAliases", FieldKind::Object),
     ("availableModels", FieldKind::StringArray),
     ("modelOverrides", FieldKind::StringRecord),
     ("enableAllProjectMcpServers", FieldKind::Bool),
@@ -12573,11 +12596,30 @@ mod tests {
             properties["defaultShell"]["enum"],
             serde_json::json!(["bash", "powershell"])
         );
+        assert_eq!(
+            properties["modelAliases"]["type"],
+            serde_json::json!("object")
+        );
         assert_eq!(schema["additionalProperties"], serde_json::json!(true));
         assert_eq!(
             schema["$id"],
             serde_json::json!(CLAUDE_CODE_SETTINGS_SCHEMA_URL)
         );
+    }
+
+    #[test]
+    fn model_aliases_are_a_recognized_settings_object() {
+        let validation = validate_settings_file_content(
+            r#"{
+                "modelAliases": {
+                    "review": "quality",
+                    "fast-lane": {"model": "Org/Fast-v2", "tier": "fast"}
+                }
+            }"#,
+        );
+        assert!(validation.is_valid, "{:?}", validation.error);
+        assert!(validate_settings(&serde_json::json!({"modelAliases": []})).is_ok());
+        assert!(validate_settings(&serde_json::json!({"modelAliases": "quality"})).is_err());
     }
 
     #[test]

@@ -154,7 +154,11 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 use table_cell::{Cell as TableCell, CellLine};
 
-pub(in crate::tty) fn file_code_line(ext: &str, line: &str, theme: &super::theme::Theme) -> Vec<Span<'static>> {
+pub(in crate::tty) fn file_code_line(
+    ext: &str,
+    line: &str,
+    theme: &super::theme::Theme,
+) -> Vec<Span<'static>> {
     CodeInk::new(ext, theme).map_or_else(|| vec![Span::raw(line.to_owned())], |ink| ink.line(line))
 }
 
@@ -697,7 +701,14 @@ fn parse_rows(
     }
     if let Some(fence) = lead.fence {
         let ink = theme.and_then(|t| CodeInk::new(fence.lang, t));
-        index = fenced_body(&lines, index, fence.marker, fence.len, ink.as_ref(), &mut rows);
+        index = fenced_body(
+            &lines,
+            index,
+            fence.marker,
+            fence.len,
+            ink.as_ref(),
+            &mut rows,
+        );
         previous_blank = true;
     }
     // An `hr` emitted its `---` without a terminating EOL, so the next

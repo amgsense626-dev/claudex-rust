@@ -1931,7 +1931,10 @@ impl OutputWriter {
             }
             TurnStatus::Completed => bail!("provider turn has pending tool calls"),
             TurnStatus::Cancelled => bail!("provider turn cancelled"),
-            status => bail!("provider turn did not complete: {}", status.failure_reason().expect("incomplete turn")),
+            status => bail!(
+                "provider turn did not complete: {}",
+                status.failure_reason().expect("incomplete turn")
+            ),
         }
     }
 
@@ -2306,7 +2309,9 @@ impl OutputWriter {
                 // Validate before writing even a single byte; text may not
                 // report a successful answer when structured output was invalid.
                 let _ = self.validated_structured(answer)?;
-                if self.schema.is_none() && let Some(render) = self.text_renderer {
+                if self.schema.is_none()
+                    && let Some(render) = self.text_renderer
+                {
                     render(answer, out)?;
                     return Ok(());
                 }
@@ -3298,7 +3303,10 @@ mod tests {
             wire.set_text_renderer(render_text);
             let mut encoded = Vec::new();
             wire.write_to(answer, &mut encoded).unwrap();
-            assert_eq!(serde_json::from_slice::<Value>(&encoded).unwrap()["result"], answer);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&encoded).unwrap()["result"],
+                answer
+            );
         }
 
         let mut structured = writer(&["--json-schema", r#"{"type":"object"}"#]);
@@ -3808,7 +3816,10 @@ mod tests {
     #[test]
     fn failed_stream_closes_under_the_current_turn_session() {
         let writer = writer(&[
-            "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
         ])
         .with_run_stats(RunStats {
             session_id: Some("previous".into()),
@@ -3830,7 +3841,12 @@ mod tests {
             )
             .unwrap();
         writer
-            .write_failure_kind_with_stats(FailureKind::Execution, "turn failed", &current, &mut bytes)
+            .write_failure_kind_with_stats(
+                FailureKind::Execution,
+                "turn failed",
+                &current,
+                &mut bytes,
+            )
             .unwrap();
         let frames: Vec<Value> = String::from_utf8(bytes)
             .unwrap()

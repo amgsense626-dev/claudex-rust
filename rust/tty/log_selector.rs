@@ -1994,13 +1994,11 @@ mod tests {
     #[test]
     fn worktree_filter_unifies_git_and_native_separators_on_windows() {
         let mut git_path = entry("git", 300, "git path", None, None, None);
-        git_path.project_path = Some(
-            "E:/claudex/claudex rust/target/lane-r120-tuipty/resume-worktree-linked".into(),
-        );
+        git_path.project_path =
+            Some("E:/claudex/claudex rust/target/lane-r120-tuipty/resume-worktree-linked".into());
         let mut native_path = entry("native", 200, "native path", None, None, None);
-        native_path.project_path = Some(
-            r"E:\claudex\claudex rust\target\lane-r120-tuipty\resume-worktree-linked".into(),
-        );
+        native_path.project_path =
+            Some(r"E:\claudex\claudex rust\target\lane-r120-tuipty\resume-worktree-linked".into());
         let sessions = [git_path, native_path];
         let cwd = r"E:\claudex\claudex rust\target\lane-r120-tuipty\resume-worktree-linked";
         let filtered = filter_sessions_by_worktree(&sessions, cwd);

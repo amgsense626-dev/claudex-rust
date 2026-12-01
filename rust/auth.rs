@@ -384,7 +384,7 @@ struct ProviderInfo {
     api_key_env: Option<String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 struct StoredOAuth {
     // Legacy `OAuthTokens` (`src/services/oauth/types.ts:1-6`) is camelCase
     // (`accessToken`/`refreshToken`/`expiresAt` in **milliseconds**). The
@@ -433,6 +433,36 @@ struct StoredOAuth {
     /// credential file rather than awaiting a global-config migration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     account: Option<OauthAccountInfo>,
+}
+
+impl std::fmt::Debug for StoredOAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StoredOAuth")
+            .field("access_token", &redacted_presence(&self.access_token))
+            .field(
+                "refresh_token",
+                &self
+                    .refresh_token
+                    .as_deref()
+                    .map(redacted_presence)
+                    .unwrap_or("<absent>"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("scopes", &self.scopes)
+            .field("subscription_type", &self.subscription_type)
+            .field("rate_limit_tier", &self.rate_limit_tier)
+            .field("account", &self.account)
+            .finish()
+    }
+}
+
+fn redacted_presence(value: &str) -> &'static str {
+    if value.is_empty() {
+        "<empty>"
+    } else {
+        "<redacted>"
+    }
 }
 
 /// Legacy `AccountInfo` (`src/utils/config.ts:161-174`). Field for field in
@@ -1616,11 +1646,22 @@ const OAUTH_TOKEN_TIMEOUT_SECS: u64 = 15;
 
 /// One token-endpoint request as data: where it goes, the `Content-Type`
 /// header, and the JSON body in legacy's key order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenRequest {
     pub url: String,
     pub content_type: String,
     pub body: serde_json::Value,
+}
+
+impl std::fmt::Debug for TokenRequest {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenRequest")
+            .field("url", &self.url)
+            .field("content_type", &self.content_type)
+            .field("body", &"<redacted>")
+            .finish()
+    }
 }
 
 /// The part of a token-endpoint response legacy's exchange reads
@@ -1683,13 +1724,26 @@ impl TokenTransport for ReqwestTokenTransport {
 /// This is the data the console driver keeps between emitting the authorize
 /// URL and receiving `FlowCommand::SubmitManualCode`: a login can be started and
 /// completed without this module holding a thread or a socket open.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PendingOAuthLogin {
     pub verifier: String,
     pub state: String,
     pub redirect_uri: String,
     pub client_id: String,
     pub expires_in_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for PendingOAuthLogin {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PendingOAuthLogin")
+            .field("verifier", &redacted_presence(&self.verifier))
+            .field("state", &redacted_presence(&self.state))
+            .field("redirect_uri", &self.redirect_uri)
+            .field("client_id", &self.client_id)
+            .field("expires_in_secs", &self.expires_in_secs)
+            .finish()
+    }
 }
 
 impl PendingOAuthLogin {
@@ -1740,7 +1794,7 @@ impl PendingOAuthLogin {
 /// Legacy `OAuthTokens`' exchange half (`src/services/oauth/types.ts:1-12`);
 /// `formatTokens` (`src/services/oauth/index.ts:169-191`) adds the profile
 /// fields, which the exchange itself never reads.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct OAuthCredential {
     pub access_token: String,
     pub refresh_token: Option<String>,
@@ -1749,6 +1803,25 @@ pub struct OAuthCredential {
     /// in this module.
     pub expires_at: Option<u64>,
     pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for OAuthCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("OAuthCredential")
+            .field("access_token", &redacted_presence(&self.access_token))
+            .field(
+                "refresh_token",
+                &self
+                    .refresh_token
+                    .as_deref()
+                    .map(redacted_presence)
+                    .unwrap_or("<absent>"),
+            )
+            .field("expires_at", &self.expires_at)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
 }
 
 impl OAuthCredential {
@@ -2265,7 +2338,7 @@ fn write_oauth_credentials(path: &Path, contents: &[u8]) -> Result<Option<&'stat
 /// when `icacls` is missing, the username is unknown, or the command fails —
 /// the caller then keeps the plaintext warning rather than claiming a
 /// restriction that was not applied.
-fn tighten_windows_acl(path: &Path) -> bool {
+pub(crate) fn tighten_windows_acl(path: &Path) -> bool {
     let Some(user) = std::env::var_os("USERNAME").filter(|value| !value.is_empty()) else {
         return false;
     };
@@ -3238,7 +3311,7 @@ fn normalize_api_key_for_config(api_key: &str) -> String {
 
 /// `AwsCredentials` (`src/utils/aws.ts:5`) — the shape
 /// `aws sts get-session-token` / `assume-role` returns.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct AwsCredentials {
     pub access_key_id: String,
@@ -3246,6 +3319,21 @@ pub struct AwsCredentials {
     pub session_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expiration: Option<String>,
+}
+
+impl std::fmt::Debug for AwsCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AwsCredentials")
+            .field("access_key_id", &redacted_presence(&self.access_key_id))
+            .field(
+                "secret_access_key",
+                &redacted_presence(&self.secret_access_key),
+            )
+            .field("session_token", &redacted_presence(&self.session_token))
+            .field("expiration", &self.expiration)
+            .finish()
+    }
 }
 
 /// `AwsStsOutput` (`aws.ts:13`).

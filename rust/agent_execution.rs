@@ -4,10 +4,10 @@
 //! for agent runs. Provides enforcement and monitoring of resource usage.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 /// Resource usage limits for an agent
 #[derive(Clone, Debug)]
@@ -64,6 +64,17 @@ impl ResourceLimits {
             tool_timeout: Duration::from_secs(60),
         }
     }
+
+    /// Reject limits that cannot be evaluated safely.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_duration == Some(Duration::ZERO) {
+            bail!("maximum agent duration must be greater than zero");
+        }
+        if self.tool_timeout == Duration::ZERO {
+            bail!("agent tool timeout must be greater than zero");
+        }
+        Ok(())
+    }
 }
 
 /// Current resource usage
@@ -100,10 +111,7 @@ pub enum ResourceLimitExceeded {
 
 impl ResourceLimitExceeded {
     pub fn is_critical(&self) -> bool {
-        matches!(
-            self,
-            Self::MaxDuration { .. } | Self::MaxMemory { .. }
-        )
+        matches!(self, Self::MaxDuration { .. } | Self::MaxMemory { .. })
     }
 
     pub fn message(&self) -> String {
@@ -132,15 +140,44 @@ impl ResourceLimitExceeded {
     /// Percentage of limit used (0-100)
     pub fn usage_percent(&self) -> u32 {
         match self {
-            Self::MaxTurns { limit, used } => ((*used as f64 / *limit as f64) * 100.0) as u32,
-            Self::MaxToolCalls { limit, used } => ((*used as f64 / *limit as f64) * 100.0) as u32,
-            Self::MaxInputTokens { limit, used } => ((*used as f64 / *limit as f64) * 100.0) as u32,
-            Self::MaxOutputTokens { limit, used } => ((*used as f64 / *limit as f64) * 100.0) as u32,
+            Self::MaxTurns { limit, used } => percentage(*used as u64, *limit as u64),
+            Self::MaxToolCalls { limit, used } => percentage(*used as u64, *limit as u64),
+            Self::MaxInputTokens { limit, used } => percentage(*used, *limit),
+            Self::MaxOutputTokens { limit, used } => percentage(*used, *limit),
             Self::MaxDuration { limit, used } => {
-                ((used.as_secs_f64() / limit.as_secs_f64()) * 100.0) as u32
+                if limit.is_zero() {
+                    u32::MAX
+                } else {
+                    ((used.as_secs_f64() / limit.as_secs_f64()) * 100.0).clamp(0.0, u32::MAX as f64)
+                        as u32
+                }
             }
-            Self::MaxMemory { limit, used } => ((*used as f64 / *limit as f64) * 100.0) as u32,
+            Self::MaxMemory { limit, used } => percentage(*used, *limit),
         }
+    }
+}
+
+fn percentage(used: u64, limit: u64) -> u32 {
+    if limit == 0 {
+        u32::MAX
+    } else {
+        ((used as f64 / limit as f64) * 100.0).clamp(0.0, u32::MAX as f64) as u32
+    }
+}
+
+fn usage_percent_u64(used: u64, limit: u64) -> f64 {
+    if limit == 0 {
+        if used == 0 { 0.0 } else { f64::INFINITY }
+    } else {
+        (used as f64 / limit as f64) * 100.0
+    }
+}
+
+fn remaining_percent(used: f64) -> u32 {
+    if used.is_finite() {
+        (100.0 - used).clamp(0.0, 100.0) as u32
+    } else {
+        0
     }
 }
 
@@ -210,6 +247,8 @@ pub struct AgentExecutionContext {
 #[derive(Clone, Debug, Default)]
 pub struct ExecutionMetrics {
     pub turns_completed: u32,
+    pub total_turn_duration: Duration,
+    pub last_turn_duration: Option<Duration>,
     pub tool_calls_attempted: u32,
     pub tool_calls_succeeded: u32,
     pub tool_calls_failed: u32,
@@ -241,8 +280,7 @@ impl AgentExecutionContext {
 
     /// Check if execution has been cancelled
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Request cancellation
@@ -253,9 +291,7 @@ impl AgentExecutionContext {
 
     /// Check if deadline has passed
     pub fn is_deadline_exceeded(&self) -> bool {
-        self.deadline
-            .map(|d| Instant::now() > d)
-            .unwrap_or(false)
+        self.deadline.map(|d| Instant::now() >= d).unwrap_or(false)
     }
 
     /// Set execution deadline
@@ -270,17 +306,84 @@ impl AgentExecutionContext {
 
     /// Time remaining until deadline
     pub fn time_remaining(&self) -> Option<Duration> {
-        self.deadline.and_then(|d| {
-            let remaining = d.checked_duration_since(Instant::now());
-            remaining.or_else(|| Some(Duration::ZERO))
-        })
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn refresh_runtime_usage(&mut self) {
+        self.usage.elapsed = self.start_time.elapsed();
+        self.usage.peak_memory_mb = self.usage.peak_memory_mb.max(get_current_memory_mb());
+    }
+
+    /// Refuse a provider turn before it can push the run past its turn cap.
+    pub fn begin_turn(&mut self) -> Result<()> {
+        if self.is_cancelled() {
+            bail!("agent execution cancelled");
+        }
+        if self.is_deadline_exceeded() {
+            bail!("agent execution deadline exceeded");
+        }
+        self.refresh_runtime_usage();
+        if let Some(limit) = self.limits.max_turns
+            && self.usage.turns >= limit
+        {
+            bail!(
+                "{}",
+                ResourceLimitExceeded::MaxTurns {
+                    limit,
+                    used: self.usage.turns
+                }
+                .message()
+            );
+        }
+        self.ensure_no_critical_limits()
+    }
+
+    /// Refuse a tool call before it can push the run past its tool-call cap.
+    pub fn begin_tool_call(&mut self) -> Result<()> {
+        if self.is_cancelled() {
+            bail!("agent execution cancelled");
+        }
+        if self.is_deadline_exceeded() {
+            bail!("agent execution deadline exceeded");
+        }
+        self.refresh_runtime_usage();
+        if let Some(limit) = self.limits.max_tool_calls
+            && self.usage.tool_calls >= limit
+        {
+            bail!(
+                "{}",
+                ResourceLimitExceeded::MaxToolCalls {
+                    limit,
+                    used: self.usage.tool_calls
+                }
+                .message()
+            );
+        }
+        self.ensure_no_critical_limits()
+    }
+
+    fn ensure_no_critical_limits(&mut self) -> Result<()> {
+        let check = self.check_limits()?;
+        if check.critical_violations.is_empty() {
+            Ok(())
+        } else {
+            let message = check
+                .critical_violations
+                .iter()
+                .map(ResourceLimitExceeded::message)
+                .collect::<Vec<_>>()
+                .join("; ");
+            bail!("{message}");
+        }
     }
 
     /// Check resource limits
-    pub fn check_limits(&self) -> Result<LimitCheck> {
+    pub fn check_limits(&mut self) -> Result<LimitCheck> {
         let mut critical = Vec::new();
         let mut warnings = Vec::new();
         let mut headroom = BTreeMap::new();
+        self.refresh_runtime_usage();
 
         // Check turns
         if let Some(limit) = self.limits.max_turns {
@@ -290,8 +393,8 @@ impl AgentExecutionContext {
                     used: self.usage.turns,
                 });
             } else {
-                let used_pct = (self.usage.turns as f64 / limit as f64) * 100.0;
-                headroom.insert("turns".to_string(), (100.0 - used_pct) as u32);
+                let used_pct = usage_percent_u64(self.usage.turns as u64, limit as u64);
+                headroom.insert("turns".to_string(), remaining_percent(used_pct));
                 if used_pct > 80.0 {
                     warnings.push(ResourceLimitExceeded::MaxTurns {
                         limit,
@@ -309,8 +412,8 @@ impl AgentExecutionContext {
                     used: self.usage.tool_calls,
                 });
             } else {
-                let used_pct = (self.usage.tool_calls as f64 / limit as f64) * 100.0;
-                headroom.insert("tool_calls".to_string(), (100.0 - used_pct) as u32);
+                let used_pct = usage_percent_u64(self.usage.tool_calls as u64, limit as u64);
+                headroom.insert("tool_calls".to_string(), remaining_percent(used_pct));
                 if used_pct > 80.0 {
                     warnings.push(ResourceLimitExceeded::MaxToolCalls {
                         limit,
@@ -328,8 +431,8 @@ impl AgentExecutionContext {
                     used: self.usage.input_tokens,
                 });
             } else {
-                let used_pct = (self.usage.input_tokens as f64 / limit as f64) * 100.0;
-                headroom.insert("input_tokens".to_string(), (100.0 - used_pct) as u32);
+                let used_pct = usage_percent_u64(self.usage.input_tokens, limit);
+                headroom.insert("input_tokens".to_string(), remaining_percent(used_pct));
                 if used_pct > 80.0 {
                     warnings.push(ResourceLimitExceeded::MaxInputTokens {
                         limit,
@@ -347,8 +450,8 @@ impl AgentExecutionContext {
                     used: self.usage.output_tokens,
                 });
             } else {
-                let used_pct = (self.usage.output_tokens as f64 / limit as f64) * 100.0;
-                headroom.insert("output_tokens".to_string(), (100.0 - used_pct) as u32);
+                let used_pct = usage_percent_u64(self.usage.output_tokens, limit);
+                headroom.insert("output_tokens".to_string(), remaining_percent(used_pct));
                 if used_pct > 80.0 {
                     warnings.push(ResourceLimitExceeded::MaxOutputTokens {
                         limit,
@@ -359,7 +462,6 @@ impl AgentExecutionContext {
         }
 
         // Check duration
-        self.usage.elapsed = self.start_time.elapsed();
         if let Some(limit) = self.limits.max_duration {
             if self.usage.elapsed > limit {
                 critical.push(ResourceLimitExceeded::MaxDuration {
@@ -367,8 +469,8 @@ impl AgentExecutionContext {
                     used: self.usage.elapsed,
                 });
             } else {
-                let remaining_ms = (limit.as_millis() as f64 - self.usage.elapsed.as_millis() as f64)
-                    / limit.as_millis() as f64
+                let remaining_ms = (limit.as_secs_f64() - self.usage.elapsed.as_secs_f64())
+                    / limit.as_secs_f64()
                     * 100.0;
                 headroom.insert("duration".to_string(), remaining_ms as u32);
                 if remaining_ms < 20.0 {
@@ -381,9 +483,6 @@ impl AgentExecutionContext {
         }
 
         // Check memory
-        let current_memory = get_current_memory_mb();
-        self.usage.peak_memory_mb = self.usage.peak_memory_mb.max(current_memory);
-
         if let Some(limit) = self.limits.max_memory_mb {
             if self.usage.peak_memory_mb > limit {
                 critical.push(ResourceLimitExceeded::MaxMemory {
@@ -391,8 +490,8 @@ impl AgentExecutionContext {
                     used: self.usage.peak_memory_mb,
                 });
             } else {
-                let used_pct = (self.usage.peak_memory_mb as f64 / limit as f64) * 100.0;
-                headroom.insert("memory".to_string(), (100.0 - used_pct) as u32);
+                let used_pct = usage_percent_u64(self.usage.peak_memory_mb, limit);
+                headroom.insert("memory".to_string(), remaining_percent(used_pct));
                 if used_pct > 80.0 {
                     warnings.push(ResourceLimitExceeded::MaxMemory {
                         limit,
@@ -412,12 +511,24 @@ impl AgentExecutionContext {
 
     /// Record a completed turn
     pub fn record_turn(&mut self, tokens_in: u64, tokens_out: u64) {
+        self.record_turn_with_duration(tokens_in, tokens_out, Duration::ZERO);
+    }
+
+    /// Record a completed turn together with its observed latency.
+    pub fn record_turn_with_duration(
+        &mut self,
+        tokens_in: u64,
+        tokens_out: u64,
+        duration: Duration,
+    ) {
         self.usage.turns += 1;
         self.usage.input_tokens += tokens_in;
         self.usage.output_tokens += tokens_out;
 
         if let Ok(mut metrics) = self.metrics.lock() {
             metrics.turns_completed += 1;
+            metrics.total_turn_duration += duration;
+            metrics.last_turn_duration = Some(duration);
         }
     }
 
@@ -455,16 +566,19 @@ impl AgentExecutionContext {
 
 /// Get current process memory usage in MB
 fn get_current_memory_mb() -> u64 {
-    // This is a placeholder; in production, use proper memory measurement
-    // For Linux: read from /proc/self/status
-    // For Windows: use GetProcessMemoryInfo via winapi
-    // For macOS: use task_info
-    0 // Placeholder
+    #[cfg(windows)]
+    {
+        return crate::perf::system_collector::windows::get_process_memory()
+            .map(|bytes| bytes / (1024 * 1024))
+            .unwrap_or(0);
+    }
+    #[cfg(not(windows))]
+    0
 }
 
 /// Executor for agent runs with resource management
 pub struct AgentExecutor {
-    contexts: BTreeMap<String, AgentExecutionContext>,
+    contexts: BTreeMap<String, Arc<Mutex<AgentExecutionContext>>>,
 }
 
 impl AgentExecutor {
@@ -481,29 +595,30 @@ impl AgentExecutor {
         agent_type: String,
         session_id: String,
         limits: ResourceLimits,
-    ) -> Result<Arc<AgentExecutionContext>> {
+    ) -> Result<Arc<Mutex<AgentExecutionContext>>> {
         if self.contexts.contains_key(&agent_id) {
             bail!("Execution context already exists for agent {}", agent_id);
         }
+        limits.validate()?;
 
-        let context = Arc::new(AgentExecutionContext::new(
+        let context = Arc::new(Mutex::new(AgentExecutionContext::new(
             agent_id.clone(),
             agent_type,
             session_id,
             limits,
-        ));
+        )));
 
-        self.contexts.insert(agent_id, (*context).clone());
+        self.contexts.insert(agent_id, Arc::clone(&context));
         Ok(context)
     }
 
     /// Get execution context
-    pub fn get(&self, agent_id: &str) -> Option<AgentExecutionContext> {
+    pub fn get(&self, agent_id: &str) -> Option<Arc<Mutex<AgentExecutionContext>>> {
         self.contexts.get(agent_id).cloned()
     }
 
     /// Remove context
-    pub fn remove(&mut self, agent_id: &str) -> Option<AgentExecutionContext> {
+    pub fn remove(&mut self, agent_id: &str) -> Option<Arc<Mutex<AgentExecutionContext>>> {
         self.contexts.remove(agent_id)
     }
 
@@ -514,7 +629,10 @@ impl AgentExecutor {
             .get(agent_id)
             .with_context(|| format!("Agent {} not found", agent_id))?;
 
-        context.request_cancel();
+        context
+            .lock()
+            .map_err(|_| anyhow::anyhow!("execution context for {agent_id} is poisoned"))?
+            .request_cancel();
         Ok(())
     }
 
@@ -674,7 +792,7 @@ mod tests {
         assert_eq!(executor.active_contexts(), vec!["agent1"]);
 
         executor.cancel("agent1").unwrap();
-        assert!(ctx.is_cancelled());
+        assert!(ctx.lock().unwrap().is_cancelled());
 
         executor.remove("agent1");
         assert_eq!(executor.active_count(), 0);

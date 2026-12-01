@@ -2,8 +2,8 @@
 
 use std::path::Path;
 
-use crate::auth::AuthStatus;
 use crate::api::EffortReport;
+use crate::auth::AuthStatus;
 use serde_json::Value;
 
 pub const DEFAULT_MODEL_ID: &str = "claude-sonnet-4-6";
@@ -249,8 +249,9 @@ impl Identity {
 
     fn effort_suffix(&self) -> String {
         match &self.effort {
-            EffortReport::Requested(level) | EffortReport::RequestedWithBudget { level, .. } =>
-                format!(" ({level} effort requested)"),
+            EffortReport::Requested(level) | EffortReport::RequestedWithBudget { level, .. } => {
+                format!(" ({level} effort requested)")
+            }
             EffortReport::Off => " (thinking off)".to_owned(),
             _ => String::new(),
         }

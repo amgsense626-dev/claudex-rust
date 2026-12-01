@@ -327,10 +327,15 @@ pub fn run_agent_tool_with_cancel(
             available,
         });
     }
-    let definition = roster
+    let Some(definition) = roster
         .into_iter()
         .find(|definition| definition.agent_type == wanted)
-        .expect("presence checked just above");
+    else {
+        return Err(AgentRefusal::NotFound {
+            agent_type: wanted,
+            available: Vec::new(),
+        });
+    };
 
     // `AgentTool.tsx:361-362` — the same lifecycle violation, caused by the
     // definition rather than the argument. Legacy's second sentence names the
@@ -457,10 +462,7 @@ pub fn async_launched_json(handle: &BackgroundAgentHandle, can_read_output_file:
         "prompt": handle.prompt,
         "outputFile": handle.output_file.to_string_lossy(),
     });
-    let object = value
-        .as_object_mut()
-        .expect("async launch payload is an object");
-    if can_read_output_file {
+    if can_read_output_file && let Some(object) = value.as_object_mut() {
         object.insert("canReadOutputFile".into(), Value::Bool(true));
     }
     value
@@ -908,7 +910,7 @@ pub fn agent_prompt_description_for(
 fn agent_prompt_head_without_list() -> &'static str {
     AGENT_PROMPT_HEAD
         .strip_suffix(AGENT_PROMPT_LIST_INLINE_HEADING)
-        .expect("AGENT_PROMPT_HEAD must end with the inline list heading")
+        .unwrap_or(AGENT_PROMPT_HEAD)
 }
 
 /// The heading that introduces the inline roster, i.e. the tail of
@@ -1415,7 +1417,10 @@ mod tests {
         });
         let mut expected = measured;
         expected.as_object_mut().unwrap().remove("$schema");
-        expected["properties"].as_object_mut().unwrap().remove("model");
+        expected["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
         let mut actual = input_schema();
         assert_eq!(
             actual.as_object_mut().unwrap().remove("not"),
@@ -1429,7 +1434,10 @@ mod tests {
         assert_eq!(model["type"], "string");
         assert!(model.get("enum").is_none());
         let effort = fields.remove("effort").unwrap();
-        assert_eq!(effort["enum"], json!(["none", "low", "medium", "high", "max"]));
+        assert_eq!(
+            effort["enum"],
+            json!(["none", "low", "medium", "high", "max"])
+        );
         assert_eq!(actual, expected);
         // Arrays keep their order, so these pin the measured sequence.
         assert_eq!(input_schema()["required"], json!(["description", "prompt"]));
@@ -2204,7 +2212,10 @@ mod tests {
             None,
         )
         .expect_err("bad model must refuse");
-        assert_eq!(error.message(), "Agent model must be a non-empty ID without whitespace or control characters");
+        assert_eq!(
+            error.message(),
+            "Agent model must be a non-empty ID without whitespace or control characters"
+        );
 
         let missing = run_agent_tool(
             &json!({"description": "only"}),
@@ -2240,6 +2251,7 @@ mod tests {
         assert_eq!(request.agent_type, "Explore");
         assert_eq!(request.prompt, "the work");
         assert_eq!(request.model.as_deref(), Some("haiku"));
+        assert_eq!(request.model_tier, None);
         assert_eq!(request.cwd, PathBuf::from("/work"));
         assert_eq!(
             request.parent_tool_use_id.as_deref(),

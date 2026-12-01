@@ -11,16 +11,19 @@ pub(crate) fn picker_catalog(
         model: None,
         provider_id: None,
         label: "Default".into(),
-        description: "Clear this tier mapping (inherits the main model unless mapped elsewhere).".into(),
+        description: "Clear this tier mapping (inherits the main model unless mapped elsewhere)."
+            .into(),
         effort: Default::default(),
     };
     catalog.options.retain(|row| row.model.is_some());
     catalog.options.insert(0, default);
     catalog.initial = model.map(str::to_owned);
     catalog.current_label = catalog.initial.clone();
-    let selected = match catalog.options.iter().find(|row| {
-        row.model.as_deref() == model && row.provider_id.as_deref() == provider
-    }) {
+    let selected = match catalog
+        .options
+        .iter()
+        .find(|row| row.model.as_deref() == model && row.provider_id.as_deref() == provider)
+    {
         Some(row) => row.key(),
         None => {
             let row = ModelPickerOption {
@@ -107,7 +110,8 @@ impl ModelTierState {
                 highlight.add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
-                "  Configure global Fast / Balance / Quality model mappings for Agent tasks.".to_owned(),
+                "  Configure global Fast / Balance / Quality model mappings for Agent tasks."
+                    .to_owned(),
                 subtle,
             )),
             Line::default(),
@@ -115,16 +119,22 @@ impl ModelTierState {
                 "  Current model and mappings".to_owned(),
                 highlight,
             )),
-            Line::from(Span::styled(
-                format!("  {}", self.summary),
-                subtle,
-            )),
+            Line::from(Span::styled(format!("  {}", self.summary), subtle)),
             Line::default(),
         ];
         let rows = [
-            ("Fast Model", format!("Fast tier → {}", self.mapping("Fast"))),
-            ("Balance Model", format!("Balance tier → {}", self.mapping("Balance"))),
-            ("Quality Model", format!("Quality tier → {}", self.mapping("Quality"))),
+            (
+                "Fast Model",
+                format!("Fast tier → {}", self.mapping("Fast")),
+            ),
+            (
+                "Balance Model",
+                format!("Balance tier → {}", self.mapping("Balance")),
+            ),
+            (
+                "Quality Model",
+                format!("Quality tier → {}", self.mapping("Quality")),
+            ),
             ("Done", "Close model selection.".to_owned()),
         ];
         let index_width = rows.len().to_string().len() + 2;
@@ -207,7 +217,8 @@ mod tests {
     #[test]
     fn tier_menu_shows_neutral_roles_and_the_actual_active_model() {
         let state = ModelTierState::new(
-            "Active Lab/Main (default) · Fast Default · Balance Default · Quality Default".to_owned(),
+            "Active Lab/Main (default) · Fast Default · Balance Default · Quality Default"
+                .to_owned(),
         );
         let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
         let rows = plain_rows(&rendered);

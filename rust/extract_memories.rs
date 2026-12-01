@@ -1433,6 +1433,7 @@ impl ExtractionExecutor for SubagentExtractionExecutor {
         .with_client_factory(factory);
         let subagent = crate::agents::SubagentRequest {
             agent_id: format!("extract-memories-{}", std::process::id()),
+            session_id: format!("extract-memories-{}", std::process::id()),
             parent_tool_use_id: None,
             agent_type: "extract_memories".to_owned(),
             system_prompt: self.system_prompt.clone(),

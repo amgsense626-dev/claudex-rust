@@ -236,10 +236,9 @@ pub fn symlink_file(target: impl AsRef<std::path::Path>, link: impl AsRef<std::p
 /// One static for the whole binary is the only shape that can work, because the
 /// resource is the process environment, not a value owned by any module.
 pub fn process_env_guard() -> std::sync::MutexGuard<'static, ()> {
-    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    GUARD
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    // Share the same lock as `env_guard::EnvGuard`; two independent mutexes let
+    // a setter in one test race a reader in another.
+    crate::env_guard::lock_test_env()
 }
 
 /// Save a test's environment-variable changes and restore them on every exit.

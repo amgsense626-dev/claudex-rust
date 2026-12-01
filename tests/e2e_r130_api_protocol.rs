@@ -633,42 +633,92 @@ fn ok_chat(text: &str) -> Value {
     })
 }
 
-fn effort_exchange<'a>(protocol: Protocol, flags: &[&'a str], vars: &[(&'a str, &'a str)], replies: Vec<Reply>) -> (Output, Vec<Captured>) {
+fn effort_exchange<'a>(
+    protocol: Protocol,
+    flags: &[&'a str],
+    vars: &[(&'a str, &'a str)],
+    replies: Vec<Reply>,
+) -> (Output, Vec<Captured>) {
     let work = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let (url, stop, rx, server) = mock(replies);
     let home = work.path().to_str().unwrap();
     let legacy = config.path().join("legacy");
     let mut env = vec![
-        ("HOME", home), ("USERPROFILE", home), ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
-        ("ANTHROPIC_AUTH_TOKEN", ""), ("CLAUDE_CODE_OAUTH_TOKEN", ""), ("CLAUDEX_AUTH_TOKEN", ""),
-        ("CLAUDE_CODE_EFFORT_LEVEL", ""), ("MAX_THINKING_TOKENS", ""),
-        ("CLAUDE_CODE_DISABLE_THINKING", "0"), ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
-        ("CLAUDE_CODE_EXTRA_BODY", "{}"), ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+        ("HOME", home),
+        ("USERPROFILE", home),
+        ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
+        ("ANTHROPIC_AUTH_TOKEN", ""),
+        ("CLAUDE_CODE_OAUTH_TOKEN", ""),
+        ("CLAUDEX_AUTH_TOKEN", ""),
+        ("CLAUDE_CODE_EFFORT_LEVEL", ""),
+        ("MAX_THINKING_TOKENS", ""),
+        ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+        ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
+        ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+        ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
         ("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "0"),
     ];
     env.extend_from_slice(vars);
     let mut args = vec!["-p", "verify effort on the wire"];
     args.extend_from_slice(flags);
-    let output = cli(Run { work: work.path(), config: config.path(), base_url: &url, protocol, streaming: false, env, args });
+    let output = cli(Run {
+        work: work.path(),
+        config: config.path(),
+        base_url: &url,
+        protocol,
+        streaming: false,
+        env,
+        args,
+    });
     drop(stop);
     let requests = take(rx);
     server.join().unwrap();
     (output, requests)
 }
 
-fn effort_body(protocol: Protocol, flags: &[&str], vars: &[(&str, &str)], path: &str, reply: Value) -> Value {
-    let (output, requests) = effort_exchange(protocol, flags, vars, vec![Reply::json(reply.to_string())]);
-    assert!(output.status.success(), "{flags:?} {vars:?}: {}", describe(&output));
+fn effort_body(
+    protocol: Protocol,
+    flags: &[&str],
+    vars: &[(&str, &str)],
+    path: &str,
+    reply: Value,
+) -> Value {
+    let (output, requests) =
+        effort_exchange(protocol, flags, vars, vec![Reply::json(reply.to_string())]);
+    assert!(
+        output.status.success(),
+        "{flags:?} {vars:?}: {}",
+        describe(&output)
+    );
     assert_eq!(result_text(&output), "effort receipt");
     assert_eq!(requests.len(), 1, "{flags:?} {vars:?}");
-    let query = if path == "/v1/messages" { "?beta=true" } else { "" };
-    assert_eq!(requests[0].request_line, format!("POST {path}{query} HTTP/1.1"));
-    if path == "/v1/messages" {
-        assert_eq!(requests[0].header("x-api-key"), Some("r130-apiverify-fixture-key"));
-        assert!(requests[0].header("anthropic-beta").unwrap_or("").split(',').any(|beta| beta == "effort-2025-11-24"));
+    let query = if path == "/v1/messages" {
+        "?beta=true"
     } else {
-        assert_eq!(requests[0].header("authorization"), Some("Bearer r130-apiverify-fixture-key"));
+        ""
+    };
+    assert_eq!(
+        requests[0].request_line,
+        format!("POST {path}{query} HTTP/1.1")
+    );
+    if path == "/v1/messages" {
+        assert_eq!(
+            requests[0].header("x-api-key"),
+            Some("r130-apiverify-fixture-key")
+        );
+        assert!(
+            requests[0]
+                .header("anthropic-beta")
+                .unwrap_or("")
+                .split(',')
+                .any(|beta| beta == "effort-2025-11-24")
+        );
+    } else {
+        assert_eq!(
+            requests[0].header("authorization"),
+            Some("Bearer r130-apiverify-fixture-key")
+        );
         assert!(requests[0].header("anthropic-beta").is_none());
     }
     requests.into_iter().next().unwrap().body
@@ -676,64 +726,218 @@ fn effort_body(protocol: Protocol, flags: &[&str], vars: &[(&str, &str)], path: 
 
 #[test]
 fn effort_wire_anthropic_off_beats_levels_but_preserves_the_task_budget() {
-    for (effort, mode, global_off) in [("none", "adaptive", "0"), ("high", "disabled", "0"), ("max", "enabled", "1")] {
-        let body = effort_body(Protocol::Anthropic,
-            &["--model", "claude-opus-4-6", "--effort", effort, "--thinking", mode, "--task-budget", "10000"],
-            &[("CLAUDE_CODE_DISABLE_THINKING", global_off)], "/v1/messages", ok_message("effort receipt"));
-        assert!(body.get("thinking").is_none(), "{effort}/{mode}: {}", body["thinking"]);
-        assert!(body.pointer("/output_config/effort").is_none(), "{effort}/{mode}: {}", body["output_config"]);
-        assert_eq!(body["output_config"]["task_budget"], json!({"type":"tokens","total":10000}));
+    for (effort, mode, global_off) in [
+        ("none", "adaptive", "0"),
+        ("high", "disabled", "0"),
+        ("max", "enabled", "1"),
+    ] {
+        let body = effort_body(
+            Protocol::Anthropic,
+            &[
+                "--model",
+                "claude-opus-4-6",
+                "--effort",
+                effort,
+                "--thinking",
+                mode,
+                "--task-budget",
+                "10000",
+            ],
+            &[("CLAUDE_CODE_DISABLE_THINKING", global_off)],
+            "/v1/messages",
+            ok_message("effort receipt"),
+        );
+        assert!(
+            body.get("thinking").is_none(),
+            "{effort}/{mode}: {}",
+            body["thinking"]
+        );
+        assert!(
+            body.pointer("/output_config/effort").is_none(),
+            "{effort}/{mode}: {}",
+            body["output_config"]
+        );
+        assert_eq!(
+            body["output_config"]["task_budget"],
+            json!({"type":"tokens","total":10000})
+        );
         assert_eq!(body["temperature"], 1);
     }
 }
 
 #[test]
 fn effort_wire_budget_uses_the_final_limit_and_env_precedes_the_cli() {
-    let vars = [("MAX_THINKING_TOKENS", "+3000tail"), ("CLAUDE_CODE_EFFORT_LEVEL", "medium"),
-        ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"), ("CLAUDE_CODE_EXTRA_BODY", r#"{"max_tokens":2049}"#)];
-    let flags = ["--model", "claude-sonnet-4-6", "--max-thinking-tokens", "4000", "--effort", "low"];
-    let body = effort_body(Protocol::Anthropic, &flags, &vars, "/v1/messages", ok_message("effort receipt"));
+    let vars = [
+        ("MAX_THINKING_TOKENS", "+3000tail"),
+        ("CLAUDE_CODE_EFFORT_LEVEL", "medium"),
+        ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"),
+        ("CLAUDE_CODE_EXTRA_BODY", r#"{"max_tokens":2049}"#),
+    ];
+    let flags = [
+        "--model",
+        "claude-sonnet-4-6",
+        "--max-thinking-tokens",
+        "4000",
+        "--effort",
+        "low",
+    ];
+    let body = effort_body(
+        Protocol::Anthropic,
+        &flags,
+        &vars,
+        "/v1/messages",
+        ok_message("effort receipt"),
+    );
     assert_eq!(body["max_tokens"], 2049);
-    assert_eq!(body["thinking"], json!({"type":"enabled","budget_tokens":2048}));
+    assert_eq!(
+        body["thinking"],
+        json!({"type":"enabled","budget_tokens":2048})
+    );
     assert_eq!(body["output_config"]["effort"], "medium");
-    let body = effort_body(Protocol::OpenAi, &flags, &vars, "/v1/chat/completions", ok_chat("effort receipt"));
+    let body = effort_body(
+        Protocol::OpenAi,
+        &flags,
+        &vars,
+        "/v1/chat/completions",
+        ok_chat("effort receipt"),
+    );
     assert_eq!(body["max_tokens"], 2049);
     assert_eq!(body["enable_thinking"], true);
     assert_eq!(body["thinking_budget"], 2048);
     assert_eq!(body["reasoning_effort"], "medium");
-    let body = effort_body(Protocol::OpenAi, &flags, &vars[..2], "/v1/chat/completions", ok_chat("effort receipt"));
-    assert_eq!(body["thinking_budget"], 3000, "environment decimal prefix takes precedence over CLI 4000");
+    let body = effort_body(
+        Protocol::OpenAi,
+        &flags,
+        &vars[..2],
+        "/v1/chat/completions",
+        ok_chat("effort receipt"),
+    );
+    assert_eq!(
+        body["thinking_budget"], 3000,
+        "environment decimal prefix takes precedence over CLI 4000"
+    );
     for raw in ["0", "-1", "not-a-number"] {
-        let body = effort_body(Protocol::OpenAi, &flags, &[("MAX_THINKING_TOKENS", raw)],
-            "/v1/chat/completions", ok_chat("effort receipt"));
+        let body = effort_body(
+            Protocol::OpenAi,
+            &flags,
+            &[("MAX_THINKING_TOKENS", raw)],
+            "/v1/chat/completions",
+            ok_chat("effort receipt"),
+        );
         assert_eq!(body["enable_thinking"], false, "env budget: {raw}");
         assert!(body.get("thinking_budget").is_none() && body.get("reasoning_effort").is_none());
     }
 
-    let body = effort_body(Protocol::Anthropic, &flags, &[("MAX_THINKING_TOKENS", "2048"), ("CLAUDE_CODE_EFFORT_LEVEL", "auto")],
-        "/v1/messages", ok_message("effort receipt"));
+    let body = effort_body(
+        Protocol::Anthropic,
+        &flags,
+        &[
+            ("MAX_THINKING_TOKENS", "2048"),
+            ("CLAUDE_CODE_EFFORT_LEVEL", "auto"),
+        ],
+        "/v1/messages",
+        ok_message("effort receipt"),
+    );
     assert_eq!(body["thinking"], json!({"type":"adaptive"}));
     assert!(body.pointer("/output_config/effort").is_none());
 }
 
 #[test]
 fn effort_wire_openai_standard_chat_and_responses_do_not_send_gateway_parameters() {
-    for (effort, expected) in [("low", Some("low")), ("auto", None), ("none", Some("none")), ("max", Some("high"))] {
+    for (effort, expected) in [
+        ("low", Some("low")),
+        ("auto", None),
+        ("none", Some("none")),
+        ("max", Some("max")),
+    ] {
         let flags = ["--effort", effort, "--max-thinking-tokens", "2048"];
-        let chat = effort_body(Protocol::OpenAi, &flags, &[("CLAUDEX_CHAT_EFFORT_MODE", "standard")],
-            "/v1/chat/completions", ok_chat("effort receipt"));
-        assert_eq!(chat.get("reasoning_effort").and_then(Value::as_str), expected);
+        let chat = effort_body(
+            Protocol::OpenAi,
+            &flags,
+            &[("CLAUDEX_CHAT_EFFORT_MODE", "standard")],
+            "/v1/chat/completions",
+            ok_chat("effort receipt"),
+        );
+        assert_eq!(
+            chat.get("reasoning_effort").and_then(Value::as_str),
+            expected
+        );
         assert_eq!(chat["max_completion_tokens"], 8192);
-        for key in ["max_tokens", "enable_thinking", "thinking_budget", "reasoning", "thinking"] {
-            assert!(chat.get(key).is_none(), "unexpected standard Chat field: {key}");
+        for key in [
+            "max_tokens",
+            "enable_thinking",
+            "thinking_budget",
+            "reasoning",
+            "thinking",
+        ] {
+            assert!(
+                chat.get(key).is_none(),
+                "unexpected standard Chat field: {key}"
+            );
         }
         let response = json!({"id":"resp-effort", "status":"completed", "output":[{"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":"effort receipt"}]}]});
-        let body = effort_body(Protocol::OpenAi, &["--api-format", "openai-responses", "--effort", effort, "--max-thinking-tokens", "2048"], &[],
-            "/v1/responses", response);
-        assert_eq!(body.pointer("/reasoning/effort").and_then(Value::as_str), expected);
+        let body = effort_body(
+            Protocol::OpenAi,
+            &[
+                "--api-format",
+                "openai-responses",
+                "--effort",
+                effort,
+                "--max-thinking-tokens",
+                "2048",
+            ],
+            &[],
+            "/v1/responses",
+            response,
+        );
+        assert_eq!(
+            body.pointer("/reasoning/effort").and_then(Value::as_str),
+            expected
+        );
         assert_eq!(body["max_output_tokens"], 8192);
-        assert!(body.get("reasoning_effort").is_none() && body.get("enable_thinking").is_none() && body.get("thinking_budget").is_none());
+        assert!(
+            body.get("reasoning_effort").is_none()
+                && body.get("enable_thinking").is_none()
+                && body.get("thinking_budget").is_none()
+        );
     }
+}
+
+#[test]
+fn effort_wire_thinking_enabled_without_effort_sends_high() {
+    // The deprecated `--thinking enabled` opt-in has always meant high effort
+    // in this port. It must resolve through the same request-effort entry point
+    // as `--effort` rather than being overwritten by the later registry refresh.
+    let body = effort_body(
+        Protocol::Anthropic,
+        &["--model", "claude-opus-4-6", "--thinking", "enabled"],
+        &[],
+        "/v1/messages",
+        ok_message("effort receipt"),
+    );
+    assert_eq!(
+        body.pointer("/output_config/effort")
+            .and_then(Value::as_str),
+        Some("high"),
+        "{}",
+        body
+    );
+    assert_eq!(body["thinking"], json!({"type":"adaptive"}));
+    assert!(
+        body.get("thinking")
+            .and_then(|v| v.get("budget_tokens"))
+            .is_none()
+    );
+
+    let body = effort_body(
+        Protocol::OpenAi,
+        &["--thinking", "enabled"],
+        &[("CLAUDEX_CHAT_EFFORT_MODE", "standard")],
+        "/v1/chat/completions",
+        ok_chat("effort receipt"),
+    );
+    assert_eq!(body["reasoning_effort"], "high");
+    assert!(body.get("thinking_budget").is_none());
 }
 
 #[test]
@@ -743,73 +947,173 @@ fn effort_wire_anthropic_agent_off_is_scoped_to_the_child_request() {
     agent["content"] = json!([{"type":"tool_use", "id":"effort-agent", "name":"Agent", "input":{
         "description":"Check child effort", "prompt":"Return child receipt", "subagent_type":"general-purpose", "effort":"none"
     }}]);
-    let (output, requests) = effort_exchange(Protocol::Anthropic,
-        &["--tools", "Agent", "--allowed-tools", "Agent", "--model", "claude-opus-4-6", "--effort", "high", "--max-thinking-tokens", "4096"],
+    let (output, requests) = effort_exchange(
+        Protocol::Anthropic,
+        &[
+            "--tools",
+            "Agent",
+            "--allowed-tools",
+            "Agent",
+            "--model",
+            "claude-opus-4-6",
+            "--effort",
+            "high",
+            "--max-thinking-tokens",
+            "4096",
+        ],
         &[("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1")],
-        vec![Reply::json(agent.to_string()), Reply::json(ok_message("CHILD-EFFORT-491").to_string()), Reply::json(ok_message("PARENT-EFFORT-491").to_string())]);
+        vec![
+            Reply::json(agent.to_string()),
+            Reply::json(ok_message("CHILD-EFFORT-491").to_string()),
+            Reply::json(ok_message("PARENT-EFFORT-491").to_string()),
+        ],
+    );
     assert!(output.status.success(), "{}", describe(&output));
     assert_eq!(result_text(&output), "PARENT-EFFORT-491");
     assert_eq!(requests.len(), 3);
     for i in [0, 2] {
         assert_eq!(requests[i].body["output_config"]["effort"], "high");
-        assert_eq!(requests[i].body["thinking"], json!({"type":"enabled", "budget_tokens":4096}));
+        assert_eq!(
+            requests[i].body["thinking"],
+            json!({"type":"enabled", "budget_tokens":4096})
+        );
     }
     let child = &requests[1].body;
-    assert!(child["messages"].to_string().contains("Return child receipt"));
+    assert!(
+        child["messages"]
+            .to_string()
+            .contains("Return child receipt")
+    );
     assert!(child.pointer("/output_config/effort").is_none() && child.get("thinking").is_none());
-    assert!(requests[2].body["messages"].as_array().unwrap().iter()
-        .flat_map(|m| m["content"].as_array().into_iter().flatten())
-        .any(|b| b["type"] == "tool_result" && b["tool_use_id"] == "effort-agent" && b["content"].to_string().contains("CHILD-EFFORT-491")));
+    assert!(
+        requests[2].body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["content"].as_array().into_iter().flatten())
+            .any(|b| b["type"] == "tool_result"
+                && b["tool_use_id"] == "effort-agent"
+                && b["content"].to_string().contains("CHILD-EFFORT-491"))
+    );
 }
 
 #[test]
-fn effort_wire_gateway_retries_only_the_level_and_never_relaxes_standard_off() {
-    let rejection = || Reply { status: 422, ..Reply::json(json!({"detail":[{
+fn effort_wire_gateway_retries_only_the_level_and_standard_retries_once() {
+    let rejection = || {
+        Reply { status: 422, ..Reply::json(json!({"detail":[{
         "type":"extra_forbidden", "loc":["body","reasoning_effort"], "msg":"Extra inputs are not permitted"
-    }]}).to_string()) };
-    let (output, requests) = effort_exchange(Protocol::OpenAi, &["--effort", "low", "--max-thinking-tokens", "10900"], &[],
-        vec![rejection(), Reply::json(ok_chat("gateway receipt").to_string())]);
+    }]}).to_string()) }
+    };
+    let (output, requests) = effort_exchange(
+        Protocol::OpenAi,
+        &["--effort", "low", "--max-thinking-tokens", "10900"],
+        &[],
+        vec![
+            rejection(),
+            Reply::json(ok_chat("gateway receipt").to_string()),
+        ],
+    );
     assert!(output.status.success(), "{}", describe(&output));
     assert_eq!(requests.len(), 2);
     let mut first = requests[0].body.clone();
     assert_eq!(first["enable_thinking"], true);
     assert_eq!(first["max_tokens"], 8192);
     assert_eq!(first["thinking_budget"], 8191);
-    assert_eq!(first.as_object_mut().unwrap().remove("reasoning_effort"), Some(json!("low")));
+    assert_eq!(
+        first.as_object_mut().unwrap().remove("reasoning_effort"),
+        Some(json!("low"))
+    );
     assert_eq!(requests[1].body, first);
-    let (output, requests) = effort_exchange(Protocol::OpenAi, &["--effort", "none"], &[("CLAUDEX_CHAT_EFFORT_MODE", "standard")], vec![rejection()]);
-    assert!(!output.status.success());
-    assert_eq!(requests.len(), 1);
+    // Standard Chat: the first request carries the level; an explicit
+    // rejection gets exactly one transient retry without it, and nothing is
+    // cached, so the next turn would try the level again.
+    let (output, requests) = effort_exchange(
+        Protocol::OpenAi,
+        &["--effort", "none"],
+        &[("CLAUDEX_CHAT_EFFORT_MODE", "standard")],
+        vec![
+            rejection(),
+            Reply::json(ok_chat("standard recovery").to_string()),
+        ],
+    );
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].body["reasoning_effort"], "none");
+    assert!(
+        requests[1].body.get("reasoning_effort").is_none(),
+        "only the effort field may be dropped on retry: {}",
+        requests[1].body
+    );
+    assert_eq!(requests[1].body["max_completion_tokens"], 8192);
 }
 
 #[test]
-fn effort_wire_rejects_an_impossible_cap_before_dispatch_and_respects_an_operator_budget() {
-    let (output, requests) = effort_exchange(Protocol::OpenAi, &["--max-thinking-tokens", "5000"],
-        &[("CLAUDE_CODE_EXTRA_BODY", r#"{"max_tokens":1}"#)], vec![Reply::json(ok_chat("unexpected").to_string())]);
-    assert!(!output.status.success());
-    assert!(requests.is_empty());
-    assert!(result_errors(&output).contains("less than max_tokens"), "{}", describe(&output));
-    let body = effort_body(Protocol::OpenAi, &["--effort", "high", "--max-thinking-tokens", "5000"],
-        &[("CLAUDEX_CHAT_EFFORT_MODE", "toggle-only"), ("CLAUDE_CODE_EXTRA_BODY", r#"{"max_tokens":128,"thinking_budget":12}"#)], "/v1/chat/completions", ok_chat("effort receipt"));
+fn effort_wire_degrades_an_impossible_cap_and_respects_an_operator_budget() {
+    // `max_tokens` cannot hold a budget at all: degrade to thinking-on with no
+    // budget instead of failing the round before dispatch.
+    let (output, requests) = effort_exchange(
+        Protocol::OpenAi,
+        &["--max-thinking-tokens", "5000"],
+        &[("CLAUDE_CODE_EXTRA_BODY", r#"{"max_tokens":1}"#)],
+        vec![Reply::json(ok_chat("degraded receipt").to_string())],
+    );
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["max_tokens"], 1);
+    assert_eq!(requests[0].body["enable_thinking"], true);
+    assert!(
+        requests[0].body.get("thinking_budget").is_none(),
+        "an impossible budget is dropped, not sent: {}",
+        requests[0].body
+    );
+    let body = effort_body(
+        Protocol::OpenAi,
+        &["--effort", "high", "--max-thinking-tokens", "5000"],
+        &[
+            ("CLAUDEX_CHAT_EFFORT_MODE", "toggle-only"),
+            (
+                "CLAUDE_CODE_EXTRA_BODY",
+                r#"{"max_tokens":128,"thinking_budget":12}"#,
+            ),
+        ],
+        "/v1/chat/completions",
+        ok_chat("effort receipt"),
+    );
     assert_eq!(body["thinking_budget"], 12);
     assert_eq!(body["max_tokens"], 128);
     assert!(body.get("reasoning_effort").is_none());
-    let body = effort_body(Protocol::OpenAi, &["--effort", "high", "--max-thinking-tokens", "1800"],
-        &[("CLAUDE_CODE_EXTRA_BODY", r#"{"enable_thinking":false}"#)], "/v1/chat/completions", ok_chat("effort receipt"));
+    let body = effort_body(
+        Protocol::OpenAi,
+        &["--effort", "high", "--max-thinking-tokens", "1800"],
+        &[("CLAUDE_CODE_EXTRA_BODY", r#"{"enable_thinking":false}"#)],
+        "/v1/chat/completions",
+        ok_chat("effort receipt"),
+    );
     assert_eq!(body["enable_thinking"], false);
     assert!(body.get("thinking_budget").is_none() && body.get("reasoning_effort").is_none());
-    let (output, requests) = effort_exchange(Protocol::OpenAi, &["--max-thinking-tokens", "0.25"], &[],
-        vec![Reply::json(ok_chat("unexpected").to_string())]);
+    let (output, requests) = effort_exchange(
+        Protocol::OpenAi,
+        &["--max-thinking-tokens", "0.25"],
+        &[],
+        vec![Reply::json(ok_chat("unexpected").to_string())],
+    );
     assert!(requests.is_empty() && !output.status.success());
     assert!(result_errors(&output).contains("whole token"));
 }
 
 #[test]
 fn effort_wire_overflow_retry_shrinks_the_budget_below_its_new_output_cap() {
-    let error = Reply::error(400, "invalid_request_error", "input length and `max_tokens` exceed context limit: 115000 + 8192 > 120000");
-    let (output, requests) = effort_exchange(Protocol::OpenAi, &["--max-thinking-tokens", "9000", "--effort", "low"],
-        &[("CLAUDEX_MAX_RETRIES", "1")], vec![error, Reply::json(ok_chat("shrunk receipt").to_string())]);
+    let error = Reply::error(
+        400,
+        "invalid_request_error",
+        "input length and `max_tokens` exceed context limit: 115000 + 8192 > 120000",
+    );
+    let (output, requests) = effort_exchange(
+        Protocol::OpenAi,
+        &["--max-thinking-tokens", "9000", "--effort", "low"],
+        &[("CLAUDEX_MAX_RETRIES", "1")],
+        vec![error, Reply::json(ok_chat("shrunk receipt").to_string())],
+    );
     assert!(output.status.success(), "{}", describe(&output));
     assert_eq!(requests.len(), 2);
     for (request, cap) in requests.iter().zip([8192, 4000]) {
@@ -1173,20 +1477,28 @@ fn print_formats_preserve_markdown_source_and_code_indentation() {
     for format in ["text", "json", "stream-json"] {
         let streaming = format == "stream-json";
         let reply = if streaming {
-            Reply::sse(anthropic_text_turn("msg_markdown", &[answer], "end_turn", 9))
+            Reply::sse(anthropic_text_turn(
+                "msg_markdown",
+                &[answer],
+                "end_turn",
+                9,
+            ))
         } else {
             Reply::json(ok_message(answer).to_string())
         };
         let (url, stop, requests, server) = mock(vec![reply]);
-        let output = cli_with_format(Run {
-            work: work.path(),
-            config: config.path(),
-            base_url: &url,
-            protocol: Protocol::Anthropic,
-            streaming,
-            env: vec![("FORCE_COLOR", "3")],
-            args: vec!["-p", "return the Markdown example"],
-        }, format);
+        let output = cli_with_format(
+            Run {
+                work: work.path(),
+                config: config.path(),
+                base_url: &url,
+                protocol: Protocol::Anthropic,
+                streaming,
+                env: vec![("FORCE_COLOR", "3")],
+                args: vec!["-p", "return the Markdown example"],
+            },
+            format,
+        );
         drop(stop);
         let requests = take(requests);
         server.join().unwrap();

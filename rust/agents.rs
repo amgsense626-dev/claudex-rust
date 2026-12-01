@@ -26,7 +26,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -303,13 +303,16 @@ pub struct AgentDefinition {
     pub skills: Vec<String>,
     /// MCP servers available to this agent for tool bridging.
     pub mcp_servers: Vec<AgentMcpServerSpec>,
-    /// Exact deployment ID on the current provider, or `inherit`. Mutually exclusive with `model_tier`.
+    /// A configured alias, an exact deployment ID on the current provider, or
+    /// `inherit`. Opaque to the parser: only user-configured aliases resolve it
+    /// at routing time. Mutually exclusive with `model_tier`.
     pub model: Option<String>,
     /// Optional configured model tier, not an ID to send to a provider.
     pub model_tier: Option<ModelTier>,
-    /// Optional reasoning effort (including a legacy numeric effort).
+    /// Optional reasoning effort: one of `none`, `low`, `medium`, `high`, or
+    /// `max`; validated when the definition is parsed.
     pub effort: Option<String>,
-    /// Permission mode override (e.g., "bypass", "strict").
+    /// Permission mode override, validated against the session permission modes.
     pub permission_mode: Option<String>,
     /// Maximum number of turns the agent can take before stopping.
     pub max_turns: Option<u32>,
@@ -1001,26 +1004,43 @@ fn split_frontmatter(text: &str) -> Option<(HashMap<String, String>, String)> {
 }
 
 fn parse_markdown_model_fields(text: &str) -> Result<(Option<String>, Option<ModelTier>)> {
-    let (frontmatter, _) = crate::markdown_config::split_frontmatter(text).context("missing agent frontmatter")?;
+    let (frontmatter, _) =
+        crate::markdown_config::split_frontmatter(text).context("missing agent frontmatter")?;
     let mut fields = serde_json::Map::new();
-    let indent = frontmatter.lines()
+    let indent = frontmatter
+        .lines()
         .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
-        .map(|line| line.len() - line.trim_start().len()).min().unwrap_or(0);
+        .map(|line| line.len() - line.trim_start().len())
+        .min()
+        .unwrap_or(0);
     for line in frontmatter.lines() {
-        let Some(line) = line.get(indent..) else { continue };
-        let Some((key, raw)) = line.split_once(':') else { continue };
+        let Some(line) = line.get(indent..) else {
+            continue;
+        };
+        let Some((key, raw)) = line.split_once(':') else {
+            continue;
+        };
         let key = key.trim_end();
-        if !matches!(key, "model" | "modelTier" | "model_tier") { continue; }
+        if !matches!(key, "model" | "modelTier" | "model_tier") {
+            continue;
+        }
         let raw = raw.trim();
-        let raw = raw.char_indices()
+        let raw = raw
+            .char_indices()
             .find(|(i, ch)| *ch == '#' && (*i == 0 || raw[..*i].ends_with(char::is_whitespace)))
             .map_or(raw, |(i, _)| raw[..i].trim_end());
         let value = if raw.starts_with('"') {
-            Value::String(serde_json::from_str::<String>(raw)
-                .with_context(|| format!("invalid quoted Agent {key}"))?)
+            Value::String(
+                serde_json::from_str::<String>(raw)
+                    .with_context(|| format!("invalid quoted Agent {key}"))?,
+            )
         } else if let Some(quoted) = raw.strip_prefix('\'') {
-            Value::String(quoted.strip_suffix('\'')
-                .with_context(|| format!("unterminated Agent {key} string"))?.replace("''", "'"))
+            Value::String(
+                quoted
+                    .strip_suffix('\'')
+                    .with_context(|| format!("unterminated Agent {key} string"))?
+                    .replace("''", "'"),
+            )
         } else if raw.is_empty() || raw.starts_with(['[', '{', '|', '>']) || raw == "~"
             || matches!(raw.to_ascii_lowercase().as_str(), "true" | "false" | "null")
             // Older versions of the agent writer emitted even numeric deployment IDs unquoted.
@@ -1034,7 +1054,11 @@ fn parse_markdown_model_fields(text: &str) -> Result<(Option<String>, Option<Mod
             bail!("duplicate Agent {key} field");
         }
     }
-    parse_model_fields(fields.get("model"), fields.get("modelTier"), fields.get("model_tier"))
+    parse_model_fields(
+        fields.get("model"),
+        fields.get("modelTier"),
+        fields.get("model_tier"),
+    )
 }
 
 fn parse_model_fields(
@@ -1044,15 +1068,28 @@ fn parse_model_fields(
 ) -> Result<(Option<String>, Option<ModelTier>)> {
     let model = model
         .map(|value| {
-            value.as_str()
-                .filter(|id| !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control()))
-                .map(|id| if id.eq_ignore_ascii_case("inherit") { "inherit" } else { id })
+            value
+                .as_str()
+                .filter(|id| {
+                    !id.is_empty() && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+                })
+                .map(|id| {
+                    if id.eq_ignore_ascii_case("inherit") {
+                        "inherit"
+                    } else {
+                        id
+                    }
+                })
                 .map(str::to_owned)
-                .context("Agent model must be a non-empty ID without whitespace or control characters")
+                .context(
+                    "Agent model must be a non-empty ID without whitespace or control characters",
+                )
         })
         .transpose()?;
     let parse_tier = |value: &Value| {
-        value.as_str().and_then(ModelTier::parse)
+        value
+            .as_str()
+            .and_then(ModelTier::parse)
             .context("Agent model tier must be fast, balance, or quality")
     };
     let tier = tier.map(parse_tier).transpose()?;
@@ -1060,6 +1097,9 @@ fn parse_model_fields(
     if tier.is_some() && alias.is_some() && tier != alias {
         bail!("Agent modelTier and model_tier must agree");
     }
+    // A model value is an opaque deployment reference. User-configured
+    // `modelAliases` are resolved later, where settings are available; the
+    // parser must not rewrite names based on a built-in family table.
     let tier = tier.or(alias);
     if model.is_some() && tier.is_some() {
         bail!("Agent model and model tier are mutually exclusive");
@@ -1081,20 +1121,254 @@ fn parse_mcp_servers(value: Option<&String>) -> Vec<AgentMcpServerSpec> {
     let Some(items) = parsed.as_array() else {
         return Vec::new();
     };
-    items
-        .iter()
-        .filter_map(|item| {
-            if let Some(name) = item.as_str() {
-                return Some(AgentMcpServerSpec::Reference(name.to_owned()));
-            }
-            let object = item.as_object()?;
-            let mut map = BTreeMap::new();
-            for (name, config) in object {
-                map.insert(name.clone(), config.clone());
-            }
-            Some(AgentMcpServerSpec::Inline(map))
-        })
-        .collect()
+    items.iter().filter_map(json_mcp_server_spec).collect()
+}
+
+/// One JSON `mcpServers` entry, in the same shape the markdown frontmatter uses:
+/// a configured server reference (`"github"`) or an inline `{name: config}` map.
+fn json_mcp_server_spec(item: &Value) -> Option<AgentMcpServerSpec> {
+    if let Some(name) = item.as_str() {
+        return Some(AgentMcpServerSpec::Reference(name.to_owned()));
+    }
+    let object = item.as_object()?;
+    let mut map = BTreeMap::new();
+    for (name, config) in object {
+        map.insert(name.clone(), config.clone());
+    }
+    Some(AgentMcpServerSpec::Inline(map))
+}
+
+/// JSON agents carry `mcpServers` as the same array markdown frontmatter does.
+/// A settings-style object map (`{"github": {...}}`) is accepted too, since that
+/// is the shape the rest of the configuration uses for the same key.
+fn parse_json_mcp_servers(value: Option<&Value>) -> Vec<AgentMcpServerSpec> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    match value {
+        Value::Array(items) => items.iter().filter_map(json_mcp_server_spec).collect(),
+        Value::Object(object) => object
+            .iter()
+            .filter_map(|(name, config)| match config {
+                Value::String(reference) => Some(AgentMcpServerSpec::Reference(reference.clone())),
+                Value::Object(_) => {
+                    let mut map = BTreeMap::new();
+                    map.insert(name.clone(), config.clone());
+                    Some(AgentMcpServerSpec::Inline(map))
+                }
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Accept both the list and scalar spellings the markdown frontmatter reader
+/// accepts, so the two formats land on the same `Vec<String>`.
+fn parse_json_required_mcp_servers(value: Option<&Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| item.as_str().map(str::to_owned))
+            .collect(),
+        Value::String(value) => {
+            crate::markdown_config::parse_tool_list_from_cli(std::slice::from_ref(value))
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn parse_effort_field(agent_name: &str, raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let lowered = trimmed.to_ascii_lowercase();
+    match crate::skills::EffortLevel::from_name(&lowered) {
+        Some(level) => Ok(Some(level.as_str().to_owned())),
+        None => bail!(
+            "agent '{agent_name}': effort must be none, low, medium, high, or max (got '{trimmed}')"
+        ),
+    }
+}
+
+fn parse_json_effort_field(agent_name: &str, value: &Value) -> Result<Option<String>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = value.as_str() else {
+        bail!("agent '{agent_name}': effort must be none, low, medium, high, or max");
+    };
+    parse_effort_field(agent_name, raw)
+}
+
+fn parse_permission_mode_field(agent_name: &str, raw: &str) -> Result<Option<String>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match crate::permissions::PermissionMode::parse(trimmed) {
+        Some(mode) => Ok(Some(mode.as_str().to_owned())),
+        None => bail!(
+            "agent '{agent_name}': permissionMode must be default, acceptEdits, plan, bypassPermissions, dontAsk, or auto (got '{trimmed}')"
+        ),
+    }
+}
+
+fn parse_json_permission_mode_field(agent_name: &str, value: &Value) -> Result<Option<String>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let Some(raw) = value.as_str() else {
+        bail!(
+            "agent '{agent_name}': permissionMode must be default, acceptEdits, plan, bypassPermissions, dontAsk, or auto"
+        );
+    };
+    parse_permission_mode_field(agent_name, raw)
+}
+
+fn parse_max_turns_field(agent_name: &str, raw: &str) -> Result<Option<u32>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let turns: i64 = trimmed.parse().with_context(|| {
+        format!("agent '{agent_name}': maxTurns must be a positive integer (got '{trimmed}')")
+    })?;
+    if turns <= 0 {
+        bail!("agent '{agent_name}': maxTurns must be greater than zero (got {turns})");
+    }
+    let turns = u32::try_from(turns)
+        .with_context(|| format!("agent '{agent_name}': maxTurns is too large"))?;
+    Ok(Some(turns))
+}
+
+fn parse_json_max_turns_field(agent_name: &str, value: &Value) -> Result<Option<u32>> {
+    if value.is_null() || value.as_str().is_some_and(|raw| raw.trim().is_empty()) {
+        return Ok(None);
+    }
+    let Some(turns) = value.as_u64() else {
+        bail!("agent '{agent_name}': maxTurns must be an integer greater than zero");
+    };
+    if turns == 0 {
+        bail!("agent '{agent_name}': maxTurns must be greater than zero");
+    }
+    let turns = u32::try_from(turns)
+        .with_context(|| format!("agent '{agent_name}': maxTurns is too large"))?;
+    Ok(Some(turns))
+}
+
+/// `isolation` has the same accepted values in both parsers. Anything else is
+/// treated as absent (matching the markdown parser's historical behaviour);
+/// `remote` is only meaningful where the deployment enables it.
+fn parse_isolation_field(raw: &str) -> Option<IsolationMode> {
+    match raw.trim() {
+        "worktree" => Some(IsolationMode::Worktree),
+        "remote" if crate::skills::is_ant_user() => Some(IsolationMode::Remote),
+        _ => None,
+    }
+}
+
+/// Fields both parsers understand. Anything else is reported through the
+/// diagnostic logger by [`warn_agent_field`] rather than dropped silently.
+const MARKDOWN_AGENT_FIELDS: &[&str] = &[
+    "name",
+    "description",
+    "tools",
+    "disallowedTools",
+    "skills",
+    "mcpServers",
+    "model",
+    "modelTier",
+    "model_tier",
+    "effort",
+    "permissionMode",
+    "maxTurns",
+    "background",
+    "memory",
+    "isolation",
+    "initialPrompt",
+    "color",
+    "requiredMcpServers",
+    "hooks",
+    "criticalSystemReminder_EXPERIMENTAL",
+];
+
+const JSON_AGENT_FIELDS: &[&str] = &[
+    "description",
+    "prompt",
+    "tools",
+    "disallowedTools",
+    "skills",
+    "mcpServers",
+    "model",
+    "modelTier",
+    "model_tier",
+    "effort",
+    "permissionMode",
+    "maxTurns",
+    "background",
+    "memory",
+    "isolation",
+    "initialPrompt",
+    "color",
+    "requiredMcpServers",
+    "hooks",
+    "criticalSystemReminder_EXPERIMENTAL",
+];
+
+/// Emit one process-wide warning per distinct message: roster reloads reparse
+/// the same files, and repeating an immutable configuration warning on every
+/// reload is noise rather than a diagnostic.
+fn warn_once(message: String) {
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut warned) = warned.lock()
+        && warned.insert(message.clone())
+    {
+        crate::logging::global_logger().warn(message);
+    }
+}
+
+fn warn_agent_field(agent_name: &str, location: Option<&Path>, unknown: &[String]) {
+    if unknown.is_empty() {
+        return;
+    }
+    let fields = unknown.join(", ");
+    let message = match location {
+        Some(path) => format!(
+            "agent '{agent_name}' has unknown field(s) {fields} in {}",
+            path.display()
+        ),
+        None => format!("agent '{agent_name}' has unknown field(s) {fields}"),
+    };
+    warn_once(message);
+}
+
+/// Top-level frontmatter keys only: indented lines belong to nested documents
+/// (`hooks:`) and block lists, not to the agent definition.
+fn markdown_agent_field_names(text: &str) -> Vec<String> {
+    let Some((frontmatter, _)) = crate::markdown_config::split_frontmatter(text) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for line in frontmatter.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() || line.trim_start() != line || line.trim_start().starts_with('#') {
+            continue;
+        }
+        let Some((key, _)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if !key.is_empty() && !names.iter().any(|existing| existing == key) {
+            names.push(key.to_owned());
+        }
+    }
+    names
 }
 
 /// Parse an agent definition from a SKILL.md-style markdown file.
@@ -1102,6 +1376,9 @@ fn parse_mcp_servers(value: Option<&String>) -> Vec<AgentMcpServerSpec> {
 /// Reads frontmatter metadata and body content from a markdown file and constructs
 /// an AgentDefinition. File size is limited to 64 KiB. The optional `modelTier`
 /// (`model_tier` is equivalent) selects a configured tier instead of `model`.
+/// `model` is an opaque deployment reference: legacy vendor family names are
+/// kept literally and resolved only through user-configured aliases at routing
+/// time.
 ///
 /// # Arguments
 ///
@@ -1204,30 +1481,21 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
         // agent markdown is the same `SKILL.md` frontmatter shape.
         agent.hooks = crate::skills::frontmatter_hooks_value(&text);
     }
+    agent.required_mcp_servers = crate::markdown_config::parse_slash_command_tools_from_frontmatter(
+        crate::markdown_config::frontmatter_field(&text, "requiredMcpServers").as_ref(),
+    );
 
     (agent.model, agent.model_tier) = parse_markdown_model_fields(&text)?;
-    if let Some(effort) = fields.get("effort").map(|effort| effort.trim()) {
-        if !effort.is_empty() {
-            agent.effort = Some(effort.to_owned());
-        }
+    if let Some(effort) = fields.get("effort") {
+        agent.effort = parse_effort_field(&agent_type, effort)?;
     }
     if honours_privileged_frontmatter {
-        if let Some(mode) = fields.get("permissionMode").map(|mode| mode.trim()) {
-            if matches!(
-                mode,
-                "default" | "acceptEdits" | "bypassPermissions" | "plan" | "dontAsk" | "auto"
-            ) {
-                agent.permission_mode = Some(mode.to_owned());
-            }
+        if let Some(mode) = fields.get("permissionMode") {
+            agent.permission_mode = parse_permission_mode_field(&agent_type, mode)?;
         }
     }
-    if let Some(turns) = fields
-        .get("maxTurns")
-        .and_then(|turns| turns.trim().parse().ok())
-    {
-        if turns > 0 {
-            agent.max_turns = Some(turns);
-        }
+    if let Some(turns) = fields.get("maxTurns") {
+        agent.max_turns = parse_max_turns_field(&agent_type, turns)?;
     }
     agent.background = fields
         .get("background")
@@ -1252,11 +1520,7 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
     }
     if let Some(isolation) = fields
         .get("isolation")
-        .and_then(|value| match value.as_str() {
-            "worktree" => Some(IsolationMode::Worktree),
-            "remote" if crate::skills::is_ant_user() => Some(IsolationMode::Remote),
-            _ => None,
-        })
+        .and_then(|value| parse_isolation_field(value))
     {
         agent.isolation = Some(isolation);
     }
@@ -1272,14 +1536,22 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
             agent.color = Some(color.to_owned());
         }
     }
+    warn_agent_field(
+        &agent_type,
+        Some(path),
+        &markdown_agent_field_names(&text)
+            .into_iter()
+            .filter(|field| !MARKDOWN_AGENT_FIELDS.contains(&field.as_str()))
+            .collect::<Vec<_>>(),
+    );
     Ok(agent)
 }
 
 /// Parse an agent definition from JSON format.
 ///
 /// Extracts agent configuration from a JSON object with `description`, `prompt`,
-/// and optional fields such as `tools` and `effort`. `model` accepts an exact ID,
-/// a legacy alias, or `inherit`; `modelTier` (`model_tier`) selects a capability.
+/// and optional fields such as `tools` and `effort`. `model` is an opaque
+/// deployment ID or `inherit`; `modelTier` (`model_tier`) selects a capability.
 ///
 /// # Arguments
 ///
@@ -1329,8 +1601,12 @@ fn definition_model_fields(
     name: &str,
     object: &serde_json::Map<String, Value>,
 ) -> Result<(Option<String>, Option<ModelTier>)> {
-    parse_model_fields(object.get("model"), object.get("modelTier"), object.get("model_tier"))
-        .map_err(|err| anyhow::anyhow!("agent '{name}': {err}"))
+    parse_model_fields(
+        object.get("model"),
+        object.get("modelTier"),
+        object.get("model_tier"),
+    )
+    .map_err(|err| anyhow::anyhow!("agent '{name}': {err}"))
 }
 
 fn parse_agent_object(
@@ -1370,19 +1646,20 @@ fn parse_agent_object(
                 .collect()
         });
     (agent.model, agent.model_tier) = selection;
+    agent.mcp_servers = parse_json_mcp_servers(object.get("mcpServers"));
+    agent.required_mcp_servers = parse_json_required_mcp_servers(object.get("requiredMcpServers"));
     agent.effort = match object.get("effort") {
-        Some(Value::String(value)) => Some(value.clone()),
-        Some(Value::Number(value)) => Some(value.to_string()),
-        _ => None,
+        Some(value) => parse_json_effort_field(name, value)?,
+        None => None,
     };
-    agent.permission_mode = object
-        .get("permissionMode")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    agent.max_turns = object
-        .get("maxTurns")
-        .and_then(Value::as_u64)
-        .and_then(|turns| u32::try_from(turns).ok());
+    agent.permission_mode = match object.get("permissionMode") {
+        Some(value) => parse_json_permission_mode_field(name, value)?,
+        None => None,
+    };
+    agent.max_turns = match object.get("maxTurns") {
+        Some(value) => parse_json_max_turns_field(name, value)?,
+        None => None,
+    };
     agent.memory = object
         .get("memory")
         .and_then(Value::as_str)
@@ -1405,6 +1682,16 @@ fn parse_agent_object(
         .get("initialPrompt")
         .and_then(Value::as_str)
         .map(str::to_owned);
+    agent.isolation = object
+        .get("isolation")
+        .and_then(Value::as_str)
+        .and_then(parse_isolation_field);
+    agent.color = object
+        .get("color")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|color| !color.is_empty())
+        .map(str::to_owned);
     // JSON frontmatter parity (`coreSchemas.ts:1134-1137`, `AgentJsonSchema` in
     // `loadAgentsDir.ts`): the field is schema-valid on JSON agents only; the
     // markdown-frontmatter branch never reads it (verified in the legacy
@@ -1423,6 +1710,15 @@ fn parse_agent_object(
             .filter(|hooks| !hooks.is_null())
             .cloned();
     }
+    warn_agent_field(
+        name,
+        None,
+        &object
+            .keys()
+            .filter(|field| !JSON_AGENT_FIELDS.contains(&field.as_str()))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
     Ok(agent)
 }
 
@@ -1445,12 +1741,14 @@ fn parse_agent_object(
 ///
 /// # Returns
 ///
-/// Entries with missing prompts or descriptions are skipped. Invalid model
-/// selectors are errors, so a mistyped tier cannot fall back to another agent.
+/// Entries with missing prompts or descriptions are skipped. Invalid field
+/// values — a model selector, effort, permission mode, or maxTurns — are
+/// errors, so one mistyped agent cannot silently disappear.
 ///
 /// # Errors
 ///
-/// Returns an error for a missing `agents` object or an invalid model selector.
+/// Returns an error for a missing `agents` object or an invalid field value in
+/// a usable entry.
 pub fn parse_agents_json(value: &Value, source: AgentSource) -> Result<Vec<AgentDefinition>> {
     let agents = value
         .get("agents")
@@ -1458,11 +1756,26 @@ pub fn parse_agents_json(value: &Value, source: AgentSource) -> Result<Vec<Agent
         .context("agents document requires an 'agents' object")?;
     let mut parsed = Vec::new();
     for (name, definition) in agents {
-        let Some(object) = definition.as_object() else { continue };
+        let Some(object) = definition.as_object() else {
+            continue;
+        };
         let selection = definition_model_fields(name, object)?;
-        if let Ok(agent) = parse_agent_object(name, object, source, selection) {
-            parsed.push(agent);
+        // Preserve the batch parser's skip rule for unusable entries, but let
+        // value errors (effort/permissionMode/maxTurns) surface rather than
+        // dropping the agent silently.
+        let usable = valid_name(name)
+            && object
+                .get("description")
+                .and_then(Value::as_str)
+                .is_some_and(|description| !description.is_empty())
+            && object
+                .get("prompt")
+                .and_then(Value::as_str)
+                .is_some_and(|prompt| !prompt.is_empty());
+        if !usable {
+            continue;
         }
+        parsed.push(parse_agent_object(name, object, source, selection)?);
     }
     Ok(parsed)
 }
@@ -1692,6 +2005,48 @@ pub fn active_agents(all: &[AgentDefinition]) -> Vec<AgentDefinition> {
     let mut active: Vec<AgentDefinition> = map.into_values().cloned().collect();
     active.sort_by(|left, right| left.agent_type.cmp(&right.agent_type));
     active
+}
+
+/// Warn once per agent type when definitions collide across roots. The winner
+/// is left exactly as [`active_agents`] chooses it; this is diagnostic only.
+/// Built-in definitions are excluded because overriding one is the normal
+/// customisation path, not an accidental duplicate file.
+fn warn_duplicate_agent_definitions(definitions: &[AgentDefinition]) {
+    let mut by_name: BTreeMap<&str, Vec<&AgentDefinition>> = BTreeMap::new();
+    for agent in definitions
+        .iter()
+        .filter(|agent| agent.source != AgentSource::BuiltIn)
+    {
+        by_name
+            .entry(agent.agent_type.as_str())
+            .or_default()
+            .push(agent);
+    }
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let Ok(mut warned) = warned.lock() else {
+        return;
+    };
+    for (agent_type, group) in by_name {
+        if group.len() < 2 {
+            continue;
+        }
+        let locations: Vec<String> = group
+            .iter()
+            .map(|agent| {
+                let base = agent.base_dir.as_deref().unwrap_or("<unknown>");
+                format!("{} ({base})", agent.source.label())
+            })
+            .collect();
+        let message = format!(
+            "agent '{agent_type}' is defined {} times ({}); source precedence keeps one definition",
+            group.len(),
+            locations.join(", ")
+        );
+        if warned.insert(agent_type.to_owned()) {
+            crate::logging::global_logger().warn(message);
+        }
+    }
 }
 
 /// The agent roots one plugin contributes.
@@ -1944,6 +2299,7 @@ pub fn load_agents_from_roots_for(
         result.failed.extend(failures);
     }
     result.active = active_agents(&result.all);
+    warn_duplicate_agent_definitions(&result.all);
     result
 }
 
@@ -2215,6 +2571,7 @@ pub fn append_plugin_agents(result: &mut AgentLoadResult, plugin_agents: &[Agent
         .all
         .splice(index..index, plugin_agents.iter().cloned());
     result.active = active_agents(&result.all);
+    warn_duplicate_agent_definitions(&result.all);
 }
 
 /// Check whether an agent's required MCP servers are available.
@@ -2433,7 +2790,8 @@ pub fn parse_agent_tool_input(value: &Value) -> Result<AgentToolInput> {
     if object.contains_key("modelTier") {
         bail!("Agent tool calls use model_tier, not modelTier");
     }
-    let (model, model_tier) = parse_model_fields(object.get("model"), object.get("model_tier"), None)?;
+    let (model, model_tier) =
+        parse_model_fields(object.get("model"), object.get("model_tier"), None)?;
     let effort = object
         .get("effort")
         .map(|value| {
@@ -2500,6 +2858,29 @@ impl SubagentUsage {
             + self.output_tokens
             + self.cache_creation_input_tokens.unwrap_or(0)
             + self.cache_read_input_tokens.unwrap_or(0)
+    }
+
+    pub fn add_assign(&mut self, usage: &Self) {
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+        self.cache_creation_input_tokens = match (
+            self.cache_creation_input_tokens,
+            usage.cache_creation_input_tokens,
+        ) {
+            (None, None) => None,
+            (left, right) => Some(left.unwrap_or(0).saturating_add(right.unwrap_or(0))),
+        };
+        self.cache_read_input_tokens =
+            match (self.cache_read_input_tokens, usage.cache_read_input_tokens) {
+                (None, None) => None,
+                (left, right) => Some(left.unwrap_or(0).saturating_add(right.unwrap_or(0))),
+            };
+        self.web_search_requests = self
+            .web_search_requests
+            .saturating_add(usage.web_search_requests);
+        self.web_fetch_requests = self
+            .web_fetch_requests
+            .saturating_add(usage.web_fetch_requests);
     }
 }
 
@@ -2660,6 +3041,10 @@ pub fn next_agent_id() -> String {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubagentRequest {
     pub agent_id: String,
+    /// Parent session that owns this child run. Carried explicitly because the
+    /// detached runner otherwise has no stable session key for lifecycle and
+    /// diagnostics after the parent tool call returns.
+    pub session_id: String,
     /// Parent Agent tool call id; the transcript row `record_transcript`
     /// registers, used by the TUI per-agent progress registry.
     pub parent_tool_use_id: Option<String>,
@@ -2834,12 +3219,18 @@ pub fn build_subagent_request(
     } else if definition.model.is_some() || definition.model_tier.is_some() {
         (definition.model.clone(), definition.model_tier)
     } else {
-        (env::var("CLAUDE_CODE_SUBAGENT_MODEL").ok().filter(|id| !id.trim().is_empty()), None)
+        (
+            env::var("CLAUDE_CODE_SUBAGENT_MODEL")
+                .ok()
+                .filter(|id| !id.trim().is_empty()),
+            None,
+        )
     };
     let model = model.filter(|id| !id.eq_ignore_ascii_case("inherit"));
     let cwd = input.cwd.clone().unwrap_or_else(|| options.cwd.clone());
     SubagentRequest {
         agent_id: agent_id.to_owned(),
+        session_id: options.parent_session_id.clone(),
         parent_tool_use_id: options.parent_tool_use_id.clone(),
         agent_type: definition.agent_type.clone(),
         system_prompt: definition.effective_system_prompt(),
@@ -3196,13 +3587,73 @@ pub fn remove_agent_worktree(worktree: &AgentWorktree) -> bool {
 pub fn keep_or_remove_agent_worktree(
     worktree: &AgentWorktree,
 ) -> Option<(PathBuf, Option<String>)> {
+    match cleanup_agent_worktree(worktree) {
+        AgentWorktreeCleanup::Removed => None,
+        AgentWorktreeCleanup::Kept { path, branch }
+        | AgentWorktreeCleanup::RemovalFailed { path, branch, .. } => Some((path, branch)),
+    }
+}
+
+/// Detailed result of applying the agent worktree cleanup rule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentWorktreeCleanup {
+    Removed,
+    Kept {
+        path: PathBuf,
+        branch: Option<String>,
+    },
+    RemovalFailed {
+        path: PathBuf,
+        branch: Option<String>,
+        message: String,
+    },
+}
+
+/// Apply the cleanup rule without hiding a failed removal behind the same
+/// "kept" representation used for intentionally dirty worktrees.
+pub fn cleanup_agent_worktree(worktree: &AgentWorktree) -> AgentWorktreeCleanup {
     if let Some(head) = &worktree.head_commit
         && !agent_worktree_has_changes(&worktree.path, head)
     {
-        remove_agent_worktree(worktree);
-        return None;
+        if remove_agent_worktree(worktree) {
+            return AgentWorktreeCleanup::Removed;
+        }
+        return AgentWorktreeCleanup::RemovalFailed {
+            path: worktree.path.clone(),
+            branch: worktree.branch.clone(),
+            message: format!(
+                "could not remove clean agent worktree {}",
+                worktree.path.display()
+            ),
+        };
     }
-    Some((worktree.path.clone(), worktree.branch.clone()))
+    AgentWorktreeCleanup::Kept {
+        path: worktree.path.clone(),
+        branch: worktree.branch.clone(),
+    }
+}
+
+fn cleanup_worktree_result(
+    worktree: Option<&AgentWorktree>,
+) -> Result<Option<(PathBuf, Option<String>)>> {
+    let Some(worktree) = worktree else {
+        return Ok(None);
+    };
+    match cleanup_agent_worktree(worktree) {
+        AgentWorktreeCleanup::Removed => Ok(None),
+        AgentWorktreeCleanup::Kept { path, branch } => Ok(Some((path, branch))),
+        AgentWorktreeCleanup::RemovalFailed { message, .. } => {
+            bail!("{message}")
+        }
+    }
+}
+
+fn log_failed_worktree_cleanup(worktree: Option<&AgentWorktree>) {
+    if let Err(error) = cleanup_worktree_result(worktree) {
+        crate::error_log::log_error(&format!(
+            "Could not clean agent worktree after run failure: {error:#}"
+        ));
+    }
 }
 
 /// Allocate the child id, build its request, and fire `SubagentStart`.
@@ -3459,18 +3910,19 @@ pub fn run_subagent_with_cancel(
         // with `isolation`.
         input.cwd = Some(worktree.path.clone());
     }
-    let (agent_id, request) = match start_subagent(definition, &input, options, hooks, agent_id, cancel) {
-        Ok(pair) => pair,
-        Err(error) => {
-            // `runAgent`'s failure path is inside the try whose finally calls
-            // `cleanupWorktreeIfNeeded` (`AgentTool.tsx:1198-1201`), so a
-            // `SubagentStart` hook error must not leave the tree behind.
-            if let Some(worktree) = worktree.as_ref() {
-                let _ = keep_or_remove_agent_worktree(worktree);
+    let (agent_id, request) =
+        match start_subagent(definition, &input, options, hooks, agent_id, cancel) {
+            Ok(pair) => pair,
+            Err(error) => {
+                // `runAgent`'s failure path is inside the try whose finally calls
+                // `cleanupWorktreeIfNeeded` (`AgentTool.tsx:1198-1201`), so a
+                // `SubagentStart` hook error must not leave the tree behind.
+                if let Some(worktree) = worktree.as_ref() {
+                    log_failed_worktree_cleanup(Some(worktree));
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
     // `runAgent.ts:557-575`: the agent's own frontmatter hooks become session
     // hooks under THIS run's agent id, right after the id exists and
     // `SubagentStart` has run. The document is the definition's own
@@ -3493,7 +3945,7 @@ pub fn run_subagent_with_cancel(
             && let Err(error) = cancel.check()
         {
             if let Some(worktree) = worktree.as_ref() {
-                let _ = keep_or_remove_agent_worktree(worktree);
+                log_failed_worktree_cleanup(Some(worktree));
             }
             return Err(error);
         }
@@ -3531,12 +3983,16 @@ pub fn run_subagent_with_cancel(
             // `cleanupWorktreeIfNeeded` runs on the error/abort path too
             // (`AgentTool.tsx:1198-1201`).
             if let Some(worktree) = worktree.as_ref() {
-                let _ = keep_or_remove_agent_worktree(worktree);
+                log_failed_worktree_cleanup(Some(worktree));
             }
             return Err(error);
         }
     };
     let duration_ms = started.elapsed().as_millis() as u64;
+    // A post-run hook or worktree-cleanup failure must not throw away a report
+    // the child already produced. Keep the outcome and append the problem as a
+    // warning, matching the background path.
+    let mut warnings: Vec<String> = Vec::new();
     let additional = match stop_subagent(
         definition,
         &agent_id,
@@ -3548,20 +4004,32 @@ pub fn run_subagent_with_cancel(
         Ok(additional) => additional,
         Err(error) => {
             if let Some(worktree) = worktree.as_ref() {
-                let _ = keep_or_remove_agent_worktree(worktree);
+                log_failed_worktree_cleanup(Some(worktree));
             }
-            return Err(error);
+            warnings.push(format!("subagent stop hook failed: {error:#}"));
+            Vec::new()
         }
     };
     // `clearSessionHooks(rootSetAppState, agentId)` (`runAgent.ts:816-822`): the
     // run's session hooks end with the run. The early returns above take the
     // same path by dropping the container.
     session_hooks.clear_session_hooks(&agent_id);
-    let kept = worktree.as_ref().and_then(keep_or_remove_agent_worktree);
+    let kept = match cleanup_worktree_result(worktree.as_ref()) {
+        Ok(kept) => kept,
+        Err(error) => {
+            warnings.push(format!("worktree cleanup failed: {error:#}"));
+            None
+        }
+    };
 
     let mut content = outcome.content;
     for context in additional {
         content.push(SubagentTextBlock { text: context });
+    }
+    for warning in warnings {
+        content.push(SubagentTextBlock {
+            text: format!("Warning: {warning}"),
+        });
     }
     let result = AgentToolResult {
         agent_id,
@@ -4594,7 +5062,9 @@ fn parse_agent_tools(value: &str) -> Option<Vec<String>> {
 
 fn take_model_tier(args: &[String], index: &mut usize) -> Result<ModelTier> {
     let value = take_value(args, index, "--model-tier")?;
-    ModelTier::parse(&value).with_context(|| format!("unknown Agent model tier '{value}'; use fast, balance, or quality"))
+    ModelTier::parse(&value).with_context(|| {
+        format!("unknown Agent model tier '{value}'; use fast, balance, or quality")
+    })
 }
 
 fn create_agent_command(args: &[String]) -> Result<()> {
@@ -6660,13 +7130,28 @@ mod tests {
         use crate::api::ProviderKind;
         let parent = bedrock_region_prefix("eu.anthropic.parent-deployment");
         for (spec, expected) in [
-            ("anthropic.child-deployment", "eu.anthropic.child-deployment"),
-            ("us.anthropic.child-deployment", "us.anthropic.child-deployment"),
+            (
+                "anthropic.child-deployment",
+                "eu.anthropic.child-deployment",
+            ),
+            (
+                "us.anthropic.child-deployment",
+                "us.anthropic.child-deployment",
+            ),
             ("Org/Exact:2", "Org/Exact:2"),
         ] {
-            assert_eq!(bedrock_inherit_parent_region_prefix(spec, spec, parent, ProviderKind::Bedrock), expected);
-            assert_eq!(bedrock_inherit_parent_region_prefix(spec, spec, None, ProviderKind::Bedrock), spec);
-            assert_eq!(bedrock_inherit_parent_region_prefix(spec, spec, parent, ProviderKind::Vertex), spec);
+            assert_eq!(
+                bedrock_inherit_parent_region_prefix(spec, spec, parent, ProviderKind::Bedrock),
+                expected
+            );
+            assert_eq!(
+                bedrock_inherit_parent_region_prefix(spec, spec, None, ProviderKind::Bedrock),
+                spec
+            );
+            assert_eq!(
+                bedrock_inherit_parent_region_prefix(spec, spec, parent, ProviderKind::Vertex),
+                spec
+            );
         }
     }
 
@@ -6720,9 +7205,11 @@ mod tests {
         };
         let request = build_subagent_request(&general, &input, &options, "agent-region");
         assert_eq!(request.model.as_deref(), Some("haiku"));
+        assert_eq!(request.model_tier, None);
         let options = SubagentRunOptions::default();
         let request = build_subagent_request(&general, &input, &options, "agent-region-default");
         assert_eq!(request.model.as_deref(), Some("haiku"));
+        assert_eq!(request.model_tier, None);
     }
 
     struct EchoRunner;
@@ -6952,6 +7439,7 @@ mod tests {
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].agent_type, "review");
         assert_eq!(agents[0].model.as_deref(), Some("sonnet"));
+        assert_eq!(agents[0].model_tier, None);
         assert_eq!(agents[0].memory, Some(AgentMemoryScope::Project));
     }
 
@@ -7037,7 +7525,11 @@ mod tests {
         assert_eq!(general.tools.as_deref(), Some(&["*".to_owned()][..]));
         assert!(general.system_prompt.contains("concise report"));
         let statusline = &agents[1];
-        assert!(agents.iter().all(|agent| agent.model.is_none()));
+        assert!(
+            agents
+                .iter()
+                .all(|agent| agent.model.is_none() && agent.model_tier.is_none())
+        );
         assert_eq!(statusline.color.as_deref(), Some("orange"));
         assert_eq!(
             statusline.tools.as_deref(),
@@ -7098,7 +7590,8 @@ mod tests {
              disallowedTools: Bash\nskills: review, simplify\neffort: high\n\
              permissionMode: plan\nmaxTurns: 7\nbackground: true\n\
              isolation: worktree\ninitialPrompt: /init\ncolor: blue\n\
-             mcpServers: [\"github\", {\"local\":{\"command\":\"x\"}}]\n---\nBody",
+             mcpServers: [\"github\", {\"local\":{\"command\":\"x\"}}]\n\
+             requiredMcpServers: [\"github\", \"slack\"]\n---\nBody",
         )
         .unwrap();
         let agent = parse_agent_markdown(&path, AgentSource::User).unwrap();
@@ -7123,20 +7616,53 @@ mod tests {
             agent.mcp_servers[0],
             AgentMcpServerSpec::Reference("github".into())
         );
+        assert_eq!(
+            agent.required_mcp_servers,
+            vec!["github".to_owned(), "slack".to_owned()]
+        );
         assert_eq!(agent.filename.as_deref(), Some("worker"));
         assert_eq!(agent.source, AgentSource::User);
         assert_eq!(agent.system_prompt, "Body");
-        // Invalid enum values are ignored rather than fatal.
-        let bad = root.path().join("bad.md");
+        // Invalid `memory` values degrade to absent.
+        let bad_memory = root.path().join("bad-memory.md");
         fs::write(
-            &bad,
-            "---\nname: bad\ndescription: d\nmemory: nowhere\npermissionMode: nonsense\nmaxTurns: -3\n---\nB",
+            &bad_memory,
+            "---\nname: bad-memory\ndescription: d\nmemory: nowhere\n---\nB",
         )
         .unwrap();
-        let agent = parse_agent_markdown(&bad, AgentSource::User).unwrap();
+        let agent = parse_agent_markdown(&bad_memory, AgentSource::User).unwrap();
         assert_eq!(agent.memory, None);
-        assert_eq!(agent.permission_mode, None);
-        assert_eq!(agent.max_turns, None);
+
+        // Values that would otherwise be forwarded are rejected at parse time,
+        // and the error names the agent.
+        for (file, fields, marker) in [
+            (
+                "bad-permission.md",
+                "permissionMode: nonsense",
+                "permissionMode",
+            ),
+            ("bad-turns.md", "maxTurns: -3", "maxTurns"),
+            ("zero-turns.md", "maxTurns: 0", "greater than zero"),
+            ("bad-effort.md", "effort: turbo", "effort must be"),
+        ] {
+            let path = root.path().join(file);
+            fs::write(
+                &path,
+                format!(
+                    "---\nname: {}\ndescription: d\n{fields}\n---\nB",
+                    file.trim_end_matches(".md")
+                ),
+            )
+            .unwrap();
+            let error = parse_agent_markdown(&path, AgentSource::User)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("agent '{}'", file.trim_end_matches(".md"))),
+                "{file}: {error}"
+            );
+            assert!(error.contains(marker), "{file}: {error}");
+        }
     }
 
     #[test]
@@ -7239,6 +7765,7 @@ mod tests {
             .collect();
         assert_eq!(active_dups.len(), 1, "one active definition per type");
         assert_eq!(active_dups[0].model.as_deref(), Some("opus"));
+        assert_eq!(active_dups[0].model_tier, None);
     }
 
     #[test]
@@ -7293,7 +7820,10 @@ mod tests {
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].agent_type, "researcher");
         assert_eq!(agents[0].source, AgentSource::Flag);
+        // The model stays the opaque configured value; no legacy family
+        // rewrite happens in the parser.
         assert_eq!(agents[0].model.as_deref(), Some("haiku"));
+        assert_eq!(agents[0].model_tier, None);
         // A missing prompt or description is rejected by the per-agent parser.
         assert!(
             parse_agent_json("x", &json!({"description":"d"}), AgentSource::Flag)
@@ -7329,6 +7859,64 @@ mod tests {
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].agent_type, "good");
         assert!(parse_agents_json(&json!({}), AgentSource::Flag).is_err());
+    }
+
+    #[test]
+    fn json_agents_validate_effort_permission_and_max_turns() {
+        let parse = |value: Value| parse_agent_json("worker", &value, AgentSource::Flag);
+        let base = json!({"description": "d", "prompt": "p"});
+        let with = |key: &str, value: Value| {
+            let mut object = base.clone();
+            object
+                .as_object_mut()
+                .unwrap()
+                .insert(key.to_owned(), value);
+            object
+        };
+        for (key, value, marker) in [
+            ("effort", json!("turbo"), "effort must be"),
+            ("effort", json!(5), "effort must be"),
+            ("permissionMode", json!("nonsense"), "permissionMode"),
+            ("maxTurns", json!(-1), "maxTurns"),
+            ("maxTurns", json!(0), "greater than zero"),
+            ("maxTurns", json!("7"), "maxTurns"),
+        ] {
+            let error = parse(with(key, value)).unwrap_err().to_string();
+            assert!(error.contains("agent 'worker'"), "{key}: {error}");
+            assert!(error.contains(marker), "{key}: {error}");
+        }
+        let valid = parse(json!({
+            "description": "d",
+            "prompt": "p",
+            "effort": "HIGH",
+            "permissionMode": "accept-edits",
+            "maxTurns": 4,
+        }))
+        .unwrap();
+        assert_eq!(valid.effort.as_deref(), Some("high"));
+        assert_eq!(valid.permission_mode.as_deref(), Some("acceptEdits"));
+        assert_eq!(valid.max_turns, Some(4));
+        // `null` is JSON's spelling of an absent value, matching empty YAML.
+        let absent = parse(json!({
+            "description": "d",
+            "prompt": "p",
+            "effort": null,
+            "permissionMode": null,
+            "maxTurns": null,
+        }))
+        .unwrap();
+        assert_eq!(absent.effort, None);
+        assert_eq!(absent.permission_mode, None);
+        assert_eq!(absent.max_turns, None);
+        // The batch parser surfaces the same value errors instead of skipping
+        // the entry as if its prompt were missing.
+        assert!(
+            parse_agents_json(
+                &json!({"agents": {"worker": with("effort", json!("turbo"))}}),
+                AgentSource::Flag,
+            )
+            .is_err()
+        );
     }
 
     /// Write a plugin with an `agents/<file>` into `dir`, returning its root.
@@ -7708,6 +8296,7 @@ mod tests {
         );
         assert_eq!(plugin.skills, ["review", "simplify"]);
         assert_eq!(plugin.model.as_deref(), Some("sonnet"));
+        assert_eq!(plugin.model_tier, None);
         assert_eq!(plugin.effort.as_deref(), Some("high"));
         assert_eq!(plugin.max_turns, Some(7));
         assert!(plugin.background);
@@ -7769,10 +8358,10 @@ mod tests {
 
     /// `parse_agent_json` is the settings/`--agents` path, which is user-authored
     /// config and never a plugin path, so its `permissionMode` and
-    /// `initialPrompt` must stay live under every source tag. Pinned because both
-    /// parsers share these field names and a future refactor could gate the wrong
-    /// one. (Note this parser does not read `mcpServers` at all — a separate,
-    /// pre-existing gap in the JSON path, unrelated to the plugin restriction.)
+    /// `initialPrompt`, `mcpServers`, `requiredMcpServers`, `color` and
+    /// `isolation` must stay live under every source tag. Pinned because both
+    /// parsers share these field names and a future refactor could gate the
+    /// wrong one.
     #[test]
     fn json_agents_keep_permission_mode_under_every_source() {
         for source in [AgentSource::Plugin, AgentSource::Project, AgentSource::User] {
@@ -7783,6 +8372,10 @@ mod tests {
                     "prompt": "Body",
                     "permissionMode": "bypassPermissions",
                     "initialPrompt": "/init",
+                    "mcpServers": ["github"],
+                    "requiredMcpServers": ["github", "slack"],
+                    "color": "blue",
+                    "isolation": "worktree",
                 }),
                 source,
             )
@@ -7793,6 +8386,16 @@ mod tests {
                 "{source:?} JSON agents are user-authored config, not plugin markdown"
             );
             assert_eq!(agent.initial_prompt.as_deref(), Some("/init"));
+            assert_eq!(
+                agent.mcp_servers,
+                vec![AgentMcpServerSpec::Reference("github".into())]
+            );
+            assert_eq!(
+                agent.required_mcp_servers,
+                vec!["github".to_owned(), "slack".to_owned()]
+            );
+            assert_eq!(agent.color.as_deref(), Some("blue"));
+            assert_eq!(agent.isolation, Some(IsolationMode::Worktree));
         }
     }
 
@@ -8179,10 +8782,17 @@ mod tests {
     fn agent_model_tier_tool_input_is_typed_and_rejects_conflicts() {
         let parse = |extra: Value| {
             let mut value = json!({"description":"probe","prompt":"probe"});
-            value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
             parse_agent_tool_input(&value)
         };
-        for (raw, tier) in [("FAST", ModelTier::Fast), ("Balance", ModelTier::Balance), ("quality", ModelTier::Quality)] {
+        for (raw, tier) in [
+            ("FAST", ModelTier::Fast),
+            ("Balance", ModelTier::Balance),
+            ("quality", ModelTier::Quality),
+        ] {
             let input = parse(json!({"model_tier":raw})).unwrap();
             assert_eq!((input.model, input.model_tier), (None, Some(tier)));
         }
@@ -8190,7 +8800,23 @@ mod tests {
             let input = parse(json!({"model":id})).unwrap();
             assert_eq!((input.model.as_deref(), input.model_tier), (Some(id), None));
         }
-        for value in [json!(false), json!(null), json!(3), json!([]), json!(""), json!("opus")] {
+        // Legacy family names are opaque model IDs on the `model` field, never
+        // tier selectors.
+        for id in ["haiku", "sonnet", "fable"] {
+            let input = parse(json!({"model":id})).unwrap();
+            assert_eq!((input.model.as_deref(), input.model_tier), (Some(id), None));
+        }
+        for value in [
+            json!(false),
+            json!(null),
+            json!(3),
+            json!([]),
+            json!(""),
+            json!("unknown"),
+            json!("haiku"),
+            json!("sonnet"),
+            json!("fable"),
+        ] {
             assert!(parse(json!({"model_tier":value})).is_err());
         }
         assert!(parse(json!({"model":"fast", "model_tier":"quality"})).is_err());
@@ -8202,38 +8828,83 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("probe.md");
         let markdown = |fields: &str| {
-            fs::write(&path, format!("---\nname: probe\ndescription: probe\n{fields}\n---\nBody")).unwrap();
+            fs::write(
+                &path,
+                format!("---\nname: probe\ndescription: probe\n{fields}\n---\nBody"),
+            )
+            .unwrap();
             parse_agent_markdown(&path, AgentSource::Project)
         };
         let json_def = |fields: Value| {
             let mut value = json!({"prompt":"p","description":"d"});
-            value.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(fields.as_object().unwrap().clone());
             parse_agents_json(&json!({"agents":{"probe":value}}), AgentSource::Flag)
                 .map(|mut rows| rows.remove(0))
         };
         for (fields, doc) in [
             ("modelTier: FAST", json!({"modelTier":"FAST"})),
             ("model_tier: fast", json!({"model_tier":"fast"})),
-            ("modelTier: 'FAST'\nmodel_tier: fast", json!({"modelTier":"FAST", "model_tier":"fast"})),
+            (
+                "modelTier: 'FAST'\nmodel_tier: fast",
+                json!({"modelTier":"FAST", "model_tier":"fast"}),
+            ),
         ] {
             for agent in [markdown(fields).unwrap(), json_def(doc).unwrap()] {
-                assert_eq!((agent.model, agent.model_tier), (None, Some(ModelTier::Fast)));
+                assert_eq!(
+                    (agent.model, agent.model_tier),
+                    (None, Some(ModelTier::Fast))
+                );
+            }
+        }
+        // `model` is an opaque deployment reference: legacy family names stay
+        // on the model field and never become a tier.
+        for model in [
+            "haiku",
+            "sonnet",
+            "opus",
+            "fable",
+            "claude-opus-4-1-20250805",
+        ] {
+            for agent in [
+                markdown(&format!("model: {model}")).unwrap(),
+                json_def(json!({"model": model})).unwrap(),
+            ] {
+                assert_eq!(
+                    (agent.model.as_deref(), agent.model_tier),
+                    (Some(model), None),
+                    "{model}"
+                );
             }
         }
         for (fields, doc) in [
             ("modelTier: expensive", json!({"modelTier":"expensive"})),
+            ("modelTier: haiku", json!({"modelTier":"haiku"})),
+            ("modelTier: sonnet", json!({"modelTier":"sonnet"})),
+            ("modelTier: fable", json!({"modelTier":"fable"})),
             ("modelTier: null", json!({"modelTier":null})),
             ("modelTier: [fast]", json!({"modelTier":["fast"]})),
             ("modelTier: 2", json!({"modelTier":2})),
-            ("modelTier: quality\nmodel_tier: balance", json!({"modelTier":"quality", "model_tier":"balance"})),
-            ("model: fast\nmodelTier: quality", json!({"model":"fast", "modelTier":"quality"})),
+            (
+                "modelTier: quality\nmodel_tier: balance",
+                json!({"modelTier":"quality", "model_tier":"balance"}),
+            ),
+            (
+                "model: fast\nmodelTier: quality",
+                json!({"model":"fast", "modelTier":"quality"}),
+            ),
             ("model: [fast]", json!({"model":["fast"]})),
         ] {
             assert!(markdown(fields).is_err(), "{fields}");
             assert!(json_def(doc.clone()).is_err(), "{doc}");
         }
         for id in ["fast", "quality", "Lab/FAST:V2", "0007"] {
-            for agent in [markdown(&format!("model: {id}")).unwrap(), json_def(json!({"model": id})).unwrap()] {
+            for agent in [
+                markdown(&format!("model: {id}")).unwrap(),
+                json_def(json!({"model": id})).unwrap(),
+            ] {
                 assert_eq!((agent.model.as_deref(), agent.model_tier), (Some(id), None));
             }
         }
@@ -8249,16 +8920,31 @@ mod tests {
             let req = build_subagent_request(def, input, opts, "id");
             (req.model, req.model_tier)
         };
-        assert_eq!(select(&definition, &input, &options), (Some("Env/Model".into()), None));
+        assert_eq!(
+            select(&definition, &input, &options),
+            (Some("Env/Model".into()), None)
+        );
         definition.model_tier = Some(ModelTier::Quality);
-        assert_eq!(select(&definition, &input, &options), (None, Some(ModelTier::Quality)));
+        assert_eq!(
+            select(&definition, &input, &options),
+            (None, Some(ModelTier::Quality))
+        );
         options.model_override = Some("fast".into());
-        assert_eq!(select(&definition, &input, &options), (Some("fast".into()), None));
+        assert_eq!(
+            select(&definition, &input, &options),
+            (Some("fast".into()), None)
+        );
         input.model_tier = Some(ModelTier::Balance);
-        assert_eq!(select(&definition, &input, &options), (None, Some(ModelTier::Balance)));
+        assert_eq!(
+            select(&definition, &input, &options),
+            (None, Some(ModelTier::Balance))
+        );
         input.model_tier = None;
         input.model = Some("quality".into());
-        assert_eq!(select(&definition, &input, &options), (Some("quality".into()), None));
+        assert_eq!(
+            select(&definition, &input, &options),
+            (Some("quality".into()), None)
+        );
         input.model = Some("inherit".into());
         assert_eq!(select(&definition, &input, &options), (None, None));
         input.model = None;
@@ -8282,6 +8968,7 @@ mod tests {
         assert_eq!(input.description, "Find code");
         assert_eq!(input.resolved_agent_type(), "Explore");
         assert_eq!(input.model.as_deref(), Some("haiku"));
+        assert_eq!(input.model_tier, None);
         assert!(input.run_in_background);
         assert_eq!(input.name.as_deref(), Some("scout"));
         // subagent_type defaults to general-purpose.
@@ -8293,11 +8980,24 @@ mod tests {
         .unwrap();
         assert_eq!(raw.model.as_deref(), Some("Org/Model:v2.1"));
         assert_eq!(raw.effort, Some(crate::skills::EffortLevel::Low));
-        for bad in [json!(""), json!("a b"), json!("a\n"), json!("a\u{1b}b"), json!(5), Value::Null] {
-            assert!(parse_agent_tool_input(&json!({"description":"d","prompt":"p","model":bad})).is_err());
+        for bad in [
+            json!(""),
+            json!("a b"),
+            json!("a\n"),
+            json!("a\u{1b}b"),
+            json!(5),
+            Value::Null,
+        ] {
+            assert!(
+                parse_agent_tool_input(&json!({"description":"d","prompt":"p","model":bad}))
+                    .is_err()
+            );
         }
         for bad in [json!("huge"), json!(3), Value::Null] {
-            assert!(parse_agent_tool_input(&json!({"description":"d","prompt":"p","effort":bad})).is_err());
+            assert!(
+                parse_agent_tool_input(&json!({"description":"d","prompt":"p","effort":bad}))
+                    .is_err()
+            );
         }
         assert!(parse_agent_tool_input(&json!({"prompt":"p"})).is_err());
         assert!(parse_agent_tool_input(&json!({"description":"d"})).is_err());
@@ -10447,6 +11147,7 @@ mod tests {
     fn base_fork_request() -> SubagentRequest {
         SubagentRequest {
             agent_id: "agent-base".into(),
+            session_id: "parent-session".into(),
             parent_tool_use_id: None,
             agent_type: "general-purpose".into(),
             system_prompt: "definition-system".into(),

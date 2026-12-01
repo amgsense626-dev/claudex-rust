@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 use super::{ProviderKind, RichOptions};
 use anyhow::{Context, Result, bail};
@@ -11,7 +11,10 @@ pub(crate) enum EffortReport {
     Auto,
     Off,
     Requested(String),
-    RequestedWithBudget { level: String, tokens: u64 },
+    RequestedWithBudget {
+        level: String,
+        tokens: u64,
+    },
     Budget(u64),
     SwitchOnly,
     CustomBody,
@@ -31,7 +34,9 @@ impl EffortReport {
             Self::Auto => "auto".into(),
             Self::Off => "off".into(),
             Self::Requested(level) => format!("{level} requested"),
-            Self::RequestedWithBudget { level, tokens } => format!("{level} requested · {tokens} token budget"),
+            Self::RequestedWithBudget { level, tokens } => {
+                format!("{level} requested · {tokens} token budget")
+            }
             Self::Budget(n) => format!("{n} token budget"),
             Self::SwitchOnly => "on (provider-set effort)".into(),
             Self::CustomBody => "custom request".into(),
@@ -63,12 +68,19 @@ impl EffortReport {
 pub(super) struct GatewaySupport {
     standard: bool,
     force_switch: bool,
+    /// The gateway origin the rejection keys are scoped to. A client is built
+    /// for one base URL, but including it in the key keeps the cache honest if
+    /// that ever stops being true and keeps two gateways from sharing an entry.
+    origin: String,
     rejected: Mutex<BTreeSet<String>>,
 }
 
 impl GatewaySupport {
-    pub(super) fn for_client(kind: ProviderKind, host: Option<&str>) -> Result<Self> {
-        let mut support = Self::default();
+    pub(super) fn for_client(kind: ProviderKind, host: Option<&str>, origin: &str) -> Result<Self> {
+        let mut support = Self {
+            origin: origin.to_owned(),
+            ..Self::default()
+        };
         if kind == ProviderKind::OpenAiChat {
             match std::env::var("CLAUDEX_CHAT_EFFORT_MODE")
                 .unwrap_or_default()
@@ -87,20 +99,39 @@ impl GatewaySupport {
         self.standard
     }
 
+    /// One rejection is scoped to the (gateway origin, model, field) tuple. The
+    /// field is fixed today (`reasoning_effort`), so the key is explicit about
+    /// it rather than implicitly keyed on the whole body.
+    fn rejection_key(&self, model: &str) -> String {
+        format!("{}|{}|reasoning_effort", self.origin, model)
+    }
+
     pub(super) fn switch_only(&self, model: &str) -> bool {
         self.force_switch
             || self
                 .rejected
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(model)
+                .contains(&self.rejection_key(model))
     }
 
     pub(super) fn record_rejection(&self, model: &str) {
         self.rejected
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(model.to_owned());
+            .insert(self.rejection_key(model));
+    }
+
+    /// Forget every cached rejection. Explicit `/effort` changes, model swaps
+    /// and provider/config rebuilds call this so one 400 does not downgrade the
+    /// client for the rest of its lifetime. The "retry exactly once" semantics
+    /// are per request (`ApiClient::send_with_retries`'s `downgraded` slot), not
+    /// stored here.
+    pub(super) fn clear_rejections(&self) {
+        self.rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -110,7 +141,8 @@ pub(super) fn explicitly_off(options: &RichOptions) -> bool {
         || crate::config::env_truthy("CLAUDE_CODE_DISABLE_THINKING")
         || (options.thinking_mode.is_none()
             && std::env::var("MAX_THINKING_TOKENS").is_ok_and(|raw| {
-                !raw.is_empty() && !crate::compact::js_parse_int_radix10(&raw).is_some_and(|n| n > 0)
+                !raw.is_empty()
+                    && !crate::compact::js_parse_int_radix10(&raw).is_some_and(|n| n > 0)
             }))
 }
 
@@ -119,7 +151,7 @@ fn standard_level(options: &RichOptions) -> Result<Option<&str>> {
         return Ok(Some("none"));
     }
     match options.reasoning_effort.as_deref() {
-        Some("max") => Ok(Some("high")),
+        Some("max") => Ok(Some("max")),
         Some(level) if level.parse::<i64>().is_ok() => Ok(Some("high")),
         Some(level @ ("low" | "medium" | "high")) => Ok(Some(level)),
         None => Ok(None),
@@ -127,17 +159,33 @@ fn standard_level(options: &RichOptions) -> Result<Option<&str>> {
     }
 }
 
-pub(super) fn standard_report(options: &RichOptions) -> Result<EffortReport> {
+pub(super) fn standard_report(
+    kind: ProviderKind,
+    model: &str,
+    options: &RichOptions,
+) -> Result<EffortReport> {
     Ok(match standard_level(options)? {
         Some("none") => EffortReport::Off,
-        Some(level) => EffortReport::Requested(level.into()),
+        Some(level) if level == "max" || super::model_supports_effort_for_provider(model, kind) => {
+            EffortReport::Requested(level.into())
+        }
+        Some(_) => EffortReport::Unavailable,
         None => EffortReport::Auto,
     })
 }
 
-pub(super) fn apply_standard(kind: ProviderKind, body: &mut Value, options: &RichOptions) -> Result<()> {
-    let fields = body.as_object_mut().context("expected a provider request object")?;
+pub(super) fn apply_standard(
+    kind: ProviderKind,
+    model: &str,
+    body: &mut Value,
+    options: &RichOptions,
+) -> Result<()> {
+    let fields = body
+        .as_object_mut()
+        .context("expected a provider request object")?;
     let level = standard_level(options)?;
+    let supports_effort =
+        level == Some("max") || super::model_supports_effort_for_provider(model, kind);
     match kind {
         ProviderKind::OpenAiChat => {
             fields.remove("enable_thinking");
@@ -145,14 +193,14 @@ pub(super) fn apply_standard(kind: ProviderKind, body: &mut Value, options: &Ric
             if let Some(cap) = fields.remove("max_tokens") {
                 fields.insert("max_completion_tokens".into(), cap);
             }
-            if let Some(level) = level {
+            if let Some(level) = level.filter(|_| supports_effort) {
                 fields.insert("reasoning_effort".into(), json!(level));
             } else {
                 fields.remove("reasoning_effort");
             }
         }
         ProviderKind::OpenAiResponses => {
-            if let Some(level) = level {
+            if let Some(level) = level.filter(|_| supports_effort) {
                 let mut reasoning = json!({"effort":level});
                 if level != "none" {
                     reasoning["summary"] = json!("auto");
@@ -167,24 +215,58 @@ pub(super) fn apply_standard(kind: ProviderKind, body: &mut Value, options: &Ric
     Ok(())
 }
 
-pub(super) fn bound_budget(budget: u64, limit: &Value, minimum: u64) -> Result<u64> {
-    let cap = limit.as_u64().context("thinking budget requires an integer max_tokens")?;
-    let bounded = budget.min(cap.saturating_sub(1));
-    if bounded < minimum {
-        bail!("thinking budget must be at least {minimum} and less than max_tokens ({cap})");
+/// Clamp a request budget to the wire's actual output cap.
+///
+/// `Ok(Some(tokens))` is the budget to send: at least `minimum`, and below the
+/// cap. `Ok(None)` means the cap cannot hold a valid budget
+/// (`max_tokens <= minimum`); the caller must degrade to adaptive/off instead
+/// of failing the whole round. A below-minimum budget is clamped *up* to
+/// `minimum` — Anthropic Messages (first party, Bedrock, Vertex) uses 1024,
+/// every other wire uses 1 — rather than aborting the request.
+pub(super) fn bound_budget(budget: u64, limit: &Value, minimum: u64) -> Result<Option<u64>> {
+    let cap = limit
+        .as_u64()
+        .context("thinking budget requires an integer max_tokens")?;
+    if cap <= minimum {
+        return Ok(None);
     }
-    Ok(bounded)
+    let bounded = budget.min(cap - 1).max(minimum);
+    Ok(Some(bounded))
 }
 
-pub(super) fn limit_generated_budget(kind: ProviderKind, wire: &mut Value, extra: &serde_json::Map<String, Value>, minimum: u64) -> Result<()> {
+pub(super) fn limit_generated_budget(
+    kind: ProviderKind,
+    wire: &mut Value,
+    extra: &serde_json::Map<String, Value>,
+    minimum: u64,
+) -> Result<()> {
     let field = match kind {
         ProviderKind::OpenAiChat if !extra.contains_key("thinking_budget") => "/thinking_budget",
-        k if k.is_anthropic_messages() && !extra.contains_key("thinking") => "/thinking/budget_tokens",
+        k if k.is_anthropic_messages() && !extra.contains_key("thinking") => {
+            "/thinking/budget_tokens"
+        }
         _ => return Ok(()),
     };
     if let Some(budget) = wire.pointer(field).and_then(Value::as_u64) {
-        let budget = bound_budget(budget, &wire["max_tokens"], minimum)?;
-        *wire.pointer_mut(field).unwrap() = json!(budget);
+        match bound_budget(budget, &wire["max_tokens"], minimum)? {
+            Some(budget) => *wire.pointer_mut(field).unwrap() = json!(budget),
+            // No valid budget fits below this cap. Degrade to adaptive/off
+            // rather than failing the round: drop the budget-bearing field and
+            // let the provider default apply (Chat keeps `enable_thinking`).
+            None => {
+                let fields = wire
+                    .as_object_mut()
+                    .context("expected a provider request object")?;
+                match kind {
+                    ProviderKind::OpenAiChat => {
+                        fields.remove("thinking_budget");
+                    }
+                    _ => {
+                        fields.remove("thinking");
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -209,6 +291,12 @@ pub(super) fn operator_controls(
 }
 
 pub(super) fn field_rejected(status: u16, body: &str) -> bool {
+    field_rejected_for(status, body, "reasoning_effort")
+}
+
+/// Like [`field_rejected`], for a named effort field. Standard Chat rejects
+/// `reasoning_effort`; standard Responses rejects the nested `reasoning` object.
+pub(super) fn field_rejected_for(status: u16, body: &str, field: &str) -> bool {
     if !matches!(status, 400 | 422) {
         return false;
     }
@@ -217,7 +305,7 @@ pub(super) fn field_rejected(status: u16, body: &str) -> bool {
     };
     if let Some(items) = value.get("detail").and_then(Value::as_array) {
         return items.len() == 1
-            && items[0].get("loc") == Some(&serde_json::json!(["body", "reasoning_effort"]))
+            && items[0].get("loc") == Some(&serde_json::json!(["body", field]))
             && matches!(
                 items[0]["type"].as_str(),
                 Some("extra_forbidden" | "value_error.extra")
@@ -226,7 +314,7 @@ pub(super) fn field_rejected(status: u16, body: &str) -> bool {
     let error = value.get("error").unwrap_or(&value);
     let code = error["code"].as_str().unwrap_or_default();
     if let Some(param) = error["param"].as_str() {
-        if param != "reasoning_effort" {
+        if param != field {
             return false;
         }
         if matches!(
@@ -245,17 +333,15 @@ pub(super) fn field_rejected(status: u16, body: &str) -> bool {
     let Some(msg) = error["message"].as_str() else {
         return false;
     };
-    static UNKNOWN_FIELD: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?ix)^\s*(?:
-                (?:unknown|unrecognized|unsupported|unexpected)\s+(?:request\s+)?(?:parameter|field|argument)(?:\s+supplied)?\s*[:=]?\s*['"`]?reasoning_effort['"`]?
-                | (?:the\s+)?(?:parameter\s+)?['"`]?reasoning_effort['"`]?\s+(?:is\s+)?(?:not\s+(?:supported|allowed|recognized)|unsupported)(?:\s+(?:by|for|with)\s+(?:this|the)\s+model)?
-                | additional\s+properties\s+are\s+not\s+allowed\s*\(\s*['"`]reasoning_effort['"`]\s+was\s+unexpected\s*\)
-            )\s*[.!]?\s*$"#,
-        )
-        .expect("valid gateway validation pattern")
-    });
-    UNKNOWN_FIELD.is_match(msg)
+    let field = regex::escape(field);
+    let pattern = format!(
+        r#"(?ix)^\s*(?:
+            (?:unknown|unrecognized|unsupported|unexpected)\s+(?:request\s+)?(?:parameter|field|argument)(?:\s+supplied)?\s*[:=]?\s*['"`]?{field}['"`]?
+            | (?:the\s+)?(?:parameter\s+)?['"`]?{field}['"`]?\s+(?:is\s+)?(?:not\s+(?:supported|allowed|recognized)|unsupported)(?:\s+(?:by|for|with)\s+(?:this|the)\s+model)?
+            | additional\s+properties\s+are\s+not\s+allowed\s*\(\s*['"`]{field}['"`]\s+was\s+unexpected\s*\)
+        )\s*[.!]?\s*$"#
+    );
+    regex::Regex::new(&pattern).is_ok_and(|regex| regex.is_match(msg))
 }
 
 #[cfg(test)]
@@ -269,34 +355,189 @@ mod tests {
         use crate::api::{ApiClient, RichMessage};
         use crate::config::ApiFormat;
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
-            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"), ("CLAUDE_CODE_DISABLE_THINKING", "0"),
-            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"), ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
         ]);
         let chat = local_client(ApiFormat::Openai, "https://api.openai.com/v1".into());
-        let options = RichOptions { thinking_mode: Some("adaptive".into()), reasoning_effort: Some("low".into()), ..Default::default() };
+        let options = RichOptions {
+            thinking_mode: Some("adaptive".into()),
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
         let messages = [RichMessage::user("check effort")];
         let body = chat.rich_request_body(&messages, &options, true).unwrap();
-        let wire = built_request_body(chat.request(&body, true, true, Some(&options), None).unwrap());
+        let wire = built_request_body(
+            chat.request(&body, true, true, Some(&options), None)
+                .unwrap(),
+        );
         assert_eq!(wire["reasoning_effort"], "low");
         assert_eq!(wire["max_completion_tokens"], 42);
         assert!(wire.get("enable_thinking").is_none() && wire.get("thinking_budget").is_none());
-        assert_eq!(chat.effort_report(&options), EffortReport::Requested("low".into()));
+        assert_eq!(
+            chat.effort_report(&options),
+            EffortReport::Requested("low".into())
+        );
 
-        let mut settings = local_client(ApiFormat::Anthropic, "https://api.anthropic.com".into()).settings_snapshot();
+        let mut settings = local_client(ApiFormat::Anthropic, "https://api.anthropic.com".into())
+            .settings_snapshot();
         settings.model = "claude-opus-4-6".into();
-        for (cap, budget, wanted) in [(1024, 2048, None), (1025, 1023, None), (1025, 2048, Some(1024))] {
+        for (cap, budget, wanted) in [
+            (1024, 2048, None),
+            (1025, 1023, Some(1024)),
+            (1025, 2048, Some(1024)),
+        ] {
             settings.max_tokens = Some(cap);
             let client = ApiClient::new(settings.clone()).unwrap();
-            let opts = RichOptions { thinking_mode: Some("enabled".into()), thinking_budget_tokens: Some(budget), ..options.clone() };
+            let opts = RichOptions {
+                thinking_mode: Some("enabled".into()),
+                thinking_budget_tokens: Some(budget),
+                ..options.clone()
+            };
             let body = client.rich_request_body(&messages, &opts, false).unwrap();
             let request = client.request(&body, false, true, Some(&opts), None);
             let report = client.effort_report(&opts);
             if let Some(tokens) = wanted {
-                assert_eq!(built_request_body(request.unwrap())["thinking"]["budget_tokens"], tokens);
-                assert_eq!(report, EffortReport::RequestedWithBudget { level:"low".into(), tokens });
+                assert_eq!(
+                    built_request_body(request.unwrap())["thinking"]["budget_tokens"],
+                    tokens
+                );
+                assert_eq!(
+                    report,
+                    EffortReport::RequestedWithBudget {
+                        level: "low".into(),
+                        tokens
+                    }
+                );
             } else {
-                assert!(request.unwrap_err().to_string().contains("at least 1024"));
-                assert_eq!(report, EffortReport::Unavailable);
+                // `max_tokens <= minimum` cannot hold a valid budget: the wire
+                // degrades to adaptive/off (no thinking block) while the level
+                // still travels through output_config.
+                let wire = built_request_body(request.unwrap());
+                assert!(wire.get("thinking").is_none(), "{wire}");
+                assert_eq!(wire["output_config"]["effort"], "low");
+                assert_eq!(report, EffortReport::Requested("low".into()));
+            }
+        }
+    }
+
+    #[test]
+    fn standard_wire_omits_effort_for_known_non_reasoning_models() {
+        use super::super::tests::{built_request_body, local_client};
+        use crate::api::{ApiClient, RichMessage};
+        use crate::config::ApiFormat;
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+        ]);
+        let messages = [RichMessage::user("check effort")];
+        let options = RichOptions {
+            thinking_mode: Some("adaptive".into()),
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+        for (format, base) in [
+            (ApiFormat::Openai, "https://api.openai.com/v1"),
+            (ApiFormat::OpenaiResponses, "https://api.openai.com/v1"),
+        ] {
+            let mut settings = local_client(format, base.into()).settings_snapshot();
+            settings.model = "gpt-4o".into();
+            let client = ApiClient::new(settings).unwrap();
+            let body = client
+                .rich_request_body(&messages, &options, false)
+                .unwrap();
+            let wire = built_request_body(
+                client
+                    .request(&body, false, true, Some(&options), None)
+                    .unwrap(),
+            );
+            assert!(wire.get("reasoning_effort").is_none(), "{format:?}: {wire}");
+            assert!(wire.get("reasoning").is_none(), "{format:?}: {wire}");
+            assert!(wire.get("enable_thinking").is_none(), "{format:?}: {wire}");
+            assert!(wire.get("thinking_budget").is_none(), "{format:?}: {wire}");
+            assert_eq!(client.effort_report(&options), EffortReport::Unavailable);
+        }
+
+        for (format, base) in [
+            (ApiFormat::Openai, "https://api.openai.com/v1"),
+            (ApiFormat::OpenaiResponses, "https://api.openai.com/v1"),
+        ] {
+            let mut settings = local_client(format, base.into()).settings_snapshot();
+            settings.model = "gpt-5.4".into();
+            let client = ApiClient::new(settings).unwrap();
+            let body = client
+                .rich_request_body(&messages, &options, false)
+                .unwrap();
+            let wire = built_request_body(
+                client
+                    .request(&body, false, true, Some(&options), None)
+                    .unwrap(),
+            );
+            assert_eq!(
+                client.effort_report(&options),
+                EffortReport::Requested("high".into())
+            );
+            if format == ApiFormat::Openai {
+                assert_eq!(wire["reasoning_effort"], "high");
+            } else {
+                assert_eq!(wire["reasoning"]["effort"], "high");
+            }
+        }
+    }
+
+    #[test]
+    fn standard_wire_preserves_explicit_max_without_model_name_clamping() {
+        use super::super::tests::{built_request_body, local_client};
+        use crate::api::{ApiClient, RichMessage};
+        use crate::config::ApiFormat;
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+        ]);
+        let messages = [RichMessage::user("check effort")];
+        let options = RichOptions {
+            thinking_mode: Some("adaptive".into()),
+            reasoning_effort: Some("max".into()),
+            ..Default::default()
+        };
+        for (format, base, model) in [
+            (ApiFormat::Openai, "https://api.openai.com/v1", "gpt-5.4"),
+            (ApiFormat::Openai, "https://api.openai.com/v1", "gpt-4o"),
+            (
+                ApiFormat::Openai,
+                "https://api.openai.com/v1",
+                "arbitrary-chat-model",
+            ),
+            (
+                ApiFormat::OpenaiResponses,
+                "https://api.openai.com/v1",
+                "gpt-5.4",
+            ),
+        ] {
+            let mut settings = local_client(format, base.into()).settings_snapshot();
+            settings.model = model.into();
+            let client = ApiClient::new(settings).unwrap();
+            let body = client
+                .rich_request_body(&messages, &options, false)
+                .unwrap();
+            let wire = built_request_body(
+                client
+                    .request(&body, false, true, Some(&options), None)
+                    .unwrap(),
+            );
+            assert_eq!(
+                client.effort_report(&options),
+                EffortReport::Requested("max".into())
+            );
+            if format == ApiFormat::Openai {
+                assert_eq!(wire["reasoning_effort"], "max", "{model}: {wire}");
+            } else {
+                assert_eq!(wire["reasoning"]["effort"], "max", "{model}: {wire}");
             }
         }
     }
@@ -309,6 +550,30 @@ mod tests {
         assert!(first.switch_only("model-a"));
         assert!(!first.switch_only("model-b"));
         assert!(!other.switch_only("model-a"));
+    }
+
+    #[test]
+    fn chat_effort_rejection_cache_is_scoped_to_the_gateway_and_clearable() {
+        let first = GatewaySupport {
+            origin: "https://gateway.test/v1".into(),
+            ..Default::default()
+        };
+        let second = GatewaySupport {
+            origin: "https://other.test/v1".into(),
+            ..Default::default()
+        };
+        first.record_rejection("model-a");
+        assert!(first.switch_only("model-a"));
+        assert!(!second.switch_only("model-a"));
+        first.clear_rejections();
+        assert!(!first.switch_only("model-a"));
+    }
+
+    #[test]
+    fn bound_budget_clamps_up_and_reports_when_it_cannot_fit() {
+        assert_eq!(bound_budget(10, &json!(100), 1024).unwrap(), None);
+        assert_eq!(bound_budget(1023, &json!(2048), 1024).unwrap(), Some(1024));
+        assert_eq!(bound_budget(9000, &json!(2048), 1024).unwrap(), Some(2047));
     }
 
     #[test]
@@ -325,6 +590,18 @@ mod tests {
                 status,
                 &json!({"detail":[{"loc":["body","reasoning_effort"],"type":"extra_forbidden"}]})
                     .to_string()
+            ));
+            // Standard Responses rejects the nested `reasoning` object.
+            assert!(field_rejected_for(
+                status,
+                &json!({"error":{"message":"Unknown parameter: 'reasoning'."}}).to_string(),
+                "reasoning",
+            ));
+            assert!(field_rejected_for(
+                status,
+                &json!({"detail":[{"loc":["body","reasoning"],"type":"extra_forbidden"}]})
+                    .to_string(),
+                "reasoning",
             ));
         }
         for (s, error) in [
@@ -348,8 +625,14 @@ mod tests {
                 400,
                 json!({"message":"Unknown parameter: 'reasoning_effort_extra'"}),
             ),
-            (400, json!({"message":"Unknown parameter: reasoning_effort.nested"})),
-            (400, json!({"message":"Unsupported parameter reasoning_effort value 'high'"})),
+            (
+                400,
+                json!({"message":"Unknown parameter: reasoning_effort.nested"}),
+            ),
+            (
+                400,
+                json!({"message":"Unsupported parameter reasoning_effort value 'high'"}),
+            ),
             (400, json!({"message":"over budget"})),
         ] {
             assert!(!field_rejected(s, &json!({"error":error}).to_string()));

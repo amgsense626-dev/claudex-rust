@@ -397,7 +397,9 @@ fn help_visibility_matches_legacy_and_help_all_keeps_the_expanded_page() {
     // 957-byte `Commands:` block shorter and its usage line is
     // `[options] [prompt]`. Captured legacy bytes: 7,523 B with the
     // `claudex-legacy` token, 7,516 B with `claudex`.
-    let (options, _) = expected.split_once("\nCommands:\n").expect("commands section");
+    let (options, _) = expected
+        .split_once("\nCommands:\n")
+        .expect("commands section");
     let expected_print = options.replacen("[options] [command] [prompt]", "[options] [prompt]", 1);
     for flag in ["-p", "--print"] {
         let (print_help, _dir) = run(&[flag, "--help"]);
@@ -411,7 +413,10 @@ fn help_visibility_matches_legacy_and_help_all_keeps_the_expanded_page() {
     let (all, _dir) = run(&["--help-all"]);
     assert_eq!(all.code, Some(0));
     assert!(all.stderr.is_empty());
-    assert!(all.stdout.contains("Model or deployment ID accepted by your endpoint"));
+    assert!(
+        all.stdout
+            .contains("Model or deployment ID accepted by your endpoint")
+    );
     assert!(all.stdout.contains("low, medium, high, max, none, or auto"));
     assert!(all.stdout.contains(LONG_HELP_ANCHOR));
     assert!(all.stdout.contains("--help-all") || all.stdout.contains("Commands:"));

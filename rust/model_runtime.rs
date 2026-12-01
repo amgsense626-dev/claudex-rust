@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::{
-    api::{ApiClient, ProviderKind},
+    api::{ApiClient, ProviderKind, model_supports_effort_for_provider},
     cli_args::Options,
     config::{self, PolicySources, ProviderCatalog, ProviderCatalogEntry, Settings, SettingsPaths},
     model_tiers::ModelTier,
@@ -33,21 +33,34 @@ impl FallbackModelPolicy {
 
     fn target_for(&self, kind: ProviderKind, base_url: &str) -> Result<String> {
         let requested = self.requested.as_str();
-        if requested.is_empty() || requested.chars().any(|c| c.is_whitespace() || c.is_control()) {
-            bail!("--fallback-model requires a non-empty model ID without whitespace or control characters");
+        if requested.is_empty()
+            || requested
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            bail!(
+                "--fallback-model requires a non-empty model ID without whitespace or control characters"
+            );
         }
         let policy = config::local_policy_sources(&self.paths);
-        let settings = config::load_settings_with_errors(&self.paths, &self.sources, &policy, None).settings;
+        let settings =
+            config::load_settings_with_errors(&self.paths, &self.sources, &policy, None).settings;
         let (target, allowed) = if Settings::has_native_model_defaults(kind, base_url) {
             let defaults = ModelDefaults::new(kind, &settings, &ModelEnvironment::read());
             let target = defaults.resolve(requested);
-            let allowed = model_allowed(requested, &settings, &defaults) && model_allowed(&target, &settings, &defaults);
+            let allowed = model_allowed(requested, &settings, &defaults)
+                && model_allowed(&target, &settings, &defaults);
             (target, allowed)
         } else {
-            (requested.to_owned(), compat_deployment_allowed(requested, &settings))
+            (
+                requested.to_owned(),
+                compat_deployment_allowed(requested, &settings),
+            )
         };
         if !allowed {
-            bail!("Fallback model '{requested}' is not allowed by availableModels on the selected provider");
+            bail!(
+                "Fallback model '{requested}' is not allowed by availableModels on the selected provider"
+            );
         }
         if target.is_empty() || target.chars().any(|c| c.is_whitespace() || c.is_control()) {
             bail!("--fallback-model resolves to an invalid model ID");
@@ -82,12 +95,13 @@ impl ModelRuntime {
         )
     }
 
-    fn with_paths(
-        options: &Options,
-        settings: &Settings,
-        paths: SettingsPaths,
-    ) -> Result<Self> {
-        Self::with_catalog(options, settings, paths, Settings::provider_catalog(options)?)
+    fn with_paths(options: &Options, settings: &Settings, paths: SettingsPaths) -> Result<Self> {
+        Self::with_catalog(
+            options,
+            settings,
+            paths,
+            Settings::provider_catalog(options)?,
+        )
     }
 
     pub(crate) fn with_catalog(
@@ -123,13 +137,22 @@ impl ModelRuntime {
         // and correct: that is a human actively choosing a row, which legacy
         // reports through `validateModel` (`validateModel.ts:34-39`) rather than
         // silently falling back.
-        let provider_model = active_catalog.current().and_then(|entry| entry.model.clone())
+        let provider_model = active_catalog
+            .current()
+            .and_then(|entry| entry.model.clone())
             .filter(|model| !model.trim().is_empty());
-        let kind = settings.provider.unwrap_or_else(|| ProviderKind::from_format(settings.api_format));
+        let kind = settings
+            .provider
+            .unwrap_or_else(|| ProviderKind::from_format(settings.api_format));
         // Only preserve CLAUDEX_MODEL when SettingsResolver chose it over the other sources.
-        let native_env_model = env::var("CLAUDEX_MODEL").ok().filter(|model| {
-            !kind.is_anthropic_messages() && !model.trim().is_empty() && model.trim() == settings.model
-        }).map(|_| settings.model.clone());
+        let native_env_model = env::var("CLAUDEX_MODEL")
+            .ok()
+            .filter(|model| {
+                !kind.is_anthropic_messages()
+                    && !model.trim().is_empty()
+                    && model.trim() == settings.model
+            })
+            .map(|_| settings.model.clone());
         let allowlist = configured_allowlist(&merged);
         let allowed = |model: Option<String>| {
             model.filter(|model| {
@@ -324,7 +347,10 @@ impl ModelRuntime {
             }
         }
         rows.retain(|row| {
-            let profile = row.provider_id.as_deref().and_then(|id| providers.provider(id))
+            let profile = row
+                .provider_id
+                .as_deref()
+                .and_then(|id| providers.provider(id))
                 .or_else(|| providers.current());
             row.model.as_deref().is_none_or(|model| {
                 if profile.is_some_and(|entry| is_compat_deployment(entry, model)) {
@@ -338,7 +364,13 @@ impl ModelRuntime {
         // which is `renderDefaultModelSetting(setting ?? default)` plus
         // " (default)" only when the setting is null (`model.ts:371-380`).
         let cancel_notice = Some(match self.selected_model.as_deref() {
-            Some(model) if providers.current().is_some_and(|entry| is_compat_deployment(entry, model)) => model.to_owned(),
+            Some(model)
+                if providers
+                    .current()
+                    .is_some_and(|entry| is_compat_deployment(entry, model)) =>
+            {
+                model.to_owned()
+            }
             Some(model) => render_model_display(&defaults, model),
             None => format!("{} (default)", render_model_display(&defaults, "")),
         });
@@ -359,16 +391,25 @@ impl ModelRuntime {
             fast_mode,
             fast_mode_entitled,
         );
-        let mut current_effort = effort_caps(&client.model(), client.provider(), &defaults, &environment);
+        let mut current_effort =
+            effort_caps(&client.model(), client.provider(), &defaults, &environment);
         if client.provider() == ProviderKind::OpenAiChat {
             current_effort.supported &= !client.chat_switch_only(&client.model());
             let base = client.settings_snapshot().base_url;
             for row in &mut rows {
-                let same_endpoint = row.provider_id.as_ref().is_none_or(|id| providers.provider(id).is_some_and(|p| {
-                    p.provider.unwrap_or_else(|| ProviderKind::from_format(p.api_format)) == ProviderKind::OpenAiChat
-                       && p.base_url.as_deref().is_some_and(|v| v.trim_end_matches('/') == base.trim_end_matches('/'))
-                }));
-                if same_endpoint && client.chat_switch_only(row.model.as_deref().unwrap_or(&self.active_model)) {
+                let same_endpoint = row.provider_id.as_ref().is_none_or(|id| {
+                    providers.provider(id).is_some_and(|p| {
+                        p.provider
+                            .unwrap_or_else(|| ProviderKind::from_format(p.api_format))
+                            == ProviderKind::OpenAiChat
+                            && p.base_url.as_deref().is_some_and(|v| {
+                                v.trim_end_matches('/') == base.trim_end_matches('/')
+                            })
+                    })
+                });
+                if same_endpoint
+                    && client.chat_switch_only(row.model.as_deref().unwrap_or(&self.active_model))
+                {
                     row.effort.supported = false;
                 }
             }
@@ -448,7 +489,9 @@ impl ModelRuntime {
                 bail!("model is not available; your organization restricts model selection");
             }
         }
-        let profile = selection.provider_id.as_deref()
+        let profile = selection
+            .provider_id
+            .as_deref()
             .and_then(|id| providers.provider(id))
             .or_else(|| providers.current());
         let model = match selection.model.as_deref() {
@@ -523,11 +566,12 @@ impl ModelRuntime {
         self.active_kind = next_kind;
         self.unknown_oauth_account = next_bearer_auth;
         *client = next_client;
-        let display = if profile.is_some_and(|entry| is_compat_deployment(entry, &self.active_model)) {
-            self.active_model.clone()
-        } else {
-            render_model_display(&defaults, &self.active_model)
-        };
+        let display =
+            if profile.is_some_and(|entry| is_compat_deployment(entry, &self.active_model)) {
+                self.active_model.clone()
+            } else {
+                render_model_display(&defaults, &self.active_model)
+            };
         let mut notice = match self.selected_model.as_deref() {
             Some(_) => format!("Set model to {display}"),
             None => format!("Set model to {display} (default)"),
@@ -556,16 +600,24 @@ impl ModelRuntime {
     }
 
     pub(crate) fn check_provider_fallback(&self, options: &Options, selector: &str) -> Result<()> {
-        let Some(policy) = self.fallback_policy(options) else { return Ok(()) };
+        let Some(policy) = self.fallback_policy(options) else {
+            return Ok(());
+        };
         let catalog = Settings::provider_catalog(options)?;
         let selector = selector.strip_prefix('#').unwrap_or(selector);
         let provider = match selector.parse::<usize>() {
             Ok(index) => index.checked_sub(1).and_then(|i| catalog.providers.get(i)),
             Err(_) => catalog.provider(selector),
-        }.context("provider was not found")?;
-        let kind = options.provider.as_deref().and_then(ProviderKind::from_name)
+        }
+        .context("provider was not found")?;
+        let kind = options
+            .provider
+            .as_deref()
+            .and_then(ProviderKind::from_name)
             .or(provider.provider)
-            .unwrap_or_else(|| ProviderKind::from_format(options.api_format.unwrap_or(provider.api_format)));
+            .unwrap_or_else(|| {
+                ProviderKind::from_format(options.api_format.unwrap_or(provider.api_format))
+            });
         if let Some(base) = options.base_url.as_deref().or(provider.base_url.as_deref()) {
             policy.target_for(kind, base)?;
         } else if !kind.is_anthropic_messages() {
@@ -574,7 +626,11 @@ impl ModelRuntime {
         Ok(())
     }
 
-    pub(crate) fn configure_fallback(&self, options: &Options, client: &mut ApiClient) -> Result<()> {
+    pub(crate) fn configure_fallback(
+        &self,
+        options: &Options,
+        client: &mut ApiClient,
+    ) -> Result<()> {
         let mut retry = client.retry_policy().clone();
         retry.model_fallback = None;
         client.set_retry_policy(retry.clone());
@@ -589,7 +645,11 @@ impl ModelRuntime {
         crate::model_tiers::AgentModelRoutes::catalog_settings(policy, active, &self.active_catalog)
     }
 
-    pub(crate) fn apply_agent_model(&mut self, client: &mut ApiClient, model: String) -> Result<()> {
+    pub(crate) fn apply_agent_model(
+        &mut self,
+        client: &mut ApiClient,
+        model: String,
+    ) -> Result<()> {
         if model != client.model() {
             client.set_model(model.clone())?;
         }
@@ -616,10 +676,16 @@ impl ModelRuntime {
         };
         let previous = client.settings_snapshot();
         // A named wire/endpoint cannot be replaced by a model-name match in a saved profile.
-        let route = if options.base_url.is_some() || options.provider.is_some() || options.api_format.is_some() {
+        let route = if options.base_url.is_some()
+            || options.provider.is_some()
+            || options.api_format.is_some()
+        {
             None
         } else {
-            compat_model_route(configured_provider_for_model(&model, &providers, &merged, &defaults), &providers)
+            compat_model_route(
+                configured_provider_for_model(&model, &providers, &merged, &defaults),
+                &providers,
+            )
         };
         let mut next = if let Some(id) = route.as_deref() {
             Settings::resolve_provider(options, id, Some(&model))?
@@ -838,6 +904,25 @@ pub(crate) fn default_model_for(
     account_defaults(kind, settings, &environment, claudex_home).default_model()
 }
 
+/// The concrete first-party deployment for one capability tier. Command
+/// surfaces (advisor, `/model` display) use this when `modelSelection` has no
+/// binding, instead of leaking the capability name ("quality") as a model ID.
+pub(crate) fn tier_default_model(
+    tier: crate::model_tiers::ModelTier,
+    settings: &Value,
+    claudex_home: &Path,
+) -> String {
+    let environment = ModelEnvironment::read();
+    account_defaults(
+        ProviderKind::Anthropic,
+        settings,
+        &environment,
+        claudex_home,
+    )
+    .default_for_tier(tier)
+    .clone()
+}
+
 /// The `userSettings`-effective `availableModels` allowlist, or `None` when the
 /// key is absent — legacy's `if (!availableModels) return true`
 /// (`modelAllowlist.ts:104-106`). An empty array is NOT absent: it blocks every
@@ -948,20 +1033,20 @@ fn default_options(
     kind: ProviderKind,
     defaults: &ModelDefaults,
     env: &ModelEnvironment,
-    unknown_oauth_account: bool,
-    fast_mode: bool,
+    _unknown_oauth_account: bool,
+    _fast_mode: bool,
 ) -> Vec<ModelPickerOption> {
-    let third_party = !first_party(kind);
-    // `getDefaultOptionForUser()` PAYG 1P (`modelOptions.ts:72-75`):
-    // `Use the default model (currently {renderDefaultModelSetting(default)})
-    // · {formatModelPricing(COST_TIER_3_15)}`. The display name and price come
-    // from the resolved default and the real cost table, never a literal.
+    // This is a capability menu, not a family menu: every row names a tier and
+    // the deployment that tier resolves to. No `sonnet`/`opus`/`haiku` literal
+    // is composed here, and no `[1m]` variant is synthesized — a deployment
+    // configured with a context suffix keeps the value it was configured with.
+    let first_party_provider = first_party(kind);
     let default_model = defaults.default_model();
     let mut default_description = format!(
         "Use the default model (currently {})",
         render_model_display(defaults, &default_model)
     );
-    if !third_party {
+    if first_party_provider {
         default_description.push_str(&format!(" · {}", model_pricing(&default_model)));
     }
     let mut rows = vec![option(
@@ -973,127 +1058,34 @@ fn default_options(
         defaults,
         env,
     )];
-    if third_party {
-        // `getSonnet46Option()` (`modelOptions.ts:102-114`).
+    for (tier, description) in [
+        (ModelTier::Fast, "Fastest"),
+        (ModelTier::Balance, "Best for everyday tasks"),
+        (ModelTier::Quality, "Most capable"),
+    ] {
+        // `resolve` applies `modelSelection` and this provider's tier defaults;
+        // an unconfigured capability on a provider that cannot supply one
+        // resolves empty, and that row is skipped rather than filled with a
+        // family alias.
+        let model = defaults.resolve(tier.as_str());
+        if model.trim().is_empty() {
+            continue;
+        }
+        let label = format!(
+            "{} · {}",
+            tier.display_name(),
+            render_model_display(defaults, &model)
+        );
         rows.push(option(
-            Some(if env.present("ANTHROPIC_DEFAULT_SONNET_MODEL") {
-                "sonnet".to_owned()
-            } else {
-                defaults.sonnet46.clone()
-            }),
+            Some(model),
             None,
-            "Sonnet",
-            &format!(
-                "Sonnet 4.6 · Best for everyday tasks{}",
-                price_suffix(&defaults.sonnet46, third_party)
-            ),
+            &label,
+            description,
             kind,
             defaults,
             env,
         ));
     }
-    let allow_1m = !unknown_oauth_account && !env.truthy("CLAUDE_CODE_DISABLE_1M_CONTEXT");
-    if allow_1m && (!third_party || !env.present("ANTHROPIC_DEFAULT_SONNET_MODEL")) {
-        // `getSonnet46_1MOption()` (`:149-160`).
-        rows.push(option(
-            Some(if third_party {
-                format!("{}[1m]", defaults.sonnet46)
-            } else {
-                "sonnet[1m]".to_owned()
-            }),
-            None,
-            "Sonnet (1M context)",
-            &format!(
-                "Sonnet 4.6 for long sessions{}",
-                price_suffix(&defaults.sonnet46, third_party)
-            ),
-            kind,
-            defaults,
-            env,
-        ));
-    }
-    if third_party && !env.present("ANTHROPIC_DEFAULT_OPUS_MODEL") {
-        // `getOpus41Option()` (`:131-138`).
-        rows.push(option(
-            // The source's legacy-labelled row is the current "opus" alias.
-            Some("opus".to_owned()),
-            None,
-            "Opus 4.1",
-            "Opus 4.1 · Legacy",
-            kind,
-            defaults,
-            env,
-        ));
-    }
-    let opus = if first_party(kind) && allow_1m {
-        "opus[1m]".to_owned()
-    } else if third_party && !env.present("ANTHROPIC_DEFAULT_OPUS_MODEL") {
-        defaults.opus.clone()
-    } else {
-        "opus".to_owned()
-    };
-    // `getMergedOpus1MOption()` (`:249-259`) for the merged 1M row — its
-    // description is "Opus 4.6 with 1M context" and it carries the Opus price
-    // only when fast mode prices the fast tier — else `getOpus46Option()`
-    // (`:140-150`), which always carries the Opus price on first party.
-    let opus_description = if opus == "opus[1m]" {
-        format!(
-            "Opus 4.6 with 1M context · Most capable for complex work{}",
-            if third_party || !fast_mode {
-                String::new()
-            } else {
-                opus_pricing_suffix(defaults, fast_mode)
-            }
-        )
-    } else {
-        format!(
-            "Opus 4.6 · Most capable for complex work{}",
-            if third_party {
-                String::new()
-            } else {
-                opus_pricing_suffix(defaults, fast_mode)
-            }
-        )
-    };
-    rows.push(option(
-        Some(opus.clone()),
-        None,
-        if opus == "opus[1m]" {
-            "Opus (1M context)"
-        } else {
-            "Opus"
-        },
-        &opus_description,
-        kind,
-        defaults,
-        env,
-    ));
-    if third_party && allow_1m && !env.present("ANTHROPIC_DEFAULT_OPUS_MODEL") {
-        // `getOpus46_1MOption(fastMode)` on a 3P provider: no price suffix
-        // (`getOpus46PricingSuffix` returns "" off first party).
-        rows.push(option(
-            Some(format!("{}[1m]", defaults.opus)),
-            None,
-            "Opus (1M context)",
-            "Opus 4.6 for long sessions",
-            kind,
-            defaults,
-            env,
-        ));
-    }
-    // `getHaiku45Option()` (`:190-199`).
-    rows.push(option(
-        Some("haiku".to_owned()),
-        None,
-        "Haiku",
-        &format!(
-            "Haiku 4.5 · Fastest for quick answers{}",
-            price_suffix(&defaults.haiku, third_party)
-        ),
-        kind,
-        defaults,
-        env,
-    ));
     rows
 }
 
@@ -1122,16 +1114,16 @@ fn price_suffix(model: &str, third_party: bool) -> String {
 /// `getOpus46PricingSuffix(fastMode)` (`model.ts:382-387`):
 /// ` · (⚡) $30/$150 per Mtok` when fast mode is on (the fast tier), else
 /// ` · $5/$25 per Mtok`.
-fn opus_pricing_suffix(defaults: &ModelDefaults, fast_mode: bool) -> String {
+fn quality_pricing_suffix(defaults: &ModelDefaults, fast_mode: bool) -> String {
     let environment = crate::api::CostEnvironment::from_env();
     let costs = if fast_mode {
         crate::api::model_costs_for_usage_with(
             &environment,
-            &defaults.opus,
+            &defaults.quality,
             &json!({"speed": "fast"}),
         )
     } else {
-        crate::api::model_costs_with(&environment, &defaults.opus)
+        crate::api::model_costs_with(&environment, &defaults.quality)
     };
     let indicator = if fast_mode { " (\u{26a1})" } else { "" };
     format!(
@@ -1218,8 +1210,10 @@ fn default_model(
     client: &ApiClient,
 ) -> Result<String> {
     let current = providers.current();
-    if let Some(model) = current.and_then(|entry| entry.model.as_deref())
-        .map(str::trim).filter(|model| !model.is_empty())
+    if let Some(model) = current
+        .and_then(|entry| entry.model.as_deref())
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
     {
         return defaults.resolve_profile_model(model, current);
     }
@@ -1272,11 +1266,19 @@ fn default_model(
                 })
                 .flatten()
         });
-    match file.as_ref().and_then(|file: &Value| file.get("model")?.as_str()) {
+    match file
+        .as_ref()
+        .and_then(|file: &Value| file.get("model")?.as_str())
+    {
         Some(model) => defaults.resolve_profile_model(model, current),
-        None if !Settings::has_native_model_defaults(client.provider(), &client.settings_snapshot().base_url) => {
+        None if !Settings::has_native_model_defaults(
+            client.provider(),
+            &client.settings_snapshot().base_url,
+        ) =>
+        {
             let active = client.settings_snapshot();
-            let config = crate::model_tiers::AgentModelRoutes::catalog_settings(&chain, &active, providers);
+            let config =
+                crate::model_tiers::AgentModelRoutes::catalog_settings(&chain, &active, providers);
             crate::model_tiers::AgentModelRoutes::from_settings(&config, &active)
                 .without_parent(None, None, &active)
         }
@@ -1285,9 +1287,15 @@ fn default_model(
 }
 
 fn is_compat_deployment(profile: &ProviderCatalogEntry, model: &str) -> bool {
-    let kind = profile.provider.unwrap_or_else(|| ProviderKind::from_format(profile.api_format));
+    let kind = profile
+        .provider
+        .unwrap_or_else(|| ProviderKind::from_format(profile.api_format));
     !kind.is_anthropic_messages()
-        && profile.model.iter().chain(&profile.saved_models).any(|id| id.trim() == model)
+        && profile
+            .model
+            .iter()
+            .chain(&profile.saved_models)
+            .any(|id| id.trim() == model)
 }
 
 fn configured_provider_for_model(
@@ -1390,10 +1398,10 @@ impl ModelEnvironment {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct ModelDefaults {
-    sonnet: String,
-    sonnet46: String,
-    opus: String,
-    haiku: String,
+    balance: String,
+    current_balance: String,
+    quality: String,
+    fast: String,
     settings: Value,
     /// The account facts `getDefaultMainLoopModelSetting()` branches on. Built
     /// from the environment in [`Self::new`] and refined by [`Self::with_account`]
@@ -1403,16 +1411,6 @@ struct ModelDefaults {
     /// first-party Opus 4.0/4.1 remap.
     legacy_remap: bool,
 }
-
-/// `LEGACY_OPUS_FIRSTPARTY` (`model.ts:657-662`), compared against the
-/// LOWERCASED base model — `modelString` is derived from `normalizedModel`
-/// (`model.ts:530-533`) before the remap test.
-const LEGACY_OPUS_FIRSTPARTY: &[&str] = &[
-    "claude-opus-4-20250514",
-    "claude-opus-4-1-20250805",
-    "claude-opus-4-0",
-    "claude-opus-4-1",
-];
 
 /// The four inputs `getDefaultMainLoopModelSetting()` (`model.ts:195-217`) needs,
 /// and nothing else.
@@ -1637,7 +1635,7 @@ impl ModelDefaults {
                         .to_owned()
                 })
         };
-        let (sonnet, opus, haiku) = match kind {
+        let (balance, quality, fast) = match kind {
             ProviderKind::Bedrock => (
                 "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
                 "us.anthropic.claude-opus-4-6-v1",
@@ -1655,16 +1653,16 @@ impl ModelDefaults {
             ),
         };
         Self {
-            sonnet: model(
+            balance: model(
                 if first_party(kind) {
                     "claude-sonnet-4-6"
                 } else {
                     "claude-sonnet-4-5-20250929"
                 },
-                sonnet,
+                balance,
                 "ANTHROPIC_DEFAULT_SONNET_MODEL",
             ),
-            sonnet46: settings["modelOverrides"]
+            current_balance: settings["modelOverrides"]
                 .get("claude-sonnet-4-6")
                 .and_then(Value::as_str)
                 .unwrap_or(match kind {
@@ -1672,10 +1670,10 @@ impl ModelDefaults {
                     _ => "claude-sonnet-4-6",
                 })
                 .to_owned(),
-            opus: model("claude-opus-4-6", opus, "ANTHROPIC_DEFAULT_OPUS_MODEL"),
-            haiku: model(
+            quality: model("claude-opus-4-6", quality, "ANTHROPIC_DEFAULT_OPUS_MODEL"),
+            fast: model(
                 "claude-haiku-4-5-20251001",
-                haiku,
+                fast,
                 "ANTHROPIC_DEFAULT_HAIKU_MODEL",
             ),
             settings: settings.clone(),
@@ -1697,24 +1695,19 @@ impl ModelDefaults {
     /// `getDefaultMainLoopModel()` (`model.ts:223-225`) —
     /// `parseUserSpecifiedModel(getDefaultMainLoopModelSetting())`.
     ///
-    /// The tier string is a CONCRETE model id with an optional `[1m]` marker, so
-    /// running it back through [`Self::resolve`] is legacy's alias resolver
-    /// seeing a full name: it preserves the suffix and passes the id through
-    /// unchanged. The one case where the two differ is a configured
-    /// `modelOverrides` entry, which is exactly what legacy's
-    /// `applyModelOverrides` does to a default id too.
+    /// The default is a capability plus an optional context marker. Resolution
+    /// applies `modelSelection`, provider defaults and `modelOverrides` in one
+    /// provider-neutral path.
     fn default_model(&self) -> String {
         self.resolve(&self.default_model_setting())
     }
 
-    /// `getDefaultMainLoopModelSetting()` (`model.ts:195-217`) — the ladder, in
-    /// legacy's order. Quoted clause by clause above [`AccountTier`].
+    /// `getDefaultMainLoopModelSetting()` in capability form. Resolving the
+    /// capability through `modelSelection` lets every provider bind its own
+    /// deployment.
     fn default_model_setting(&self) -> String {
         if self.tier.ant {
-            // `getAntModelOverrideConfig()?.defaultModel ?? getDefaultOpusModel()
-            // + '[1m]'`: the GrowthBook override is unreachable here (see
-            // [`AccountTier`]), so the ant answer is the suffix literal.
-            return format!("{}[1m]", self.opus);
+            return format!("{}[1m]", ModelTier::Quality.as_str());
         }
         if self.tier.is_max() || self.tier.is_team_premium() {
             let suffix = if self.tier.opus_1m_merge_enabled() {
@@ -1722,12 +1715,15 @@ impl ModelDefaults {
             } else {
                 ""
             };
-            return format!("{}{suffix}", self.opus);
+            return format!("{}{suffix}", ModelTier::Quality.as_str());
         }
-        // PAYG (1P and 3P), Enterprise, Team Standard, Pro.
-        self.sonnet.clone()
+        ModelTier::Balance.as_str().to_owned()
     }
-    fn resolve_profile_model(&self, model: &str, profile: Option<&ProviderCatalogEntry>) -> Result<String> {
+    fn resolve_profile_model(
+        &self,
+        model: &str,
+        profile: Option<&ProviderCatalogEntry>,
+    ) -> Result<String> {
         if profile.is_some_and(|entry| is_compat_deployment(entry, model)) {
             if !compat_deployment_allowed(model, &self.settings) {
                 bail!("model is not available; your organization restricts model selection");
@@ -1741,14 +1737,29 @@ impl ModelDefaults {
         self.resolve_inner(model, &mut Vec::new())
     }
     fn resolve_inner(&self, model: &str, visited: &mut Vec<ModelTier>) -> String {
-        let (base, suffix) = strip_context(model.trim());
-        let lower = base.to_ascii_lowercase();
-        let (tier, fallback) = match lower.as_str() {
-            "sonnet" | "opusplan" => (Some(ModelTier::Balance), Some(&self.sonnet)),
-            "opus" => (Some(ModelTier::Quality), Some(&self.opus)),
-            "haiku" => (Some(ModelTier::Fast), Some(&self.haiku)),
-            "best" => (None, Some(&self.opus)),
-            _ => (None, None),
+        let (base, suffix) = crate::model_tiers::split_context_suffix(model);
+        if crate::model_tiers::legacy_remap_capability(base).is_some() {
+            if self.tier.first_party && self.legacy_remap {
+                return crate::model_tiers::with_context(&self.quality, suffix);
+            }
+            return model.trim().to_owned();
+        }
+        let (tier, fallback) = match crate::model_tiers::model_alias(&self.settings, base) {
+            Some(crate::model_tiers::ModelAliasTarget::Tier(tier)) => {
+                (Some(tier), Some(self.default_for_tier(tier)))
+            }
+            Some(crate::model_tiers::ModelAliasTarget::Best) => {
+                return self.quality.clone();
+            }
+            Some(crate::model_tiers::ModelAliasTarget::Plan) => {
+                (Some(ModelTier::Balance), Some(&self.balance))
+            }
+            Some(crate::model_tiers::ModelAliasTarget::Model {
+                model: configured, ..
+            }) => {
+                return crate::model_tiers::with_context(&configured, suffix);
+            }
+            None => (None, None),
         };
         if let Some(tier) = tier {
             if !visited.contains(&tier) {
@@ -1772,64 +1783,32 @@ impl ModelDefaults {
                 }
             }
         }
-        // `case 'best': return getBestModel()` (`model.ts:557-558`): unlike the
-        // other aliases, `best` does not carry the context suffix.
-        if lower == "best" {
-            return self.opus.clone();
-        }
-        // `model.ts:563-574`: first-party Opus 4.0/4.1 are no longer available
-        // and silently remap to the current Opus default; 3P keeps the pinned
-        // id, and `CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP` opts out entirely.
-        if self.tier.first_party
-            && self.legacy_remap
-            && LEGACY_OPUS_FIRSTPARTY.contains(&lower.as_str())
-        {
-            return format!("{}{suffix}", self.opus);
-        }
         fallback
-            .map(|model| format!("{model}{suffix}"))
+            .map(|model| crate::model_tiers::with_context(model, suffix))
             .unwrap_or_else(|| model.trim().to_owned())
+    }
+
+    fn default_for_tier(&self, tier: ModelTier) -> &String {
+        match tier {
+            ModelTier::Fast => &self.fast,
+            ModelTier::Balance => &self.balance,
+            ModelTier::Quality => &self.quality,
+        }
     }
 }
 
 fn strip_context(model: &str) -> (&str, &str) {
-    if model.ends_with(']') {
-        if let Some(index) = model.rfind('[') {
-            let suffix = &model[index + 1..model.len() - 1];
-            let digits = suffix.strip_suffix(['k', 'K', 'm', 'M']).unwrap_or(suffix);
-            if !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) {
-                return (&model[..index], &model[index..]);
-            }
-        }
-    }
-    (model, "")
+    crate::model_tiers::split_context_suffix(model)
 }
 
-/// Legacy `MODEL_ALIASES` (`src/utils/model/aliases.ts:3-11`), in source order.
-///
-/// The `[1m]` entries are only reachable when `CLAUDE_CODE_DISABLE_1M_CONTEXT`
-/// is truthy: `parseModelContextSuffix` then returns `null` (`context.ts:46-48`),
-/// so `stripModelContextSuffix` hands the marker through instead of reducing it
-/// to the bare family name.
-const MODEL_ALIASES: &[&str] = &[
-    "sonnet",
-    "opus",
-    "haiku",
-    "best",
-    "sonnet[1m]",
-    "opus[1m]",
-    "opusplan",
-];
-
 /// Legacy `isModelAlias` (`aliases.ts:14-18`): strip a trailing context marker,
-/// lowercase, then compare against [`MODEL_ALIASES`].
+/// lowercase, then consult the single compatibility table in `model_tiers`.
 fn is_model_alias(model: &str, one_m_disabled: bool) -> bool {
-    let normalized = if one_m_disabled {
-        model.trim()
+    if one_m_disabled {
+        crate::model_tiers::is_legacy_alias_literal(model)
     } else {
-        strip_context(model.trim()).0
-    };
-    MODEL_ALIASES.contains(&normalized.to_ascii_lowercase().as_str())
+        crate::model_tiers::is_legacy_alias(strip_context(model.trim()).0)
+    }
 }
 
 /// Legacy `APIProvider` (`src/utils/model/providers.ts:4`).
@@ -1883,9 +1862,15 @@ fn resolve_overridden_model<'a>(model: &'a str, settings: &'a Value) -> &'a str 
 /// Gateway deployment IDs are opaque: a case variant, version suffix, family
 /// alias or modelOverrides entry does not authorize a different deployment.
 pub(crate) fn compat_deployment_allowed(model: &str, settings: &Value) -> bool {
-    settings.get("availableModels").and_then(Value::as_array).is_none_or(|entries| {
-        entries.iter().filter_map(Value::as_str).any(|entry| entry == model)
-    })
+    settings
+        .get("availableModels")
+        .and_then(Value::as_array)
+        .is_none_or(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|entry| entry == model)
+        })
 }
 
 fn model_allowed(model: &str, settings: &Value, defaults: &ModelDefaults) -> bool {
@@ -1900,7 +1885,7 @@ fn model_allowed(model: &str, settings: &Value, defaults: &ModelDefaults) -> boo
         .filter_map(Value::as_str)
         .map(|entry| entry.trim().to_ascii_lowercase())
         .collect::<Vec<_>>();
-    let family = |entry: &str| matches!(entry, "opus" | "sonnet" | "haiku");
+    let family = |entry: &str| crate::model_tiers::is_legacy_alias_literal(entry);
     let narrowed = |name: &str| {
         entries.iter().any(|entry| {
             !family(entry)
@@ -1912,9 +1897,7 @@ fn model_allowed(model: &str, settings: &Value, defaults: &ModelDefaults) -> boo
                 })
         })
     };
-    let resolved = strip_context(&resolve(&normalized))
-        .0
-        .to_ascii_lowercase();
+    let resolved = strip_context(&resolve(&normalized)).0.to_ascii_lowercase();
     if entries
         .iter()
         .any(|entry| entry == &normalized && (!family(entry) || !narrowed(entry)))
@@ -2102,7 +2085,9 @@ pub(crate) fn validate_model_locally(
             "Model '{normalized}' is not in the list of available models"
         ));
     }
-    if is_model_alias(normalized, env.truthy("CLAUDE_CODE_DISABLE_1M_CONTEXT")) {
+    if crate::model_tiers::configured_alias(settings, normalized).is_some()
+        || is_model_alias(normalized, env.truthy("CLAUDE_CODE_DISABLE_1M_CONTEXT"))
+    {
         return ModelValidation::Valid;
     }
     if env.get("ANTHROPIC_CUSTOM_MODEL_OPTION") == Some(normalized) {
@@ -2235,22 +2220,12 @@ fn effort_caps(
     model: &str,
     kind: ProviderKind,
     _defaults: &ModelDefaults,
-    env: &ModelEnvironment,
+    _env: &ModelEnvironment,
 ) -> ModelEffort {
-    let model_lower = model.to_ascii_lowercase();
-    let supported = env.truthy("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT")
-        || capability_override(model, "effort", kind, env).unwrap_or_else(|| {
-            model_lower.contains("opus-4-6")
-                || model_lower.contains("sonnet-4-6")
-                || (!["haiku", "sonnet", "opus"]
-                    .iter()
-                    .any(|name| model_lower.contains(name))
-                    && first_party(kind))
-        });
+    let supported = model_supports_effort_for_provider(model, kind);
     ModelEffort {
         supported,
-        supports_max: kind.is_anthropic_messages() && capability_override(model, "max_effort", kind, env)
-            .unwrap_or(model_lower.contains("opus-4-6")),
+        supports_max: supported,
         supports_none: supported
             && matches!(
                 kind,
@@ -2300,8 +2275,7 @@ fn configured_effort(
         level(merged)
     }?;
     match value.as_str()? {
-        "none" | "low" | "medium" | "high" => Some(value),
-        "max" if internal_user() => Some(value),
+        "none" | "low" | "medium" | "high" | "max" => Some(value),
         _ => None,
     }
 }
@@ -2312,7 +2286,7 @@ fn store_effort_level(user: &mut serde_json::Map<String, Value>, level: Option<&
             user.remove("effortLevel");
             user.insert(EFFORT_DISABLED.to_owned(), Value::Bool(true));
         }
-        Some(level @ ("low" | "medium" | "high" | "max")) if level != "max" || internal_user() => {
+        Some(level @ ("low" | "medium" | "high" | "max")) => {
             user.remove(EFFORT_DISABLED);
             user.insert("effortLevel".to_owned(), json!(level));
         }
@@ -2335,7 +2309,10 @@ fn parse_effort(value: &str) -> Option<Value> {
 }
 
 fn effort_text(value: &Value) -> Option<String> {
-    value.as_str().map(str::to_owned).or_else(|| value.as_i64().map(|n| n.to_string()))
+    value
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| value.as_i64().map(|n| n.to_string()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2351,12 +2328,18 @@ impl EffortEnv {
         if raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("unset") {
             Some(Self::Auto)
         } else {
-            parse_effort(raw).as_ref().and_then(effort_text).map(Self::Level)
+            parse_effort(raw)
+                .as_ref()
+                .and_then(effort_text)
+                .map(Self::Level)
         }
     }
 
     pub(crate) fn from_env() -> Option<Self> {
-        std::env::var("CLAUDE_CODE_EFFORT_LEVEL").ok().as_deref().and_then(Self::parse)
+        std::env::var("CLAUDE_CODE_EFFORT_LEVEL")
+            .ok()
+            .as_deref()
+            .and_then(Self::parse)
     }
 
     pub(crate) fn label(&self) -> &str {
@@ -2376,20 +2359,18 @@ impl EffortEnv {
 }
 
 fn applied_effort(
-    model: &str,
-    kind: ProviderKind,
+    _model: &str,
+    _kind: ProviderKind,
     app: Option<&Value>,
     env: &ModelEnvironment,
 ) -> Option<String> {
-    let env_effort = env.get("CLAUDE_CODE_EFFORT_LEVEL").and_then(EffortEnv::parse);
+    let env_effort = env
+        .get("CLAUDE_CODE_EFFORT_LEVEL")
+        .and_then(EffortEnv::parse);
     let app = app.and_then(effort_text);
     let value = EffortEnv::resolve(env_effort.as_ref(), app.as_deref())?;
-    if value == "max"
-        && !capability_override(model, "max_effort", kind, env)
-            .unwrap_or(model.to_ascii_lowercase().contains("opus-4-6"))
-    {
-        return Some("high".to_owned());
-    }
+    // Keep the selected level in the request model. Wire adapters map `max`
+    // only when their exact model cannot accept it, and report that mapping.
     Some(value.to_owned())
 }
 
@@ -2688,13 +2669,20 @@ mod tests {
             }
             let options = Options::try_parse_from(args).unwrap();
             let initial = Settings::load(&options).unwrap();
-            let mut runtime = ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
+            let mut runtime =
+                ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
             let mut client = ApiClient::new(initial).unwrap();
             runtime.reconcile_client(&options, &mut client).unwrap();
-            assert_eq!(client.send(&[Message::user("model ID")]).unwrap(), "runtime-ok");
+            assert_eq!(
+                client.send(&[Message::user("model ID")]).unwrap(),
+                "runtime-ok"
+            );
             let request = received.join().unwrap();
             let (_, body) = request.split_once("\r\n\r\n").unwrap();
-            assert_eq!(serde_json::from_str::<Value>(body).unwrap()["model"], expected);
+            assert_eq!(
+                serde_json::from_str::<Value>(body).unwrap()["model"],
+                expected
+            );
             assert_eq!(read_document(&file).unwrap(), profile);
         }
     }
@@ -2707,33 +2695,61 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("providers.json");
         let (url, received) = server();
-        write_document(&file, &json!({"current_provider_id":"local", "providers":[{
-            "id":"local", "api_format":"openai", "base_url":url,
-            "api_key_env":"CLAUDEX_RUNTIME_FIXTURE_A_KEY"
-        }]})).unwrap();
-        let options = Options::try_parse_from(["claudex", "--settings", file.to_str().unwrap()]).unwrap();
+        write_document(
+            &file,
+            &json!({"current_provider_id":"local", "providers":[{
+                "id":"local", "api_format":"openai", "base_url":url,
+                "api_key_env":"CLAUDEX_RUNTIME_FIXTURE_A_KEY"
+            }]}),
+        )
+        .unwrap();
+        let options =
+            Options::try_parse_from(["claudex", "--settings", file.to_str().unwrap()]).unwrap();
         let initial = Settings::load(&options).unwrap();
         assert_eq!(initial.model, "Lab/EnvChosen");
         let mut runtime = ModelRuntime::with_paths(&options, &initial, paths(root.path())).unwrap();
         let mut client = ApiClient::new(initial).unwrap();
         runtime.reconcile_client(&options, &mut client).unwrap();
-        assert_eq!(client.send(&[Message::user("inherit")]).unwrap(), "runtime-ok");
+        assert_eq!(
+            client.send(&[Message::user("inherit")]).unwrap(),
+            "runtime-ok"
+        );
         let request = received.join().unwrap();
         let (_, body) = request.split_once("\r\n\r\n").unwrap();
-        assert_eq!(serde_json::from_str::<Value>(body).unwrap()["model"], "Lab/EnvChosen");
+        assert_eq!(
+            serde_json::from_str::<Value>(body).unwrap()["model"],
+            "Lab/EnvChosen"
+        );
     }
 
     #[test]
     fn compat_deployment_policy_does_not_expand_a_literal_id_to_an_allowed_alias_target() {
-        let settings = json!({"availableModels":["Lab/Allowed"], "modelSelection":{"quality":"Lab/Allowed"}});
-        let defaults = ModelDefaults::new(ProviderKind::OpenAiChat, &settings, &ModelEnvironment::default());
+        let settings =
+            json!({"availableModels":["Lab/Allowed"], "modelSelection":{"quality":"Lab/Allowed"}});
+        let defaults = ModelDefaults::new(
+            ProviderKind::OpenAiChat,
+            &settings,
+            &ModelEnvironment::default(),
+        );
         let profile = ProviderCatalogEntry {
-            id: "local".into(), name: "Local".into(), api_format: config::ApiFormat::Openai,
-            provider: None, base_url: None, model: Some("opus".into()),
-            saved_models: Vec::new(), has_api_key: false,
+            id: "local".into(),
+            name: "Local".into(),
+            api_format: config::ApiFormat::Openai,
+            provider: None,
+            base_url: None,
+            model: Some("opus".into()),
+            saved_models: Vec::new(),
+            has_api_key: false,
         };
-        assert_eq!(defaults.resolve_profile_model("opus", None).unwrap(), "Lab/Allowed");
-        assert!(defaults.resolve_profile_model("opus", Some(&profile)).is_err());
+        assert_eq!(
+            defaults.resolve_profile_model("opus", None).unwrap(),
+            "Lab/Allowed"
+        );
+        assert!(
+            defaults
+                .resolve_profile_model("opus", Some(&profile))
+                .is_err()
+        );
         assert!(compat_deployment_allowed("Lab/Allowed", &settings));
     }
 
@@ -2766,7 +2782,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_levels_persist_and_max_stays_session_only() {
+    fn effort_levels_persist_including_max() {
         let root = tempfile::tempdir().unwrap();
         let mut options = effort_options(&[]);
         let initial = settings(root.path(), "http://127.0.0.1:1", "shared");
@@ -2780,18 +2796,17 @@ mod tests {
         assert_eq!(options.effort.as_deref(), Some("low"));
         assert_eq!(runtime.app_effort_level().as_deref(), Some("low"));
 
-        if env::var("USER_TYPE").as_deref() != Ok("ant") {
-            assert!(!runtime.set_effort_level(&mut options, Some("max")).unwrap());
-            let stored: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-            assert_eq!(
-                stored["effortLevel"],
-                json!("low"),
-                "a session-only max must not rewrite the stored level"
-            );
-            assert_eq!(options.effort.as_deref(), Some("max"));
-        }
+        assert!(runtime.set_effort_level(&mut options, Some("max")).unwrap());
+        let stored: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(stored["effortLevel"], json!("max"));
+        assert_eq!(options.effort.as_deref(), Some("max"));
+        assert_eq!(runtime.request_effort().as_deref(), Some("max"));
 
-        assert!(runtime.set_effort_level(&mut options, Some("none")).unwrap());
+        assert!(
+            runtime
+                .set_effort_level(&mut options, Some("none"))
+                .unwrap()
+        );
         assert_eq!(runtime.app_effort_level().as_deref(), Some("none"));
         assert!(runtime.set_effort_level(&mut options, None).unwrap());
         assert!(options.effort.is_none());
@@ -2875,7 +2890,11 @@ mod tests {
         let mut client = ApiClient::new(initial).unwrap();
         client.set_credentials("fake-refreshed", false);
         runtime
-            .apply(&mut options, &mut client, pick(ModelPickerOrigin::Hotkey, None, None))
+            .apply(
+                &mut options,
+                &mut client,
+                pick(ModelPickerOrigin::Hotkey, None, None),
+            )
             .unwrap();
         assert!(options.model.is_none());
         assert!(options.effort.is_none());
@@ -3001,9 +3020,15 @@ mod tests {
 
     fn effort_options(extra: &[&str]) -> Options {
         Options::try_parse_from(
-            ["claudex", "--settings", "{}", "--setting-sources", "user,project"]
-                .into_iter()
-                .chain(extra.iter().copied()),
+            [
+                "claudex",
+                "--settings",
+                "{}",
+                "--setting-sources",
+                "user,project",
+            ]
+            .into_iter()
+            .chain(extra.iter().copied()),
         )
         .unwrap()
     }
@@ -3020,7 +3045,10 @@ mod tests {
             ModelPickerOrigin::SlashCommand,
         );
         picker.focus_key(model);
-        assert_eq!(picker.focused_option().unwrap().model.as_deref(), Some(model));
+        assert_eq!(
+            picker.focused_option().unwrap().model.as_deref(),
+            Some(model)
+        );
         for input in inputs {
             assert_eq!(picker.apply(input.clone()), PickerOutcome::Redraw);
         }
@@ -3050,7 +3078,9 @@ mod tests {
             }
             write_document(&paths.user_settings_file(), &user).unwrap();
             if let Some(level) = project {
-                let file = paths.project_settings_file(config::SettingSource::Project).unwrap();
+                let file = paths
+                    .project_settings_file(config::SettingSource::Project)
+                    .unwrap();
                 write_document(&file, &json!({"effortLevel":level})).unwrap();
             }
             let mut options = match cli {
@@ -3090,7 +3120,7 @@ mod tests {
             &mut options,
             &mut client,
             "chosen",
-            &[PickerInput::IncreaseEffort],
+            &[PickerInput::IncreaseEffort, PickerInput::IncreaseEffort],
         );
         assert_eq!(options.effort.as_deref(), Some("none"));
         assert_eq!(runtime.app_effort_level().as_deref(), Some("none"));
@@ -3148,7 +3178,7 @@ mod tests {
     }
 
     #[test]
-    fn picker_effort_manual_max_obeys_session_only_persistence() {
+    fn picker_effort_manual_max_is_persisted_for_non_internal_users() {
         let root = tempfile::tempdir().unwrap();
         let paths = paths(root.path());
         let file = paths.user_settings_file();
@@ -3168,21 +3198,17 @@ mod tests {
             &[PickerInput::IncreaseEffort],
         );
         let stored = fs::read(&file).unwrap();
-        let expected = if internal_user() { "max" } else { "low" };
-        assert_eq!(read_document(&file).unwrap()["effortLevel"], expected);
-        if !internal_user() {
-            assert_eq!(stored, original);
-        }
+        assert_eq!(read_document(&file).unwrap()["effortLevel"], "max");
         accept_effort_picker(&mut runtime, &mut options, &mut client, model, &[]);
         assert_eq!(options.effort.as_deref(), Some("max"));
         assert_eq!(runtime.app_effort_level().as_deref(), Some("max"));
         assert_eq!(fs::read(&file).unwrap(), stored);
         let restarted = ModelRuntime::with_paths(&effort_options(&[]), &initial, paths).unwrap();
-        assert_eq!(restarted.app_effort_level().as_deref(), Some(expected));
+        assert_eq!(restarted.app_effort_level().as_deref(), Some("max"));
     }
 
     #[test]
-    fn api_key_payg_fallback_and_unknown_oauth_do_not_invent_entitlements() {
+    fn capability_rows_resolve_deployments_without_family_literals_or_invented_context() {
         let env = ModelEnvironment::default();
         let defaults = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &env);
         let rows = default_options(ProviderKind::Anthropic, &defaults, &env, false, false);
@@ -3190,14 +3216,88 @@ mod tests {
             rows.iter()
                 .map(|row| row.model.as_deref())
                 .collect::<Vec<_>>(),
-            [None, Some("sonnet[1m]"), Some("opus[1m]"), Some("haiku")]
+            [
+                None,
+                Some("claude-haiku-4-5-20251001"),
+                Some("claude-sonnet-4-6"),
+                Some("claude-opus-4-6"),
+            ]
         );
+        assert_eq!(rows[0].label, "Default (recommended)");
+        assert!(
+            rows[0]
+                .description
+                .starts_with("Use the default model (currently Sonnet 4.6)")
+        );
+        assert!(
+            rows[0].description.contains("per Mtok"),
+            "the first-party Default row keeps its pricing suffix"
+        );
+        for (row, capability, description) in [
+            (&rows[1], "Fast", "Fastest"),
+            (&rows[2], "Balance", "Best for everyday tasks"),
+            (&rows[3], "Quality", "Most capable"),
+        ] {
+            assert!(
+                row.label.starts_with(&format!("{capability} · ")),
+                "expected the capability name in the label, got {:?}",
+                row.label
+            );
+            assert_eq!(row.description, description);
+            assert!(
+                row.model
+                    .as_deref()
+                    .is_some_and(|model| !model.contains("[1m]"))
+            );
+        }
+        // An unknown OAuth account no longer changes which rows exist: there is
+        // no synthetic 1M row to suppress.
         let unknown_oauth = default_options(ProviderKind::Anthropic, &defaults, &env, true, false);
-        assert!(unknown_oauth.iter().all(|row| {
-            row.model
-                .as_deref()
-                .is_none_or(|model| !model.contains("[1m]"))
+        assert_eq!(
+            unknown_oauth
+                .iter()
+                .map(|row| row.model.as_deref())
+                .collect::<Vec<_>>(),
+            rows.iter()
+                .map(|row| row.model.as_deref())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn capability_rows_keep_configured_context_and_skip_missing_tiers() {
+        let env = ModelEnvironment::default();
+        let settings = json!({"modelSelection":{"quality":"claude-opus-4-6[1m]"}});
+        let defaults = ModelDefaults::new(ProviderKind::Anthropic, &settings, &env);
+        let rows = default_options(ProviderKind::Anthropic, &defaults, &env, false, false);
+        let quality = rows.last().unwrap();
+        assert_eq!(quality.model.as_deref(), Some("claude-opus-4-6[1m]"));
+        assert!(
+            quality.label.contains("1M context"),
+            "the configured context suffix comes from the deployment, not a literal: {:?}",
+            quality.label
+        );
+
+        // A third-party provider gets the same capability rows, never a
+        // family-named substitute, and its Default row carries no first-party
+        // price.
+        let bedrock = ModelDefaults::new(ProviderKind::Bedrock, &json!({}), &env);
+        let rows = default_options(ProviderKind::Bedrock, &bedrock, &env, false, true);
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|row| {
+            row.model.as_deref().is_none_or(|model| {
+                model != "sonnet" && model != "opus" && model != "haiku" && !model.contains("[1m]")
+            })
         }));
+        assert!(!rows[0].description.contains("per Mtok"));
+
+        let missing_fast = ModelDefaults {
+            fast: String::new(),
+            ..bedrock
+        };
+        let rows = default_options(ProviderKind::Bedrock, &missing_fast, &env, false, false);
+        assert_eq!(rows.len(), 3, "an unresolvable capability is skipped");
+        assert_eq!(rows[1].label.split(" · ").next(), Some("Balance"));
     }
 
     #[test]
@@ -3220,7 +3320,7 @@ mod tests {
     }
 
     #[test]
-    fn effort_unknown_direct_provider_differs_from_cloud_and_max_is_clamped() {
+    fn effort_runtime_preserves_max_for_the_wire_adapter() {
         let env = ModelEnvironment::default();
         let defaults = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &env);
         assert!(effort_caps("custom-fixture", ProviderKind::Anthropic, &defaults, &env).supported);
@@ -3239,7 +3339,7 @@ mod tests {
                 &env
             )
             .as_deref(),
-            Some("high")
+            Some("max")
         );
         assert_eq!(
             applied_effort(
@@ -3262,7 +3362,7 @@ mod tests {
             (Some(" AuTo "), Some("auto"), None),
             (Some(" UNset "), Some("auto"), None),
             (Some(" NoNe "), Some("none"), Some("none")),
-            (Some(" MAX "), Some("max"), Some("high")),
+            (Some(" MAX "), Some("max"), Some("max")),
             (Some(" +0042 "), Some("42"), Some("42")),
             (Some("-7"), Some("-7"), Some("-7")),
             (Some("0"), Some("0"), Some("0")),
@@ -3272,8 +3372,22 @@ mod tests {
         ] {
             let parsed = raw.and_then(EffortEnv::parse);
             assert_eq!(parsed.as_ref().map(EffortEnv::label), label, "{raw:?}");
-            let env = ModelEnvironment(raw.into_iter().map(|s| ("CLAUDE_CODE_EFFORT_LEVEL".into(), s.into())).collect());
-            assert_eq!(applied_effort("custom", ProviderKind::OpenAiChat, Some(&json!("low")), &env).as_deref(), request, "{raw:?}");
+            let env = ModelEnvironment(
+                raw.into_iter()
+                    .map(|s| ("CLAUDE_CODE_EFFORT_LEVEL".into(), s.into()))
+                    .collect(),
+            );
+            assert_eq!(
+                applied_effort(
+                    "custom",
+                    ProviderKind::OpenAiChat,
+                    Some(&json!("low")),
+                    &env
+                )
+                .as_deref(),
+                request,
+                "{raw:?}"
+            );
         }
     }
 
@@ -3351,9 +3465,9 @@ mod tests {
             .collect(),
         );
         let defaults = ModelDefaults::new(ProviderKind::Anthropic, &settings, &empty);
-        assert_eq!(defaults.sonnet, "claude-sonnet-4-6");
-        assert_eq!(defaults.opus, "claude-opus-4-6");
-        assert_eq!(defaults.haiku, "claude-haiku-4-5-20251001");
+        assert_eq!(defaults.balance, "claude-sonnet-4-6");
+        assert_eq!(defaults.quality, "claude-opus-4-6");
+        assert_eq!(defaults.fast, "claude-haiku-4-5-20251001");
         assert_eq!(defaults.default_model(), "claude-sonnet-4-6");
         assert!(!defaults.default_model().is_empty());
 
@@ -3365,7 +3479,7 @@ mod tests {
         );
         let defaults = ModelDefaults::new(ProviderKind::Anthropic, &settings, &whitespace);
         assert_eq!(
-            defaults.sonnet, " ",
+            defaults.balance, " ",
             "`\" \"` is truthy in JS, so it must NOT fall through to the default"
         );
     }
@@ -3840,6 +3954,31 @@ mod tests {
             "us.anthropic.claude-opus-4-6-v1",
             "`best` still drops the suffix on 3P"
         );
+    }
+
+    #[test]
+    fn configured_aliases_resolve_to_capabilities_or_opaque_deployments() {
+        let settings = json!({
+            "modelAliases": {
+                "review": "quality",
+                "fast-lane": "Org/Fast-v2",
+                "unknown-vendor-model": "claude-opus-9-9"
+            },
+            "modelSelection": {"quality": "Org/Quality-v3"}
+        });
+        let defaults = ModelDefaults::new(
+            ProviderKind::Anthropic,
+            &settings,
+            &ModelEnvironment::default(),
+        );
+        assert_eq!(defaults.resolve("review"), "Org/Quality-v3");
+        assert_eq!(defaults.resolve("fast-lane"), "Org/Fast-v2");
+        assert_eq!(
+            defaults.resolve("unknown-vendor-model"),
+            "claude-opus-9-9",
+            "an explicit alias value is final even when it looks vendor-specific"
+        );
+        assert_eq!(defaults.resolve("claude-opus-9-9"), "claude-opus-9-9");
     }
 
     #[test]

@@ -3,13 +3,9 @@
 //! Provides health checks, status monitoring, and degradation detection
 //! for running agents. Enables proactive issue detection and intervention.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
-
-use crate::agent_execution::{AgentExecutionContext, ResourceUsage};
-use crate::agent_metrics::AgentMetrics;
+use crate::agent_execution::AgentExecutionContext;
 
 /// Severity level for health issues
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -120,7 +116,7 @@ impl HealthStatus {
             return 100.0;
         }
 
-        let mut score = 100.0;
+        let mut score: f64 = 100.0;
         for check in checks {
             if !check.passed {
                 let deduction = match check.severity {
@@ -177,7 +173,7 @@ impl HealthStatus {
 
 /// Health check trait
 pub trait HealthCheck: Send + Sync {
-    fn check(&self, context: &AgentExecutionContext) -> HealthCheckResult;
+    fn check(&mut self, context: &mut AgentExecutionContext) -> HealthCheckResult;
     fn name(&self) -> &str;
 }
 
@@ -189,11 +185,14 @@ impl HealthCheck for ResourceHealthCheck {
         "resource_usage"
     }
 
-    fn check(&self, context: &AgentExecutionContext) -> HealthCheckResult {
+    fn check(&mut self, context: &mut AgentExecutionContext) -> HealthCheckResult {
         let limit_check = match context.check_limits() {
             Ok(check) => check,
             Err(e) => {
-                return HealthCheckResult::error(self.name(), &format!("Limit check failed: {}", e));
+                return HealthCheckResult::error(
+                    self.name(),
+                    &format!("Limit check failed: {}", e),
+                );
             }
         };
 
@@ -245,15 +244,22 @@ impl HealthCheck for TimeoutHealthCheck {
         "timeout"
     }
 
-    fn check(&self, context: &AgentExecutionContext) -> HealthCheckResult {
+    fn check(&mut self, context: &mut AgentExecutionContext) -> HealthCheckResult {
         if context.is_deadline_exceeded() {
             return HealthCheckResult::critical(self.name(), "Deadline exceeded");
         }
 
         if let Some(limit) = context.limits.max_duration {
-            let elapsed = context.usage.elapsed;
-            let remaining_pct = ((limit.as_secs_f64() - elapsed.as_secs_f64()) / limit.as_secs_f64())
-                * 100.0;
+            if limit.is_zero() {
+                return HealthCheckResult::critical(
+                    self.name(),
+                    "Configured duration limit is zero",
+                );
+            }
+            let remaining = context
+                .time_remaining()
+                .unwrap_or_else(|| limit.saturating_sub(context.start_time.elapsed()));
+            let remaining_pct = (remaining.as_secs_f64() / limit.as_secs_f64()) * 100.0;
 
             if remaining_pct < self.warning_threshold {
                 return HealthCheckResult::warning(
@@ -274,7 +280,7 @@ impl HealthCheck for TimeoutHealthCheck {
 
 /// Check error rate
 pub struct ErrorRateHealthCheck {
-    error_threshold: f64,   // percentage
+    error_threshold: f64,    // percentage
     critical_threshold: f64, // percentage
 }
 
@@ -298,7 +304,7 @@ impl HealthCheck for ErrorRateHealthCheck {
         "error_rate"
     }
 
-    fn check(&self, context: &AgentExecutionContext) -> HealthCheckResult {
+    fn check(&mut self, context: &mut AgentExecutionContext) -> HealthCheckResult {
         let metrics = match context.metrics.lock() {
             Ok(m) => m,
             Err(_) => return HealthCheckResult::error(self.name(), "Failed to lock metrics"),
@@ -309,8 +315,7 @@ impl HealthCheck for ErrorRateHealthCheck {
             return HealthCheckResult::ok(self.name(), "No operations yet");
         }
 
-        let error_rate =
-            (metrics.errors_encountered as f64 / total_ops as f64) * 100.0;
+        let error_rate = (metrics.errors_encountered as f64 / total_ops as f64) * 100.0;
 
         if error_rate >= self.critical_threshold {
             return HealthCheckResult::critical(
@@ -326,10 +331,7 @@ impl HealthCheck for ErrorRateHealthCheck {
             );
         }
 
-        HealthCheckResult::ok(
-            self.name(),
-            &format!("Error rate: {:.1}%", error_rate),
-        )
+        HealthCheckResult::ok(self.name(), &format!("Error rate: {:.1}%", error_rate))
     }
 }
 
@@ -359,9 +361,29 @@ impl HealthCheck for ResponseTimeHealthCheck {
         "response_time"
     }
 
-    fn check(&self, _context: &AgentExecutionContext) -> HealthCheckResult {
-        // Placeholder - would need turn timing data
-        HealthCheckResult::ok(self.name(), "Response time normal")
+    fn check(&mut self, context: &mut AgentExecutionContext) -> HealthCheckResult {
+        let metrics = match context.metrics.lock() {
+            Ok(metrics) => metrics,
+            Err(_) => return HealthCheckResult::error(self.name(), "Failed to lock metrics"),
+        };
+        let Some(last) = metrics.last_turn_duration else {
+            return HealthCheckResult::ok(self.name(), "No completed turns yet");
+        };
+        let baseline = *self.baseline.get_or_insert(last);
+        if baseline.is_zero() {
+            return HealthCheckResult::ok(self.name(), &format!("Last response: {:?}", last));
+        }
+        let ratio = last.as_secs_f64() / baseline.as_secs_f64();
+        if ratio >= self.degradation_threshold {
+            return HealthCheckResult::warning(
+                self.name(),
+                &format!(
+                    "Response time degraded {:.1}x from {:?} to {:?}",
+                    ratio, baseline, last
+                ),
+            );
+        }
+        HealthCheckResult::ok(self.name(), &format!("Last response: {:?}", last))
     }
 }
 
@@ -391,7 +413,7 @@ impl HealthCheck for MemoryHealthCheck {
         "memory"
     }
 
-    fn check(&self, context: &AgentExecutionContext) -> HealthCheckResult {
+    fn check(&mut self, context: &mut AgentExecutionContext) -> HealthCheckResult {
         if let Some(limit) = context.limits.max_memory_mb {
             let used = context.usage.peak_memory_mb;
             let usage_pct = (used as f64 / limit as f64) * 100.0;
@@ -399,14 +421,20 @@ impl HealthCheck for MemoryHealthCheck {
             if usage_pct >= self.critical_threshold {
                 return HealthCheckResult::critical(
                     self.name(),
-                    &format!("Critical memory usage: {:.1}% ({}MB/{}MB)", usage_pct, used, limit),
+                    &format!(
+                        "Critical memory usage: {:.1}% ({}MB/{}MB)",
+                        usage_pct, used, limit
+                    ),
                 );
             }
 
             if usage_pct >= self.warning_threshold {
                 return HealthCheckResult::warning(
                     self.name(),
-                    &format!("High memory usage: {:.1}% ({}MB/{}MB)", usage_pct, used, limit),
+                    &format!(
+                        "High memory usage: {:.1}% ({}MB/{}MB)",
+                        usage_pct, used, limit
+                    ),
                 );
             }
 
@@ -443,10 +471,10 @@ impl CompositeHealthCheck {
             .add_check(Box::new(MemoryHealthCheck::default()))
     }
 
-    pub fn check_all(&self, context: &AgentExecutionContext) -> HealthStatus {
+    pub fn check_all(&mut self, context: &mut AgentExecutionContext) -> HealthStatus {
         let results: Vec<HealthCheckResult> = self
             .checks
-            .iter()
+            .iter_mut()
             .map(|check| check.check(context))
             .collect();
 
@@ -476,7 +504,7 @@ impl HealthMonitor {
         }
     }
 
-    pub fn check(&mut self, context: &AgentExecutionContext) -> HealthStatus {
+    pub fn check(&mut self, context: &mut AgentExecutionContext) -> HealthStatus {
         let status = self.checker.check_all(context);
 
         self.history.push(status.clone());
@@ -499,7 +527,13 @@ impl HealthMonitor {
             return false;
         }
 
-        let recent: Vec<f64> = self.history.iter().rev().take(3).map(|s| s.overall_score).collect();
+        let recent: Vec<f64> = self
+            .history
+            .iter()
+            .rev()
+            .take(3)
+            .map(|s| s.overall_score)
+            .collect();
 
         // Check if score is consistently decreasing
         recent.windows(2).all(|w| w[0] < w[1])
@@ -519,14 +553,15 @@ impl HealthMonitor {
             return "stable";
         }
 
+        let recent_count = self.history.len().min(5);
         let recent_avg = self
             .history
             .iter()
             .rev()
-            .take(5)
+            .take(recent_count)
             .map(|s| s.overall_score)
             .sum::<f64>()
-            / 5.0;
+            / recent_count as f64;
 
         let overall_avg = self.average_score();
 
@@ -585,12 +620,12 @@ mod tests {
         context.limits.max_turns = Some(10);
         context.usage.turns = 5;
 
-        let check = ResourceHealthCheck;
-        let result = check.check(&context);
+        let mut check = ResourceHealthCheck;
+        let result = check.check(&mut context);
         assert!(result.passed);
 
         context.usage.turns = 15;
-        let result = check.check(&context);
+        let result = check.check(&mut context);
         assert!(!result.passed);
         assert_eq!(result.severity, Severity::Critical);
     }
@@ -599,35 +634,35 @@ mod tests {
     fn test_timeout_health_check() {
         let mut context = test_context();
         context.limits.max_duration = Some(Duration::from_secs(100));
-        context.usage.elapsed = Duration::from_secs(10);
+        context.set_timeout(Duration::from_secs(80));
 
-        let check = TimeoutHealthCheck::new(20.0);
-        let result = check.check(&context);
+        let mut check = TimeoutHealthCheck::new(20.0);
+        let result = check.check(&mut context);
         assert!(result.passed);
 
-        context.usage.elapsed = Duration::from_secs(90);
-        let result = check.check(&context);
+        context.set_timeout(Duration::from_secs(10));
+        let result = check.check(&mut context);
         assert!(!result.passed);
         assert_eq!(result.severity, Severity::Warning);
     }
 
     #[test]
     fn test_composite_check() {
-        let context = test_context();
-        let checker = CompositeHealthCheck::with_defaults();
-        let status = checker.check_all(&context);
+        let mut context = test_context();
+        let mut checker = CompositeHealthCheck::with_defaults();
+        let status = checker.check_all(&mut context);
 
         assert!(!status.checks.is_empty());
     }
 
     #[test]
     fn test_health_monitor() {
-        let context = test_context();
+        let mut context = test_context();
         let checker = CompositeHealthCheck::with_defaults();
         let mut monitor = HealthMonitor::new(checker);
 
-        let status1 = monitor.check(&context);
-        let status2 = monitor.check(&context);
+        let status1 = monitor.check(&mut context);
+        let status2 = monitor.check(&mut context);
 
         assert_eq!(monitor.history.len(), 2);
         assert!(monitor.latest_status().is_some());

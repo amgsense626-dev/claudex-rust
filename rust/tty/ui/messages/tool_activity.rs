@@ -5,6 +5,7 @@ use ratatui::{
     text::{Line, Span},
 };
 
+use super::super::design::{self, MessageRole};
 use super::{MessageRows, Prefix, Wrap, into_lines};
 use crate::tty::{
     TranscriptEntry, TranscriptKind, band_width, copy_layout::MessageRow, display_multiline_text,
@@ -65,13 +66,16 @@ impl Call {
     ) -> Vec<Line<'static>> {
         let room = usize::from(width);
         let marker = TranscriptKind::ToolUse.marker_for_width(room);
-        let label_style = theme
+        let mut label_style = theme
             .style(match failed {
                 Some(true) => "error",
                 Some(false) => "success",
                 None => "inactive",
             })
             .unwrap_or_default();
+        if failed.is_none() {
+            label_style = design::message_marker(theme, MessageRole::Tool);
+        }
         let name_style = theme
             .style("text")
             .unwrap_or_default()
@@ -254,7 +258,7 @@ mod tests {
         let call = Call::new(&entry);
         let theme = Theme::from_name("dark");
         for (failed, token) in [
-            (None, "inactive"),
+            (None, "professionalBlue"),
             (Some(false), "success"),
             (Some(true), "error"),
         ] {

@@ -1523,9 +1523,14 @@ fn chat_cut_reply(mut calls: Vec<Value>, finish: &str, stream: bool) -> Reply {
         for (index, call) in calls.iter_mut().enumerate() {
             call["index"] = json!(index);
         }
-        Reply::sse(sse(json!({"choices":[{"delta":{"tool_calls":calls}, "finish_reason":finish}]})))
+        Reply::sse(sse(
+            json!({"choices":[{"delta":{"tool_calls":calls}, "finish_reason":finish}]}),
+        ))
     } else {
-        Reply::ok(json!({"choices":[{"message":{"tool_calls":calls}, "finish_reason":finish}]}).to_string())
+        Reply::ok(
+            json!({"choices":[{"message":{"tool_calls":calls}, "finish_reason":finish}]})
+                .to_string(),
+        )
     }
 }
 
@@ -1540,25 +1545,83 @@ fn chat_cutoff_reissues_whole_tool_batches_without_replaying_side_effects() {
             chat_cut_write(id, &json!({"file_path":file, "content":s}).to_string())
         };
         let (url, rx, handle) = fixture(vec![
-            chat_cut_reply(vec![whole("prior", "already-done.html", "first turn")], "tool_calls", stream),
-            chat_cut_reply(vec![whole("discard-first", "keep.html", "incorrect"), chat_cut_write("discard-tail", r#"{"file_path":"index.html","content":"<half"#)], "length", stream),
-            chat_cut_reply(vec![whole("reissued", "index.html", page)], "tool_calls", stream),
-            if stream { Reply::sse(text_frame("COMPLETE")) } else { Reply::ok(response("COMPLETE")) },
+            chat_cut_reply(
+                vec![whole("prior", "already-done.html", "first turn")],
+                "tool_calls",
+                stream,
+            ),
+            chat_cut_reply(
+                vec![
+                    whole("discard-first", "keep.html", "incorrect"),
+                    chat_cut_write(
+                        "discard-tail",
+                        r#"{"file_path":"index.html","content":"<half"#,
+                    ),
+                ],
+                "length",
+                stream,
+            ),
+            chat_cut_reply(
+                vec![whole("reissued", "index.html", page)],
+                "tool_calls",
+                stream,
+            ),
+            if stream {
+                Reply::sse(text_frame("COMPLETE"))
+            } else {
+                Reply::ok(response("COMPLETE"))
+            },
         ]);
         let legacy = dir.path().join("legacy");
-        let mut args = vec!["--api-format", "openai", "--base-url", &url, "--model", "fixture", "--max-turns", "3", "--permission-mode", "acceptEdits", "--tools", "Write", "--effort", "high"];
-        if stream { args.extend(["--verbose", "--output-format", "stream-json"]); }
+        let mut args = vec![
+            "--api-format",
+            "openai",
+            "--base-url",
+            &url,
+            "--model",
+            "fixture",
+            "--max-turns",
+            "3",
+            "--permission-mode",
+            "acceptEdits",
+            "--tools",
+            "Write",
+            "--effort",
+            "high",
+        ];
+        if stream {
+            args.extend(["--verbose", "--output-format", "stream-json"]);
+        }
         args.extend(["-p", "write index.html"]);
-        let out = cli_raw(dir.path(), &args, &[("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()), ("CLAUDEX_MAX_RETRIES", "0"), ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"), ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0")]);
+        let out = cli_raw(
+            dir.path(),
+            &args,
+            &[
+                ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
+                ("CLAUDEX_MAX_RETRIES", "0"),
+                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+                ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+            ],
+        );
         assert!(out.status.success(), "{}", stderr(&out));
         assert!(stdout(&out).contains("COMPLETE"));
         assert_eq!(std::fs::read_to_string(protected).unwrap(), "original\n");
-        assert_eq!(std::fs::read_to_string(dir.path().join("already-done.html")).unwrap(), "first turn");
-        assert_eq!(std::fs::read_to_string(dir.path().join("index.html")).unwrap(), page);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("already-done.html")).unwrap(),
+            "first turn"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("index.html")).unwrap(),
+            page
+        );
         let requests = received(rx, handle);
         assert_eq!(requests.len(), 4);
         let retry = request_body(&requests[2]);
-        assert!(retry["messages"].to_string().contains("Reissue the required calls"));
+        assert!(
+            retry["messages"]
+                .to_string()
+                .contains("Reissue the required calls")
+        );
         for raw in &requests {
             let body = request_body(raw);
             assert_eq!(body["reasoning_effort"], "high");
@@ -1566,7 +1629,12 @@ fn chat_cutoff_reissues_whole_tool_batches_without_replaying_side_effects() {
             assert!(!history.contains("discard-first") && !history.contains("discard-tail"));
         }
         let final_body = request_body(&requests[3]);
-        let ids: Vec<_> = final_body["messages"].as_array().unwrap().iter().filter_map(|v| v.get("tool_call_id")?.as_str()).collect();
+        let ids: Vec<_> = final_body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.get("tool_call_id")?.as_str())
+            .collect();
         assert_eq!(ids, ["prior", "reissued"]);
     }
 }
@@ -1577,23 +1645,67 @@ fn chat_cutoff_is_bounded_without_committing_or_consuming_max_turns() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("index.html");
         std::fs::write(&file, "existing page").unwrap();
-        let (url, rx, handle) = fixture((0..4).map(|_| {
-            chat_cut_reply(vec![chat_cut_write("cut", r#"{"file_path":"index.html","content":"incomplete"#)], "length", stream)
-        }).collect());
+        let (url, rx, handle) = fixture(
+            (0..4)
+                .map(|_| {
+                    chat_cut_reply(
+                        vec![chat_cut_write(
+                            "cut",
+                            r#"{"file_path":"index.html","content":"incomplete"#,
+                        )],
+                        "length",
+                        stream,
+                    )
+                })
+                .collect(),
+        );
         let legacy = dir.path().join("legacy");
-        let mut args = vec!["--api-format", "openai", "--base-url", &url, "--model", "fixture", "--max-turns", "1", "--permission-mode", "acceptEdits", "--tools", "Write"];
-        if stream { args.extend(["--verbose", "--output-format", "stream-json"]); }
+        let mut args = vec![
+            "--api-format",
+            "openai",
+            "--base-url",
+            &url,
+            "--model",
+            "fixture",
+            "--max-turns",
+            "1",
+            "--permission-mode",
+            "acceptEdits",
+            "--tools",
+            "Write",
+        ];
+        if stream {
+            args.extend(["--verbose", "--output-format", "stream-json"]);
+        }
         args.extend(["-p", "update the page"]);
-        let out = cli_raw(dir.path(), &args, &[("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()), ("CLAUDEX_MAX_RETRIES", "0"), ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "15000"), ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")]);
+        let out = cli_raw(
+            dir.path(),
+            &args,
+            &[
+                ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
+                ("CLAUDEX_MAX_RETRIES", "0"),
+                ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "15000"),
+                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ],
+        );
         assert!(!out.status.success());
         let log = format!("{}{}", stdout(&out), stderr(&out));
-        assert!(log.contains("8192 output token maximum") && log.contains("No tools from that batch ran"), "{log}");
+        assert!(
+            log.contains("8192 output token maximum")
+                && log.contains("No tools from that batch ran"),
+            "{log}"
+        );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "existing page");
         let requests = received(rx, handle);
         assert_eq!(requests.len(), 4);
-        for request in requests { assert_eq!(request_body(&request)["max_tokens"], 8192); }
+        for request in requests {
+            assert_eq!(request_body(&request)["max_tokens"], 8192);
+        }
         if stream {
-            let lines: Vec<Value> = stdout(&out).lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+            let lines: Vec<Value> = stdout(&out)
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
             let results: Vec<_> = lines.iter().filter(|v| v["type"] == "result").collect();
             assert_eq!(results.len(), 1);
             assert_eq!(results[0]["is_error"], true);

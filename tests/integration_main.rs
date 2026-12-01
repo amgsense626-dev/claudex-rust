@@ -666,7 +666,7 @@ fn main_agent_model_and_effort_reach_the_active_provider() {
             json!({"model":"haiku"}),
             mapped.clone(),
             vec!["--effort", "low"],
-            "haiku",
+            "Lab/Fast.v2",
             "low",
         ),
         (
@@ -789,18 +789,19 @@ fn an_openai_request_does_not_preconnect_to_an_unselected_messages_endpoint() {
 }
 
 #[test]
-fn anthropic_compatible_agents_need_no_vendor_model_ids() {
+fn anthropic_compatible_agents_map_legacy_names_to_capabilities() {
     let dir = tempfile::tempdir().unwrap();
     let native = dir.path().join("config");
     std::fs::create_dir(&native).unwrap();
-    // `model` is a literal deployment ID on the current provider: a familiar
-    // family word is never rewritten, and an unmapped tier inherits the parent.
+    // Legacy family names resolve through their capability and inherit the
+    // provider model when no tier mapping is configured.
     let selections = [
-        (json!({"model":"sonnet"}), "sonnet"),
-        (json!({"model":"opus"}), "opus"),
-        (json!({"model":"haiku"}), "haiku"),
+        (json!({"model":"sonnet"}), "Lab/Parent.v1"),
+        (json!({"model":"opus"}), "Lab/Parent.v1"),
+        (json!({"model":"haiku"}), "Lab/Parent.v1"),
         (json!({"modelTier":"quality"}), "Lab/Parent.v1"),
-        (json!({"model":"fable"}), "fable"),
+        (json!({"model":"fable"}), "Lab/Parent.v1"),
+        (json!({"model":"Lab/sonnet-Custom"}), "Lab/sonnet-Custom"),
     ];
     let reply = json!({"id":"fixture","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}).to_string();
     let (url, rx, server) = server(vec![reply; selections.len()]);

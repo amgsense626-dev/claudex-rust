@@ -355,8 +355,14 @@ fn check_summary_wire(flags: &[&str]) {
     let init: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
     assert_eq!(init["subtype"], "init");
     assert_eq!(init["session_id"], session_id);
-    let record = dir.path().join("config/data/sessions").join(format!("{session_id}.json"));
-    assert_eq!(record.is_file(), !flags.contains(&"--no-session-persistence"));
+    let record = dir
+        .path()
+        .join("config/data/sessions")
+        .join(format!("{session_id}.json"));
+    assert_eq!(
+        record.is_file(),
+        !flags.contains(&"--no-session-persistence")
+    );
 
     // Auto-dream must NOT have fired on this run: the GrowthBook payload is
     // absent, so the enabled gate closes before any filesystem write

@@ -8,10 +8,10 @@ mod hanging_provider;
 #[path = "support/terminal_view.rs"]
 mod terminal_view;
 use hanging_provider::HangingProvider;
-use terminal_view::screen_view;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
+use terminal_view::screen_view;
 
 #[path = "../rust/pty.rs"]
 mod pty;
@@ -189,7 +189,10 @@ fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) ->
             !key.starts_with("CLAUDEX_")
                 && !key.starts_with("CLAUDE_")
                 && !key.starts_with("ANTHROPIC_")
-                && !matches!(key.as_str(), "HOME" | "USERPROFILE" | "OPENAI_API_KEY" | "DOGE_API_KEY" | "USER_TYPE")
+                && !matches!(
+                    key.as_str(),
+                    "HOME" | "USERPROFILE" | "OPENAI_API_KEY" | "DOGE_API_KEY" | "USER_TYPE"
+                )
         })
         .collect();
     pairs.push((
@@ -366,17 +369,24 @@ impl BusyTurn {
             "the prompt footer never painted, so the TUI never owned the console; relayed={}",
             sample(&self.relayed)
         );
-        self.session.write_input(b"/busyt").expect("type the command prefix");
+        self.session
+            .write_input(b"/busyt")
+            .expect("type the command prefix");
         self.expect_text(
             "Interrupt fixture command",
             Duration::from_secs(15),
             "the custom command was not offered by the ready prompt",
         );
-        self.session.write_input(b"urn\r").expect("submit the custom command");
+        self.session
+            .write_input(b"urn\r")
+            .expect("submit the custom command");
         assert!(
-            pump_until(&mut self.session, &mut self.relayed, Duration::from_secs(30), |_| {
-                self.provider.received_turn()
-            }),
+            pump_until(
+                &mut self.session,
+                &mut self.relayed,
+                Duration::from_secs(30),
+                |_| { self.provider.received_turn() }
+            ),
             "the marked /busyturn request never reached the provider; relayed={}",
             sample(&self.relayed)
         );
@@ -407,31 +417,47 @@ impl BusyTurn {
 
     fn expect_view(&mut self, phase: &str, ready: impl Fn(&str) -> bool) {
         assert!(
-            pump_until(&mut self.session, &mut self.relayed, Duration::from_secs(15), |bytes| {
-                ready(&screen_view(bytes))
-            }),
+            pump_until(
+                &mut self.session,
+                &mut self.relayed,
+                Duration::from_secs(15),
+                |bytes| { ready(&screen_view(bytes)) }
+            ),
             "{phase}: current screen:\n{}",
             screen_view(&self.relayed),
         );
     }
 
     fn expect_cancelled_turn_notices(&mut self) {
-        let composer_has = |view: &str, draft: &str| view.lines().any(|line| {
-            line.trim_start().strip_prefix('❯').is_some_and(|text| text.trim() == draft)
+        let composer_has = |view: &str, draft: &str| {
+            view.lines().any(|line| {
+                line.trim_start()
+                    .strip_prefix('❯')
+                    .is_some_and(|text| text.trim() == draft)
+            })
+        };
+        self.expect_view("cancellation notice", |view| {
+            view.contains(CANCELLED_NOTICE)
         });
-        self.expect_view("cancellation notice", |view| view.contains(CANCELLED_NOTICE));
         self.session.write_input(b"\x0f").unwrap();
-        self.expect_view("transcript after cancellation", |view| view.contains("Showing detailed transcript"));
+        self.expect_view("transcript after cancellation", |view| {
+            view.contains("Showing detailed transcript")
+        });
         self.session.write_input(b"\x0f").unwrap();
-        self.expect_view("back to composer", |view| !view.contains("Showing detailed transcript") && composer_has(view, ""));
+        self.expect_view("back to composer", |view| {
+            !view.contains("Showing detailed transcript") && composer_has(view, "")
+        });
         self.session.write_input(b"editable-after-cancel").unwrap();
-        self.expect_view("new draft", |view| composer_has(view, "editable-after-cancel"));
+        self.expect_view("new draft", |view| {
+            composer_has(view, "editable-after-cancel")
+        });
         self.session.write_input(b"\x15").unwrap();
         self.expect_view("cleared draft", |view| composer_has(view, ""));
         let text = screen_text(&self.relayed);
         assert!(
             !text.contains(PROVIDER_CANCELLED) && !text.contains("Request failed:"),
-            "a cancelled turn printed a second error: {}", sample(&self.relayed)
+            "a cancelled turn printed a second error: {}",
+            sample(&self.relayed)
         );
     }
 

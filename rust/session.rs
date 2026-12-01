@@ -1356,7 +1356,7 @@ impl Session {
 
     pub fn checkpoint(&mut self) {
         let checkpoint = SessionCheckpoint {
-            id: format!("{}-{}", self.id, self.checkpoints.len()),
+            id: format!("{}-{}", self.id, new_session_id()),
             message_count: self.messages.len(),
             created_at: timestamp(),
         };
@@ -1481,7 +1481,10 @@ impl Session {
         if let Some(mode) = self.permission_mode_for_rewind(message_count) {
             self.metadata.permission_mode = Some(mode);
         }
+        self.truncate_transcript_for_rewind(message_count);
         self.permission_modes
+            .retain(|checkpoint| checkpoint.message_count <= message_count);
+        self.checkpoints
             .retain(|checkpoint| checkpoint.message_count <= message_count);
         self.rich_history = aligned[..boundaries[message_count]].to_vec();
         self.resumed_history_len = self.resumed_history_len.min(self.rich_history.len());
@@ -1537,6 +1540,10 @@ impl Session {
         self.messages = messages;
         self.rich_history = rich_history;
         self.resumed_history_len = 0;
+        self.checkpoints
+            .retain(|checkpoint| checkpoint.message_count <= system_count);
+        self.permission_modes
+            .retain(|checkpoint| checkpoint.message_count <= system_count);
         self.checkpoint();
         Ok(())
     }
@@ -1600,6 +1607,11 @@ impl Session {
         // The fork's own file is materialized lazily by `useLogMessages`; it
         // must not inherit the source run's file pointer.
         fork.session_file = None;
+        // Import bookkeeping describes the source file and its quarantined
+        // lines. The fork gets a fresh transcript below the same config home,
+        // so carrying `migration_source` would suppress its JSONL mirror.
+        fork.metadata.migration_source = None;
+        fork.metadata.migration_warnings.clear();
         Ok(fork)
     }
 
@@ -1685,6 +1697,7 @@ impl Session {
         // worktree. Legacy re-saves the process's *live* worktree for the
         // branch instead (`REPL.tsx:1918-1923`); that needs the caller's tool
         // state, so only the inherited resume record is dropped here.
+        fork.metadata.worktree = None;
         fork.metadata.worktree_state = None;
         fork.transcript = transcript;
         Ok(BranchFork {
@@ -2022,6 +2035,20 @@ impl Session {
         self.messages = messages;
         self.rich_history = rich_history;
         self.resumed_history_len = 0;
+        match coverage {
+            PartialCompactCoverage::Prefix => {
+                self.checkpoints
+                    .retain(|checkpoint| checkpoint.message_count <= system_count);
+                self.permission_modes
+                    .retain(|checkpoint| checkpoint.message_count <= system_count);
+            }
+            PartialCompactCoverage::Suffix => {
+                self.checkpoints
+                    .retain(|checkpoint| checkpoint.message_count <= pivot);
+                self.permission_modes
+                    .retain(|checkpoint| checkpoint.message_count <= pivot);
+            }
+        }
 
         let boundary = boundary_entry(&metadata, last_pre_compact_uuid.as_deref());
         let summary = summary_entry_after(boundary.uuid.as_deref(), &summary_text);
@@ -2029,6 +2056,47 @@ impl Session {
         self.transcript.push(summary);
         self.checkpoint();
         Ok(metadata)
+    }
+
+    /// Drop transcript history that was reachable only through the rewound-away
+    /// messages. This runs only when the imported visible-message count matches
+    /// the flat track exactly, so a compacted or partially reconstructed log is
+    /// left alone rather than guessed at.
+    fn truncate_transcript_for_rewind(&mut self, message_count: usize) {
+        if message_count >= self.messages.len() {
+            return;
+        }
+        let visible_count = self
+            .transcript
+            .iter()
+            .filter(|entry| {
+                matches!(entry.kind, EntryKind::User | EntryKind::Assistant)
+                    && !entry.text_content().is_empty()
+            })
+            .count();
+        if visible_count != self.messages.len() {
+            return;
+        }
+        if message_count == 0 {
+            self.transcript.clear();
+            return;
+        }
+        let mut visible = 0;
+        let cutoff = self
+            .transcript
+            .iter()
+            .position(|entry| {
+                if matches!(entry.kind, EntryKind::User | EntryKind::Assistant)
+                    && !entry.text_content().is_empty()
+                {
+                    visible += 1;
+                }
+                visible >= message_count
+            })
+            .map(|index| index + 1);
+        if let Some(cutoff) = cutoff {
+            self.transcript.truncate(cutoff);
+        }
     }
 
     /// Rewind to a named checkpoint, dropping every checkpoint recorded after
@@ -2054,11 +2122,16 @@ impl Session {
 /// Imported entries retain visibility flags that the flat message track lacks.
 fn first_branch_prompt(entries: &[TranscriptEntry], messages: &[Message]) -> String {
     let prompt = if entries.iter().any(|entry| entry.kind == EntryKind::User) {
-        entries.iter().find_map(session_jsonl::branch_prompt_from_entry)
+        entries
+            .iter()
+            .find_map(session_jsonl::branch_prompt_from_entry)
     } else {
-        messages.iter().filter(|message| message.role == "user").find_map(|message| {
-            session_jsonl::visible_branch_prompt(vec![message.content.as_str()])
-        })
+        messages
+            .iter()
+            .filter(|message| message.role == "user")
+            .find_map(|message| {
+                session_jsonl::visible_branch_prompt(vec![message.content.as_str()])
+            })
     };
     prompt.unwrap_or_else(|| "Branched conversation".to_owned())
 }
@@ -4057,7 +4130,10 @@ impl SessionLocator {
     /// Whether a session file already exists for `id`. Used by the
     /// `--session-id` reuse check (legacy `sessionIdExists`).
     pub fn exists(&self, id: &str) -> bool {
-        self.current.path_for(id).exists()
+        validate_session_id(id).is_ok()
+            && self
+                .current
+                .is_regular_session_file(&self.current.path_for(id))
     }
 
     pub fn new_or_load(&self, id: &str) -> Result<Session> {
@@ -4297,11 +4373,12 @@ impl SessionStore {
     }
 
     pub fn create(&self, name: Option<String>) -> Session {
-        let mut session = Session::new(name);
-        while self.path_for(&session.id).exists() {
-            session.id.push('x');
+        loop {
+            let session = Session::new(name.clone());
+            if !self.path_for(&session.id).exists() {
+                return session;
+            }
         }
-        session
     }
 
     pub fn load(&self, id: &str) -> Result<Session> {
@@ -4313,6 +4390,7 @@ impl SessionStore {
 
     fn read_session(&self, id: &str) -> Result<(Session, Vec<u8>)> {
         let path = self.resolve_path(id)?;
+        self.ensure_regular_session_file(&path)?;
         let contents = fs::read_to_string(&path)
             .with_context(|| format!("could not read Rust session {}", path.display()))?;
         // A UTF-8 BOM (PowerShell-edited session file) is stripped before
@@ -4424,6 +4502,13 @@ impl SessionStore {
         }
         let path = self.path_for(&session.id);
         let _lock = SessionFileLock::acquire(&path)?;
+        match fs::symlink_metadata(&path) {
+            Ok(_) => self.ensure_regular_session_file(&path)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not stat {}", path.display()));
+            }
+        }
         let existing = match fs::read(&path) {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -4640,6 +4725,34 @@ impl SessionStore {
 
     pub(crate) fn path_for(&self, id: &str) -> PathBuf {
         self.root.join(format!("{id}.json"))
+    }
+
+    fn is_regular_session_file(&self, path: &Path) -> bool {
+        self.ensure_regular_session_file(path).is_ok()
+    }
+
+    fn ensure_regular_session_file(&self, path: &Path) -> Result<()> {
+        let metadata = fs::symlink_metadata(path)
+            .with_context(|| format!("could not stat Rust session {}", path.display()))?;
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+            bail!(
+                "Rust session {} is not a regular session file",
+                path.display()
+            );
+        }
+        let root = fs::canonicalize(&self.root)
+            .with_context(|| format!("could not resolve session root {}", self.root.display()))?;
+        let parent = path
+            .parent()
+            .and_then(|parent| fs::canonicalize(parent).ok())
+            .context("could not resolve the session file parent directory")?;
+        if parent != root {
+            bail!(
+                "Rust session {} resolves outside the session directory",
+                path.display()
+            );
+        }
+        Ok(())
     }
 
     /// Validated path for a session id, rejecting anything that is not a direct
@@ -6178,6 +6291,30 @@ mod tests {
         assert!(store.load("../outside").is_err());
         assert!(store.load(".").is_err());
         assert!(store.load("C:\\outside").is_err());
+
+        let locator = SessionLocator::new(dir.path()).unwrap();
+        fs::write(dir.path().join("outside.json"), "{}").unwrap();
+        assert!(
+            !locator.exists("../outside"),
+            "the existence check must not disclose files outside the session root"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_files_must_be_regular_direct_children_not_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let outside = dir.path().join("outside.json");
+        fs::write(&outside, "{\"secret\":true}").unwrap();
+        symlink(&outside, store.root().join("linked.json")).unwrap();
+
+        let error = store.load("linked").unwrap_err().to_string();
+        assert!(error.contains("not a regular session file"), "{error}");
+        let locator = SessionLocator::new(dir.path()).unwrap();
+        assert!(!locator.exists("linked"));
     }
 
     #[test]
@@ -6326,6 +6463,41 @@ mod tests {
         // `if (meta.customTitle)`), and never assigns one.
         let untitled = Session::new(None);
         assert_eq!(untitled.fork(None).unwrap().name, None);
+    }
+
+    #[test]
+    fn fork_clears_import_bookkeeping_so_its_jsonl_mirror_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("legacy-home");
+        let work = dir.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let store = SessionStore::new_with_legacy_home(dir.path().join("data"), Some(home.clone()))
+            .unwrap();
+        let locator = SessionLocator { current: store };
+        let mut source = Session::new(Some("Imported".into()));
+        source.id = "imported-source".into();
+        source.metadata.cwd = Some(work.to_string_lossy().into_owned());
+        source.metadata.migration_source = Some("C:/legacy/source.jsonl".into());
+        source.metadata.migration_warnings = vec!["quarantined source line".into()];
+        source.messages = vec![Message::user("hello"), Message::assistant("world".into())];
+        source.rich_history = vec![
+            RichMessage::user("hello"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![ContentBlock::Text("world".into())],
+                is_meta: None,
+            },
+        ];
+
+        let fork = locator.fork(&source, Some("forked")).unwrap();
+
+        assert_eq!(fork.metadata.migration_source, None);
+        assert!(fork.metadata.migration_warnings.is_empty());
+        let mirror = session_jsonl::legacy_transcript_path(&home, &work, "forked");
+        assert!(
+            mirror.is_file(),
+            "the fork must not inherit the source's mirror-suppression marker"
+        );
     }
 
     #[test]
@@ -6844,6 +7016,7 @@ mod tests {
         // make a later resume re-enter the source's worktree.
         source.messages.push(Message::user("hi"));
         let branch = source.fork_for_branch(None, None, &[]).unwrap();
+        assert_eq!(branch.session.metadata.worktree, None);
         assert_eq!(branch.session.metadata.worktree_state, None);
     }
 
@@ -7125,6 +7298,71 @@ mod tests {
     }
 
     #[test]
+    fn rewind_drops_future_checkpoints_and_imported_transcript_content() {
+        let transcript = concat!(
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{\"content\":\"first\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":\"first answer\"}}\n",
+            "{\"type\":\"user\",\"uuid\":\"u2\",\"parentUuid\":\"a1\",\"sessionId\":\"s\",\"message\":{\"content\":\"second\"}}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a2\",\"parentUuid\":\"u2\",\"sessionId\":\"s\",\"message\":{\"content\":\"second answer\"}}\n",
+            "{\"type\":\"tag\",\"sessionId\":\"s\",\"tag\":\"future-only\"}\n",
+        );
+        let mut session = Session::new(None);
+        session.messages = vec![
+            Message::user("first"),
+            Message::assistant("first answer".into()),
+            Message::user("second"),
+            Message::assistant("second answer".into()),
+        ];
+        session.rich_history = vec![
+            RichMessage::user("first"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![ContentBlock::Text("first answer".into())],
+                is_meta: None,
+            },
+            RichMessage::user("second"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![ContentBlock::Text("second answer".into())],
+                is_meta: None,
+            },
+        ];
+        session.transcript =
+            session_jsonl::parse_transcript(Path::new("import.jsonl"), transcript).entries;
+        session.checkpoints = vec![
+            SessionCheckpoint {
+                id: "old".into(),
+                message_count: 2,
+                created_at: 1,
+            },
+            SessionCheckpoint {
+                id: "future".into(),
+                message_count: 4,
+                created_at: 2,
+            },
+        ];
+
+        session.rewind_to(2).unwrap();
+
+        let serialized = serde_json::to_string(&session.transcript).unwrap();
+        assert!(serialized.contains("first answer"));
+        assert!(!serialized.contains("second"));
+        assert!(!serialized.contains("future-only"));
+        assert!(
+            session
+                .checkpoints
+                .iter()
+                .all(|checkpoint| checkpoint.message_count <= 2)
+        );
+        assert!(
+            session
+                .checkpoints
+                .iter()
+                .all(|checkpoint| checkpoint.id != "future")
+        );
+    }
+
+    #[test]
     fn rewind_restores_the_permission_mode_recorded_for_the_selected_turn() {
         let mut session = Session::new(None);
         // Turn boundaries are the message counts BEFORE each user prompt, which
@@ -7330,6 +7568,91 @@ mod tests {
                     block,
                     ContentBlock::ToolUse(call) if call.id == "recent-tool"
                 )))
+        );
+        assert_eq!(
+            session.checkpoints.last().unwrap().message_count,
+            session.messages.len()
+        );
+    }
+
+    #[test]
+    fn compact_discards_checkpoints_and_permission_modes_for_summarized_messages() {
+        let mut session = Session::new(None);
+        session.messages = vec![
+            Message::user("one"),
+            Message::assistant("one answer".into()),
+            Message::user("two"),
+            Message::assistant("two answer".into()),
+            Message::user("three"),
+            Message::assistant("three answer".into()),
+        ];
+        session.rich_history = session
+            .messages
+            .iter()
+            .map(|message| {
+                if message.role == "user" {
+                    RichMessage::user(&message.content)
+                } else {
+                    RichMessage {
+                        role: "assistant".into(),
+                        content: vec![ContentBlock::Text(message.content.clone())],
+                        is_meta: None,
+                    }
+                }
+            })
+            .collect();
+        session.record_permission_mode("default");
+        session.messages.truncate(2);
+        session.record_permission_mode("plan");
+        session.messages.extend([
+            Message::user("two"),
+            Message::assistant("two answer".into()),
+        ]);
+        session.record_permission_mode("acceptEdits");
+        session.messages.extend([
+            Message::user("three"),
+            Message::assistant("three answer".into()),
+        ]);
+        session.checkpoints = vec![
+            SessionCheckpoint {
+                id: "past".into(),
+                message_count: 2,
+                created_at: 1,
+            },
+            SessionCheckpoint {
+                id: "summarized".into(),
+                message_count: 4,
+                created_at: 2,
+            },
+            SessionCheckpoint {
+                id: "end".into(),
+                message_count: 6,
+                created_at: 3,
+            },
+        ];
+
+        session
+            .compact_to(4, "Summarize the first two turns.")
+            .unwrap();
+
+        assert!(
+            session
+                .permission_modes
+                .iter()
+                .all(|checkpoint| checkpoint.message_count <= 0),
+            "prefix compaction invalidates every old permission boundary"
+        );
+        assert!(
+            session
+                .checkpoints
+                .iter()
+                .all(|checkpoint| checkpoint.message_count <= session.messages.len())
+        );
+        assert!(
+            session
+                .checkpoints
+                .iter()
+                .all(|checkpoint| checkpoint.id != "summarized" && checkpoint.id != "end")
         );
         assert_eq!(
             session.checkpoints.last().unwrap().message_count,
@@ -10929,6 +11252,20 @@ mod p4c_resume_tests {
         assert!(lines[0].contains("\"operation\":\"enqueue\""));
         assert!(lines[1].contains("\"operation\":\"dequeue\""));
         assert!(lines[4].starts_with("{\"type\":\"last-prompt\""));
+    }
+
+    #[test]
+    fn the_legacy_transcript_writer_rejects_an_unsafe_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new(None);
+        session.id = "../escape".into();
+        session.metadata.cwd = Some(dir.path().join("work").to_string_lossy().into_owned());
+
+        let error = session_jsonl::write_legacy_transcript(dir.path(), &session)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("safe filename"), "{error}");
+        assert!(!dir.path().join("escape.jsonl").exists());
     }
 
     /// Residual P4-C #1: a minted id must be a legacy UUID. `getSessionFilesWithMtime`

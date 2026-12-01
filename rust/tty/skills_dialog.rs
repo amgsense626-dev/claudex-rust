@@ -266,7 +266,11 @@ mod tests {
         std::fs::create_dir(project.join(".git")).unwrap();
         let outside = root.path().join(".claudex/skills/outside-menu");
         std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("SKILL.md"), "---\ndescription: outside\n---\nBody\n").unwrap();
+        std::fs::write(
+            outside.join("SKILL.md"),
+            "---\ndescription: outside\n---\nBody\n",
+        )
+        .unwrap();
         std::fs::write(
             folder.join("SKILL.md"),
             "---\nname: menu-test\ndescription: Review code before commit\n---\nBody\n",

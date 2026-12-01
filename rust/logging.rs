@@ -16,9 +16,9 @@ use std::io::{self, Write as IoWrite};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use time::OffsetDateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use time::OffsetDateTime;
 
 /// Maximum log entries in memory before rotation.
 pub const MAX_MEMORY_LOG_ENTRIES: usize = 10_000;
@@ -227,8 +227,12 @@ impl LoggingSystem {
         let now = OffsetDateTime::now_utc();
         let timestamp = format!(
             "{:04}{:02}{:02}_{:02}{:02}{:02}",
-            now.year(), now.month() as u8, now.day(),
-            now.hour(), now.minute(), now.second()
+            now.year(),
+            now.month() as u8,
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second()
         );
         let log_file_path = log_dir.join(format!("claudex_{}.jsonl", timestamp));
 
@@ -456,8 +460,12 @@ impl LoggingSystem {
         let now = OffsetDateTime::now_utc();
         let timestamp = format!(
             "{:04}{:02}{:02}_{:02}{:02}{:02}",
-            now.year(), now.month() as u8, now.day(),
-            now.hour(), now.minute(), now.second()
+            now.year(),
+            now.month() as u8,
+            now.day(),
+            now.hour(),
+            now.minute(),
+            now.second()
         );
         let archive_name = format!("{}_{}.jsonl.gz", file_stem, timestamp);
         let archive_path = log_dir.join("archive").join(archive_name);

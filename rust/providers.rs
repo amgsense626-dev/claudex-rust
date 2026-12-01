@@ -224,8 +224,8 @@ const VERTEX_ANTHROPIC_VERSION: &str = "vertex-2023-10-16";
 
 #[cfg(test)]
 use crate::agents::{
-    bedrock_apply_region_prefix, bedrock_extract_model_id_from_arn, bedrock_inherit_parent_region_prefix,
-    bedrock_is_foundation_model, bedrock_region_prefix,
+    bedrock_apply_region_prefix, bedrock_extract_model_id_from_arn,
+    bedrock_inherit_parent_region_prefix, bedrock_is_foundation_model, bedrock_region_prefix,
 };
 
 /// Gemini content-block indices are offset above every real block index so a
@@ -1019,11 +1019,14 @@ fn chat_tool_batch<'a>(
         if !args.is_object() {
             bail!("invalid or duplicate provider tool call");
         }
-        calls.push((index, ToolCall {
-            id: id.into(),
-            name: name.into(),
-            input: normalize_provider_tool_input(name, &args),
-        }));
+        calls.push((
+            index,
+            ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input: normalize_provider_tool_input(name, &args),
+            },
+        ));
     }
     Ok(Some(calls))
 }
@@ -1114,13 +1117,23 @@ fn validated_effort(options: &RichOptions) -> Result<Option<&str>> {
         // `parseEffortValue` accepts any integer (`isValidNumericEffort` =
         // `Number.isInteger`, `:218-220`) — no range check. A numeric effort rides
         // the `typeof effort === 'number'` arm on every compat wire: Gemini 8192,
-        // Responses max-clamped to `high`, Chat/Anthropic passthrough gated by
+        // Responses maps numeric effort to `high`, Chat/Anthropic passthrough gated by
         // `USER_TYPE === 'ant'` in legacy, but the compat converters never check
         // user type. Accept the integer here; per-wire handling follows below.
         Some(other) if other.parse::<i64>().is_ok() => Ok(Some(other)),
         Some(other) => bail!("unsupported reasoning_effort: {other}"),
         None => Ok(None),
     }
+}
+
+fn known_non_reasoning_openai_model(model: &str) -> bool {
+    let model = super::canonical_model_name(model);
+    model.contains("gpt-4o")
+        || model.contains("gpt-4.1")
+        || model == "gpt-4"
+        || model.contains("gpt-4-")
+        || model.contains("gpt-4-turbo")
+        || model.contains("gpt-3.5")
 }
 
 fn supports_effort(model: &str, kind: ProviderKind, gates: &ThinkingGates) -> bool {
@@ -1130,7 +1143,33 @@ fn supports_effort(model: &str, kind: ProviderKind, gates: &ThinkingGates) -> bo
     if let Some(supported) = gates.capability(model, kind, "effort") {
         return supported;
     }
+    if matches!(
+        kind,
+        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses
+    ) && known_non_reasoning_openai_model(model)
+    {
+        return false;
+    }
+    // The alias/vendor-family heuristics describe Anthropic model naming. A
+    // compatibility wire (Chat/Responses/Gemini) may legitimately carry a
+    // literal legacy family id — an Agent's `model: "sonnet"` — and that is
+    // not evidence the wire cannot accept a level. Unknown merge ids on these
+    // wires default to supported, matching the compat converters, which never
+    // consult the family heuristics.
+    if !kind.is_anthropic_messages() {
+        return true;
+    }
     let m = model.to_ascii_lowercase();
+    let legacy_alias = matches!(
+        m.as_str(),
+        "haiku" | "sonnet" | "opus" | "fable" | "best" | "opusplan"
+    );
+    let legacy_vendor_id = m.starts_with("claude-")
+        || m.starts_with("anthropic.claude-")
+        || m.contains(".anthropic.claude-");
+    if !legacy_alias && !legacy_vendor_id {
+        return !matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex);
+    }
     if m.contains("opus-4-6") || m.contains("sonnet-4-6") {
         return true;
     }
@@ -1150,20 +1189,8 @@ pub fn model_supports_effort_for_provider(model: &str, kind: ProviderKind) -> bo
     supports_effort(model, kind, &ThinkingGates::from_env())
 }
 
-fn applied_effort<'a>(
-    model: &str,
-    kind: ProviderKind,
-    effort: &'a str,
-    gates: &ThinkingGates,
-) -> &'a str {
-    let supports_max = gates
-        .capability(model, kind, "max_effort")
-        .unwrap_or_else(|| model.to_ascii_lowercase().contains("opus-4-6"));
-    if effort == "max" && !supports_max {
-        "high"
-    } else {
-        effort
-    }
+fn applied_effort<'a>(_model: &str, _kind: ProviderKind, effort: &'a str) -> &'a str {
+    effort
 }
 
 #[derive(Clone, Copy)]
@@ -1359,40 +1386,67 @@ struct ChatThinking {
 }
 
 impl ChatThinking {
-    fn resolve(max_tokens: u32, options: &RichOptions, gates: &ThinkingGates) -> Result<Self> {
+    fn resolve(
+        model: &str,
+        max_tokens: u32,
+        options: &RichOptions,
+        gates: &ThinkingGates,
+    ) -> Result<Self> {
         let effort = validated_effort(options)?;
         let intent = thinking_intent(options, gates)?;
         if effort == Some("none") || matches!(intent, None | Some(ThinkingIntent::Disabled)) {
-            return Ok(Self { enabled: false, budget: None, level: None });
+            return Ok(Self {
+                enabled: false,
+                budget: None,
+                level: None,
+            });
         }
         // Gateway deployment IDs are opaque. Only an explicit numeric budget
         // should reserve tokens, and it must leave room in the actual wire cap.
         let requested = match intent {
+            // Adaptive thinking must never carry a budget: the Anthropic
+            // branch emits `{type:'adaptive'}` and ignores `budgetTokens`
+            // (`claude.ts:1611-1619`), so keep the Chat wire in step by
+            // discarding any level/preference budget riding along.
+            Some(ThinkingIntent::Adaptive) => None,
             Some(ThinkingIntent::Budget(tokens)) => Some(tokens),
             _ => options.thinking_budget_tokens.filter(|n| *n > 0),
         };
         let budget = if let Some(requested) = requested {
             let cap = compat_max_tokens(max_tokens);
-            if cap < 2 { bail!("Chat thinking budget requires an output limit of at least 2 tokens"); }
-            Some(requested.min(u64::from(cap - 1)))
+            // Too small a cap cannot hold a valid budget; degrade to adaptive
+            // (thinking on, no budget) instead of aborting the whole round.
+            (cap >= 2).then(|| requested.min(u64::from(cap - 1)))
         } else {
             None
         };
-        let level = match effort {
+        let level = match effort.filter(|level| {
+            *level == "max" || supports_effort(model, ProviderKind::OpenAiChat, gates)
+        }) {
             Some("low") => Some("low"),
             Some("medium") => Some("medium"),
-            Some("high" | "max") => Some("high"),
+            Some("high") => Some("high"),
+            Some("max") => Some("max"),
             Some(n) if n.parse::<i64>().is_ok() => Some("high"),
             _ => None,
         };
-        Ok(Self { enabled: true, budget, level })
+        Ok(Self {
+            enabled: true,
+            budget,
+            level,
+        })
     }
 
     fn report(&self, switch_only: bool) -> super::EffortReport {
         use super::EffortReport as E;
-        if !self.enabled { return E::Off; }
+        if !self.enabled {
+            return E::Off;
+        }
         match (self.level.filter(|_| !switch_only), self.budget) {
-            (Some(level), Some(tokens)) => E::RequestedWithBudget { level: level.into(), tokens },
+            (Some(level), Some(tokens)) => E::RequestedWithBudget {
+                level: level.into(),
+                tokens,
+            },
             (Some(level), None) => E::Requested(level.into()),
             (None, Some(tokens)) => E::Budget(tokens),
             (None, None) if switch_only => E::SwitchOnly,
@@ -1403,32 +1457,50 @@ impl ChatThinking {
 
 fn responses_level(effort: Option<&str>) -> &str {
     match effort {
-        Some("max") => "high",
+        Some("max") => "max",
         Some(n) if n.parse::<i64>().is_ok() => "high",
         Some(level) => level,
         None => "medium",
     }
 }
 
-pub(super) fn effort_report(kind: ProviderKind, model: &str, max_tokens: u32, options: &RichOptions, switch_only: bool) -> Result<super::EffortReport> {
+pub(super) fn effort_report(
+    kind: ProviderKind,
+    model: &str,
+    max_tokens: u32,
+    options: &RichOptions,
+    switch_only: bool,
+) -> Result<super::EffortReport> {
     use super::EffortReport as E;
     let gates = ThinkingGates::from_env();
     if kind == ProviderKind::OpenAiChat {
-        return Ok(ChatThinking::resolve(max_tokens, options, &gates)?.report(switch_only));
+        return Ok(ChatThinking::resolve(model, max_tokens, options, &gates)?.report(switch_only));
     }
     let effort = validated_effort(options)?;
     let intent = thinking_intent(options, &gates)?;
     let thinking = thinking_parameters(model, kind, max_tokens, intent, &gates)?;
     Ok(match kind {
-        ProviderKind::OpenAiResponses | ProviderKind::Gemini if effort == Some("none") || thinking.is_none() => E::Off,
+        ProviderKind::OpenAiResponses | ProviderKind::Gemini
+            if effort == Some("none") || thinking.is_none() =>
+        {
+            E::Off
+        }
         ProviderKind::OpenAiResponses => E::Requested(responses_level(effort).into()),
-        ProviderKind::Gemini => match effort { Some(level) => E::Budget(gemini_thinking_budget(level)?.into()), None => E::Auto },
+        ProviderKind::Gemini => match effort {
+            Some(level) => E::Budget(gemini_thinking_budget(level)?.into()),
+            None => E::Auto,
+        },
         _ if matches!(intent, Some(ThinkingIntent::Disabled)) => E::Off,
-        _ if let Some(level) = effort && supports_effort(model, kind, &gates) => E::Requested(applied_effort(model, kind, level, &gates).into()),
-        _ => thinking.and_then(|v| v["budget_tokens"].as_u64()).map_or(E::Auto, E::Budget),
+        _ if let Some(level) = effort
+            && supports_effort(model, kind, &gates) =>
+        {
+            E::Requested(applied_effort(model, kind, level).into())
+        }
+        _ => thinking
+            .and_then(|v| v["budget_tokens"].as_u64())
+            .map_or(E::Auto, E::Budget),
     })
 }
-
 
 /// The session latch behind the first-party 1h-TTL decision
 /// (`src/services/api/claude.ts:409-430`).
@@ -1943,7 +2015,7 @@ fn anthropic_rich_body_with(
             // Preserve configureEffortParams' raw `none` output; the caller
             // controls which models expose that choice. No vendor acceptance
             // is inferred from this request-shape parity.
-            body["output_config"] = json!({"effort":applied_effort(model, kind, effort, &gates)});
+            body["output_config"] = json!({"effort":applied_effort(model, kind, effort)});
         }
         if kind == ProviderKind::Bedrock && (effort.is_some() || intent.is_some()) {
             body["anthropic_beta"] = json!([EFFORT_BETA]);
@@ -2314,9 +2386,11 @@ impl ProviderAdapter for Chat {
             body["tool_choice"] = c;
         }
         let gates = ThinkingGates::from_env();
-        let plan = ChatThinking::resolve(max_tokens, options, &gates)?;
+        let plan = ChatThinking::resolve(model, max_tokens, options, &gates)?;
         body["enable_thinking"] = json!(plan.enabled);
-        if let Some(budget) = plan.budget { body["thinking_budget"] = json!(budget); }
+        if let Some(budget) = plan.budget {
+            body["thinking_budget"] = json!(budget);
+        }
         if let Some(level) = plan.level {
             body["reasoning_effort"] = json!(level);
         }
@@ -2504,6 +2578,7 @@ impl ProviderAdapter for Responses {
         let gates = ThinkingGates::from_env();
         let intent = thinking_intent(options, &gates)?;
         if effort != Some("none")
+            && supports_effort(model, self.kind(), &gates)
             && thinking_parameters(model, self.kind(), max_tokens, intent, &gates)?.is_some()
         {
             body["reasoning"] = json!({"effort":responses_level(effort),"summary":"auto"});
@@ -3879,7 +3954,10 @@ impl RichStream {
                             }
                             let i =
                                 call["index"].as_u64().context("missing Chat tool index")? as usize;
-                            if call.get("type").is_some_and(|kind| !kind.is_null() && kind != "function") {
+                            if call
+                                .get("type")
+                                .is_some_and(|kind| !kind.is_null() && kind != "function")
+                            {
                                 bail!("invalid Chat tool type");
                             }
                             let function = &call["function"];
@@ -4174,7 +4252,11 @@ impl RichStream {
             let output_cut = self.turn.stop_reason.as_deref() == Some("max_tokens");
             let tools = std::mem::take(&mut self.tool_parts);
             let parts = tools.iter().map(|(&i, p)| {
-                let raw = if p.args.is_empty() && !output_cut { "{}" } else { &p.args };
+                let raw = if p.args.is_empty() && !output_cut {
+                    "{}"
+                } else {
+                    &p.args
+                };
                 Ok((i, p.id.as_str(), p.name.as_str(), raw))
             });
             if let Some(batch) = chat_tool_batch(parts, output_cut)? {
@@ -4322,26 +4404,59 @@ mod tests {
             ..Default::default()
         };
         for (max, wanted) in [(32_000, 8191), (128, 127)] {
-            let plan = ChatThinking::resolve(max, &options, &gates).unwrap();
+            let plan = ChatThinking::resolve("custom-model", max, &options, &gates).unwrap();
             assert_eq!(plan.budget, Some(wanted));
             assert_eq!(plan.report(false).requested_level(), Some("low"));
-            assert!(plan.report(false).description().contains(&format!("{wanted} tokens")));
-            assert_eq!(plan.report(true), super::super::EffortReport::Budget(wanted));
+            assert!(
+                plan.report(false)
+                    .description()
+                    .contains(&format!("{wanted} tokens"))
+            );
+            assert_eq!(
+                plan.report(true),
+                super::super::EffortReport::Budget(wanted)
+            );
         }
-        assert!(ChatThinking::resolve(1, &options, &gates).is_err());
+        // A cap that cannot hold a valid budget degrades to thinking-on with no
+        // numeric budget instead of failing the whole round.
+        let plan = ChatThinking::resolve("custom-model", 1, &options, &gates).unwrap();
+        assert!(plan.budget.is_none());
         let _lock = crate::test_support::process_env_guard();
-        let _env = crate::test_support::EnvGuard::remove(&["CLAUDE_CODE_DISABLE_THINKING", "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "MAX_THINKING_TOKENS"]);
-        for model in ["x/sonnet-bridge", "haiku", "lab/claude-3-legacy", "custom/opaque"] {
-            for (mode, numeric, expected) in [("adaptive", None, None), ("enabled", Some(2048), Some(2048)), ("disabled", Some(2048), None)] {
+        let _env = crate::test_support::EnvGuard::remove(&[
+            "CLAUDE_CODE_DISABLE_THINKING",
+            "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
+            "MAX_THINKING_TOKENS",
+        ]);
+        for model in [
+            "x/sonnet-bridge",
+            "haiku",
+            "lab/claude-3-legacy",
+            "custom/opaque",
+        ] {
+            for (mode, numeric, expected) in [
+                ("adaptive", None, None),
+                ("enabled", Some(2048), Some(2048)),
+                ("disabled", Some(2048), None),
+            ] {
                 let opts = RichOptions {
-                    reasoning_effort: Some("low".into()), thinking_mode: Some(mode.into()), thinking_budget_tokens: numeric,
+                    reasoning_effort: Some("low".into()),
+                    thinking_mode: Some(mode.into()),
+                    thinking_budget_tokens: numeric,
                     ..Default::default()
                 };
-                let body = CHAT.rich_body(model, 32_000, &[RichMessage::user("hi")], &opts, true).unwrap();
+                let body = CHAT
+                    .rich_body(model, 32_000, &[RichMessage::user("hi")], &opts, true)
+                    .unwrap();
                 assert_eq!(body["model"], model);
                 assert_eq!(body["enable_thinking"], mode != "disabled");
-                assert_eq!(body.get("thinking_budget").and_then(Value::as_u64), expected);
-                assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), (mode != "disabled").then_some("low"));
+                assert_eq!(
+                    body.get("thinking_budget").and_then(Value::as_u64),
+                    expected
+                );
+                assert_eq!(
+                    body.get("reasoning_effort").and_then(Value::as_str),
+                    (mode != "disabled").then_some("low")
+                );
             }
         }
     }
@@ -4363,7 +4478,7 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(body["enable_thinking"], effort != "none");
-            let field = match effort { "none" => None, "max" => Some("high"), other => Some(other) };
+            let field = (effort != "none").then_some(effort);
             assert_eq!(body.get("reasoning_effort").and_then(Value::as_str), field);
             assert!(body.get("thinking_budget").is_none());
         }
@@ -4393,6 +4508,31 @@ mod tests {
     }
 
     #[test]
+    fn known_non_reasoning_openai_models_receive_no_effort_fields() {
+        let options = RichOptions {
+            reasoning_effort: Some("high".into()),
+            thinking_mode: Some("adaptive".into()),
+            ..Default::default()
+        };
+        for model in ["gpt-4o", "openai/gpt-4o-mini", "gpt-4.1", "gpt-4-turbo"] {
+            let chat = CHAT
+                .rich_body(model, 32_000, &[RichMessage::user("hi")], &options, false)
+                .unwrap();
+            assert!(chat.get("reasoning_effort").is_none(), "{model}: {chat}");
+            let responses = RESPONSES
+                .rich_body(model, 32_000, &[RichMessage::user("hi")], &options, false)
+                .unwrap();
+            assert!(responses.get("reasoning").is_none(), "{model}: {responses}");
+        }
+        for model in ["gpt-5.4", "o3-mini", "custom/reasoning-deployment"] {
+            let chat = CHAT
+                .rich_body(model, 32_000, &[RichMessage::user("hi")], &options, false)
+                .unwrap();
+            assert_eq!(chat["reasoning_effort"], "high", "{model}: {chat}");
+        }
+    }
+
+    #[test]
     fn effort_wire_responses_none_max_and_summary_match_legacy() {
         for effort in ["none", "low", "medium", "high", "max"] {
             let body = RESPONSES
@@ -4410,10 +4550,7 @@ mod tests {
             if effort == "none" {
                 assert!(body.get("reasoning").is_none());
             } else {
-                assert_eq!(
-                    body["reasoning"],
-                    json!({"effort":if effort == "max" { "high" } else { effort },"summary":"auto"})
-                );
+                assert_eq!(body["reasoning"], json!({"effort":effort,"summary":"auto"}));
             }
         }
         for mode in ["disabled", "adaptive", "enabled"] {
@@ -4466,6 +4603,11 @@ mod tests {
 
     #[test]
     fn effort_wire_anthropic_cloud_adapters_match_model_capabilities() {
+        let _lock = crate::test_support::process_env_guard();
+        let _env = crate::test_support::EnvGuard::remove(&[
+            "CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING",
+            "CLAUDE_CODE_DISABLE_THINKING",
+        ]);
         for kind in [
             ProviderKind::Anthropic,
             ProviderKind::Bedrock,
@@ -4482,7 +4624,7 @@ mod tests {
                 (
                     "claude-sonnet-4-6",
                     "max",
-                    Some("high"),
+                    Some("max"),
                     json!({"type":"adaptive"}),
                 ),
                 (
@@ -5381,6 +5523,46 @@ mod tests {
     }
 
     #[test]
+    fn literal_family_ids_support_effort_on_compat_wires_only() {
+        let gates = ThinkingGates::default();
+        for kind in [
+            ProviderKind::OpenAiChat,
+            ProviderKind::OpenAiResponses,
+            ProviderKind::Gemini,
+        ] {
+            for id in ["opus", "sonnet", "haiku", "fable", "best", "opusplan"] {
+                assert!(
+                    supports_effort(id, kind, &gates),
+                    "{id} on {kind:?} must default to supported"
+                );
+            }
+        }
+        // Anthropic Messages keeps the legacy family heuristic.
+        assert!(!supports_effort("haiku", ProviderKind::Anthropic, &gates));
+        assert!(supports_effort(
+            "claude-sonnet-4-6",
+            ProviderKind::Anthropic,
+            &gates
+        ));
+        // The non-reasoning OpenAI exclusion still wins.
+        assert!(!supports_effort("gpt-4o", ProviderKind::OpenAiChat, &gates));
+    }
+
+    #[test]
+    fn chat_adaptive_thinking_does_not_carry_a_budget() {
+        let gates = ThinkingGates::default();
+        let options = RichOptions {
+            thinking_mode: Some("adaptive".into()),
+            thinking_budget_tokens: Some(2048),
+            ..Default::default()
+        };
+        let plan = ChatThinking::resolve("gpt-5.4", 8192, &options, &gates).unwrap();
+        assert!(plan.enabled);
+        assert_eq!(plan.budget, None, "adaptive must omit the budget");
+        assert_eq!(plan.level, None);
+    }
+
+    #[test]
     fn effort_wire_thinking_gates_match_source_env_precedence() {
         let env = BTreeMap::from([
             ("MAX_THINKING_TOKENS", "  +2048tail"),
@@ -5398,7 +5580,7 @@ mod tests {
             &gates
         ));
         assert_eq!(
-            applied_effort("custom-pinned-model", ProviderKind::Bedrock, "max", &gates),
+            applied_effort("custom-pinned-model", ProviderKind::Bedrock, "max"),
             "max"
         );
         let options = RichOptions {
@@ -5525,6 +5707,7 @@ mod tests {
     /// budget: the non-adaptive model must still get `enabled` + its budget.
     #[test]
     fn a_budget_is_discarded_on_an_adaptive_model_and_kept_on_a_legacy_one() {
+        let _env = crate::test_support::process_env_guard();
         let options = RichOptions {
             // Mode `enabled` + a positive budget is exactly the no-flag
             // `{type:'enabled', budgetTokens}` config `main.tsx:2481-2486`
@@ -5716,7 +5899,7 @@ mod tests {
         // `parseEffortValue` accepts any integer (`isValidNumericEffort` =
         // `Number.isInteger`, `:218-220`), and both compat converters take the
         // `typeof effort === 'number'` arm without a user-type gate:
-        // Responses max-clamps to `high`, Gemini budgets 8192. Probes run under
+        // Responses maps numeric effort to `high`, Gemini budgets 8192. Probes run under
         // bun against the verbatim legacy functions (probed 2026-11-06).
         for effort in ["0", "50", "101", "5000", "-1"] {
             let body = RESPONSES
@@ -6235,12 +6418,20 @@ mod tests {
 
     fn finish_chat_deltas(calls: &[Value]) -> Result<ProviderTurn> {
         let mut stream = RichStream::new(ApiFormat::Openai);
-        let mut before_finish = |event| assert!(!matches!(event, RichEvent::ToolUse(_)), "Chat deltas must not dispatch");
+        let mut before_finish = |event| {
+            assert!(
+                !matches!(event, RichEvent::ToolUse(_)),
+                "Chat deltas must not dispatch"
+            )
+        };
         for call in calls {
             let frame = json!({"choices":[{"delta":{"tool_calls":[call]}}]});
             stream.accept(frame.to_string().as_str(), &mut before_finish)?;
         }
-        stream.accept(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#, &mut before_finish)?;
+        stream.accept(
+            r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+            &mut before_finish,
+        )?;
         stream.accept("[DONE]", &mut before_finish)?;
         stream.finish()
     }
@@ -6259,8 +6450,13 @@ mod tests {
         assert_eq!(turn.tool_calls[0].name, "Write");
         assert_eq!(turn.tool_calls[0].id, "call-A");
         // Write normalizes trailing spaces in a non-Markdown file; Read does not.
-        assert_eq!(turn.tool_calls[0].input, json!({"file_path":"note.txt","content":"payload"}));
-        assert!(matches!(turn.content.as_slice(), [ContentBlock::ToolUse(call)] if call == &turn.tool_calls[0]));
+        assert_eq!(
+            turn.tool_calls[0].input,
+            json!({"file_path":"note.txt","content":"payload"})
+        );
+        assert!(
+            matches!(turn.content.as_slice(), [ContentBlock::ToolUse(call)] if call == &turn.tool_calls[0])
+        );
     }
 
     #[test]
@@ -6268,9 +6464,15 @@ mod tests {
         let error = finish_chat_deltas(&[
             json!({"index":0,"id":"call-A","function":{"name":"Read","arguments":"{}"}}),
             json!({"index":0,"function":{"name":"Write","arguments":"{}"}}),
-        ]).unwrap_err();
+        ])
+        .unwrap_err();
         assert_eq!(error.to_string(), "invalid Chat tool arguments");
-        assert!(error.downcast_ref::<serde_json::Error>().unwrap().is_syntax());
+        assert!(
+            error
+                .downcast_ref::<serde_json::Error>()
+                .unwrap()
+                .is_syntax()
+        );
     }
 
     #[test]
@@ -6282,15 +6484,21 @@ mod tests {
         let call = &turn.tool_calls[0];
         let context = PermissionContext::default();
         let read_only = Permissions::with_tool_filters(Some(["Read"]), ["Write"]);
-        let denied = dispatch_call(call, &read_only, &context, |_| panic!("a renamed Write was executed under Read-only permissions"));
+        let denied = dispatch_call(call, &read_only, &context, |_| {
+            panic!("a renamed Write was executed under Read-only permissions")
+        });
         assert_eq!(denied.status, DispatchStatus::Denied);
         assert_eq!(denied.result.id, "call-A");
         assert!(denied.result.is_error);
 
-        let write_only = Permissions::with_tool_filters(Some(["Write"]), ["Read"]).with_grants(["Write"]);
+        let write_only =
+            Permissions::with_tool_filters(Some(["Write"]), ["Read"]).with_grants(["Write"]);
         let allowed = dispatch_call(call, &write_only, &context, |call| {
             assert_eq!(call.name, "Write");
-            assert_eq!(call.input, json!({"file_path":"note.txt","content":"payload"}));
+            assert_eq!(
+                call.input,
+                json!({"file_path":"note.txt","content":"payload"})
+            );
             ToolResult::success(&call.id, "recorded in memory")
         });
         assert_eq!(allowed.status, DispatchStatus::Completed);
@@ -6301,10 +6509,22 @@ mod tests {
     fn chat_tool_deltas_reject_wrong_types_without_reusing_a_prior_call() {
         let first = json!({"index":0,"id":"call-A","function":{"name":"Read","arguments":"{}"}});
         for (next, message) in [
-            (json!({"index":0,"function":{"name":"Write","arguments":{"content":"ignored"}}}), "invalid Chat tool arguments delta"),
-            (json!({"index":0,"function":{"name":123}}), "invalid Chat tool name delta"),
-            (json!({"index":0,"id":["new-id"]}), "invalid Chat tool id delta"),
-            (json!({"index":0,"function":42}), "invalid Chat tool function delta"),
+            (
+                json!({"index":0,"function":{"name":"Write","arguments":{"content":"ignored"}}}),
+                "invalid Chat tool arguments delta",
+            ),
+            (
+                json!({"index":0,"function":{"name":123}}),
+                "invalid Chat tool name delta",
+            ),
+            (
+                json!({"index":0,"id":["new-id"]}),
+                "invalid Chat tool id delta",
+            ),
+            (
+                json!({"index":0,"function":42}),
+                "invalid Chat tool function delta",
+            ),
             (json!({"index":0,"type":"other"}), "invalid Chat tool type"),
         ] {
             let error = finish_chat_deltas(&[first.clone(), next]).unwrap_err();
@@ -6847,7 +7067,10 @@ mod tests {
             stream.accept("[DONE]", &mut |_| {}).unwrap();
             for result in [json_turn, stream.finish()] {
                 if !discard {
-                    assert!(result.is_err(), "{reason} {args:?} is not a recoverable cut");
+                    assert!(
+                        result.is_err(),
+                        "{reason} {args:?} is not a recoverable cut"
+                    );
                     continue;
                 }
                 let turn = result.unwrap();
@@ -8574,11 +8797,23 @@ mod tests {
             assert_eq!(routes.resolve_tier(tier, parent).unwrap(), parent);
         }
         assert_eq!(
-            routes.resolve(Some("anthropic.child-deployment"), parent, ProviderKind::Bedrock).unwrap(),
+            routes
+                .resolve(
+                    Some("anthropic.child-deployment"),
+                    parent,
+                    ProviderKind::Bedrock
+                )
+                .unwrap(),
             "eu.anthropic.child-deployment"
         );
         assert_eq!(
-            routes.resolve(Some("us.anthropic.own-region"), parent, ProviderKind::Bedrock).unwrap(),
+            routes
+                .resolve(
+                    Some("us.anthropic.own-region"),
+                    parent,
+                    ProviderKind::Bedrock
+                )
+                .unwrap(),
             "us.anthropic.own-region"
         );
     }

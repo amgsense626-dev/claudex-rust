@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(target_os = "windows")]
-mod windows {
+pub(crate) mod windows {
     use std::ffi::c_void;
     use std::mem;
 
@@ -71,7 +71,7 @@ mod windows {
         ) -> i32;
     }
 
-    pub fn get_process_memory() -> Option<u64> {
+    pub(crate) fn get_process_memory() -> Option<u64> {
         unsafe {
             let handle = GetCurrentProcess();
             let mut counters = ProcessMemoryCounters {

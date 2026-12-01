@@ -6,6 +6,14 @@ use std::sync::{Mutex, MutexGuard};
 
 static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
 
+/// The one process-wide lock every test that reads or writes the environment
+/// must hold for the duration of its observation.
+pub fn lock_test_env() -> MutexGuard<'static, ()> {
+    TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// Restores the original values before releasing the process-wide test lock.
 /// The lock is not reentrant: use `set_multiple` instead of nesting guards.
 pub struct EnvGuard {

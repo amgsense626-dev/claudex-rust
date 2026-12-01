@@ -1203,7 +1203,7 @@ fn configured_worktree_hooks(session_cwd: &Path) -> ProcessHooks {
 /// `CLAUDE_PROJECT_DIR`, and legacy's `getCwd()` never hands a hook a `\\?\`
 /// path.
 fn configured_worktree_hooks_for(session_id: &str, session_cwd: &Path) -> ProcessHooks {
-    let (mut runner, managed_only) = settings_worktree_hooks();
+    let (mut runner, managed_only) = settings_worktree_hooks(session_cwd);
     // The runner's own id feeds `CLAUDE_ENV_FILE` paths inside a command hook
     // (`execCommandHook`'s `getSessionId()`), so the same id the base input
     // carries is installed here rather than at each call site.
@@ -1232,11 +1232,14 @@ fn configured_worktree_hooks_for(session_id: &str, session_cwd: &Path) -> Proces
 /// under non-managed `disableAllHooks` is unchanged from before this lane: the
 /// runner there is empty, which is a pre-existing divergence recorded in the
 /// lane report, not a new one.
-fn settings_worktree_hooks() -> (ProcessHooks, bool) {
+fn settings_worktree_hooks(session_cwd: &Path) -> (ProcessHooks, bool) {
     let mut runner = ProcessHooks::new();
-    let Ok(paths) = crate::config::SettingsPaths::resolve() else {
+    let Ok(mut paths) = crate::config::SettingsPaths::resolve() else {
         return (runner, false);
     };
+    // The hook's project/local settings belong to the session directory, not
+    // to whatever `process.cwd()` happens to be on another thread.
+    paths.cwd = session_cwd.to_path_buf();
     let enabled = crate::config::enabled_setting_sources();
     let policy = crate::config::local_policy_sources(&paths);
     let merged = crate::config::load_settings_with_errors(

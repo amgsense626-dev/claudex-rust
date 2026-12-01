@@ -506,7 +506,7 @@ pub fn validate_bridge_id<'a>(id: &'a str, label: &str) -> Result<&'a str, Strin
 
 // ─── Work secret (`workSecret.ts:6-32`) ─────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct WorkSecret {
     pub version: i64,
     pub session_ingress_token: String,
@@ -516,6 +516,35 @@ pub struct WorkSecret {
     /// Remaining secret fields (`sources`, `auth`, `claude_code_args`, …) are
     /// carried through untouched; this port never reads them.
     pub extra: Map<String, Value>,
+}
+
+impl std::fmt::Debug for WorkSecret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WorkSecret")
+            .field("version", &self.version)
+            .field("session_ingress_token", &"<redacted>")
+            .field("api_base_url", &redact_url_for_log(&self.api_base_url))
+            .field("use_code_sessions", &self.use_code_sessions)
+            .field("extra", &"<redacted>")
+            .finish()
+    }
+}
+
+fn redact_url_for_log(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .map(|mut parsed| {
+            parsed.set_query(None);
+            parsed.to_string()
+        })
+        .unwrap_or_else(|| {
+            url.split(['?', '#'])
+                .next()
+                .filter(|head| !head.is_empty())
+                .unwrap_or("<redacted-url>")
+                .to_owned()
+        })
 }
 
 fn decode_base64url(input: &str) -> Option<Vec<u8>> {
@@ -2073,8 +2102,18 @@ impl<H: CcrHttp + Send + 'static, C: CcrClock + Send + 'static> ReplBridgeTransp
         if let Ok(mut ccr) = self.shared.ccr.try_lock() {
             ccr.close();
         }
-        self.read_thread.take();
-        self.timer_thread.take();
+        for worker in [self.read_thread.take(), self.timer_thread.take()]
+            .into_iter()
+            .flatten()
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while !worker.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+        }
     }
 
     fn is_connected_status(&self) -> bool {
@@ -2257,6 +2296,7 @@ impl CcrSseTransport<ReqwestHttp, SystemClock> {
 /// `POST_TIMEOUT_MS` (`HybridTransport.ts:15`). One stuck POST cannot block
 /// the serialized write queue longer than this.
 const V1_POST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(15_000);
+const V1_WS_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The V1 Session-Ingress transport: WebSocket for reads, HTTP POST for
 /// writes (`HybridTransport.ts`). The bridge poll loop owns recovery and this
@@ -2368,12 +2408,15 @@ impl ReplBridgeTransport for WsPostTransport {
         if let Some(flag) = &self.ws_close {
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        // The read thread is deliberately not joined: tungstenite 0.29
-        // offers no read timeout or non-blocking socket here, so joining
-        // would block until the server closes. The thread ends when the
-        // server closes the stream (which `close()` also signals by
-        // dropping the socket handle below) or when the process exits.
-        self.read_thread.take();
+        if let Some(reader) = self.read_thread.take() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while !reader.is_finished() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if reader.is_finished() {
+                let _ = reader.join();
+            }
+        }
         self.connected
             .store(false, std::sync::atomic::Ordering::SeqCst);
     }
@@ -2427,29 +2470,23 @@ impl ReplBridgeTransport for WsPostTransport {
         let connected_flag = std::sync::Arc::clone(&connected);
         self.read_thread = Some(std::thread::spawn(move || {
             use tungstenite::protocol::Message as WsMessage;
-            let host = url
-                .split("://")
-                .nth(1)
-                .unwrap_or("")
-                .split('/')
-                .next()
-                .unwrap_or("")
-                .to_owned();
-            let mut key_bytes = [0u8; 16];
-            let _ = getrandom::fill(&mut key_bytes);
-            let key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, key_bytes);
-            let ws_request = http::Request::builder()
-                .uri(&url)
-                .header("Host", host)
-                .header("Connection", "Upgrade")
-                .header("Upgrade", "websocket")
-                .header("Sec-WebSocket-Version", "13")
-                .header("Sec-WebSocket-Key", key)
-                .header("Authorization", format!("Bearer {token}"))
-                .header("anthropic-version", "2023-06-01")
-                .body(())
-                .expect("the bridge WS URL parses");
-            let result = tungstenite::connect(ws_request);
+            let uri = match url.parse::<tungstenite::http::Uri>() {
+                Ok(uri) => uri,
+                Err(_) => {
+                    if let Some(callback) = on_close
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .as_mut()
+                    {
+                        callback(None);
+                    }
+                    return;
+                }
+            };
+            let request = tungstenite::ClientRequestBuilder::new(uri)
+                .with_header("Authorization", format!("Bearer {token}"))
+                .with_header("anthropic-version", "2023-06-01");
+            let result = tungstenite::connect(request);
             let mut socket = match result {
                 Ok((socket, _response)) => socket,
                 Err(_) => {
@@ -2463,6 +2500,16 @@ impl ReplBridgeTransport for WsPostTransport {
                     return;
                 }
             };
+            let timeout = Some(V1_WS_POLL_INTERVAL);
+            match socket.get_mut() {
+                tungstenite::stream::MaybeTlsStream::Plain(stream) => {
+                    let _ = stream.set_read_timeout(timeout);
+                }
+                tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
+                    let _ = stream.get_mut().set_read_timeout(timeout);
+                }
+                _ => {}
+            }
             connected_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(callback) = on_connect
                 .lock()
@@ -2499,6 +2546,11 @@ impl ReplBridgeTransport for WsPostTransport {
                         break;
                     }
                     Ok(_) => {}
+                    Err(tungstenite::Error::Io(error))
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
                     Err(_) => {
                         close_code = None;
                         break;
@@ -3512,7 +3564,7 @@ impl BridgePointerStore for FileBridgePointerStore {
 
 // ─── Transport construction (`replBridgeTransport.ts:1-70`) ────────────────
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct V1TransportOptions {
     pub ws_url: String,
     pub oauth_token: String,
@@ -3522,7 +3574,20 @@ pub struct V1TransportOptions {
     pub is_bridge: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+impl std::fmt::Debug for V1TransportOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("V1TransportOptions")
+            .field("ws_url", &redact_url_for_log(&self.ws_url))
+            .field("oauth_token", &"<redacted>")
+            .field("session_id", &self.session_id)
+            .field("max_consecutive_failures", &self.max_consecutive_failures)
+            .field("is_bridge", &self.is_bridge)
+            .finish()
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub struct V2TransportOptions {
     pub session_url: String,
     pub ingress_token: String,
@@ -3534,6 +3599,22 @@ pub struct V2TransportOptions {
     pub heartbeat_interval_ms: u64,
     pub heartbeat_jitter_fraction: f64,
     pub outbound_only: bool,
+}
+
+impl std::fmt::Debug for V2TransportOptions {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("V2TransportOptions")
+            .field("session_url", &redact_url_for_log(&self.session_url))
+            .field("ingress_token", &"<redacted>")
+            .field("session_id", &self.session_id)
+            .field("epoch", &self.epoch)
+            .field("initial_sequence_num", &self.initial_sequence_num)
+            .field("heartbeat_interval_ms", &self.heartbeat_interval_ms)
+            .field("heartbeat_jitter_fraction", &self.heartbeat_jitter_fraction)
+            .field("outbound_only", &self.outbound_only)
+            .finish()
+    }
 }
 
 /// `convertWsUrlToPostUrl` (`src/cli/transports/HybridTransport.ts:269-282`):
@@ -3761,16 +3842,27 @@ fn to_bridge_error(error: crate::bridge_api::BridgeApiError) -> BridgeError {
 // ─── Work poll loop (`replBridge.ts:1851-2400`) ────────────────────────────
 
 /// `getHeartbeatInfo()` result (`replBridge.ts:1030-1048`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HeartbeatInfo {
     pub environment_id: String,
     pub work_id: String,
     pub session_token: String,
 }
 
+impl std::fmt::Debug for HeartbeatInfo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HeartbeatInfo")
+            .field("environment_id", &self.environment_id)
+            .field("work_id", &self.work_id)
+            .field("session_token", &"<redacted>")
+            .finish()
+    }
+}
+
 /// Per-iteration view of the driver. Cloned values, so [`poll_loop_step`] can
 /// borrow the loop state and the API mutably without aliasing the driver.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct PollLoopHostState {
     pub credentials: (String, String),
     pub poll_config: PollIntervalConfig,
@@ -3783,9 +3875,27 @@ pub struct PollLoopHostState {
     pub has_heartbeat_fatal_handler: bool,
 }
 
+impl std::fmt::Debug for PollLoopHostState {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PollLoopHostState")
+            .field("credentials", &(self.credentials.0.as_str(), "<redacted>"))
+            .field("poll_config", &self.poll_config)
+            .field("is_at_capacity", &self.is_at_capacity)
+            .field("ws_state", &self.ws_state)
+            .field("heartbeat_info", &self.heartbeat_info)
+            .field("has_environment_lost", &self.has_environment_lost)
+            .field(
+                "has_heartbeat_fatal_handler",
+                &self.has_heartbeat_fatal_handler,
+            )
+            .finish()
+    }
+}
+
 /// Side effects the loop asks the caller to perform. Applied synchronously by
 /// the driver; tests assert on the order.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum PollLoopEvent {
     StateChange(BridgeState, Option<String>),
     WorkReceived {
@@ -3799,6 +3909,41 @@ pub enum PollLoopEvent {
     FatalError,
     Log(String),
     Analytics(String, Value),
+}
+
+impl std::fmt::Debug for PollLoopEvent {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StateChange(state, detail) => formatter
+                .debug_tuple("StateChange")
+                .field(state)
+                .field(detail)
+                .finish(),
+            Self::WorkReceived {
+                session_id,
+                work_id,
+                use_code_sessions,
+                ..
+            } => formatter
+                .debug_struct("WorkReceived")
+                .field("session_id", session_id)
+                .field("ingress_token", &"<redacted>")
+                .field("work_id", work_id)
+                .field("use_code_sessions", use_code_sessions)
+                .finish(),
+            Self::HeartbeatFatal(error) => formatter
+                .debug_tuple("HeartbeatFatal")
+                .field(error)
+                .finish(),
+            Self::FatalError => formatter.write_str("FatalError"),
+            Self::Log(message) => formatter.debug_tuple("Log").field(message).finish(),
+            Self::Analytics(name, props) => formatter
+                .debug_tuple("Analytics")
+                .field(name)
+                .field(props)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5730,7 +5875,10 @@ pub fn init_env_less_bridge_core(
 
     // ── 3. Build v2 transport (SSETransport + CCRClient) ──────────────────
     let session_url = build_ccr_v2_sdk_url(&credentials.api_base_url, &session_id);
-    deps.debug(format!("[remote-bridge] v2 session URL: {session_url}"));
+    deps.debug(format!(
+        "[remote-bridge] v2 session URL: {}",
+        redact_url_for_log(&session_url)
+    ));
     let transport = deps.transports.create_v2(V2TransportOptions {
         session_url,
         ingress_token: credentials.worker_jwt.clone(),

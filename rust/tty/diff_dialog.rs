@@ -448,14 +448,15 @@ impl DiffDialogState {
                 if hunks.is_empty() {
                     lines.push(Line::from(Span::styled("No diff content", subtle)));
                 } else {
-                    let rows = super::diff::render_hunks(
+                    // Styled at the ratatui layer: added/removed rows carry the theme's
+                    // `diffAdded`/`diffRemoved` background, context rows `subtle`, and the
+                    // `...` separator a dim `subtle`. No ANSI is embedded in the row text, so
+                    // level 0 still prints plain bytes and copy/selection stays clean.
+                    lines.extend(super::diff::render_hunks_styled(
                         hunks,
-                        &super::diff::DiffRenderOptions {
-                            width: content_width.max(1),
-                            ..Default::default()
-                        },
-                    );
-                    lines.extend(rows.into_iter().map(Line::from));
+                        content_width.max(1),
+                        theme,
+                    ));
                 }
                 if file.truncated {
                     lines.push(Line::from(Span::styled(

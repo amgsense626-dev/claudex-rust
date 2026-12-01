@@ -5918,9 +5918,8 @@ fn history_command(args: &GenericArgs) -> Result<()> {
 
 pub fn normalize_effort(value: &str) -> Result<Option<String>> {
     match value.trim().to_ascii_lowercase().as_str() {
-        "" | "auto" | "none" => Ok(None),
-        "low" | "medium" | "high" => Ok(Some(value.trim().to_ascii_lowercase())),
-        "max" => Ok(Some("high".into())),
+        "" | "auto" => Ok(None),
+        "none" | "low" | "medium" | "high" | "max" => Ok(Some(value.trim().to_ascii_lowercase())),
         other => bail!("effort must be low, medium, high, max, or auto (got {other})"),
     }
 }
@@ -9910,7 +9909,9 @@ fn doctor_persist_startup_config() -> Result<()> {
     let defaults = crate::config::default_global_config();
     let mut config = crate::config::load_global_config(&file, &defaults, &backup, 0).config;
     crate::config::get_or_create_user_id(&mut config, &[]);
-    let now = time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap();
+    let now = time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
     crate::config::record_first_start_time(&mut config, &now);
     let startups = config
         .get("numStartups")
@@ -17215,6 +17216,13 @@ impl SlashState {
             })
         })
     }
+
+    fn model_settings_document(&self) -> serde_json::Value {
+        serde_json::json!({
+            "modelAliases": self.user_setting("modelAliases").unwrap_or(serde_json::Value::Null),
+            "modelSelection": self.user_setting("modelSelection").unwrap_or(serde_json::Value::Null)
+        })
+    }
 }
 
 /// Legacy `src/tools/AgentTool/agentColorManager.ts:10-19`.
@@ -18565,8 +18573,8 @@ const FAST_MODE_PICKER_GAP: &str = "the interactive Fast mode picker (src/comman
 /// The part of the legacy fast-mode picker the Rust CLI cannot compute.
 const FAST_MODE_GAP_NOTE: &str = "the org entitlement check and cooldown clock were not queried and the session model was not switched";
 
-/// Legacy `FAST_MODE_MODEL_DISPLAY` (`src/utils/fastMode.ts`).
-pub const FAST_MODE_MODEL_DISPLAY: &str = "Opus 4.6";
+/// Fast mode is displayed through its capability role.
+pub const FAST_MODE_MODEL_DISPLAY: &str = "Quality";
 
 /// Legacy `FastModeDisabledReason` (`fastMode.ts:336-341`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19432,7 +19440,11 @@ fn grove_timestamp_ms(value: &str) -> Option<i64> {
     {
         return i64::try_from(parsed.unix_timestamp_nanos().div_euclid(1_000_000)).ok();
     }
-    let date = time::Date::parse(value, &time::macros::format_description!("[year]-[month]-[day]")).ok()?;
+    let date = time::Date::parse(
+        value,
+        &time::macros::format_description!("[year]-[month]-[day]"),
+    )
+    .ok()?;
     let midnight = date.midnight().assume_utc();
     midnight.unix_timestamp().checked_mul(1_000)
 }
@@ -21457,7 +21469,8 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 ///
 /// Class A: every step of the legacy wipe is local and is reproduced against the
 /// Rust home — drop the credentials, reset the custom-API and onboarding state,
-/// then delete the session transcripts and the global configuration file.
+/// then delete the session transcripts, the file-history checkpoints and the
+/// global configuration file.
 /// `~/.doge` is read-only to this CLI and is never touched.
 pub struct WipeOutcome {
     pub message: String,
@@ -21491,6 +21504,11 @@ pub fn wipe_local_state(state: &SlashState) -> Result<WipeOutcome> {
     // `rmIfExists(getProjectsDir())`.
     freed(&state.data_dir.join("sessions"), &mut removed);
     freed(&state.data_dir.join("projects"), &mut removed);
+    // File-history checkpoints are snapshots of user files kept beside the
+    // configuration (`<config_dir>/file-history/<session>`). They are part of
+    // the local state a factory reset promises to erase, and they contain file
+    // contents, so they must not survive a wipe.
+    freed(&state.config_home.join("file-history"), &mut removed);
     // `rmIfExists(getGlobalClaudeFile())`.
     freed(&state.config_file(), &mut removed);
     let mut message =
@@ -21551,7 +21569,7 @@ pub fn advisor_text(state: &SlashState, argument: &str) -> Result<String> {
     if argument.is_empty() {
         return match state.advisor_model() {
             None => Ok(
-                "Advisor: not set\nUse \"/advisor <model>\" to enable (e.g. \"/advisor opus\")."
+                "Advisor: not set\nUse \"/advisor <model>\" to enable (e.g. \"/advisor quality\")."
                     .to_owned(),
             ),
             Some(current) if !model_supports_advisor(state, &base_model) => Ok(format!(
@@ -21603,18 +21621,28 @@ pub fn can_user_configure_advisor(state: &SlashState) -> bool {
 
 /// Legacy `modelSupportsAdvisor` (`src/utils/advisor.ts:84-91`).
 pub fn model_supports_advisor(state: &SlashState, model: &str) -> bool {
-    advisor_model_capable(model) || state.gates.internal_user
+    advisor_model_capable(state, model) || state.gates.internal_user
 }
 
 /// Legacy `isValidAdvisorModel` (`src/utils/advisor.ts:95-102`).
 pub fn is_valid_advisor_model(state: &SlashState, model: &str) -> bool {
-    advisor_model_capable(model) || state.gates.internal_user
+    advisor_model_capable(state, model) || state.gates.internal_user
 }
 
-/// The model-name substring test both advisor predicates share.
-fn advisor_model_capable(model: &str) -> bool {
-    let m = model.to_ascii_lowercase();
-    m.contains("opus-4-6") || m.contains("sonnet-4-6")
+/// Both advisor predicates consume a capability declaration instead of a
+/// vendor-specific model-name substring.
+fn advisor_model_capable(state: &SlashState, model: &str) -> bool {
+    if crate::model_tiers::configured_capability_for_model(&state.model_settings_document(), model)
+        .is_some_and(|tier| tier == crate::model_tiers::ModelTier::Quality)
+    {
+        return true;
+    }
+    // Legacy's advisor predicate also admits the two frontier 4-6 deployments
+    // even though the capability table classifies them by position. This is
+    // the compatibility boundary until a model descriptor carries an explicit
+    // `advisor` flag.
+    let canonical = crate::api::canonical_model_name(model).to_ascii_lowercase();
+    canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6")
 }
 
 /// Apply the startup `--advisor <model>` flag
@@ -21703,20 +21731,32 @@ pub fn apply_advisor_flag(state: &SlashState, option: Option<&str>) -> Result<Op
     Ok(Some(option.to_owned()))
 }
 
-/// Legacy `parseUserSpecifiedModel` (`src/utils/model/model.ts`): a family alias
-/// resolves to the concrete default model, anything else is used verbatim.
+/// Resolve capability names and configured aliases without assuming a model
+/// vendor. Concrete deployment IDs are returned exactly as entered.
 pub fn parse_user_specified_model(state: &SlashState, input: &str) -> String {
-    let base = strip_model_context_suffix(input).to_ascii_lowercase();
-    match base.as_str() {
-        "opus" | "best" | "opusplan" => default_opus_model(state),
-        "sonnet" => "claude-sonnet-4-6".to_owned(),
-        "haiku" => "claude-haiku-4-5".to_owned(),
-        other => other.to_owned(),
+    let settings = state.model_settings_document();
+    let (base, suffix) = crate::model_tiers::split_context_suffix(input);
+    let tier_default = |tier: crate::model_tiers::ModelTier| {
+        crate::model_runtime::tier_default_model(tier, &settings, &state.config_home)
+    };
+    match crate::model_tiers::model_alias(&settings, base) {
+        Some(crate::model_tiers::ModelAliasTarget::Tier(tier)) => {
+            let model = state
+                .tier_value(tier.as_str())
+                .unwrap_or_else(|| tier_default(tier));
+            crate::model_tiers::with_context(&model, suffix)
+        }
+        Some(crate::model_tiers::ModelAliasTarget::Best) => state
+            .tier_value(crate::model_tiers::ModelTier::Quality.as_str())
+            .unwrap_or_else(|| tier_default(crate::model_tiers::ModelTier::Quality)),
+        Some(crate::model_tiers::ModelAliasTarget::Plan) => state
+            .tier_value(crate::model_tiers::ModelTier::Balance.as_str())
+            .unwrap_or_else(|| tier_default(crate::model_tiers::ModelTier::Balance)),
+        Some(crate::model_tiers::ModelAliasTarget::Model { model, .. }) => {
+            crate::model_tiers::with_context(&model, suffix)
+        }
+        None => base.to_owned(),
     }
-}
-
-fn default_opus_model(_state: &SlashState) -> String {
-    "claude-opus-4-6".to_owned()
 }
 
 /// The model an advisor would attach to. Legacy
@@ -21742,14 +21782,24 @@ fn current_main_loop_model(state: &SlashState) -> String {
         .unwrap_or_else(|| default_main_loop_model(state).to_owned())
 }
 
-/// Legacy `getDefaultMainLoopModelSetting()`: the Opus tiers default to Opus,
-/// everything else to Sonnet. The Rust CLI can only see the account record it
-/// stores, so that is what decides.
-fn default_main_loop_model(state: &SlashState) -> &'static str {
+/// The capability selected when the account does not name a concrete model.
+/// Paid frontier tiers use Quality; every other tier uses Balance.
+fn default_main_loop_tier(state: &SlashState) -> crate::model_tiers::ModelTier {
     match subscription_type(state).as_str() {
-        "enterprise" | "team" | "max" => "opus",
-        _ => "sonnet",
+        "enterprise" | "team" | "max" => crate::model_tiers::ModelTier::Quality,
+        _ => crate::model_tiers::ModelTier::Balance,
     }
+}
+
+fn default_main_loop_model(state: &SlashState) -> String {
+    let tier = default_main_loop_tier(state);
+    state.tier_value(tier.as_str()).unwrap_or_else(|| {
+        crate::model_runtime::tier_default_model(
+            tier,
+            &state.model_settings_document(),
+            &state.config_home,
+        )
+    })
 }
 
 /// Legacy `validateModel` (`src/utils/model/validateModel.ts:24-92`) with its
@@ -21781,41 +21831,26 @@ fn normalize_model_for_comparison(model: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Legacy `MODEL_ALIASES` (`src/utils/model/aliases.ts:3-11`).
-const MODEL_ALIASES: &[&str] = &[
-    "sonnet",
-    "opus",
-    "haiku",
-    "best",
-    "sonnet[1m]",
-    "opus[1m]",
-    "opusplan",
-];
-
-/// Legacy `renderModelSetting` (`src/utils/model/model.ts`): `opusplan` reads
-/// "Opus Plan", an alias is capitalized, anything else is shown as written.
+/// Render capability names and compatibility roles without exposing a concrete
+/// vendor model version. User deployment IDs are shown as written.
 pub fn render_model_setting(model: &str) -> String {
-    if model == "opusplan" {
-        return "Opus Plan".to_owned();
+    let (base, suffix) = crate::model_tiers::split_context_suffix(model);
+    match crate::model_tiers::model_alias(&serde_json::Value::Null, base) {
+        Some(crate::model_tiers::ModelAliasTarget::Tier(tier)) => tier.display_name().to_owned(),
+        Some(crate::model_tiers::ModelAliasTarget::Best) => "Best".to_owned(),
+        Some(crate::model_tiers::ModelAliasTarget::Plan) => "Plan".to_owned(),
+        Some(crate::model_tiers::ModelAliasTarget::Model { model, .. }) => {
+            // Display a canonical vendor deployment by its capability, the
+            // way `parseUserSpecifiedModel` renders family aliases. Opaque
+            // custom ids keep their text.
+            if let Some(tier) = crate::model_tiers::legacy_capability(base) {
+                tier.display_name().to_owned()
+            } else {
+                crate::model_tiers::with_context(&model, suffix)
+            }
+        }
+        None => base.to_owned(),
     }
-    let base = strip_model_context_suffix(model);
-    match base.to_ascii_lowercase().as_str() {
-        "sonnet" => return "Sonnet 4.6".to_owned(),
-        "opus" => return "Opus 4.6".to_owned(),
-        "haiku" => return "Haiku 4.5".to_owned(),
-        _ => {}
-    }
-    if MODEL_ALIASES
-        .iter()
-        .any(|alias| *alias == base.to_ascii_lowercase())
-    {
-        let mut characters = base.chars();
-        return match characters.next().map(|c| c.to_ascii_uppercase()) {
-            Some(first) => first.to_string() + characters.as_str(),
-            None => base.to_owned(),
-        };
-    }
-    base.to_owned()
 }
 
 /// Legacy `stripModelContextSuffix`: drop a non-empty trailing `[...]` marker.
@@ -21873,16 +21908,26 @@ pub fn model_selection_text_with_provider(
         bail!("usage: /model-selection tier <fast|balance|quality> [<model>|default]");
     }
     let name = tokens.get(1).copied().unwrap_or_default();
-    let tier = ModelTier::parse(name).ok_or_else(|| anyhow::anyhow!(
-        "unknown tier '{name}'; choose one of {}", ModelTier::ALL.map(ModelTier::as_str).join(", ")
-    ))?;
+    let tier = ModelTier::parse(name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "unknown tier '{name}'; choose one of {}",
+            ModelTier::ALL.map(ModelTier::as_str).join(", ")
+        )
+    })?;
     let Some(&model) = tokens.get(2) else {
         return Ok(format!(
             "Fast {} · Balance {} · Quality {}",
-            state.tier_display("fast"), state.tier_display("balance"), state.tier_display("quality"),
+            state.tier_display("fast"),
+            state.tier_display("balance"),
+            state.tier_display("quality"),
         ));
     };
-    save_model_tier(state, tier, (model != "default").then_some(model), provider_id)
+    save_model_tier(
+        state,
+        tier,
+        (model != "default").then_some(model),
+        provider_id,
+    )
 }
 
 thread_local! {
@@ -21892,7 +21937,8 @@ thread_local! {
 
 pub(crate) fn refresh_model_selection(refresh: impl FnOnce() -> Result<()>) -> Result<()> {
     if MODEL_SELECTION_CHANGED.get() {
-        refresh().context("Model mappings were saved, but the Agent runner could not reload them")?;
+        refresh()
+            .context("Model mappings were saved, but the Agent runner could not reload them")?;
         MODEL_SELECTION_CHANGED.set(false);
     }
     Ok(())
@@ -21908,8 +21954,14 @@ pub(crate) fn save_model_tier(
     let paths = state.settings();
     let file = paths.user_settings_file();
     let parsed = paths.parse_settings_at(&file);
-    if parsed.settings.is_none() && let Some(error) = parsed.errors.first() {
-        bail!("Cannot update model mappings in {}: {}", file.display(), error.message);
+    if parsed.settings.is_none()
+        && let Some(error) = parsed.errors.first()
+    {
+        bail!(
+            "Cannot update model mappings in {}: {}",
+            file.display(),
+            error.message
+        );
     }
     let writable = parsed.settings.unwrap_or_default();
     let existing = &writable["modelSelection"];
@@ -21927,11 +21979,16 @@ pub(crate) fn save_model_tier(
             } else {
                 let mut inherited = serde_json::Value::Null;
                 for layer in paths.files_for_source(crate::config::SettingSource::User) {
-                    if layer != file && let Some(settings) = paths.parse_settings_at(&layer).settings {
+                    if layer != file
+                        && let Some(settings) = paths.parse_settings_at(&layer).settings
+                    {
                         crate::config::merge_settings(&mut inherited, &settings);
                     }
                 }
-                if inherited["modelSelection"][name].get("providerId").is_some() {
+                if inherited["modelSelection"][name]
+                    .get("providerId")
+                    .is_some()
+                {
                     // A scalar mapping replaces an inherited object instead of merging its providerId.
                     value = serde_json::json!(id);
                 } else if existing[name].get("providerId").is_some() {
@@ -21940,7 +21997,10 @@ pub(crate) fn save_model_tier(
             }
             serde_json::json!({(name): value})
         }
-        None if existing.as_object().is_some_and(|map| map.keys().any(|key| key != name)) => {
+        None if existing
+            .as_object()
+            .is_some_and(|map| map.keys().any(|key| key != name)) =>
+        {
             serde_json::json!({(name): null})
         }
         None => serde_json::Value::Null,
@@ -21953,7 +22013,9 @@ pub(crate) fn save_model_tier(
         let saved = entry.and_then(|entry| entry.as_str().or_else(|| entry.get("model")?.as_str()));
         let bound = entry.and_then(|entry| entry.get("providerId")?.as_str());
         if saved != Some(model) || bound != provider_id {
-            bail!("The {name} tier was written, but the requested model/provider mapping is not active in user settings");
+            bail!(
+                "The {name} tier was written, but the requested model/provider mapping is not active in user settings"
+            );
         }
     }
     Ok(format!(
@@ -22004,7 +22066,7 @@ fn render_active_model_setting(state: &SlashState) -> String {
         Some(model) => render_model_setting(&model),
         None => format!(
             "{} (default)",
-            render_model_setting(default_main_loop_model(state))
+            render_model_setting(&default_main_loop_model(state))
         ),
     }
 }
@@ -22272,9 +22334,11 @@ fn side_question_outcome(turn: &crate::api::ProviderTurn) -> SideQuestionOutcome
     {
         return SideQuestionOutcome::ToolUse(Some(call.name.clone()));
     }
-    turn.status.failure_reason().map_or(SideQuestionOutcome::Empty, |reason| {
-        SideQuestionOutcome::ApiError(reason.to_owned())
-    })
+    turn.status
+        .failure_reason()
+        .map_or(SideQuestionOutcome::Empty, |reason| {
+            SideQuestionOutcome::ApiError(reason.to_owned())
+        })
 }
 
 /// Install the production `/btw` runner from the session's provider client.
@@ -22503,8 +22567,8 @@ pub fn ultraplan_usage_text() -> String {
         "Usage: /ultraplan \\<prompt\\>, or include \"ultraplan\" anywhere",
         "in your prompt",
         "",
-        "Advanced multi-agent plan mode with our most powerful model",
-        "(Opus). Runs in Claude Code on the web. When the plan is ready,",
+        "Advanced multi-agent plan mode with the configured Quality tier.",
+        "Runs in Claude Code on the web. When the plan is ready,",
         "you can execute it in the web session or send it back here.",
         "Terminal stays free while the remote plans.",
         "Requires /login.",
@@ -23412,7 +23476,7 @@ mod wave_tests {
         assert_eq!(usage, ultraplan_usage_text());
         assert_eq!(
             usage,
-            "Usage: /ultraplan \\<prompt\\>, or include \"ultraplan\" anywhere\nin your prompt\n\nAdvanced multi-agent plan mode with our most powerful model\n(Opus). Runs in Claude Code on the web. When the plan is ready,\nyou can execute it in the web session or send it back here.\nTerminal stays free while the remote plans.\nRequires /login.\n\nTerms: https://code.claude.com/docs/en/claude-code-on-the-web"
+            "Usage: /ultraplan \\<prompt\\>, or include \"ultraplan\" anywhere\nin your prompt\n\nAdvanced multi-agent plan mode with the configured Quality tier.\nRuns in Claude Code on the web. When the plan is ready,\nyou can execute it in the web session or send it back here.\nTerminal stays free while the remote plans.\nRequires /login.\n\nTerms: https://code.claude.com/docs/en/claude-code-on-the-web"
         );
         // The three message builders (ultraplan.tsx:185-194).
         assert_eq!(
@@ -24136,7 +24200,10 @@ mod wave_tests {
         );
         assert!(shown.contains("Current model and mappings"), "{shown}");
         for tier in crate::model_tiers::ModelTier::ALL {
-            assert!(shown.contains(&format!("{} — {}", tier.as_str(), tier.header())), "{shown}");
+            assert!(
+                shown.contains(&format!("{} — {}", tier.as_str(), tier.header())),
+                "{shown}"
+            );
         }
         let set = model_selection_text(&state, "tier quality claude-opus-4-6").unwrap();
         assert!(set.starts_with("Updated model mappings: "), "{set}");
@@ -24145,8 +24212,13 @@ mod wave_tests {
         assert!(settings.contains("\"quality\""), "{settings}");
         assert!(settings.contains("claude-opus-4-6"), "{settings}");
         // One tier's write preserves the others, as legacy's merge does.
-        save_model_tier(&state, crate::model_tiers::ModelTier::Fast, Some("Lab/Mini.v2"), Some("demo-provider"))
-            .unwrap();
+        save_model_tier(
+            &state,
+            crate::model_tiers::ModelTier::Fast,
+            Some("Lab/Mini.v2"),
+            Some("demo-provider"),
+        )
+        .unwrap();
         let settings: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(state.settings().user_settings_file()).unwrap(),
         )
@@ -24159,7 +24231,10 @@ mod wave_tests {
         assert!(both.contains("Fast Lab/Mini.v2"), "{both}");
         assert!(both.contains("Quality claude-opus-4-6"), "{both}");
         model_selection_text(&state, "tier FAST DEPLOY[v2]").unwrap();
-        assert_eq!(state.tier_map()["fast"], serde_json::json!({"model":"DEPLOY[v2]"}));
+        assert_eq!(
+            state.tier_map()["fast"],
+            serde_json::json!({"model":"DEPLOY[v2]"})
+        );
         model_selection_text(&state, "tier quality default").unwrap();
         let cleared = model_selection_text(&state, "").unwrap();
         assert!(cleared.contains("Quality Default"), "{cleared}");
@@ -24203,7 +24278,8 @@ mod wave_tests {
     fn model_selection_can_override_and_restore_an_inherited_provider_binding() {
         let (_root, state) = sandbox();
         let native = state.settings().native_config_file();
-        let inherited = r#"{"modelSelection":{"fast":{"model":"Legacy/Fast","providerId":"other"}}}"#;
+        let inherited =
+            r#"{"modelSelection":{"fast":{"model":"Legacy/Fast","providerId":"other"}}}"#;
         std::fs::write(&native, inherited).unwrap();
         model_selection_text(&state, "tier fast DEPLOY").unwrap();
         assert_eq!(state.tier_map()["fast"], serde_json::json!("DEPLOY"));
@@ -24213,12 +24289,46 @@ mod wave_tests {
     }
 
     #[test]
+    fn configured_aliases_drive_command_model_resolution() {
+        let (_root, state) = sandbox();
+        state
+            .update_user_settings(&serde_json::json!({
+                "modelAliases": {
+                    "review": "quality",
+                    "fast-lane": "Org/Fast-v2"
+                },
+                "modelSelection": {"quality": "Org/Quality-v3"}
+            }))
+            .unwrap();
+        assert_eq!(
+            parse_user_specified_model(&state, "review"),
+            "Org/Quality-v3"
+        );
+        assert_eq!(
+            parse_user_specified_model(&state, "fast-lane"),
+            "Org/Fast-v2"
+        );
+        assert_eq!(
+            parse_user_specified_model(&state, "Org/Custom:Case"),
+            "Org/Custom:Case"
+        );
+        assert_eq!(
+            state.user_setting("modelAliases").unwrap()["review"],
+            serde_json::json!("quality")
+        );
+    }
+
+    #[test]
     fn model_selection_reloads_after_each_saved_change_and_retries_refresh_errors() {
         use crate::model_tiers::ModelTier;
         let (_root, state) = sandbox();
         let check = |expected| {
             let mut observed = false;
-            refresh_model_selection(|| { observed = true; Ok(()) }).unwrap();
+            refresh_model_selection(|| {
+                observed = true;
+                Ok(())
+            })
+            .unwrap();
             assert_eq!(observed, expected);
         };
         model_selection_text(&state, "tier fast").unwrap();
@@ -24235,7 +24345,10 @@ mod wave_tests {
         std::fs::write(state.settings().user_settings_file(), "not valid JSON").unwrap();
         assert!(model_selection_text(&state, "tier fast DEPLOY").is_err());
         check(false);
-        assert_eq!(std::fs::read_to_string(state.settings().user_settings_file()).unwrap(), "not valid JSON");
+        assert_eq!(
+            std::fs::read_to_string(state.settings().user_settings_file()).unwrap(),
+            "not valid JSON"
+        );
     }
 
     #[test]
@@ -24248,7 +24361,7 @@ mod wave_tests {
         allowed.model_override = Some("claude-opus-4-6".to_owned());
         assert_eq!(
             advisor_text(&allowed, "").unwrap(),
-            "Advisor: not set\nUse \"/advisor <model>\" to enable (e.g. \"/advisor opus\")."
+            "Advisor: not set\nUse \"/advisor <model>\" to enable (e.g. \"/advisor quality\")."
         );
         assert_eq!(
             advisor_text(&allowed, "unset").unwrap(),
@@ -24746,6 +24859,18 @@ mod wave_tests {
         std::fs::write(state.data_dir.join("sessions/s.json"), "{}").unwrap();
         std::fs::create_dir_all(state.data_dir.join("projects")).unwrap();
         std::fs::write(state.data_dir.join("projects/t.jsonl"), "{}\n").unwrap();
+        // File-history checkpoints (file contents!) live beside the config.
+        std::fs::create_dir_all(state.config_home.join("file-history/session")).unwrap();
+        std::fs::write(
+            state.config_home.join("file-history/session/manifest.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(
+            state.config_home.join("file-history/session/backup@v1"),
+            "private bytes",
+        )
+        .unwrap();
         state
             .write_config(
                 &serde_json::json!({
@@ -24768,6 +24893,10 @@ mod wave_tests {
         assert!(!state.config_home.join("oauth.json").exists());
         assert!(!state.data_dir.join("sessions").exists());
         assert!(!state.data_dir.join("projects").exists());
+        assert!(
+            !state.config_home.join("file-history").exists(),
+            "file-history checkpoints must not survive a factory reset"
+        );
         assert!(!state.config_file().exists());
         assert!(state.config_home.join("plugins/keep.txt").is_file());
         assert_eq!(
@@ -25728,12 +25857,13 @@ mod wave_tests {
 
     #[test]
     fn model_and_timestamp_helpers_match_legacy_rules() {
-        assert_eq!(render_model_setting("opusplan"), "Opus Plan");
-        assert_eq!(render_model_setting("opus"), "Opus 4.6");
-        assert_eq!(render_model_setting("opus[1m]"), "Opus 4.6");
-        assert_eq!(render_model_setting("sonnet"), "Sonnet 4.6");
-        assert_eq!(render_model_setting("haiku"), "Haiku 4.5");
-        assert_eq!(render_model_setting("claude-opus-4-6"), "claude-opus-4-6");
+        assert_eq!(render_model_setting("opusplan"), "Plan");
+        assert_eq!(render_model_setting("opus"), "Quality");
+        assert_eq!(render_model_setting("fable"), "Quality");
+        assert_eq!(render_model_setting("sonnet"), "Balance");
+        assert_eq!(render_model_setting("haiku"), "Fast");
+        assert_eq!(render_model_setting("claude-opus-4-6"), "Quality");
+        assert_eq!(render_model_setting("Org/opus-custom"), "Org/opus-custom");
         assert_eq!(strip_model_context_suffix("sonnet[1m]"), "sonnet");
         assert_eq!(strip_model_context_suffix("sonnet"), "sonnet");
         assert_eq!(strip_model_context_suffix("sonnet[]"), "sonnet[]");
@@ -25755,7 +25885,7 @@ mod wave_tests {
             grove_status_line(false),
             "\"Help improve Claude\" set to false."
         );
-        assert_eq!(FAST_MODE_MODEL_DISPLAY, "Opus 4.6");
+        assert_eq!(FAST_MODE_MODEL_DISPLAY, "Quality");
         // The state resolver refuses an invalid endpoint before any socket.
         grove_request("not a url", "token", None).unwrap_err();
         assert!(!self_agent_color_renders("red"));
@@ -27571,7 +27701,8 @@ mod tests {
     #[test]
     fn effort_levels_normalize_max_and_auto() {
         assert_eq!(normalize_effort("low").unwrap().as_deref(), Some("low"));
-        assert_eq!(normalize_effort("max").unwrap().as_deref(), Some("high"));
+        assert_eq!(normalize_effort("none").unwrap().as_deref(), Some("none"));
+        assert_eq!(normalize_effort("max").unwrap().as_deref(), Some("max"));
         assert!(normalize_effort("bogus").is_err());
         assert!(normalize_effort("auto").unwrap().is_none());
     }

@@ -666,7 +666,7 @@ fn ancestor_agents_reach_the_shipped_agents_listing() {
 
     assert!(stdout.contains("Project agents:"), "{stdout}");
     assert!(
-        stdout.contains("ancestor-agent · haiku"),
+        stdout.contains("ancestor-agent · fast tier"),
         "the ancestor agent and its frontmatter model are missing:\n{stdout}"
     );
     assert!(stdout.contains("repo-agent"), "{stdout}");

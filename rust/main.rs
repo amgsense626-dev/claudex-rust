@@ -3,6 +3,11 @@
 #[cfg(not(target_os = "windows"))]
 compile_error!("Claudex is Windows-only; macOS/Linux builds are unsupported.");
 
+mod agent_diagnostics;
+mod agent_execution;
+mod agent_health;
+mod agent_lifecycle;
+mod agent_metrics;
 mod agent_summary;
 mod agents;
 mod agents_file;
@@ -263,10 +268,10 @@ mod team_secret_scanner;
 // honest signal.
 mod telemetry;
 mod teleport;
-mod timestamps;
 mod theme_commands;
 mod theme_ui;
 mod themes;
+mod timestamps;
 mod tips;
 mod token_budget;
 mod tokens;
@@ -335,12 +340,29 @@ fn refusal_line(line: &str, red: bool) -> String {
     }
 }
 
-fn busy_effort_mirror(client: &ApiClient, registry: &ToolRegistry) -> tty::pending_effort::EffortMirror {
-    tty::pending_effort::EffortMirror::capture(tty::pending_effort::RequestEffort {
-        level: registry.effort.clone(),
-        thinking: registry.thinking_mode.clone(),
-        budget: registry.thinking_budget_tokens,
-    }, |options| client.effort_report(options))
+/// The one translation of the deprecated `--thinking enabled` flag into an
+/// effort value. It applies only when no `--effort` was given; the wire value
+/// still comes from `ModelRuntime::request_effort`, which layers
+/// `CLAUDE_CODE_EFFORT_LEVEL` over the session preference. Seeding
+/// `options.effort` with this before the runtime is built keeps the later
+/// `registry.effort = models.request_effort()` refresh from overwriting it
+/// with a different answer.
+fn thinking_implied_effort(options: &Options) -> Option<&'static str> {
+    (options.effort.is_none() && options.thinking.as_deref() == Some("enabled")).then_some("high")
+}
+
+fn busy_effort_mirror(
+    client: &ApiClient,
+    registry: &ToolRegistry,
+) -> tty::pending_effort::EffortMirror {
+    tty::pending_effort::EffortMirror::capture(
+        tty::pending_effort::RequestEffort {
+            level: registry.effort.clone(),
+            thinking: registry.thinking_mode.clone(),
+            budget: registry.thinking_budget_tokens,
+        },
+        |options| client.effort_report(options),
+    )
 }
 
 fn refresh_busy_effort(client: &ApiClient, registry: &ToolRegistry) {
@@ -355,7 +377,10 @@ fn sync_busy_effort(
     client: &ApiClient,
     registry: &mut ToolRegistry,
 ) -> Result<()> {
-    let Some(live) = registry.live_controls.clone() else { return Ok(()) };
+    let Some(live) = registry.live_controls.clone() else {
+        return Ok(());
+    };
+    let before = registry.effort.clone();
     let mode = live.effort.commit(|level| -> Result<()> {
         models.set_effort_level(options, level)?;
         registry.effort = models.request_effort();
@@ -364,6 +389,13 @@ fn sync_busy_effort(
     })?;
     if let Some(mode) = mode {
         registry.thinking_mode = Some(mode);
+    }
+    if registry.effort != before {
+        // An explicit `/effort` level change (queued while a turn was busy)
+        // revokes a remembered gateway rejection so the next request asks for
+        // the level again. A bare thinking toggle does not, because the level
+        // is unchanged.
+        client.clear_effort_rejections();
     }
     refresh_busy_effort(client, registry);
     Ok(())
@@ -2348,27 +2380,43 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     let _running_version_lock = RunningVersionLock::acquire();
     let mut session_state =
         SessionState::open(&options, &settings, fresh_worktree.clone(), persist_session)?;
-    let mut roster = agents::load_agents_with_plugins(&agents::default_setting_sources(), &plugin_dirs).all;
+    let mut roster =
+        agents::load_agents_with_plugins(&agents::default_setting_sources(), &plugin_dirs).all;
     if let Some(raw) = &options.agents_json {
         match serde_json::from_str::<serde_json::Value>(raw) {
             Ok(value) if value.is_object() => roster.extend(agents::parse_agents_json(
-                &serde_json::json!({"agents":value}), agents::AgentSource::Flag,
+                &serde_json::json!({"agents":value}),
+                agents::AgentSource::Flag,
             )?),
             _ => eprintln!("claudex: ignored invalid --agents JSON object"),
         }
     }
     let active_agents = agents::active_agents(&roster);
     let agent_selection = resolve_main_thread_agent(
-        options.agent.as_deref().or_else(|| sandbox_merged["agent"].as_str()),
+        options
+            .agent
+            .as_deref()
+            .or_else(|| sandbox_merged["agent"].as_str()),
         options.model.as_deref(),
-        session_state.session.as_ref().and_then(|session| session.metadata.agent_setting.as_deref()),
+        session_state
+            .session
+            .as_ref()
+            .and_then(|session| session.metadata.agent_setting.as_deref()),
         &active_agents,
     );
     let model_was_missing = settings.model.is_empty();
     if model_was_missing {
-        let snapshot = model_tiers::AgentModelRoutes::catalog_settings(&sandbox_merged, &settings, &model_catalog);
+        let snapshot = model_tiers::AgentModelRoutes::catalog_settings(
+            &sandbox_merged,
+            &settings,
+            &model_catalog,
+        );
         settings.model = model_tiers::AgentModelRoutes::from_settings(&snapshot, &settings)
-            .without_parent(agent_selection.model_tier, agent_selection.model_override.as_deref(), &settings)?;
+            .without_parent(
+                agent_selection.model_tier,
+                agent_selection.model_override.as_deref(),
+                &settings,
+            )?;
     }
     let mut client = match settings.provider {
         Some(kind) => ApiClient::new_for_provider(settings.clone(), kind)?,
@@ -2379,7 +2427,9 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     client.enable_oauth_refresh_with(credential_refresher.clone());
     if interactive_flow && session_state.locator.is_some() {
         let db_path = sandbox_paths.claudex_home.join("command_history.db");
-        registry.command_history = command_history::CommandHistory::open(db_path).ok().map(Arc::new);
+        registry.command_history = command_history::CommandHistory::open(db_path)
+            .ok()
+            .map(Arc::new);
     }
     // The flag disables the resumable transcript, NOT legacy's independent
     // process-liveness registry (`main.tsx:2532-2548`). Keep the guard in this
@@ -2438,9 +2488,13 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             .and_then(|session| session.metadata.permission_mode.as_deref())
             .and_then(permissions::PermissionMode::parse)
     {
-        let mode = if mode == permissions::PermissionMode::BypassPermissions && !resolved_mode.bypass_available {
+        let mode = if mode == permissions::PermissionMode::BypassPermissions
+            && !resolved_mode.bypass_available
+        {
             resolved_mode.mode
-        } else { mode };
+        } else {
+            mode
+        };
         resolved_mode.mode = mode;
         registry.local.plan_state_mut().set_mode(mode);
     }
@@ -2597,9 +2651,8 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             directory,
             api::ApiClient::new_for_provider(client.settings_snapshot(), client.provider()),
         ) {
-            let large = mcp::McpLargeOutput::in_directory(
-                directory,
-                move |content: &serde_json::Value| {
+            let large =
+                mcp::McpLargeOutput::in_directory(directory, move |content: &serde_json::Value| {
                     // `countMessagesTokensWithAPI(messages, [])`
                     // (`mcpValidation.ts:165-172`) -- one `user` message whose
                     // `content` IS the MCP result (a string or a block array,
@@ -2608,8 +2661,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                         &[serde_json::json!({"role": "user", "content": content})],
                         &[],
                     )
-                },
-            );
+                });
             if let Ok(mut registry) = registry.mcp.lock() {
                 registry.set_large_output(Some(large));
             }
@@ -2657,6 +2709,17 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     }
     if options.effort.is_none() {
         options.effort = agent_selection.effort.clone();
+    }
+    // `--thinking enabled` is the deprecated explicit opt-in and has always
+    // meant high effort in this port. Seed it here — after the agent's own
+    // preference but before `ModelRuntime` reads `options.effort` — so the
+    // single `request_effort()` resolution carries it to the wire instead of
+    // the later registry refresh overwriting the startup value. An explicit
+    // `--effort` (including `none`/`auto`) or `CLAUDE_CODE_EFFORT_LEVEL` still
+    // outranks this default.
+    if options.effort.is_none() {
+        let implied = thinking_implied_effort(&options).map(str::to_owned);
+        options.effort = implied;
     }
     let agent_initial_prompt = agent_selection.initial_prompt.clone();
     if agent_selection.agent_type.is_some() {
@@ -2758,9 +2821,13 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     }
     // Persisted system messages are replaced, not prepended, on resume.
     let mut models = model_runtime::ModelRuntime::with_catalog(
-        &options, &client.settings_snapshot(), sandbox_paths.clone(), model_catalog,
+        &options,
+        &client.settings_snapshot(),
+        sandbox_paths.clone(),
+        model_catalog,
     )?;
-    if !model_was_missing && models.reconcile_client(&options, &mut client)?
+    if !model_was_missing
+        && models.reconcile_client(&options, &mut client)?
         && let Some(session) = session_state.session.as_ref()
     {
         client.set_session_id(session.id.clone());
@@ -2827,7 +2894,9 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     {
         registry.hooks.set_session_id(id);
     }
-    registry.local.set_agent_hooks(Arc::new(registry.hooks.clone()));
+    registry
+        .local
+        .set_agent_hooks(Arc::new(registry.hooks.clone()));
     emit_loaded_instructions(&mut registry, &session_state, &lifecycle_cancel)?;
     run_session_start_hook(&registry, &session_state, &lifecycle_cancel)?;
 
@@ -3185,7 +3254,8 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         // resolved (and, when needed, prompted for) trust before the registry
         // opened. `None` here would mean a headless shape that should have
         // returned above, so failing loudly is better than inventing an answer.
-        let trust = trust.context("the interactive flow must resolve trust before the registry opens")?;
+        let trust =
+            trust.context("the interactive flow must resolve trust before the registry opens")?;
         // The gate flips to the ANSWERED state for the one case the pre-hook
         // lookup could not see: a home-directory acceptance, which legacy keeps
         // in session memory (`TrustDialog.tsx:174-178`) and this port represents
@@ -3343,14 +3413,24 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             resolved_mode.mode
         };
         let mut live_controls = tty::LiveControls::new(
-            permission_mode, resolved_mode.bypass_available, resolved_mode.interactive_bypass_allowed,
+            permission_mode,
+            resolved_mode.bypass_available,
+            resolved_mode.interactive_bypass_allowed,
         );
         live_controls.slash_enabled = !options.disable_slash_commands;
         if tty::interactive_terminal_available() {
             permission_mode = live_controls.mode();
             registry.live_controls = Some(live_controls.clone());
             sync_live_permission(&mut registry, &mut permissions, permission_mode);
-            install_child_runner(&mut registry, &client, &permissions, &session_state, &shutdown, &queue, &models)?;
+            install_child_runner(
+                &mut registry,
+                &client,
+                &permissions,
+                &session_state,
+                &shutdown,
+                &queue,
+                &models,
+            )?;
             refresh_busy_effort(&client, &registry);
         }
         let initial_permission_mode = permission_mode;
@@ -3421,7 +3501,8 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             } else {
                 options.no_chrome.then_some(false)
             },
-            session_bypass_permissions: permission_mode == permissions::PermissionMode::BypassPermissions,
+            session_bypass_permissions: permission_mode
+                == permissions::PermissionMode::BypassPermissions,
         });
         // Hand the session's hook snapshot to the MCP elicitation surface for
         // the lifetime of the interactive loop. Legacy passes the session
@@ -3486,17 +3567,21 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                 tty::InteractiveRequest::ThinkingMode { toggle } => {
                     if toggle {
                         let mode = match registry.thinking_mode.as_deref() {
-                            Some("disabled") if registry.thinking_budget_tokens.is_some() => "enabled",
+                            Some("disabled") if registry.thinking_budget_tokens.is_some() => {
+                                "enabled"
+                            }
                             Some("disabled") => "adaptive",
                             _ => "disabled",
                         };
                         registry.thinking_mode = Some(mode.into());
                     } else {
-                        (registry.thinking_mode, registry.thinking_budget_tokens) = session_thinking(&options)?;
+                        (registry.thinking_mode, registry.thinking_budget_tokens) =
+                            session_thinking(&options)?;
                     }
                     refresh_busy_effort(&client, &registry);
                     Ok(tty::InteractiveReply::ActionApplied {
-                        mode: None, client: tui_client_identity(&client, &options, &display_routes, &registry),
+                        mode: None,
+                        client: tui_client_identity(&client, &options, &display_routes, &registry),
                     })
                 }
                 tty::InteractiveRequest::SetBypass(enabled) => {
@@ -3535,12 +3620,21 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                 }
                 tty::InteractiveRequest::RefreshLive => {
                     permission_mode = live_controls.mode();
-                    let updated = permissions.mode() != permission_mode || permissions.plan_mode() != permission_mode.is_plan();
+                    let updated = permissions.mode() != permission_mode
+                        || permissions.plan_mode() != permission_mode.is_plan();
                     sync_live_permission(&mut registry, &mut permissions, permission_mode);
                     sync_busy_effort(&mut options, &mut models, &client, &mut registry)?;
                     refresh_busy_effort(&client, &registry);
                     if updated {
-                        install_child_runner(&mut registry, &client, &permissions, &session_state, &shutdown, &queue, &models)?;
+                        install_child_runner(
+                            &mut registry,
+                            &client,
+                            &permissions,
+                            &session_state,
+                            &shutdown,
+                            &queue,
+                            &models,
+                        )?;
                     }
                     Ok(tty::InteractiveReply::ActionApplied {
                         mode: Some(permission_mode),
@@ -3583,12 +3677,17 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                     Ok(tty::InteractiveReply::ProviderManagerCatalog(catalog))
                 }
                 tty::InteractiveRequest::LoadStatus => {
-                    let connected_mcp = registry.mcp.lock()
+                    let connected_mcp = registry
+                        .mcp
+                        .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .server_names().len();
+                        .server_names()
+                        .len();
                     Ok(tty::InteractiveReply::Status {
                         client: tui_client_identity(&client, &options, &display_routes, &registry),
-                        session: session_state.session.as_ref()
+                        session: session_state
+                            .session
+                            .as_ref()
                             .map(|session| (session.id.clone(), session.name.clone())),
                         connected_mcp,
                     })
@@ -3613,10 +3712,13 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                     })
                 }
                 tty::InteractiveRequest::ModelTier(tier)
-                | tty::InteractiveRequest::LoadModelPicker(tty::model_picker::ModelPickerOrigin::Tier(tier)) => {
+                | tty::InteractiveRequest::LoadModelPicker(
+                    tty::model_picker::ModelPickerOrigin::Tier(tier),
+                ) => {
                     let state = slash::wave_state(session_id.as_deref())?;
                     Ok(tty::model_tier::picker_catalog(
-                        models.catalog(&options, &client)?, state.tier_map().get(tier.as_str()),
+                        models.catalog(&options, &client)?,
+                        state.tier_map().get(tier.as_str()),
                     ))
                 }
                 tty::InteractiveRequest::LoadModelTier => {
@@ -3626,9 +3728,9 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                         commands::model_tier_summary(&state),
                     ))
                 }
-                tty::InteractiveRequest::LoadModelPicker(_) => {
-                    Ok(tty::InteractiveReply::ModelCatalog(models.catalog(&options, &client)?))
-                }
+                tty::InteractiveRequest::LoadModelPicker(_) => Ok(
+                    tty::InteractiveReply::ModelCatalog(models.catalog(&options, &client)?),
+                ),
                 tty::InteractiveRequest::LoadExport => {
                     let session = session_state
                         .session
@@ -3663,13 +3765,29 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
                         let mut state = slash::wave_state(session_id.as_deref())?;
                         state.model_override = Some(client.model());
                         let summary = commands::save_model_tier(
-                            &state, tier, selection.model.as_deref(), selection.provider_id.as_deref(),
+                            &state,
+                            tier,
+                            selection.model.as_deref(),
+                            selection.provider_id.as_deref(),
                         )?;
                         commands::refresh_model_selection(|| {
-                            install_child_runner(&mut registry, &client, &permissions, &session_state, &shutdown, &queue, &models)
+                            install_child_runner(
+                                &mut registry,
+                                &client,
+                                &permissions,
+                                &session_state,
+                                &shutdown,
+                                &queue,
+                                &models,
+                            )
                         })?;
                         return Ok(tty::InteractiveReply::ModelSelected {
-                            client: tui_client_identity(&client, &options, &display_routes, &registry),
+                            client: tui_client_identity(
+                                &client,
+                                &options,
+                                &display_routes,
+                                &registry,
+                            ),
                             notice: Some(summary),
                         });
                     }
@@ -3992,7 +4110,11 @@ fn rebind_mcp_results(registry: &ToolRegistry, directory: Option<std::path::Path
 }
 
 fn bind_private_agent_files(registry: &mut ToolRegistry, session_id: String) -> Result<bool> {
-    if registry.private_agent_files.as_ref().is_some_and(|(id, _)| id == &session_id) {
+    if registry
+        .private_agent_files
+        .as_ref()
+        .is_some_and(|(id, _)| id == &session_id)
+    {
         return Ok(false);
     }
     let files = registry.local.begin_ephemeral_agent_session()?;
@@ -4006,7 +4128,8 @@ fn bind_private_agent_files(registry: &mut ToolRegistry, session_id: String) -> 
 }
 
 fn bind_session_task_outputs(registry: &mut ToolRegistry, state: &SessionState) -> Result<()> {
-    let rebound = state.locator.is_none() && bind_private_agent_files(registry, state.runtime_id())?;
+    let rebound =
+        state.locator.is_none() && bind_private_agent_files(registry, state.runtime_id())?;
     let tasks = registry.local.background_tasks()?;
     if rebound {
         tools::shell_tools::install_task_output_dir(Some(tasks.tasks_dir().to_owned()));
@@ -4099,9 +4222,20 @@ fn install_child_runner(
         api::subagent_runner::SubagentRunnerImpl::new(
             settings.clone(),
             host,
-            registry.local.agent_transcript_root(&settings.data_dir).to_owned(),
+            registry
+                .local
+                .agent_transcript_root(&settings.data_dir)
+                .to_owned(),
         )
-        .with_model_routes(model_tiers::AgentModelRoutes::from_settings(&model_settings, &settings))
+        .with_model_routes(model_tiers::AgentModelRoutes::from_settings(
+            &model_settings,
+            &settings,
+        ))
+        // Production children run under bounded resources. The runner used to
+        // construct an unbounded runtime monitor and no turn fallback, so a
+        // runaway child could spawn tools indefinitely.
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits::default())
+        .with_default_max_turns(Some(100))
         .with_mcp_servers(registry.mcp_entries.clone())
         .with_headers_helper_context(registry.headers_helper)
         // The session's hook set. Legacy's child shares
@@ -4230,6 +4364,11 @@ impl auto_dream::DreamExecutor for DreamChildExecutor {
         .with_client_factory(dream_factory);
         let request = agents::SubagentRequest {
             agent_id: format!("dream-{}", std::process::id()),
+            session_id: fire
+                .session_ids
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("dream-{}", std::process::id())),
             parent_tool_use_id: None,
             agent_type: "dream".to_owned(),
             system_prompt: self.system_prompt.clone(),
@@ -5070,10 +5209,18 @@ fn agent_source_display(source: &str) -> &str {
     }
 }
 
-fn sync_live_permission(registry: &mut ToolRegistry, permissions: &mut Permissions, mode: permissions::PermissionMode) {
+fn sync_live_permission(
+    registry: &mut ToolRegistry,
+    permissions: &mut Permissions,
+    mode: permissions::PermissionMode,
+) {
     permissions.apply_mode(mode);
     registry.local.plan_state_mut().set_mode(mode);
-    registry.approvals.lock().unwrap_or_else(|e| e.into_inner()).mode = None;
+    registry
+        .approvals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mode = None;
     let mut runtime = commands::slash_runtime();
     runtime.session_bypass_permissions = mode == permissions::PermissionMode::BypassPermissions;
     commands::install_slash_runtime(runtime);
@@ -5173,8 +5320,15 @@ fn refresh_after_plugin_reload(
     // gated off and `refresh_lsp_after_plugin_reload` answered `false`
     // (`manager.ts:226-231`).
     registry.refresh_plugin_hooks();
-    if let Err(error) = install_child_runner(registry, client, permissions, state, shutdown, queue, models)
-    {
+    if let Err(error) = install_child_runner(
+        registry,
+        client,
+        permissions,
+        state,
+        shutdown,
+        queue,
+        models,
+    ) {
         eprintln!("claudex: subagent tool host refresh after plugin reload failed: {error:#}");
     }
     true
@@ -5437,61 +5591,100 @@ struct TuiProfileRoute {
 }
 
 fn tui_profile_routes(config: &serde_json::Value) -> Vec<TuiProfileRoute> {
-    config["providers"].as_array().into_iter().flatten().filter_map(|row| {
-        let name = row["name"].as_str()?.trim();
-        let base = row["base_url"].as_str().or_else(|| config["base_url"].as_str())?;
-        let format = row["api_format"].as_str().unwrap_or("anthropic");
-        let raw = row["provider"].as_str().or_else(|| config["provider"].as_str()).unwrap_or(format);
-        let mut wire = api::ProviderKind::from_name(raw)?;
-        if wire == api::ProviderKind::OpenAiChat && format == "openai_responses" {
-            wire = api::ProviderKind::OpenAiResponses;
-        }
-        (!name.is_empty() && !base.is_empty()).then(|| TuiProfileRoute { name: name.to_owned(), base: base.to_owned(), wire })
-    }).collect()
+    config["providers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let name = row["name"].as_str()?.trim();
+            let base = row["base_url"]
+                .as_str()
+                .or_else(|| config["base_url"].as_str())?;
+            let format = row["api_format"].as_str().unwrap_or("anthropic");
+            let raw = row["provider"]
+                .as_str()
+                .or_else(|| config["provider"].as_str())
+                .unwrap_or(format);
+            let mut wire = api::ProviderKind::from_name(raw)?;
+            if wire == api::ProviderKind::OpenAiChat && format == "openai_responses" {
+                wire = api::ProviderKind::OpenAiResponses;
+            }
+            (!name.is_empty() && !base.is_empty()).then(|| TuiProfileRoute {
+                name: name.to_owned(),
+                base: base.to_owned(),
+                wire,
+            })
+        })
+        .collect()
 }
 
 fn tui_catalog_routes(catalog: &config::ProviderCatalog) -> Vec<TuiProfileRoute> {
-    catalog.providers.iter().filter_map(|row| {
-        Some(TuiProfileRoute {
-            name: row.name.clone(),
-            base: row.base_url.clone()?,
-            wire: row.provider.unwrap_or_else(|| api::ProviderKind::from_format(row.api_format)),
+    catalog
+        .providers
+        .iter()
+        .filter_map(|row| {
+            Some(TuiProfileRoute {
+                name: row.name.clone(),
+                base: row.base_url.clone()?,
+                wire: row
+                    .provider
+                    .unwrap_or_else(|| api::ProviderKind::from_format(row.api_format)),
+            })
         })
-    }).collect()
+        .collect()
 }
 
 fn session_effort_report(client: &ApiClient, registry: &ToolRegistry) -> api::EffortReport {
     client.effort_report(&RichOptions {
-        reasoning_effort: registry.effort.clone(), thinking_mode: registry.thinking_mode.clone(),
-        thinking_budget_tokens: registry.thinking_budget_tokens, ..Default::default()
+        reasoning_effort: registry.effort.clone(),
+        thinking_mode: registry.thinking_mode.clone(),
+        thinking_budget_tokens: registry.thinking_budget_tokens,
+        ..Default::default()
     })
 }
 
-fn tui_client_identity(client: &ApiClient, options: &Options, routes: &[TuiProfileRoute], registry: &ToolRegistry) -> tty::ClientIdentity {
+fn tui_client_identity(
+    client: &ApiClient,
+    options: &Options,
+    routes: &[TuiProfileRoute],
+    registry: &ToolRegistry,
+) -> tty::ClientIdentity {
     let settings = client.settings_snapshot();
     let wire = client.provider();
     let scheme = api::adapter_for(wire).auth_scheme();
     let credential = match scheme {
-        api::AuthScheme::Signed if client.request_signer().is_some() => tty::CredentialStatus::Signer,
+        api::AuthScheme::Signed if client.request_signer().is_some() => {
+            tty::CredentialStatus::Signer
+        }
         api::AuthScheme::Signed => tty::CredentialStatus::NotConfigured,
         _ if !resolved_key_is_present(&settings.api_key) => tty::CredentialStatus::NotConfigured,
         api::AuthScheme::Bearer | api::AuthScheme::AnthropicBearer => tty::CredentialStatus::Bearer,
         api::AuthScheme::AnthropicApiKey if settings.bearer_auth => tty::CredentialStatus::Bearer,
         _ => tty::CredentialStatus::ApiKey,
     };
-    let mut matching = routes.iter().filter(|route| route.wire == wire && route.base.trim_end_matches('/') == settings.base_url.trim_end_matches('/'));
-    let profile = if options.base_url.is_some() || options.provider.is_some() || options.api_format.is_some() {
-        None
-    } else {
-        matching.next().filter(|_| matching.next().is_none()).map(|route| route.name.clone())
-    };
+    let mut matching = routes.iter().filter(|route| {
+        route.wire == wire
+            && route.base.trim_end_matches('/') == settings.base_url.trim_end_matches('/')
+    });
+    let profile =
+        if options.base_url.is_some() || options.provider.is_some() || options.api_format.is_some()
+        {
+            None
+        } else {
+            matching
+                .next()
+                .filter(|_| matching.next().is_none())
+                .map(|route| route.name.clone())
+        };
     tty::ClientIdentity {
         model: settings.model,
         effort: session_effort_report(client, registry),
         wire,
         credential,
         profile,
-        account_route: wire == api::ProviderKind::Anthropic && client.is_first_party_endpoint() && settings.bearer_auth,
+        account_route: wire == api::ProviderKind::Anthropic
+            && client.is_first_party_endpoint()
+            && settings.bearer_auth,
     }
 }
 
@@ -5950,7 +6143,8 @@ fn apply_provider_manager_action(
     }
     .with_fast_mode(Some(persisted_fast_mode_intent()));
     candidate.enable_oauth_refresh();
-    let mut next_models = model_runtime::ModelRuntime::new(options, &candidate.settings_snapshot())?;
+    let mut next_models =
+        model_runtime::ModelRuntime::new(options, &candidate.settings_snapshot())?;
     next_models.reconcile_client(options, &mut candidate)?;
     registry.fallback_policy = next_models.fallback_policy(options);
     *client = candidate;
@@ -5959,7 +6153,15 @@ fn apply_provider_manager_action(
     if let Some(session) = state.session.as_ref() {
         client.set_session_id(session.id.clone());
     }
-    install_child_runner(registry, client, permissions, state, shutdown, queue, models)?;
+    install_child_runner(
+        registry,
+        client,
+        permissions,
+        state,
+        shutdown,
+        queue,
+        models,
+    )?;
     Ok((catalog, selected_provider_id))
 }
 
@@ -5979,8 +6181,8 @@ fn handle_action(
 ) -> Result<()> {
     // Publish the restrictive policy before any handler work, but branch on
     // whether this command actually changed the mode, not the new mode.
-    let entering_plan = matches!(&action, slash::Action::Plan(_))
-        && enter_plan_for_action(registry, permissions);
+    let entering_plan =
+        matches!(&action, slash::Action::Plan(_)) && enter_plan_for_action(registry, permissions);
     // A reload raised by an earlier dispatch (the TUI's, or a print run in the
     // same process) is consumed before this action, so an action that reuses
     // the pool — `/permissions`, a child spawn — never sees the stale one. The
@@ -5997,7 +6199,15 @@ fn handle_action(
         models,
     );
     commands::refresh_model_selection(|| {
-        install_child_runner(registry, client, permissions, state, shutdown, queue, models)
+        install_child_runner(
+            registry,
+            client,
+            permissions,
+            state,
+            shutdown,
+            queue,
+            models,
+        )
     })?;
     let result = match action {
         slash::Action::SetModel(model) => {
@@ -6008,7 +6218,15 @@ fn handle_action(
                 client.set_session_id(session.id.clone());
             }
             registry.effort = models.request_effort();
-            install_child_runner(registry, client, permissions, state, shutdown, queue, models)?;
+            install_child_runner(
+                registry,
+                client,
+                permissions,
+                state,
+                shutdown,
+                queue,
+                models,
+            )?;
             Ok(())
         }
         slash::Action::Resume(None) => {
@@ -6229,7 +6447,15 @@ fn handle_action(
                     .plan_state_mut()
                     .set_plan_slug(Some(plan_slug));
             }
-            install_child_runner(registry, client, permissions, state, shutdown, queue, models)?;
+            install_child_runner(
+                registry,
+                client,
+                permissions,
+                state,
+                shutdown,
+                queue,
+                models,
+            )?;
             emit_loaded_instructions(registry, state, &cancel)?;
             if !options.print && tty::interactive_terminal_available() {
                 if let Some(session) = &state.session {
@@ -6367,7 +6593,9 @@ fn handle_action(
                     .collect::<Vec<_>>()
             };
             let args = cli_args::GenericArgs { args };
-            if let [verb, selector] = args.args.as_slice() && verb == "use" {
+            if let [verb, selector] = args.args.as_slice()
+                && verb == "use"
+            {
                 models.check_provider_fallback(options, selector)?;
             }
             commands::provider_command_with_options(&args, options)?;
@@ -6383,7 +6611,8 @@ fn handle_action(
                 // the main client and must not lose the wire-level intent.
                 .with_fast_mode(Some(persisted_fast_mode_intent()));
                 candidate.enable_oauth_refresh();
-                let mut next_models = model_runtime::ModelRuntime::new(options, &candidate.settings_snapshot())?;
+                let mut next_models =
+                    model_runtime::ModelRuntime::new(options, &candidate.settings_snapshot())?;
                 next_models.reconcile_client(options, &mut candidate)?;
                 registry.fallback_policy = next_models.fallback_policy(options);
                 *client = candidate;
@@ -6391,7 +6620,15 @@ fn handle_action(
                 if let Some(session) = state.session.as_ref() {
                     client.set_session_id(session.id.clone());
                 }
-                install_child_runner(registry, client, permissions, state, shutdown, queue, models)?;
+                install_child_runner(
+                    registry,
+                    client,
+                    permissions,
+                    state,
+                    shutdown,
+                    queue,
+                    models,
+                )?;
             }
             Ok(())
         }
@@ -6574,6 +6811,7 @@ fn handle_action(
                 let memory_path = request.memory_path.clone();
                 let child = agents::SubagentRequest {
                     agent_id: format!("session-memory-{session_id}"),
+                    session_id: session_id.to_owned(),
                     parent_tool_use_id: None,
                     agent_type: "session-memory".into(),
                     system_prompt: "Update only the supplied session-memory file.".into(),
@@ -6753,13 +6991,16 @@ fn handle_action(
         }
         slash::Action::Effort(argument) => {
             let argument = argument.trim();
-            const USAGE: &str = "Usage: /effort [none|low|medium|high|max|auto]\nUse /effort status to see the request setting for the active model and protocol. OpenAI Chat maps max to high; auto omits the level.";
+            const USAGE: &str = "Usage: /effort [none|low|medium|high|max|auto]\nUse /effort status to see the request setting for the active model and protocol. max is sent unchanged; auto omits the level.";
             let lower = argument.to_ascii_lowercase();
             let env = model_runtime::EffortEnv::from_env();
             let describe = |registry: &ToolRegistry| {
                 let wire = session_effort_report(client, registry).description();
                 match &env {
-                    Some(env) => format!("CLAUDE_CODE_EFFORT_LEVEL={} controls this session.\n{wire}", env.label()),
+                    Some(env) => format!(
+                        "CLAUDE_CODE_EFFORT_LEVEL={} controls this session.\n{wire}",
+                        env.label()
+                    ),
                     None => wire,
                 }
             };
@@ -6767,11 +7008,15 @@ fn handle_action(
                 "help" | "-h" | "--help" => println!("{USAGE}"),
                 "" | "current" | "status" => println!(
                     "Effort setting: {} (session preference).\n{}",
-                    models.app_effort_level().as_deref().unwrap_or("auto"), describe(registry)
+                    models.app_effort_level().as_deref().unwrap_or("auto"),
+                    describe(registry)
                 ),
                 "auto" | "unset" => {
                     models.set_effort_level(options, None)?;
                     registry.effort = models.request_effort();
+                    // An explicit effort change revokes a cached gateway
+                    // rejection so `status` and the next request agree.
+                    client.clear_effort_rejections();
                     if env.is_some() {
                         println!("Cleared the session effort setting. {}", describe(registry));
                     } else {
@@ -6782,15 +7027,21 @@ fn handle_action(
                     let saved = models.set_effort_level(options, Some(&lower))?;
                     registry.effort = models.request_effort();
                     registry.rich = true;
+                    client.clear_effort_rejections();
                     if env.is_some() {
                         let action = if saved { "Saved" } else { "Session-only" };
                         println!("{action} effort setting: {lower}. {}", describe(registry));
                     } else {
                         let suffix = if saved { "" } else { " (this session only)" };
-                        println!("Set effort level to {lower}{suffix}. {}", describe(registry));
+                        println!(
+                            "Set effort level to {lower}{suffix}. {}",
+                            describe(registry)
+                        );
                     }
                 }
-                _ => println!("Invalid argument: {argument}. Valid options are: none, low, medium, high, max, auto"),
+                _ => println!(
+                    "Invalid argument: {argument}. Valid options are: none, low, medium, high, max, auto"
+                ),
             }
             Ok(())
         }
@@ -7095,7 +7346,15 @@ fn handle_action(
                 &cancel,
                 Some(agents::InstructionsLoadReason::SessionStart),
             )?;
-            install_child_runner(registry, client, permissions, state, shutdown, queue, models)?;
+            install_child_runner(
+                registry,
+                client,
+                permissions,
+                state,
+                shutdown,
+                queue,
+                models,
+            )?;
             if options.print {
                 println!("Conversation cleared.");
             } else {
@@ -10054,7 +10313,9 @@ fn resolve_main_thread_agent(
     MainThreadAgentSelection {
         agent_type: Some(agent_type),
         model_override: restored.model_override,
-        model_tier: agent.and_then(|definition| definition.model_tier).filter(|_| user_model.is_none()),
+        model_tier: agent
+            .and_then(|definition| definition.model_tier)
+            .filter(|_| user_model.is_none()),
         effort: agent.and_then(|definition| definition.effort.clone()),
         system_prompt: agent
             .filter(|agent| !agent.is_built_in())
@@ -11065,31 +11326,58 @@ mod hook_runner_wiring_tests {
     #[test]
     fn both_runners_share_the_updated_endpoint_without_redirecting_captured_work() {
         use super::*;
-        let parent = |url: &str, model: &str, key: &str| ApiClient::new(Settings {
-            api_format: ApiFormat::Openai, provider: None, model: model.into(),
-            base_url: url.into(), api_key: key.into(), bearer_auth: false,
-            max_tokens: None, headers: Default::default(), config_dir: Default::default(), data_dir: Default::default(),
-        }).unwrap();
+        let parent = |url: &str, model: &str, key: &str| {
+            ApiClient::new(Settings {
+                api_format: ApiFormat::Openai,
+                provider: None,
+                model: model.into(),
+                base_url: url.into(),
+                api_key: key.into(),
+                bearer_auth: false,
+                max_tokens: None,
+                headers: Default::default(),
+                config_dir: Default::default(),
+                data_dir: Default::default(),
+            })
+            .unwrap()
+        };
         let first = parent("http://127.0.0.1:1/v1", "Lab/Original", "first-key");
         let mut hooks = hooks::ProcessHooks::new();
-        let live = ApiModelHookRunner::install(&mut hooks, HookModelEndpoint::new(&first, &serde_json::Value::Null));
+        let live = ApiModelHookRunner::install(
+            &mut hooks,
+            HookModelEndpoint::new(&first, &serde_json::Value::Null),
+        );
         assert!(hooks.prompt_hook_runner().is_some() && hooks.agent_hook_runner().is_some());
         let captured = live.snapshot();
         first.set_model("Lab/Fallback").unwrap();
         first.set_credentials("refreshed-key", true);
         live.sync_parent(&first);
-        let next = live.snapshot().client(None, Duration::from_secs(3), "hook_prompt").unwrap();
+        let next = live
+            .snapshot()
+            .client(None, Duration::from_secs(3), "hook_prompt")
+            .unwrap();
         assert_eq!(next.model(), "Lab/Fallback");
         assert_eq!(next.api_key(), "refreshed-key");
         let second = parent("http://127.0.0.1:2/v1", "Other/Current", "other-key");
-        live.replace(HookModelEndpoint::new(&second, &serde_json::json!({"modelSelection":{"fast":"Other/Quick"}})));
-        let current = live.snapshot().client(None, Duration::from_secs(3), "hook_agent").unwrap();
+        live.replace(HookModelEndpoint::new(
+            &second,
+            &serde_json::json!({"modelSelection":{"fast":"Other/Quick"}}),
+        ));
+        let current = live
+            .snapshot()
+            .client(None, Duration::from_secs(3), "hook_agent")
+            .unwrap();
         assert_eq!(current.model(), "Other/Quick");
         assert_eq!(current.api_key(), "other-key");
-        let old = captured.client(None, Duration::from_secs(3), "hook_prompt").unwrap();
+        let old = captured
+            .client(None, Duration::from_secs(3), "hook_prompt")
+            .unwrap();
         assert_eq!(old.model(), "Lab/Original");
         assert_eq!(old.api_key(), "first-key");
-        assert_ne!(old.settings_snapshot().base_url, current.settings_snapshot().base_url);
+        assert_ne!(
+            old.settings_snapshot().base_url,
+            current.settings_snapshot().base_url
+        );
         assert_eq!(second.model(), "Other/Current");
     }
 
@@ -12233,7 +12521,10 @@ fn ask_with_cancel_and_sdk_permission(
         for batch in queue.take_turn_end() {
             let text = batch.command.value.extract_text();
             if !text.is_empty() {
-                pending.push_back((text, Some(command_queue::is_queued_command_visible(&batch.command))));
+                pending.push_back((
+                    text,
+                    Some(command_queue::is_queued_command_visible(&batch.command)),
+                ));
             }
         }
     }
@@ -12626,11 +12917,20 @@ mod session_approval_tests {
         let write = serde_json::json!({"file_path":"preview.html","content":"ok"});
         live.set_bypass(true).unwrap();
         let policy = registry.live_call_policy(&base, &approvals);
-        assert_eq!(outcome(&policy, "Write", write.clone()), PermissionOutcome::Allow);
-        assert_eq!(outcome(&policy, "Edit", write.clone()), PermissionOutcome::Deny);
+        assert_eq!(
+            outcome(&policy, "Write", write.clone()),
+            PermissionOutcome::Allow
+        );
+        assert_eq!(
+            outcome(&policy, "Edit", write.clone()),
+            PermissionOutcome::Deny
+        );
         live.set_bypass(false).unwrap();
         let policy = registry.live_call_policy(&base, &approvals);
-        assert_eq!(outcome(&policy, "Write", write.clone()), PermissionOutcome::NeedsApproval);
+        assert_eq!(
+            outcome(&policy, "Write", write.clone()),
+            PermissionOutcome::NeedsApproval
+        );
         live.set_host_mode(Mode::Plan);
         let policy = registry.live_call_policy(&base, &approvals);
         assert_eq!(outcome(&policy, "Write", write), PermissionOutcome::Deny);
@@ -14073,11 +14373,7 @@ impl ToolRegistry {
                 .map(commands::normalize_effort)
                 .transpose()?
                 .flatten()
-                .or_else(|| match options.thinking.as_deref() {
-                    Some("enabled") => Some("high".into()),
-                    Some("adaptive") | Some("disabled") | None => None,
-                    Some(_) => unreachable!("thinking was validated"),
-                }),
+                .or_else(|| thinking_implied_effort(options).map(str::to_owned)),
             thinking_mode,
             thinking_budget_tokens,
             // Legacy has no default turn ceiling: `--max-turns` is optional and
@@ -14471,7 +14767,8 @@ impl ToolRegistry {
                 // failures are non-fatal, like the legacy trigger.
                 let _ = history.track_shell_mutation(dialect, command);
             }
-            self.local.execute_with_turn_cancellation(call, cancel, progress)
+            self.local
+                .execute_with_turn_cancellation(call, cancel, progress)
         }
     }
 }
@@ -16816,12 +17113,21 @@ impl HookModelEndpoint {
         let mut settings = parent.settings_snapshot();
         settings.provider = Some(kind);
         Arc::new(Self {
-            settings, kind, config, signer: parent.request_signer(),
-            native_policy: matches!(kind, Bedrock | Vertex) || (kind == Anthropic && parent.is_first_party_endpoint()),
+            settings,
+            kind,
+            config,
+            signer: parent.request_signer(),
+            native_policy: matches!(kind, Bedrock | Vertex)
+                || (kind == Anthropic && parent.is_first_party_endpoint()),
         })
     }
 
-    fn client(&self, explicit: Option<&str>, timeout: Duration, source: &'static str) -> Result<ApiClient> {
+    fn client(
+        &self,
+        explicit: Option<&str>,
+        timeout: Duration,
+        source: &'static str,
+    ) -> Result<ApiClient> {
         let mut settings = self.settings.clone();
         let model = match explicit {
             Some(id) => id.to_owned(),
@@ -16836,13 +17142,19 @@ impl HookModelEndpoint {
         } else {
             model_runtime::compat_deployment_allowed(&model, &self.config)
         };
-        if !allowed { bail!("hook model '{model}' is not allowed by the session's model policy"); }
-        if api::adapter_for(self.kind).auth_scheme() == api::AuthScheme::Signed && self.signer.is_none() {
+        if !allowed {
+            bail!("hook model '{model}' is not allowed by the session's model policy");
+        }
+        if api::adapter_for(self.kind).auth_scheme() == api::AuthScheme::Signed
+            && self.signer.is_none()
+        {
             bail!("hook endpoint has no request signer");
         }
         settings.model = model;
         let mut client = ApiClient::new_for_provider(settings, self.kind)?;
-        if let Some(signer) = &self.signer { client.set_request_signer(signer.clone()); }
+        if let Some(signer) = &self.signer {
+            client.set_request_signer(signer.clone());
+        }
         Ok(client.with_timeout(timeout)?.with_query_source(source))
     }
 }
@@ -16933,7 +17245,10 @@ impl ApiModelHookRunner {
     }
 
     fn sync_parent(&self, client: &ApiClient) {
-        self.replace(HookModelEndpoint::capture(client, self.snapshot().config.clone()));
+        self.replace(HookModelEndpoint::capture(
+            client,
+            self.snapshot().config.clone(),
+        ));
     }
 }
 
@@ -17529,13 +17844,24 @@ mod print_envelope_tests {
     #[test]
     fn invalid_plain_answers_end_in_a_single_execution_error_not_tool_retry_exhaustion() {
         let options = Options::try_parse_from([
-            "claudex", "-p", "--output-format", "json", "--json-schema", r#"{"type":"object"}"#,
+            "claudex",
+            "-p",
+            "--output-format",
+            "json",
+            "--json-schema",
+            r#"{"type":"object"}"#,
         ])
         .unwrap();
         let writer = OutputWriter::new(&options);
         for (answer, diagnostic) in [
-            ("not JSON", "structured output is not valid JSON (schema mismatch)"),
-            ("42", "Output does not match required schema: root: must be object"),
+            (
+                "not JSON",
+                "structured output is not valid JSON (schema mismatch)",
+            ),
+            (
+                "42",
+                "Output does not match required schema: root: must be object",
+            ),
         ] {
             let mut bytes = Vec::new();
             let turn = completed(answer, Some("end_turn"));
@@ -17543,7 +17869,10 @@ mod print_envelope_tests {
             let error = tx.finish_success(&turn).unwrap_err();
             assert_eq!(output::classify_failure(&error), FailureKind::Execution);
             let root = tx.finish_failure(error);
-            assert!(tx.finish_success(&completed("{}", Some("end_turn"))).is_err());
+            assert!(
+                tx.finish_success(&completed("{}", Some("end_turn")))
+                    .is_err()
+            );
             let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(envelope["subtype"], "error_during_execution");
             assert_eq!(envelope["is_error"], true);
@@ -19323,7 +19652,9 @@ fn session_thinking_with_settings(
         options.thinking.as_deref(),
         std::env::var("MAX_THINKING_TOKENS").ok().as_deref(),
         options.max_thinking_tokens,
-        settings.get("alwaysThinkingEnabled").and_then(serde_json::Value::as_bool),
+        settings
+            .get("alwaysThinkingEnabled")
+            .and_then(serde_json::Value::as_bool),
     );
     (Some(mode), budget)
 }
@@ -19740,7 +20071,9 @@ fn run_executor_start<W: io::Write>(
         if let Some(live) = &registry.live_controls {
             live.effort.apply_to_new_child(&mut child_options);
         }
-        registry.local.set_subagent_parent_turn(client.model(), &child_options);
+        registry
+            .local
+            .set_subagent_parent_turn(client.model(), &child_options);
     }
     if let Some(control) = &registry.live_controls {
         registry.local.plan_state_mut().set_mode(control.mode());
@@ -20158,15 +20491,24 @@ fn run_executor_start<W: io::Write>(
         let meta_notes = registry.local.take_meta_notes();
         let worktree_change = registry.local.take_worktree_change();
         let progress = registry.take_mcp_progress();
-        let created_file = if actual.name == "Write" && !result.is_error && tty::stream_band_live() {
-            result.content.strip_prefix("File created successfully at: ").and_then(|name| {
-                let workspace = registry.local.workspace();
-                let path = workspace.root().join(name);
-                let content = workspace.snapshot(&path)?;
-                let display = path.strip_prefix(workspace.root()).unwrap_or(&path).to_string_lossy();
-                Some(tty::CreatedFilePreview::new(&display, content))
-            })
-        } else { None };
+        let created_file = if actual.name == "Write" && !result.is_error && tty::stream_band_live()
+        {
+            result
+                .content
+                .strip_prefix("File created successfully at: ")
+                .and_then(|name| {
+                    let workspace = registry.local.workspace();
+                    let path = workspace.root().join(name);
+                    let content = workspace.snapshot(&path)?;
+                    let display = path
+                        .strip_prefix(workspace.root())
+                        .unwrap_or(&path)
+                        .to_string_lossy();
+                    Some(tty::CreatedFilePreview::new(&display, content))
+                })
+        } else {
+            None
+        };
         executor.complete(streaming_tool_executor::Completion {
             id: start.id.clone(),
             result,
@@ -20317,6 +20659,7 @@ fn maybe_run_session_memory(
     let mut run_fork = |request: &session_memory::ForkRequest| -> Result<(), String> {
         let child = agents::SubagentRequest {
             agent_id: format!("session-memory-{session_id}"),
+            session_id: session_id.to_owned(),
             parent_tool_use_id: None,
             agent_type: "session-memory".to_owned(),
             system_prompt: system_prompt.clone(),
@@ -21036,7 +21379,9 @@ fn ask_rich(
             if !budget_report.newly_replaced.is_empty() {
                 state.record_content_replacements(&budget_report.newly_replaced);
             }
-            if client.provider().is_anthropic_messages() && let Some(session) = &state.session {
+            if client.provider().is_anthropic_messages()
+                && let Some(session) = &state.session
+            {
                 request_history = session.resume_wire_history(request_history, prior_history_len);
             }
             request_history = registry.request_history(&request_history);
@@ -21081,7 +21426,8 @@ fn ask_rich(
             // is reconciled against this set once the request returns.
             let mut streamed_calls = std::collections::HashSet::new();
             if let Some(live) = &registry.live_controls {
-                live.effort.begin_request(busy_effort_mirror(client, registry), &mut options);
+                live.effort
+                    .begin_request(busy_effort_mirror(client, registry), &mut options);
             }
             let turn = if registry.stream {
                 let response = client.stream_rich(&request_history, &options, cancel, |event| {
@@ -21198,18 +21544,23 @@ fn ask_rich(
                 }
             } else if tty::stream_band_live() {
                 tty::report_turn_event(tty::TurnEvent::ProviderRequestStarted);
-                client.send_rich_observing(&request_history, &options, cancel, |event| {
-                    match event {
+                client.send_rich_observing(
+                    &request_history,
+                    &options,
+                    cancel,
+                    |event| match event {
                         api::RichEvent::Text(delta) => {
                             tty::report_turn_event(tty::TurnEvent::AssistantText(delta));
                         }
                         api::RichEvent::Reasoning(delta) => {
                             tty::report_turn_event(tty::TurnEvent::ReasoningText(delta));
                         }
-                        api::RichEvent::Usage(value) => tty::report_turn_event(tty::TurnEvent::Usage(value)),
+                        api::RichEvent::Usage(value) => {
+                            tty::report_turn_event(tty::TurnEvent::Usage(value))
+                        }
                         _ => {}
-                    }
-                })
+                    },
+                )
             } else {
                 client.send_rich(&request_history, &options, cancel)
             };
@@ -21276,7 +21627,10 @@ fn ask_rich(
                     {
                         if !has_attempted_model_fallback {
                             has_attempted_model_fallback = true;
-                            registry.fallback_policy.as_ref().context("No fallback model is configured for this session")?
+                            registry
+                                .fallback_policy
+                                .as_ref()
+                                .context("No fallback model is configured for this session")?
                                 .check_switch(client, &switch.fallback_model)?;
                             client.set_model(switch.fallback_model.clone())?;
                             registry.sync_model_hooks(client);
@@ -21334,11 +21688,20 @@ fn ask_rich(
             // runs when the 8k cap is on, which is GrowthBook-default off (see
             // `compact::model_max_output_tokens`), so it is not modelled.
             if let Some(resume) = turn.status.output_limit_recovery() {
-                if turn.tool_calls.is_empty() && output_limit_recoveries >= MAX_OUTPUT_TOKENS_RECOVERY_LIMIT {
-                    bail!(turn.status.exhausted_recovery_message(client.settings_snapshot().effective_max_tokens()));
+                if turn.tool_calls.is_empty()
+                    && output_limit_recoveries >= MAX_OUTPUT_TOKENS_RECOVERY_LIMIT
+                {
+                    bail!(turn.status.exhausted_recovery_message(
+                        client.settings_snapshot().effective_max_tokens()
+                    ));
                 }
                 if turn.status == TurnStatus::TruncatedToolBatch && tty::stream_band_live() {
-                    let notice = format!("{} Retrying ({}/{}).", api::TRUNCATED_TOOL_BATCH, output_limit_recoveries + 1, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT);
+                    let notice = format!(
+                        "{} Retrying ({}/{}).",
+                        api::TRUNCATED_TOOL_BATCH,
+                        output_limit_recoveries + 1,
+                        MAX_OUTPUT_TOKENS_RECOVERY_LIMIT
+                    );
                     tty::report_turn_event(tty::TurnEvent::SystemNotice(notice.clone()));
                     tty::record_transcript(tty::TranscriptEntry::system(notice));
                 }
@@ -21394,7 +21757,9 @@ fn ask_rich(
             }
             if tty::stream_band_live() {
                 for block in &turn.content {
-                    if let api::ContentBlock::Reasoning(text) | api::ContentBlock::Thinking { thinking: text, .. } = block {
+                    if let api::ContentBlock::Reasoning(text)
+                    | api::ContentBlock::Thinking { thinking: text, .. } = block
+                    {
                         tty::record_transcript(tty::TranscriptEntry::thinking(text.clone()));
                     }
                 }
@@ -21674,8 +22039,9 @@ fn ask_rich(
                             .with_context(|| {
                                 format!("yielded result for unknown tool_use {}", result.id)
                             })?;
-                        let mut entry = tty::TranscriptEntry::tool_result_for(&result.content, result.is_error)
-                            .with_id(&result.id);
+                        let mut entry =
+                            tty::TranscriptEntry::tool_result_for(&result.content, result.is_error)
+                                .with_id(&result.id);
                         entry.created_file = created_file;
                         tty::record_transcript(entry);
                         let event = if result.is_error {
@@ -23209,9 +23575,16 @@ mod command_queue_turn_tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("config");
         let _restore = crate::test_support::EnvGuard::remove(&[
-            "CLAUDE_CODE_EFFORT_LEVEL", "CLAUDE_CODE_DISABLE_THINKING", "CLAUDE_CODE_EXTRA_BODY",
-            "CLAUDEX_CHAT_EFFORT_MODE", "USER_TYPE", "CLAUDEX_CONFIG_DIR", "CLAUDE_CONFIG_DIR",
-            "CLAUDE_CODE_USE_COWORK_PLUGINS", "HOME", "USERPROFILE",
+            "CLAUDE_CODE_EFFORT_LEVEL",
+            "CLAUDE_CODE_DISABLE_THINKING",
+            "CLAUDE_CODE_EXTRA_BODY",
+            "CLAUDEX_CHAT_EFFORT_MODE",
+            "USER_TYPE",
+            "CLAUDEX_CONFIG_DIR",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_USE_COWORK_PLUGINS",
+            "HOME",
+            "USERPROFILE",
         ]);
         unsafe {
             std::env::set_var("HOME", dir.path());
@@ -23224,15 +23597,25 @@ mod command_queue_turn_tests {
         let keyboard = live.effort.clone();
         let queue = TurnQueue::new();
         let producer = queue.clone();
-        let (url, requests, handle) = provider(vec![
-            call("Read", "read-1", json!({"file_path": "note.txt"})),
-            response("first answer"), response("followup answer"),
-        ], move |index| match index {
-            0 => { keyboard.command("low"); }
-            1 => { producer.enqueue_user_prompt("followup"); }
-            2 => { keyboard.command("max"); } // No subsequent request before the fold.
-            _ => unreachable!(),
-        });
+        let (url, requests, handle) = provider(
+            vec![
+                call("Read", "read-1", json!({"file_path": "note.txt"})),
+                response("first answer"),
+                response("followup answer"),
+            ],
+            move |index| match index {
+                0 => {
+                    keyboard.command("low");
+                }
+                1 => {
+                    producer.enqueue_user_prompt("followup");
+                }
+                2 => {
+                    keyboard.command("max");
+                } // No subsequent request before the fold.
+                _ => unreachable!(),
+            },
+        );
         let mut settings = settings(&url, dir.path());
         settings.model = "custom/budget-probe".into();
         let mut options = parse_options(&["claudex", "--bare", "--effort", "medium"]);
@@ -23246,9 +23629,22 @@ mod command_queue_turn_tests {
         registry.live_controls = Some(live);
         refresh_busy_effort(&client, &registry);
         let mut messages = Vec::new();
-        let mut session = SessionState { locator: None, session: None };
-        ask_with_cancel(&client, &mut messages, &mut session, &writer, &mut registry,
-            &Permissions::default(), "start", None, &queue).unwrap();
+        let mut session = SessionState {
+            locator: None,
+            session: None,
+        };
+        ask_with_cancel(
+            &client,
+            &mut messages,
+            &mut session,
+            &writer,
+            &mut registry,
+            &Permissions::default(),
+            "start",
+            None,
+            &queue,
+        )
+        .unwrap();
         handle.join().unwrap();
         let sent = requests.lock().unwrap();
         assert_eq!(sent.len(), 3, "the busy controls never generate requests");
@@ -23264,8 +23660,9 @@ mod command_queue_turn_tests {
         sync_busy_effort(&mut options, &mut models, &client, &mut registry).unwrap();
         assert_eq!(options.effort.as_deref(), Some("max"));
         assert_eq!(models.app_effort_level().as_deref(), Some("max"));
-        let stored: Value = serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
-        assert_eq!(stored["effortLevel"], "low", "external max is session-only");
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(home.join("settings.json")).unwrap()).unwrap();
+        assert_eq!(stored["effortLevel"], "max");
     }
 
     /// One Anthropic turn with the session thinking state set below, returning
@@ -23348,6 +23745,7 @@ mod command_queue_turn_tests {
     /// budget from every model — the non-adaptive leg below fails in that world.
     #[test]
     fn max_thinking_tokens_reach_the_anthropic_wire_per_model_capability() {
+        let _env = crate::test_support::process_env_guard();
         // Adaptive-capable model: the budget is dropped, `{type:'adaptive'}` is
         // sent, and `max_tokens` is generous enough that a budget form WOULD have
         // been representable — so this is not passing merely because 2048 does
@@ -24823,6 +25221,7 @@ mod coststatus_lane_r132_tests {
         let cli = resolve_main_thread_agent(Some("researcher"), None, Some("reviewer"), &roster);
         assert_eq!(cli.agent_type.as_deref(), Some("researcher"));
         assert_eq!(cli.model_override.as_deref(), Some("haiku"));
+        assert_eq!(cli.model_tier, None);
         assert_eq!(cli.system_prompt.as_deref(), Some("Research deeply"));
 
         // No CLI/settings agent: restore the resumed `agentSetting`
@@ -24830,6 +25229,7 @@ mod coststatus_lane_r132_tests {
         let resumed = resolve_main_thread_agent(None, None, Some("researcher"), &roster);
         assert_eq!(resumed.agent_type.as_deref(), Some("researcher"));
         assert_eq!(resumed.model_override.as_deref(), Some("haiku"));
+        assert_eq!(resumed.model_tier, None);
 
         // An explicit user model wins over the agent's model.
         let user_model =

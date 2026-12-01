@@ -18,7 +18,11 @@ fn start(cwd: &Path, config: &Path, extra: &[&str], mode: &str) -> (PtySession, 
 }
 
 fn start_with_env(
-    cwd: &Path, config: &Path, extra: &[&str], mode: &str, vars: &[(&str, &str)],
+    cwd: &Path,
+    config: &Path,
+    extra: &[&str],
+    mode: &str,
+    vars: &[(&str, &str)],
 ) -> (PtySession, ResizeCapture) {
     let mut overrides = vec![
         ("CLAUDEX_FIXTURE_KEY", "sk-local-only"),
@@ -66,12 +70,20 @@ fn submit(session: &mut PtySession, cap: &mut ResizeCapture, text: &str) {
     session.write_input(b"\r").unwrap();
 }
 
-fn live_request(provider: &ScriptedProvider, session: &mut PtySession, cap: &mut ResizeCapture, phase: &str) -> serde_json::Value {
+fn live_request(
+    provider: &ScriptedProvider,
+    session: &mut PtySession,
+    cap: &mut ResizeCapture,
+    phase: &str,
+) -> serde_json::Value {
     serde_json::from_slice(&provider.next_request(session, &mut cap.bytes, phase)).unwrap()
 }
 
 fn request(provider: &ScriptedProvider) -> serde_json::Value {
-    let bytes = provider.requests.recv_timeout(Duration::from_secs(15)).unwrap();
+    let bytes = provider
+        .requests
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap();
     serde_json::from_slice(&bytes).unwrap()
 }
 
@@ -109,7 +121,7 @@ fn chat_effort_tracks_real_requests_restarts_and_disabled_mode() {
         ("medium", Some("medium"), true),
         ("high", Some("high"), true),
         ("restart", Some("high"), true),
-        ("max", Some("high"), true),
+        ("max", Some("max"), true),
         ("none", None, false),
         ("auto", None, true),
         ("disabled", None, false),
@@ -176,7 +188,12 @@ fn chat_effort_rejection_retries_before_output_and_remembers_the_model() {
     let fallback = request(&server);
     original.as_object_mut().unwrap().remove("reasoning_effort");
     assert_eq!(fallback, original, "only the rejected field may change");
-    wait_for_chat_reply(&mut session, &mut cap, "FIRST-FINISHED", "on (provider-set effort)");
+    wait_for_chat_reply(
+        &mut session,
+        &mut cap,
+        "FIRST-FINISHED",
+        "on (provider-set effort)",
+    );
     session.write_input(b"/effort status\r").unwrap();
     cap.wait(&mut session, "truthful status", |v| {
         v.contains("No level is sent")
@@ -202,14 +219,20 @@ fn chat_effort_rejection_retries_before_output_and_remembers_the_model() {
 fn chat_effort_config_applies_immediately_and_shortcut_is_session_local() {
     let server = ScriptedProvider::with_responses(
         TcpListener::bind("127.0.0.1:0").unwrap(),
-        vec![reply("CONFIG-OFF"), reply("SHORTCUT-ON"), reply("RESTART-OFF")],
+        vec![
+            reply("CONFIG-OFF"),
+            reply("SHORTCUT-ON"),
+            reply("RESTART-OFF"),
+        ],
     );
     let (cwd, config) = fixture("chat-effort-config", &server.address);
     let args = ["--effort", "high"];
     let (mut session, mut cap) = start(&cwd, &config, &args, "auto");
     footer(&mut session, &mut cap, "high requested");
     session.write_input(b"/config\r").unwrap();
-    cap.wait(&mut session, "settings search", |v| v.contains("Search settings"));
+    cap.wait(&mut session, "settings search", |v| {
+        v.contains("Search settings")
+    });
     session.write_input(b"thinking mode").unwrap();
     cap.wait(&mut session, "filtered thinking setting", |v| {
         v.contains("Thinking mode") && !v.contains("Auto-compact")
@@ -245,29 +268,64 @@ fn chat_cutoff_notice_survives_the_recovered_write_in_scrollback() {
     use serde_json::json;
     let page = "<!doctype html><title>Finished</title>\n";
     let write = |id: &str, arguments: &str| json!({"id":id,"type":"function","function":{"name":"Write","arguments":arguments}});
-    let tool_turn = |calls: Vec<serde_json::Value>, reason: &str| ScriptedReply::ok(json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":reason}]}));
+    let tool_turn = |calls: Vec<serde_json::Value>, reason: &str| {
+        ScriptedReply::ok(
+            json!({"choices":[{"message":{"tool_calls":calls},"finish_reason":reason}]}),
+        )
+    };
     let server = ScriptedProvider::with_responses(
         TcpListener::bind("127.0.0.1:0").unwrap(),
         vec![
-            tool_turn(vec![write("cut-id", r#"{"file_path":"index.html","content":"<html"#)], "length"),
-            tool_turn(vec![write("whole-id", &json!({"file_path":"index.html","content":page}).to_string())], "tool_calls"),
+            tool_turn(
+                vec![write(
+                    "cut-id",
+                    r#"{"file_path":"index.html","content":"<html"#,
+                )],
+                "length",
+            ),
+            tool_turn(
+                vec![write(
+                    "whole-id",
+                    &json!({"file_path":"index.html","content":page}).to_string(),
+                )],
+                "tool_calls",
+            ),
             reply("HTML-RECOVERY-DONE"),
         ],
     );
     let (cwd, config) = fixture("chat-cutoff-html", &server.address);
-    let (mut session, mut cap) = start(&cwd, &config, &["--effort", "high", "--permission-mode", "acceptEdits"], "auto");
-    cap.wait(&mut session, "ready for HTML", |v| v.contains("accept edits on") && composer_row(v, '❯', ""));
+    let (mut session, mut cap) = start(
+        &cwd,
+        &config,
+        &["--effort", "high", "--permission-mode", "acceptEdits"],
+        "auto",
+    );
+    cap.wait(&mut session, "ready for HTML", |v| {
+        v.contains("accept edits on") && composer_row(v, '❯', "")
+    });
     session.write_input(b"write index.html\r").unwrap();
-    let view = cap.wait(&mut session, "HTML completed", |v| v.contains("HTML-RECOVERY-DONE") && composer_row(v, '❯', ""));
+    let view = cap.wait(&mut session, "HTML completed", |v| {
+        v.contains("HTML-RECOVERY-DONE") && composer_row(v, '❯', "")
+    });
     let notice = "No tools from that batch ran. Retrying (1/3).";
     assert_eq!(view.matches(notice).count(), 1, "{view}");
     assert_eq!(view.matches("Write(index.html)").count(), 1, "{view}");
-    assert!(view.find(notice).unwrap() < view.find("Write(index.html)").unwrap(), "{view}");
-    assert_eq!(std::fs::read_to_string(cwd.join("index.html")).unwrap(), page);
+    assert!(
+        view.find(notice).unwrap() < view.find("Write(index.html)").unwrap(),
+        "{view}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("index.html")).unwrap(),
+        page
+    );
     fields(&request(&server), Some("high"), true);
     let retry = request(&server);
     fields(&retry, Some("high"), true);
-    assert!(retry["messages"].to_string().contains("Reissue the required calls"));
+    assert!(
+        retry["messages"]
+            .to_string()
+            .contains("Reissue the required calls")
+    );
     assert!(!retry["messages"].to_string().contains("cut-id"));
     let follow = request(&server);
     assert!(follow["messages"].to_string().contains("whole-id"));
@@ -287,7 +345,9 @@ fn gated_chat_request(
             match listener.accept() {
                 Ok((mut socket, _)) => {
                     socket.set_nonblocking(false).unwrap();
-                    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
                     if let Some(bytes) = read_http_request(&mut socket) {
                         post = Some((socket, serde_json::from_slice(&bytes).unwrap()));
                     }
@@ -346,8 +406,15 @@ fn wait_for_chat_reply(
 
 fn assert_no_high_request_claim(view: &str) {
     let text = view.to_ascii_lowercase();
-    for claim in ["high requested", "high effort requested", "request effort: high"] {
-        assert!(!text.contains(claim), "false effective-effort claim: {view}");
+    for claim in [
+        "high requested",
+        "high effort requested",
+        "request effort: high",
+    ] {
+        assert!(
+            !text.contains(claim),
+            "false effective-effort claim: {view}"
+        );
     }
 }
 
@@ -361,27 +428,63 @@ fn busy_effort_tool_continuation(disabled: bool, env_auto: bool) {
     const FINISH: &str = "TOOL-FOLLOWUP-FINISHED";
     const RESTART: &str = "RESTART-REQUEST-FINISHED";
     let (tag, initial, setting, command, footer_before, footer_after) = if env_auto {
-        ("busy-effort-env-auto", "low", "high", "/effort high", "auto", "auto")
+        (
+            "busy-effort-env-auto",
+            "low",
+            "high",
+            "/effort high",
+            "auto",
+            "auto",
+        )
     } else if disabled {
-        ("busy-effort-off", "low", "high", "/effort high", "off", "off")
+        (
+            "busy-effort-off",
+            "low",
+            "high",
+            "/effort high",
+            "off",
+            "off",
+        )
     } else {
-        ("busy-effort-low", "high", "low", "/effort low", "high requested", "low requested")
+        (
+            "busy-effort-low",
+            "high",
+            "low",
+            "/effort low",
+            "high requested",
+            "low requested",
+        )
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (cwd, config) = fixture(tag, &address);
     std::fs::write(cwd.join("receipt.txt"), RECEIPT).unwrap();
-    let mut args = vec!["--session-id", SESSION, "--tools", "Read", "--effort", initial];
+    let mut args = vec![
+        "--session-id",
+        SESSION,
+        "--tools",
+        "Read",
+        "--effort",
+        initial,
+    ];
     if disabled {
         args.extend(["--thinking", "disabled"]);
     }
-    let vars: &[(&str, &str)] = if env_auto { &[("CLAUDE_CODE_EFFORT_LEVEL", " AuTo ")] } else { &[] };
+    let vars: &[(&str, &str)] = if env_auto {
+        &[("CLAUDE_CODE_EFFORT_LEVEL", " AuTo ")]
+    } else {
+        &[]
+    };
     let (mut session, mut cap) = start_with_env(&cwd, &config, &args, "auto", vars);
     footer(&mut session, &mut cap, footer_before);
     session.write_input(format!("{ASK}\r").as_bytes()).unwrap();
     let (mut stream, first) = gated_chat_request(&listener, &mut session, &mut cap);
-    fields(&first, (!disabled && !env_auto).then_some(initial), !disabled);
+    fields(
+        &first,
+        (!disabled && !env_auto).then_some(initial),
+        !disabled,
+    );
     assert_eq!(first["stream"], true);
     assert!(first["messages"].to_string().contains(ASK));
     let server = ScriptedProvider::with_responses(listener, vec![reply(FINISH), reply(RESTART)]);
@@ -389,18 +492,23 @@ fn busy_effort_tool_continuation(disabled: bool, env_auto: bool) {
     let delta = json!({"choices":[{"index":0,"delta":{"role":"assistant","content":PARTIAL}}]});
     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\n").unwrap();
     stream.flush().unwrap();
-    cap.wait(&mut session, "first delta on the live terminal", |v| v.contains(PARTIAL));
+    cap.wait(&mut session, "first delta on the live terminal", |v| {
+        v.contains(PARTIAL)
+    });
     session.write_input(command.as_bytes()).unwrap();
     cap.wait(&mut session, "command typed into the busy composer", |v| {
-        v.contains(PARTIAL) && composer_row(v, '>', command)
+        v.contains(PARTIAL) && composer_row(v, '❯', command)
     });
     session.write_input(b"\r").unwrap();
     let setting_hint = format!("setting: {setting}");
     // Release even on the old queue notice so that the tool-result POST exposes the regression.
     let accepted = cap.wait(&mut session, "busy Enter consumed the command", |v| {
-        v.contains(PARTIAL) && !composer_row(v, '>', command)
-            && (composer_row(v, '>', "") || composer_row(v, '❯', ""))
-            && (v.lines().any(|r| r.contains("next request") && r.contains(&setting_hint))
+        v.contains(PARTIAL)
+            && !composer_row(v, '❯', command)
+            && composer_row(v, '❯', "")
+            && (v
+                .lines()
+                .any(|r| r.contains("next request") && r.contains(&setting_hint))
                 || v.contains("queued for next turn"))
     });
     assert_no_prompt_request(&server, "before release of the in-flight Chat response");
@@ -414,35 +522,68 @@ fn busy_effort_tool_continuation(disabled: bool, env_auto: bool) {
     stream.flush().unwrap();
     drop(stream);
 
-    let next: serde_json::Value = serde_json::from_slice(
-        &server.next_request(&mut session, &mut cap.bytes, "Read tool continuation"),
-    ).unwrap();
+    let next: serde_json::Value = serde_json::from_slice(&server.next_request(
+        &mut session,
+        &mut cap.bytes,
+        "Read tool continuation",
+    ))
+    .unwrap();
     assert_effort_not_in_messages(&next, command);
-    fields(&next, (!disabled && !env_auto).then_some(setting), !disabled);
-    assert!(accepted.lines().any(|r| r.contains("next request") && r.contains(footer_after)
-        && r.contains(&setting_hint)), "misleading busy effort feedback:\n{accepted}");
+    fields(
+        &next,
+        (!disabled && !env_auto).then_some(setting),
+        !disabled,
+    );
+    assert!(
+        accepted.lines().any(|r| r.contains("next request")
+            && r.contains(footer_after)
+            && r.contains(&setting_hint)),
+        "misleading busy effort feedback:\n{accepted}"
+    );
     if env_auto {
-        assert!(accepted.contains("CLAUDE_CODE_EFFORT_LEVEL=auto"), "{accepted}");
+        assert!(
+            accepted.contains("CLAUDE_CODE_EFFORT_LEVEL=auto"),
+            "{accepted}"
+        );
     }
     if disabled || env_auto {
         assert_no_high_request_claim(&accepted);
     }
     let messages = next["messages"].as_array().unwrap();
-    assert!(messages.iter().any(|m| m["role"] == "assistant"
-        && m["tool_calls"][0]["id"] == "effort-read"
-        && m["tool_calls"][0]["function"]["name"] == "Read"), "{messages:?}");
-    assert!(messages.iter().any(|m| m["role"] == "tool" && m["tool_call_id"] == "effort-read"
-        && m["content"].as_str().is_some_and(|s| s.contains(RECEIPT))), "{messages:?}");
+    assert!(
+        messages.iter().any(|m| m["role"] == "assistant"
+            && m["tool_calls"][0]["id"] == "effort-read"
+            && m["tool_calls"][0]["function"]["name"] == "Read"),
+        "{messages:?}"
+    );
+    assert!(
+        messages.iter().any(|m| m["role"] == "tool"
+            && m["tool_call_id"] == "effort-read"
+            && m["content"].as_str().is_some_and(|s| s.contains(RECEIPT))),
+        "{messages:?}"
+    );
     let completed = wait_for_chat_reply(&mut session, &mut cap, FINISH, footer_after);
     if disabled || env_auto {
         assert_no_high_request_claim(&completed);
     }
     session.write_input(b"/effort status\r").unwrap();
-    let effective = if env_auto { "no effort level is sent" } else if disabled { "Thinking is off for this request" } else { "Request effort: low" };
-    let status = cap.wait(&mut session, "requested setting versus effective request", |v| {
-        v.contains(&format!("Effort setting: {setting}")) && v.contains(effective)
-            && v.contains(&format!("{footer_after} · /effort")) && composer_row(v, '❯', "")
-    });
+    let effective = if env_auto {
+        "no effort level is sent"
+    } else if disabled {
+        "Thinking is off for this request"
+    } else {
+        "Request effort: low"
+    };
+    let status = cap.wait(
+        &mut session,
+        "requested setting versus effective request",
+        |v| {
+            v.contains(&format!("Effort setting: {setting}"))
+                && v.contains(effective)
+                && v.contains(&format!("{footer_after} · /effort"))
+                && composer_row(v, '❯', "")
+        },
+    );
     if disabled || env_auto {
         assert_no_high_request_claim(&status);
     }
@@ -450,12 +591,18 @@ fn busy_effort_tool_continuation(disabled: bool, env_auto: bool) {
         assert!(status.contains("CLAUDE_CODE_EFFORT_LEVEL=auto"), "{status}");
     }
     exit(&mut session, cap);
-    assert_no_prompt_request(&server, "after the busy command, tool result and local status");
+    assert_no_prompt_request(
+        &server,
+        "after the busy command, tool result and local status",
+    );
     let saved = read_json(&config.join("data/sessions").join(format!("{SESSION}.json")));
     assert!(saved["messages"].to_string().contains(ASK));
     assert_effort_not_in_messages(&saved, command);
     let history = std::fs::read_to_string(config.join("history.jsonl")).unwrap();
-    assert!(history.contains(ASK) && !history.contains(command), "{history}");
+    assert!(
+        history.contains(ASK) && !history.contains(command),
+        "{history}"
+    );
 
     let (mut session, mut cap) = start(&cwd, &config, &[], "auto");
     let restored = format!("{setting} requested");
@@ -463,7 +610,11 @@ fn busy_effort_tool_continuation(disabled: bool, env_auto: bool) {
     session.write_input(b"check restarted setting\r").unwrap();
     let restarted = request(&server);
     fields(&restarted, Some(setting), true);
-    assert!(restarted["messages"].to_string().contains("check restarted setting"));
+    assert!(
+        restarted["messages"]
+            .to_string()
+            .contains("check restarted setting")
+    );
     assert_effort_not_in_messages(&restarted, command);
     wait_for_chat_reply(&mut session, &mut cap, RESTART, &restored);
     exit(&mut session, cap);
@@ -495,12 +646,24 @@ fn effort_env_status_edits_and_headless_requests_agree_on_the_wire() {
         ("off", " NoNe ", Some("none"), None, false),
         ("invalid", "42tail", None, Some("low"), true),
     ] {
-        let server = ScriptedProvider::with_responses(TcpListener::bind("127.0.0.1:0").unwrap(),
-            vec![reply("HEADLESS-EFFORT-END"), reply("EDITED-EFFORT-END"), reply("CLEARED-EFFORT-END")]);
+        let server = ScriptedProvider::with_responses(
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            vec![
+                reply("HEADLESS-EFFORT-END"),
+                reply("EDITED-EFFORT-END"),
+                reply("CLEARED-EFFORT-END"),
+            ],
+        );
         let (cwd, config) = fixture(&format!("effort-env-{tag}"), &server.address);
         let vars = [("CLAUDE_CODE_EFFORT_LEVEL", raw)];
         let run = |args: &[&str]| start_with_env(&cwd, &config, args, "auto", &vars);
-        let (mut headless, _) = run(&["--effort", "low", "--no-session-persistence", "-p", "headless env request"]);
+        let (mut headless, _) = run(&[
+            "--effort",
+            "low",
+            "--no-session-persistence",
+            "-p",
+            "headless env request",
+        ]);
         let (bytes, code) = headless.read_until_exit(Duration::from_secs(15)).unwrap();
         assert_eq!(code, 0, "{tag}: {}", sample(&bytes));
         assert!(String::from_utf8_lossy(&bytes).contains("HEADLESS-EFFORT-END"));
@@ -519,13 +682,25 @@ fn effort_env_status_edits_and_headless_requests_agree_on_the_wire() {
             (_, true) => "no effort level is sent".into(),
             (_, false) => "Thinking is off".into(),
         };
-        let status = cap.wait(&mut session, "app preference and effective wire status", |v| {
-            v.contains("Effort setting: low (session preference)") && v.contains(&wire) && composer_row(v, '❯', "")
-        });
+        let status = cap.wait(
+            &mut session,
+            "app preference and effective wire status",
+            |v| {
+                v.contains("Effort setting: low (session preference)")
+                    && v.contains(&wire)
+                    && composer_row(v, '❯', "")
+            },
+        );
         if let Some(env) = env {
-            assert!(status.contains(&format!("CLAUDE_CODE_EFFORT_LEVEL={env}")), "{tag}: {status}");
+            assert!(
+                status.contains(&format!("CLAUDE_CODE_EFFORT_LEVEL={env}")),
+                "{tag}: {status}"
+            );
         } else {
-            assert!(!status.contains("CLAUDE_CODE_EFFORT_LEVEL="), "{tag}: {status}");
+            assert!(
+                !status.contains("CLAUDE_CODE_EFFORT_LEVEL="),
+                "{tag}: {status}"
+            );
         }
         submit(&mut session, &mut cap, "/effort high");
         let (notice, next_label, next_level) = if env.is_some() {
@@ -533,16 +708,33 @@ fn effort_env_status_edits_and_headless_requests_agree_on_the_wire() {
         } else {
             ("Set effort level to high", "high requested", Some("high"))
         };
-        let notice_view = cap.wait(&mut session, "session preference saved without overriding the environment", |v| {
-            v.contains(notice) && v.contains(&format!("{next_label} · /effort")) && composer_row(v, '❯', "")
-        });
+        let notice_view = cap.wait(
+            &mut session,
+            "session preference saved without overriding the environment",
+            |v| {
+                v.contains(notice)
+                    && v.contains(&format!("{next_label} · /effort"))
+                    && composer_row(v, '❯', "")
+            },
+        );
         if let Some(env) = env {
             let notice = notice_view.split(notice).last().unwrap();
-            assert!(notice.contains(&format!("CLAUDE_CODE_EFFORT_LEVEL={env}")) && notice.contains(&wire), "{tag}: {notice_view}");
+            assert!(
+                notice.contains(&format!("CLAUDE_CODE_EFFORT_LEVEL={env}"))
+                    && notice.contains(&wire),
+                "{tag}: {notice_view}"
+            );
         }
-        assert_eq!(read_json(&config.join("settings.json"))["effortLevel"], "high");
+        assert_eq!(
+            read_json(&config.join("settings.json"))["effortLevel"],
+            "high"
+        );
         submit(&mut session, &mut cap, "check after edit");
-        fields(&live_request(&server, &mut session, &mut cap, "after the edit"), next_level, enabled);
+        fields(
+            &live_request(&server, &mut session, &mut cap, "after the edit"),
+            next_level,
+            enabled,
+        );
         wait_for_chat_reply(&mut session, &mut cap, "EDITED-EFFORT-END", next_label);
         submit(&mut session, &mut cap, "/effort auto");
         let (cleared, clear_label, clear_level) = if env.is_some() {
@@ -551,15 +743,29 @@ fn effort_env_status_edits_and_headless_requests_agree_on_the_wire() {
             ("Effort level set to auto", "auto", None)
         };
         let view = cap.wait(&mut session, "clearing the app preference", |v| {
-            v.contains(cleared) && v.contains(&format!("{clear_label} · /effort")) && composer_row(v, '❯', "")
+            v.contains(cleared)
+                && v.contains(&format!("{clear_label} · /effort"))
+                && composer_row(v, '❯', "")
         });
         if let Some(env) = env {
             let receipt = view.rsplit_once(cleared).unwrap().1;
-            assert!(receipt.contains(&format!("CLAUDE_CODE_EFFORT_LEVEL={env}")) && receipt.contains(&wire), "{tag}: {view}");
+            assert!(
+                receipt.contains(&format!("CLAUDE_CODE_EFFORT_LEVEL={env}"))
+                    && receipt.contains(&wire),
+                "{tag}: {view}"
+            );
         }
-        assert!(read_json(&config.join("settings.json")).get("effortLevel").is_none());
+        assert!(
+            read_json(&config.join("settings.json"))
+                .get("effortLevel")
+                .is_none()
+        );
         submit(&mut session, &mut cap, "check after clearing the setting");
-        fields(&live_request(&server, &mut session, &mut cap, "after clearing"), clear_level, enabled);
+        fields(
+            &live_request(&server, &mut session, &mut cap, "after clearing"),
+            clear_level,
+            enabled,
+        );
         wait_for_chat_reply(&mut session, &mut cap, "CLEARED-EFFORT-END", clear_label);
         exit(&mut session, cap);
         assert_no_prompt_request(&server, "after isolated effort commands");
@@ -583,25 +789,46 @@ fn model_confirmation_keeps_cli_effort_high_without_persisting_it() {
         v.contains("Select model") && v.contains(MODEL) && v.contains("Enter to confirm")
     });
     session.write_input(b"\r").unwrap();
-    cap.wait(&mut session, "unchanged session effort after confirming the model", |v| {
-        !v.contains("Enter to confirm") && composer_row(v, '❯', "")
-            && v.contains("high requested · /effort")
-    });
+    cap.wait(
+        &mut session,
+        "unchanged session effort after confirming the model",
+        |v| {
+            !v.contains("Enter to confirm")
+                && composer_row(v, '❯', "")
+                && v.contains("high requested · /effort")
+        },
+    );
     submit(&mut session, &mut cap, "check unedited model");
     let after = live_request(&server, &mut session, &mut cap, "unedited model");
     fields(&after, Some("high"), true);
-    assert!(after["messages"].to_string().contains("check unedited model"));
+    assert!(
+        after["messages"]
+            .to_string()
+            .contains("check unedited model")
+    );
     wait_for_chat_reply(&mut session, &mut cap, "MODEL-CONFIRMED", "high requested");
     exit(&mut session, cap);
-    assert_eq!(read_json(&settings), original, "a model-only confirmation cannot persist CLI effort");
-    assert!(read_json(&config.join("config.json")).get("effortLevel").is_none());
+    assert_eq!(
+        read_json(&settings),
+        original,
+        "a model-only confirmation cannot persist CLI effort"
+    );
+    assert!(
+        read_json(&config.join("config.json"))
+            .get("effortLevel")
+            .is_none()
+    );
 
     let (mut session, mut cap) = start(&cwd, &config, &[], "auto");
     footer(&mut session, &mut cap, "auto");
     submit(&mut session, &mut cap, "check unflagged model");
     let after_restart = live_request(&server, &mut session, &mut cap, "unflagged model");
     fields(&after_restart, None, true);
-    assert!(after_restart["messages"].to_string().contains("check unflagged model"));
+    assert!(
+        after_restart["messages"]
+            .to_string()
+            .contains("check unflagged model")
+    );
     wait_for_chat_reply(&mut session, &mut cap, "MODEL-RESTARTED", "auto");
     exit(&mut session, cap);
     assert_no_prompt_request(&server, "after confirming the model and restarting");
@@ -611,19 +838,43 @@ fn model_confirmation_keeps_cli_effort_high_without_persisting_it() {
 fn busy_effort_reaches_an_agent_launched_after_the_keypress() {
     use serde_json::json;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (cwd, config) = fixture("busy-effort-child", &format!("http://{}", listener.local_addr().unwrap()));
-    let (mut session, mut cap) = start(&cwd, &config, &["--effort", "high", "--tools", "Agent", "--allowed-tools", "Agent"], "auto");
+    let (cwd, config) = fixture(
+        "busy-effort-child",
+        &format!("http://{}", listener.local_addr().unwrap()),
+    );
+    let (mut session, mut cap) = start(
+        &cwd,
+        &config,
+        &[
+            "--effort",
+            "high",
+            "--tools",
+            "Agent",
+            "--allowed-tools",
+            "Agent",
+        ],
+        "auto",
+    );
     footer(&mut session, &mut cap, "high requested");
     session.write_input(b"delegate a title check\r").unwrap();
     let (mut socket, parent) = gated_chat_request(&listener, &mut session, &mut cap);
     fields(&parent, Some("high"), true);
-    let server = ScriptedProvider::with_responses(listener, vec![reply("CHILD-RECEIPT-731"), reply("DELEGATION-FINISHED")]);
+    let server = ScriptedProvider::with_responses(
+        listener,
+        vec![reply("CHILD-RECEIPT-731"), reply("DELEGATION-FINISHED")],
+    );
     let delta = json!({"choices":[{"index":0,"delta":{"content":"DELEGATION-WAIT"}}]});
     write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\n").unwrap();
     socket.flush().unwrap();
-    cap.wait(&mut session, "live parent", |v| v.contains("DELEGATION-WAIT"));
+    cap.wait(&mut session, "live parent", |v| {
+        v.contains("DELEGATION-WAIT")
+    });
     session.write_input(b"/effort low\r").unwrap();
-    cap.wait(&mut session, "new effort selected while first request is in flight", |v| v.contains("setting: low") && v.contains("next request"));
+    cap.wait(
+        &mut session,
+        "new effort selected while first request is in flight",
+        |v| v.contains("setting: low") && v.contains("next request"),
+    );
     let args = json!({"description":"Check title", "prompt":"Return the fixture title", "subagent_type":"general-purpose"}).to_string();
     let call = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"delegate-731","type":"function","function":{"name":"Agent","arguments":args}}]},"finish_reason":"tool_calls"}]});
     write!(socket, "data: {call}\n\ndata: [DONE]\n\n").unwrap();
@@ -631,11 +882,27 @@ fn busy_effort_reaches_an_agent_launched_after_the_keypress() {
     drop(socket);
     let child = request(&server);
     fields(&child, Some("low"), true);
-    assert!(child["messages"].to_string().contains("Return the fixture title"));
+    assert!(
+        child["messages"]
+            .to_string()
+            .contains("Return the fixture title")
+    );
     let follow = request(&server);
     fields(&follow, Some("low"), true);
-    assert!(follow["messages"].as_array().unwrap().iter().any(|m| m["tool_call_id"] == "delegate-731" && m["content"].to_string().contains("CHILD-RECEIPT-731")));
-    wait_for_chat_reply(&mut session, &mut cap, "DELEGATION-FINISHED", "low requested");
+    assert!(
+        follow["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool_call_id"] == "delegate-731"
+                && m["content"].to_string().contains("CHILD-RECEIPT-731"))
+    );
+    wait_for_chat_reply(
+        &mut session,
+        &mut cap,
+        "DELEGATION-FINISHED",
+        "low requested",
+    );
     exit(&mut session, cap);
     assert_no_prompt_request(&server, "after one delegated turn");
 }
@@ -643,10 +910,16 @@ fn busy_effort_reaches_an_agent_launched_after_the_keypress() {
 #[test]
 fn chat_effort_status_reports_the_numeric_budget_sent_with_the_level() {
     let server = ScriptedProvider::with_responses(
-        TcpListener::bind("127.0.0.1:0").unwrap(), vec![reply("NUMERIC-BUDGET-OK")],
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        vec![reply("NUMERIC-BUDGET-OK")],
     );
     let (cwd, config) = fixture("chat-effort-wire-budget", &server.address);
-    let (mut session, mut cap) = start(&cwd, &config, &["--effort", "low", "--max-thinking-tokens", "2048"], "auto");
+    let (mut session, mut cap) = start(
+        &cwd,
+        &config,
+        &["--effort", "low", "--max-thinking-tokens", "2048"],
+        "auto",
+    );
     let label = "low requested · 2048 token budget";
     footer(&mut session, &mut cap, label);
     session.write_input(b"/effort status\r").unwrap();
@@ -667,10 +940,16 @@ fn chat_effort_status_reports_the_numeric_budget_sent_with_the_level() {
 #[test]
 fn anthropic_effort_status_matches_the_final_budget_and_operator_override() {
     use serde_json::json;
-    let answer = |text| ScriptedReply::ok(json!({"id":"msg-effort", "type":"message", "role":"assistant",
-        "content":[{"type":"text", "text":text}], "stop_reason":"end_turn", "usage":{"input_tokens":1,"output_tokens":1}}));
-    let server = ScriptedProvider::with_responses(TcpListener::bind("127.0.0.1:0").unwrap(),
-        vec![answer("BOUND-RECEIPT"), answer("CUSTOM-RECEIPT")]);
+    let answer = |text| {
+        ScriptedReply::ok(
+            json!({"id":"msg-effort", "type":"message", "role":"assistant",
+        "content":[{"type":"text", "text":text}], "stop_reason":"end_turn", "usage":{"input_tokens":1,"output_tokens":1}}),
+        )
+    };
+    let server = ScriptedProvider::with_responses(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        vec![answer("BOUND-RECEIPT"), answer("CUSTOM-RECEIPT")],
+    );
     let (cwd, config) = fixture("anthropic-effort-report", &server.address);
     let path = config.join("config.json");
     let mut profile = read_json(&path);
@@ -678,19 +957,43 @@ fn anthropic_effort_status_matches_the_final_budget_and_operator_override() {
     profile["providers"][0]["model"] = json!("claude-sonnet-4-6");
     std::fs::write(path, profile.to_string()).unwrap();
     for (extra, level, label, description, answer) in [
-        (r#"{"max_tokens":2049}"#, "low", "low requested · 2048 token budget", "2048 tokens", "BOUND-RECEIPT"),
-        (r#"{"output_config":{"effort":"medium"}}"#, "auto", "custom request", "custom request body", "CUSTOM-RECEIPT"),
+        (
+            r#"{"max_tokens":2049}"#,
+            "low",
+            "low requested · 2048 token budget",
+            "2048 tokens",
+            "BOUND-RECEIPT",
+        ),
+        (
+            r#"{"output_config":{"effort":"medium"}}"#,
+            "auto",
+            "custom request",
+            "custom request body",
+            "CUSTOM-RECEIPT",
+        ),
     ] {
-        let (mut session, mut cap) = start_with_env(&cwd, &config,
-            &["--effort", level, "--max-thinking-tokens", "8000"], "auto",
-            &[("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"), ("CLAUDE_CODE_EXTRA_BODY", extra)]);
+        let (mut session, mut cap) = start_with_env(
+            &cwd,
+            &config,
+            &["--effort", level, "--max-thinking-tokens", "8000"],
+            "auto",
+            &[
+                ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"),
+                ("CLAUDE_CODE_EXTRA_BODY", extra),
+            ],
+        );
         footer(&mut session, &mut cap, label);
         session.write_input(b"/effort status\r").unwrap();
-        cap.wait(&mut session, "wire-effective status", |v| v.contains(description) && composer_row(v, '❯', ""));
+        cap.wait(&mut session, "wire-effective status", |v| {
+            v.contains(description) && composer_row(v, '❯', "")
+        });
         session.write_input(b"confirm the actual fields\r").unwrap();
         let body = request(&server);
         if level == "low" {
-            assert_eq!(body["thinking"], json!({"type":"enabled", "budget_tokens":2048}));
+            assert_eq!(
+                body["thinking"],
+                json!({"type":"enabled", "budget_tokens":2048})
+            );
             assert_eq!(body["output_config"]["effort"], "low");
             assert_eq!(body["max_tokens"], 2049);
         } else {
@@ -715,9 +1018,22 @@ fn model_selection_fast_tier_applies_to_the_next_agent_in_the_same_session() {
         replies.push(reply(&format!("CHILD-OK-{id}")));
         replies.push(reply(&format!("PARENT-OK-{id}")));
     }
-    let server = ScriptedProvider::with_responses(TcpListener::bind("127.0.0.1:0").unwrap(), replies);
+    let server =
+        ScriptedProvider::with_responses(TcpListener::bind("127.0.0.1:0").unwrap(), replies);
     let (cwd, config) = fixture("agent-live-fast-tier", &server.address);
-    let (mut session, mut cap) = start(&cwd, &config, &["--effort", "high", "--tools", "Agent", "--allowed-tools", "Agent"], "auto");
+    let (mut session, mut cap) = start(
+        &cwd,
+        &config,
+        &[
+            "--effort",
+            "high",
+            "--tools",
+            "Agent",
+            "--allowed-tools",
+            "Agent",
+        ],
+        "auto",
+    );
     footer(&mut session, &mut cap, "high requested");
     let next = |session: &mut PtySession, cap: &mut ResizeCapture, phase: &str| -> Value {
         serde_json::from_slice(&server.next_request(session, &mut cap.bytes, phase)).unwrap()
@@ -726,12 +1042,23 @@ fn model_selection_fast_tier_applies_to_the_next_agent_in_the_same_session() {
         let cmd = format!("/model-selection tier fast {}", mapped.unwrap_or("default"));
         submit(&mut session, &mut cap, &cmd);
         let fast = format!("Fast {}", mapped.unwrap_or("Default"));
-        cap.wait(&mut session, "tier command applied without changing parent effort", |v| {
-            v.lines().any(|r| r.contains("Updated model mappings:") && r.contains(&fast))
-                && v.contains("high requested · /effort") && composer_row(v, '❯', "")
-        });
+        cap.wait(
+            &mut session,
+            "tier command applied without changing parent effort",
+            |v| {
+                v.lines()
+                    .any(|r| r.contains("Updated model mappings:") && r.contains(&fast))
+                    && v.contains("high requested · /effort")
+                    && composer_row(v, '❯', "")
+            },
+        );
         let saved = read_json(&config.join("settings.json"));
-        assert_eq!(saved.pointer("/modelSelection/fast/model").and_then(Value::as_str), mapped);
+        assert_eq!(
+            saved
+                .pointer("/modelSelection/fast/model")
+                .and_then(Value::as_str),
+            mapped
+        );
         assert_no_prompt_request(&server, "after the local tier command");
 
         let ask = format!("Delegate the {id} check");
@@ -743,13 +1070,29 @@ fn model_selection_fast_tier_applies_to_the_next_agent_in_the_same_session() {
         assert_eq!(child["model"], mapped.unwrap_or(MODEL));
         assert_eq!(child["enable_thinking"], true);
         assert_eq!(child["reasoning_effort"], "high");
-        assert!(child["messages"].as_array().unwrap().iter().any(|m| m["role"] == "user"
-            && m["content"].to_string().contains(&format!("Report {id} receipt"))));
+        assert!(child["messages"].as_array().unwrap().iter().any(|m| {
+            m["role"] == "user"
+                && m["content"]
+                    .to_string()
+                    .contains(&format!("Report {id} receipt"))
+        }));
         let follow = next(&mut session, &mut cap, "parent receiving the Agent result");
         fields(&follow, Some("high"), true);
-        assert!(follow["messages"].as_array().unwrap().iter().any(|m| m["role"] == "tool"
-            && m["tool_call_id"] == id && m["content"].to_string().contains(&format!("CHILD-OK-{id}"))));
-        wait_for_chat_reply(&mut session, &mut cap, &format!("PARENT-OK-{id}"), "high requested");
+        assert!(
+            follow["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "tool"
+                    && m["tool_call_id"] == id
+                    && m["content"].to_string().contains(&format!("CHILD-OK-{id}")))
+        );
+        wait_for_chat_reply(
+            &mut session,
+            &mut cap,
+            &format!("PARENT-OK-{id}"),
+            "high requested",
+        );
     }
     exit(&mut session, cap);
     assert_no_prompt_request(&server, "after both delegated turns in one session");

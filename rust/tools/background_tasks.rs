@@ -355,10 +355,20 @@ pub struct BackgroundTasks {
     watchdog_interval: Duration,
 }
 
-#[derive(Default)]
 struct EphemeralWorkers {
     closing: AtomicBool,
     released: Condvar,
+    cleanup_timeout: std::sync::Mutex<Duration>,
+}
+
+impl Default for EphemeralWorkers {
+    fn default() -> Self {
+        Self {
+            closing: AtomicBool::new(false),
+            released: Condvar::new(),
+            cleanup_timeout: std::sync::Mutex::new(Duration::from_secs(5)),
+        }
+    }
 }
 
 /// Held by the parent run, never by its detached workers. The last worker may
@@ -385,11 +395,45 @@ impl Drop for EphemeralAgentSession {
                 flag.store(true, Ordering::Release);
             }
         }
-        let tasks = workers.released.wait_while(tasks, |tasks| {
-            tasks.iter().any(|task| task.agent_cancellation.is_some())
-        }).unwrap_or_else(|e| e.into_inner());
+        let timeout = *workers
+            .cleanup_timeout
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let deadline = Instant::now() + timeout;
+        let mut tasks = tasks;
+        let mut timed_out = false;
+        while tasks.iter().any(|task| task.agent_cancellation.is_some()) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                timed_out = true;
+                break;
+            }
+            let (next, wait) = workers
+                .released
+                .wait_timeout(tasks, remaining)
+                .unwrap_or_else(|error| error.into_inner());
+            tasks = next;
+            if wait.timed_out() && tasks.iter().any(|task| task.agent_cancellation.is_some()) {
+                timed_out = true;
+                break;
+            }
+        }
+        if timed_out {
+            let active = tasks
+                .iter()
+                .filter(|task| task.agent_cancellation.is_some())
+                .map(|task| task.id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            crate::error_log::log_error(&format!(
+                "Private Agent session cleanup timed out after {timeout:?}; \
+                 workers did not stop: {active}"
+            ));
+        }
         drop(tasks);
-        if let Some(root) = self.root.take() && let Err(error) = root.close() {
+        if let Some(root) = self.root.take()
+            && let Err(error) = root.close()
+        {
             eprintln!("claudex: could not remove private Agent files: {error}");
         }
     }
@@ -451,7 +495,10 @@ pub struct AgentTaskLease {
 
 impl AgentTaskLease {
     pub(crate) fn session_closing(&self) -> bool {
-        self.tasks.ephemeral.as_ref().is_some_and(|workers| workers.closing.load(Ordering::Acquire))
+        self.tasks
+            .ephemeral
+            .as_ref()
+            .is_some_and(|workers| workers.closing.load(Ordering::Acquire))
     }
 
     fn owns(&self, task: &RunningTask) -> bool {
@@ -493,6 +540,23 @@ impl AgentTaskLease {
         task.ended = Some(Instant::now());
         Ok(Some(status))
     }
+
+    /// Preserve a cleanup warning on a task whose first terminal settlement is
+    /// already recorded. The status and result remain unchanged.
+    pub fn append_error(&mut self, warning: String) -> Result<()> {
+        let mut tasks = self.tasks.lock()?;
+        let Some(task) = tasks.iter_mut().find(|task| self.owns(task)) else {
+            return Ok(());
+        };
+        match task.error.as_mut() {
+            Some(error) if !error.is_empty() => {
+                error.push_str("; ");
+                error.push_str(&warning);
+            }
+            _ => task.error = Some(warning),
+        }
+        Ok(())
+    }
 }
 
 impl Drop for AgentTaskLease {
@@ -501,7 +565,8 @@ impl Drop for AgentTaskLease {
         if let Some(task) = tasks.iter_mut().find(|task| self.owns(task)) {
             if !is_terminal(&task.status) {
                 task.status = "failed".to_owned();
-                task.error = Some("background agent worker exited without settling its task".to_owned());
+                task.error =
+                    Some("background agent worker exited without settling its task".to_owned());
                 task.result = None;
                 task.ended = Some(Instant::now());
             }
@@ -547,7 +612,9 @@ impl BackgroundTasks {
             use std::os::unix::fs::PermissionsExt;
             builder.permissions(fs::Permissions::from_mode(0o700));
         }
-        let root = builder.tempdir().context("could not create private Agent directory")?;
+        let root = builder
+            .tempdir()
+            .context("could not create private Agent directory")?;
         #[cfg(windows)]
         {
             // Apply the DACL to the empty directory before writing any conversation.
@@ -567,18 +634,31 @@ impl BackgroundTasks {
             let output = Command::new(system.join("icacls.exe"))
                 .arg(root.path())
                 .args([
-                    "/inheritance:r", "/grant:r", "*S-1-3-4:(OI)(CI)F",
-                    "/grant:r", "*S-1-5-18:(OI)(CI)F",
+                    "/inheritance:r",
+                    "/grant:r",
+                    "*S-1-3-4:(OI)(CI)F",
+                    "/grant:r",
+                    "*S-1-5-18:(OI)(CI)F",
                 ])
                 .output()
                 .context("could not restrict private Agent directory")?;
             if !output.status.success() {
-                bail!("could not restrict private Agent directory ({})", output.status);
+                bail!(
+                    "could not restrict private Agent directory ({})",
+                    output.status
+                );
             }
         }
-        let mut tasks = Self::new(root.path().join("tasks").join(sanitize_path_component(task_list)))?;
+        let mut tasks = Self::new(
+            root.path()
+                .join("tasks")
+                .join(sanitize_path_component(task_list)),
+        )?;
         tasks.ephemeral = Some(Arc::new(EphemeralWorkers::default()));
-        let session = EphemeralAgentSession { root: Some(root), tasks: tasks.clone() };
+        let session = EphemeralAgentSession {
+            root: Some(root),
+            tasks: tasks.clone(),
+        };
         Ok((tasks, session))
     }
 
@@ -589,6 +669,16 @@ impl BackgroundTasks {
         self.output_limit = limit;
         self.watchdog_interval = interval;
         self
+    }
+
+    #[cfg(test)]
+    fn with_ephemeral_cleanup_timeout(&self, timeout: Duration) {
+        if let Some(workers) = &self.ephemeral {
+            *workers
+                .cleanup_timeout
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = timeout;
+        }
     }
 
     pub fn tasks_dir(&self) -> &Path {
@@ -852,7 +942,9 @@ impl BackgroundTasks {
         // background contract: the pump stops appending at the cap, and this
         // thread kills the process tree and marks the task.
         self.spawn_output_watchdog(id.clone(), cap);
-        let snapshot = self.get(&id).expect("the task was just registered");
+        let snapshot = self
+            .get(&id)
+            .with_context(|| format!("background task {id} disappeared after registration"))?;
         Ok((snapshot, output_path))
     }
 
@@ -945,7 +1037,11 @@ impl BackgroundTasks {
         flag: Arc<AtomicBool>,
     ) -> Result<AgentTaskLease> {
         let mut tasks = self.lock()?;
-        if self.ephemeral.as_ref().is_some_and(|workers| workers.closing.load(Ordering::Acquire)) {
+        if self
+            .ephemeral
+            .as_ref()
+            .is_some_and(|workers| workers.closing.load(Ordering::Acquire))
+        {
             bail!("the private Agent session is closing");
         }
         let task = tasks
@@ -958,7 +1054,8 @@ impl BackgroundTasks {
         if task.task_type != "local_agent" || task.status != "running" {
             bail!(
                 "Cannot register an agent worker for {} task {id} (status: {})",
-                task.task_type, task.status
+                task.task_type,
+                task.status
             );
         }
         task.agent_cancellation = Some(flag.clone());
@@ -2004,16 +2101,30 @@ mod tests {
     fn a_late_worker_result_cannot_replace_an_agents_first_terminal_record() {
         let (_dir, tasks) = registry();
         let id = "agent-already-failed";
-        tasks.attach(RunningTask::new(id.into(), "local_agent", "report", "prompt")).unwrap();
+        tasks
+            .attach(RunningTask::new(
+                id.into(),
+                "local_agent",
+                "report",
+                "prompt",
+            ))
+            .unwrap();
         let mut lease = tasks
             .register_agent_cancellation(id, Arc::new(AtomicBool::new(false)))
             .unwrap();
         assert_eq!(
-            lease.finish("failed", None, Some("provider failed".into())).unwrap(),
+            lease
+                .finish("failed", None, Some("provider failed".into()))
+                .unwrap(),
             Some("failed")
         );
         let failed = tasks.get(id).unwrap();
-        assert_eq!(lease.finish("completed", Some("late".into()), None).unwrap(), None);
+        assert_eq!(
+            lease
+                .finish("completed", Some("late".into()), None)
+                .unwrap(),
+            None
+        );
         assert!(tasks.set_status(id, "completed", None).is_err());
         drop(lease);
         assert!(tasks.set_status(id, "completed", None).is_err());
@@ -2022,7 +2133,11 @@ mod tests {
         assert_eq!(task.ended, failed.ended);
         assert_eq!(task.error.as_deref(), Some("provider failed"));
         assert!(task.result.is_none());
-        assert!(tasks.register_agent_cancellation(id, Arc::new(AtomicBool::new(false))).is_err());
+        assert!(
+            tasks
+                .register_agent_cancellation(id, Arc::new(AtomicBool::new(false)))
+                .is_err()
+        );
         assert!(tasks.remove(id).unwrap());
     }
 
@@ -2030,7 +2145,14 @@ mod tests {
     fn an_agent_worker_exiting_without_finish_does_not_leave_a_running_record() {
         let (_dir, tasks) = registry();
         let id = "agent-early-exit";
-        tasks.attach(RunningTask::new(id.into(), "local_agent", "worker", "start")).unwrap();
+        tasks
+            .attach(RunningTask::new(
+                id.into(),
+                "local_agent",
+                "worker",
+                "start",
+            ))
+            .unwrap();
         let lease = tasks
             .register_agent_cancellation(id, Arc::new(AtomicBool::new(false)))
             .unwrap();

@@ -77,7 +77,12 @@ impl ConversationContext {
         }
         let memory = agents::render_memory_files(&files);
         let now = OffsetDateTime::now_utc();
-        let date = format!("{:04}-{:02}-{:02}", now.year(), now.month() as u8, now.day());
+        let date = format!(
+            "{:04}-{:02}-{:02}",
+            now.year(),
+            now.month() as u8,
+            now.day()
+        );
         let user = user_context(&memory, &date);
         let include_git = should_include_git_instructions(
             std::env::var("CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS")
@@ -138,7 +143,12 @@ impl ConversationContext {
             format!("{memory}\n\n{auto}")
         };
         let now = OffsetDateTime::now_utc();
-        let date = format!("{:04}-{:02}-{:02}", now.year(), now.month() as u8, now.day());
+        let date = format!(
+            "{:04}-{:02}-{:02}",
+            now.year(),
+            now.month() as u8,
+            now.day()
+        );
         self.user = Some(user_context(&combined, &date));
     }
 
@@ -146,11 +156,19 @@ impl ConversationContext {
         let mut result = messages.to_vec();
         if let Some(system) = &self.system {
             if let Some(message) = result.iter_mut().find(|message| message.role == "system") {
-                if let [ContentBlock::Text(text)] = message.content.as_mut_slice() {
+                if let Some(ContentBlock::Text(text)) = message
+                    .content
+                    .iter_mut()
+                    .find(|block| matches!(block, ContentBlock::Text(_)))
+                {
                     if !text.is_empty() {
                         text.push_str("\n\n");
                     }
                     text.push_str(system);
+                } else {
+                    message
+                        .content
+                        .insert(0, ContentBlock::Text(system.clone()));
                 }
             } else {
                 result.insert(
@@ -478,6 +496,55 @@ mod tests {
         assert_eq!(messages[0].content, "custom");
         assert_eq!(messages.len(), 2);
         assert_eq!(rich.len(), 2);
+    }
+
+    #[test]
+    fn system_context_is_not_dropped_from_a_multi_block_system_turn() {
+        let context = ConversationContext {
+            user: None,
+            system: Some("gitStatus: snapshot".into()),
+            files: Vec::new(),
+        };
+        let history = vec![
+            RichMessage {
+                is_meta: None,
+                role: "system".into(),
+                content: vec![
+                    ContentBlock::Text("custom".into()),
+                    ContentBlock::InstructionAttachment {
+                        path: "rules.md".into(),
+                        content: "rule body".into(),
+                    },
+                ],
+            },
+            RichMessage::user("hello"),
+        ];
+
+        let request = context.request_history(&history);
+        assert!(matches!(
+            &request[0].content[0],
+            ContentBlock::Text(text) if text == "custom\n\ngitStatus: snapshot"
+        ));
+        assert!(matches!(
+            &request[0].content[1],
+            ContentBlock::InstructionAttachment { path, content }
+                if path == "rules.md" && content == "rule body"
+        ));
+
+        let no_text = vec![RichMessage {
+            is_meta: None,
+            role: "system".into(),
+            content: vec![ContentBlock::InstructionAttachment {
+                path: "rules.md".into(),
+                content: "rule body".into(),
+            }],
+        }];
+        let request = context.request_history(&no_text);
+        assert!(matches!(
+            &request[0].content[0],
+            ContentBlock::Text(text) if text == "gitStatus: snapshot"
+        ));
+        assert_eq!(request[0].content.len(), 2);
     }
 
     /// The user-context turn is legacy's `isMeta: true` turn, and the two

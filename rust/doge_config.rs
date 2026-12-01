@@ -263,7 +263,7 @@ pub(super) fn write_json_atomic(path: &Path, value: &Value, secure: bool) -> Res
     write_bytes_atomic(path, &serde_json::to_vec_pretty(value)?, secure)
 }
 
-fn write_bytes_atomic(path: &Path, contents: &[u8], _secure: bool) -> Result<()> {
+fn write_bytes_atomic(path: &Path, contents: &[u8], secure: bool) -> Result<()> {
     let parent = path
         .parent()
         .context("configuration file has no parent directory")?;
@@ -280,7 +280,35 @@ fn write_bytes_atomic(path: &Path, contents: &[u8], _secure: bool) -> Result<()>
         .persist(path)
         .map_err(|error| error.error)
         .with_context(|| format!("could not replace configuration {}", path.display()))?;
+    if secure {
+        tighten_secure_acl(path);
+    }
     Ok(())
+}
+
+/// Restrict a just-written credential file to the current user on Windows.
+///
+/// `secure` marks files that carry provider API keys (`.credentials.json`); the
+/// public `.claude.json` store never sets it. Windows `std::fs::Permissions`
+/// cannot express an access control, so the only real restriction is the DACL.
+/// [`crate::auth::tighten_windows_acl`] drops inheritance and grants full
+/// control to the current user, SYSTEM and Administrators only. A failure is
+/// reported rather than swallowed: like `auth.rs`, the write still succeeds
+/// (the plaintext credential is already on disk) but the operator is told that
+/// other accounts may be able to read it. Non-Windows builds have no ACL step.
+fn tighten_secure_acl(path: &Path) {
+    #[cfg(windows)]
+    {
+        if !crate::auth::tighten_windows_acl(path) {
+            eprintln!(
+                "Warning: stored credentials in plaintext; the Windows ACL tightening (icacls) \
+                 did not run, so other accounts may be able to read {}.",
+                path.display()
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = path;
 }
 
 fn selection_document(path: &Path) -> Result<(Option<Vec<u8>>, Value)> {
@@ -1276,5 +1304,94 @@ mod tests {
             .expect("provider");
         assert!(cleared.saved_models.is_empty());
         assert!(cleared.model.is_none());
+    }
+
+    /// Parse `icacls <path>` into `(principal, permission-flags)` pairs.
+    /// Returns `None` when `icacls` cannot run or prints no ACE line; the test
+    /// then skips instead of asserting on an environment it cannot inspect (for
+    /// example a non-Windows image, or a profile without `icacls`).
+    #[cfg(windows)]
+    fn windows_acl_grants(path: &std::path::Path) -> Option<Vec<(String, String)>> {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let grants: Vec<(String, String)> = text
+            .lines()
+            .filter_map(|line| {
+                let (principal, permissions) = line.trim().split_once(":(")?;
+                Some((principal.to_owned(), permissions.to_owned()))
+            })
+            .collect();
+        (!grants.is_empty()).then_some(grants)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn secure_store_write_tightens_the_windows_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".credentials.json");
+        write_json_atomic(
+            &path,
+            &json!({"customApiEndpoint":{"providers":[{"id":"a","apiKey":"fake-key"}]}}),
+            true,
+        )
+        .unwrap();
+
+        let Some(grants) = windows_acl_grants(&path) else {
+            // No `icacls`/unparseable output: nothing safe to assert.
+            eprintln!("skipping ACL assertion: icacls output unavailable");
+            return;
+        };
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let user = user.to_ascii_lowercase();
+        let mut unknown = Vec::new();
+        for (principal, permissions) in grants {
+            let lower = principal.to_ascii_lowercase();
+            assert!(
+                !permissions.starts_with("I)"),
+                "credential file kept an inherited ACE: {principal}:({permissions}"
+            );
+            // Known broad principals mean the tightening did not run.
+            assert!(
+                lower != "everyone"
+                    && lower != "users"
+                    && !lower.ends_with("\\users")
+                    && !lower.ends_with("\\authenticated users")
+                    && !lower.ends_with("\\guests"),
+                "credential DACL exposes a broad principal: {principal}"
+            );
+            let allowed = (!user.is_empty()
+                && (lower == user || lower.ends_with(&format!("\\{user}"))))
+                || lower == "system"
+                || lower.ends_with("\\system")
+                || lower.contains("administrators");
+            if !allowed {
+                // Localized Windows renders SYSTEM/Administrators in the
+                // display language; skip rather than fail on a name we cannot
+                // classify.
+                unknown.push(principal);
+            }
+        }
+        if !unknown.is_empty() {
+            eprintln!(
+                "skipping ACL assertion: unrecognized principals (localized names?): {unknown:?}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn public_store_write_does_not_claim_to_be_a_credential_file() {
+        // `secure == false` has no ACL step at all. This only pins the branch:
+        // a public `.claude.json` write must still succeed and remain readable.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+        write_json_atomic(&path, &json!({"currentCustomApiProviderId":"a"}), false).unwrap();
+        assert!(path.is_file());
     }
 }

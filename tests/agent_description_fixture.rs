@@ -62,7 +62,11 @@ mod agent_controls_wire {
         let plugin = tempfile::tempdir().unwrap();
         let root = plugin.path();
         std::fs::create_dir(root.join(".claude-plugin")).unwrap();
-        std::fs::write(root.join(".claude-plugin/plugin.json"), r#"{"name":"wire-probe"}"#).unwrap();
+        std::fs::write(
+            root.join(".claude-plugin/plugin.json"),
+            r#"{"name":"wire-probe"}"#,
+        )
+        .unwrap();
         std::fs::create_dir(root.join("agents")).unwrap();
         std::fs::write(
             root.join("agents/markdown-reviewer.md"),

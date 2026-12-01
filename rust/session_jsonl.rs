@@ -639,17 +639,30 @@ pub fn content_replacement_entry(session_id: &str, replacements: Vec<Value>) -> 
 }
 
 pub(crate) fn branch_prompt_from_entry(entry: &TranscriptEntry) -> Option<String> {
-    if entry.kind != EntryKind::User || entry.is_meta || entry.is_compact_summary || entry.has_tool_result() {
+    if entry.kind != EntryKind::User
+        || entry.is_meta
+        || entry.is_compact_summary
+        || entry.has_tool_result()
+    {
         return None;
     }
-    if let Some(content) = entry.raw.get("message").and_then(|message| message.get("content"))
+    if let Some(content) = entry
+        .raw
+        .get("message")
+        .and_then(|message| message.get("content"))
         .or_else(|| entry.raw.get("content"))
     {
         return (!content_has_tool_result(Some(content)))
             .then(|| visible_branch_prompt(content_text_blocks(Some(content))))
             .flatten();
     }
-    visible_branch_prompt(entry.blocks.iter().filter_map(TranscriptBlock::as_text).collect())
+    visible_branch_prompt(
+        entry
+            .blocks
+            .iter()
+            .filter_map(TranscriptBlock::as_text)
+            .collect(),
+    )
 }
 
 pub(crate) const PROMPT_WRAPPERS: [(&str, &str); 4] = [
@@ -755,12 +768,9 @@ fn content_has_tool_result(content: Option<&Value>) -> bool {
 /// whitespace and cuts the title at 100 UTF-16 code units.
 pub(crate) fn visible_branch_prompt(parts: Vec<&str>) -> Option<String> {
     let mut command_fallback = None;
-    let text = listed_user_prompt(parts, &|_| false, true, &mut command_fallback)
-        .or(command_fallback)?;
-    Some(slice_utf16_units(
-        &collapse_js_whitespace(&text),
-        100,
-    ))
+    let text =
+        listed_user_prompt(parts, &|_| false, true, &mut command_fallback).or(command_fallback)?;
+    Some(slice_utf16_units(&collapse_js_whitespace(&text), 100))
 }
 
 pub fn derive_first_prompt(content: Option<&Value>) -> String {
@@ -3016,12 +3026,19 @@ pub fn extract_first_prompt_from_head(
         if value["type"] != "user" || value["isMeta"] == true || value["isCompactSummary"] == true {
             continue;
         }
-        let content = value.get("message").and_then(|message| message.get("content"))
+        let content = value
+            .get("message")
+            .and_then(|message| message.get("content"))
             .or_else(|| value.get("content"));
         if content_has_tool_result(content) {
             continue;
         }
-        if let Some(prompt) = listed_user_prompt(content_text_blocks(content), built_in_commands, false, &mut command_fallback) {
+        if let Some(prompt) = listed_user_prompt(
+            content_text_blocks(content),
+            built_in_commands,
+            false,
+            &mut command_fallback,
+        ) {
             return prompt;
         }
     }
@@ -3035,15 +3052,16 @@ pub(crate) fn listed_user_prompt(
     command_fallback: &mut Option<String>,
 ) -> Option<String> {
     let visible = visible_prompt_blocks(parts);
-    let first = visible.iter().map(|part| part.trim()).find(|part| !part.is_empty())?;
+    let first = visible
+        .iter()
+        .map(|part| part.trim())
+        .find(|part| !part.is_empty())?;
     let is_command = first.starts_with("<command-name>") || first.starts_with("<command-message>");
     let is_bash = first.starts_with("<bash-input>");
     if is_command || is_bash {
         let text = visible.concat().replace('\n', " ");
         let text = text.trim();
-        if is_command
-            && let Some(name) = extract_tag(text, "command-name")
-        {
+        if is_command && let Some(name) = extract_tag(text, "command-name") {
             let bare = name.trim_start_matches('/');
             let args = extract_tag(text, "command-args").unwrap_or_default();
             let args = args.trim();
@@ -3052,7 +3070,9 @@ pub(crate) fn listed_user_prompt(
             }
             command_fallback.get_or_insert(name);
         } else if is_bash
-            && let Some(input) = text.strip_prefix("<bash-input>").and_then(|s| s.strip_suffix("</bash-input>"))
+            && let Some(input) = text
+                .strip_prefix("<bash-input>")
+                .and_then(|s| s.strip_suffix("</bash-input>"))
         {
             return Some(format!("! {}", input.trim()));
         }
@@ -3609,33 +3629,34 @@ fn tail_ends_with_newline(path: &Path) -> Result<bool> {
 /// read-only to this build; the isolation contract says so twice (never read
 /// old credentials, never write old state) and the write path enforces it here.
 fn ensure_under_native_root(native_root: &Path, path: &Path) -> Result<()> {
-    let root = fs::canonicalize(native_root);
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    match root {
-        Ok(root) => {
-            if !target.starts_with(&root) {
-                bail!(
-                    "refusing to write transcript {} outside the Rust-native directory {}",
-                    path.display(),
-                    root.display()
-                );
-            }
-        }
-        // The native root does not exist yet. Resolve lexically instead: the
-        // legacy home can never be a prefix of `~/.claudex`, so a path under it
-        // is still rejected.
-        Err(_) => {
-            if !path.starts_with(native_root) {
-                bail!(
-                    "refusing to write transcript {} outside the Rust-native directory {}",
-                    path.display(),
-                    native_root.display()
-                );
-            }
-        }
+    // A missing destination cannot be canonicalized directly. Reject lexical
+    // `..` components first, then resolve the longest existing ancestor. That
+    // catches a symlink or junction inside the native root whose child has not
+    // been created yet; resolving only the root would otherwise validate a
+    // lexical path and then let `create_dir_all` follow the link outside.
+    if path
+        .components()
+        .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        bail!(
+            "refusing to write transcript {} outside the Rust-native directory {}",
+            path.display(),
+            native_root.display()
+        );
+    }
+    let root =
+        canonicalize_allow_missing(native_root).unwrap_or_else(|_| native_root.to_path_buf());
+    let target = canonicalize_allow_missing(path).unwrap_or_else(|_| path.to_path_buf());
+    if !target.starts_with(&root) {
+        bail!(
+            "refusing to write transcript {} outside the Rust-native directory {}",
+            path.display(),
+            root.display()
+        );
     }
     if let Ok(legacy) = crate::session::legacy_config_home() {
-        if path.starts_with(&legacy) {
+        let legacy = canonicalize_allow_missing(&legacy).unwrap_or(legacy);
+        if target.starts_with(&legacy) {
             bail!(
                 "refusing to write into the read-only legacy store {}",
                 legacy.display()
@@ -3643,6 +3664,37 @@ fn ensure_under_native_root(native_root: &Path, path: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Canonicalize a path that may not exist yet by resolving its longest existing
+/// ancestor and appending the missing components unchanged.
+fn canonicalize_allow_missing(path: &Path) -> std::io::Result<PathBuf> {
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return Ok(resolved);
+    }
+    let mut cursor = path;
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(cursor) {
+            Ok(mut resolved) => {
+                for component in missing.iter().rev() {
+                    resolved.push(component);
+                }
+                return Ok(resolved);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = cursor.file_name() else {
+                    return Err(error);
+                };
+                missing.push(name.to_os_string());
+                let Some(parent) = cursor.parent() else {
+                    return Err(error);
+                };
+                cursor = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3666,7 +3718,11 @@ pub fn discover_project(project_dir: &Path) -> Result<Vec<LegacySessionFile>> {
     };
     let mut files = Vec::new();
     for entry in entries {
-        let path = entry?.path();
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
         if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
             continue;
         }
@@ -3740,9 +3796,9 @@ pub fn project_directories(projects_dir: &Path) -> Result<Vec<PathBuf>> {
     };
     let mut directories = Vec::new();
     for entry in entries {
-        let path = entry?.path();
-        if path.is_dir() {
-            directories.push(path);
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            directories.push(entry.path());
         }
     }
     Ok(directories)
@@ -4558,6 +4614,7 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
 /// lines [`legacy_transcript_lines`] produces, which is the same final container
 /// legacy leaves behind for a completed session.
 pub fn write_legacy_transcript(config_home: &Path, session: &Session) -> Result<PathBuf> {
+    validate_session_id(&session.id)?;
     let cwd = session
         .metadata
         .cwd
@@ -5681,6 +5738,38 @@ mod tests {
         let all = discover(&dir.path().join("projects")).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(discover(&dir.path().join("missing")).unwrap().len(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discovery_does_not_follow_transcript_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("projects").join("-work-app");
+        fs::create_dir_all(&project).unwrap();
+        let outside = dir.path().join("outside.jsonl");
+        fs::write(
+            &outside,
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"secret\"}}\n",
+        )
+        .unwrap();
+        symlink(
+            &outside,
+            project.join("f47ac10b-58cc-4372-a567-0e02b2c3d479.jsonl"),
+        )
+        .unwrap();
+        symlink(
+            &project,
+            dir.path().join("projects").join("-linked-project"),
+        )
+        .unwrap();
+
+        assert!(discover_project(&project).unwrap().is_empty());
+        assert_eq!(
+            project_directories(&dir.path().join("projects")).unwrap(),
+            vec![project]
+        );
     }
 
     #[test]
@@ -6946,8 +7035,82 @@ mod tests {
                 .to_string()
                 .contains("outside the Rust-native directory")
         );
+        // Reject `..` even when the final lexical path happens to land back
+        // under the root. The path resolver would otherwise be free to traverse
+        // a symlink before the normalize-looking suffix is evaluated.
+        let traversal = root.join("missing").join("..").join("s.jsonl");
+        assert!(
+            append_entry(&root, &traversal, &entry)
+                .unwrap_err()
+                .to_string()
+                .contains("outside the Rust-native directory")
+        );
         // A line without its newline cannot be appended — it would merge records.
         assert!(append_line(&root, &root.join("s.jsonl"), b"{\"a\":1}").is_err());
+    }
+
+    #[test]
+    fn concurrent_appends_keep_every_jsonl_record_parseable() {
+        const WRITERS: usize = 8;
+        const RECORDS_PER_WRITER: usize = 40;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claudex");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("concurrent.jsonl");
+        let mut threads = Vec::new();
+        for writer in 0..WRITERS {
+            let root = root.clone();
+            let path = path.clone();
+            threads.push(std::thread::spawn(move || {
+                for record in 0..RECORDS_PER_WRITER {
+                    let id = format!("u-{writer}-{record}");
+                    append_entry(
+                        &root,
+                        &path,
+                        &TranscriptWrite::new(EntryKind::User, id.clone(), "t")
+                            .field("sessionId", json!("concurrent"))
+                            .field("message", json!({"content": id})),
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let transcript = read_transcript(&path).unwrap();
+        assert!(
+            transcript.quarantine.is_empty(),
+            "{:?}",
+            transcript.quarantine
+        );
+        assert_eq!(transcript.entries.len(), WRITERS * RECORDS_PER_WRITER);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_target_below_a_symlink_cannot_escape_the_native_root() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("claudex");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        let target = root.join("link").join("escape.jsonl");
+        let entry = TranscriptWrite::new(EntryKind::User, "u1", "t");
+
+        let error = append_entry(&root, &target, &entry)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("outside the Rust-native directory"),
+            "{error}"
+        );
+        assert!(!outside.join("escape.jsonl").exists());
     }
 
     #[test]

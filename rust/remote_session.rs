@@ -156,7 +156,9 @@ pub fn json_stringify(value: &Value) -> String {
 
 /// `new Date().toISOString()` — e.g. `2026-11-04T12:00:00.000Z`.
 pub fn now_iso() -> String {
-    time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap()
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
 }
 
 /// `crypto.randomUUID()` (`SessionsWebSocket.ts:349`, `remotePermissionBridge.ts:18`).
@@ -263,9 +265,16 @@ impl SessionSocket for TungsteniteSessionSocket {
         let _ = self.socket.close(None);
         let _ = self.socket.flush();
         // Wake a reader blocked on `read()` so a synchronous `close()` cannot
-        // hang. TLS streams keep their own read timeout instead.
-        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = self.socket.get_mut() {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
+        // hang. The transport also applies a bounded read timeout to the TCP
+        // socket underneath TLS.
+        match self.socket.get_mut() {
+            tungstenite::stream::MaybeTlsStream::Plain(stream) => {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
+                let _ = stream.get_mut().shutdown(std::net::Shutdown::Both);
+            }
+            _ => {}
         }
     }
 
@@ -310,10 +319,9 @@ impl SessionSocket for TungsteniteSessionSocket {
 }
 
 /// Default production [`SocketConnector`]: a blocking TLS-capable WebSocket.
-/// `poll_timeout_ms` bounds [`TungsteniteSessionSocket::try_recv_text`] on
-/// plaintext connections. A TLS socket has no read timeout here, so a caller
-/// that must not block should poll it from a reader thread, matching the rest
-/// of this tree's blocking transport style.
+/// `poll_timeout_ms` bounds [`TungsteniteSessionSocket::try_recv_text`] on both
+/// plaintext and rustls connections by applying the timeout to the underlying
+/// TCP stream.
 pub struct TungsteniteConnector {
     pub poll_timeout_ms: u64,
 }
@@ -346,10 +354,17 @@ impl SocketConnector for TungsteniteConnector {
             builder = builder.with_header(key.as_str(), value.as_str());
         }
         let (mut socket, _) = tungstenite::connect(builder).map_err(|error| error.to_string())?;
-        if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_mut() {
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(
-                self.poll_timeout_ms.max(1),
-            )));
+        let timeout = Some(std::time::Duration::from_millis(
+            self.poll_timeout_ms.max(1),
+        ));
+        match socket.get_mut() {
+            tungstenite::stream::MaybeTlsStream::Plain(stream) => {
+                let _ = stream.set_read_timeout(timeout);
+            }
+            tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
+                let _ = stream.get_mut().set_read_timeout(timeout);
+            }
+            _ => {}
         }
         Ok(Box::new(TungsteniteSessionSocket::new(socket)))
     }

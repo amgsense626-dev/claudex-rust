@@ -877,7 +877,11 @@ fn diff_each(
         for y in region.y..end_y {
             let base = y as usize * stride;
             let range = base + region.x as usize..base + end_x as usize;
-            for (offset, (a, b)) in prev.cells[range.clone()].iter().zip(&next.cells[range]).enumerate() {
+            for (offset, (a, b)) in prev.cells[range.clone()]
+                .iter()
+                .zip(&next.cells[range])
+                .enumerate()
+            {
                 if a != b && cb(region.x + offset as i32, y, Some(a), Some(b)) {
                     return true;
                 }

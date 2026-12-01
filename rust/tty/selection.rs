@@ -150,12 +150,26 @@ fn visible_copy_bounds(state: &SelectionState) -> Option<(Point, Point)> {
     };
     let a = logical(anchor, state.virtual_anchor_row, state.copy_anchor_col);
     let f = logical(focus, state.virtual_focus_row, state.copy_focus_col);
-    let (start, end) = if point_cmp(a, f).is_gt() { (f, a) } else { (a, f) };
+    let (start, end) = if point_cmp(a, f).is_gt() {
+        (f, a)
+    } else {
+        (a, f)
+    };
     let first_row = first_row.max(start.row);
     let last_row = last_row.min(end.row);
     (first_row <= last_row).then_some((
-        Point { row: first_row, col: if first_row == start.row { start.col } else { 0 } },
-        Point { row: last_row, col: if last_row == end.row { end.col } else { i32::MAX } },
+        Point {
+            row: first_row,
+            col: if first_row == start.row { start.col } else { 0 },
+        },
+        Point {
+            row: last_row,
+            col: if last_row == end.row {
+                end.col
+            } else {
+                i32::MAX
+            },
+        },
     ))
 }
 
@@ -229,7 +243,10 @@ pub fn shift_anchor(state: &mut SelectionState, d_row: i32, min_row: i32, max_ro
 fn capture_debt(state: &SelectionState, top: i32, bottom: i32) -> (usize, usize) {
     let mut above = 0;
     let mut below = 0;
-    for row in [state.virtual_anchor_row, state.virtual_focus_row].into_iter().flatten() {
+    for row in [state.virtual_anchor_row, state.virtual_focus_row]
+        .into_iter()
+        .flatten()
+    {
         above = above.max(top.saturating_sub(row).max(0) as usize);
         below = below.max(row.saturating_sub(bottom).max(0) as usize);
     }
@@ -239,14 +256,20 @@ fn capture_debt(state: &SelectionState, top: i32, bottom: i32) -> (usize, usize)
 fn reconcile_captures(state: &mut SelectionState, old: (usize, usize), top: i32, bottom: i32) {
     let (above, below) = capture_debt(state, top, bottom);
     // Returning rows are nearest the window: the tail above, the head below.
-    let keep = state.scrolled_off_above.len().saturating_sub(old.0.saturating_sub(above));
+    let keep = state
+        .scrolled_off_above
+        .len()
+        .saturating_sub(old.0.saturating_sub(above));
     state.scrolled_off_above.truncate(keep);
     state.scrolled_off_above_before.truncate(keep);
     let excess = keep.saturating_sub(above);
     state.scrolled_off_above.drain(..excess);
     state.scrolled_off_above_before.drain(..excess);
 
-    let returned = old.1.saturating_sub(below).min(state.scrolled_off_below.len());
+    let returned = old
+        .1
+        .saturating_sub(below)
+        .min(state.scrolled_off_below.len());
     state.scrolled_off_below.drain(..returned);
     state.scrolled_off_below_before.drain(..returned);
     state.scrolled_off_below.truncate(below);
@@ -1003,7 +1026,11 @@ fn copy_fragment(
 ) -> (RowBreak, String) {
     let layout = layouts.get(row as usize).copied().unwrap_or_default();
     let lo = if row == start.row { start.col } else { 0 };
-    let hi = if row == end.row { end.col.min(last_col) } else { last_col };
+    let hi = if row == end.row {
+        end.col.min(last_col)
+    } else {
+        last_col
+    };
     let prefix = i32::try_from(layout.prefix).unwrap_or(i32::MAX);
     (layout.before, row_text(rows, row, lo.max(prefix), hi))
 }
@@ -1027,17 +1054,33 @@ pub(super) fn selected_text_with_layout(
         text.push_str(part);
     };
     for (i, part) in state.scrolled_off_above.iter().enumerate() {
-        append(state.scrolled_off_above_before.get(i).copied().unwrap_or_default(), part);
+        append(
+            state
+                .scrolled_off_above_before
+                .get(i)
+                .copied()
+                .unwrap_or_default(),
+            part,
+        );
     }
     if let Some((start, end)) = visible_copy_bounds(state) {
-        let end_row = i32::try_from(rows.len()).unwrap_or(i32::MAX).saturating_sub(1);
+        let end_row = i32::try_from(rows.len())
+            .unwrap_or(i32::MAX)
+            .saturating_sub(1);
         for row in start.row.max(0)..=end.row.min(end_row) {
             let (before, part) = copy_fragment(rows, layouts, row, (start, end), i32::MAX);
             append(before, &part);
         }
     }
     for (i, part) in state.scrolled_off_below.iter().enumerate() {
-        append(state.scrolled_off_below_before.get(i).copied().unwrap_or_default(), part);
+        append(
+            state
+                .scrolled_off_below_before
+                .get(i)
+                .copied()
+                .unwrap_or_default(),
+            part,
+        );
     }
     (!text.is_empty()).then_some(text)
 }
@@ -1298,7 +1341,9 @@ pub(super) fn scroll_selection_on_key_scroll_with_layout(
     viewport: Viewport,
 ) -> ScrollShift {
     if !has_selection(state)
-        || !state.focus.is_some_and(|focus| viewport.contains_row(focus.row))
+        || !state
+            .focus
+            .is_some_and(|focus| viewport.contains_row(focus.row))
         || !capture_for_scroll(state, rows, layouts, d_row, viewport)
     {
         return ScrollShift::Nothing;
@@ -1769,7 +1814,11 @@ impl TranscriptFollow {
         self.observe_position(frame, true)
     }
 
-    pub(super) fn observe_position(&mut self, frame: FollowFrame, allow_positional_follow: bool) -> FollowScroll {
+    pub(super) fn observe_position(
+        &mut self,
+        frame: FollowFrame,
+        allow_positional_follow: bool,
+    ) -> FollowScroll {
         let pending = std::mem::take(&mut self.pending_delta);
         let before = self.pending_base.take().unwrap_or(frame.scroll_offset);
         let prev_max = if self.primed {
@@ -1778,7 +1827,8 @@ impl TranscriptFollow {
             frame.max_scroll()
         };
         let grew = frame.content_rows >= self.prev_content_rows;
-        let at_bottom = self.sticky.pinned() || (allow_positional_follow && grew && before >= prev_max);
+        let at_bottom =
+            self.sticky.pinned() || (allow_positional_follow && grew && before >= prev_max);
         let max = frame.max_scroll();
         let mut followed = before;
         let offset = if at_bottom && pending >= 0 {
@@ -2310,22 +2360,38 @@ mod logical_copy_tests {
                 ((3, 1), (4, 1), "ef"),
             ] {
                 let s = selection(anchor, focus);
-                assert_eq!(selected_text_with_layout(&s, &rows, &layouts).as_deref(), Some(expected));
+                assert_eq!(
+                    selected_text_with_layout(&s, &rows, &layouts).as_deref(),
+                    Some(expected)
+                );
             }
-            assert_eq!(selected_text_with_layout(&selection((0, 1), (1, 1)), &rows, &layouts), None);
+            assert_eq!(
+                selected_text_with_layout(&selection((0, 1), (1, 1)), &rows, &layouts),
+                None
+            );
         }
     }
 
     #[test]
     fn wide_glyphs_code_indent_and_real_trailing_spaces_survive() {
         let rows = ["文 e\u{301}👩‍💻  ", "  ", "      x  "].map(str::to_owned);
-        let layouts = [CopyLayout { prefix: 3, before: Soft(1) }, layout(Hard), layout(Hard)];
+        let layouts = [
+            CopyLayout {
+                prefix: 3,
+                before: Soft(1),
+            },
+            layout(Hard),
+            layout(Hard),
+        ];
         for (anchor, focus, expected) in [
             ((5, 0), (8, 2), "👩‍💻  \n\n    x  "),
             ((0, 0), (3, 0), "e\u{301}"),
             ((2, 2), (5, 2), "    "),
         ] {
-            assert_eq!(selected_text_with_layout(&selection(anchor, focus), &rows, &layouts).as_deref(), Some(expected));
+            assert_eq!(
+                selected_text_with_layout(&selection(anchor, focus), &rows, &layouts).as_deref(),
+                Some(expected)
+            );
         }
     }
 
@@ -2336,23 +2402,48 @@ mod logical_copy_tests {
         let viewport = Viewport::new(0, 3, 8);
         let mut s = selection((3, 0), (3, 3));
         let check = |s: &SelectionState, top: usize| {
-            assert_eq!(selected_text_with_layout(s, &rows[top..top + 4], &layouts[top..top + 4]).as_deref(), Some("bc   defghi\njk"));
+            assert_eq!(
+                selected_text_with_layout(s, &rows[top..top + 4], &layouts[top..top + 4])
+                    .as_deref(),
+                Some("bc   defghi\njk")
+            );
         };
         check(&s, 0);
         for top in [0, 1] {
-            assert_eq!(scroll_selection_with_layout(&mut s, &rows[top..top + 4], &layouts[top..top + 4], -1, viewport), ScrollShift::Followed);
+            assert_eq!(
+                scroll_selection_with_layout(
+                    &mut s,
+                    &rows[top..top + 4],
+                    &layouts[top..top + 4],
+                    -1,
+                    viewport
+                ),
+                ScrollShift::Followed
+            );
             check(&s, top + 1);
         }
         assert_eq!(s.scrolled_off_above, ["bc ", "def"]);
         assert_eq!(s.scrolled_off_above_before, [Hard, Soft(2)]);
         for top in [2, 1] {
-            assert_eq!(scroll_selection_on_key_scroll_with_layout(&mut s, &rows[top..top + 4], &layouts[top..top + 4], 1, viewport), ScrollShift::Followed);
+            assert_eq!(
+                scroll_selection_on_key_scroll_with_layout(
+                    &mut s,
+                    &rows[top..top + 4],
+                    &layouts[top..top + 4],
+                    1,
+                    viewport
+                ),
+                ScrollShift::Followed
+            );
             check(&s, top - 1);
         }
         assert!(s.scrolled_off_above.is_empty() && s.scrolled_off_above_before.is_empty());
         start_selection(&mut s, 0, 1);
         update_selection(&mut s, 2, 1);
-        assert_eq!(selected_text_with_layout(&s, &rows, &layouts).as_deref(), Some("d"));
+        assert_eq!(
+            selected_text_with_layout(&s, &rows, &layouts).as_deref(),
+            Some("d")
+        );
     }
 
     #[test]
@@ -2367,9 +2458,15 @@ mod logical_copy_tests {
             selected_text_with_layout(s, &rows[top..top + 3], &layouts[top..top + 3])
         };
         assert_eq!(copied(&s, 0).as_deref(), Some("bc defg"));
-        assert_eq!(scroll_selection_with_layout(&mut s, &rows[..3], &layouts[..3], -1, viewport), ScrollShift::Dragged);
+        assert_eq!(
+            scroll_selection_with_layout(&mut s, &rows[..3], &layouts[..3], -1, viewport),
+            ScrollShift::Dragged
+        );
         assert_eq!(copied(&s, 1).as_deref(), Some("bc defghi\nj"));
-        assert_eq!(scroll_selection_with_layout(&mut s, &rows[1..], &layouts[1..], 1, viewport), ScrollShift::Dragged);
+        assert_eq!(
+            scroll_selection_with_layout(&mut s, &rows[1..], &layouts[1..], 1, viewport),
+            ScrollShift::Dragged
+        );
         assert_eq!(s.focus, Some(Point { col: 2, row: 2 }));
         assert_eq!(copied(&s, 0).as_deref(), Some("bc defg"));
         assert!(s.scrolled_off_above.is_empty() && s.scrolled_off_below.is_empty());
@@ -2382,21 +2479,52 @@ mod logical_copy_tests {
         let viewport = Viewport::new(0, 3, 8);
         let mut s = selection((3, 3), (4, 0));
         let check = |s: &SelectionState, top: usize| {
-            assert_eq!(selected_text_with_layout(s, &rows[top..top + 4], &layouts[top..top + 4]).as_deref(), Some("i\njkl mnopq"));
+            assert_eq!(
+                selected_text_with_layout(s, &rows[top..top + 4], &layouts[top..top + 4])
+                    .as_deref(),
+                Some("i\njkl mnopq")
+            );
         };
         check(&s, 2);
         for top in [2, 1] {
-            assert_eq!(scroll_selection_on_key_scroll_with_layout(&mut s, &rows[top..top + 4], &layouts[top..top + 4], 1, viewport), ScrollShift::Followed);
+            assert_eq!(
+                scroll_selection_on_key_scroll_with_layout(
+                    &mut s,
+                    &rows[top..top + 4],
+                    &layouts[top..top + 4],
+                    1,
+                    viewport
+                ),
+                ScrollShift::Followed
+            );
             check(&s, top - 1);
         }
         assert_eq!(s.scrolled_off_below, ["mno", "pq"]);
         assert_eq!(s.scrolled_off_below_before, [Soft(1), Soft(0)]);
         for top in [0, 1] {
-            assert_eq!(scroll_selection_with_layout(&mut s, &rows[top..top + 4], &layouts[top..top + 4], -1, viewport), ScrollShift::Followed);
+            assert_eq!(
+                scroll_selection_with_layout(
+                    &mut s,
+                    &rows[top..top + 4],
+                    &layouts[top..top + 4],
+                    -1,
+                    viewport
+                ),
+                ScrollShift::Followed
+            );
             check(&s, top + 1);
         }
         assert!(s.scrolled_off_below.is_empty() && s.scrolled_off_below_before.is_empty());
-        assert_eq!(scroll_selection_on_key_scroll_with_layout(&mut s, &rows[2..], &layouts[2..], -4, viewport), ScrollShift::Cleared);
+        assert_eq!(
+            scroll_selection_on_key_scroll_with_layout(
+                &mut s,
+                &rows[2..],
+                &layouts[2..],
+                -4,
+                viewport
+            ),
+            ScrollShift::Cleared
+        );
         assert_eq!(s, create_selection_state());
         assert_eq!(selected_text_with_layout(&s, &rows, &layouts), None);
     }

@@ -51,24 +51,63 @@ impl LiveBand {
         let prose_reserve =
             usize::from(draft_rows < self.budget && !self.text.raw().trim().is_empty());
         let draft = &self.draft[self.draft.len() - draft_rows..];
+        // Locate the editor row the idle frame published in the tail. A live
+        // draft replaces that prompt row, but the chrome *below* it (the bottom
+        // rule and any trailing status) must stay on screen: clearing the whole
+        // tail here used to drop the input box's lower edge as soon as the user
+        // typed during a turn.
+        let tail_prompt_at = self
+            .tail
+            .iter()
+            .rposition(|row| row.starts_with(['❯', '>']))
+            .or_else(|| {
+                self.composer.as_ref()?;
+                let end = self.tail.len().checked_sub(1)?;
+                let at = if self.tail[end].starts_with('─') {
+                    end.checked_sub(1)?
+                } else {
+                    end
+                };
+                self.tail[at].is_empty().then_some(at)
+            });
         let idle: &[String] = if self.draft.is_empty() {
             &self.tail
         } else {
-            &[]
+            // Keep everything after the prompt row: the bottom rule and any
+            // trailing status. The prompt row itself was replaced by `draft`.
+            let below = tail_prompt_at.map_or(self.tail.len(), |at| at + 1);
+            &self.tail[below..]
         };
-        let mode_below = self.turn_chrome.as_ref().is_some_and(|c| !self.draft_multiline || c.mode.is_some())
+        let mode_below = self
+            .turn_chrome
+            .as_ref()
+            .is_some_and(|c| !self.draft_multiline || c.mode.is_some())
             && self.frame.is_some()
             && self.budget >= 5
             && self.budget - draft_rows - prose_reserve >= 3;
         let chrome_room = self.budget - draft_rows - prose_reserve - usize::from(mode_below);
         // The published tail ends at the editor, plus at most its bottom rule. At
         // <5 columns the prompt has no marker, so its plain row is empty.
-        let prompt_at = idle.iter().rposition(|row| row.starts_with(['❯', '>'])).or_else(|| {
-            self.composer.as_ref()?;
-            let end = idle.len().checked_sub(1)?;
-            let at = if idle[end].starts_with('─') { end.checked_sub(1)? } else { end };
-            idle[at].is_empty().then_some(at)
-        });
+        let prompt_at = idle
+            .iter()
+            .rposition(|row| row.starts_with(['❯', '>']))
+            .or_else(|| {
+                self.composer.as_ref()?;
+                let end = idle.len().checked_sub(1)?;
+                let at = if idle[end].starts_with('─') {
+                    end.checked_sub(1)?
+                } else {
+                    end
+                };
+                idle[at].is_empty().then_some(at)
+            });
+        // A live draft owns the editor row; only the tail's bottom chrome is
+        // relevant, so it must never claim a second prompt slot.
+        let prompt_at = if self.draft.is_empty() {
+            prompt_at
+        } else {
+            None
+        };
         let reserve = usize::from(prompt_at.is_some() && chrome_room > 0 && self.budget > 1);
         let footer = &self.footer[..self.footer.len().min(chrome_room - reserve)];
         let tail_room = chrome_room - footer.len();
@@ -86,7 +125,9 @@ impl LiveBand {
             draft,
             tail,
             prompt: prompt_at.map(|at| &idle[at]),
-            tail_prompt: prompt_at.filter(|at| (start..end).contains(at)).map(|at| at - start),
+            tail_prompt: prompt_at
+                .filter(|at| (start..end).contains(at))
+                .map(|at| at - start),
         }
     }
 
@@ -132,15 +173,16 @@ impl LiveBand {
     ) -> Option<(u16, usize)> {
         if let Some((x, y)) = self.draft_caret {
             let shown = y.checked_sub(self.draft.len() - slots.draft.len())?;
-            return (shown < slots.draft.len()).then(|| {
-                (
-                    x.min(self.width.saturating_sub(1)),
-                    draft_start + shown,
-                )
-            });
+            return (shown < slots.draft.len())
+                .then(|| (x.min(self.width.saturating_sub(1)), draft_start + shown));
         }
         if self.composer.is_some() && self.draft.is_empty() {
-            return prompt_row.map(|row| (super::band_width(super::input_prefix(self.width, true)) as u16, row));
+            return prompt_row.map(|row| {
+                (
+                    super::band_width(super::input_prefix(self.width, true)) as u16,
+                    row,
+                )
+            });
         }
         None
     }
@@ -153,9 +195,21 @@ impl LiveBand {
             if self.composer.is_some() && prompt && matches!(row.trim_end(), "" | "❯") {
                 // The tail is a submit-time snapshot. Rebuild only its chrome at the current width.
                 let marker = super::input_prefix(self.width, true).trim_end();
-                Line::styled(marker, self.theme.style("suggestion").unwrap_or_default().add_modifier(Modifier::BOLD))
-            } else if self.composer.is_some() && row.starts_with('─') && row.chars().all(|c| c == '─') {
-                Line::styled("─".repeat(width), self.theme.style("promptBorder").unwrap_or_default())
+                Line::styled(
+                    marker,
+                    self.theme
+                        .style("suggestion")
+                        .unwrap_or_default()
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else if self.composer.is_some()
+                && row.starts_with('─')
+                && row.chars().all(|c| c == '─')
+            {
+                Line::styled(
+                    "─".repeat(width),
+                    self.theme.style("promptBorder").unwrap_or_default(),
+                )
             } else {
                 fit_draft(row)
             }
@@ -167,10 +221,16 @@ impl LiveBand {
             if show_status {
                 let (from, to, total) = review.range(room);
                 let range = format!("Review {from}-{to}/{total}");
-                let mut status = Line::from(Span::styled(truncate_to_width(&range, width), self.theme.style("suggestion").unwrap_or_default()));
+                let mut status = Line::from(Span::styled(
+                    truncate_to_width(&range, width),
+                    self.theme.style("suggestion").unwrap_or_default(),
+                ));
                 for hint in [" · PgUp older · PgDn newer", " · PgDn newer"] {
                     if status.width() + super::band_width(hint) <= width {
-                        status.spans.push(Span::styled(hint, self.theme.style("inactive").unwrap_or_default()));
+                        status.spans.push(Span::styled(
+                            hint,
+                            self.theme.style("inactive").unwrap_or_default(),
+                        ));
                         break;
                     }
                 }
@@ -205,14 +265,20 @@ impl LiveBand {
         }
         let answer_rows = rows.len();
         let controls = if slots.mode_below {
-            self.turn_chrome.as_ref().zip(self.frame.as_ref()).map(|(chrome, frame)| {
-                chrome.controls(frame, width, self.draft_multiline, &self.theme)
-            })
-        } else { None };
+            self.turn_chrome
+                .as_ref()
+                .zip(self.frame.as_ref())
+                .map(|(chrome, frame)| {
+                    chrome.controls(frame, width, self.draft_multiline, &self.theme)
+                })
+        } else {
+            None
+        };
         for (i, text) in slots.footer.iter().enumerate() {
             let line = match (&self.turn_chrome, &self.frame) {
                 (Some(chrome), Some(f)) if i == 0 && f.show_status => {
-                    let hide_key = self.draft_multiline || controls.as_ref().is_some_and(|(_, has_key)| *has_key);
+                    let hide_key = self.draft_multiline
+                        || controls.as_ref().is_some_and(|(_, has_key)| *has_key);
                     chrome.status(f, f.ticked_at, width, hide_key, &self.theme)
                 }
                 (Some(_), _) if text.starts_with("Tip:") => Line::styled(
@@ -226,15 +292,33 @@ impl LiveBand {
         let draft_start = rows.len();
         rows.extend(slots.draft.iter().map(fit_draft));
         let tail_start = rows.len();
-        rows.extend(slots.tail.iter().enumerate().map(|(i, row)| fit_tail(row, slots.tail_prompt == Some(i))));
-        let caret = self.composer_caret(draft_start, &slots, slots.tail_prompt.map(|at| tail_start + at));
+        rows.extend(
+            slots
+                .tail
+                .iter()
+                .enumerate()
+                .map(|(i, row)| fit_tail(row, slots.tail_prompt == Some(i))),
+        );
+        let caret = self.composer_caret(
+            draft_start,
+            &slots,
+            slots.tail_prompt.map(|at| tail_start + at),
+        );
         if let Some((mut line, _)) = controls {
             let hint = " · PgUp to review";
-            if cfg!(windows) && self.can_review() && slots.live_room != 0
+            if cfg!(windows)
+                && self.can_review()
+                && slots.live_room != 0
                 && line.width() + super::band_width(hint) <= width
-                && self.wrapped_rows.get().is_some_and(|r| r.total > slots.live_room)
+                && self
+                    .wrapped_rows
+                    .get()
+                    .is_some_and(|r| r.total > slots.live_room)
             {
-                line.spans.push(Span::styled(hint, self.theme.style("inactive").unwrap_or_default()));
+                line.spans.push(Span::styled(
+                    hint,
+                    self.theme.style("inactive").unwrap_or_default(),
+                ));
             }
             rows.push(line);
         }
@@ -282,7 +366,8 @@ mod tests {
     fn with_composer(width: u16, budget: usize) -> LiveBand {
         use crate::tty::{HistoryStore, InteractiveState, turn_chrome::TurnChrome, ui};
         let mut band = fixture(width, budget);
-        let mut state = InteractiveState::with_history(HistoryStore::in_memory("layout", None), (width, 16));
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("layout", None), (width, 16));
         state.chrome = true;
         let now = Instant::now();
         let frame = ui::render(&state, width, now);
@@ -302,7 +387,8 @@ mod tests {
             for width in [24, 4, 1, 80] {
                 band.resize_for(&mut Vec::new(), width, 16).unwrap();
                 // The answer contains a prompt-like glyph too. Only the editor owns the caret.
-                band.apply(&mut Vec::new(), &TurnEvent::AssistantText("\n❯".into())).unwrap();
+                band.apply(&mut Vec::new(), &TurnEvent::AssistantText("\n❯".into()))
+                    .unwrap();
                 let painted = band.block_parts();
                 let (x, y) = painted.caret.expect("the mounted editor has a visible row");
                 let prefix = crate::tty::input_prefix(width, true);
@@ -327,22 +413,58 @@ mod tests {
         let held = text(&band);
         assert!(held.contains("Review ") && held.contains("PgDn newer"));
         assert!(!held.contains("to interrupt"));
-        band.set_editor(&mut Vec::new(), vec!["Multiline · Esc".into(), "> 界".into()], true, Some((4, 1))).unwrap();
+        band.set_editor(
+            &mut Vec::new(),
+            vec!["Multiline · Esc".into(), "> 界".into()],
+            true,
+            Some((4, 1)),
+        )
+        .unwrap();
         assert!(!text(&band).contains("to interrupt") && !text(&band).contains("PgUp"));
         let painted = band.block_parts();
         let (x, y) = painted.caret.unwrap();
         assert_eq!((x, painted.rows[y].to_string()), (4, "> 界".to_owned()));
 
-        band.set_editor(&mut Vec::new(), vec![], false, None).unwrap();
+        band.set_editor(&mut Vec::new(), vec![], false, None)
+            .unwrap();
         band.frame.as_mut().unwrap().interrupt_key = "F8".into();
         band.frame.as_mut().unwrap().verb = "long custom spinner verb".repeat(3);
         band.resize_for(&mut Vec::new(), 14, 4).unwrap();
         let mut bytes = Vec::new();
         band.repaint_at(&mut bytes, colour::LEVEL_NONE).unwrap();
         let plain = String::from_utf8(bytes).unwrap();
-        assert!(plain.contains("F8 stop") && !plain.contains("esc"), "{plain}");
+        assert!(
+            plain.contains("F8 stop") && !plain.contains("esc"),
+            "{plain}"
+        );
         assert!(band.block_rows().iter().all(|row| band_width(row) <= 14));
         assert_eq!(band.visible_rows(), 3);
+    }
+
+    #[test]
+    fn a_live_draft_keeps_the_composers_bottom_rule() {
+        let mut band = with_composer(40, 8);
+        band.set_editor(
+            &mut Vec::new(),
+            vec!["draft under the turn".into()],
+            false,
+            Some((2, 0)),
+        )
+        .unwrap();
+        let rows = band.block_rows();
+        let draft_row = rows
+            .iter()
+            .position(|row| row == "draft under the turn")
+            .expect("the live draft is painted");
+        assert!(
+            rows[draft_row + 1..]
+                .iter()
+                .any(|row| row.starts_with('─') && row.chars().all(|c| c == '─')),
+            "a live draft must keep the composer's bottom rule: {rows:?}"
+        );
+        // The erase count has to stay exactly the painted rows, or the next
+        // repaint corrupts scrollback.
+        assert_eq!(band.visible_rows(), rows.len());
     }
 
     #[test]
@@ -373,7 +495,12 @@ mod tests {
         }
         assert!(band.review.is_none());
         assert!(band.block_rows().iter().any(|r| r.contains("newest")));
-        assert_eq!(band.block_rows().last().unwrap(), "> draft");
+        let rows = band.block_rows();
+        assert!(rows.iter().any(|row| row == "> draft"));
+        assert!(
+            rows.last().is_some_and(|row| row.starts_with('─')),
+            "the composer's bottom rule must survive a live draft: {rows:?}"
+        );
     }
 
     #[test]
@@ -424,7 +551,13 @@ mod tests {
             band.set_draft_mode(&mut out, vec!["> 中文".into()], true)
                 .unwrap();
             assert!(band.review.is_none());
-            assert_eq!(band.block_rows().last().unwrap(), "> 中文");
+            let rows = band.block_rows();
+            assert!(rows.iter().any(|row| row == "> 中文"), "{rows:?}");
+            assert!(
+                rows.last()
+                    .is_some_and(|row| { row == "> 中文" || row.starts_with('─') }),
+                "the draft is followed only by the composer's bottom rule: {rows:?}"
+            );
             assert!(!band.page(Direction::Older));
             band.set_draft_mode(&mut out, Vec::new(), false).unwrap();
             assert!(band.page(Direction::Older));

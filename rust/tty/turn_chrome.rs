@@ -26,7 +26,10 @@ fn requested_level(report: &crate::api::EffortReport) -> Option<String> {
     report.requested_level().map(str::to_owned)
 }
 
-pub(super) fn publish_request_effort(live: &super::pending_effort::PendingEffort, report: &crate::api::EffortReport) {
+pub(super) fn publish_request_effort(
+    live: &super::pending_effort::PendingEffort,
+    report: &crate::api::EffortReport,
+) {
     if let Ok(mut slot) = super::band_slot().lock()
         && let Some(chrome) = slot.as_mut().and_then(|band| band.turn_chrome.as_mut())
     {
@@ -60,7 +63,11 @@ impl TurnChrome {
         }
     }
 
-    fn request_effort(&mut self, live: &super::pending_effort::PendingEffort, report: &crate::api::EffortReport) {
+    fn request_effort(
+        &mut self,
+        live: &super::pending_effort::PendingEffort,
+        report: &crate::api::EffortReport,
+    ) {
         self.effort = requested_level(report);
         self.live_effort = Some(live.clone());
     }
@@ -95,7 +102,11 @@ impl TurnChrome {
         key_below: bool,
         theme: &Theme,
     ) -> Line<'static> {
-        let verb = format!("{} {}…", super::ui::spinner(frame.spinner), frame.verb.trim_end_matches('…'));
+        let verb = format!(
+            "{} {}…",
+            super::ui::spinner(frame.spinner),
+            frame.verb.trim_end_matches('…')
+        );
         let key = frame.interrupt_key.as_str();
         let interrupt = format!("{key} to interrupt");
         let short = format!("{key} stop");
@@ -103,14 +114,19 @@ impl TurnChrome {
         let hint = if key_below || key.is_empty() {
             None
         } else {
-            [interrupt.as_str(), short.as_str(), key].into_iter()
+            [interrupt.as_str(), short.as_str(), key]
+                .into_iter()
                 .find(|hint| super::band_width(hint) + 4 <= width)
                 .or_else(|| (super::band_width(key) <= width).then_some(key))
         };
         let reserved = hint.map_or(0, |h| super::band_width(h) + 3);
         let lead = truncate_to_width(&verb, width.saturating_sub(reserved));
         let mut parts = vec![duration(now.saturating_duration_since(self.started))];
-        if let Some(next) = self.live_effort.as_ref().and_then(|live| live.next_change()) {
+        if let Some(next) = self
+            .live_effort
+            .as_ref()
+            .and_then(|live| live.next_change())
+        {
             parts.push(format!("next request: {next}"));
         }
         if self.request_tokens.is_some() || self.prior_tokens > 0 {
@@ -129,7 +145,10 @@ impl TurnChrome {
             parts.push(format!("{effort} effort requested"));
         }
         let dim = theme.style("inactive").unwrap_or_default();
-        let mut line = Line::from(Span::styled(lead, theme.style("claude").unwrap_or_default()));
+        let mut line = Line::from(Span::styled(
+            lead,
+            theme.style("claude").unwrap_or_default(),
+        ));
         let room = width.saturating_sub(line.width() + reserved);
         let mut shown = String::new();
         let mut used = 3; // space and parentheses
@@ -147,19 +166,34 @@ impl TurnChrome {
         }
         if let Some(hint) = hint {
             let separator = if line.width() == 0 { "" } else { " · " };
-            line.spans.push(Span::styled(format!("{separator}{hint}"), theme.style("suggestion").unwrap_or_default()));
+            line.spans.push(Span::styled(
+                format!("{separator}{hint}"),
+                theme.style("suggestion").unwrap_or_default(),
+            ));
         }
         line
     }
 
-    pub(super) fn controls(&self, frame: &TurnFrame, width: usize, multiline: bool, theme: &Theme) -> (Line<'static>, bool) {
-        let indent = if width >= 18 { "  " } else { "" };
+    pub(super) fn controls(
+        &self,
+        frame: &TurnFrame,
+        width: usize,
+        multiline: bool,
+        theme: &Theme,
+    ) -> (Line<'static>, bool) {
+        let indent = " ".repeat(super::ui::design::content_inset(
+            u16::try_from(width).unwrap_or(u16::MAX),
+        ));
         let room = width.saturating_sub(indent.len());
         let mut line = self.mode.clone().unwrap_or_default();
         if line.width() > room {
             let label = line.to_string();
             let short = label.split(" (").next().unwrap_or(&label);
-            let short = if super::band_width(short) <= room { short } else { short.trim_start_matches(|c: char| !c.is_alphabetic()) };
+            let short = if super::band_width(short) <= room {
+                short
+            } else {
+                short.trim_start_matches(|c: char| !c.is_alphabetic())
+            };
             line = Line::styled(truncate_to_width(short, room), line.spans[0].style);
         }
         let mut has_key = false;
@@ -169,8 +203,14 @@ impl TurnChrome {
             let stop = format!("{key} stop");
             let gap = if line.width() == 0 { "" } else { " · " };
             let free = room.saturating_sub(line.width() + super::band_width(gap));
-            if let Some(hint) = [full.as_str(), stop.as_str(), key].into_iter().find(|s| super::band_width(s) <= free) {
-                line.spans.push(Span::styled(format!("{gap}{hint}"), theme.style("suggestion").unwrap_or_default()));
+            if let Some(hint) = [full.as_str(), stop.as_str(), key]
+                .into_iter()
+                .find(|s| super::band_width(s) <= free)
+            {
+                line.spans.push(Span::styled(
+                    format!("{gap}{hint}"),
+                    theme.style("suggestion").unwrap_or_default(),
+                ));
                 has_key = true;
             }
         }
@@ -218,13 +258,32 @@ mod tests {
     #[test]
     fn timing_usage_and_effort_are_derived_from_this_turn_only() {
         let now = Instant::now();
-        let mut chrome = TurnChrome { mode: None, effort: Some("high".into()), live_effort: None, started: now, thinking: None,
+        let mut chrome = TurnChrome {
+            mode: None,
+            effort: Some("high".into()),
+            live_effort: None,
+            started: now,
+            thinking: None,
             cycle_shortcut: "shift+tab".into(),
-            duration_enabled: true, prior_tokens: 0, request_tokens: None };
-        let frame = TurnFrame { show_status: true, tip: None, started_at: now, ticked_at: now, spinner: 0,
-            verb: "Working".into(), interrupt_key: "esc".into() };
+            duration_enabled: true,
+            prior_tokens: 0,
+            request_tokens: None,
+        };
+        let frame = TurnFrame {
+            show_status: true,
+            tip: None,
+            started_at: now,
+            ticked_at: now,
+            spinner: 0,
+            verb: "Working".into(),
+            interrupt_key: "esc".into(),
+        };
         let theme = Theme::from_name("dark");
-        let status = |chrome: &TurnChrome| chrome.status(&frame, now + Duration::from_secs(63), 90, true, &theme).to_string();
+        let status = |chrome: &TurnChrome| {
+            chrome
+                .status(&frame, now + Duration::from_secs(63), 90, true, &theme)
+                .to_string()
+        };
         assert!(status(&chrome).ends_with("(1m 3s)"));
         chrome.usage(&serde_json::json!({"output_tokens": 8}));
         chrome.usage(&serde_json::json!({"output_tokens": 12}));
@@ -237,19 +296,40 @@ mod tests {
         use super::super::pending_effort::{EffortMirror, PendingEffort, RequestEffort};
         use crate::api::{EffortReport, RichOptions};
         let live = PendingEffort::default();
-        let mirror = || EffortMirror::new(RequestEffort { level: Some("high".into()), ..Default::default() }, None, false,
-            |options| options.reasoning_effort.clone().map_or(EffortReport::Auto, EffortReport::Requested));
+        let mirror = || {
+            EffortMirror::new(
+                RequestEffort {
+                    level: Some("high".into()),
+                    ..Default::default()
+                },
+                None,
+                false,
+                |options| {
+                    options
+                        .reasoning_effort
+                        .clone()
+                        .map_or(EffortReport::Auto, EffortReport::Requested)
+                },
+            )
+        };
         let mut request = RichOptions::default();
         chrome.request_effort(&live, &live.snapshot(mirror(), &mut request));
         live.command("low");
         let waiting = status(&chrome);
-        assert!(waiting.contains("high effort requested") && waiting.contains("next request: low requested"), "{waiting}");
+        assert!(
+            waiting.contains("high effort requested")
+                && waiting.contains("next request: low requested"),
+            "{waiting}"
+        );
         assert!(!waiting.contains("low effort requested"));
         chrome.request_effort(&live, &live.snapshot(mirror(), &mut request));
         assert!(status(&chrome).contains("low effort requested"));
         assert!(!status(&chrome).contains("next request"));
         chrome.started = now - Duration::from_secs(63);
-        assert_eq!(chrome.duration_line().as_deref(), Some("✻ Worked for 1m 3s"));
+        assert_eq!(
+            chrome.duration_line().as_deref(),
+            Some("✻ Worked for 1m 3s")
+        );
         chrome.restart(now);
         assert!(!status(&chrome).contains("tokens"));
         assert!(chrome.duration_line().is_none());

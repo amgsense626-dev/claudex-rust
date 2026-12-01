@@ -132,11 +132,7 @@ fn the_production_band_wrappers_hand_the_painters_the_ladder_s_level() {
             // that has nothing to do with the band.
             "fn repaint<W: Write>(&mut self, out: &mut W) -> io::Result<()>",
         ),
-        (
-            "commit_rows",
-            "commit_rows_at",
-            "fn commit_rows<W: Write>(",
-        ),
+        ("commit_rows", "commit_rows_at", "fn commit_rows<W: Write>("),
     ] {
         let region = production_region(&src, anchor);
         assert!(

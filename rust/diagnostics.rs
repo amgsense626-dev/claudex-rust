@@ -22,9 +22,9 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use time::OffsetDateTime;
 use regex::Regex;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 
 pub const DIAGNOSTICS_FILE_ENV: &str = "CLAUDE_CODE_DIAGNOSTICS_FILE";
 const MAX_ERROR_MESSAGE_CHARS: usize = 2000;
@@ -105,7 +105,10 @@ fn restore_terminal_on_panic() {
     let mut out = std::io::stdout();
     let _ = out.write_all(terminal_restore_sequence());
     let _ = out.flush();
-    let _ = writeln!(std::io::stderr(), "claudex: Unexpected TUI error. Restart claudex and use /resume to reopen a saved conversation. Unsaved input may be lost.");
+    let _ = writeln!(
+        std::io::stderr(),
+        "claudex: Unexpected TUI error. Restart claudex and use /resume to reopen a saved conversation. Unsaved input may be lost."
+    );
 }
 
 pub fn install_panic_hook() {
@@ -1328,9 +1331,14 @@ mod tests {
 
         let content = std::fs::read_to_string(&path).expect("debug log");
         assert_eq!(content.lines().count(), 1, "{content}");
-        let timestamp = content.strip_suffix(" [INFO] api: hello\n").expect("formatted log line");
+        let timestamp = content
+            .strip_suffix(" [INFO] api: hello\n")
+            .expect("formatted log line");
         assert_eq!(timestamp.len(), 24, "millisecond UTC timestamp: {content}");
-        assert!(OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339).is_ok());
+        assert!(
+            OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+                .is_ok()
+        );
         assert!(timestamp.ends_with('Z'));
     }
 

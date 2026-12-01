@@ -13,14 +13,23 @@ fn tag_field<'a>(text: &'a str, open: &str, close: &str) -> Option<(&'a str, &'a
 fn command_record(mut text: &str) -> Option<String> {
     let (mut name, mut label, mut args) = (None, None, None);
     while !text.is_empty() {
-        let tail = if let Some((value, tail)) = tag_field(text, "<command-name>", "</command-name>") {
-            if name.replace(value).is_some() { return None; }
+        let tail = if let Some((value, tail)) = tag_field(text, "<command-name>", "</command-name>")
+        {
+            if name.replace(value).is_some() {
+                return None;
+            }
             tail
-        } else if let Some((value, tail)) = tag_field(text, "<command-message>", "</command-message>") {
-            if label.replace(value).is_some() { return None; }
+        } else if let Some((value, tail)) =
+            tag_field(text, "<command-message>", "</command-message>")
+        {
+            if label.replace(value).is_some() {
+                return None;
+            }
             tail
         } else if let Some((value, tail)) = tag_field(text, "<command-args>", "</command-args>") {
-            if args.replace(value).is_some() { return None; }
+            if args.replace(value).is_some() {
+                return None;
+            }
             tail
         } else {
             return None;
@@ -28,35 +37,65 @@ fn command_record(mut text: &str) -> Option<String> {
         text = tail.trim_start();
     }
     let name = name?.trim().trim_start_matches('/');
-    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>')) {
+    if name.is_empty()
+        || name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>'))
+    {
         return None;
     }
     let args = args.unwrap_or_default().trim();
-    Some(if args.is_empty() { format!("/{name}") } else { format!("/{name} {args}") })
+    Some(if args.is_empty() {
+        format!("/{name}")
+    } else {
+        format!("/{name} {args}")
+    })
 }
 
 pub(super) fn saved_user_entry(raw: &str) -> Option<TranscriptEntry> {
     let text = raw.trim();
-    if text.is_empty() || text.starts_with("<local-command-caveat>") || text.starts_with("<system-reminder>") {
+    if text.is_empty()
+        || text.starts_with("<local-command-caveat>")
+        || text.starts_with("<system-reminder>")
+    {
         return None;
     }
     if (text.starts_with("<command-name>") || text.starts_with("<command-message>"))
-        && let Some(command) = command_record(text) {
+        && let Some(command) = command_record(text)
+    {
         return Some(TranscriptEntry::user(command));
     }
-    if let Some(command) = text.strip_prefix("<bash-input>").and_then(|body| body.strip_suffix("</bash-input>")) {
+    if let Some(command) = text
+        .strip_prefix("<bash-input>")
+        .and_then(|body| body.strip_suffix("</bash-input>"))
+    {
         return Some(TranscriptEntry::user(format!("!{}", command.trim())));
     }
     if let Some((stdout, tail)) = tag_field(text, "<bash-stdout>", "</bash-stdout>")
-        && let Some(stderr) = tail.trim().strip_prefix("<bash-stderr>").and_then(|body| body.strip_suffix("</bash-stderr>")) {
-        let separator = if stdout.is_empty() || stdout.ends_with('\n') || stderr.is_empty() { "" } else { "\n" };
-        return Some(TranscriptEntry::tool_result(format!("{stdout}{separator}{stderr}")));
+        && let Some(stderr) = tail
+            .trim()
+            .strip_prefix("<bash-stderr>")
+            .and_then(|body| body.strip_suffix("</bash-stderr>"))
+    {
+        let separator = if stdout.is_empty() || stdout.ends_with('\n') || stderr.is_empty() {
+            ""
+        } else {
+            "\n"
+        };
+        return Some(TranscriptEntry::tool_result(format!(
+            "{stdout}{separator}{stderr}"
+        )));
     }
     for (open, close) in [
-        ("<local-command-stdout>", "</local-command-stdout>"), ("<local-command-stderr>", "</local-command-stderr>"),
-        ("<bash-stdout>", "</bash-stdout>"), ("<bash-stderr>", "</bash-stderr>"),
+        ("<local-command-stdout>", "</local-command-stdout>"),
+        ("<local-command-stderr>", "</local-command-stderr>"),
+        ("<bash-stdout>", "</bash-stdout>"),
+        ("<bash-stderr>", "</bash-stderr>"),
     ] {
-        if let Some(output) = text.strip_prefix(open).and_then(|body| body.strip_suffix(close)) {
+        if let Some(output) = text
+            .strip_prefix(open)
+            .and_then(|body| body.strip_suffix(close))
+        {
             return Some(TranscriptEntry::tool_result(output));
         }
     }
@@ -86,7 +125,11 @@ pub(super) fn entries(session: &Session) -> Vec<TranscriptEntry> {
     Vec::from(entries)
 }
 
-pub(super) fn visit(session: &Session, show_tool_activity: bool, mut append: impl FnMut(TranscriptEntry)) {
+pub(super) fn visit(
+    session: &Session,
+    show_tool_activity: bool,
+    mut append: impl FnMut(TranscriptEntry),
+) {
     if session.rich_history.is_empty() {
         for message in &session.messages {
             match message.role.as_str() {
@@ -106,7 +149,10 @@ pub(super) fn visit(session: &Session, show_tool_activity: bool, mut append: imp
                     for block in &message.content {
                         match block {
                             ContentBlock::Text(part) => text.push_str(part),
-                            ContentBlock::Reasoning(body) | ContentBlock::Thinking { thinking: body, .. } if show_tool_activity => {
+                            ContentBlock::Reasoning(body)
+                            | ContentBlock::Thinking { thinking: body, .. }
+                                if show_tool_activity =>
+                            {
                                 append(TranscriptEntry::thinking(body));
                             }
                             ContentBlock::ToolUse(call) => {

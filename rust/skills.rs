@@ -501,26 +501,25 @@ pub fn model_supports_no_thinking(supports_effort: bool, provider: Option<&str>)
     supports_effort && (is_openai_compat_provider(provider) || is_gemini_compat_provider(provider))
 }
 
-/// Legacy `toPersistableEffort` (`src/utils/effort.ts:105`): numeric values are
-/// model-default only and never persisted; `max` is session-scoped unless the
-/// caller is an ant.
+/// Numeric values are model-default only and never persisted. Named levels,
+/// including `max`, are explicit user choices and remain persistable.
 pub fn to_persistable_effort(
     value: Option<SkillEffort>,
-    user_type_is_ant: bool,
+    _user_type_is_ant: bool,
 ) -> Option<EffortLevel> {
     match value? {
-        SkillEffort::Level(EffortLevel::Max) if user_type_is_ant => Some(EffortLevel::Max),
         SkillEffort::Level(
-            level
-            @ (EffortLevel::None | EffortLevel::Low | EffortLevel::Medium | EffortLevel::High),
+            level @ (EffortLevel::None
+            | EffortLevel::Low
+            | EffortLevel::Medium
+            | EffortLevel::High
+            | EffortLevel::Max),
         ) => Some(level),
         _ => None,
     }
 }
 
-/// Legacy `getInitialEffortSetting` (`src/utils/effort.ts:120`): filter a
-/// persisted `effortLevel` through [`to_persistable_effort`], so a manually
-/// edited settings file cannot leak a session-scoped `max`.
+/// Filter a persisted `effortLevel` through [`to_persistable_effort`].
 pub fn get_initial_effort_setting(
     persisted: Option<&str>,
     user_type_is_ant: bool,
@@ -6688,10 +6687,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn effort_persistence_filters_numeric_and_session_scoped_max() {
+    fn effort_persistence_keeps_named_max_and_filters_numeric() {
         assert_eq!(
             to_persistable_effort(Some(SkillEffort::Level(EffortLevel::Max)), false),
-            None
+            Some(EffortLevel::Max)
         );
         assert_eq!(
             to_persistable_effort(Some(SkillEffort::Level(EffortLevel::Max)), true),
@@ -6706,7 +6705,10 @@ pub(crate) mod tests {
             Some(EffortLevel::High)
         );
         assert_eq!(to_persistable_effort(None, true), None);
-        assert_eq!(get_initial_effort_setting(Some("max"), false), None);
+        assert_eq!(
+            get_initial_effort_setting(Some("max"), false),
+            Some(EffortLevel::Max)
+        );
         assert_eq!(
             get_initial_effort_setting(Some("max"), true),
             Some(EffortLevel::Max)

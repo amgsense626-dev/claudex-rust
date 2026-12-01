@@ -3812,10 +3812,18 @@ impl LocalTools {
             }
             Ok(agent_tool::AgentRun::Background(mut handle)) => {
                 let Some(spawner) = self.background_spawner.clone() else {
-                    if let Some(worktree) = &handle.worktree {
-                        let _ = crate::agents::keep_or_remove_agent_worktree(worktree);
-                    }
-                    bail!("background agent spawner is not configured");
+                    let cleanup = handle
+                        .worktree
+                        .as_ref()
+                        .map(crate::agents::cleanup_agent_worktree);
+                    let cleanup_message = match cleanup {
+                        Some(crate::agents::AgentWorktreeCleanup::RemovalFailed {
+                            message,
+                            ..
+                        }) => format!("; additionally, {message}"),
+                        _ => String::new(),
+                    };
+                    bail!("background agent spawner is not configured{cleanup_message}");
                 };
                 let background = self.background_tasks()?;
                 // The Agent builder has no task-list context and starts with a
@@ -6119,7 +6127,10 @@ mod tests {
                 .strip_prefix(prefix)
                 .and_then(|rest| rest.strip_suffix(suffix))
                 .expect("WebSearch changed outside the legacy month/year slot");
-            assert!(month == before || month == current_month(), "unexpected WebSearch month: {month}");
+            assert!(
+                month == before || month == current_month(),
+                "unexpected WebSearch month: {month}"
+            );
             format!("{prefix}November 2026{suffix}")
         }
 
@@ -7262,7 +7273,10 @@ mod tests {
         let child = parent.for_subagent(dir.path(), "child").unwrap();
         assert_eq!(child.config_home().unwrap(), config);
         assert_eq!(child.agent_transcript_root(&data), one.path());
-        assert_eq!(child.tool_results_directory(), Some(one.path().join("tool-results")));
+        assert_eq!(
+            child.tool_results_directory(),
+            Some(one.path().join("tool-results"))
+        );
         assert_ne!(one.path(), two.path());
         let path = parent.background_tasks().unwrap().output_path("agent");
         assert!(path.starts_with(one.path()));
@@ -7564,10 +7578,12 @@ mod tests {
             tasks: &BackgroundTasks,
         ) -> Result<crate::api::subagent_runner::BackgroundAgentRun> {
             tasks.set_status(&handle.agent_id, "completed", None)?;
-            Ok(crate::api::subagent_runner::BackgroundAgentRun::completed_for_test(
-                &handle.agent_id,
-                handle.output_file.clone(),
-            ))
+            Ok(
+                crate::api::subagent_runner::BackgroundAgentRun::completed_for_test(
+                    &handle.agent_id,
+                    handle.output_file.clone(),
+                ),
+            )
         }
     }
 
@@ -7584,7 +7600,11 @@ mod tests {
             json!({"description": "d", "prompt": "p", "subagent_type": "general-purpose", "run_in_background": true}),
         ));
         assert!(result.is_error, "{}", result.content);
-        assert!(result.content.contains("background agent spawner is not configured"));
+        assert!(
+            result
+                .content
+                .contains("background agent spawner is not configured")
+        );
         assert!(tools.background_tasks().unwrap().ids().is_empty());
     }
 

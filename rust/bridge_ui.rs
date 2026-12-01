@@ -552,7 +552,11 @@ pub fn count_visual_lines(text: &str, columns: usize) -> i64 {
 
 /// `timestamp()` (`bridgeStatusUtil.ts:23-29`), local time `HH:MM:SS`.
 pub fn timestamp() -> String {
-    OffsetDateTime::now_utc().format(&time::macros::format_description!("[hour]:[minute]:[second]")).unwrap()
+    OffsetDateTime::now_utc()
+        .format(&time::macros::format_description!(
+            "[hour]:[minute]:[second]"
+        ))
+        .unwrap()
 }
 
 // ---------------------------------------------------------------------------

@@ -3,16 +3,20 @@
 //! Provides comprehensive diagnostic reports combining lifecycle state,
 //! execution metrics, health status, and actionable recommendations.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::Duration;
 
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::agent_execution::{AgentExecutionContext, ResourceLimitExceeded};
-use crate::agent_health::{HealthStatus, Severity};
-use crate::agent_lifecycle::AgentLifecycleState;
-use crate::agent_metrics::{AgentSystemSummary, MetricsSnapshot};
+use crate::agent_execution::{AgentExecutionContext, AgentExecutor, ResourceLimits};
+use crate::agent_health::{CompositeHealthCheck, HealthMonitor, HealthStatus};
+use crate::agent_lifecycle::{AgentLifecycleManager, AgentLifecycleState};
+use crate::agent_metrics::{AgentSystemSummary, MetricsCollector, MetricsSnapshot};
 
 /// Export format for diagnostics
 #[derive(Clone, Copy, Debug)]
@@ -23,7 +27,7 @@ pub enum ExportFormat {
 }
 
 /// Complete diagnostic report for an agent
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct AgentDiagnostics {
     pub agent_id: String,
     pub agent_type: String,
@@ -49,7 +53,7 @@ pub struct AgentDiagnostics {
     pub recommendations: Vec<String>,
 
     // Timestamp
-    pub generated_at: Instant,
+    pub generated_at_unix_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -75,7 +79,11 @@ impl AgentDiagnostics {
             session_id,
             lifecycle_state: lifecycle_state.as_str().to_string(),
             is_running: lifecycle_state.is_active(),
-            uptime: metrics.total_duration.as_secs(),
+            uptime: if metrics.is_running {
+                metrics.start_time.elapsed().as_secs()
+            } else {
+                metrics.total_duration.as_secs()
+            },
             metrics,
             health_score: health.overall_score,
             health_issues: health
@@ -91,11 +99,12 @@ impl AgentDiagnostics {
             resource_warnings: Vec::new(),
             resource_critical: Vec::new(),
             recommendations: Vec::new(),
-            generated_at: Instant::now(),
+            generated_at_unix_ms: unix_millis(),
         };
 
         // Analyze context if available
         if let Some(ctx) = context {
+            let mut ctx = ctx.clone();
             if let Ok(limit_check) = ctx.check_limits() {
                 for violation in &limit_check.critical_violations {
                     diagnostics.resource_critical.push(violation.message());
@@ -117,18 +126,25 @@ impl AgentDiagnostics {
 
         // Health-based recommendations
         if self.health_score < 50.0 {
-            recs.push("Agent health is poor. Consider restarting or investigating errors.".to_string());
+            recs.push(
+                "Agent health is poor. Consider restarting or investigating errors.".to_string(),
+            );
         } else if self.health_score < 80.0 {
             recs.push("Agent health is degraded. Monitor closely for further issues.".to_string());
         }
 
         // Metrics-based recommendations
         if self.metrics.turn_success_rate < 50.0 {
-            recs.push("Low turn success rate. Review recent failures and adjust strategy.".to_string());
+            recs.push(
+                "Low turn success rate. Review recent failures and adjust strategy.".to_string(),
+            );
         }
 
         if self.metrics.tool_success_rate < 70.0 {
-            recs.push("Tool execution failures are high. Check tool availability and permissions.".to_string());
+            recs.push(
+                "Tool execution failures are high. Check tool availability and permissions."
+                    .to_string(),
+            );
         }
 
         if self.metrics.recovery_rate < 50.0 && self.metrics.recovery_attempts > 0 {
@@ -137,9 +153,15 @@ impl AgentDiagnostics {
 
         // Resource-based recommendations
         if !self.resource_critical.is_empty() {
-            recs.push("Critical resource limits exceeded. Agent may be stopped automatically.".to_string());
+            recs.push(
+                "Critical resource limits exceeded. Agent may be stopped automatically."
+                    .to_string(),
+            );
         } else if !self.resource_warnings.is_empty() {
-            recs.push("Approaching resource limits. Consider optimizing or increasing limits.".to_string());
+            recs.push(
+                "Approaching resource limits. Consider optimizing or increasing limits."
+                    .to_string(),
+            );
         }
 
         // Token usage recommendations
@@ -150,7 +172,9 @@ impl AgentDiagnostics {
         };
 
         if token_ratio < 0.1 && self.metrics.total_turns > 5 {
-            recs.push("Low output/input token ratio. Agent may be over-thinking or stuck.".to_string());
+            recs.push(
+                "Low output/input token ratio. Agent may be over-thinking or stuck.".to_string(),
+            );
         }
 
         // Error recommendations
@@ -186,16 +210,31 @@ impl AgentDiagnostics {
         if !self.health_issues.is_empty() {
             output.push_str("Health Issues:\n");
             for issue in &self.health_issues {
-                output.push_str(&format!("  [{}] {}: {}\n", issue.severity, issue.check_name, issue.message));
+                output.push_str(&format!(
+                    "  [{}] {}: {}\n",
+                    issue.severity, issue.check_name, issue.message
+                ));
             }
             output.push('\n');
         }
 
         output.push_str("Execution Metrics:\n");
-        output.push_str(&format!("  Turns: {} ({:.1}% success)\n", self.metrics.total_turns, self.metrics.turn_success_rate));
-        output.push_str(&format!("  Tool Calls: {} ({:.1}% success)\n", self.metrics.total_tool_calls, self.metrics.tool_success_rate));
-        output.push_str(&format!("  Tokens: {} ({}in/{}out)\n", self.metrics.total_tokens, self.metrics.input_tokens, self.metrics.output_tokens));
-        output.push_str(&format!("  Errors: {} ({}% recovery)\n\n", self.metrics.error_count, self.metrics.recovery_rate));
+        output.push_str(&format!(
+            "  Turns: {} ({:.1}% success)\n",
+            self.metrics.total_turns, self.metrics.turn_success_rate
+        ));
+        output.push_str(&format!(
+            "  Tool Calls: {} ({:.1}% success)\n",
+            self.metrics.total_tool_calls, self.metrics.tool_success_rate
+        ));
+        output.push_str(&format!(
+            "  Tokens: {} ({}in/{}out)\n",
+            self.metrics.total_tokens, self.metrics.input_tokens, self.metrics.output_tokens
+        ));
+        output.push_str(&format!(
+            "  Errors: {} ({}% recovery)\n\n",
+            self.metrics.error_count, self.metrics.recovery_rate
+        ));
 
         if !self.resource_critical.is_empty() {
             output.push_str("CRITICAL Resource Issues:\n");
@@ -227,27 +266,29 @@ impl AgentDiagnostics {
 
     pub fn to_prometheus(&self) -> String {
         let mut output = String::new();
+        let agent_id = escape_prometheus_label(&self.agent_id);
+        let agent_type = escape_prometheus_label(&self.agent_type);
 
         // Metrics in Prometheus format
         output.push_str(&format!(
             "# HELP agent_health_score Agent health score (0-100)\n\
              # TYPE agent_health_score gauge\n\
              agent_health_score{{agent_id=\"{}\",agent_type=\"{}\"}} {}\n\n",
-            self.agent_id, self.agent_type, self.health_score
+            agent_id, agent_type, self.health_score
         ));
 
         output.push_str(&format!(
             "# HELP agent_turns_total Total number of turns\n\
              # TYPE agent_turns_total counter\n\
              agent_turns_total{{agent_id=\"{}\",agent_type=\"{}\"}} {}\n\n",
-            self.agent_id, self.agent_type, self.metrics.total_turns
+            agent_id, agent_type, self.metrics.total_turns
         ));
 
         output.push_str(&format!(
             "# HELP agent_tool_calls_total Total number of tool calls\n\
              # TYPE agent_tool_calls_total counter\n\
              agent_tool_calls_total{{agent_id=\"{}\",agent_type=\"{}\"}} {}\n\n",
-            self.agent_id, self.agent_type, self.metrics.total_tool_calls
+            agent_id, agent_type, self.metrics.total_tool_calls
         ));
 
         output.push_str(&format!(
@@ -255,15 +296,19 @@ impl AgentDiagnostics {
              # TYPE agent_tokens_total counter\n\
              agent_tokens_total{{agent_id=\"{}\",agent_type=\"{}\",direction=\"input\"}} {}\n\
              agent_tokens_total{{agent_id=\"{}\",agent_type=\"{}\",direction=\"output\"}} {}\n\n",
-            self.agent_id, self.agent_type, self.metrics.input_tokens,
-            self.agent_id, self.agent_type, self.metrics.output_tokens
+            agent_id,
+            agent_type,
+            self.metrics.input_tokens,
+            agent_id,
+            agent_type,
+            self.metrics.output_tokens
         ));
 
         output.push_str(&format!(
             "# HELP agent_errors_total Total number of errors\n\
              # TYPE agent_errors_total counter\n\
              agent_errors_total{{agent_id=\"{}\",agent_type=\"{}\"}} {}\n\n",
-            self.agent_id, self.agent_type, self.metrics.error_count
+            agent_id, agent_type, self.metrics.error_count
         ));
 
         output.push_str(&format!(
@@ -271,12 +316,30 @@ impl AgentDiagnostics {
              # TYPE agent_success_rate gauge\n\
              agent_success_rate{{agent_id=\"{}\",agent_type=\"{}\",metric=\"turns\"}} {}\n\
              agent_success_rate{{agent_id=\"{}\",agent_type=\"{}\",metric=\"tools\"}} {}\n\n",
-            self.agent_id, self.agent_type, self.metrics.turn_success_rate,
-            self.agent_id, self.agent_type, self.metrics.tool_success_rate
+            agent_id,
+            agent_type,
+            self.metrics.turn_success_rate,
+            agent_id,
+            agent_type,
+            self.metrics.tool_success_rate
         ));
 
         output
     }
+}
+
+fn escape_prometheus_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('\n', "\\n")
+        .replace('"', "\\\"")
+}
+
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Diagnostic reporter for the agent system
@@ -289,10 +352,7 @@ impl DiagnosticReporter {
         Self {}
     }
 
-    pub fn generate_system_summary(
-        &self,
-        summary: &AgentSystemSummary,
-    ) -> String {
+    pub fn generate_system_summary(&self, summary: &AgentSystemSummary) -> String {
         format!(
             "=== Agent System Summary ===\n\
              Total Agents: {}\n\
@@ -335,6 +395,523 @@ impl Default for DiagnosticReporter {
     }
 }
 
+/// Terminal outcome used to settle one monitored agent run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentTerminalOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Result of settling a monitored run.
+#[derive(Clone, Debug)]
+pub struct AgentFinishReport {
+    pub diagnostics: String,
+    pub cleanup_error: Option<String>,
+}
+
+/// Shared lifecycle, resource, metrics, health and diagnostics state for the
+/// production subagent runner.
+///
+/// The runner holds one of these for its whole lifetime. Individual calls get an
+/// [`AgentRunMonitor`] that settles exactly one agent id and can therefore use a
+/// drop guard for panic/early-return cleanup.
+pub struct AgentRuntimeMonitor {
+    lifecycle: AgentLifecycleManager,
+    executor: AgentExecutor,
+    metrics: MetricsCollector,
+    health: BTreeMap<String, HealthMonitor>,
+    diagnostics: BTreeMap<String, String>,
+    /// Insertion order for bounded diagnostics retention.
+    diagnostics_order: VecDeque<String>,
+    resource_limits: ResourceLimits,
+}
+
+/// Keep the finished-report cache bounded on long-lived sessions. The live
+/// lifecycle/executor/metrics/health entries are released when an agent
+/// settles; only this text report survives for `last_diagnostics`.
+const MAX_RETAINED_DIAGNOSTICS: usize = 256;
+
+impl AgentRuntimeMonitor {
+    pub fn new() -> Self {
+        Self {
+            lifecycle: AgentLifecycleManager::new(),
+            executor: AgentExecutor::new(),
+            metrics: MetricsCollector::new(),
+            health: BTreeMap::new(),
+            diagnostics: BTreeMap::new(),
+            diagnostics_order: VecDeque::new(),
+            resource_limits: ResourceLimits {
+                max_turns: None,
+                max_tool_calls: None,
+                max_input_tokens: None,
+                max_output_tokens: None,
+                max_duration: None,
+                max_memory_mb: None,
+                tool_timeout: ResourceLimits::default().tool_timeout,
+            },
+        }
+    }
+
+    pub fn with_resource_limits(mut self, limits: ResourceLimits) -> Self {
+        self.resource_limits = limits;
+        self
+    }
+
+    pub fn start(
+        runtime_handle: &Arc<Mutex<Self>>,
+        request: &crate::agents::SubagentRequest,
+    ) -> Result<AgentRunMonitor> {
+        let agent_id = request.agent_id.clone();
+        let mut runtime = runtime_handle
+            .lock()
+            .map_err(|_| anyhow::anyhow!("agent runtime monitor lock is poisoned"))?;
+        let limits = runtime.resource_limits.clone();
+        limits.validate()?;
+        runtime.lifecycle.create_agent(agent_id.clone())?;
+        if let Err(error) = runtime.start_inner(request, &limits) {
+            if let Some(state) = runtime.lifecycle.get_state(&agent_id)
+                && !state.is_terminal()
+            {
+                let terminal = if state == AgentLifecycleState::Created {
+                    AgentLifecycleState::Failed
+                } else {
+                    AgentLifecycleState::Failed
+                };
+                let _ = runtime.lifecycle.transition(&agent_id, terminal);
+            }
+            let _ = runtime.executor.remove(&agent_id);
+            let _ = runtime.metrics.remove_agent(&agent_id);
+            runtime.health.remove(&agent_id);
+            return Err(error);
+        }
+        drop(runtime);
+        Ok(AgentRunMonitor {
+            runtime: Arc::clone(runtime_handle),
+            agent_id,
+            settled: Arc::new(AtomicBool::new(false)),
+            owns_drop_guard: true,
+        })
+    }
+
+    fn start_inner(
+        &mut self,
+        request: &crate::agents::SubagentRequest,
+        limits: &ResourceLimits,
+    ) -> Result<()> {
+        self.lifecycle
+            .transition(&request.agent_id, AgentLifecycleState::Starting)?;
+        let context = self.executor.start(
+            request.agent_id.clone(),
+            request.agent_type.clone(),
+            request.session_id.clone(),
+            limits.clone(),
+        )?;
+        if let Some(duration) = limits.max_duration {
+            context
+                .lock()
+                .map_err(|_| anyhow::anyhow!("agent execution context lock is poisoned"))?
+                .set_timeout(duration);
+        }
+        self.metrics
+            .start_agent(
+                request.agent_id.clone(),
+                request.agent_type.clone(),
+                request.session_id.clone(),
+            )
+            .map_err(anyhow::Error::msg)?;
+        self.health.insert(
+            request.agent_id.clone(),
+            HealthMonitor::new(CompositeHealthCheck::with_defaults()),
+        );
+        self.lifecycle
+            .transition(&request.agent_id, AgentLifecycleState::Running)?;
+        Ok(())
+    }
+
+    pub fn last_diagnostics(&self, agent_id: &str) -> Option<&str> {
+        self.diagnostics.get(agent_id).map(String::as_str)
+    }
+
+    pub fn system_summary(&self) -> String {
+        DiagnosticReporter::new().generate_system_summary(&self.metrics.summary())
+    }
+
+    /// Store a terminal report with a bounded retention window.
+    fn retain_diagnostics(&mut self, agent_id: String, text: String) {
+        if self.diagnostics.insert(agent_id.clone(), text).is_none() {
+            self.diagnostics_order.push_back(agent_id);
+        }
+        while self.diagnostics_order.len() > MAX_RETAINED_DIAGNOSTICS {
+            if let Some(oldest) = self.diagnostics_order.pop_front() {
+                self.diagnostics.remove(&oldest);
+            }
+        }
+    }
+
+    /// Release the live bookkeeping for a settled agent. The id becomes
+    /// reusable by an in-process resume; the terminal diagnostics report stays
+    /// in [`Self::last_diagnostics`].
+    fn release_agent(&mut self, agent_id: &str) {
+        self.executor.remove(agent_id);
+        self.metrics.remove_agent(agent_id);
+        self.health.remove(agent_id);
+        if self
+            .lifecycle
+            .get_state(agent_id)
+            .is_some_and(|state| state.is_terminal())
+        {
+            let _ = self.lifecycle.remove_agent(agent_id);
+        }
+    }
+}
+
+impl Default for AgentRuntimeMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One in-flight agent's handle into [`AgentRuntimeMonitor`].
+pub struct AgentRunMonitor {
+    runtime: Arc<Mutex<AgentRuntimeMonitor>>,
+    agent_id: String,
+    settled: Arc<AtomicBool>,
+    owns_drop_guard: bool,
+}
+
+impl Clone for AgentRunMonitor {
+    fn clone(&self) -> Self {
+        Self {
+            runtime: Arc::clone(&self.runtime),
+            agent_id: self.agent_id.clone(),
+            settled: Arc::clone(&self.settled),
+            // Clones may live inside cancellation probes. Only the run's
+            // original monitor owns fallback settlement.
+            owns_drop_guard: false,
+        }
+    }
+}
+
+impl AgentRunMonitor {
+    fn with_runtime<T>(
+        &self,
+        operation: impl FnOnce(&mut AgentRuntimeMonitor) -> Result<T>,
+    ) -> Result<T> {
+        let mut runtime = self
+            .runtime
+            .lock()
+            .map_err(|_| anyhow::anyhow!("agent runtime monitor lock is poisoned"))?;
+        operation(&mut runtime)
+    }
+
+    fn with_context<T>(
+        &self,
+        operation: impl FnOnce(&mut AgentExecutionContext) -> Result<T>,
+    ) -> Result<T> {
+        self.with_runtime(|runtime| {
+            let context = runtime
+                .executor
+                .get(&self.agent_id)
+                .with_context(|| format!("execution context for {} is missing", self.agent_id))?;
+            let mut context = context
+                .lock()
+                .map_err(|_| anyhow::anyhow!("agent execution context lock is poisoned"))?;
+            operation(&mut context)
+        })
+    }
+
+    pub fn begin_turn(&self) -> Result<()> {
+        self.with_context(AgentExecutionContext::begin_turn)
+    }
+
+    pub fn complete_turn(
+        &self,
+        tokens_in: u64,
+        tokens_out: u64,
+        duration: Duration,
+        success: bool,
+    ) -> Result<()> {
+        self.with_runtime(|runtime| {
+            let context = runtime
+                .executor
+                .get(&self.agent_id)
+                .with_context(|| format!("execution context for {} is missing", self.agent_id))?;
+            let mut context = context
+                .lock()
+                .map_err(|_| anyhow::anyhow!("agent execution context lock is poisoned"))?;
+            context.record_turn_with_duration(tokens_in, tokens_out, duration);
+            runtime
+                .metrics
+                .get_metrics(&self.agent_id)
+                .with_context(|| format!("metrics for {} are missing", self.agent_id))?
+                .lock()
+                .map_err(|_| anyhow::anyhow!("agent metrics lock is poisoned"))?
+                .record_turn(success, tokens_in, tokens_out);
+            ensure_limits_and_health(runtime, &self.agent_id, &mut context)
+        })
+    }
+
+    pub fn begin_tool_call(&self) -> Result<()> {
+        self.with_context(AgentExecutionContext::begin_tool_call)
+    }
+
+    pub fn tool_timeout(&self) -> Duration {
+        self.with_context(|context| Ok(context.limits.tool_timeout))
+            .unwrap_or(Duration::from_secs(300))
+    }
+
+    pub fn complete_tool_call(
+        &self,
+        tool_name: &str,
+        duration: Duration,
+        success: bool,
+        error: Option<String>,
+    ) -> Result<()> {
+        self.with_runtime(|runtime| {
+            let context = runtime
+                .executor
+                .get(&self.agent_id)
+                .with_context(|| format!("execution context for {} is missing", self.agent_id))?;
+            let mut context = context
+                .lock()
+                .map_err(|_| anyhow::anyhow!("agent execution context lock is poisoned"))?;
+            context.record_tool_call(success);
+            runtime
+                .metrics
+                .get_metrics(&self.agent_id)
+                .with_context(|| format!("metrics for {} are missing", self.agent_id))?
+                .lock()
+                .map_err(|_| anyhow::anyhow!("agent metrics lock is poisoned"))?
+                .record_tool_call(tool_name, success, duration, error);
+            ensure_limits_and_health(runtime, &self.agent_id, &mut context)
+        })
+    }
+
+    pub fn record_error(&self, error_type: &str, message: &str) {
+        let Ok(runtime) = self.runtime.lock() else {
+            return;
+        };
+        let turn = runtime
+            .executor
+            .get(&self.agent_id)
+            .and_then(|context| context.lock().ok().map(|context| context.usage.turns))
+            .unwrap_or(0);
+        if let Some(metrics) = runtime.metrics.get_metrics(&self.agent_id)
+            && let Ok(mut metrics) = metrics.lock()
+        {
+            metrics.record_error(
+                turn,
+                error_type.to_owned(),
+                message.to_owned(),
+                BTreeMap::new(),
+            );
+        }
+    }
+
+    pub fn is_timed_out(&self) -> bool {
+        self.with_context(|context| Ok(context.is_deadline_exceeded()))
+            .unwrap_or(false)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.with_context(|context| Ok(context.is_cancelled()))
+            .unwrap_or(true)
+    }
+
+    pub fn cancel(&self) {
+        let _ = self.with_context(|context| {
+            context.request_cancel();
+            Ok(())
+        });
+    }
+
+    pub fn finish(
+        &self,
+        outcome: AgentTerminalOutcome,
+        error: Option<String>,
+    ) -> Result<AgentFinishReport> {
+        self.finish_once(outcome, error, false)
+    }
+
+    fn finish_once(
+        &self,
+        outcome: AgentTerminalOutcome,
+        error: Option<String>,
+        dropped: bool,
+    ) -> Result<AgentFinishReport> {
+        self.settled.store(true, Ordering::Release);
+        self.with_runtime(|runtime| {
+            let timed_out = runtime
+                .executor
+                .get(&self.agent_id)
+                .and_then(|context| {
+                    context
+                        .lock()
+                        .ok()
+                        .map(|context| context.is_deadline_exceeded())
+                })
+                .unwrap_or(false);
+            let effective_outcome = if timed_out {
+                AgentTerminalOutcome::Failed
+            } else {
+                outcome
+            };
+            let error = if timed_out {
+                Some("agent execution deadline exceeded".to_owned())
+            } else if dropped && error.is_none() {
+                Some("agent run exited without settling its lifecycle".to_owned())
+            } else {
+                error
+            };
+            if matches!(
+                effective_outcome,
+                AgentTerminalOutcome::Failed | AgentTerminalOutcome::Cancelled
+            ) {
+                let turn = runtime
+                    .executor
+                    .get(&self.agent_id)
+                    .and_then(|context| context.lock().ok().map(|context| context.usage.turns))
+                    .unwrap_or(0);
+                if let Some(metrics) = runtime.metrics.get_metrics(&self.agent_id)
+                    && let Ok(mut metrics) = metrics.lock()
+                {
+                    metrics.record_error(
+                        turn,
+                        if effective_outcome == AgentTerminalOutcome::Cancelled {
+                            "cancelled"
+                        } else {
+                            "agent_failure"
+                        }
+                        .to_owned(),
+                        error.clone().unwrap_or_else(|| "agent stopped".to_owned()),
+                        BTreeMap::new(),
+                    );
+                }
+            }
+
+            if let Some(metrics) = runtime.metrics.get_metrics(&self.agent_id)
+                && let Ok(mut metrics) = metrics.lock()
+            {
+                metrics.mark_complete();
+            }
+
+            let current = runtime
+                .lifecycle
+                .get_state(&self.agent_id)
+                .unwrap_or(AgentLifecycleState::Failed);
+            if !current.is_terminal()
+                && current != AgentLifecycleState::Stopping
+                && current != AgentLifecycleState::Created
+            {
+                let _ = runtime
+                    .lifecycle
+                    .transition(&self.agent_id, AgentLifecycleState::Stopping);
+            }
+            let terminal = match effective_outcome {
+                AgentTerminalOutcome::Completed => AgentLifecycleState::Stopped,
+                AgentTerminalOutcome::Failed => AgentLifecycleState::Failed,
+                AgentTerminalOutcome::Cancelled => AgentLifecycleState::Cancelled,
+            };
+            let cleanup_result = runtime.lifecycle.transition(&self.agent_id, terminal);
+            let cleanup_error = cleanup_result.err().map(|error| format!("{error:#}"));
+
+            let diagnostics = capture_diagnostics(runtime, &self.agent_id)?;
+            runtime.retain_diagnostics(self.agent_id.clone(), diagnostics.clone());
+            // The terminal report is now owned by the diagnostics cache. Release
+            // the live bookkeeping so a same-process resume can reuse the id and
+            // long sessions do not accumulate per-agent state forever.
+            runtime.release_agent(&self.agent_id);
+            Ok(AgentFinishReport {
+                diagnostics,
+                cleanup_error,
+            })
+        })
+    }
+}
+
+impl Drop for AgentRunMonitor {
+    fn drop(&mut self) {
+        if self.owns_drop_guard && !self.settled.swap(true, Ordering::AcqRel) {
+            let _ = self.finish_once(
+                AgentTerminalOutcome::Failed,
+                Some("agent run exited without settling its lifecycle".to_owned()),
+                true,
+            );
+        }
+    }
+}
+
+fn ensure_limits_and_health(
+    runtime: &mut AgentRuntimeMonitor,
+    agent_id: &str,
+    context: &mut AgentExecutionContext,
+) -> Result<()> {
+    let limits = context.check_limits()?;
+    if !limits.critical_violations.is_empty() {
+        let messages = limits
+            .critical_violations
+            .iter()
+            .map(|limit| limit.message())
+            .collect::<Vec<_>>()
+            .join("; ");
+        bail!("{messages}");
+    }
+    let Some(monitor) = runtime.health.get_mut(agent_id) else {
+        bail!("health monitor for {agent_id} is missing");
+    };
+    let health = monitor.check(context);
+    if health.has_critical_issues() {
+        let messages = health
+            .checks
+            .iter()
+            .filter(|check| !check.passed)
+            .map(|check| check.message.clone())
+            .collect::<Vec<_>>()
+            .join("; ");
+        bail!("agent health check failed: {messages}");
+    }
+    Ok(())
+}
+
+fn capture_diagnostics(runtime: &mut AgentRuntimeMonitor, agent_id: &str) -> Result<String> {
+    let metrics = runtime
+        .metrics
+        .get_metrics(agent_id)
+        .with_context(|| format!("metrics for {agent_id} are missing"))?
+        .lock()
+        .map_err(|_| anyhow::anyhow!("agent metrics lock is poisoned"))?
+        .snapshot();
+    let state = runtime
+        .lifecycle
+        .get_state(agent_id)
+        .unwrap_or(AgentLifecycleState::Failed);
+    let context = runtime
+        .executor
+        .get(agent_id)
+        .with_context(|| format!("execution context for {agent_id} is missing"))?;
+    let mut context = context
+        .lock()
+        .map_err(|_| anyhow::anyhow!("agent execution context lock is poisoned"))?;
+    let health = runtime
+        .health
+        .get_mut(agent_id)
+        .context("agent health monitor is missing")?
+        .check(&mut context);
+    let diagnostics = AgentDiagnostics::new(
+        agent_id.to_owned(),
+        metrics.agent_type.clone(),
+        metrics.session_id.clone(),
+        state,
+        metrics,
+        health,
+        Some(&context),
+    );
+    DiagnosticReporter::new()
+        .export(&diagnostics, ExportFormat::Text)
+        .map_err(anyhow::Error::msg)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,9 +925,7 @@ mod tests {
             "session1".to_string(),
         );
 
-        let health = HealthStatus::new(vec![
-            HealthCheckResult::ok("check1", "ok"),
-        ]);
+        let health = HealthStatus::new(vec![HealthCheckResult::ok("check1", "ok")]);
 
         let diagnostics = AgentDiagnostics::new(
             "agent1".to_string(),
@@ -443,6 +1018,84 @@ mod tests {
     }
 
     #[test]
+    fn terminal_release_frees_the_id_but_keeps_the_report() {
+        let mut runtime = AgentRuntimeMonitor::new();
+        let limits = ResourceLimits::default();
+        runtime
+            .lifecycle
+            .create_agent("agent-1".to_owned())
+            .unwrap();
+        runtime
+            .executor
+            .start(
+                "agent-1".to_owned(),
+                "general-purpose".to_owned(),
+                "session".to_owned(),
+                limits.clone(),
+            )
+            .unwrap();
+        runtime
+            .metrics
+            .start_agent(
+                "agent-1".to_owned(),
+                "general-purpose".to_owned(),
+                "session".to_owned(),
+            )
+            .unwrap();
+        runtime.health.insert(
+            "agent-1".to_owned(),
+            HealthMonitor::new(CompositeHealthCheck::with_defaults()),
+        );
+        runtime
+            .lifecycle
+            .transition("agent-1", AgentLifecycleState::Starting)
+            .unwrap();
+        runtime
+            .lifecycle
+            .transition("agent-1", AgentLifecycleState::Running)
+            .unwrap();
+        runtime
+            .lifecycle
+            .transition("agent-1", AgentLifecycleState::Stopping)
+            .unwrap();
+        runtime
+            .lifecycle
+            .transition("agent-1", AgentLifecycleState::Stopped)
+            .unwrap();
+        runtime.retain_diagnostics("agent-1".to_owned(), "report".to_owned());
+
+        runtime.release_agent("agent-1");
+
+        assert!(runtime.lifecycle.get_lifecycle("agent-1").is_none());
+        assert!(runtime.executor.get("agent-1").is_none());
+        assert!(runtime.metrics.get_metrics("agent-1").is_none());
+        assert!(!runtime.health.contains_key("agent-1"));
+        assert_eq!(runtime.last_diagnostics("agent-1"), Some("report"));
+
+        // A reused id starts from a clean slate.
+        runtime
+            .lifecycle
+            .create_agent("agent-1".to_owned())
+            .expect("released id must be reusable");
+    }
+
+    #[test]
+    fn retained_diagnostics_are_bounded() {
+        let mut runtime = AgentRuntimeMonitor::new();
+        for index in 0..(MAX_RETAINED_DIAGNOSTICS + 8) {
+            runtime.retain_diagnostics(format!("agent-{index}"), "report".to_owned());
+        }
+        assert_eq!(runtime.diagnostics.len(), MAX_RETAINED_DIAGNOSTICS);
+        assert!(runtime.last_diagnostics("agent-0").is_none());
+        assert!(runtime.last_diagnostics("agent-7").is_none());
+        assert!(
+            runtime
+                .last_diagnostics(&format!("agent-{}", MAX_RETAINED_DIAGNOSTICS + 7))
+                .is_some()
+        );
+    }
+
+    #[test]
     fn test_recommendations() {
         let mut metrics = MetricsSnapshot::new(
             "agent1".to_string(),
@@ -455,9 +1108,7 @@ mod tests {
         metrics.successful_turns = 2;
         metrics.turn_success_rate = 20.0;
 
-        let health = HealthStatus::new(vec![
-            HealthCheckResult::error("test", "test error"),
-        ]);
+        let health = HealthStatus::new(vec![HealthCheckResult::error("test", "test error")]);
 
         let diagnostics = AgentDiagnostics::new(
             "agent1".to_string(),
@@ -470,6 +1121,11 @@ mod tests {
         );
 
         assert!(!diagnostics.recommendations.is_empty());
-        assert!(diagnostics.recommendations.iter().any(|r| r.contains("success rate")));
+        assert!(
+            diagnostics
+                .recommendations
+                .iter()
+                .any(|r| r.contains("success rate"))
+        );
     }
 }
