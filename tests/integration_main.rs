@@ -640,6 +640,10 @@ fn isolated_command(dir: &std::path::Path) -> Command {
         .env_remove("MAX_THINKING_TOKENS")
         .env_remove("ANTHROPIC_MODEL")
         .env_remove("CLAUDEX_MODEL")
+        .env_remove("CLAUDEX_MODEL_FAST")
+        .env_remove("CLAUDEX_MODEL_BALANCE")
+        .env_remove("CLAUDEX_MODEL_QUALITY")
+        .env_remove("CLAUDEX_LEGACY_MODEL_MIGRATION")
         .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         .env("HTTP_PROXY", "http://127.0.0.1:1")
         .env("HTTPS_PROXY", "http://127.0.0.1:1")
@@ -663,7 +667,14 @@ fn main_agent_model_and_effort_reach_the_active_provider() {
             "medium",
         ),
         (
-            json!({"model":"haiku"}),
+            json!({"model":"Lab/Fast.v2"}),
+            mapped.clone(),
+            vec!["--effort", "low"],
+            "Lab/Fast.v2",
+            "low",
+        ),
+        (
+            json!({"model_tier":"fast"}),
             mapped.clone(),
             vec!["--effort", "low"],
             "Lab/Fast.v2",
@@ -789,18 +800,17 @@ fn an_openai_request_does_not_preconnect_to_an_unselected_messages_endpoint() {
 }
 
 #[test]
-fn anthropic_compatible_agents_map_legacy_names_to_capabilities() {
+fn anthropic_compatible_agents_use_capabilities_and_reject_retired_family_names() {
     let dir = tempfile::tempdir().unwrap();
     let native = dir.path().join("config");
     std::fs::create_dir(&native).unwrap();
-    // Legacy family names resolve through their capability and inherit the
-    // provider model when no tier mapping is configured.
+    // Capability selectors work and inherit the provider model when no tier
+    // mapping is configured; retired family names are refused instead of
+    // silently becoming deployment IDs.
     let selections = [
-        (json!({"model":"sonnet"}), "Lab/Parent.v1"),
-        (json!({"model":"opus"}), "Lab/Parent.v1"),
-        (json!({"model":"haiku"}), "Lab/Parent.v1"),
         (json!({"modelTier":"quality"}), "Lab/Parent.v1"),
-        (json!({"model":"fable"}), "Lab/Parent.v1"),
+        (json!({"modelTier":"balance"}), "Lab/Parent.v1"),
+        (json!({"modelTier":"fast"}), "Lab/Parent.v1"),
         (json!({"model":"Lab/sonnet-Custom"}), "Lab/sonnet-Custom"),
     ];
     let reply = json!({"id":"fixture","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":2,"output_tokens":1}}).to_string();
@@ -841,6 +851,25 @@ fn anthropic_compatible_agents_map_legacy_names_to_capabilities() {
     assert_eq!(requests.len(), selections.len());
     for (body, (_, model)) in requests.iter().zip(selections) {
         assert_eq!(body["model"], model);
+    }
+    for retired in ["sonnet", "opus", "haiku", "fable"] {
+        let definition = json!({"description":"fixture","prompt":"p","model":retired});
+        let output = isolated_command(dir.path())
+            .env("LAB_TEST_KEY", "fixture")
+            .args([
+                "-p",
+                "--no-session-persistence",
+                "--agent",
+                "specialist",
+                "--agents",
+                &json!({"specialist":definition}).to_string(),
+                "test prompt",
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{retired} must be refused");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("retired model-family"), "{retired}: {error}");
     }
 }
 

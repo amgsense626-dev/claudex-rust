@@ -263,6 +263,24 @@ impl LiveBand {
                 )),
             );
         }
+        let placeholder = rows.is_empty()
+            && slots.live_room > 0
+            && self.frame.is_some()
+            && self.text.raw().trim().is_empty()
+            && self.draft.is_empty();
+        if placeholder {
+            rows.push(super::ui::design::streaming_placeholder(&self.theme));
+        }
+        // Mark the last streamed row while the turn is live. The cursor only
+        // paints in a free trailing cell, so a row that exactly fills the width
+        // keeps its row count and the viewport does not jitter on each delta.
+        if self.frame.is_some()
+            && self.kind == BandKind::Answer
+            && !placeholder
+            && let Some(last) = rows.last_mut()
+        {
+            super::ui::design::append_stream_cursor(last, usize::from(width), &self.theme);
+        }
         let answer_rows = rows.len();
         let controls = if slots.mode_below {
             self.turn_chrome
@@ -399,6 +417,32 @@ mod tests {
                 assert_eq!(band.visible_rows(), painted.rows.len());
             }
         }
+    }
+
+    #[test]
+    fn a_streaming_answer_keeps_a_cursor_without_growing_its_rows() {
+        let mut band = fixture(40, 8);
+        let painted = band.block_parts();
+        let answer_rows = painted.rows[..painted.answer_rows].to_vec();
+        assert!(
+            answer_rows
+                .last()
+                .is_some_and(|row| row.ends_with('\u{258c}')),
+            "the last streamed row carries the live cursor: {answer_rows:?}"
+        );
+        let full = "x".repeat(40);
+        band.apply(
+            &mut Vec::new(),
+            &TurnEvent::AssistantText(format!("\n{full}")),
+        )
+        .unwrap();
+        let painted = band.block_parts();
+        let last = &painted.rows[painted.answer_rows - 1];
+        assert!(band_width(last) <= 40, "{last:?}");
+        assert!(
+            !last.ends_with('\u{258c}'),
+            "a row that fills the width must not reflow for the cursor"
+        );
     }
 
     #[test]

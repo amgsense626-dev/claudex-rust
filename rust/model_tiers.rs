@@ -71,6 +71,59 @@ impl ModelAliasTarget {
     }
 }
 
+/// The opt-in switch for reading the pre-capability model vocabulary.
+///
+/// `fast`, `balance`, and `quality` are the product vocabulary. The four
+/// former vendor-family names (`opus`, `sonnet`, `haiku`, `fable`) are only
+/// understood when this switch is set, and only by the migration boundary in
+/// this module. Nothing in normal selection, display, or Agent parsing calls
+/// the legacy table while it is off.
+pub(crate) fn legacy_model_migration_enabled() -> bool {
+    std::env::var("CLAUDEX_LEGACY_MODEL_MIGRATION")
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+/// Whether a reference is one of the reserved pre-capability family names.
+/// This is deliberately independent of the migration switch: it lets the
+/// Agent parser reject a stale family name with a migration hint instead of
+/// silently treating it as a deployment ID.
+pub(crate) fn is_reserved_legacy_family_name(reference: &str) -> bool {
+    matches!(
+        split_context_suffix(reference)
+            .0
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "haiku" | "sonnet" | "opus" | "fable"
+    )
+}
+
+/// A capability-first display label for a model reference. Capability names and
+/// configured aliases render as their intent; a concrete deployment ID renders
+/// through the attribution table and falls back to its literal text.
+pub(crate) fn render_capability_label(reference: &str) -> String {
+    let (base, suffix) = split_context_suffix(reference);
+    let label = if let Some(tier) = ModelTier::parse(base) {
+        tier.display_name().to_owned()
+    } else if let Some(tier) = crate::model_catalog::tier_for_builtin_id(base) {
+        tier.display_name().to_owned()
+    } else {
+        match role_alias(base) {
+            Some(ModelAliasTarget::Best) => "Best".to_owned(),
+            Some(ModelAliasTarget::Plan) => "Plan".to_owned(),
+            _ => crate::attribution::public_model_display_name(base, false)
+                .unwrap_or_else(|| base.to_owned()),
+        }
+    };
+    with_context(&label, suffix)
+}
+
 /// Resolve a user-configured alias before consulting the legacy compatibility
 /// table. A model-alias value is either a capability name or a concrete
 /// deployment ID. The object form can declare a capability for an opaque ID.
@@ -93,7 +146,11 @@ pub(crate) fn configured_alias(settings: &Value, name: &str) -> Option<ModelAlia
         .and_then(ModelTier::parse);
     Some(ModelAliasTarget::Model {
         model: model.to_owned(),
-        tier: tier.or_else(|| legacy_capability(model)),
+        tier: tier.or_else(|| {
+            legacy_model_migration_enabled()
+                .then(|| legacy_capability_explicit(model))
+                .flatten()
+        }),
     })
 }
 
@@ -108,12 +165,14 @@ fn alias_value(value: &str, declared_tier: Option<ModelTier>) -> Option<ModelAli
     if let Some(role) = role_alias(value) {
         return Some(role);
     }
-    if let Some(target) = legacy_alias(value) {
+    if legacy_model_migration_enabled()
+        && let Some(target) = legacy_alias(value)
+    {
         return Some(target);
     }
     Some(ModelAliasTarget::Model {
         model: value.to_owned(),
-        tier: declared_tier.or_else(|| legacy_capability(value)),
+        tier: declared_tier,
     })
 }
 
@@ -123,10 +182,18 @@ fn alias_value(value: &str, declared_tier: Option<ModelTier>) -> Option<ModelAli
 pub(crate) fn model_alias(settings: &Value, name: &str) -> Option<ModelAliasTarget> {
     configured_alias(settings, name).or_else(|| {
         let name = name.trim();
+        if is_reserved_legacy_family_name(name) {
+            // Never silently drop a retired family name. Without the explicit
+            // migration switch it is not a capability and not an alias: the
+            // caller reports the migration hint instead of sending the bare
+            // word as a deployment ID.
+            return legacy_model_migration_enabled()
+                .then(|| legacy_alias(name))
+                .flatten();
+        }
         ModelTier::parse(name)
             .map(ModelAliasTarget::Tier)
             .or_else(|| role_alias(name))
-            .or_else(|| legacy_alias(name))
     })
 }
 
@@ -139,6 +206,9 @@ fn role_alias(reference: &str) -> Option<ModelAliasTarget> {
     {
         "best" => Some(ModelAliasTarget::Best),
         "plan" => Some(ModelAliasTarget::Plan),
+        // `opusplan` is a plan-mode role in the legacy CLI, not a model
+        // family: keep resolving it without the retired-family switch.
+        "opusplan" => Some(ModelAliasTarget::Plan),
         _ => None,
     }
 }
@@ -182,13 +252,20 @@ pub(crate) fn configured_capability_for_model(settings: &Value, model: &str) -> 
             }
         }
     }
-    legacy_capability(model)
+    None
 }
 
-/// Map a legacy model family name or legacy deployment ID to a capability.
-/// This is the compatibility boundary. Core selection code only consumes the
-/// returned [`ModelTier`].
+/// Map a retired model family name or deployment ID to a capability, but only
+/// when the explicit migration switch is on.
 pub(crate) fn legacy_capability(reference: &str) -> Option<ModelTier> {
+    legacy_model_migration_enabled()
+        .then(|| legacy_capability_explicit(reference))
+        .flatten()
+}
+
+/// The migration-only mapping. Callers outside the migration boundary must
+/// not use this directly.
+pub(crate) fn legacy_capability_explicit(reference: &str) -> Option<ModelTier> {
     let base = split_context_suffix(reference).0.to_ascii_lowercase();
     match base.as_str() {
         "haiku" | "sonnet" | "opus" | "fable" | "best" | "opusplan" => {
@@ -227,28 +304,30 @@ fn legacy_alias(reference: &str) -> Option<ModelAliasTarget> {
 }
 
 pub(crate) fn is_legacy_alias(reference: &str) -> bool {
-    matches!(
-        split_context_suffix(reference)
-            .0
-            .to_ascii_lowercase()
-            .as_str(),
-        "haiku" | "sonnet" | "opus" | "fable" | "best" | "opusplan"
-    )
+    legacy_model_migration_enabled()
+        && matches!(
+            split_context_suffix(reference)
+                .0
+                .to_ascii_lowercase()
+                .as_str(),
+            "haiku" | "sonnet" | "opus" | "fable" | "best" | "opusplan"
+        )
 }
 
 pub(crate) fn is_legacy_alias_literal(reference: &str) -> bool {
-    matches!(
-        reference.trim().to_ascii_lowercase().as_str(),
-        "haiku"
-            | "sonnet"
-            | "opus"
-            | "fable"
-            | "best"
-            | "opusplan"
-            | "sonnet[1m]"
-            | "opus[1m]"
-            | "fable[1m]"
-    )
+    legacy_model_migration_enabled()
+        && matches!(
+            reference.trim().to_ascii_lowercase().as_str(),
+            "haiku"
+                | "sonnet"
+                | "opus"
+                | "fable"
+                | "best"
+                | "opusplan"
+                | "sonnet[1m]"
+                | "opus[1m]"
+                | "fable[1m]"
+        )
 }
 
 fn legacy_capability_for_vendor_id(reference: &str) -> Option<ModelAliasTarget> {
@@ -384,7 +463,26 @@ mod tests {
     }
 
     #[test]
-    fn legacy_names_and_ids_map_to_capabilities_only_at_the_compatibility_boundary() {
+    fn retired_family_names_are_not_capabilities_without_migration() {
+        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        assert_eq!(legacy_capability("haiku"), None);
+        assert_eq!(legacy_capability("claude-sonnet-4-5-20250929"), None);
+        assert_eq!(legacy_capability("us.anthropic.claude-opus-4-6-v1"), None);
+        assert_eq!(legacy_capability("fable[1m]"), None);
+        assert_eq!(legacy_capability("Org/custom-sonnet"), None);
+        // A retired family word is never resolved as an opaque deployment:
+        // that would change "sonnet" from a tier selector into an ID sent
+        // verbatim to the provider.
+        assert_eq!(model_alias(&json!({}), "sonnet"), None);
+        assert_eq!(
+            model_alias(&json!({}), "opusplan"),
+            Some(ModelAliasTarget::Plan)
+        );
+    }
+
+    #[test]
+    fn explicit_migration_maps_retired_names_and_ids_to_capabilities() {
+        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
         assert_eq!(legacy_capability("haiku"), Some(ModelTier::Fast));
         assert_eq!(
             legacy_capability("claude-sonnet-4-5-20250929"),
@@ -400,6 +498,7 @@ mod tests {
 
     #[test]
     fn capability_parsing_stays_canonical_and_roles_are_explicit() {
+        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
         assert_eq!(ModelTier::parse("BALANCE"), Some(ModelTier::Balance));
         assert_eq!(ModelTier::parse("sonnet"), None);
         assert_eq!(
@@ -410,16 +509,13 @@ mod tests {
             model_alias(&json!({}), "plan"),
             Some(ModelAliasTarget::Plan)
         );
-        // The global alias boundary still understands legacy family names for
-        // CLI/model-runtime compatibility. Agent definitions do not: they use
-        // `configured_alias` and keep `model` opaque.
         assert_eq!(
             model_alias(&json!({}), "opusplan"),
             Some(ModelAliasTarget::Plan)
         );
-        assert_eq!(
-            model_alias(&json!({}), "sonnet"),
-            Some(ModelAliasTarget::Tier(ModelTier::Balance))
-        );
+        // Without the explicit migration switch a retired family name is
+        // unresolved, so callers can produce a migration error instead of
+        // sending the bare family word as a deployment.
+        assert_eq!(model_alias(&json!({}), "sonnet"), None);
     }
 }

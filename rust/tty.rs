@@ -24070,7 +24070,7 @@ mod model_overlay_tests {
                             wire: crate::api::ProviderKind::OpenAiChat,
                             credential: CredentialStatus::Bearer,
                             profile: Some("Work proxy".to_owned()),
-                            ..ClientIdentity::fixture("claude-opus-4-6")
+                            ..ClientIdentity::fixture("quality")
                         },
                         notice: Some("fixture selected".to_owned()),
                     },
@@ -24089,7 +24089,7 @@ mod model_overlay_tests {
             assert_eq!(selection.origin, origin);
             assert_eq!(selection.provider_id.as_deref(), Some("b"));
             select_model(&mut state, &mut host, selection.clone()).unwrap();
-            assert_eq!(state.identity.model, "Opus 4.6");
+            assert_eq!(state.identity.model, "Quality");
             assert!(state.model_picker.is_none());
             // Legacy prints a local command's result in the reading view, not
             // in the footer, so the notice must be a visible transcript row.
@@ -24129,7 +24129,7 @@ mod model_overlay_tests {
                     Some(&serde_json::json!({"model":"same","providerId":"a"})),
                 ),
                 InteractiveRequest::SelectModel(_) => InteractiveReply::ModelSelected {
-                    client: ClientIdentity::fixture("claude-sonnet-4-6"),
+                    client: ClientIdentity::fixture("balance"),
                     notice: Some("Updated model mappings: Fast same".to_owned()),
                 },
                 InteractiveRequest::LoadModelTier => InteractiveReply::ModelTierSummary(
@@ -31601,16 +31601,16 @@ mod interactive_tests {
             },
         )
         .collect();
-        let rows = live_slash_suggestions(rows, "Sonnet 4.6");
+        let rows = live_slash_suggestions(rows, "Balance");
         assert!(rows.iter().all(|row| row.name != "advisor"));
         assert_eq!(rows[5].name, "model");
         assert_eq!(
             rows[5].description,
-            "Set the AI model for Claude Code (currently Sonnet 4.6)"
+            "Set the AI model for Claude Code (currently Balance)"
         );
         assert_eq!(
             rows[6].description,
-            "Configure Fast / Balance / Quality model mappings (active model: Sonnet 4.6)"
+            "Configure Fast / Balance / Quality model mappings (active model: Balance)"
         );
     }
 
@@ -31947,7 +31947,7 @@ mod interactive_tests {
             state.show_full_logo = true;
             state.welcome_tips = vec!["/init · Add project instructions to CLAUDE.md".to_owned()];
             state.resize(columns, 40);
-            state.identity.model = "Sonnet 4.6".to_owned();
+            state.identity.model = "Balance".to_owned();
             state.project = r"C:\work".to_owned();
             let rendered = ui::render(&state, columns, now);
             let rows = ui::plain_rows(&rendered.buffer);
@@ -31995,7 +31995,7 @@ mod interactive_tests {
         let mut state = state();
         state.chrome = true;
         state.show_welcome = true;
-        state.identity.model = "Sonnet 4.6".to_owned();
+        state.identity.model = "Balance".to_owned();
         state.identity.effort = crate::api::EffortReport::Requested("high".into());
         state.identity.logged_in = true;
         state.identity.billing = "Claude Max".to_owned();
@@ -32003,7 +32003,7 @@ mod interactive_tests {
         let rendered = ui::render(&state, 100, now);
         let text = ui::plain_rows(&rendered.buffer).join("\n");
         assert!(
-            text.contains("Sonnet 4.6 (high effort requested) \u{b7} Claude Max"),
+            text.contains("Balance (high effort requested) \u{b7} Claude Max"),
             "{text}"
         );
         assert!(!text.contains("Logged in as user@example.com"), "{text}");
@@ -32306,7 +32306,11 @@ mod interactive_tests {
         };
         assert_eq!(
             tool_activity_row(&TranscriptEntry::tool_use("Bash", "ls -la"), 80),
-            Some("Tool: Bash(ls -la)".to_owned())
+            Some(format!(
+                "Tool: Bash(ls -la){}",
+                " ".repeat(80 - band_width("Tool: Bash(ls -la)") - band_width("\u{25cc} running"))
+                    + "\u{25cc} running"
+            ))
         );
         assert_eq!(
             tool_activity_row(&TranscriptEntry::tool_result("first\nsecond"), 80),
@@ -32361,8 +32365,23 @@ mod interactive_tests {
                 .unwrap()
                 .strip_suffix("\r\n")
                 .unwrap();
-            let expected = truncate_to_width(&body, usize::from(width) - band_width(marker));
-            assert_eq!(row, format!("{marker}{expected}"), "width {width}");
+            let reserved = if width >= 56 { 11 } else { 0 };
+            let expected = truncate_to_width(
+                &body,
+                usize::from(width).saturating_sub(band_width(marker) + reserved),
+            );
+            if width >= 56 {
+                assert!(
+                    row.starts_with(&format!("{marker}{expected}")),
+                    "width {width}"
+                );
+                assert!(
+                    row.trim_end().ends_with("\u{25cc} running"),
+                    "width {width}: {row:?}"
+                );
+            } else {
+                assert_eq!(row, format!("{marker}{expected}"), "width {width}");
+            }
             assert!(band_width(row) <= usize::from(width));
             assert_eq!(band.visible_rows(), 0);
         }
@@ -32815,7 +32834,12 @@ mod interactive_tests {
         band.resize_for(&mut output, 16, 4).unwrap();
         assert!(band.block_rows().iter().all(|row| band_width(row) <= 16));
         band.resize_for(&mut output, 42, 13).unwrap();
-        assert_eq!(band.block_rows()[1..], tail);
+        let rows = band.block_rows();
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("waiting for first token"))
+        );
+        assert_eq!(&rows[rows.len() - tail.len()..], tail);
         assert!(!String::from_utf8(output).unwrap().contains("\u{1b}[3J"));
     }
 
@@ -33219,7 +33243,7 @@ mod interactive_tests {
         );
         // And the glyph is the frame's index, taken from the live 12-entry table.
         assert!(
-            row.starts_with(ui::spinner(4)),
+            row.contains(ui::spinner(4)),
             "frame 4 did not paint glyph 4: {row:?}"
         );
     }
@@ -41661,7 +41685,7 @@ mod tui_dialog_tests {
             cwd: r"E:\work\cwd".to_owned(),
             authentication: CredentialStatus::ApiKey,
             wire: Some(crate::api::ProviderKind::Anthropic),
-            model: "Sonnet 4.6".to_owned(),
+            model: "Balance".to_owned(),
             connected_mcp: Some(1),
             setting_sources: vec!["project".to_owned()],
         }
@@ -42209,7 +42233,7 @@ mod tui_dialog_tests {
             "Session ID: 077f7e13-75ab-4bcc-8d76-487bc9a7e084",
             "cwd: E:\\work\\cwd",
             "Authentication: API key configured",
-            "Model: Sonnet 4.6",
+            "Model: Balance",
             "API protocol: anthropic",
             "MCP servers: 1 connected \u{b7} /mcp",
             "Setting sources: project",
@@ -42274,7 +42298,7 @@ mod frame_fit_tests {
         state.chrome = true;
         state.show_welcome = true;
         state.resize(width, height);
-        state.identity.model = "Sonnet 4.6".to_owned();
+        state.identity.model = "Balance".to_owned();
         state.identity.logged_in = false;
         state.identity.effort = crate::api::EffortReport::Requested("high".into());
         state

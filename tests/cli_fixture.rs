@@ -2297,8 +2297,8 @@ fn agents_create_edit_and_delete_round_trip_through_agent_files() {
         "You review code.",
         "--tools",
         "Read, Grep",
-        "--model",
-        "sonnet",
+        "--model-tier",
+        "balance",
         "--memory",
         "project",
     ]);
@@ -2311,7 +2311,7 @@ fn agents_create_edit_and_delete_round_trip_through_agent_files() {
     let contents = std::fs::read_to_string(&path).unwrap();
     assert!(contents.contains("name: parity-reviewer"), "{contents}");
     assert!(contents.contains("tools: Read, Grep"), "{contents}");
-    assert!(contents.contains("model: sonnet"), "{contents}");
+    assert!(contents.contains("modelTier: balance"), "{contents}");
     assert!(contents.contains("memory: project"), "{contents}");
     assert!(contents.ends_with("You review code.\n"), "{contents}");
 
@@ -2339,14 +2339,20 @@ fn agents_create_edit_and_delete_round_trip_through_agent_files() {
         String::from_utf8_lossy(&duplicate.stderr)
     );
 
-    let edited = run(&["agents", "edit", "parity-reviewer", "--model", "haiku"]);
+    let edited = run(&[
+        "agents",
+        "edit",
+        "parity-reviewer",
+        "--model",
+        "Lab/Small.v2",
+    ]);
     assert!(
         edited.status.success(),
         "{}",
         String::from_utf8_lossy(&edited.stderr)
     );
     let contents = std::fs::read_to_string(&path).unwrap();
-    assert!(contents.contains("model: haiku"), "{contents}");
+    assert!(contents.contains("model: Lab/Small.v2"), "{contents}");
     assert!(contents.contains("tools: Read, Grep"), "{contents}");
 
     let tiered = run(&["agents", "edit", "parity-reviewer", "--model-tier", "fast"]);
@@ -2387,6 +2393,15 @@ fn agents_create_edit_and_delete_round_trip_through_agent_files() {
             .status
             .success()
     );
+    for retired in ["sonnet", "opus", "haiku", "fable"] {
+        let refused = run(&["agents", "edit", "parity-reviewer", "--model", retired]);
+        assert!(!refused.status.success(), "{retired} must be refused");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains("retired model-family"),
+            "{}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+    }
     let raw = std::fs::read_to_string(&path).unwrap();
     assert!(
         raw.contains("model: fast\n") && !raw.contains("modelTier:"),
@@ -2415,12 +2430,12 @@ fn agents_command_lists_project_definitions_and_shadowed_builtins() {
     .unwrap();
     std::fs::write(
         agents.join("reviewer.md"),
-        "---\nname: reviewer\ndescription: Review code\nmodel: sonnet\nmemory: project\n---\nReview",
+        "---\nname: reviewer\ndescription: Review code\nmodelTier: balance\nmemory: project\n---\nReview",
     )
     .unwrap();
     std::fs::write(
         agents.join("explore.md"),
-        "---\nname: Explore\ndescription: Project explorer\nmodel: sonnet\n---\nExplore",
+        "---\nname: Explore\ndescription: Project explorer\nmodelTier: balance\n---\nExplore",
     )
     .unwrap();
     // `Explore` is not a built-in in this build: `feature('BUILTIN_EXPLORE_PLAN_AGENTS')`
@@ -2429,7 +2444,7 @@ fn agents_command_lists_project_definitions_and_shadowed_builtins() {
     // is actually unconditional instead.
     std::fs::write(
         agents.join("statusline.md"),
-        "---\nname: statusline-setup\ndescription: Project status line\nmodel: haiku\n---\nStatus",
+        "---\nname: statusline-setup\ndescription: Project status line\nmodelTier: fast\n---\nStatus",
     )
     .unwrap();
 
@@ -2586,7 +2601,7 @@ fn agents_command_respects_the_process_wide_setting_sources_flag() {
     std::fs::create_dir_all(&agents).unwrap();
     std::fs::write(
         agents.join("probe-reviewer.md"),
-        "---\nname: probe-reviewer\ndescription: Source-filtering probe\nmodel: sonnet\n---\nReview",
+        "---\nname: probe-reviewer\ndescription: Source-filtering probe\nmodelTier: balance\n---\nReview",
     )
     .unwrap();
     let run = |args: &[&str]| {

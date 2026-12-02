@@ -66,6 +66,10 @@ impl Call {
     ) -> Vec<Line<'static>> {
         let room = usize::from(width);
         let marker = TranscriptKind::ToolUse.marker_for_width(room);
+        let status = (room >= 56)
+            .then(|| design::tool_status(theme, failed.map(|failed| !failed)))
+            .flatten();
+        let status_width = status.as_ref().map_or(0, |(text, _)| band_width(text) + 2);
         let mut label_style = theme
             .style(match failed {
                 Some(true) => "error",
@@ -88,13 +92,24 @@ impl Call {
             self.name,
             if tail.is_some() { "" } else { ")" }
         );
-        let clipped = truncate_to_width(&text, room.saturating_sub(band_width(marker)));
+        let body_room = room.saturating_sub(band_width(marker) + status_width);
+        let clipped = truncate_to_width(&text, body_room.max(1));
         let mut spans = vec![Span::styled(marker, label_style)];
         if let Some(body) = clipped.strip_prefix(&self.name) {
             spans.push(Span::styled(self.name.clone(), name_style));
             spans.push(Span::raw(body.to_owned()));
         } else {
             spans.push(Span::styled(clipped, name_style));
+        }
+        let used: usize = spans.iter().map(Span::width).sum();
+        if status_width > 0
+            && let Some((text, style)) = status
+        {
+            let gap = room.saturating_sub(used + band_width(&text));
+            if gap >= 1 {
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.push(Span::styled(text, style));
+            }
         }
         let mut rows = vec![Line::from(spans)];
         if let Some(tail) = tail {
@@ -265,7 +280,24 @@ mod tests {
             for level in 0..=3 {
                 for (width, marker) in [(47, "◇ "), (48, "Tool: "), (80, "Tool: ")] {
                     let rows = call.rows(width, &theme, level, failed);
-                    assert_eq!(rows[0].to_string(), format!("{marker}PowerShell(one"));
+                    let expected_status = match failed {
+                        Some(true) => "\u{2717} failed",
+                        Some(false) => "\u{2713} done",
+                        None => "\u{25cc} running",
+                    };
+                    let head = rows[0].to_string();
+                    assert!(
+                        head.starts_with(&format!("{marker}PowerShell(one")),
+                        "{head}"
+                    );
+                    if width >= 56 {
+                        assert!(
+                            head.trim_end().ends_with(expected_status),
+                            "{width}: {head:?}"
+                        );
+                    } else {
+                        assert_eq!(head, format!("{marker}PowerShell(one"));
+                    }
                     assert_eq!(
                         rows[1].to_string(),
                         format!("{}two…)", " ".repeat(band_width(marker) + 11))

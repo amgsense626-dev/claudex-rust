@@ -323,12 +323,32 @@ Model selection                          Effort selection
         ↓                                        ↓
   Provider deployment                       RichOptions.effort
         ↓                                        ↓
-  ApiClient request                         Provider adapter fields
+  ApiClient request                         Thinking/effort intent
+                                            (off | auto | level | budget)
+                                                 |
+                                            request_options
+                                            (operator off, capability,
+                                             zero/conflict errors)
+                                                 |
+                                            provider adapter
                                             (output_config.effort,
-                                             reasoning_effort, thinking budget)
+                                             reasoning/effort,
+                                             thinking/budget_tokens)
+                                                 |
+                                            final wire clamp
+                                                 |
+                                            EffortReport from wire
 ```
 
-Known model IDs consult `ModelCatalog` for capabilities and limits; unknown IDs use the conservative descriptor or the owning module's legacy fallback. Model and effort are resolved for the next request, so an in-flight request is never restarted by `/effort` or `/model`.
+**Precedence.** Environment `CLAUDE_CODE_EFFORT_LEVEL` is highest: a concrete level overrides the in-process choice, while `auto`/`unset` explicitly masks it and leaves the level unset. Otherwise the in-process choice wins, in this order: `/effort` over `--effort`, then the selected agent's `effort`, then `--thinking enabled` implied `high`. If none is present, saved `effortLevel` (or the Rust-only disabled marker) applies; otherwise effort is auto. `none` is a hard off signal. `max` is sent unchanged.
+
+**Thinking budget.** `--max-thinking-tokens`, settings, and `MAX_THINKING_TOKENS` resolve to at most one budget. An explicit request budget outranks the environment fallback, including `MAX_THINKING_TOKENS=0`; a zero budget is rejected at the request boundary rather than silently disabling a positive caller budget. Explicit `adaptive` carries no numeric budget (legacy discards it). `CLAUDE_CODE_DISABLE_THINKING` is a final hard off; when it is set, the level, thinking mode, and budget are removed before the adapter runs.
+
+**Provider mapping.** Anthropic Messages uses `output_config.effort` for a named level and `thinking.budget_tokens` for manual thinking. OpenAI Chat standard uses `max_completion_tokens` plus `reasoning_effort`; Responses uses `max_output_tokens` plus `reasoning.effort`. Gateway Chat uses `enable_thinking` and may carry `thinking_budget`. Numeric effort retains legacy compatibility: Responses maps it to `high`, Gemini maps it to 8192, and Anthropic rejects it with an actionable budget hint. A budget is clamped below the actual output cap; the Anthropic 1024 floor is applied only when the cap can carry it. When the cap cannot hold a valid budget, the wire degrades to adaptive/off and the report follows that wire result.
+
+**Retry behavior.** A `max_tokens` context-overflow retry lowers the output ceiling. The next attempt rebuilds the provider body, so a budget generated or clamped from the old ceiling is recomputed against the new one. A cached Chat effort rejection is scoped to the gateway origin and model; `/effort`, a model swap, or a provider rebuild clears it before the next request. An in-flight request is never restarted by `/effort` or `/model`.
+
+Known model IDs consult `ModelCatalog` for capabilities and limits; unknown IDs use the conservative descriptor or the owning module's legacy fallback. Effort availability is checked with the same provider/model tuple used by the adapter. If a model does not support effort, the request omits the field and the report says unavailable instead of claiming agreement; no silently cached downgrade is kept.
 
 ### Session Listing Flow (Index)
 

@@ -252,6 +252,11 @@ impl AgentModelRoutes {
         let Some(id) = id.filter(|value| !value.eq_ignore_ascii_case("inherit")) else {
             return Ok(parent.to_owned());
         };
+        if super::is_reserved_legacy_family_name(id) && !super::legacy_model_migration_enabled() {
+            bail!(
+                "model '{id}' is a retired model-family name; use modelTier: fast|balance|quality, a configured modelAliases key, or an exact deployment ID"
+            );
+        }
         let model = self.resolve_reference(id, parent, kind)?;
         Ok(crate::agents::bedrock_inherit_parent_region_prefix(
             &model,
@@ -284,6 +289,7 @@ mod tests {
 
     #[test]
     fn agent_model_names_are_opaque_until_an_alias_is_configured() {
+        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
         let routes = AgentModelRoutes::from_settings(
             &json!({
                 "modelSelection": {
@@ -294,19 +300,21 @@ mod tests {
             }),
             &settings(),
         );
-        for reference in [
-            "haiku",
-            "sonnet[1m]",
-            "claude-opus-4-1-20250805",
-            "fable",
-            "fast",
-        ] {
+        for reference in ["claude-opus-4-1-20250805", "Lab/Custom:V2", "fast"] {
             assert_eq!(
                 routes
                     .resolve(Some(reference), "Parent/Model", ProviderKind::Anthropic)
                     .unwrap(),
                 reference,
                 "{reference} must not be rewritten without a configured alias"
+            );
+        }
+        for retired in ["haiku", "sonnet[1m]", "fable"] {
+            assert!(
+                routes
+                    .resolve(Some(retired), "Parent/Model", ProviderKind::Anthropic)
+                    .is_err(),
+                "{retired} must be refused until the migration switch is on"
             );
         }
     }
@@ -339,6 +347,7 @@ mod tests {
 
     #[test]
     fn custom_model_ids_remain_literal_and_unmapped_tiers_inherit() {
+        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
         // `model` is an opaque deployment reference; only `model_tier` (or a
         // configured alias) selects a capability.
         let routes = AgentModelRoutes::from_settings(&json!({}), &settings());
@@ -352,11 +361,49 @@ mod tests {
                 .unwrap(),
             "Org/Custom:Suffix"
         );
+        assert!(
+            routes
+                .resolve(Some("sonnet"), "Parent/Model", ProviderKind::Anthropic)
+                .is_err()
+        );
+        // A capability name in `model` is not silently expanded: only
+        // `model_tier` selects a capability.
+        assert_eq!(
+            routes
+                .resolve(Some("balance"), "Parent/Model", ProviderKind::Anthropic)
+                .unwrap(),
+            "balance"
+        );
+    }
+
+    #[test]
+    fn retired_family_names_are_rejected_until_the_migration_switch_is_on() {
+        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        let routes = AgentModelRoutes::from_settings(
+            &json!({"modelSelection": {"balance": "Org/Balance"}}),
+            &settings(),
+        );
+        assert!(
+            routes
+                .resolve(Some("sonnet"), "Parent/Model", ProviderKind::Anthropic)
+                .is_err(),
+            "without migration a retired family name is refused, not sent verbatim"
+        );
+        drop(_migration);
+        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
         assert_eq!(
             routes
                 .resolve(Some("sonnet"), "Parent/Model", ProviderKind::Anthropic)
                 .unwrap(),
-            "sonnet"
+            "sonnet",
+            "an Agent model field stays opaque even under migration"
+        );
+        assert_eq!(
+            routes
+                .resolve(Some("balance"), "Parent/Model", ProviderKind::Anthropic)
+                .unwrap(),
+            "balance",
+            "the opaque model field never expands a capability name"
         );
     }
 }

@@ -58,6 +58,7 @@
 use std::sync::OnceLock;
 
 use crate::api::ProviderKind;
+use crate::model_tiers::ModelTier;
 
 /// Capability bits used by the legacy gates this phase wires.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -349,6 +350,93 @@ pub(crate) fn catalog() -> &'static ModelCatalog {
 
 fn builtin() -> &'static ModelCatalog {
     BUILTIN.get_or_init(ModelCatalog::builtin)
+}
+
+/// First-party deployment used for a capability when nothing configures one.
+///
+/// This is the only production table that spells out the shipped deployment
+/// IDs for the three capability tiers. Selection, display, and Agent code ask
+/// for a tier instead of naming a model family.
+pub(crate) fn builtin_id_for_tier(kind: ProviderKind, tier: ModelTier) -> Option<&'static str> {
+    let first_party = match tier {
+        ModelTier::Fast => "claude-haiku-4-5-20251001",
+        ModelTier::Balance => "claude-sonnet-4-6",
+        ModelTier::Quality => "claude-opus-4-6",
+    };
+    Some(match kind {
+        ProviderKind::Bedrock if tier == ModelTier::Balance => {
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+        }
+        ProviderKind::Vertex if tier == ModelTier::Balance => "claude-sonnet-4-5@20250929",
+        ProviderKind::Bedrock if tier == ModelTier::Fast => {
+            "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+        }
+        ProviderKind::Vertex if tier == ModelTier::Fast => "claude-haiku-4-5@20251001",
+        ProviderKind::Bedrock if tier == ModelTier::Quality => "us.anthropic.claude-opus-4-6-v1",
+        _ => first_party,
+    })
+}
+
+/// Map a first-party canonical deployment ID to the spelling a provider needs.
+pub(crate) fn provider_model_id<'a>(kind: ProviderKind, canonical: &'a str) -> &'a str {
+    match (kind, canonical) {
+        (ProviderKind::Bedrock, "claude-sonnet-4-6") => "us.anthropic.claude-sonnet-4-6",
+        (ProviderKind::Bedrock, "claude-sonnet-4-5-20250929") => {
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+        }
+        (ProviderKind::Bedrock, "claude-haiku-4-5-20251001") => {
+            "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+        }
+        (ProviderKind::Bedrock, "claude-opus-4-6") => "us.anthropic.claude-opus-4-6-v1",
+        (ProviderKind::Vertex, "claude-sonnet-4-5-20250929") => "claude-sonnet-4-5@20250929",
+        (ProviderKind::Vertex, "claude-haiku-4-5-20251001") => "claude-haiku-4-5@20251001",
+        _ => canonical,
+    }
+}
+
+/// The capability a shipped tier default stands for. Used only for display:
+/// selection always starts from a tier or an explicit deployment.
+pub(crate) fn tier_for_builtin_id(reference: &str) -> Option<ModelTier> {
+    let base = reference.trim();
+    let base = base.strip_suffix(']').map_or(base, |trimmed| {
+        trimmed
+            .rfind('[')
+            .map_or(base, |open| base[..open].trim_end())
+    });
+    match base {
+        "claude-haiku-4-5-20251001"
+        | "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+        | "claude-haiku-4-5@20251001" => Some(ModelTier::Fast),
+        "claude-sonnet-4-6"
+        | "us.anthropic.claude-sonnet-4-6"
+        | "claude-sonnet-4-5-20250929"
+        | "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+        | "claude-sonnet-4-5@20250929" => Some(ModelTier::Balance),
+        "claude-opus-4-6" | "us.anthropic.claude-opus-4-6-v1" => Some(ModelTier::Quality),
+        _ => None,
+    }
+}
+
+/// Defaults the retired `ANTHROPIC_DEFAULT_*` variables replaced. Kept for the
+/// explicit `CLAUDEX_LEGACY_MODEL_MIGRATION` boundary only.
+pub(crate) fn legacy_default_ids(kind: ProviderKind) -> (&'static str, &'static str, &'static str) {
+    match kind {
+        ProviderKind::Bedrock => (
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "us.anthropic.claude-opus-4-6-v1",
+            "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        ),
+        ProviderKind::Vertex => (
+            "claude-sonnet-4-5@20250929",
+            "claude-opus-4-6",
+            "claude-haiku-4-5@20251001",
+        ),
+        _ => (
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+            "claude-haiku-4-5-20251001",
+        ),
+    }
 }
 
 fn builtin_entries() -> Vec<CatalogEntry> {

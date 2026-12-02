@@ -236,9 +236,20 @@ pub fn symlink_file(target: impl AsRef<std::path::Path>, link: impl AsRef<std::p
 /// One static for the whole binary is the only shape that can work, because the
 /// resource is the process environment, not a value owned by any module.
 pub fn process_env_guard() -> std::sync::MutexGuard<'static, ()> {
-    // Share the same lock as `env_guard::EnvGuard`; two independent mutexes let
-    // a setter in one test race a reader in another.
-    crate::env_guard::lock_test_env()
+    lock_test_env()
+}
+
+/// The one process-wide test-environment lock.
+///
+/// This lives here, not in `env_guard`, because this file is also `include!`d
+/// into integration-test crates, whose root has no `env_guard` module. The
+/// bin's `env_guard::EnvGuard` delegates to this function under `cfg(test)` so
+/// both helper families still serialise against the same mutex.
+pub fn lock_test_env() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// Assert that a test's [`process_env_guard`] was actually released.

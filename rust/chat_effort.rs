@@ -21,6 +21,38 @@ pub(crate) enum EffortReport {
     Unavailable,
 }
 
+/// One resolved request plan for thinking and effort.
+///
+/// The report is derived from the same fields the wire adapter will emit, not
+/// from a second interpretation of `RichOptions`. Protocol-specific adapters
+/// still decide *where* a field goes; this type decides *what* survived
+/// resolution (off, a level, a budget, both, or nothing).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EffortPlan {
+    pub(crate) level: Option<String>,
+    pub(crate) budget: Option<u64>,
+    pub(crate) off: bool,
+    pub(crate) switch_only: bool,
+}
+
+impl EffortPlan {
+    pub(crate) fn report(&self) -> EffortReport {
+        if self.off {
+            return EffortReport::Off;
+        }
+        match (&self.level, self.budget) {
+            (Some(level), Some(tokens)) => EffortReport::RequestedWithBudget {
+                level: level.clone(),
+                tokens,
+            },
+            (Some(level), None) => EffortReport::Requested(level.clone()),
+            (None, Some(tokens)) => EffortReport::Budget(tokens),
+            (None, None) if self.switch_only => EffortReport::SwitchOnly,
+            (None, None) => EffortReport::Auto,
+        }
+    }
+}
+
 impl EffortReport {
     pub(crate) fn requested_level(&self) -> Option<&str> {
         match self {
@@ -133,6 +165,17 @@ impl GatewaySupport {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+
+    /// Clear rejections that belong to a different model. Called after a live
+    /// model swap so the next request can negotiate from scratch without
+    /// discarding unrelated cache entries.
+    pub(super) fn clear_rejections_for(&self, model: &str) {
+        let key = self.rejection_key(model);
+        self.rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
 }
 
 pub(super) fn explicitly_off(options: &RichOptions) -> bool {
@@ -140,10 +183,60 @@ pub(super) fn explicitly_off(options: &RichOptions) -> bool {
         || options.reasoning_effort.as_deref() == Some("none")
         || crate::config::env_truthy("CLAUDE_CODE_DISABLE_THINKING")
         || (options.thinking_mode.is_none()
+            && options.thinking_budget_tokens.is_none()
             && std::env::var("MAX_THINKING_TOKENS").is_ok_and(|raw| {
                 !raw.is_empty()
                     && !crate::compact::js_parse_int_radix10(&raw).is_some_and(|n| n > 0)
             }))
+}
+
+/// The budget intent shared by every wire.
+///
+/// - Explicit `adaptive` never carries a budget (legacy discards it).
+/// - Explicit `enabled` carries a positive budget, otherwise it is adaptive.
+/// - With no mode, `thinking_budget_tokens` is a caller-supplied budget.
+/// - `MAX_THINKING_TOKENS` is only a fallback when the caller supplied no
+///   budget at all. It is not allowed to override an explicit CLI budget.
+pub(super) fn requested_budget(
+    options: &RichOptions,
+    max_thinking_tokens: Option<i64>,
+) -> Option<u64> {
+    match options.thinking_mode.as_deref() {
+        Some("disabled" | "adaptive") => None,
+        Some("enabled") => options.thinking_budget_tokens.filter(|tokens| *tokens > 0),
+        Some(_) => None,
+        None => options
+            .thinking_budget_tokens
+            .filter(|tokens| *tokens > 0)
+            .or_else(|| {
+                max_thinking_tokens
+                    .filter(|tokens| *tokens > 0)
+                    .map(|tokens| tokens as u64)
+            }),
+    }
+}
+
+/// Resolve the budget after the transport's value has undergone the same
+/// provider-specific cap transform as the builder. `max_tokens` here is the
+/// canonical request cap; OpenAI-family bodies cap it at 8192.
+pub(super) fn effective_request_budget(
+    kind: ProviderKind,
+    options: &RichOptions,
+    max_thinking_tokens: Option<i64>,
+    max_tokens: u32,
+    minimum: u64,
+) -> Option<u64> {
+    let requested = requested_budget(options, max_thinking_tokens)?;
+    let cap = match kind {
+        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses | ProviderKind::Gemini => {
+            max_tokens.min(8192)
+        }
+        _ => max_tokens,
+    };
+    if u64::from(cap) <= minimum {
+        return None;
+    }
+    Some(requested.min(u64::from(cap - 1)).max(minimum))
 }
 
 fn standard_level(options: &RichOptions) -> Result<Option<&str>> {
@@ -166,6 +259,8 @@ pub(super) fn standard_report(
 ) -> Result<EffortReport> {
     Ok(match standard_level(options)? {
         Some("none") => EffortReport::Off,
+        // \(kind, model\) is the same tuple the adapter uses; a non-none level
+        // must not be reported as "requested" if the wire omitted it.
         Some(level) if level == "max" || super::model_supports_effort_for_provider(model, kind) => {
             EffortReport::Requested(level.into())
         }
@@ -574,6 +669,76 @@ mod tests {
         assert_eq!(bound_budget(10, &json!(100), 1024).unwrap(), None);
         assert_eq!(bound_budget(1023, &json!(2048), 1024).unwrap(), Some(1024));
         assert_eq!(bound_budget(9000, &json!(2048), 1024).unwrap(), Some(2047));
+        assert_eq!(bound_budget(9000, &json!(1), 1024).unwrap(), None);
+    }
+
+    #[test]
+    fn requested_budget_prefers_the_caller_and_never_revives_adaptive() {
+        let explicit = |mode: Option<&str>, budget: Option<u64>| RichOptions {
+            thinking_mode: mode.map(str::to_owned),
+            thinking_budget_tokens: budget,
+            ..Default::default()
+        };
+        assert_eq!(
+            requested_budget(&explicit(None, Some(2048)), Some(0)),
+            Some(2048)
+        );
+        assert_eq!(
+            requested_budget(&explicit(None, Some(2048)), Some(4096)),
+            Some(2048),
+            "MAX_THINKING_TOKENS is a fallback, not an override"
+        );
+        assert_eq!(
+            requested_budget(&explicit(None, None), Some(4096)),
+            Some(4096)
+        );
+        assert_eq!(requested_budget(&explicit(None, None), Some(0)), None);
+        assert_eq!(
+            requested_budget(&explicit(Some("adaptive"), Some(2048)), Some(4096)),
+            None,
+            "adaptive must not resurrect a budget"
+        );
+        assert_eq!(
+            requested_budget(&explicit(Some("disabled"), Some(2048)), Some(4096)),
+            None
+        );
+        assert_eq!(
+            requested_budget(&explicit(Some("enabled"), Some(2048)), Some(0)),
+            Some(2048)
+        );
+    }
+
+    #[test]
+    fn effective_budget_uses_the_final_wire_cap() {
+        let options = RichOptions {
+            thinking_budget_tokens: Some(10_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_request_budget(ProviderKind::OpenAiChat, &options, None, 32_000, 1),
+            Some(8191),
+            "OpenAI-family bodies cap the wire at 8192"
+        );
+        assert_eq!(
+            effective_request_budget(
+                ProviderKind::Anthropic,
+                &RichOptions {
+                    thinking_mode: Some("enabled".into()),
+                    thinking_budget_tokens: Some(1023),
+                    ..Default::default()
+                },
+                None,
+                2048,
+                1024,
+            ),
+            Some(1024),
+            "Anthropic's floor is applied after the cap transform"
+        );
+        assert_eq!(
+            effective_request_budget(ProviderKind::Anthropic, &options, None, 1024, 1024,),
+            None,
+            "a cap at the floor cannot hold a valid budget"
+        );
     }
 
     #[test]

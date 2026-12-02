@@ -1150,7 +1150,7 @@ fn format_price_pair(input: f64, output: f64) -> String {
 /// model, which is what `model.ts:371-380` does when the setting is null.
 fn render_model_display(defaults: &ModelDefaults, model: &str) -> String {
     if model == "opusplan" {
-        return "Opus 4.6 in plan mode, else Sonnet 4.6".to_owned();
+        return "Quality in plan mode, else Balance".to_owned();
     }
     let resolved = if model.trim().is_empty() {
         defaults.default_model()
@@ -1187,12 +1187,13 @@ fn fast_mode_notice(
     if !enabled || !org_entitled || client.provider() != ProviderKind::Anthropic {
         return None;
     }
-    let model = crate::attribution::public_model_display_name("claude-opus-4-6", false)
-        .unwrap_or_else(|| "claude-opus-4-6".to_owned());
+    let fast_model = defaults.default_for_tier(ModelTier::Quality);
+    let model = crate::attribution::public_model_display_name(fast_model, false)
+        .unwrap_or_else(|| fast_model.clone());
     let main_model = selected_model
         .map(str::to_owned)
         .unwrap_or_else(|| defaults.default_model());
-    let supported = crate::api::canonical_model_name(&main_model).contains("opus-4-6");
+    let supported = crate::api::model_supports_fast_mode(&main_model);
     if fast_mode && supported {
         return Some(FastModeNotice::On { model });
     }
@@ -1347,6 +1348,9 @@ impl ModelEnvironment {
     pub(crate) fn read() -> Self {
         let names = [
             "ANTHROPIC_MODEL",
+            "CLAUDEX_MODEL_FAST",
+            "CLAUDEX_MODEL_BALANCE",
+            "CLAUDEX_MODEL_QUALITY",
             // `getDefaultMainLoopModelSetting`'s ant branch and the ant-model
             // alias resolution both test `process.env.USER_TYPE === 'ant'`
             // (`model.ts:197`, `antModels.ts:35`), so the identity has to be
@@ -1610,19 +1614,69 @@ fn snake_case(name: &str) -> String {
 
 impl ModelDefaults {
     fn new(kind: ProviderKind, settings: &Value, env: &ModelEnvironment) -> Self {
-        // `getDefaultSonnetModel()` (`model.ts:136-145`), `getDefaultOpusModel()`
-        // (`:121-133`) and `getDefaultHaikuModel()` (`:146-154`) all test the
-        // variable with a bare JS `if (process.env.ANTHROPIC_DEFAULT_*_MODEL)`.
-        // That is a TRUTHINESS test, so a present-but-EMPTY variable is falsy and
-        // falls through to `modelOverrides` and then the built-in default.
-        // `env.get` returns `Some("")` for such a variable, and taking it
-        // verbatim made the chosen model the empty string — which
-        // `config.rs:574` then rejects with the fatal `model cannot be empty`.
-        // Measured: a harness that exports empty `ANTHROPIC_DEFAULT_*_MODEL`
-        // placeholders (this desktop app does, for all five tiers) turned every
-        // unconfigured run into that error. Only the empty string is filtered:
-        // JS treats `" "` as truthy, so whitespace must NOT fall through.
-        let model = |canonical: &str, third: &str, variable: &str| {
+        // Capability defaults. The deployment IDs live in the model catalog,
+        // not in this module: `modelSelection` and the generic
+        // `CLAUDEX_MODEL_{FAST,BALANCE,QUALITY}` variables are the supported
+        // inputs. The retired ANTHROPIC_DEFAULT_*_MODEL names are read only by
+        // the explicit migration boundary below.
+        let capability = |tier: ModelTier| {
+            let tier_name = tier.as_str();
+            env.get(&format!("CLAUDEX_MODEL_{}", tier_name.to_ascii_uppercase()))
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let entry = &settings["modelSelection"][tier_name];
+                    entry
+                        .as_str()
+                        .or_else(|| entry.get("model").and_then(Value::as_str))
+                        .filter(|value| !value.trim().is_empty())
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    let canonical = crate::model_catalog::builtin_id_for_tier(kind, tier)?;
+                    settings["modelOverrides"]
+                        .get(canonical)
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            Some(
+                                crate::model_catalog::provider_model_id(kind, canonical).to_owned(),
+                            )
+                        })
+                })
+                .unwrap_or_default()
+        };
+        let balance_canonical =
+            crate::model_catalog::builtin_id_for_tier(kind, ModelTier::Balance).unwrap_or_default();
+        Self {
+            balance: capability(ModelTier::Balance),
+            current_balance: settings["modelOverrides"]
+                .get(balance_canonical)
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| crate::model_catalog::provider_model_id(kind, balance_canonical))
+                .to_owned(),
+            quality: capability(ModelTier::Quality),
+            fast: capability(ModelTier::Fast),
+            settings: settings.clone(),
+            tier: AccountTier::from_env(kind, env),
+            legacy_remap: !env.truthy("CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP"),
+        }
+        .with_legacy_model_env(kind, settings, env)
+    }
+
+    /// The single migration boundary for the retired `ANTHROPIC_DEFAULT_*`
+    /// variables. Only reached when `CLAUDEX_LEGACY_MODEL_MIGRATION` is on.
+    fn with_legacy_model_env(
+        mut self,
+        kind: ProviderKind,
+        settings: &Value,
+        env: &ModelEnvironment,
+    ) -> Self {
+        if !crate::model_tiers::legacy_model_migration_enabled() {
+            return self;
+        }
+        let model = |canonical: &str, variable: &str| {
             env.get(variable)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
@@ -1631,55 +1685,17 @@ impl ModelDefaults {
                         .get(canonical)
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
-                        .unwrap_or(third)
-                        .to_owned()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            crate::model_catalog::provider_model_id(kind, canonical).to_owned()
+                        })
                 })
         };
-        let (balance, quality, fast) = match kind {
-            ProviderKind::Bedrock => (
-                "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-                "us.anthropic.claude-opus-4-6-v1",
-                "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-            ),
-            ProviderKind::Vertex => (
-                "claude-sonnet-4-5@20250929",
-                "claude-opus-4-6",
-                "claude-haiku-4-5@20251001",
-            ),
-            _ => (
-                "claude-sonnet-4-6",
-                "claude-opus-4-6",
-                "claude-haiku-4-5-20251001",
-            ),
-        };
-        Self {
-            balance: model(
-                if first_party(kind) {
-                    "claude-sonnet-4-6"
-                } else {
-                    "claude-sonnet-4-5-20250929"
-                },
-                balance,
-                "ANTHROPIC_DEFAULT_SONNET_MODEL",
-            ),
-            current_balance: settings["modelOverrides"]
-                .get("claude-sonnet-4-6")
-                .and_then(Value::as_str)
-                .unwrap_or(match kind {
-                    ProviderKind::Bedrock => "us.anthropic.claude-sonnet-4-6",
-                    _ => "claude-sonnet-4-6",
-                })
-                .to_owned(),
-            quality: model("claude-opus-4-6", quality, "ANTHROPIC_DEFAULT_OPUS_MODEL"),
-            fast: model(
-                "claude-haiku-4-5-20251001",
-                fast,
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-            ),
-            settings: settings.clone(),
-            tier: AccountTier::from_env(kind, env),
-            legacy_remap: !env.truthy("CLAUDE_CODE_DISABLE_LEGACY_MODEL_REMAP"),
-        }
+        let (balance, quality, fast) = crate::model_catalog::legacy_default_ids(kind);
+        self.balance = model(balance, "ANTHROPIC_DEFAULT_SONNET_MODEL");
+        self.quality = model(quality, "ANTHROPIC_DEFAULT_OPUS_MODEL");
+        self.fast = model(fast, "ANTHROPIC_DEFAULT_HAIKU_MODEL");
+        self
     }
 
     /// Attach the account tier. Separate from [`Self::new`] so the many
@@ -1706,6 +1722,8 @@ impl ModelDefaults {
     /// capability through `modelSelection` lets every provider bind its own
     /// deployment.
     fn default_model_setting(&self) -> String {
+        // Capability names, never a vendor family. The paid-plan ladder picks a
+        // tier; `modelSelection` or `CLAUDEX_MODEL_*` decides the deployment.
         if self.tier.ant {
             return format!("{}[1m]", ModelTier::Quality.as_str());
         }
@@ -3690,6 +3708,7 @@ mod tests {
     /// `aliases.ts:3-18` and `context.ts:43-80`.
     #[test]
     fn is_model_alias_matches_the_legacy_list_and_disabled_context_rule() {
+        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
         for alias in [
             "sonnet",
             "opus",
@@ -3715,6 +3734,20 @@ mod tests {
              the string and is not one of the literal [1m] entries"
         );
         assert!(!is_model_alias("sonnet[20250929]", true));
+    }
+
+    #[test]
+    fn retired_family_aliases_are_not_aliases_without_migration() {
+        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        for alias in ["sonnet", "opus", "haiku", "fable", "sonnet[1m]", "opus[1m]"] {
+            assert!(
+                !is_model_alias(alias, false),
+                "{alias:?} is retired and must not be a first-class alias"
+            );
+        }
+        // Role aliases are provider-neutral and stay valid.
+        assert!(is_model_alias("best", false));
+        assert!(is_model_alias("plan", false));
     }
 
     /// `handleValidationError` (`validateModel.ts:95-148`) and

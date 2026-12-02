@@ -14,7 +14,7 @@ use super::{
     input_prefix, transcript_body_rows, transcript_footer, transcript_frame_height,
     transcript_has_chrome, truncate_to_width,
 };
-pub(super) mod design;
+pub(in crate::tty) mod design;
 mod find_bar;
 mod messages;
 mod transcript_cache;
@@ -239,11 +239,11 @@ pub(super) fn render_with_transcript_rows(
             ),
         };
     }
-    let (lines, caret, _) = prompt_layout(state, width, now);
-    let area = Rect::new(0, 0, width, lines.len() as u16);
+    let layout = prompt_layout(state, width, now);
+    let area = Rect::new(0, 0, width, layout.lines.len() as u16);
     let mut buffer = Buffer::empty(area);
-    Paragraph::new(lines).render(area, &mut buffer);
-    Rendered::new(buffer, caret)
+    Paragraph::new(layout.lines).render(area, &mut buffer);
+    Rendered::new(buffer, layout.caret)
 }
 
 fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
@@ -470,15 +470,11 @@ pub(super) fn inline_row_limit(terminal_height: u16) -> usize {
 }
 
 fn surface_row_limit(state: &InteractiveState) -> usize {
-    let available = inline_row_limit(state.size.1);
-    if state.screen == Screen::Prompt && state.chrome && !state.show_welcome {
-        // After submit, the conversation lives in terminal scrollback above this block.
-        // Leave up to six rows visible while keeping five for a focused, paged dialog.
-        let history_rows = (available / 4).min(6).min(available.saturating_sub(5));
-        available - history_rows
-    } else {
-        available
-    }
+    // The prompt shares its budget with the transcript preview inside
+    // `prompt_layout`, so the component that owns the rows also enforces the
+    // cap. Keeping a second "reserve six rows for scrollback" subtraction here
+    // charged the same rows twice and shrank the composer on every busy turn.
+    inline_row_limit(state.size.1)
 }
 
 /// The inline surface's row budget, derived in one place so [`render`] and
@@ -497,6 +493,14 @@ struct LayoutPlan {
     limit: usize,
     /// Rows the composer may grow to before it starts windowing.
     input_rows: usize,
+}
+
+struct PromptLayout {
+    lines: Vec<Line<'static>>,
+    caret: Option<(u16, u16)>,
+    /// The welcome header's rows inside `lines`, used by the submit path to
+    /// commit the banner after the viewport has been erased.
+    header: Range<usize>,
 }
 
 impl LayoutPlan {
@@ -579,11 +583,7 @@ pub(super) fn wrap_dialog_lines(line: Line<'static>, width: u16) -> Vec<Line<'st
     rows
 }
 
-fn prompt_layout(
-    state: &InteractiveState,
-    width: u16,
-    now: Instant,
-) -> (Vec<Line<'static>>, Option<(u16, u16)>, usize) {
+fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLayout {
     let plan = LayoutPlan::for_state(state);
     let limit = plan.limit;
     let layout = state.input.visual_layout_for(width, state.chrome);
@@ -629,18 +629,65 @@ fn prompt_layout(
     }
     let panel_rows = panel.len().min(spare);
     spare -= panel_rows;
+    let status_bar = if state.chrome && !state.show_welcome && limit >= 4 {
+        vec![design::session_status_bar(state, width)]
+    } else {
+        Vec::new()
+    };
+    spare = spare.saturating_sub(status_bar.len());
+    let preview_budget = if state.chrome
+        && !state.show_welcome
+        && !state.transcript.is_empty()
+        && !state.multiline.active()
+        && !state.help_open
+        && state.suggestions.is_empty()
+        && state.search.is_none()
+    {
+        design::transcript_preview_budget(width, spare).min(spare.saturating_sub(2))
+    } else {
+        0
+    };
+    let preview = if preview_budget > 0 {
+        transcript_preview_rows(state, width, preview_budget)
+    } else {
+        Vec::new()
+    };
+    spare = spare.saturating_sub(preview.len());
     let header = if state.chrome && state.show_welcome && spare > 0 {
         chrome_header(state, width, spare)
     } else {
         Vec::new()
     };
-    let header_rows = header.len();
-    spare -= header_rows;
+    spare = spare.saturating_sub(header.len());
     let borders = state.chrome && design::show_editor_frame(width) && spare >= 2;
     spare -= usize::from(borders) * 2;
-    let mut lines = header;
-    lines.extend(progress.into_iter().take(progress_rows));
-    lines.extend(panel.into_iter().take(panel_rows));
+    let sections = design::PromptSections {
+        status: !status_bar.is_empty(),
+        preview: preview.len(),
+        progress: progress_rows,
+        panel: panel_rows,
+        header: header.len(),
+        editor: input_rows + usize::from(borders) * 2,
+        footer: footer.len(),
+    }
+    .compact_to(limit);
+    debug_assert!(
+        sections.rows() <= limit,
+        "prompt sections overran the surface: {sections:?} > {limit}"
+    );
+    let mut status_bar = status_bar;
+    if !sections.status {
+        status_bar.clear();
+    }
+    let preview: Vec<_> = preview.into_iter().take(sections.preview).collect();
+    let header: Vec<_> = header.into_iter().take(sections.header).collect();
+    let mut lines = status_bar;
+    let header_start = lines.len();
+    lines.extend(header);
+    let header = header_start..lines.len();
+    lines.extend(preview);
+    lines.extend(progress.into_iter().take(sections.progress));
+    lines.extend(panel.into_iter().take(sections.panel));
     if borders {
         lines.push(chrome_rule(state, width));
     }
@@ -763,7 +810,93 @@ fn prompt_layout(
         )));
     }
     lines.extend(footer);
-    (lines, caret, header_rows)
+    PromptLayout {
+        lines,
+        caret,
+        header,
+    }
+}
+
+fn transcript_preview_rows(
+    state: &InteractiveState,
+    width: u16,
+    budget: usize,
+) -> Vec<Line<'static>> {
+    if budget == 0 {
+        return Vec::new();
+    }
+    let rows = transcript_preview_source_rows(state, width);
+    let room = usize::from(width.max(1));
+    let take = if rows.len() > budget && budget >= 2 {
+        budget - 1
+    } else {
+        budget
+    };
+    let start = rows.len().saturating_sub(take);
+    let mut lines = Vec::with_capacity(budget);
+    if start > 0 && budget >= 2 {
+        lines.push(trim_line_with_style(
+            &Line::from(Span::styled(
+                format!(
+                    "  \u{2191} earlier \u{b7} {}",
+                    shortcut(state, "app:toggleTranscript", "Global", "ctrl+o")
+                ),
+                dim_style(state),
+            )),
+            room,
+            ellipsis_style_for(&state.theme),
+        ));
+    }
+    lines.extend(
+        rows.into_iter()
+            .skip(start)
+            .map(|row| trim_line_with_style(&row.line, room, ellipsis_style_for(&state.theme))),
+    );
+    lines.truncate(budget);
+    lines
+}
+
+/// The newest transcript rows without turning the prompt into the full reader.
+/// Tool results are kept even in the collapsed view so a read/shell command does
+/// not appear to have produced nothing; thinking is clipped to its first line.
+fn transcript_preview_source_rows(state: &InteractiveState, width: u16) -> Vec<TranscriptRow> {
+    let mut rows = Vec::new();
+    let room = usize::from(width.max(1));
+    let entries = transcript_entries_with(state, false);
+    for entry in entries.iter().rev().take(12).rev() {
+        let mut text = entry.display_text();
+        if entry.kind == TranscriptKind::Thinking {
+            text = text.lines().next().unwrap_or_default().to_owned();
+        }
+        if entry.kind == TranscriptKind::ToolResult && !entry.error {
+            for line in text.lines().take(2) {
+                let clipped = truncate_to_width(line, room.saturating_sub(5).max(1));
+                rows.push(TranscriptRow::hard(
+                    Line::from(vec![
+                        Span::styled(
+                            TranscriptKind::ToolResult.marker_for_width(room),
+                            dim_style(state),
+                        ),
+                        Span::styled(clipped, dim_style(state)),
+                    ]),
+                    false,
+                    0,
+                ));
+            }
+            continue;
+        }
+        let styled = styled_markdown_rows(state, entry, &text, width);
+        rows.extend(styled.into_iter().map(|row| {
+            TranscriptRow::message(
+                row,
+                matches!(
+                    entry.kind,
+                    TranscriptKind::Assistant | TranscriptKind::Thinking
+                ),
+            )
+        }));
+    }
+    rows
 }
 
 /// Running tools are part of the shared design system; see
@@ -2569,10 +2702,12 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
 /// after `renderer.clear()` has erased the frame above the handler output.
 pub fn header_plain_rows(state: &InteractiveState, now: Instant) -> Vec<String> {
     let width = state.size.0.max(1);
-    let (lines, _, header_rows) = prompt_layout(state, width, now);
-    lines
+    let layout = prompt_layout(state, width, now);
+    layout
+        .lines
         .into_iter()
-        .take(header_rows)
+        .skip(layout.header.start)
+        .take(layout.header.len())
         .map(|line| {
             line.spans
                 .iter()
@@ -3115,7 +3250,7 @@ pub fn viewport_height(state: &InteractiveState, now: Instant) -> u16 {
     if state.screen == Screen::Transcript {
         return transcript_frame_height(state.size.1);
     }
-    prompt_layout(state, state.size.0.max(1), now).0.len() as u16
+    prompt_layout(state, state.size.0.max(1), now).lines.len() as u16
 }
 
 struct DialogWindow {

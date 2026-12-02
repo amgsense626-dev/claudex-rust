@@ -108,7 +108,7 @@ const FAST_MODE_MIN_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 ///
 /// ContentBlocks are persisted in Rust-native session format and converted to
 /// provider-specific wire formats during API requests.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ContentBlock {
     Text(String),
     /// HTTPS URL or data URL (data:image/...;base64,...).
@@ -4253,6 +4253,16 @@ impl crate::retry::CloudCredentialCache for ProviderCredentialCache<'_> {
 }
 
 impl ApiClient {
+    fn request_budget_intent(&self, options: &RichOptions) -> bool {
+        chat_effort::requested_budget(
+            options,
+            std::env::var("MAX_THINKING_TOKENS")
+                .ok()
+                .and_then(|raw| crate::compact::js_parse_int_radix10(&raw)),
+        )
+        .is_some()
+    }
+
     fn standard_effort(&self) -> bool {
         self.kind == ProviderKind::OpenAiResponses || self.chat_effort.is_standard()
     }
@@ -4329,81 +4339,110 @@ impl ApiClient {
 
     fn resolve_effort_report(&self, options: &RichOptions) -> Result<EffortReport> {
         let extra = extra_body_params(&[]);
-        if chat_effort::operator_controls(self.kind, &extra) {
+        let custom = chat_effort::operator_controls(self.kind, &extra);
+        // Build the same body the next request will send, after the operator
+        // merge and the budget clamp, then read the effort intent back from
+        // those final fields. A second report-only heuristic can disagree with
+        // the adapter after capability gates or a max_tokens clamp; this one
+        // cannot.
+        let mut wire =
+            self.rich_request_body(&[RichMessage::user("effort preview")], options, false)?;
+        merge_extra_body_params(&mut wire, &extra);
+        chat_effort::limit_generated_budget(
+            self.kind,
+            &mut wire,
+            &extra,
+            self.minimum_thinking_budget(),
+        )?;
+        if custom || chat_effort::operator_controls(self.kind, &extra) {
             return Ok(EffortReport::CustomBody);
         }
-        let options = self.request_options(options, &extra)?;
-        if self.standard_effort() {
-            return chat_effort::standard_report(self.kind, &self.model_owned(), &options);
-        }
-        let settings = self.settings_snapshot();
-        let max_tokens = settings.effective_max_tokens();
-        let report = |opts| {
-            providers::effort_report(
-                self.kind,
-                &settings.model,
-                max_tokens,
-                opts,
-                self.chat_switch_only(&settings.model),
-            )
+        Ok(self.report_from_wire(options, &wire))
+    }
+
+    fn report_from_wire(&self, options: &RichOptions, wire: &Value) -> EffortReport {
+        use EffortReport as E;
+        let requested_level = options.reasoning_effort.as_deref();
+        let explicitly_off = chat_effort::explicitly_off(options);
+        let requested_budget = self.request_budget_intent(options);
+        let numeric_level = requested_level.is_some_and(|level| level.parse::<i64>().is_ok());
+        let switch_only =
+            self.kind == ProviderKind::OpenAiChat && self.chat_switch_only(&self.model_owned());
+        let plan = |level: Option<String>, budget: Option<u64>| {
+            chat_effort::EffortPlan {
+                level,
+                budget,
+                off: false,
+                switch_only,
+            }
+            .report()
         };
-        let mut result = report(&options)?;
-        if self.kind.is_anthropic_messages() {
-            if let EffortReport::Requested(level) = &result {
-                let budget_only = RichOptions {
-                    thinking_mode: options.thinking_mode.clone().or_else(|| {
-                        std::env::var("MAX_THINKING_TOKENS")
-                            .unwrap_or_default()
-                            .is_empty()
-                            .then(|| "adaptive".into())
-                    }),
-                    thinking_budget_tokens: options.thinking_budget_tokens,
-                    ..Default::default()
-                };
-                if let EffortReport::Budget(tokens) = report(&budget_only)? {
-                    result = EffortReport::RequestedWithBudget {
-                        level: level.clone(),
-                        tokens,
-                    };
+        match self.kind {
+            ProviderKind::OpenAiChat => {
+                if wire.get("enable_thinking").and_then(Value::as_bool) == Some(false) {
+                    return E::Off;
                 }
-            } else if extra
-                .get("output_config")
-                .and_then(|v| v.get("effort"))
-                .is_some()
-            {
-                return Ok(EffortReport::CustomBody);
-            }
-        }
-        let current = match &result {
-            EffortReport::Budget(n) if self.kind != ProviderKind::Gemini => *n,
-            EffortReport::RequestedWithBudget { tokens, .. } => *tokens,
-            _ => return Ok(result),
-        };
-        let cap = json!(max_tokens);
-        match chat_effort::bound_budget(
-            current,
-            extra.get("max_tokens").unwrap_or(&cap),
-            self.minimum_thinking_budget(),
-        )? {
-            Some(bounded) => match &mut result {
-                EffortReport::Budget(n) => *n = bounded,
-                EffortReport::RequestedWithBudget { tokens, .. } => *tokens = bounded,
-                _ => {}
-            },
-            None => {
-                // The cap cannot hold a valid budget, so the wire drops it.
-                // Keep the report honest: a level still travels, the budget
-                // does not.
-                result = match result {
-                    EffortReport::Budget(_) => EffortReport::Auto,
-                    EffortReport::RequestedWithBudget { level, .. } => {
-                        EffortReport::Requested(level)
+                let level = wire
+                    .get("reasoning_effort")
+                    .and_then(Value::as_str)
+                    .filter(|level| *level != "none" && !switch_only)
+                    .map(str::to_owned);
+                let budget = wire.get("thinking_budget").and_then(Value::as_u64);
+                if level.is_none() && budget.is_none() {
+                    if wire.get("reasoning_effort").and_then(Value::as_str) == Some("none")
+                        || explicitly_off
+                    {
+                        return E::Off;
                     }
-                    other => other,
+                    if (requested_level.is_some() || requested_budget || numeric_level)
+                        && !switch_only
+                    {
+                        return E::Unavailable;
+                    }
+                }
+                plan(level, budget)
+            }
+            ProviderKind::OpenAiResponses => {
+                let level = wire
+                    .pointer("/reasoning/effort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                match level {
+                    Some(level) if level == "none" => E::Off,
+                    Some(level) => plan(Some(level), None),
+                    None if explicitly_off => E::Off,
+                    None if requested_level.is_some() => E::Unavailable,
+                    None => E::Auto,
+                }
+            }
+            ProviderKind::Gemini => {
+                let thinking = wire.pointer("/generationConfig/thinkingConfig");
+                let Some(thinking) = thinking else {
+                    return E::Off;
                 };
+                let budget = thinking.get("thinkingBudget").and_then(Value::as_u64);
+                plan(None, budget)
+            }
+            ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => {
+                let level = wire
+                    .pointer("/output_config/effort")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let budget = wire
+                    .pointer("/thinking/budget_tokens")
+                    .and_then(Value::as_u64);
+                if level.is_none() && budget.is_none() {
+                    if explicitly_off || requested_level == Some("none") {
+                        return E::Off;
+                    }
+                    return E::Auto;
+                }
+                if level.as_deref() == Some("none") {
+                    return E::Off;
+                }
+                plan(level, budget)
             }
         }
-        Ok(result)
     }
 
     fn minimum_thinking_budget(&self) -> u64 {
@@ -4648,12 +4687,7 @@ impl ApiClient {
     /// `is_fast_mode_available()` has already required `kind == Anthropic`.
     /// An id the table does not know keeps the legacy substring branch.
     fn is_fast_mode_supported_by_model(model: &str) -> bool {
-        crate::model_catalog::capability_or_else(
-            model,
-            ProviderKind::Anthropic,
-            crate::model_catalog::ModelCapability::FastMode,
-            || legacy_is_fast_mode_supported_by_model(model),
-        )
+        model_supports_fast_mode(model)
     }
 
     /// Legacy's exchange of the unavailable legs for the live transport:
@@ -4893,10 +4927,13 @@ impl ApiClient {
         if model.trim().is_empty() || model.chars().any(char::is_whitespace) {
             bail!("model name must be nonempty and must not contain whitespace");
         }
-        // A rejection was negotiated against the previous model id. Clearing
-        // the cache lets the new model try the level (the key also includes the
-        // model, so this is the model-switch half of the recovery path).
-        self.chat_effort.clear_rejections();
+        // A rejection was negotiated against the previous model id. Its key
+        // already includes the model, so the new model is eligible without
+        // discarding every other remembered negotiation on this client.
+        {
+            let previous = self.model_owned();
+            self.chat_effort.clear_rejections_for(&previous);
+        }
         *self
             .model_override
             .lock()
@@ -5849,18 +5886,24 @@ impl ApiClient {
                     }
                 }
                 if let Some(overflow) = overflow {
-                    // Generated budgets can shrink with the retry's new cap. A
-                    // raw CLI budget may have been clamped, or never sent at all.
-                    let fixed_budget = match self.kind {
-                        ProviderKind::OpenAiChat if !self.chat_effort.is_standard() => {
-                            extra.get("thinking_budget")
-                        }
-                        kind if kind.is_anthropic_messages() => {
-                            extra.get("thinking").and_then(|v| v.get("budget_tokens"))
-                        }
-                        _ => None,
-                    };
-                    match overflow.max_tokens_override_for(fixed_budget.and_then(Value::as_u64)) {
+                    // Re-derive the budget from the new ceiling. The adapter
+                    // already clamps generated budgets against the old
+                    // `max_tokens`; carrying that clamped wire value as a
+                    // "fixed" budget keeps the retry pinned to the old cap.
+                    // An operator-pinned budget lives in `extra` and is still
+                    // honoured by `request()` on the next attempt.
+                    let fixed_budget = thinking.and_then(|options| {
+                        let new_cap = overflow.max_tokens_override_for(None)?;
+                        providers::effective_thinking_budget(
+                            self.kind,
+                            &active_model,
+                            u32::try_from(new_cap).ok()?,
+                            options,
+                        )
+                        .ok()
+                        .flatten()
+                    });
+                    match overflow.max_tokens_override_for(fixed_budget) {
                         Some(adjusted) => {
                             max_tokens_override = Some(adjusted);
                             last_reason =
@@ -7246,6 +7289,16 @@ fn legacy_vertex_model_supports_web_search(canonical: &str) -> bool {
 
 /// Pre-catalog `isFastModeSupportedByModel` (`fastMode.ts:167-176`).
 /// Retained as the unknown-id fallback and the differential-test oracle.
+/// Catalog-first fast-mode gate, shared by the transport and the picker.
+pub(crate) fn model_supports_fast_mode(model: &str) -> bool {
+    crate::model_catalog::capability_or_else(
+        model,
+        ProviderKind::Anthropic,
+        crate::model_catalog::ModelCapability::FastMode,
+        || legacy_is_fast_mode_supported_by_model(model),
+    )
+}
+
 fn legacy_is_fast_mode_supported_by_model(model: &str) -> bool {
     canonical_model_name(model).contains("opus-4-6")
 }
@@ -17098,6 +17151,121 @@ mod tests {
         // Legacy: max(0, 200000 - 100000 - 1000) = 99000, above the 3000 floor.
         assert_eq!(captured_body(&requests[0])["max_tokens"], json!(42));
         assert_eq!(captured_body(&requests[1])["max_tokens"], json!(99000));
+    }
+
+    #[test]
+    fn overflow_retry_reclamps_the_generated_anthropic_budget() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("MAX_THINKING_TOKENS", ""),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+        ]);
+        let overflow = r#"{"error":{"type":"invalid_request_error","message":"input length and `max_tokens` exceed context limit: 100000 + 20000 > 200000"}}"#;
+        let (base_url, server) = recorded_loopback_server(vec![
+            (400, Vec::new(), overflow.to_owned()),
+            (
+                200,
+                Vec::new(),
+                r#"{"content":[{"type":"text","text":"ok"}]}"#.to_owned(),
+            ),
+        ]);
+        let mut client = local_client(ApiFormat::Anthropic, base_url);
+        client.set_model("claude-sonnet-4-5").unwrap();
+        client.set_retry_policy(RetryPolicy {
+            max_retries: 2,
+            base_delay: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..RetryPolicy::default()
+        });
+        let options = RichOptions {
+            thinking_mode: Some("enabled".into()),
+            thinking_budget_tokens: Some(50_000),
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let turn = client
+            .send_rich(
+                &[RichMessage::user("hi")],
+                &options,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert!(matches!(
+            turn.content.as_slice(),
+            [ContentBlock::Text(text)] if text == "ok"
+        ));
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "the overflow 400 must be retried once");
+        let first = captured_body(&requests[0]);
+        let second = captured_body(&requests[1]);
+        assert_eq!(first["thinking"]["budget_tokens"], json!(42));
+        assert_eq!(first["max_tokens"], json!(42));
+        assert_eq!(second["max_tokens"], json!(99000));
+        assert_eq!(
+            second["thinking"]["budget_tokens"],
+            json!(50_000),
+            "the retry must re-run the budget builder against the new cap"
+        );
+        assert_eq!(
+            client.effort_report(&options),
+            EffortReport::RequestedWithBudget {
+                level: "low".into(),
+                tokens: 50_000
+            }
+        );
+    }
+
+    #[test]
+    fn effort_report_matches_the_three_primary_wire_shapes() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "1"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ("MAX_THINKING_TOKENS", ""),
+        ]);
+        let cases = [
+            (
+                ApiFormat::Openai,
+                "gpt-5.4",
+                "reasoning_effort",
+                json!("high"),
+                EffortReport::Requested("high".into()),
+            ),
+            (
+                ApiFormat::OpenaiResponses,
+                "gpt-5.4",
+                "reasoning",
+                json!({"effort":"high","summary":"auto"}),
+                EffortReport::Requested("high".into()),
+            ),
+            (
+                ApiFormat::Anthropic,
+                "claude-sonnet-4-6",
+                "output_config",
+                json!({"effort":"high"}),
+                EffortReport::Requested("high".into()),
+            ),
+        ];
+        let options = RichOptions {
+            reasoning_effort: Some("high".into()),
+            thinking_mode: Some("adaptive".into()),
+            ..Default::default()
+        };
+        for (format, model, field, expected, report) in cases {
+            let base = match format {
+                ApiFormat::Anthropic => "https://api.anthropic.com".to_owned(),
+                _ => "https://api.openai.com/v1".to_owned(),
+            };
+            let mut settings = local_client(format, base).settings_snapshot();
+            settings.model = model.into();
+            let client = ApiClient::new(settings).unwrap();
+            let body = client
+                .rich_request_body(&[RichMessage::user("hi")], &options, false)
+                .unwrap();
+            assert_eq!(body[field], expected, "{format:?}: {body}");
+            assert_eq!(client.effort_report(&options), report, "{format:?}");
+        }
     }
 
     /// The operator's `CLAUDE_CODE_EXTRA_BODY` is spread onto every attempt,

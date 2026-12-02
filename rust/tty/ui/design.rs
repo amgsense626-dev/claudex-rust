@@ -52,6 +52,21 @@ pub(super) enum MessageRole {
     Assistant,
     Tool,
     Thinking,
+    Error,
+    System,
+}
+
+impl MessageRole {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::User => "You",
+            Self::Assistant => "Claude",
+            Self::Tool => "Tool",
+            Self::Thinking => "Thinking",
+            Self::Error => "Error",
+            Self::System => "Session",
+        }
+    }
 }
 
 /// Primary text keeps the terminal's default foreground and emphasis.
@@ -75,7 +90,15 @@ pub(super) fn message_marker(theme: &Theme, role: MessageRole) -> Style {
         MessageRole::User => interactive_text(theme).add_modifier(Modifier::BOLD),
         MessageRole::Assistant => theme.style("claude").unwrap_or_default(),
         MessageRole::Tool => theme.style("professionalBlue").unwrap_or_default(),
-        MessageRole::Thinking => theme.style("permission").unwrap_or_default(),
+        MessageRole::Thinking => theme
+            .style("permission")
+            .unwrap_or_default()
+            .add_modifier(Modifier::ITALIC),
+        MessageRole::Error => theme
+            .style("error")
+            .unwrap_or_default()
+            .add_modifier(Modifier::BOLD),
+        MessageRole::System => theme.style("inactive").unwrap_or_default(),
     }
 }
 
@@ -85,6 +108,22 @@ pub(super) fn tool_marker(theme: &Theme, success: Option<bool>) -> Style {
         Some(true) => theme.style("success").unwrap_or_default(),
         Some(false) => theme.style("error").unwrap_or_default(),
         None => message_marker(theme, MessageRole::Tool),
+    }
+}
+
+/// The compact, one-cell status mark a tool row may hang at its right edge.
+///
+/// The mark restates what the colour already says, because colour is stripped
+/// on monochrome terminals and several themes map success/error to nearby
+/// greys. `None` means the call has no terminal state yet.
+pub(super) fn tool_status(theme: &Theme, success: Option<bool>) -> Option<(String, Style)> {
+    match success {
+        Some(true) => Some(("\u{2713} done".to_owned(), theme.style("success")?)),
+        Some(false) => Some(("\u{2717} failed".to_owned(), theme.style("error")?)),
+        None => Some((
+            "\u{25cc} running".to_owned(),
+            theme.style("inactive").unwrap_or_default(),
+        )),
     }
 }
 
@@ -99,9 +138,160 @@ pub(in crate::tty) fn content_inset(width: u16) -> usize {
     }
 }
 
+/// Rows the prompt surface may give to the latest transcript rows.
+///
+/// The preview deliberately never takes the space needed by the editor and its
+/// status row. It is a reading aid for the post-submit screen, not a second
+/// scroll view: `ctrl+o` remains the full transcript and the owner of scrolling,
+/// selection and links.
+pub(super) fn transcript_preview_budget(width: u16, limit: usize) -> usize {
+    let cap = match ViewportClass::from_width(width) {
+        ViewportClass::Compact => 3,
+        ViewportClass::Standard => 6,
+        ViewportClass::Wide => 8,
+    };
+    if limit < 7 {
+        return 0;
+    }
+    cap.min(limit / 3)
+}
+
+/// One row per session identity: three responsive levels, no wrapping.
+///
+/// Wide shows the model, project, billing and a short session id. Standard
+/// drops billing/session. Compact keeps only the model, so a 30-column terminal
+/// still has a stable top rail instead of a wrapped banner.
+pub(super) fn session_status_bar(state: &InteractiveState, width: u16) -> Line<'static> {
+    let room = usize::from(width.max(1));
+    let class = ViewportClass::from_width(width);
+    let model = one_line(&state.identity.model_display());
+    let project = one_line(&state.project);
+    let billing = one_line(&state.identity.billing);
+    let session = state
+        .session_id
+        .as_deref()
+        .map(short_session_id)
+        .unwrap_or_default();
+
+    let mut line = Line::from(vec![
+        Span::styled(
+            "\u{25cf} ",
+            message_marker(&state.theme, MessageRole::Assistant),
+        ),
+        Span::styled(
+            truncate_to_width(&model, room.saturating_sub(2).max(1)),
+            primary_text(&state.theme).add_modifier(Modifier::BOLD),
+        ),
+    ]);
+    if class != ViewportClass::Compact {
+        let project = project
+            .rsplit(['/', '\\'])
+            .find(|part| !part.is_empty())
+            .unwrap_or(project.as_str());
+        push_segment(&mut line, &state.theme, project, room);
+    }
+    if class == ViewportClass::Wide {
+        if !billing.is_empty() {
+            push_segment(&mut line, &state.theme, &billing, room);
+        }
+        if !session.is_empty() {
+            push_segment(&mut line, &state.theme, &session, room);
+        }
+    }
+    if line.width() < room {
+        let hint = format!(
+            "{} history",
+            super::shortcut(state, "app:toggleTranscript", "Global", "ctrl+o")
+        );
+        let gap = room.saturating_sub(line.width() + Span::raw(hint.as_str()).width());
+        if gap >= 2 {
+            line.spans.push(Span::raw(" ".repeat(gap)));
+            line.spans
+                .push(Span::styled(hint, secondary_text(&state.theme)));
+        }
+    }
+    trim_line_with_style(&line, room, ellipsis_style_for(&state.theme))
+}
+
+fn push_segment(line: &mut Line<'static>, theme: &Theme, text: &str, room: usize) {
+    let text = one_line(text);
+    if text.is_empty() {
+        return;
+    }
+    let separator = " \u{b7} ";
+    let remaining = room.saturating_sub(line.width() + Span::raw(separator).width());
+    if remaining < 3 {
+        return;
+    }
+    let visible = truncate_to_width(&text, remaining);
+    line.spans
+        .push(Span::styled(separator, secondary_text(theme)));
+    line.spans
+        .push(Span::styled(visible, secondary_text(theme)));
+}
+
+fn one_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ")
+        .split('\t')
+        .collect::<Vec<_>>()
+        .join("    ")
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn short_session_id(id: &str) -> String {
+    let text: String = id
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+        .collect();
+    if text.is_empty() {
+        String::new()
+    } else if text.len() <= 12 {
+        format!("session {text}")
+    } else {
+        format!("session {}…", &text[..12])
+    }
+}
+
 /// Compact terminals trade editor decoration for conversation rows.
 pub(super) fn show_editor_frame(width: u16) -> bool {
     width >= 40
+}
+
+/// Stable one-row placeholder painted while the first token is still in flight.
+pub(in crate::tty) fn streaming_placeholder(theme: &Theme) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            TranscriptKind::Assistant.marker(),
+            message_marker(theme, MessageRole::Assistant),
+        ),
+        Span::styled(
+            "waiting for first token \u{258c}",
+            secondary_text(theme).add_modifier(Modifier::ITALIC),
+        ),
+    ])
+}
+
+/// Append the live cursor without changing the row count. It only paints when
+/// at least one cell is free, so a streamed row that exactly fills the viewport
+/// is never reflowed by its own indicator.
+pub(super) fn append_stream_cursor(line: &mut Line<'static>, room: usize, theme: &Theme) {
+    if line.width() + 1 >= room {
+        return;
+    }
+    if line.width() < room {
+        line.spans.push(Span::styled(
+            "\u{258c}",
+            theme
+                .style("suggestion")
+                .unwrap_or_default()
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
 }
 
 /// Progress is deliberately capped lower on narrow terminals.
@@ -306,6 +496,73 @@ mod tests {
     }
 
     #[test]
+    fn transcript_preview_is_a_reading_aid_not_a_second_screen() {
+        assert_eq!(transcript_preview_budget(32, 6), 0);
+        assert_eq!(transcript_preview_budget(32, 9), 3);
+        assert_eq!(transcript_preview_budget(80, 24), 6);
+        assert_eq!(transcript_preview_budget(140, 30), 8);
+        assert!(transcript_preview_budget(80, 24) < 24 - 3);
+    }
+
+    #[test]
+    fn prompt_section_priority_keeps_the_composer_and_status() {
+        let full = PromptSections {
+            status: true,
+            preview: 6,
+            progress: 2,
+            panel: 2,
+            header: 4,
+            editor: 3,
+            footer: 1,
+        };
+        assert_eq!(full.rows(), 19);
+        for limit in [1, 4, 8, 12, 19, 30] {
+            let compact = full.compact_to(limit);
+            assert!(
+                compact.rows() <= limit || compact.rows() == full.editor + 2,
+                "{limit}: {compact:?}"
+            );
+        }
+        let tight = full.compact_to(8);
+        assert_eq!((tight.status, tight.editor, tight.footer), (true, 3, 1));
+        assert_eq!(
+            tight.preview + tight.progress + tight.panel + tight.header,
+            3
+        );
+        assert_eq!(full.compact_to(19), full);
+        assert_eq!(full.compact_to(40), full);
+    }
+
+    #[test]
+    fn session_bar_compresses_without_wrapping() {
+        use crate::tty::{HistoryStore, InteractiveState};
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("bar", None), (80, 24));
+        state.chrome = true;
+        state.identity.model = "Model".into();
+        state.project = r"E:\work\small".into();
+        state.identity.billing = "Team".into();
+        state.session_id = Some("abcdef1234567890".into());
+        for width in [20, 47, 48, 99, 100, 140] {
+            let text = session_status_bar(&state, width).to_string();
+            assert!(Span::raw(text.as_str()).width() <= usize::from(width));
+            assert!(text.starts_with("\u{25cf} Model"));
+        }
+        assert!(
+            session_status_bar(&state, 140)
+                .to_string()
+                .contains("small")
+        );
+        assert!(
+            session_status_bar(&state, 140)
+                .to_string()
+                .contains("session abcdef123456")
+        );
+        state.project = "line one\nline two".into();
+        assert!(!session_status_bar(&state, 80).to_string().contains('\n'));
+    }
+
+    #[test]
     fn narrow_frames_remove_decoration_before_content() {
         assert_eq!(content_inset(1), 0);
         assert_eq!(content_inset(18), 1);
@@ -336,5 +593,56 @@ mod tests {
             TranscriptKind::Assistant,
             TranscriptKind::ToolUse
         ));
+    }
+}
+/// The complete vertical contract of the prompt surface, in paint order.
+///
+/// Keeping this as one table is what makes Compact/Standard/Wide a single set
+/// of decisions instead of three independent `if width > N` chains. The
+/// status rail is optional, the composer is mandatory, and conversation
+/// preview/progress rows are optional.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PromptSections {
+    pub(super) status: bool,
+    pub(super) preview: usize,
+    pub(super) progress: usize,
+    pub(super) panel: usize,
+    pub(super) header: usize,
+    pub(super) editor: usize,
+    pub(super) footer: usize,
+}
+
+impl PromptSections {
+    pub(super) fn rows(self) -> usize {
+        usize::from(self.status)
+            + self.preview
+            + self.progress
+            + self.panel
+            + self.header
+            + self.editor
+            + self.footer
+    }
+
+    /// Priority when rows are scarce: the editor and one status row survive;
+    /// decoration (preview, welcome banner) goes first, then progress and
+    /// panels, then the secondary status rows.
+    pub(super) fn compact_to(self, limit: usize) -> Self {
+        let mut sections = self;
+        while sections.rows() > limit {
+            if sections.preview > 0 {
+                sections.preview -= 1;
+            } else if sections.header > 0 {
+                sections.header -= 1;
+            } else if sections.progress > 0 {
+                sections.progress -= 1;
+            } else if sections.panel > 0 {
+                sections.panel -= 1;
+            } else if sections.footer > 2 {
+                sections.footer -= 1;
+            } else {
+                break;
+            }
+        }
+        sections
     }
 }
