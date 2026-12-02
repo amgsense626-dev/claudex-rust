@@ -1,0 +1,442 @@
+//! Agent file writes — the `agentFileUtils.ts` half of legacy `/agents`.
+//!
+//! Legacy's menu (`AgentsMenu`) creates, edits and deletes Markdown agents; this
+//! module is the UI-agnostic port of that file layer, so a future TUI menu calls
+//! exactly what `claudex agents create|edit|delete` calls here.
+//!
+//! Write targets: project scope is `cwd/.claude/agents` (legacy
+//! `agentFileUtils.ts:77`), user scope is the writable native home
+//! (`CLAUDE_CONFIG_DIR`-independent `.claudex` home) because this fork never
+//! writes into the read-only legacy `.doge` home.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+
+use crate::agents::{AgentDefinition, AgentSource};
+use crate::model_tiers::ModelTier;
+
+/// `formatAgentAsMarkdown` (`agentFileUtils.ts:30-65`): field order and
+/// escaping are byte-visible, so they follow the legacy writer literally.
+pub fn format_agent_as_markdown(
+    agent_type: &str,
+    when_to_use: &str,
+    tools: Option<&[String]>,
+    system_prompt: &str,
+    color: Option<&str>,
+    model: Option<&str>,
+    model_tier: Option<ModelTier>,
+    memory: Option<&str>,
+    effort: Option<&str>,
+) -> String {
+    let escaped = when_to_use
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    let mut output = format!("---\nname: {agent_type}\ndescription: \"{escaped}\"\n");
+    if let Some(tools) = tools {
+        if !(tools.len() == 1 && tools[0] == "*") {
+            output.push_str(&format!("tools: {}\n", tools.join(", ")));
+        }
+    }
+    if let Some(model) = model.filter(|value| !value.is_empty()) {
+        // Keep ordinary IDs byte-compatible with the old writer. A number, YAML
+        // keyword or punctuation-led deployment name needs to be a quoted string.
+        let plain = model.starts_with(|c: char| c.is_ascii_alphabetic())
+            && model
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_./:@".contains(c))
+            && !model.ends_with(':')
+            && !matches!(
+                model.to_ascii_lowercase().as_str(),
+                "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "y" | "n"
+            )
+            && model.parse::<f64>().is_err();
+        if plain {
+            output.push_str(&format!("model: {model}\n"));
+        } else {
+            output.push_str(&format!("model: {}\n", serde_json::Value::from(model)));
+        }
+    } else if let Some(tier) = model_tier {
+        output.push_str(&format!("modelTier: {}\n", tier.as_str()));
+    }
+    if let Some(effort) = effort.filter(|value| !value.is_empty()) {
+        output.push_str(&format!("effort: {effort}\n"));
+    }
+    if let Some(color) = color.filter(|value| !value.is_empty()) {
+        output.push_str(&format!("color: {color}\n"));
+    }
+    if let Some(memory) = memory.filter(|value| !value.is_empty()) {
+        output.push_str(&format!("memory: {memory}\n"));
+    }
+    output.push_str("---\n\n");
+    output.push_str(system_prompt);
+    output.push('\n');
+    output
+}
+
+/// `getAgentDirectory` (`agentFileUtils.ts:70-83`) for the two writable
+/// scopes. `flagSettings`/`policySettings`/built-ins/plugins refuse in legacy
+/// and are not offered here.
+pub fn agent_directory(source: AgentSource, cwd: &Path) -> Result<PathBuf> {
+    match source {
+        AgentSource::Project | AgentSource::Local => Ok(cwd.join(".claude").join("agents")),
+        AgentSource::User => Ok(crate::config::claudex_home()
+            .context("cannot locate the Rust config home for user agents")?
+            .join("agents")),
+        other => bail!("cannot write {} agents", other.label()),
+    }
+}
+
+/// `validateAgentType` (`validateAgent.ts:15-33`), wizard messages verbatim.
+pub fn validate_agent_type(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("Agent type is required");
+    }
+    let valid = name
+        .chars()
+        .all(|character| character.is_ascii_alphanumeric() || character == '-')
+        && name
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .last()
+            .is_some_and(|character| character.is_ascii_alphanumeric());
+    if !valid {
+        bail!(
+            "Agent type must start and end with alphanumeric characters and contain only letters, numbers, and hyphens"
+        );
+    }
+    if name.chars().count() < 3 {
+        bail!("Agent type must be at least 3 characters long");
+    }
+    if name.chars().count() > 50 {
+        bail!("Agent type must be less than 50 characters");
+    }
+    Ok(())
+}
+
+fn agent_file_path(directory: &Path, agent_type: &str) -> PathBuf {
+    directory.join(format!("{agent_type}.md"))
+}
+
+/// `saveAgentToFile` (`agentFileUtils.ts:183-220`). Create refuses to clobber
+/// so the legacy `Agent file already exists:` sentence survives; `force` is the
+/// Rust-only override.
+#[allow(clippy::too_many_arguments)]
+pub fn save_agent_to_file(
+    source: AgentSource,
+    cwd: &Path,
+    agent_type: &str,
+    when_to_use: &str,
+    tools: Option<&[String]>,
+    system_prompt: &str,
+    color: Option<&str>,
+    model: Option<&str>,
+    model_tier: Option<ModelTier>,
+    memory: Option<&str>,
+    effort: Option<&str>,
+    force: bool,
+) -> Result<PathBuf> {
+    validate_agent_type(agent_type)?;
+    validate_selector(model, model_tier)?;
+    if when_to_use.trim().is_empty() {
+        bail!("Description is required");
+    }
+    if system_prompt.trim().is_empty() {
+        bail!("System prompt is required");
+    }
+    let directory = agent_directory(source, cwd)?;
+    std::fs::create_dir_all(&directory)
+        .with_context(|| format!("could not create {}", directory.display()))?;
+    let path = agent_file_path(&directory, agent_type);
+    let contents = format_agent_as_markdown(
+        agent_type,
+        when_to_use,
+        tools,
+        system_prompt,
+        color,
+        model,
+        model_tier,
+        memory,
+        effort,
+    );
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if force {
+        options.truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    let mut file = match options.open(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("Agent file already exists: {}", path.display())
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not write {}", path.display()));
+        }
+    };
+    file.write_all(contents.as_bytes())?;
+    file.sync_all()?;
+    Ok(path)
+}
+
+/// `updateAgentFile` (`agentFileUtils.ts:225-253`) for a file this process can
+/// locate. The caller passes the full field set it wants the file to carry.
+#[allow(clippy::too_many_arguments)]
+pub fn update_agent_file(
+    agent: &AgentDefinition,
+    when_to_use: &str,
+    tools: Option<&[String]>,
+    system_prompt: &str,
+    color: Option<&str>,
+    model: Option<&str>,
+    model_tier: Option<ModelTier>,
+    memory: Option<&str>,
+    effort: Option<&str>,
+) -> Result<PathBuf> {
+    if !matches!(
+        agent.source,
+        AgentSource::Project | AgentSource::Local | AgentSource::User
+    ) {
+        bail!("cannot edit {} agents", agent.source.label());
+    }
+    validate_selector(model, model_tier)?;
+    let directory = agent
+        .base_dir
+        .as_ref()
+        .map(PathBuf::from)
+        .context("agent has no base directory")?;
+    let file_name = agent
+        .filename
+        .clone()
+        .unwrap_or_else(|| agent.agent_type.clone());
+    let path = agent_file_path(&directory, &file_name);
+    let contents = format_agent_as_markdown(
+        &agent.agent_type,
+        when_to_use,
+        tools,
+        system_prompt,
+        color,
+        model,
+        model_tier,
+        memory,
+        effort,
+    );
+    crate::fs_operations::write_file_sync_and_flush(
+        &path,
+        &contents,
+        crate::fs_operations::TextEncoding::Utf8,
+        None,
+    )
+    .map_err(anyhow::Error::from)?;
+    Ok(path)
+}
+
+fn validate_selector(model: Option<&str>, tier: Option<ModelTier>) -> Result<()> {
+    if model.is_some() && tier.is_some() {
+        bail!("Choose either --model or --model-tier, not both");
+    }
+    if model
+        .is_some_and(|id| id.is_empty() || id.chars().any(|c| c.is_whitespace() || c.is_control()))
+    {
+        bail!("Agent model must be a non-empty ID without whitespace or control characters");
+    }
+    if let Some(model) = model
+        && crate::model_tiers::is_reserved_legacy_family_name(model)
+    {
+        bail!(
+            "Agent model '{model}' is a retired model-family name; use --model-tier fast|balance|quality, a configured modelAliases key, or an exact deployment ID"
+        );
+    }
+    Ok(())
+}
+
+/// `deleteAgentFromFile` (`agentFileUtils.ts:258-275`): an absent file is not
+/// an error.
+pub fn delete_agent_file(agent: &AgentDefinition) -> Result<()> {
+    if !matches!(
+        agent.source,
+        AgentSource::Project | AgentSource::Local | AgentSource::User
+    ) {
+        bail!("cannot delete {} agents", agent.source.label());
+    }
+    let Some(directory) = agent.base_dir.as_ref().map(PathBuf::from) else {
+        bail!("agent has no base directory");
+    };
+    let file_name = agent
+        .filename
+        .clone()
+        .unwrap_or_else(|| agent.agent_type.clone());
+    let path = agent_file_path(&directory, &file_name);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("could not delete {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_the_fields_in_legacy_order() {
+        let tools = vec!["Read".to_owned(), "Grep".to_owned()];
+        let markdown = format_agent_as_markdown(
+            "reviewer",
+            "Use after writing code",
+            Some(&tools),
+            "You review code.",
+            Some("blue"),
+            Some("sonnet"),
+            None,
+            Some("project"),
+            Some("high"),
+        );
+        assert_eq!(
+            markdown,
+            "---\nname: reviewer\ndescription: \"Use after writing code\"\ntools: Read, Grep\nmodel: sonnet\neffort: high\ncolor: blue\nmemory: project\n---\n\nYou review code.\n"
+        );
+    }
+
+    #[test]
+    fn opaque_deployment_ids_survive_create_and_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let path = save_agent_to_file(
+            AgentSource::Project,
+            root.path(),
+            "reviewer",
+            "desc",
+            None,
+            "prompt",
+            None,
+            Some("0007"),
+            None,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        let read = || crate::agents::parse_agent_markdown(&path, AgentSource::Project).unwrap();
+        assert_eq!(read().model.as_deref(), Some("0007"));
+        for id in [
+            "true",
+            "null",
+            "~",
+            "#Prod",
+            "[private]",
+            "\"quoted\"",
+            "Org/V2:7",
+            "fast",
+        ] {
+            update_agent_file(
+                &read(),
+                "desc",
+                None,
+                "prompt",
+                None,
+                Some(id),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let agent = read();
+            assert_eq!(agent.model.as_deref(), Some(id));
+            assert_eq!(agent.model_tier, None);
+        }
+
+        update_agent_file(
+            &read(),
+            "desc",
+            None,
+            "prompt",
+            None,
+            Some("Lab/Deployment.v2"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let rewritten = read();
+        assert_eq!(rewritten.model.as_deref(), Some("Lab/Deployment.v2"));
+        assert_eq!(rewritten.model_tier, None);
+        for name in ["sonnet", "opus", "haiku", "fable"] {
+            assert!(
+                update_agent_file(
+                    &read(),
+                    "desc",
+                    None,
+                    "prompt",
+                    None,
+                    Some(name),
+                    None,
+                    None,
+                    None,
+                )
+                .is_err(),
+                "{name} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn escapes_backslashes_quotes_and_newlines() {
+        let markdown = format_agent_as_markdown(
+            "reviewer",
+            "a\\b \"c\"\nd",
+            None,
+            "prompt",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            markdown.contains("description: \"a\\\\b \\\"c\\\"\\nd\""),
+            "{markdown}"
+        );
+    }
+
+    #[test]
+    fn omits_tools_when_all_tools_are_allowed() {
+        let all = vec!["*".to_owned()];
+        let markdown = format_agent_as_markdown(
+            "reviewer",
+            "desc",
+            Some(&all),
+            "prompt",
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(!markdown.contains("tools:"), "{markdown}");
+    }
+
+    #[test]
+    fn validate_agent_type_reports_the_wizard_messages() {
+        assert_eq!(
+            validate_agent_type("").unwrap_err().to_string(),
+            "Agent type is required"
+        );
+        assert_eq!(
+            validate_agent_type("ab").unwrap_err().to_string(),
+            "Agent type must be at least 3 characters long"
+        );
+        assert!(
+            validate_agent_type("-abc")
+                .unwrap_err()
+                .to_string()
+                .contains("must start and end with alphanumeric")
+        );
+        assert!(validate_agent_type("abc").is_ok());
+    }
+}

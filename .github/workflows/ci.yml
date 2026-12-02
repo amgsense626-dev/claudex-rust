@@ -1,0 +1,460 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test Suite (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: target
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/registry
+          key: ${{ runner.os }}-cargo-registry-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-registry-
+
+      - name: Cache cargo index
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/git
+          key: ${{ runner.os }}-cargo-index-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-index-
+
+      - name: Cache cargo build
+        uses: actions/cache@v4
+        with:
+          path: target
+          key: ${{ runner.os }}-cargo-build-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-build-
+
+      # A developer shell or runner image can inject provider/model/effort
+      # variables that change resolution before product code runs. Clear them
+      # for a representative suite; never print their values.
+      - name: Clear host-injected Claude environment
+        shell: pwsh
+        run: |
+          $names = @(
+            'CLAUDE_CODE_EFFORT_LEVEL',
+            'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
+            'CLAUDE_CODE_DISABLE_FAST_MODE',
+            'CLAUDE_CODE_SUBAGENT_MODEL',
+            'CLAUDE_CODE_OAUTH_TOKEN',
+            'ANTHROPIC_API_KEY',
+            'ANTHROPIC_AUTH_TOKEN',
+            'OPENAI_API_KEY',
+            'CLAUDEX_API_KEY',
+            'CLAUDEX_API_FORMAT',
+            'CLAUDEX_BASE_URL',
+            'CLAUDEX_MODEL',
+            'CLAUDEX_CONFIG_DIR',
+            'DOGE_API_KEY',
+            'MAX_THINKING_TOKENS'
+          )
+          foreach ($name in $names) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+            # GitHub Actions does not persist a child-process env change.
+            # Empty values are treated as absent by the resolvers and keep the
+            # variables out of every later step.
+            "$name=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      # The tree still carries pre-existing formatting and lint debt (the
+      # baseline was not rustfmt/clippy clean), so these stay advisory: they
+      # surface new issues in the log without turning every push red. Tests and
+      # the build below remain blocking gates.
+      - name: Check formatting
+        continue-on-error: true
+        run: cargo fmt -- --check
+
+      - name: Run clippy
+        continue-on-error: true
+        run: cargo clippy --all-features --all-targets -- -D warnings
+
+      - name: Build debug
+        run: cargo build --verbose
+
+      # The current binary has no library doctests. Cargo includes eligible doctests by default.
+      #
+      # The three background-shell tests below share process-wide shell/cwd
+      # state and their child-process timing is unreliable under full
+      # parallelism. The status test resolves the same cwd/data root twice and
+      # must not race a concurrent chdir either. All four are excluded here and
+      # run one at a time in the serial_tests and nextest lanes; this is a
+      # serialisation, not a retry.
+      - name: Run tests
+        run: >-
+          cargo test --verbose --all-features --
+          --skip background_command_survives_the_call_and_its_output_file_grows
+          --skip task_stop_kills_a_background_shell_and_the_output_stops_growing
+          --skip run_in_background_spawns_a_registered_task
+          --skip status_text_delegates_to_its_own_cwd_lookup
+        timeout-minutes: 20
+
+      - name: Build release
+        run: cargo build --release --verbose
+
+      - name: Upload release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: claudex-windows-latest
+          path: target/release/claudex.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  coverage:
+    name: Code Coverage
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --locked
+
+      # Same four serial-only exclusions as the test job: the background-shell
+      # timing group and the status cwd lookup are covered by the serial and
+      # nextest lanes instead of the parallel run.
+      - name: Generate coverage
+        run: >-
+          cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info --
+          --skip background_command_survives_the_call_and_its_output_file_grows
+          --skip task_stop_kills_a_background_shell_and_the_output_stops_growing
+          --skip run_in_background_spawns_a_registered_task
+          --skip status_text_delegates_to_its_own_cwd_lookup
+
+      - name: Check line coverage threshold
+        run: cargo llvm-cov report --fail-under-lines 70
+
+      - name: Upload coverage to Codecov
+        if: ${{ !cancelled() && hashFiles('lcov.info') != '' }}
+        uses: codecov/codecov-action@v5
+        with:
+          files: ./lcov.info
+          disable_search: true
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+          verbose: true
+
+  documentation:
+    name: Documentation
+    runs-on: windows-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check documentation
+        run: cargo doc --all-features --no-deps --document-private-items
+        env:
+          # Deny broken intra-doc links (real documentation rot) without
+          # turning the pre-existing missing/private-item lint debt into a
+          # permanently red gate. The full warning set stays visible in the log.
+          RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links
+
+  integration:
+    name: Integration Tests
+    runs-on: windows-latest
+    timeout-minutes: 20
+    needs: test
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Clear host-injected Claude environment
+        shell: pwsh
+        run: |
+          $names = @(
+            'CLAUDE_CODE_EFFORT_LEVEL',
+            'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
+            'CLAUDE_CODE_DISABLE_FAST_MODE',
+            'CLAUDE_CODE_SUBAGENT_MODEL',
+            'CLAUDE_CODE_OAUTH_TOKEN',
+            'ANTHROPIC_API_KEY',
+            'ANTHROPIC_AUTH_TOKEN',
+            'OPENAI_API_KEY',
+            'CLAUDEX_API_KEY',
+            'CLAUDEX_API_FORMAT',
+            'CLAUDEX_BASE_URL',
+            'CLAUDEX_MODEL',
+            'CLAUDEX_CONFIG_DIR',
+            'DOGE_API_KEY',
+            'MAX_THINKING_TOKENS'
+          )
+          foreach ($name in $names) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+            # GitHub Actions does not persist a child-process env change.
+            # Empty values are treated as absent by the resolvers and keep the
+            # variables out of every later step.
+            "$name=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Run integration tests
+        shell: bash
+        run: cargo test --test '*' --all-features 2>&1 | tee integration-test-results.log
+        timeout-minutes: 15
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: integration-test-results
+          path: integration-test-results.log
+          if-no-files-found: error
+          retention-days: 1
+
+  # Process-global state and loopback sockets make a few groups unreliable
+  # under full parallelism. This lane reruns them with one test thread. Keep
+  # the list in sync with CONTRIBUTING.md's serial-group table.
+  serial_tests:
+    name: Serial Test Groups
+    runs-on: windows-latest
+    timeout-minutes: 30
+    needs: test
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-serial-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-serial-
+
+      - name: Clear host-injected Claude environment
+        shell: pwsh
+        run: |
+          $names = @(
+            'CLAUDE_CODE_EFFORT_LEVEL',
+            'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
+            'CLAUDE_CODE_DISABLE_FAST_MODE',
+            'CLAUDE_CODE_SUBAGENT_MODEL',
+            'CLAUDE_CODE_OAUTH_TOKEN',
+            'ANTHROPIC_API_KEY',
+            'ANTHROPIC_AUTH_TOKEN',
+            'OPENAI_API_KEY',
+            'CLAUDEX_API_KEY',
+            'CLAUDEX_API_FORMAT',
+            'CLAUDEX_BASE_URL',
+            'CLAUDEX_MODEL',
+            'CLAUDEX_CONFIG_DIR',
+            'DOGE_API_KEY',
+            'MAX_THINKING_TOKENS'
+          )
+          foreach ($name in $names) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+            # GitHub Actions does not persist a child-process env change.
+            # Empty values are treated as absent by the resolvers and keep the
+            # variables out of every later step.
+            "$name=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Run serial groups
+        shell: bash
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          groups=(
+            "tools::worktree_session"
+            "tty::permissions_dialog"
+            "tools::ask_user"
+            "tools::shell_tools"
+            "commands::tests::status_text_delegates_to_its_own_cwd_lookup"
+            "voice::"
+            "upstream_proxy::"
+            "error_log::"
+            "auth::tests::concurrent_refreshes_share_one_token_post"
+            "session::tests::a_warm_index_lists_a_thousand_sessions_without_body_reads"
+            "mcp::legacy::headers_helper_deadline_is_ten_seconds_and_enforced"
+            "mcp::legacy::begin_oauth_flow_reports_the_url_and_saves_tokens_in_the_background"
+            "mcp::legacy::a_plugin_http_server_starts_the_same_auth_flow_and_reconnects"
+          )
+          for group in "${groups[@]}"; do
+            echo "::group::$group"
+            cargo test --locked --all-features --bin claudex "$group" -- --test-threads=1
+            echo "::endgroup::"
+          done
+
+  # cargo-nextest owns the slow-timeouts and serial groups declared in
+  # .config/nextest.toml. It runs the claudex binary's unit tests (the shell
+  # background, plan, worktree, voice and MCP-loopback groups live there);
+  # integration harnesses stay in the cargo lanes above. No retries: a flaky
+  # test must fail this job.
+  nextest:
+    name: Nextest Unit Groups
+    runs-on: windows-latest
+    timeout-minutes: 30
+    needs: test
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-nextest-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-nextest-
+
+      - name: Clear host-injected Claude environment
+        shell: pwsh
+        run: |
+          $names = @(
+            'CLAUDE_CODE_EFFORT_LEVEL',
+            'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
+            'CLAUDE_CODE_DISABLE_FAST_MODE',
+            'CLAUDE_CODE_SUBAGENT_MODEL',
+            'CLAUDE_CODE_OAUTH_TOKEN',
+            'ANTHROPIC_API_KEY',
+            'ANTHROPIC_AUTH_TOKEN',
+            'OPENAI_API_KEY',
+            'CLAUDEX_API_KEY',
+            'CLAUDEX_API_FORMAT',
+            'CLAUDEX_BASE_URL',
+            'CLAUDEX_MODEL',
+            'CLAUDEX_CONFIG_DIR',
+            'DOGE_API_KEY',
+            'MAX_THINKING_TOKENS'
+          )
+          foreach ($name in $names) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+            # GitHub Actions does not persist a child-process env change.
+            # Empty values are treated as absent by the resolvers and keep the
+            # variables out of every later step.
+            "$name=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Run unit tests under nextest
+        shell: bash
+        timeout-minutes: 25
+        run: cargo nextest run --locked --all-features -E 'binary(claudex)'
+
+      - name: Upload nextest results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nextest-results
+          path: target/nextest/default/junit.xml
+          if-no-files-found: ignore
+          retention-days: 1
+
+  status-check:
+    name: Status Check
+    runs-on: ubuntu-latest
+    needs: [test, coverage, documentation, integration, serial_tests, nextest]
+    if: always()
+
+    steps:
+      - name: Check test results
+        run: |
+          if [[ "${{ needs.test.result }}" != "success" ]]; then
+            echo "Tests failed"
+            exit 1
+          fi
+
+      - name: Check coverage results
+        run: |
+          if [[ "${{ needs.coverage.result }}" != "success" ]]; then
+            echo "Coverage check failed"
+            exit 1
+          fi
+
+      - name: Check documentation
+        run: |
+          if [[ "${{ needs.documentation.result }}" != "success" ]]; then
+            echo "Documentation check failed"
+            exit 1
+          fi
+
+      - name: Check integration tests
+        run: |
+          if [[ "${{ needs.integration.result }}" != "success" ]]; then
+            echo "Integration tests failed"
+            exit 1
+          fi
+
+      - name: Check serial test groups
+        run: |
+          if [[ "${{ needs.serial_tests.result }}" != "success" ]]; then
+            echo "Serial test groups failed"
+            exit 1
+          fi
+
+      - name: Check nextest unit groups
+        run: |
+          if [[ "${{ needs.nextest.result }}" != "success" ]]; then
+            echo "Nextest unit groups failed"
+            exit 1
+          fi
+
+      - name: Create success summary
+        run: |
+          echo "## ✅ CI Pipeline Passed" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- Tests: ${{ needs.test.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Coverage: ${{ needs.coverage.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Documentation: ${{ needs.documentation.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Integration: ${{ needs.integration.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Serial groups: ${{ needs.serial_tests.result }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Nextest groups: ${{ needs.nextest.result }}" >> $GITHUB_STEP_SUMMARY

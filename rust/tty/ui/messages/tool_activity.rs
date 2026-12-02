@@ -1,0 +1,376 @@
+use std::sync::Arc;
+
+use ratatui::{
+    style::{Modifier, Style},
+    text::{Line, Span},
+};
+
+use super::super::design::{self, MessageRole};
+use super::{MessageRows, Prefix, Wrap, into_lines};
+use crate::tty::{
+    TranscriptEntry, TranscriptKind, band_width, copy_layout::MessageRow, display_multiline_text,
+    markdown, theme::Theme, truncate_to_width,
+};
+
+const PREVIEW_LINES: usize = 10;
+
+#[derive(Clone, Debug)]
+pub(in crate::tty) struct Call {
+    name: String,
+    argument: String,
+}
+
+impl Call {
+    pub(in crate::tty) fn new(entry: &TranscriptEntry) -> Self {
+        let name = entry.tool.as_deref().unwrap_or("Tool");
+        let raw = matches!(name, "Bash" | "PowerShell")
+            .then(|| entry.input.as_ref()?.get("command")?.as_str())
+            .flatten()
+            .unwrap_or(&entry.text);
+        let clean = display_multiline_text(raw);
+        let mut argument = String::new();
+        let mut remaining = 160usize;
+        'preview: for (index, line) in clean.lines().enumerate() {
+            if index == 2 {
+                argument.push('…');
+                break;
+            }
+            if index > 0 {
+                argument.push('\n');
+            }
+            for glyph in Span::raw(line).styled_graphemes(Style::default()) {
+                let Some(left) = remaining.checked_sub(glyph.symbol.chars().count()) else {
+                    argument.push('…');
+                    break 'preview;
+                };
+                argument.push_str(glyph.symbol);
+                remaining = left;
+            }
+        }
+        Self {
+            name: display_multiline_text(name)
+                .lines()
+                .next()
+                .unwrap_or("Tool")
+                .to_owned(),
+            argument,
+        }
+    }
+
+    pub(in crate::tty) fn rows(
+        &self,
+        width: u16,
+        theme: &Theme,
+        _level: i8,
+        failed: Option<bool>,
+    ) -> Vec<Line<'static>> {
+        let room = usize::from(width);
+        let marker = TranscriptKind::ToolUse.marker_for_width(room);
+        let status = (room >= 56)
+            .then(|| design::tool_status(theme, failed.map(|failed| !failed)))
+            .flatten();
+        let status_width = status.as_ref().map_or(0, |(text, _)| band_width(text) + 2);
+        let mut label_style = theme
+            .style(match failed {
+                Some(true) => "error",
+                Some(false) => "success",
+                None => "inactive",
+            })
+            .unwrap_or_default();
+        if failed.is_none() {
+            label_style = design::message_marker(theme, MessageRole::Tool);
+        }
+        let name_style = theme
+            .style("text")
+            .unwrap_or_default()
+            .add_modifier(Modifier::BOLD);
+        let mut lines = self.argument.splitn(2, '\n');
+        let head = lines.next().unwrap_or_default();
+        let tail = lines.next();
+        let text = format!(
+            "{}({head}{}",
+            self.name,
+            if tail.is_some() { "" } else { ")" }
+        );
+        let body_room = room.saturating_sub(band_width(marker) + status_width);
+        let clipped = truncate_to_width(&text, body_room.max(1));
+        let mut spans = vec![Span::styled(marker, label_style)];
+        if let Some(body) = clipped.strip_prefix(&self.name) {
+            spans.push(Span::styled(self.name.clone(), name_style));
+            spans.push(Span::raw(body.to_owned()));
+        } else {
+            spans.push(Span::styled(clipped, name_style));
+        }
+        let used: usize = spans.iter().map(Span::width).sum();
+        if status_width > 0
+            && let Some((text, style)) = status
+        {
+            let gap = room.saturating_sub(used + band_width(&text));
+            if gap >= 1 {
+                spans.push(Span::raw(" ".repeat(gap)));
+                spans.push(Span::styled(text, style));
+            }
+        }
+        let mut rows = vec![Line::from(spans)];
+        if let Some(tail) = tail {
+            let indent =
+                (band_width(marker) + band_width(&self.name) + 1).min(room.saturating_sub(3));
+            rows.push(Line::from(format!(
+                "{}{}",
+                " ".repeat(indent),
+                truncate_to_width(&format!("{tail})"), room - indent)
+            )));
+        }
+        rows
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CreatedFile {
+    path: String,
+    content: Arc<str>,
+}
+
+impl CreatedFile {
+    pub(crate) fn new(path: &str, content: &str) -> Self {
+        Self {
+            path: display_multiline_text(path).replace('\n', " "),
+            content: Arc::from(display_multiline_text(content).as_ref()),
+        }
+    }
+}
+
+pub(in crate::tty) fn result_rows(
+    entry: &TranscriptEntry,
+    width: u16,
+    theme: &Theme,
+    expanded: bool,
+) -> Vec<Line<'static>> {
+    into_lines(result_copy_rows(entry, width, theme, expanded))
+}
+
+pub(in crate::tty) fn result_copy_rows(
+    entry: &TranscriptEntry,
+    width: u16,
+    theme: &Theme,
+    expanded: bool,
+) -> Vec<MessageRow> {
+    let room = usize::from(width.max(1));
+    let dim = theme.style("inactive").unwrap_or_default();
+    let body = if entry.error {
+        entry.body_style(theme)
+    } else {
+        Style::default()
+    };
+    let content = display_multiline_text(&entry.text);
+    if content.trim().is_empty() && entry.created_file.is_none() {
+        return Vec::new();
+    }
+    let mut rows = MessageRows::new(room, TranscriptKind::ToolResult.marker_for_width(room), dim);
+    if let Some(file) = &entry.created_file {
+        let count = file.content.lines().count();
+        let digits = count
+            .min(if expanded { usize::MAX } else { PREVIEW_LINES })
+            .to_string()
+            .len();
+        let bold = body.add_modifier(Modifier::BOLD);
+        rows.push(
+            vec![
+                Span::raw("Wrote "),
+                Span::styled(count.to_string(), bold),
+                Span::raw(if count == 1 {
+                    " line to "
+                } else {
+                    " lines to "
+                }),
+                Span::styled(file.path.clone(), bold),
+            ],
+            None,
+            Wrap::Prose,
+        );
+        let ext = std::path::Path::new(&file.path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        for (i, line) in file
+            .content
+            .lines()
+            .take(if expanded { usize::MAX } else { PREVIEW_LINES })
+            .enumerate()
+        {
+            let numbered = digits + 3 <= rows.body_room;
+            let gutter = numbered.then(|| {
+                (
+                    Prefix::Gutter,
+                    Span::styled(format!("{:>digits$} ", i + 1), dim),
+                )
+            });
+            let available = rows.body_room - if numbered { digits + 1 } else { 0 };
+            let clipped;
+            let text = if expanded {
+                line
+            } else {
+                clipped = truncate_to_width(line, available);
+                &clipped
+            };
+            rows.push(
+                markdown::file_code_line(ext, text, theme),
+                gutter,
+                Wrap::Literal,
+            );
+        }
+        if !expanded && count > PREVIEW_LINES {
+            rows.push(
+                vec![Span::styled(
+                    format!("… +{} lines (ctrl+o to expand)", count - PREVIEW_LINES),
+                    dim,
+                )],
+                None,
+                Wrap::Prose,
+            );
+        }
+    } else {
+        let mut hidden = 0;
+        for (i, line) in content.lines().enumerate() {
+            if !expanded && i >= PREVIEW_LINES {
+                hidden += 1;
+                continue;
+            }
+            let text = if expanded {
+                line.to_owned()
+            } else {
+                truncate_to_width(line, rows.body_room * 2)
+            };
+            rows.push(vec![Span::styled(text, body)], None, Wrap::Literal);
+        }
+        if hidden > 0 {
+            rows.push(
+                vec![Span::styled(
+                    format!("… +{hidden} lines (ctrl+o, ctrl+e to expand)"),
+                    dim,
+                )],
+                None,
+                Wrap::Prose,
+            );
+        }
+    }
+    rows.lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tty::{copy_layout::RowBreak, selection, ui};
+
+    #[test]
+    fn powershell_calls_use_two_lines_and_only_completed_calls_use_result_colours() {
+        let entry = TranscriptEntry::tool_call(
+            "PowerShell",
+            &serde_json::json!({
+                "description":"summary, not the command", "command":"one\ntwo\nthree"
+            }),
+        );
+        let call = Call::new(&entry);
+        let theme = Theme::from_name("dark");
+        for (failed, token) in [
+            (None, "professionalBlue"),
+            (Some(false), "success"),
+            (Some(true), "error"),
+        ] {
+            for level in 0..=3 {
+                for (width, marker) in [(47, "◇ "), (48, "Tool: "), (80, "Tool: ")] {
+                    let rows = call.rows(width, &theme, level, failed);
+                    let expected_status = match failed {
+                        Some(true) => "\u{2717} failed",
+                        Some(false) => "\u{2713} done",
+                        None => "\u{25cc} running",
+                    };
+                    let head = rows[0].to_string();
+                    assert!(
+                        head.starts_with(&format!("{marker}PowerShell(one")),
+                        "{head}"
+                    );
+                    if width >= 56 {
+                        assert!(
+                            head.trim_end().ends_with(expected_status),
+                            "{width}: {head:?}"
+                        );
+                    } else {
+                        assert_eq!(head, format!("{marker}PowerShell(one"));
+                    }
+                    assert_eq!(
+                        rows[1].to_string(),
+                        format!("{}two…)", " ".repeat(band_width(marker) + 11))
+                    );
+                    assert_eq!(rows[0].spans[0].style.fg, theme.color(token));
+                    assert!(rows[0].spans[1].style.add_modifier.contains(Modifier::BOLD));
+                    assert!(rows[0].spans[2].style.add_modifier.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn command_preview_limits_never_split_a_grapheme_or_leak_terminal_controls() {
+        let leading = "x".repeat(159);
+        for glyph in ["e\u{301}", "👩‍💻", "🇹🇼"] {
+            let command = format!("{leading}{glyph}\x1b]0;ignored\non a new line\x07end");
+            let call = Call::new(&TranscriptEntry::tool_call(
+                "Bash",
+                &serde_json::json!({"command":command}),
+            ));
+            assert_eq!(call.argument, format!("{leading}…"));
+            for width in [1, 2, 3, 6, 47, 48, 75] {
+                assert!(
+                    call.rows(width, &Theme::from_name("dark"), 0, None)
+                        .iter()
+                        .all(|r| r.width() <= usize::from(width))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn selecting_a_numbered_file_copies_source_lines_not_gutters_or_soft_breaks() {
+        let raw = "  let 界 = \"👩‍💻e\u{301}\";  \r\n\r\n\treturn 出力\r下一行\x1b]0;not code\nagain\x07末尾\n";
+        let expected = "  let 界 = \"👩‍💻e\u{301}\";  \n\n    return 出力\n下一行末尾";
+        let mut entry = TranscriptEntry::tool_result("File created successfully");
+        entry.created_file = Some(CreatedFile::new("目录/新.rs", raw));
+        for width in [2, 3, 8, 12, 48] {
+            let mut state = super::super::tests::state();
+            state.resize(width, 100);
+            state.set_transcript(vec![entry.clone()]);
+            state.show_all_in_transcript = true;
+            let rows = ui::transcript_rows_tagged(&state, width, true);
+            assert!(rows.iter().all(|r| r.line.width() <= usize::from(width)));
+            let first = rows
+                .iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, r)| r.copy.before == RowBreak::Hard)
+                .unwrap()
+                .0;
+            if width >= 12 {
+                assert!(rows[first].line.to_string().contains("1   let"));
+                assert!(
+                    rows[first].copy.prefix
+                        > band_width(
+                            TranscriptKind::ToolResult.marker_for_width(usize::from(width))
+                        )
+                );
+            }
+            let last = rows.len() as i32;
+            let frame =
+                ui::plain_rows(&ui::render(&state, width, std::time::Instant::now()).buffer);
+            selection::start_selection(&mut state.selection, i32::from(width) - 1, last);
+            selection::update_selection(&mut state.selection, 0, first as i32 + 1);
+            selection::finish_selection(&mut state.selection);
+            assert!(state.copy_selection(&frame));
+            assert_eq!(
+                state.take_clipboard_text().as_deref(),
+                Some(expected),
+                "width={width}"
+            );
+        }
+    }
+}

@@ -1,0 +1,72 @@
+pub(crate) const EPOCH: &str = "1970-01-01T00:00:00.000Z";
+
+pub(crate) fn checked_iso_millis(millis: i64) -> Option<String> {
+    const MAX_JS_DATE: i64 = 8_640_000_000_000_000;
+    (-MAX_JS_DATE..=MAX_JS_DATE)
+        .contains(&millis)
+        .then(|| iso_millis(millis))
+}
+
+pub(crate) fn now_iso() -> String {
+    let nanos = time::OffsetDateTime::now_utc().unix_timestamp_nanos();
+    iso_millis(nanos.div_euclid(1_000_000) as i64)
+}
+
+pub(crate) fn iso_millis(millis: i64) -> String {
+    let seconds = millis.div_euclid(1000);
+    let remaining = seconds.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(seconds.div_euclid(86_400));
+    let year = if (0..=9999).contains(&year) {
+        format!("{year:04}")
+    } else {
+        format!("{year:+07}")
+    };
+    format!(
+        "{year}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}Z",
+        remaining / 3600,
+        (remaining % 3600) / 60,
+        remaining % 60,
+        millis.rem_euclid(1000)
+    )
+}
+
+// Howard Hinnant's civil_from_days, using 400-year Gregorian cycles.
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    (
+        yoe + era * 400 + i64::from(month <= 2),
+        month as u32,
+        day as u32,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn milliseconds_match_javascript_at_second_year_and_date_range_boundaries() {
+        for (ms, expected) in [
+            (-8_640_000_000_000_000, "-271821-04-20T00:00:00.000Z"),
+            (-62_167_219_200_001, "-000001-12-31T23:59:59.999Z"),
+            (-62_167_219_200_000, "0000-01-01T00:00:00.000Z"),
+            (-1, "1969-12-31T23:59:59.999Z"),
+            (0, EPOCH),
+            (10, "1970-01-01T00:00:00.010Z"),
+            (100, "1970-01-01T00:00:00.100Z"),
+            (253_402_300_800_000, "+010000-01-01T00:00:00.000Z"),
+            (8_640_000_000_000_000, "+275760-09-13T00:00:00.000Z"),
+        ] {
+            assert_eq!(checked_iso_millis(ms).as_deref(), Some(expected), "{ms}");
+        }
+        assert!(checked_iso_millis(-8_640_000_000_000_001).is_none());
+        assert!(checked_iso_millis(8_640_000_000_000_001).is_none());
+    }
+}

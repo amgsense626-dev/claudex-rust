@@ -1,0 +1,183 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release (e.g., v0.3.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      semver: ${{ steps.version.outputs.semver }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Verify release tag and Cargo package version
+        id: version
+        env:
+          DISPATCH_VERSION: ${{ inputs.version }}
+        shell: python
+        run: |
+          import os
+          import re
+          import tomllib
+
+          source = 'DISPATCH_VERSION' if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' else 'GITHUB_REF_NAME'
+          tag = os.environ[source]
+          if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
+              raise SystemExit('Expected a release tag of the form vX.Y.Z')
+          with open('Cargo.toml', 'rb') as manifest:
+              version = tomllib.load(manifest)['package']['version']
+          if tag != f'v{version}':
+              raise SystemExit(f'Cargo.toml version {version} does not match tag {tag}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              print(f'version={tag}\nsemver={version}', file=output)
+
+  build:
+    name: Build Release
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: target
+      TARGET: x86_64-pc-windows-msvc
+      ASSET: claudex-${{ needs.verify.outputs.semver }}-windows-x64.exe
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.TARGET }}
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-release-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Build release binary
+        run: cargo build --locked --release --bin claudex --target ${{ env.TARGET }}
+
+      - name: Smoke-test and checksum the Windows asset
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/$TARGET/release/claudex.exe" "dist/$ASSET"
+          cd dist
+          "./$ASSET" --help > /dev/null
+          sha256sum --binary "$ASSET" > "$ASSET.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: claudex-${{ env.TARGET }}
+          path: |
+            dist/${{ env.ASSET }}
+            dist/${{ env.ASSET }}.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Package Release
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      ASSET: claudex-${{ needs.verify.outputs.semver }}-windows-x64.exe
+      TAG: ${{ needs.verify.outputs.version }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check existing release tag points to the built commit
+        run: |
+          if git show-ref --verify --quiet "refs/tags/$TAG" && [[ "$(git rev-list -1 "refs/tags/$TAG")" != "$(git rev-parse HEAD)" ]]; then
+            echo "Release tag $TAG does not point to the commit that was built" >&2
+            exit 1
+          fi
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: claudex-x86_64-pc-windows-msvc
+          path: artifacts
+
+      - name: Verify downloaded release assets
+        shell: bash
+        working-directory: artifacts
+        run: |
+          test -s "$ASSET"
+          sha256sum --binary "$ASSET" | diff - "$ASSET.sha256"
+
+      - name: Create release notes
+        env:
+          SEMVER: ${{ needs.verify.outputs.semver }}
+        run: |
+          if [[ -f CHANGELOG.md ]]; then
+            awk -v heading="[$SEMVER]" '/^## / { if (found) exit; found = ($2 == heading) } found' CHANGELOG.md > release-notes.md
+          fi
+          if [[ ! -s release-notes.md ]]; then
+            printf 'Release v%s\n\n' "$SEMVER" > release-notes.md
+            git log -1 --oneline >> release-notes.md
+          fi
+
+      - name: Publish verified Windows assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEMVER: ${{ needs.verify.outputs.semver }}
+        run: |
+          gh release create "$TAG" --target "$GITHUB_SHA" --title "Release $SEMVER" \
+            --notes-file release-notes.md "artifacts/$ASSET" "artifacts/$ASSET.sha256"
+
+      - name: Create release summary
+        run: |
+          echo "# 🚀 Release ${{ needs.verify.outputs.version }} Published" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Release artifacts:" >> $GITHUB_STEP_SUMMARY
+          echo "- $ASSET" >> "$GITHUB_STEP_SUMMARY"
+          echo "- $ASSET.sha256" >> "$GITHUB_STEP_SUMMARY"
+
+  notify:
+    name: Release Notification
+    needs: [verify, package]
+    runs-on: ubuntu-latest
+    if: success()
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Create deployment
+        run: |
+          echo "✅ Release ${{ needs.verify.outputs.version }} is available"
+          echo "GitHub Release: ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.verify.outputs.version }}"
