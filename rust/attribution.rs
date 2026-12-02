@@ -29,11 +29,11 @@ pub const CLAUDE_AI_STAGING_BASE_URL: &str = "https://claude-ai.staging.ant.dev"
 /// `CLAUDE_AI_LOCAL_BASE_URL` (`src/constants/product.ts:6`).
 pub const CLAUDE_AI_LOCAL_BASE_URL: &str = "http://localhost:4000";
 
-/// The hardcoded fallback at `src/utils/attribution.ts:78`. Legacy comment
-/// (`:70-72`) says this must be bumped at each model launch: it is the value
-/// external repos see for a model name that is not publicly recognized, so
-/// that internal codenames cannot leak.
-pub const FALLBACK_MODEL_NAME: &str = "Claude Opus 4.6";
+/// The fallback external repos see for a deployment ID that is not publicly
+/// recognized. It is capability-neutral on purpose: committing a vendor-family
+/// name here would make attribution depend on which model the account defaults
+/// to, which is exactly what the capability layer removes.
+pub const FALLBACK_MODEL_NAME: &str = "Claude (unrecognized deployment)";
 
 /// `TERMINAL_OUTPUT_TAGS` (`src/constants/xml.ts:16-23`), whose members are
 /// `src/constants/xml.ts:8-13`.

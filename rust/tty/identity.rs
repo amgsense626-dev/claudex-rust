@@ -6,7 +6,9 @@ use crate::api::EffortReport;
 use crate::auth::AuthStatus;
 use serde_json::Value;
 
-pub const DEFAULT_MODEL_ID: &str = "claude-sonnet-4-6";
+/// The display fallback until a session has resolved its model. The concrete
+/// ID belongs to the capability layer; this module only needs a stable label.
+pub const DEFAULT_MODEL_ID: &str = "balance";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CredentialStatus {
@@ -66,7 +68,7 @@ pub struct Identity {
 impl Default for Identity {
     fn default() -> Self {
         Self {
-            model: crate::api::render_model_name(DEFAULT_MODEL_ID),
+            model: "Balance".to_owned(),
             logged_in: false,
             can_authenticate: false,
             effort: EffortReport::Auto,
@@ -204,6 +206,7 @@ impl Identity {
         let model = env_model()
             .or(config.model)
             .unwrap_or_else(|| DEFAULT_MODEL_ID.to_owned());
+        let model = crate::model_tiers::render_capability_label(&model);
         let (subscription, billing) = session_labels(
             status.and_then(|status| status.subscription_type.as_deref()),
             config.provider_name,
@@ -217,7 +220,7 @@ impl Identity {
             })
             .and_then(|_| stored_account_identity());
         Self {
-            model: crate::api::render_model_name(&model),
+            model,
             logged_in: status.is_some_and(footer_logged_in),
             can_authenticate: status.is_some_and(|status| status.logged_in),
             effort: EffortReport::Auto,
@@ -235,7 +238,7 @@ impl Identity {
     }
 
     pub(super) fn apply_client(&mut self, client: ClientIdentity) {
-        self.model = crate::api::render_model_name(&client.model);
+        self.model = crate::model_tiers::render_capability_label(&client.model);
         self.credential_status = client.credential;
         self.can_authenticate = client.credential.available();
         self.wire_provider = Some(client.wire);
@@ -346,7 +349,7 @@ mod tests {
     #[test]
     fn byo_and_unknown_tiers_make_no_billing_or_account_claim() {
         let identity = Identity::default();
-        assert_eq!(identity.model_line(), "Sonnet 4.6");
+        assert_eq!(identity.model_line(), "Balance");
         assert_eq!(identity.subscription, None);
         assert_eq!(identity.account, None);
         assert!(!identity.logged_in && !identity.can_authenticate);

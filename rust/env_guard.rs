@@ -2,16 +2,22 @@
 //! guard for every variable a test needs to change together.
 
 use std::ffi::OsString;
-use std::sync::{Mutex, MutexGuard};
-
-static TEST_ENV_LOCK: Mutex<()> = Mutex::new(());
+use std::sync::MutexGuard;
 
 /// The one process-wide lock every test that reads or writes the environment
 /// must hold for the duration of its observation.
 pub fn lock_test_env() -> MutexGuard<'static, ()> {
-    TEST_ENV_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    #[cfg(test)]
+    {
+        // One mutex for the whole test binary: the bin's `test_support` and
+        // this guard must serialise the same process environment, and the
+        // `test_support` file is shared with integration-test crates.
+        crate::test_support::lock_test_env()
+    }
+    #[cfg(not(test))]
+    {
+        unreachable!("env_guard::lock_test_env is only called from test code")
+    }
 }
 
 /// Restores the original values before releasing the process-wide test lock.
@@ -27,9 +33,7 @@ impl EnvGuard {
     /// The variable will be set to `value` while the guard is held, and restored
     /// to its previous value (or removed if it didn't exist) when dropped.
     pub fn set(name: &str, value: &str) -> Self {
-        let lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = lock_test_env();
 
         let previous = std::env::var_os(name);
 
@@ -50,9 +54,7 @@ impl EnvGuard {
     /// All variables will be set to their corresponding values while the guard is
     /// held, and restored when dropped.
     pub fn set_multiple(vars: &[(&str, &str)]) -> Self {
-        let lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = lock_test_env();
 
         let saved: Vec<(String, Option<OsString>)> = vars
             .iter()
@@ -77,9 +79,7 @@ impl EnvGuard {
     /// The variable will be removed while the guard is held, and restored to its
     /// previous value (or remain removed if it didn't exist) when dropped.
     pub fn remove(name: &str) -> Self {
-        let lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = lock_test_env();
 
         let previous = std::env::var_os(name);
 
@@ -99,9 +99,7 @@ impl EnvGuard {
     /// If `value` is Some, the variable is set. If None, it's removed.
     /// The previous value is restored when the guard drops.
     pub fn set_optional(name: &str, value: Option<&str>) -> Self {
-        let lock = TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lock = lock_test_env();
 
         let previous = std::env::var_os(name);
 

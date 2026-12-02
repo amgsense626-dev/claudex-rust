@@ -16,6 +16,7 @@ coverage/
 .doge/
 .claudex/
 target/
+target-*/
 .idea/
 .vscode/
 

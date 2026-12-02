@@ -6,6 +6,27 @@
 
 Customize individual roles in `$CLAUDEX_CONFIG_DIR/config.json` (normally `~/.claudex/config.json`), then restart. Overrides follow the resolved palette, including when `theme` is `auto`. Unknown roles and malformed values are ignored. Use `#RRGGBB` or a named `ansi:` color.
 
+### Layout contract
+
+The prompt surface is a three-part stack, top to bottom:
+
+1. **Session rail** - one non-wrapping row with the model, then project/billing/session metadata as width allows. It is hidden only when the welcome banner owns the top of the screen.
+2. **Conversation preview** - the newest transcript rows, capped at 3 / 6 / 8 rows for Compact / Standard / Wide. It never takes the editor's rows and is suppressed while a dialog, search or suggestion list owns the keyboard. `ctrl+O` remains the full transcript, with scrolling, selection, find and OSC 8 links.
+3. **Composer + status** - the editor, progress rows and exactly one primary status row. The session rail and status row are the last chrome dropped on short terminals; preview, welcome banner, progress and panels go first.
+
+The transcript screen (`ctrl+O`) keeps its full-height reader: one conversation header row, the scrollable body, and one footer row. `Esc` returns to the prompt.
+
+Message blocks use a restrained role language:
+
+- user: `❯` marker and the user-message background, literal markdown;
+- assistant: `●` marker, Markdown body, optional timestamp/model metadata on the first row;
+- tool: `Tool:`/`◇` marker, bold tool name, quiet right-aligned `running` / `✓ done` / `✗ failed` state on wide rows;
+- thinking: `∴` marker, dim italic text; its result row remains attached to the tool call;
+- error: `error` colour, with the same inline block geometry as the row it failed;
+- system: dim, marker-free notices.
+
+Every row is measured in display cells, so CJK and emoji never shift the block gutter. Long tool output is capped and ends with a `… +N lines (ctrl+o …)` hint; the live band pins a `▌` cursor to the last row without adding a row.
+
 ```json
 {
   "theme": "auto",

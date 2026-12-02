@@ -776,6 +776,7 @@ impl ParentTurn {
         };
         RichOptions {
             tools,
+            // `auto` masks the effort level, not the thinking switch or budget.
             thinking_mode: self.thinking_mode.clone(),
             thinking_budget_tokens: self.budget,
             reasoning_effort,

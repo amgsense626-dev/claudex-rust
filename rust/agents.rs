@@ -1086,6 +1086,24 @@ fn parse_model_fields(
                 )
         })
         .transpose()?;
+    if let Some(model) = model.as_deref()
+        && crate::model_tiers::is_reserved_legacy_family_name(model)
+    {
+        if !crate::model_tiers::legacy_model_migration_enabled() {
+            bail!(
+                "Agent model '{model}' is a retired model-family name; use modelTier: fast|balance|quality, a configured modelAliases key, or an exact deployment ID"
+            );
+        }
+        // Explicit migration only: translate the retired name to the
+        // capability it used to imply. The switch is read in one place so the
+        // normal parser never depends on the old vocabulary.
+        let migrated = crate::model_tiers::legacy_capability_explicit(model)
+            .with_context(|| format!("Agent model '{model}' has no legacy capability"))?;
+        if tier.is_some() {
+            bail!("Agent model and model tier are mutually exclusive");
+        }
+        return Ok((None, Some(migrated)));
+    }
     let parse_tier = |value: &Value| {
         value
             .as_str()
@@ -8791,6 +8809,7 @@ mod tests {
 
     #[test]
     fn agent_model_tier_tool_input_is_typed_and_rejects_conflicts() {
+        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
         let parse = |extra: Value| {
             let mut value = json!({"description":"probe","prompt":"probe"});
             value
@@ -8811,11 +8830,14 @@ mod tests {
             let input = parse(json!({"model":id})).unwrap();
             assert_eq!((input.model.as_deref(), input.model_tier), (Some(id), None));
         }
-        // Legacy family names are opaque model IDs on the `model` field, never
-        // tier selectors.
+        // Retired family names are refused with a migration hint instead of
+        // silently becoming deployment IDs.
         for id in ["haiku", "sonnet", "fable"] {
-            let input = parse(json!({"model":id})).unwrap();
-            assert_eq!((input.model.as_deref(), input.model_tier), (Some(id), None));
+            let error = parse(json!({"model":id})).unwrap_err();
+            assert!(
+                error.to_string().contains("retired model-family"),
+                "{error}"
+            );
         }
         for value in [
             json!(false),
@@ -8836,6 +8858,7 @@ mod tests {
 
     #[test]
     fn agent_model_tier_definitions_validate_both_spellings() {
+        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("probe.md");
         let markdown = |fields: &str| {
@@ -8870,15 +8893,13 @@ mod tests {
                 );
             }
         }
-        // `model` is an opaque deployment reference: legacy family names stay
-        // on the model field and never become a tier.
-        for model in [
-            "haiku",
-            "sonnet",
-            "opus",
-            "fable",
-            "claude-opus-4-1-20250805",
-        ] {
+        // A retired family name is rejected; an exact deployment ID and a
+        // user alias remain opaque.
+        for model in ["haiku", "sonnet", "opus", "fable"] {
+            assert!(markdown(&format!("model: {model}")).is_err(), "{model}");
+            assert!(json_def(json!({"model": model})).is_err(), "{model}");
+        }
+        for model in ["claude-opus-4-1-20250805", "Lab/custom", "0007"] {
             for agent in [
                 markdown(&format!("model: {model}")).unwrap(),
                 json_def(json!({"model": model})).unwrap(),
@@ -8919,6 +8940,60 @@ mod tests {
                 assert_eq!((agent.model.as_deref(), agent.model_tier), (Some(id), None));
             }
         }
+    }
+
+    #[test]
+    fn agent_definitions_without_a_model_name_route_by_tier_and_alias() {
+        use crate::api::ProviderKind;
+        use crate::config::{ApiFormat, Settings};
+
+        let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reviewer.md");
+        fs::write(
+            &path,
+            "---\nname: reviewer\ndescription: Reviews code\nmodelTier: quality\n---\nReview",
+        )
+        .unwrap();
+        let definition = parse_agent_markdown(&path, AgentSource::Project).unwrap();
+        assert_eq!(definition.model, None);
+        assert_eq!(definition.model_tier, Some(ModelTier::Quality));
+        assert_eq!(definition.model_selection_label(), "quality tier");
+
+        let routes = crate::model_tiers::AgentModelRoutes::from_settings(
+            &json!({
+                "modelSelection": {"quality": "Lab/Reviewer.v3"},
+                "modelAliases": {"deep-review": "quality"}
+            }),
+            &Settings {
+                api_format: ApiFormat::Anthropic,
+                provider: Some(ProviderKind::Anthropic),
+                base_url: "https://example.invalid".into(),
+                model: "Lab/Parent.v1".into(),
+                max_tokens: None,
+                api_key: "fixture".into(),
+                bearer_auth: false,
+                headers: Default::default(),
+                config_dir: Default::default(),
+                data_dir: Default::default(),
+            },
+        );
+        assert_eq!(
+            routes
+                .resolve_tier(definition.model_tier.unwrap(), "Lab/Parent.v1")
+                .unwrap(),
+            "Lab/Reviewer.v3"
+        );
+        assert_eq!(
+            routes
+                .resolve(
+                    Some("deep-review"),
+                    "Lab/Parent.v1",
+                    ProviderKind::Anthropic,
+                )
+                .unwrap(),
+            "Lab/Reviewer.v3"
+        );
     }
 
     #[test]

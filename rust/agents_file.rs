@@ -246,6 +246,13 @@ fn validate_selector(model: Option<&str>, tier: Option<ModelTier>) -> Result<()>
     {
         bail!("Agent model must be a non-empty ID without whitespace or control characters");
     }
+    if let Some(model) = model
+        && crate::model_tiers::is_reserved_legacy_family_name(model)
+    {
+        bail!(
+            "Agent model '{model}' is a retired model-family name; use --model-tier fast|balance|quality, a configured modelAliases key, or an exact deployment ID"
+        );
+    }
     Ok(())
 }
 
@@ -350,17 +357,32 @@ mod tests {
             None,
             "prompt",
             None,
-            Some("sonnet"),
+            Some("Lab/Deployment.v2"),
             None,
             None,
             None,
         )
         .unwrap();
         let rewritten = read();
-        // A legacy family name is still an opaque deployment reference; it is
-        // written and read back on `model`, never rewritten into a tier.
-        assert_eq!(rewritten.model.as_deref(), Some("sonnet"));
+        assert_eq!(rewritten.model.as_deref(), Some("Lab/Deployment.v2"));
         assert_eq!(rewritten.model_tier, None);
+        for name in ["sonnet", "opus", "haiku", "fable"] {
+            assert!(
+                update_agent_file(
+                    &read(),
+                    "desc",
+                    None,
+                    "prompt",
+                    None,
+                    Some(name),
+                    None,
+                    None,
+                    None,
+                )
+                .is_err(),
+                "{name} must be refused"
+            );
+        }
     }
 
     #[test]

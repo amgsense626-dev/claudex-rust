@@ -29,6 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Remote transport reads and retries observe idle timeouts, cancellation, and frame-size limits.
 
 ### Fixed
+- Thinking effort now resolves through one budget-selection rule shared by the adapter and `EffortReport`: explicit request budgets outrank `MAX_THINKING_TOKENS` (including `=0`), adaptive mode cannot resurrect a discarded budget, and report labels are derived from the final wire fields.
+- `max_tokens` context-overflow retries rebuild generated thinking budgets against the lowered ceiling instead of treating the previous wire clamp as fixed.
+- Effort settings are kept honest across model capability gates: unsupported levels are omitted and reported as unavailable rather than shown as sent. Gateway rejection cache clearing is now scoped so a model swap only invalidates the previous model's entry.
 - Same-process subagent resume after completion (terminal state is released while diagnostics are retained).
 - Post-run hook or worktree-cleanup failures no longer discard a completed subagent report.
 - Session checkpoint IDs are unique across rewinds.

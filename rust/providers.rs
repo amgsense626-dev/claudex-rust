@@ -1202,6 +1202,31 @@ fn applied_effort<'a>(_model: &str, _kind: ProviderKind, effort: &'a str) -> &'a
     effort
 }
 
+/// The budget actually sent after the provider cap is known.
+///
+/// This is the shared seam for both the adapter and the retry loop. It applies
+/// the same compat cap (`max_tokens`/`max_output_tokens` limited to 8192 on
+/// OpenAI-family wires) and the same Anthropic 1024 floor used by the body
+/// builder, so a retry can re-derive the exact budget from its new ceiling
+/// instead of carrying the old clamped value as a fixed request parameter.
+pub(super) fn effective_thinking_budget(
+    kind: ProviderKind,
+    model: &str,
+    max_tokens: u32,
+    options: &RichOptions,
+) -> Result<Option<u64>> {
+    let gates = ThinkingGates::from_env();
+    if kind == ProviderKind::OpenAiChat {
+        let plan = ChatThinking::resolve(model, max_tokens, options, &gates)?;
+        return Ok(plan.budget);
+    }
+    let intent = thinking_intent(options, &gates)?;
+    let Some(thinking) = thinking_parameters(model, kind, max_tokens, intent, &gates)? else {
+        return Ok(None);
+    };
+    Ok(thinking.get("budget_tokens").and_then(Value::as_u64))
+}
+
 #[derive(Clone, Copy)]
 enum ThinkingIntent {
     Disabled,
@@ -1245,9 +1270,13 @@ fn thinking_intent(options: &RichOptions, gates: &ThinkingGates) -> Result<Optio
             },
         ),
         Some(other) => bail!("unsupported thinking mode: {other}"),
-        // The only place legacy reads a budget (`main.tsx:2478-2493`).
-        None => match gates.max_thinking_tokens {
-            Some(tokens) if tokens > 0 => Some(ThinkingIntent::Budget(tokens as u64)),
+        // The caller's resolved budget is authoritative when present. The env
+        // is the legacy no-flag source, not an override of a CLI/settings
+        // budget. This matters at `MAX_THINKING_TOKENS=0`: it must not erase a
+        // positive `thinking_budget_tokens` that already came from
+        // `--max-thinking-tokens` or the session resolver.
+        None => match super::chat_effort::requested_budget(options, gates.max_thinking_tokens) {
+            Some(tokens) => Some(ThinkingIntent::Budget(tokens)),
             // `gates` is built from the ENV only (`ThinkingGates::from_lookup`
             // reads `MAX_THINKING_TOKENS`, never the CLI flag), and a negative
             // or zero env value makes `shouldEnableThinkingByDefault()` return
@@ -1262,14 +1291,17 @@ fn thinking_intent(options: &RichOptions, gates: &ThinkingGates) -> Result<Optio
             // consults the env), and that distinction belongs in
             // `main.rs::resolve_session_thinking`, which can see which source
             // the number came from. Providers only ever sees the env.
-            Some(_) => Some(ThinkingIntent::Disabled),
-            None => validated_effort(options)?.map(|effort| {
-                if effort == "none" {
-                    ThinkingIntent::Disabled
-                } else {
-                    ThinkingIntent::Adaptive
-                }
-            }),
+            None => match gates.max_thinking_tokens {
+                Some(tokens) if tokens == 0 || tokens < 0 => Some(ThinkingIntent::Disabled),
+                Some(_) => None,
+                None => validated_effort(options)?.map(|effort| {
+                    if effort == "none" {
+                        ThinkingIntent::Disabled
+                    } else {
+                        ThinkingIntent::Adaptive
+                    }
+                }),
+            },
         },
     };
     Ok(if gates.disable_thinking {
@@ -1374,13 +1406,13 @@ fn thinking_parameters(
     let upper_limit = descriptor.map_or(upper_limit, |d| d.thinking_budget_upper);
     let budget = match intent {
         ThinkingIntent::Budget(tokens) => tokens,
-        _ => upper_limit - 1,
+        _ => upper_limit.saturating_sub(1),
     };
     let cap = max_tokens
         .checked_sub(1)
         .context("thinking requires positive max_tokens")?;
     Ok(Some(
-        json!({"type":"enabled","budget_tokens":budget.min(u64::from(cap))}),
+        json!({"type":"enabled","budget_tokens":budget.min(u64::from(cap)).max(1)}),
     ))
 }
 
@@ -1431,20 +1463,20 @@ impl ChatThinking {
         }
         // Gateway deployment IDs are opaque. Only an explicit numeric budget
         // should reserve tokens, and it must leave room in the actual wire cap.
-        let requested = match intent {
-            // Adaptive thinking must never carry a budget: the Anthropic
-            // branch emits `{type:'adaptive'}` and ignores `budgetTokens`
-            // (`claude.ts:1611-1619`), so keep the Chat wire in step by
-            // discarding any level/preference budget riding along.
-            Some(ThinkingIntent::Adaptive) => None,
-            Some(ThinkingIntent::Budget(tokens)) => Some(tokens),
-            _ => options.thinking_budget_tokens.filter(|n| *n > 0),
-        };
+        // `thinking_intent` decides whether thinking is on and whether the
+        // mode is adaptive; `requested_budget` is the single budget-selection
+        // rule. Keeping the env fallback there prevents an explicit adaptive
+        // mode from resurrecting MAX_THINKING_TOKENS.
+        let requested = super::chat_effort::requested_budget(options, gates.max_thinking_tokens)
+            .or_else(|| match intent {
+                Some(ThinkingIntent::Budget(tokens)) => Some(tokens),
+                _ => None,
+            });
         let budget = if let Some(requested) = requested {
             let cap = compat_max_tokens(max_tokens);
             // Too small a cap cannot hold a valid budget; degrade to adaptive
             // (thinking on, no budget) instead of aborting the whole round.
-            (cap >= 2).then(|| requested.min(u64::from(cap - 1)))
+            (cap >= 2).then(|| requested.min(u64::from(cap - 1)).max(1))
         } else {
             None
         };
@@ -5990,6 +6022,45 @@ mod tests {
                 "{kind:?} fractional effort must fail closed"
             );
         }
+    }
+
+    #[test]
+    fn explicit_budget_outranks_zero_max_thinking_env_on_every_provider() {
+        let gates = ThinkingGates::from_lookup(|name| {
+            (name == "MAX_THINKING_TOKENS").then(|| "0".to_owned())
+        });
+        let options = RichOptions {
+            thinking_mode: Some("enabled".into()),
+            thinking_budget_tokens: Some(2048),
+            ..Default::default()
+        };
+        assert_eq!(
+            thinking_intent(&options, &gates)
+                .unwrap()
+                .map(|intent| match intent {
+                    ThinkingIntent::Budget(tokens) => tokens,
+                    _ => 0,
+                }),
+            Some(2048),
+            "an explicit CLI/settings budget must survive MAX_THINKING_TOKENS=0"
+        );
+        assert_eq!(
+            thinking_parameters(
+                "claude-sonnet-4-5",
+                ProviderKind::Anthropic,
+                32_000,
+                thinking_intent(&options, &gates).unwrap(),
+                &gates,
+            )
+            .unwrap(),
+            Some(json!({"type":"enabled","budget_tokens":2048}))
+        );
+        assert_eq!(
+            ChatThinking::resolve("gpt-5.4", 32_000, &options, &gates)
+                .unwrap()
+                .budget,
+            Some(2048)
+        );
     }
 
     #[test]
