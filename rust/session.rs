@@ -5358,6 +5358,13 @@ pub(crate) struct FileLockPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) identity: Option<String>,
     pub(crate) taken_at: u64,
+    /// Unique per acquisition. The PID and whole-second `taken_at` are not
+    /// enough to prove a lock file is still ours: a lock removed and recreated
+    /// in the same process can carry byte-identical ownership fields. The
+    /// guard checks the whole file before unlinking, so this also keeps two
+    /// acquisitions in one process from looking interchangeable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) nonce: Option<String>,
 }
 
 impl FileLockPayload {
@@ -5369,6 +5376,7 @@ impl FileLockPayload {
             pid: std::process::id(),
             identity: current_lock_identity().map(str::to_owned),
             taken_at: unix_seconds(),
+            nonce: lock_nonce(),
         }
     }
 
@@ -5390,6 +5398,7 @@ impl FileLockPayload {
                     pid,
                     identity: None,
                     taken_at: 0,
+                    nonce: None,
                 };
             }
         }
@@ -5397,6 +5406,7 @@ impl FileLockPayload {
             pid: 0,
             identity: None,
             taken_at: 0,
+            nonce: None,
         }
     }
 
@@ -5405,6 +5415,15 @@ impl FileLockPayload {
         // error path of its own.
         crate::json::to_string_js(self).unwrap_or_default()
     }
+}
+
+/// A random acquisition token, or `None` when the OS entropy source refuses.
+/// Losing the token only degrades to the byte-equality guard check; it must
+/// never make lock acquisition fail.
+fn lock_nonce() -> Option<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 /// The holder's stable identity, or an error when the OS will not say.
@@ -5769,7 +5788,10 @@ pub(crate) fn handle_existing_lock(locked: &Path) -> Result<LockContention> {
 /// credentials automatically (see `LEGACY_CONFIG_DIR_ENV` above and
 /// `CLAUDE.md`). Pointing `CLAUDE_CONFIG_DIR` at the other implementation's
 /// directory is the only way to hit it.
-struct SessionFileLock(PathBuf);
+struct SessionFileLock {
+    path: PathBuf,
+    contents: String,
+}
 
 impl SessionFileLock {
     fn acquire(path: &Path) -> Result<Self> {
@@ -5805,7 +5827,10 @@ impl SessionFileLock {
                     // decidable, so it must reach the disk before the write
                     // critical section depends on it.
                     file.sync_all().ok();
-                    return Ok(Self(lock));
+                    return Ok(Self {
+                        path: lock,
+                        contents: bytes,
+                    });
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     match handle_existing_lock(&lock)? {
@@ -5843,7 +5868,12 @@ impl SessionFileLock {
 
 impl Drop for SessionFileLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        // Only unlink the exact lock this guard created. If the file was
+        // reclaimed and re-created while we held it, that replacement belongs
+        // to another writer and removing it would grant a third writer entry.
+        if fs::read_to_string(&self.path).is_ok_and(|current| current == self.contents) {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -5906,6 +5936,7 @@ mod lock_tests {
                 pid: DEAD_HOLDER_PID,
                 identity: Some("0".repeat(18)),
                 taken_at: unix_seconds(),
+                nonce: None,
             }
             .encode(),
         )
@@ -5921,6 +5952,33 @@ mod lock_tests {
         assert!(
             !lock_file(&path).exists(),
             "the guard must still release the lock it took"
+        );
+    }
+
+    /// The guard releases by ownership, not by path. A lock file that was
+    /// reclaimed and re-created while this guard held it belongs to the new
+    /// writer, and dropping the old guard must leave it in place.
+    #[test]
+    fn a_lock_guard_never_removes_a_replacements_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("owned.json");
+        let guard = SessionFileLock::acquire(&path).unwrap();
+        let lock_path = lock_file(&path);
+
+        let replacement = FileLockPayload {
+            pid: std::process::id(),
+            identity: current_lock_identity().map(str::to_owned),
+            taken_at: unix_seconds(),
+            nonce: Some("a-different-acquisition".to_owned()),
+        }
+        .encode();
+        fs::write(&lock_path, &replacement).unwrap();
+
+        drop(guard);
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap(),
+            replacement,
+            "the old guard must not unlink a replacement writer's lock"
         );
     }
 
@@ -6026,6 +6084,7 @@ mod lock_tests {
             pid: 4242,
             identity: Some("13340000000000".to_owned()),
             taken_at: 99,
+            nonce: Some("acquisition".to_owned()),
         };
         assert_eq!(FileLockPayload::parse(Some(&payload.encode())), payload);
         assert_eq!(
@@ -6034,6 +6093,7 @@ mod lock_tests {
                 pid: 4242,
                 identity: None,
                 taken_at: 0,
+                nonce: None,
             }
         );
         assert_eq!(FileLockPayload::parse(Some("  77 \n")).pid, 77);
@@ -6050,6 +6110,7 @@ mod lock_tests {
             pid: 7,
             identity: None,
             taken_at: 5,
+            nonce: None,
         };
         let encoded = anonymous.encode();
         assert!(!encoded.contains("identity"), "{encoded}");
@@ -6067,6 +6128,7 @@ mod lock_tests {
             pid: 4242,
             identity: Some(identity.to_owned()),
             taken_at: unix_seconds(),
+            nonce: None,
         };
         // A live holder we can name is never reclaimed, however old.
         assert!(
@@ -6105,6 +6167,7 @@ mod lock_tests {
             pid: 4242,
             identity: None,
             taken_at: unix_seconds(),
+            nonce: None,
         };
         assert!(!file_lock_is_stale(
             &anonymous,
@@ -6131,6 +6194,7 @@ mod lock_tests {
             pid: 4242,
             identity: None,
             taken_at: 0,
+            nonce: None,
         };
         assert!(!file_lock_is_stale(
             &legacy,
@@ -6391,6 +6455,7 @@ mod lock_tests {
             pid: DEAD_HOLDER_PID,
             identity: Some("13340000000000".to_owned()),
             taken_at: unix_seconds(),
+            nonce: None,
         };
         assert_eq!(
             lock_identity_evidence(&gone),
@@ -6410,6 +6475,7 @@ mod lock_tests {
             pid: 1,
             identity: None,
             taken_at: unix_seconds().saturating_sub(12),
+            nonce: None,
         };
         fs::write(&path, taken.encode()).unwrap();
         let age = lock_age_secs(&taken, &path);

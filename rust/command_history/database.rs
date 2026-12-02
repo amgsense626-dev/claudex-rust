@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::statistics::CommandStats;
 
@@ -44,6 +44,11 @@ impl Database {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let conn =
             Connection::open(path.as_ref()).context("Failed to open command history database")?;
+        // Concurrent CLI processes write this file. SQLite's default busy
+        // timeout is zero, so a writer that merely overlaps another commit
+        // surfaces SQLITE_BUSY as a failed history write instead of waiting.
+        conn.busy_timeout(Duration::from_secs(5))
+            .context("Failed to configure command history busy timeout")?;
 
         let mut db = Self { conn };
         db.initialize()?;
@@ -394,6 +399,17 @@ mod tests {
         let db_path = dir.path().join("test.db");
         let _db = Database::open(&db_path).unwrap();
         assert!(db_path.exists());
+    }
+
+    #[test]
+    fn concurrent_writers_get_a_busy_timeout() {
+        let dir = tempdir().unwrap();
+        let db = Database::open(dir.path().join("test.db")).unwrap();
+        let timeout: i64 = db
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(timeout, 5_000);
     }
 
     #[test]

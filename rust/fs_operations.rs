@@ -844,9 +844,10 @@ pub fn write_text_content(
 /// 3. write a temp file beside the target, flush it with `sync_all` (legacy's
 ///    `flush: true`), apply permissions, and rename it over the target
 ///    (`:406-438`);
-/// 4. on any atomic error, clean the temp and retry with a direct
-///    create/truncate/write/fsync (`:439-477`). If that also fails, the error is
-///    the fallback error, not the atomic one — legacy throws `fallbackError`.
+/// 4. a failed atomic commit leaves the destination untouched. Legacy retries
+///    with a direct create/truncate/write (`:439-477`), but that fallback is the
+///    torn-write path this port deliberately refuses: a failure after truncate
+///    destroys the old document instead of preserving it.
 ///
 /// Errors use Node's message shape because callers (and legacy's own tests)
 /// distinguish `ENOENT`/`EISDIR`/`EPERM` by text: for example
@@ -884,8 +885,7 @@ fn write_bytes_sync_and_flush(path: &Path, bytes: &[u8], mode: Option<u32>) -> s
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
 
-    // `file.ts:406-438`. The closure owns the `NamedTempFile`, so any early
-    // return drops it and unlinks the temp before the fallback runs.
+    // `file.ts:406-438`, without the destructive direct-write fallback.
     let atomic = (|| -> std::io::Result<()> {
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         // Legacy chmods the temp to the target's mode before the rename. The
@@ -907,12 +907,7 @@ fn write_bytes_sync_and_flush(path: &Path, bytes: &[u8], mode: Option<u32>) -> s
         temporary.persist(&target).map_err(|error| error.error)?;
         Ok(())
     })();
-    if atomic.is_err() {
-        let mode = if existing.is_none() { mode } else { None };
-        return direct_write(&target, bytes, mode)
-            .map_err(|error| legacy_write_error(error, &target));
-    }
-    Ok(())
+    atomic.map_err(|error| legacy_write_error(error, &target))
 }
 
 /// `file.ts:373-383`: `readlinkSync` succeeds only for a symlink; absolute
@@ -933,23 +928,6 @@ fn resolve_symlink_target(path: &Path) -> std::io::Result<PathBuf> {
         None => std::env::current_dir()?,
     };
     Ok(base.join(link))
-}
-
-/// The non-atomic fallback (`file.ts:453-476`): truncate in place, write the
-/// whole document and fsync it. Legacy passes `mode` only for a new file; an
-/// existing target keeps its permissions untouched.
-fn direct_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    if let Some(mode) = mode {
-        apply_mode(&file, mode)?;
-    }
-    Ok(())
 }
 
 fn encode_text(content: &str, encoding: TextEncoding) -> Vec<u8> {
@@ -987,18 +965,21 @@ fn apply_mode(file: &std::fs::File, mode: u32) -> std::io::Result<()> {
 /// is the EISDIR arm.
 fn legacy_write_error(error: std::io::Error, path: &Path) -> std::io::Error {
     use std::io::ErrorKind;
+    if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
+        return std::io::Error::new(
+            ErrorKind::IsADirectory,
+            format!(
+                "EISDIR: illegal operation on a directory, open '{}'",
+                path.display()
+            ),
+        );
+    }
     let kind = error.kind();
     let code = match kind {
         ErrorKind::NotFound => "ENOENT: no such file or directory",
         ErrorKind::IsADirectory => "EISDIR: illegal operation on a directory",
         ErrorKind::NotADirectory => "ENOTDIR: not a directory",
-        ErrorKind::PermissionDenied => {
-            if std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) {
-                "EISDIR: illegal operation on a directory"
-            } else {
-                "EPERM: operation not permitted"
-            }
-        }
+        ErrorKind::PermissionDenied => "EPERM: operation not permitted",
         _ => return error,
     };
     std::io::Error::new(kind, format!("{code}, open '{}'", path.display()))
@@ -2003,6 +1984,29 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "replaced");
         // The temp sibling is renamed, never left behind.
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_atomic_write_preserves_the_original_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("protected.txt");
+        std::fs::write(&path, b"original").unwrap();
+        let original_permissions = std::fs::metadata(&path).unwrap().permissions();
+        let mut read_only = original_permissions.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&path, read_only).unwrap();
+
+        let error = write_file_sync_and_flush(&path, "replacement", TextEncoding::Utf8, None)
+            .expect_err("a read-only destination must reject the atomic commit");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"original",
+            "the failed commit must not truncate the old document"
+        );
+
+        std::fs::set_permissions(&path, original_permissions).unwrap();
     }
 
     #[test]

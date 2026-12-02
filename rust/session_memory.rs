@@ -190,9 +190,17 @@ pub fn is_session_memory_path(absolute_path: &Path, project_dir: &Path, session_
         "{}{MAIN_SEPARATOR}",
         normalized_path(&dir).to_string_lossy()
     );
-    normalized_path(absolute_path)
+    let candidate = normalized_path(absolute_path)
         .to_string_lossy()
-        .starts_with(&needle)
+        .into_owned();
+    if cfg!(windows) {
+        // Windows paths are case-insensitive. A mixed-case spelling of the
+        // same memory file must be classified as memory too, not left outside
+        // the permission path that marks memory reads.
+        candidate.to_lowercase().starts_with(&needle.to_lowercase())
+    } else {
+        candidate.starts_with(&needle)
+    }
 }
 
 /// Minimal stand-in for node `path.normalize()` — lexical resolution of `.`
@@ -2084,6 +2092,19 @@ mod tests {
         // '.' segments normalize fine and DO pass
         let dotted = Path::new("/home/u/.claudex/projects/p1/sess-9/./session-memory/summary.md");
         assert!(is_session_memory_path(dotted, root, "sess-9"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn session_memory_path_comparison_is_case_insensitive_on_windows() {
+        let project = Path::new(r"C:\Users\u\.claudex\projects\p1");
+        let spelled_differently =
+            Path::new(r"c:\users\U\.CLAUDEX\PROJECTS\P1\sess-9\SESSION-MEMORY\SUMMARY.MD");
+        assert!(is_session_memory_path(
+            spelled_differently,
+            project,
+            "sess-9"
+        ));
     }
 
     #[test]

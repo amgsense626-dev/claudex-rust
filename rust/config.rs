@@ -1763,12 +1763,12 @@ pub fn read_config_document_or_default(file: &Path, backup_dir: &Path) -> serde_
         Err(error) => {
             let (messages, _) = note_corrupted_config_file(
                 file,
-                stripped,
+                &contents,
                 &error.to_string(),
                 backup_dir,
                 now_millis(),
             );
-            report_config_messages(file, stripped, &messages);
+            report_config_messages(file, &contents, &messages);
             serde_json::Value::Null
         }
     }
@@ -6506,7 +6506,7 @@ pub fn add_file_glob_rule_to_gitignore(relative_path: &str, cwd: &Path) -> Resul
     }
     contents.push_str(&rule);
     contents.push('\n');
-    fs::write(&gitignore, contents.as_bytes())
+    write_text_atomically(&gitignore, contents.as_bytes())
         .with_context(|| format!("could not update {}", gitignore.display()))?;
     Ok(true)
 }
@@ -9336,6 +9336,34 @@ mod tests {
         );
         let backup = backup_dir.join(&backups[0]);
         assert_eq!(fs::read(&backup).unwrap(), fs::read(&path).unwrap());
+    }
+
+    #[test]
+    fn a_corrupt_bom_document_is_backed_up_once_across_repeated_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plugins.json");
+        fs::write(&path, "\u{feff}{".as_bytes()).unwrap();
+        let backup_dir = dir.path().join("backups");
+
+        assert!(read_config_document_or_default(&path, &backup_dir).is_null());
+        assert!(read_config_document_or_default(&path, &backup_dir).is_null());
+
+        let backups: Vec<_> = fs::read_dir(&backup_dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("plugins.json.corrupted."))
+            .collect();
+        assert_eq!(
+            backups.len(),
+            1,
+            "the BOM must not defeat content-addressed backup dedup: {backups:?}"
+        );
+        assert_eq!(
+            fs::read(backup_dir.join(&backups[0])).unwrap(),
+            fs::read(&path).unwrap(),
+            "the backup must preserve the raw BOM bytes"
+        );
     }
 
     /// The seven malformed shapes legacy is fed without ever throwing

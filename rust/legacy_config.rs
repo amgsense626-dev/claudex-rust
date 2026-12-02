@@ -289,8 +289,10 @@ pub fn read_legacy_documents(root: &Path) -> (Value, Value) {
 ///
 /// The secure entries are `{id, apiKey}` pairs only — never profile fields,
 /// never `apiKeyHelper`, never `primaryApiKey`. Atomic via
-/// `config::write_text_atomically` (tempfile + fsync + persist), so a crash
-/// leaves the old file or the new one, never a half-written document.
+/// The shared atomic writer (tempfile + fsync + persist), so a crash leaves the
+/// old file or the new one, never a half-written document. Unlike ordinary
+/// settings, credential writes refuse a symlink: following one would let a
+/// planted link redirect a secret into an unrelated file.
 pub fn write_secure_sidecar(native_home: &Path, secure_entries: &[Value]) -> anyhow::Result<()> {
     let mut providers = Vec::with_capacity(secure_entries.len());
     for entry in secure_entries {
@@ -313,7 +315,17 @@ pub fn write_secure_sidecar(native_home: &Path, secure_entries: &[Value]) -> any
     std::fs::create_dir_all(native_home)
         .with_context(|| format!("could not create {}", native_home.display()))?;
     let path = native_home.join(".credentials.json");
-    crate::config::write_text_atomically(&path, contents.as_bytes())?;
+    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        bail!(
+            "refusing to write provider credentials through symlink {}",
+            path.display()
+        );
+    }
+    crate::fs_atomic::write_atomic(
+        &path,
+        contents.as_bytes(),
+        &crate::fs_atomic::WriteOptions::default(),
+    )?;
     // This file holds provider API keys. Legacy's `0o600` has no Windows
     // equivalent, so drop inherited ACEs and grant full control only to the
     // current user, SYSTEM and Administrators (the same helper `auth.rs` uses
@@ -1229,5 +1241,32 @@ mod tests {
                 "skipping ACL assertion: unrecognized principals (localized names?): {unknown:?}"
             );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn secure_sidecar_refuses_to_follow_a_symlink() {
+        use std::os::windows::fs::symlink_file;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("unrelated.txt");
+        std::fs::write(&target, b"do not overwrite").unwrap();
+        let path = dir.path().join(".credentials.json");
+        if symlink_file(&target, &path).is_err() {
+            // Symlink creation needs Developer Mode / SeCreateSymbolicLink.
+            return;
+        }
+
+        let error = write_secure_sidecar(
+            dir.path(),
+            &[serde_json::json!({"id":"a","apiKey":"fake-secret"})],
+        )
+        .expect_err("a symlinked credential path must be refused");
+        assert!(error.to_string().contains("symlink"), "{error:#}");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"do not overwrite",
+            "the symlink target must not receive credential bytes"
+        );
     }
 }

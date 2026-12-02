@@ -65,7 +65,9 @@ pub fn plans_directory(config_home: &Path, cwd: &Path, setting: Option<&str>) ->
     // component prefix still matches. Normalize first, then compare
     // component-wise (`resolved.startsWith(cwd + sep) || resolved === cwd`).
     let resolved = normalize_lexically(&resolved);
-    if !resolved.starts_with(cwd) {
+    let canonical_cwd = canonicalize_nearest_existing(cwd);
+    let canonical_resolved = canonicalize_nearest_existing(&resolved);
+    if !path_is_within(&canonical_resolved, &canonical_cwd) {
         let _ = fs::create_dir_all(&default);
         return default;
     }
@@ -90,6 +92,93 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
+/// Canonicalize the longest existing prefix, then re-attach the missing tail.
+/// This catches a symlinked plans directory before `create_dir_all` follows
+/// it, while still allowing a directory that does not exist yet.
+fn canonicalize_nearest_existing(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    let mut tail: Vec<PathBuf> = Vec::new();
+    loop {
+        if let Ok(mut resolved) = fs::canonicalize(&current) {
+            for component in tail.iter().rev() {
+                resolved.push(component);
+            }
+            return normalize_lexically(&resolved);
+        }
+        let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
+            return normalize_lexically(path);
+        };
+        tail.push(PathBuf::from(name));
+        current = parent.to_path_buf();
+    }
+}
+
+fn path_is_within(path: &Path, root: &Path) -> bool {
+    let comparable = |value: &Path| {
+        crate::fs_operations::normalize_path_for_comparison(&value.to_string_lossy(), cfg!(windows))
+    };
+    let path = comparable(path);
+    let root = comparable(root);
+    if path == root {
+        return true;
+    }
+    let separator = std::path::MAIN_SEPARATOR;
+    let mut prefix = root;
+    if !prefix.ends_with(separator) {
+        prefix.push(separator);
+    }
+    path.starts_with(&prefix)
+}
+
+const MAX_PLAN_COMPONENT_LEN: usize = 96;
+
+fn plan_component_hash(value: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in value.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn is_reserved_windows_stem(stem: &str) -> bool {
+    let stem = stem.to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|digit| digit.len() == 1 && matches!(digit.as_bytes()[0], b'1'..=b'9'))
+}
+
+/// A transcript or session file is untrusted input. Plan slugs are generated
+/// as `word-word-word`, so any separator, device name, or other filename
+/// spelling is normalized to one safe component and suffixed with a stable
+/// hash. Valid generated slugs are returned byte-for-byte.
+fn safe_plan_component(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let truncated: String = cleaned.chars().take(MAX_PLAN_COMPONENT_LEN).collect();
+    let needs_disambiguation =
+        truncated != raw || truncated.is_empty() || is_reserved_windows_stem(&truncated);
+    if !needs_disambiguation {
+        return truncated;
+    }
+    let base = if truncated.is_empty() {
+        "plan"
+    } else {
+        truncated.as_str()
+    };
+    format!("{base}-{:016x}", plan_component_hash(raw))
+}
+
 /// `join(getPlansDirectory(), `${planSlug}.md`)`, with the subagent suffix
 /// (`plans.ts:113-129`): `{slug}-agent-{agentId}.md`.
 ///
@@ -99,8 +188,9 @@ fn normalize_lexically(path: &Path) -> PathBuf {
 /// Legacy decides with `if (!agentId)`, so an EMPTY id is the main
 /// conversation's `{slug}.md`, never `{slug}-agent-.md`.
 pub fn plan_file_name(slug: &str, agent_id: Option<&str>) -> String {
+    let slug = safe_plan_component(slug);
     match agent_id.filter(|agent_id| !agent_id.is_empty()) {
-        Some(agent_id) => format!("{slug}-agent-{agent_id}.md"),
+        Some(agent_id) => format!("{slug}-agent-{}.md", safe_plan_component(agent_id)),
         None => format!("{slug}.md"),
     }
 }
@@ -134,12 +224,18 @@ pub fn read_plan_file(path: &Path) -> Option<String> {
 }
 
 /// The write half of `ExitPlanMode` (`permissions.rs::write_plan`): create the
-/// directory, then write UTF-8.
+/// directory, then commit UTF-8 through the shared atomic writer. A crash or
+/// failed rename leaves the previous plan intact instead of truncating it.
 pub fn write_plan_file(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, content)
+    crate::fs_atomic::write_atomic(
+        path,
+        content.as_bytes(),
+        &crate::fs_atomic::WriteOptions::default(),
+    )
+    .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
 /// `getSlugFromLog()` (`plans.ts:149-151`): the FIRST transcript entry that
@@ -474,6 +570,42 @@ mod tests {
             plans_directory(&config, &cwd, Some(&sibling_text)),
             config.join("plans")
         );
+        let outside = dir.path().join("outside-plans");
+        let outside_text = outside.to_string_lossy().into_owned();
+        assert_eq!(
+            plans_directory(&config, &cwd, Some(&outside_text)),
+            config.join("plans"),
+            "an absolute path outside the project must not be honored"
+        );
+        assert!(
+            !outside.exists(),
+            "the rejected outside directory must not be created"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plans_directory_rejects_a_symlink_that_escapes_the_project() {
+        use std::os::windows::fs::symlink_dir;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let cwd = dir.path().join("project");
+        let outside = dir.path().join("outside-plans");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let link = cwd.join("linked-plans");
+        if symlink_dir(&outside, &link).is_err() {
+            // Some Windows hosts require Developer Mode or SeCreateSymbolicLink
+            // for this fixture; the lexical containment test above still runs.
+            return;
+        }
+
+        assert_eq!(
+            plans_directory(&config, &cwd, Some("linked-plans")),
+            config.join("plans"),
+            "a symlink target outside the project must not be accepted"
+        );
     }
 
     #[test]
@@ -506,6 +638,36 @@ mod tests {
         // `getPlanFilePath()` decides on truthiness (`!agentId`), so an EMPTY
         // id is the main-conversation file, not a `-agent-.md` suffix.
         assert_eq!(plan_file_name("slug", Some("")), "slug.md");
+    }
+
+    #[test]
+    fn plan_slugs_cannot_escape_the_plans_directory() {
+        let plans = Path::new("plans");
+        for slug in [
+            "../outside",
+            r"..\outside",
+            "/absolute",
+            r"C:\absolute",
+            "nested/../../outside",
+            "CON",
+        ] {
+            let path = plan_file_path(plans, slug, None);
+            assert_eq!(
+                path.parent(),
+                Some(plans),
+                "{slug:?} must stay a direct child of the plans directory"
+            );
+            assert_ne!(path, plans.join("outside.md"));
+        }
+        let agent = plan_file_path(plans, "safe", Some(r"..\escape"));
+        assert_eq!(agent.parent(), Some(plans));
+        assert!(
+            agent
+                .file_name()
+                .is_some_and(|name| !name.to_string_lossy().contains('/')),
+            "agent suffix must not introduce a separator: {}",
+            agent.display()
+        );
     }
 
     #[test]

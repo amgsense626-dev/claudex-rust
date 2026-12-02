@@ -5638,7 +5638,7 @@ impl PlanModeState {
     pub fn plan_file_path(&self) -> Option<PathBuf> {
         self.plan_slug
             .as_ref()
-            .map(|slug| self.plans_directory.join(format!("{slug}.md")))
+            .map(|slug| crate::plans::plan_file_path(&self.plans_directory, slug, None))
     }
 
     /// `getPlan`: the current plan file contents, if it exists.
@@ -5652,10 +5652,7 @@ impl PlanModeState {
         let path = self
             .plan_file_path()
             .ok_or_else(|| anyhow::anyhow!("no plan file is assigned to this session"))?;
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&path, content)?;
+        crate::plans::write_plan_file(&path, content)?;
         Ok(path)
     }
 

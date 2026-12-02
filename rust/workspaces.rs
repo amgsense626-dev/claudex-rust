@@ -10,6 +10,7 @@
 //! - Workspace selector UI
 
 use anyhow::{Context, Result, bail};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -442,16 +443,8 @@ impl WorkspaceManager {
     /// Load workspaces from disk
     fn load_workspaces(&self) -> Result<()> {
         let path = self.config_dir.join(WORKSPACES_FILE);
-
-        if !path.exists() {
-            return Ok(());
-        }
-
-        let data = fs::read_to_string(&path)
-            .with_context(|| format!("failed to read workspaces file: {}", path.display()))?;
-
         let workspaces: BTreeMap<String, WorkspaceConfig> =
-            serde_json::from_str(&data).context("failed to parse workspaces.json")?;
+            read_json_map_or_recover(&path, "workspaces")?;
 
         let mut ws = self
             .workspaces
@@ -480,17 +473,8 @@ impl WorkspaceManager {
     /// Load session states from disk
     fn load_session_states(&self) -> Result<()> {
         let path = self.config_dir.join(SESSION_STATE_FILE);
-
-        if !path.exists() {
-            return Ok(());
-        }
-
-        let data = fs::read_to_string(&path).with_context(|| {
-            format!("failed to read workspace sessions file: {}", path.display())
-        })?;
-
         let sessions: BTreeMap<String, WorkspaceSessionState> =
-            serde_json::from_str(&data).context("failed to parse workspace_sessions.json")?;
+            read_json_map_or_recover(&path, "workspace sessions")?;
 
         let mut ss = self
             .sessions
@@ -607,29 +591,54 @@ fn write_json_atomic(path: &Path, value: &Value) -> Result<()> {
         .parent()
         .context("workspace file has no parent directory")?;
     fs::create_dir_all(parent)?;
-
-    let mut temporary =
-        tempfile::NamedTempFile::new_in(parent).context("failed to create temporary file")?;
-
-    // Preserve permissions if file exists
-    if let Ok(metadata) = fs::metadata(path) {
-        temporary
-            .as_file()
-            .set_permissions(metadata.permissions())?;
-    }
-
     let data = serde_json::to_vec_pretty(value).context("failed to serialize JSON")?;
+    crate::fs_atomic::write_atomic(path, &data, &crate::fs_atomic::WriteOptions::default())
+}
 
-    use std::io::Write;
-    temporary.write_all(&data)?;
-    temporary.as_file().sync_all()?;
-
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("could not replace workspace file {}", path.display()))?;
-
-    Ok(())
+/// Read one workspace map. A malformed document is moved aside rather than
+/// making every `/workspace` command fail forever; the backup keeps the bytes
+/// an operator may want to repair. A missing document is the ordinary first-run
+/// empty map. Read errors (permissions, an unexpected directory) are still
+/// reported with their path.
+fn read_json_map_or_recover<T: DeserializeOwned>(
+    path: &Path,
+    label: &str,
+) -> Result<BTreeMap<String, T>> {
+    let data = match fs::read_to_string(path) {
+        Ok(data) => data,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("failed to read workspace {label} file: {}", path.display())
+            });
+        }
+    };
+    match serde_json::from_str(&data) {
+        Ok(map) => Ok(map),
+        Err(error) => {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_millis())
+                .unwrap_or(0);
+            let backup = path.with_extension(format!("json.corrupt.{stamp}"));
+            match fs::rename(path, &backup) {
+                Ok(()) => eprintln!(
+                    "claudex: could not parse workspace {label} file {}: {error}; \
+                     the corrupt file was preserved at {}",
+                    path.display(),
+                    backup.display()
+                ),
+                Err(rename_error) => eprintln!(
+                    "claudex: could not parse workspace {label} file {}: {error}; \
+                     it could not be moved aside ({rename_error})",
+                    path.display()
+                ),
+            }
+            Ok(BTreeMap::new())
+        }
+    }
 }
 
 /// Generate a short unique ID
@@ -701,5 +710,48 @@ mod tests {
             template.env_vars.get("ENV_VAR"),
             Some(&"test_value".to_string())
         );
+    }
+
+    #[test]
+    fn corrupt_workspace_documents_recover_and_preserve_the_bytes() {
+        for (file, label) in [
+            (WORKSPACES_FILE, "workspaces"),
+            (SESSION_STATE_FILE, "workspace sessions"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(file);
+            let corrupt = b"{not-json";
+            fs::write(&path, corrupt).unwrap();
+
+            let manager = WorkspaceManager::new(dir.path().to_path_buf()).unwrap_or_else(|error| {
+                panic!("{label}: a corrupt document must not brick the manager: {error:#}")
+            });
+            assert!(manager.list_workspaces().unwrap().is_empty());
+
+            let backups: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("{file}.corrupt."))
+                })
+                .collect();
+            assert_eq!(
+                backups.len(),
+                1,
+                "{label}: expected one backup: {backups:?}"
+            );
+            assert_eq!(
+                fs::read(backups[0].path()).unwrap(),
+                corrupt,
+                "{label}: the corrupt bytes must survive"
+            );
+            assert!(
+                !path.exists(),
+                "{label}: recovery must clear the broken file"
+            );
+        }
     }
 }
