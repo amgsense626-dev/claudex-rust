@@ -366,6 +366,42 @@ pub(super) fn limit_generated_budget(
     Ok(())
 }
 
+/// Recompute the caller's budget against a retry-replaced output ceiling.
+///
+/// The adapter clamps the requested budget when it builds the body, so a body
+/// reused for a retry still carries the clamp for the *previous* cap. A
+/// `max_tokens` context-overflow 400 replaces that cap, so the budget has to be
+/// re-derived from the request through the same seam the adapter used. Bodies
+/// whose budget the operator supplied (`CLAUDE_CODE_EXTRA_BODY`) are left alone
+/// for the same reason [`limit_generated_budget`] skips them.
+pub(super) fn rebuild_request_budget(
+    kind: ProviderKind,
+    wire: &mut Value,
+    model: &str,
+    options: &RichOptions,
+    max_tokens: u32,
+    extra: &serde_json::Map<String, Value>,
+) -> Result<()> {
+    let field = match kind {
+        ProviderKind::OpenAiChat if !extra.contains_key("thinking_budget") => "/thinking_budget",
+        k if k.is_anthropic_messages() && !extra.contains_key("thinking") => {
+            "/thinking/budget_tokens"
+        }
+        _ => return Ok(()),
+    };
+    if wire.pointer(field).and_then(Value::as_u64).is_none() {
+        return Ok(());
+    }
+    if let Some(budget) =
+        super::providers::effective_thinking_budget(kind, model, max_tokens, options)?
+    {
+        *wire
+            .pointer_mut(field)
+            .expect("budget pointer just read") = json!(budget);
+    }
+    Ok(())
+}
+
 pub(super) fn operator_controls(
     kind: ProviderKind,
     fields: &serde_json::Map<String, Value>,

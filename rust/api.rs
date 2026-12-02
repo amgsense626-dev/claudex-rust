@@ -4252,15 +4252,16 @@ impl crate::retry::CloudCredentialCache for ProviderCredentialCache<'_> {
     }
 }
 
+/// Legacy `MAX_THINKING_TOKENS`, parsed with the JS integer rules.
+fn max_thinking_tokens_from_env() -> Option<i64> {
+    std::env::var("MAX_THINKING_TOKENS")
+        .ok()
+        .and_then(|raw| crate::compact::js_parse_int_radix10(&raw))
+}
+
 impl ApiClient {
     fn request_budget_intent(&self, options: &RichOptions) -> bool {
-        chat_effort::requested_budget(
-            options,
-            std::env::var("MAX_THINKING_TOKENS")
-                .ok()
-                .and_then(|raw| crate::compact::js_parse_int_radix10(&raw)),
-        )
-        .is_some()
+        chat_effort::requested_budget(options, max_thinking_tokens_from_env()).is_some()
     }
 
     fn standard_effort(&self) -> bool {
@@ -6585,6 +6586,19 @@ impl ApiClient {
         // rejected. All provider spellings of the same ceiling are removed
         // first, so a stale field from either source cannot survive.
         apply_max_tokens_override(&mut wire_body, self, max_tokens_override);
+        // The adapter clamped the budget against the cap it built the body
+        // with, so a retry carrying a new ceiling must re-derive it from the
+        // request instead of keeping the old clamp.
+        if let (Some(cap), Some(options)) = (max_tokens_override, thinking) {
+            chat_effort::rebuild_request_budget(
+                self.kind,
+                &mut wire_body,
+                &self.model_owned(),
+                options,
+                cap,
+                &extra,
+            )?;
+        }
         chat_effort::limit_generated_budget(
             self.kind,
             &mut wire_body,
@@ -17171,7 +17185,7 @@ mod tests {
             ),
         ]);
         let mut client = local_client(ApiFormat::Anthropic, base_url);
-        client.set_model("claude-sonnet-4-5").unwrap();
+        client.set_model("claude-sonnet-4-6").unwrap();
         client.set_retry_policy(RetryPolicy {
             max_retries: 2,
             base_delay: Duration::from_millis(1),
@@ -17199,7 +17213,8 @@ mod tests {
         assert_eq!(requests.len(), 2, "the overflow 400 must be retried once");
         let first = captured_body(&requests[0]);
         let second = captured_body(&requests[1]);
-        assert_eq!(first["thinking"]["budget_tokens"], json!(42));
+        // The 50k budget is clamped one token below the 42-token wire cap.
+        assert_eq!(first["thinking"]["budget_tokens"], json!(41));
         assert_eq!(first["max_tokens"], json!(42));
         assert_eq!(second["max_tokens"], json!(99000));
         assert_eq!(
@@ -17211,7 +17226,10 @@ mod tests {
             client.effort_report(&options),
             EffortReport::RequestedWithBudget {
                 level: "low".into(),
-                tokens: 50_000
+                // The report previews the request against the configured
+                // 42-token cap, so the honest wire value is the clamp below it,
+                // not the ceiling the overflow retry re-derived.
+                tokens: 41
             }
         );
     }

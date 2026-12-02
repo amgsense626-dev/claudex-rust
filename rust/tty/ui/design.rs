@@ -279,7 +279,7 @@ pub(in crate::tty) fn streaming_placeholder(theme: &Theme) -> Line<'static> {
 /// Append the live cursor without changing the row count. It only paints when
 /// at least one cell is free, so a streamed row that exactly fills the viewport
 /// is never reflowed by its own indicator.
-pub(super) fn append_stream_cursor(line: &mut Line<'static>, room: usize, theme: &Theme) {
+pub(in crate::tty) fn append_stream_cursor(line: &mut Line<'static>, room: usize, theme: &Theme) {
     if line.width() + 1 >= room {
         return;
     }

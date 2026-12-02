@@ -275,7 +275,7 @@ impl LiveBand {
         // paints in a free trailing cell, so a row that exactly fills the width
         // keeps its row count and the viewport does not jitter on each delta.
         if self.frame.is_some()
-            && self.kind == BandKind::Answer
+            && self.kind == BandKind::Assistant
             && !placeholder
             && let Some(last) = rows.last_mut()
         {
@@ -427,7 +427,7 @@ mod tests {
         assert!(
             answer_rows
                 .last()
-                .is_some_and(|row| row.ends_with('\u{258c}')),
+                .is_some_and(|row| row.to_string().ends_with('\u{258c}')),
             "the last streamed row carries the live cursor: {answer_rows:?}"
         );
         let full = "x".repeat(40);
@@ -438,9 +438,9 @@ mod tests {
         .unwrap();
         let painted = band.block_parts();
         let last = &painted.rows[painted.answer_rows - 1];
-        assert!(band_width(last) <= 40, "{last:?}");
+        assert!(band_width(&last.to_string()) <= 40, "{last:?}");
         assert!(
-            !last.ends_with('\u{258c}'),
+            !last.to_string().ends_with('\u{258c}'),
             "a row that fills the width must not reflow for the cursor"
         );
     }
