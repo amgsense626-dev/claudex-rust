@@ -5899,7 +5899,7 @@ mod tests {
 
         let session = convert(&path, None).unwrap();
         assert_eq!(session.id, "streamed");
-        assert_eq!(session.messages.len(), 1);
+        assert_eq!(session.messages.len(), 2);
         assert_eq!(
             session.metadata.migration_source_digest.as_deref(),
             Some(migration_source_digest(source.as_bytes()).as_str()),
