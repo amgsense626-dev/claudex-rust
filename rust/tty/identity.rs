@@ -346,9 +346,18 @@ pub(super) fn model_and_source(model: &str, source: &str) -> String {
 /// Display metadata from the stored account envelope, never from a provider profile.
 fn stored_account_identity() -> Option<String> {
     let dir = crate::auth::config_dir().ok()?;
-    let contents = std::fs::read_to_string(dir.join("oauth.json")).ok()?;
-    let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-    let value: Value = serde_json::from_str(stripped).ok()?;
+    stored_account_identity_at(&dir)
+}
+
+fn stored_account_identity_at(dir: &Path) -> Option<String> {
+    let contents = crate::auth::read_private_credential_file(
+        &dir.join("oauth.json"),
+        256 * 1024,
+        "OAuth credentials",
+        "run `claudex auth login` to replace the file",
+    )
+    .ok()?;
+    let value: Value = serde_json::from_slice(&contents).ok()?;
     let account = value.get("account").unwrap_or(&value);
     let field = |keys: &[&str]| {
         keys.iter().find_map(|key| {
@@ -397,6 +406,29 @@ mod tests {
             session_labels(Some("unrecognized"), None),
             (None, String::new())
         );
+    }
+
+    #[test]
+    fn stored_account_identity_decrypts_oauth_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = serde_json::json!({
+            "account": {
+                "emailAddress": "encrypted@example.test",
+                "organizationName": "Encrypted Org",
+            }
+        });
+        crate::auth::write_private_credential_file(
+            &dir.path().join("oauth.json"),
+            serde_json::to_string(&record).unwrap().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            stored_account_identity_at(dir.path()).as_deref(),
+            Some("encrypted@example.test")
+        );
+
+        std::fs::write(dir.path().join("oauth.json"), "{corrupt").unwrap();
+        assert_eq!(stored_account_identity_at(dir.path()), None);
     }
 
     #[test]

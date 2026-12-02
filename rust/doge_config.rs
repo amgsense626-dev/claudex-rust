@@ -9,6 +9,11 @@ use serde_json::Value;
 use super::ApiFormat;
 use crate::api::ProviderKind;
 
+/// Provider sidecars carry ids, provider metadata, and API keys. The shared
+/// private-credential reader enforces this bound before parsing and again after
+/// decryption.
+const MAX_PROVIDER_CREDENTIAL_BYTES: u64 = 1024 * 1024;
+
 #[derive(Clone, Default)]
 pub(crate) struct Provider {
     pub id: String,
@@ -218,10 +223,39 @@ fn read_json(path: &Path) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// Read the protected provider sidecar. A missing file is the legacy absent
+/// document; corruption, oversize, and malformed/unsupported envelopes are
+/// hard errors so a caller cannot overwrite an unreadable credential store with
+/// an empty one.
+fn read_secure_json(path: &Path) -> Result<Value> {
+    match fs::metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Value::Null),
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("could not read provider credentials {}", path.display())
+            });
+        }
+    }
+    let bytes = crate::auth::read_private_credential_file(
+        path,
+        MAX_PROVIDER_CREDENTIAL_BYTES,
+        "provider credentials",
+        "remove or restore the secure provider store before changing providers",
+    )?;
+    serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "invalid provider credentials {}; remove or restore the secure provider \
+             store before changing providers",
+            path.display()
+        )
+    })
+}
+
 pub(super) fn read_all(root: &Path) -> anyhow::Result<Providers> {
     Ok(merge(
         &read_json(&root.join(".claude.json")),
-        &read_json(&root.join(".credentials.json")),
+        &read_secure_json(&root.join(".credentials.json"))?,
     ))
 }
 
@@ -244,19 +278,35 @@ pub(super) fn read_current(root: &Path) -> anyhow::Result<Option<Provider>> {
 /// another profile's credential would send the wrong account's key. Duplicate
 /// ids resolve the way the JS `Map` merge does: the last row wins.
 pub(super) fn read_stored_api_key(root: &Path, id: &str) -> Option<String> {
-    let credentials = read_json(&root.join(".credentials.json"));
+    match read_stored_api_key_checked(root, id) {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("Warning: could not read the stored provider credential: {error:#}");
+            None
+        }
+    }
+}
+
+fn read_stored_api_key_checked(root: &Path, id: &str) -> Result<Option<String>> {
+    let credentials = read_secure_json(&root.join(".credentials.json"))?;
     let wanted = id.trim();
     if wanted.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let entry = credentials
-        .get("customApiEndpoint")?
-        .get("providers")?
-        .as_array()?
-        .iter()
-        .rev()
-        .find(|entry| string(entry, "id").is_some_and(|stored| stored.trim() == wanted))?;
-    string(entry, "apiKey").filter(|key| !key.trim().is_empty())
+    let Some(entry) = credentials
+        .get("customApiEndpoint")
+        .and_then(|endpoint| endpoint.get("providers"))
+        .and_then(Value::as_array)
+        .and_then(|entries| {
+            entries
+                .iter()
+                .rev()
+                .find(|entry| string(entry, "id").is_some_and(|stored| stored.trim() == wanted))
+        })
+    else {
+        return Ok(None);
+    };
+    Ok(string(entry, "apiKey").filter(|key| !key.trim().is_empty()))
 }
 
 pub(super) fn write_json_atomic(path: &Path, value: &Value, secure: bool) -> Result<()> {
@@ -264,6 +314,14 @@ pub(super) fn write_json_atomic(path: &Path, value: &Value, secure: bool) -> Res
 }
 
 fn write_bytes_atomic(path: &Path, contents: &[u8], secure: bool) -> Result<()> {
+    if secure {
+        // Never replace an unreadable credential sidecar with a fresh one.
+        read_secure_json(path)?;
+        if let Some(warning) = crate::auth::write_private_credential_file(path, contents)? {
+            eprintln!("{warning}");
+        }
+        return Ok(());
+    }
     let parent = path
         .parent()
         .context("configuration file has no parent directory")?;
@@ -280,9 +338,6 @@ fn write_bytes_atomic(path: &Path, contents: &[u8], secure: bool) -> Result<()> 
         .persist(path)
         .map_err(|error| error.error)
         .with_context(|| format!("could not replace configuration {}", path.display()))?;
-    if secure {
-        tighten_secure_acl(path);
-    }
     Ok(())
 }
 
@@ -296,21 +351,6 @@ fn write_bytes_atomic(path: &Path, contents: &[u8], secure: bool) -> Result<()> 
 /// reported rather than swallowed: like `auth.rs`, the write still succeeds
 /// (the plaintext credential is already on disk) but the operator is told that
 /// other accounts may be able to read it. Non-Windows builds have no ACL step.
-fn tighten_secure_acl(path: &Path) {
-    #[cfg(windows)]
-    {
-        if !crate::auth::tighten_windows_acl(path) {
-            eprintln!(
-                "Warning: stored credentials in plaintext; the Windows ACL tightening (icacls) \
-                 did not run, so other accounts may be able to read {}.",
-                path.display()
-            );
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = path;
-}
-
 fn selection_document(path: &Path) -> Result<(Option<Vec<u8>>, Value)> {
     let original = match fs::read(path) {
         Ok(contents) => Some(contents),
@@ -331,6 +371,20 @@ fn selection_document(path: &Path) -> Result<(Option<Vec<u8>>, Value)> {
     Ok((original, value))
 }
 
+fn secure_document(path: &Path) -> Result<Value> {
+    let value = read_secure_json(path)?;
+    if value.is_null() {
+        return Ok(serde_json::json!({}));
+    }
+    if !value.is_object() {
+        bail!(
+            "secure provider credentials must be a JSON object: {}",
+            path.display()
+        );
+    }
+    Ok(value)
+}
+
 pub(super) fn select_provider(root: &Path, id: &str) -> Result<()> {
     select_provider_with_writer(root, id, write_json_atomic)
 }
@@ -347,7 +401,7 @@ fn select_provider_with_writer(
     let global_path = root.join(".claude.json");
     let secure_path = root.join(".credentials.json");
     let (global_original, mut global) = selection_document(&global_path)?;
-    let (_, mut secure) = selection_document(&secure_path)?;
+    let mut secure = secure_document(&secure_path)?;
     global.as_object_mut().expect("validated object").insert(
         "currentCustomApiProviderId".to_owned(),
         Value::String(id.to_owned()),
@@ -703,7 +757,7 @@ fn persist_providers(root: &Path, providers: &Providers) -> Result<()> {
     let global_path = root.join(".claude.json");
     let secure_path = root.join(".credentials.json");
     let (global_original, mut global) = selection_document(&global_path)?;
-    let (_, mut secure) = selection_document(&secure_path)?;
+    let mut secure = secure_document(&secure_path)?;
 
     let public = providers
         .entries
@@ -949,7 +1003,7 @@ mod tests {
         expected_secure["customApiEndpoint"]["currentProviderId"] = json!("b");
         assert_eq!(read_json(&dir.path().join(".claude.json")), expected_global);
         assert_eq!(
-            read_json(&dir.path().join(".credentials.json")),
+            read_secure_json(&dir.path().join(".credentials.json")).unwrap(),
             expected_secure
         );
         assert!(
@@ -1044,10 +1098,10 @@ mod tests {
             sidecar,
             "reading a credential must not rewrite the sidecar"
         );
-        // A malformed or absent sidecar is unreadable, not an error — the same
-        // failure semantics the legacy plaintext store has
-        // (`plainTextStorage.ts:21-32`).
+        // A malformed sidecar is a hard error so a caller cannot treat it as an
+        // empty store and overwrite it; an absent sidecar is just no key.
         fs::write(dir.path().join(".credentials.json"), "{broken").unwrap();
+        assert!(read_stored_api_key_checked(dir.path(), "a").is_err());
         assert!(read_stored_api_key(dir.path(), "a").is_none());
         fs::remove_file(dir.path().join(".credentials.json")).unwrap();
         assert!(read_stored_api_key(dir.path(), "a").is_none());
@@ -1078,6 +1132,82 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join(".credentials.json")).unwrap(),
             sidecar
+        );
+    }
+
+    #[test]
+    fn secure_sidecar_writes_a_dpapi_envelope_and_migrates_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".credentials.json");
+        let legacy = json!({
+            "customApiEndpoint": {
+                "providers": [{"id": "a", "apiKey": "legacy-secret"}]
+            }
+        });
+        fs::write(&path, legacy.to_string()).unwrap();
+        assert_eq!(
+            read_stored_api_key(dir.path(), "a").as_deref(),
+            Some("legacy-secret")
+        );
+
+        write_json_atomic(&path, &legacy, true).unwrap();
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("legacy-secret"), "{on_disk}");
+        let envelope: Value = serde_json::from_str(&on_disk).unwrap();
+        assert_eq!(envelope["claudexCredential"]["version"], 1);
+        assert_eq!(
+            envelope["claudexCredential"]["protection"],
+            "dpapi-current-user"
+        );
+        assert_eq!(
+            read_secure_json(&path).unwrap()["customApiEndpoint"]["providers"][0]["apiKey"],
+            "legacy-secret"
+        );
+    }
+
+    #[test]
+    fn corrupt_oversized_and_wrong_envelope_sidecars_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".credentials.json");
+
+        fs::write(&path, "{broken").unwrap();
+        let original = fs::read(&path).unwrap();
+        assert!(read_all(dir.path()).is_err());
+        assert!(read_stored_api_key_checked(dir.path(), "a").is_err());
+        assert!(
+            write_json_atomic(&path, &json!({"customApiEndpoint": {}}), true).is_err(),
+            "a secure write must not replace a corrupt sidecar"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        let oversized = vec![b'x'; MAX_PROVIDER_CREDENTIAL_BYTES as usize + 1];
+        fs::write(&path, &oversized).unwrap();
+        let error = read_all(dir.path())
+            .err()
+            .expect("oversized sidecar must fail")
+            .to_string();
+        assert!(error.contains("exceeded the"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), oversized);
+
+        let wrong_envelope = json!({
+            "claudexCredential": {
+                "version": 1,
+                "protection": "plaintext",
+                "payload": "AAAA"
+            }
+        });
+        fs::write(&path, wrong_envelope.to_string()).unwrap();
+        let error = read_all(dir.path())
+            .err()
+            .expect("wrong envelope must fail")
+            .to_string();
+        assert!(
+            error.contains("unsupported credential protection"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            wrong_envelope.to_string()
         );
     }
 
@@ -1135,10 +1265,7 @@ mod tests {
             "public store leaked the key: {public}"
         );
 
-        let secure: Value = serde_json::from_str(
-            &fs::read_to_string(dir.path().join(".credentials.json")).unwrap(),
-        )
-        .unwrap();
+        let secure = read_secure_json(&dir.path().join(".credentials.json")).unwrap();
         assert_eq!(
             secure["customApiEndpoint"]["currentProviderId"],
             "provider-1-oauth"
@@ -1242,7 +1369,14 @@ mod tests {
         assert!(is_current);
 
         let public = std::fs::read_to_string(dir.path().join(".claude.json")).unwrap();
-        let secure = std::fs::read_to_string(dir.path().join(".credentials.json")).unwrap();
+        let secure = crate::auth::read_private_credential_file(
+            &dir.path().join(".credentials.json"),
+            MAX_PROVIDER_CREDENTIAL_BYTES,
+            "provider credentials",
+            "test",
+        )
+        .unwrap();
+        let secure = String::from_utf8(secure).unwrap();
         assert!(public.contains("\"extra\""));
         assert!(secure.contains("\"extra\""));
 

@@ -943,6 +943,37 @@ fn stash_to_clean_state_stages_untracked_and_restores_a_clean_tree() {
     );
 }
 
+#[test]
+fn stash_stages_untracked_paths_that_look_like_git_options() {
+    let repo = init_repo();
+    let cwd = repo.path();
+    commit_file(cwd, "tracked.txt", "one\n", "initial");
+    fs::write(cwd.join("tracked.txt"), "modified\n").unwrap();
+    let hostile = ["--force", "-rf", "untracked two.txt"];
+    for name in hostile {
+        fs::write(cwd.join(name), format!("{name}\n")).unwrap();
+    }
+
+    // The legacy porcelain parser quotes a spaced name and hands `--force` to
+    // `git add` as an option; the hardened path uses NUL-separated `ls-files`
+    // plus `--`, so every name is staged literally.
+    assert!(stash_to_clean_state(cwd, Some("hostile names")));
+    assert!(get_is_clean(cwd, false), "the tree must be stashed clean");
+
+    git_ok(cwd, &["stash", "pop", "--quiet"]);
+    for name in hostile {
+        assert_eq!(
+            fs::read_to_string(cwd.join(name)).unwrap(),
+            format!("{name}\n"),
+            "{name} must round-trip through the stash"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(cwd.join("tracked.txt")).unwrap(),
+        "modified\n"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Issue preservation
 // ---------------------------------------------------------------------------

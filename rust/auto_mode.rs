@@ -434,6 +434,43 @@ fn critique_model_option(args: &[String]) -> std::result::Result<Option<String>,
     Ok(model)
 }
 
+fn closest_subcommand(input: &str) -> Option<&'static str> {
+    const SUBCOMMANDS: [&str; 3] = ["defaults", "config", "critique"];
+    let input = input.to_ascii_lowercase();
+    SUBCOMMANDS
+        .into_iter()
+        .map(|candidate| {
+            let longest = input.chars().count().max(candidate.chars().count());
+            let score = if longest == 0 {
+                0.0
+            } else {
+                1.0 - edit_distance(&input, candidate) as f64 / longest as f64
+            };
+            (score, candidate)
+        })
+        .filter(|(score, _)| *score > 0.5)
+        .max_by(|left, right| left.0.total_cmp(&right.0))
+        .map(|(_, candidate)| candidate)
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let left: Vec<char> = left.chars().collect();
+    let right: Vec<char> = right.chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0usize; right.len() + 1];
+    for (row, left_char) in left.iter().enumerate() {
+        current[0] = row + 1;
+        for (column, right_char) in right.iter().enumerate() {
+            let substitution = previous[column] + usize::from(left_char != right_char);
+            current[column + 1] = substitution
+                .min(previous[column + 1] + 1)
+                .min(current[column] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
+}
+
 impl AutoModeSubcommand {
     pub const fn usage() -> &'static str {
         "usage: claudex auto-mode <defaults|config|critique [--model <MODEL>]>"
@@ -517,9 +554,14 @@ pub fn command_capture(
         }
         AutoModeSubcommand::Unknown(name) => {
             out.exit_code = crate::lifecycle::LifecycleExitCode::Usage.code();
-            let message = format!(
-                "unknown auto-mode subcommand {name}; supported: defaults, config, critique\n"
-            );
+            let message = match closest_subcommand(&name) {
+                Some(suggestion) => format!(
+                    "unknown auto-mode subcommand {name}; did you mean {suggestion}? supported: defaults, config, critique\n"
+                ),
+                None => format!(
+                    "unknown auto-mode subcommand {name}; supported: defaults, config, critique\n"
+                ),
+            };
             out.stderr.extend_from_slice(message.as_bytes());
         }
     }
@@ -867,6 +909,24 @@ mod tests {
             String::from_utf8_lossy(&outcome.stderr)
                 .contains("supported: defaults, config, critique")
         );
+    }
+
+    #[test]
+    fn unknown_subcommands_offer_the_closest_valid_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let enabled = get_enabled_setting_sources(&[]);
+        for (typed, suggestion) in [("confg", "config"), ("crtique", "critique")] {
+            let outcome = capture(&generic(&[typed]), &paths(root.path()), &enabled).unwrap();
+            assert_eq!(outcome.exit_code, 2);
+            let stderr = String::from_utf8_lossy(&outcome.stderr);
+            assert!(
+                stderr.contains(&format!("did you mean {suggestion}?")),
+                "{stderr}"
+            );
+        }
+        // A distant spelling keeps the concise supported-commands list only.
+        let outcome = capture(&generic(&["frobnicate"]), &paths(root.path()), &enabled).unwrap();
+        assert!(!String::from_utf8_lossy(&outcome.stderr).contains("did you mean"),);
     }
 
     /// `isAutoModeDisabledBySettings` in `src/utils/permissions/permissionSetup.ts`

@@ -705,14 +705,21 @@ pub fn truncate_entrypoint_content(raw: &str) -> Result<EntrypointTruncation> {
     };
     if content.encode_utf16().count() > MAX_ENTRYPOINT_BYTES {
         let units: Vec<u16> = content.encode_utf16().collect();
-        let last_newline = units[..=MAX_ENTRYPOINT_BYTES]
+        let last_newline = units
+            .get(..=MAX_ENTRYPOINT_BYTES)
+            .unwrap_or(&units)
             .iter()
             .rposition(|unit| *unit == u16::from(b'\n'));
-        let cut = last_newline
+        let mut cut = last_newline
             .filter(|position| *position > 0)
             .unwrap_or(MAX_ENTRYPOINT_BYTES);
-        content = String::from_utf16(&units[..cut])
-            .context("auto-memory UTF-16 truncation splits a surrogate pair")?;
+        // `String::from_utf16` rejects a cut between a surrogate pair. Back the
+        // cut up to the next complete scalar instead of failing the whole
+        // auto-memory load on malformed or non-BMP content.
+        while cut > 0 && (0xD800..=0xDBFF).contains(&units[cut - 1]) {
+            cut -= 1;
+        }
+        content = String::from_utf16_lossy(&units[..cut]);
     }
     if was_line_truncated || was_byte_truncated {
         let size = crate::attachments::format_file_size(byte_count as f64);
@@ -1486,13 +1493,21 @@ mod tests {
     }
 
     #[test]
-    fn a_source_lone_surrogate_cut_fails_explicitly_instead_of_changing_content() {
+    fn a_cut_inside_a_surrogate_pair_backs_up_to_a_scalar_boundary() {
         let raw = format!("{}\u{1f642}", "x".repeat(24_999));
+        let truncated = truncate_entrypoint_content(&raw).unwrap();
+        assert!(truncated.was_byte_truncated);
+        assert!(truncated.content.starts_with(&"x".repeat(24_999)));
+        assert!(!truncated.content.contains('\u{fffd}'));
         assert!(
-            truncate_entrypoint_content(&raw)
-                .unwrap_err()
-                .to_string()
-                .contains("splits a surrogate pair")
+            truncated
+                .content
+                .split("\n\n> WARNING")
+                .next()
+                .unwrap()
+                .encode_utf16()
+                .count()
+                <= MAX_ENTRYPOINT_BYTES
         );
     }
 

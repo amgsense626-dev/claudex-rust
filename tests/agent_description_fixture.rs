@@ -43,6 +43,9 @@ use std::{
 #[path = "support/agent_config_routes.rs"]
 mod agent_routes;
 
+#[path = "support/pty_lifecycle.rs"]
+mod lifecycle;
+
 mod agent_controls_wire {
     include!("support/agent_controls_wire.rs");
 

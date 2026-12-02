@@ -349,9 +349,12 @@ fn oauth_refresh_posts_legacy_fields_to_the_configured_endpoint_and_persists_the
 
     let stored = std::fs::read_to_string(home.path().join("config/oauth.json")).unwrap();
     let stored: Value = serde_json::from_str(&stored).unwrap();
-    assert_eq!(stored["access_token"], "fixture-access");
-    assert_eq!(stored["refresh_token"], "fixture-rotated");
-    assert_eq!(stored["scopes"], json!(["user:inference"]));
+    assert_eq!(
+        stored["claudexCredential"]["protection"],
+        "dpapi-current-user"
+    );
+    assert!(!stored.to_string().contains("fixture-access"), "{stored}");
+    assert!(!stored.to_string().contains("fixture-rotated"), "{stored}");
     assert!(
         !stored.to_string().contains("fixture-refresh"),
         "the exchanged refresh token must not be persisted: {stored}"

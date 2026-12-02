@@ -74,6 +74,7 @@ heaptrack.*
 !/locales/**/*.json
 !/.github/**/*.json
 !/.config/**/*.json
+!/package.json
 
 # Local audit / profiling artifacts (generated, not source).
 /build_check_new.txt

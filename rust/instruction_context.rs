@@ -6,8 +6,32 @@ use crate::agents::{InstructionRead, InstructionsLoaded};
 use crate::api::{ContentBlock, RichMessage};
 use std::path::{Path, PathBuf};
 
+/// Hard ceiling for one instruction attachment. Memory files are guidance
+/// snippets; a larger file is rejected rather than copied into every request.
+pub const MAX_INSTRUCTION_ATTACHMENT_BYTES: usize = crate::agents::MAX_MEMORY_FILE_BYTES;
+
 pub fn reminder(path: &str, content: &str) -> String {
-    format!("<system-reminder>\nContents of {path}:\n\n{content}\n</system-reminder>")
+    let truncated = content.len() > MAX_INSTRUCTION_ATTACHMENT_BYTES;
+    let content = if truncated {
+        let end = floor_char_boundary(content, MAX_INSTRUCTION_ATTACHMENT_BYTES);
+        &content[..end]
+    } else {
+        content
+    };
+    let suffix = if truncated {
+        "\n\n[instruction truncated: file exceeds 1 MiB]"
+    } else {
+        ""
+    };
+    format!("<system-reminder>\nContents of {path}:\n\n{content}{suffix}\n</system-reminder>")
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 /// Session settings a lazy load needs, resolved once per context load.
@@ -170,6 +194,16 @@ pub fn load_batch(
     let mut triggers = Vec::new();
     for target in targets {
         for read in load(target)? {
+            let file = &read.file;
+            if file.content.len() > MAX_INSTRUCTION_ATTACHMENT_BYTES
+                || read.raw_content.len() > MAX_INSTRUCTION_ATTACHMENT_BYTES
+            {
+                bail!(
+                    "instruction file {} exceeds the {} MiB limit",
+                    file.path.display(),
+                    MAX_INSTRUCTION_ATTACHMENT_BYTES / (1024 * 1024)
+                );
+            }
             if !claim(&read) {
                 continue;
             }
@@ -220,7 +254,13 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
             text
         }
     };
-    key(a) == key(b)
+    if key(a) == key(b) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => key(&a) == key(&b),
+        _ => false,
+    }
 }
 
 /// Drain this batch's Read targets from `workspace` and load what they trigger.
@@ -825,5 +865,40 @@ mod tests {
             cfg!(windows)
         );
         assert!(!same_file(Path::new("/p/a.md"), Path::new("/p/b.md")));
+    }
+
+    #[test]
+    fn oversized_instruction_reads_are_rejected_before_claiming() {
+        let oversized = read(
+            "/p/CLAUDE.md",
+            &"x".repeat(MAX_INSTRUCTION_ATTACHMENT_BYTES + 1),
+            "x",
+            false,
+        );
+        let mut claimed = false;
+        let error = match load_batch(
+            &[PathBuf::from("/p/src/a.rs")],
+            &|_| Ok(vec![oversized.clone()]),
+            &mut |_| {
+                claimed = true;
+                true
+            },
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("oversized instructions must not be injected"),
+        };
+        assert!(
+            error.to_string().contains("exceeds the 1 MiB limit"),
+            "{error}"
+        );
+        assert!(!claimed, "a rejected file must not be marked as loaded");
+    }
+
+    #[test]
+    fn reminders_are_bounded_even_for_preloaded_history() {
+        let content = "x".repeat(MAX_INSTRUCTION_ATTACHMENT_BYTES + 10);
+        let rendered = reminder("/p/CLAUDE.md", &content);
+        assert!(rendered.len() < MAX_INSTRUCTION_ATTACHMENT_BYTES + 512);
+        assert!(rendered.contains("[instruction truncated: file exceeds 1 MiB]"));
     }
 }

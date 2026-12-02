@@ -312,7 +312,8 @@ impl Recorder {
     /// A timeout of [`Duration::ZERO`] performs exactly one sweep, which is
     /// what a caller that already blocks elsewhere wants.
     pub fn poll_chunk(&mut self, timeout: Duration) -> Option<Vec<u8>> {
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let deadline = started.checked_add(timeout);
         loop {
             let handle = self.handle?;
             if handle.is_null() {
@@ -334,10 +335,14 @@ impl Recorder {
                 return Some(bytes);
             }
             let now = Instant::now();
-            if now >= deadline {
+            if deadline.is_some_and(|deadline| now >= deadline) {
                 return None;
             }
-            std::thread::sleep(POLL_INTERVAL.min(deadline - now));
+            let sleep = match deadline {
+                Some(deadline) => POLL_INTERVAL.min(deadline.saturating_duration_since(now)),
+                None => POLL_INTERVAL,
+            };
+            std::thread::sleep(sleep);
         }
     }
 

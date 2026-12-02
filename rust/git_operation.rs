@@ -869,7 +869,32 @@ pub fn session_transcript_path(
     cwd: &std::path::Path,
     session_id: &str,
 ) -> std::path::PathBuf {
-    crate::session::legacy_project_dir(data_dir, cwd).join(format!("{session_id}.jsonl"))
+    crate::session::legacy_project_dir(data_dir, cwd).join(transcript_file_name(session_id))
+}
+
+/// A session id is normally `[A-Za-z0-9_-]+`, but this helper is public and the
+/// value can also arrive from a transcript. Never join a raw value: `..\..\x`
+/// must not be able to point the path outside the project directory. Invalid
+/// ids keep the same file for every caller through a stable, contained spelling.
+fn transcript_file_name(session_id: &str) -> String {
+    if crate::session::validate_session_id(session_id).is_ok() {
+        return format!("{session_id}.jsonl");
+    }
+    let mut sanitized: String = session_id
+        .chars()
+        .take(96)
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        sanitized.push_str("empty");
+    }
+    format!("invalid-{sanitized}.jsonl")
 }
 
 /// Port of `linkSessionToPR`'s transcript write
@@ -2197,6 +2222,33 @@ mod tests {
         // `sanitize_path` maps every non-alphanumeric to '-', so a path can
         // never escape the project directory through the session id.
         assert!(!path.to_string_lossy().contains(".."));
+    }
+
+    #[test]
+    fn a_transcript_path_never_escapes_the_project_directory() {
+        let data = std::path::Path::new("/data");
+        let cwd = std::path::Path::new("/work/repo");
+        let project = crate::session::legacy_project_dir(data, cwd);
+        for id in [
+            "../../evil",
+            r"..\..\evil",
+            "a/b",
+            r"C:\Windows\x",
+            "CON",
+            "",
+            ".",
+        ] {
+            let path = session_transcript_path(data, cwd, id);
+            assert_eq!(
+                path.parent(),
+                Some(project.as_path()),
+                "session id {id:?} escaped the project directory: {path:?}"
+            );
+            assert!(
+                !path.to_string_lossy().contains(".."),
+                "session id {id:?} produced a traversing path: {path:?}"
+            );
+        }
     }
 
     #[test]

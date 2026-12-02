@@ -95,7 +95,14 @@ pub struct LogEntry {
 impl LogEntry {
     /// Convert to JSON line string.
     pub fn to_jsonl(&self) -> Result<String, serde_json::Error> {
-        let mut line = serde_json::to_string(self)?;
+        let mut redacted = self.clone();
+        redacted.message = crate::error_log::redact_for_log(&self.message);
+        redacted.module = self.module.as_deref().map(crate::error_log::redact_for_log);
+        redacted.metadata = self
+            .metadata
+            .as_ref()
+            .map(crate::error_log::redact_json_for_log);
+        let mut line = serde_json::to_string(&redacted)?;
         line.push('\n');
         Ok(line)
     }
@@ -287,9 +294,9 @@ impl LoggingSystem {
             seq: state.next_seq,
             timestamp: crate::attachments::now_iso8601(),
             level,
-            message,
-            module,
-            metadata,
+            message: crate::error_log::redact_for_log(&message),
+            module: module.map(|module| crate::error_log::redact_for_log(&module)),
+            metadata: metadata.as_ref().map(crate::error_log::redact_json_for_log),
             thread: std::thread::current().name().map(|n| n.to_string()),
         };
 
@@ -685,5 +692,36 @@ mod tests {
 
         logger.info("reentrant".to_string());
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn log_ingress_redacts_credentials_paths_and_terminal_controls() {
+        let logger = LoggingSystem::new(LogLevel::Trace);
+        logger.log_with_metadata(
+            LogLevel::Info,
+            "open \u{1b}[31mC:\\Users\\alice\\repo\u{1b}[0m".to_string(),
+            serde_json::json!({
+                "apiKey": "sk-ant-abcdefghijklmnop",
+                "prompt": "private prompt",
+                "path": "/home/bob/project",
+                "safe": "keep"
+            }),
+        );
+
+        let entry = logger.get_all_logs().pop().unwrap();
+        assert!(!entry.message.contains('\u{1b}'), "{:?}", entry.message);
+        assert!(!entry.message.contains("alice"), "{}", entry.message);
+        assert!(
+            entry.message.contains("[REDACTED_PATH]"),
+            "{}",
+            entry.message
+        );
+
+        let metadata = entry.metadata.as_ref().unwrap();
+        assert_eq!(metadata["apiKey"], "[REDACTED]");
+        assert_eq!(metadata["prompt"], "[REDACTED]");
+        assert_eq!(metadata["path"], "[REDACTED_PATH]");
+        assert_eq!(metadata["safe"], "keep");
+        assert!(!entry.to_jsonl().unwrap().contains("private prompt"));
     }
 }

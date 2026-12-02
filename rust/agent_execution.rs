@@ -67,6 +67,12 @@ impl ResourceLimits {
 
     /// Reject limits that cannot be evaluated safely.
     pub fn validate(&self) -> Result<()> {
+        if self.max_turns == Some(0) {
+            // Mirrors `subagent_runner::resolve_max_turns`: the runner refuses a
+            // zero cap before a provider call, so the resource context must not
+            // accept one and then fail on the first `begin_turn`.
+            bail!("maximum agent turns must be greater than zero");
+        }
         if self.max_duration == Some(Duration::ZERO) {
             bail!("maximum agent duration must be greater than zero");
         }
@@ -687,6 +693,30 @@ mod tests {
         let strict = ResourceLimits::strict();
         assert!(strict.max_turns.is_some());
         assert!(strict.max_turns.unwrap() < default.max_turns.unwrap());
+    }
+
+    #[test]
+    fn validate_rejects_a_zero_turn_cap_before_the_first_turn() {
+        let limits = ResourceLimits {
+            max_turns: Some(0),
+            ..ResourceLimits::default()
+        };
+        let error = limits.validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("maximum agent turns must be greater than zero"),
+            "{error}"
+        );
+        // `None` remains the unbounded arm.
+        assert!(
+            ResourceLimits {
+                max_turns: None,
+                ..limits
+            }
+            .validate()
+            .is_ok()
+        );
     }
 
     #[test]

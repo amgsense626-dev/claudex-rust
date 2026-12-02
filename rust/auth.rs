@@ -40,7 +40,7 @@
 use std::{
     collections::BTreeSet,
     env, fs,
-    io::{IsTerminal, Write},
+    io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -1017,6 +1017,33 @@ fn print_text(status: &AuthStatus) {
     }
 }
 
+fn request_refresh_token_body(refresh_token: &str, scope: &str) -> Result<serde_json::Value> {
+    validate_oauth_token_value(refresh_token, "refresh_token")?;
+    if scope.len() > MAX_OAUTH_SCOPES_BYTES {
+        bail!("requested OAuth scope exceeded the {MAX_OAUTH_SCOPES_BYTES}-byte limit");
+    }
+    let token_url = configured_token_url()?;
+    let endpoint = validate_oauth_endpoint(&token_url)?;
+    let response = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(OAUTH_TOKEN_TIMEOUT_SECS))
+        .build()?
+        .post(endpoint)
+        .json(&serde_json::json!({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": configured_client_id(),
+            "scope": scope,
+        }))
+        .send()
+        .context("OAuth token refresh request failed")?;
+    let (status, body) = read_oauth_json_response(response)?;
+    if !status.is_success() {
+        let message = oauth_endpoint_error_message(&body, "token refresh failed");
+        bail!("OAuth token refresh failed ({status}): {message}");
+    }
+    Ok(body)
+}
+
 fn login_command(args: &[String]) -> Result<()> {
     let mut refresh_token = None;
     let mut manual = false;
@@ -1067,67 +1094,8 @@ fn login_command(args: &[String]) -> Result<()> {
         "user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload"
             .to_owned()
     });
-    let token_url = configured_token_url()?;
-    let parsed = validate_oauth_endpoint(&token_url)?;
-    let client_id = configured_client_id();
-    let response = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?
-        .post(parsed)
-        .json(&serde_json::json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token.clone(),
-            "client_id": client_id,
-            "scope": scopes,
-        }))
-        .send()
-        .context("OAuth token refresh request failed")?;
-    let status = response.status();
-    let body: serde_json::Value = response
-        .json()
-        .context("OAuth token endpoint returned invalid JSON")?;
-    if !status.is_success() {
-        let message = body
-            .get("error_description")
-            .or_else(|| body.get("error"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("token refresh failed");
-        bail!("OAuth token refresh failed ({status}): {message}");
-    }
-    let access_token = body
-        .get("access_token")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-        .context("OAuth response is missing access_token")?
-        .to_owned();
-    let expires_at = body
-        .get("expires_in")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|seconds| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|now| now.as_secs().saturating_add(seconds))
-        });
-    let stored = StoredOAuth {
-        access_token,
-        refresh_token: body
-            .get("refresh_token")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-            .or(Some(refresh_token)),
-        expires_at,
-        scopes: body
-            .get("scope")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&scopes)
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect(),
-        subscription_type: None,
-        rate_limit_tier: None,
-        account: None,
-    };
+    let body = request_refresh_token_body(&refresh_token, &scopes)?;
+    let stored = stored_oauth_from_token_response(&body, Some(&refresh_token), &scopes)?;
     let mut stored = attach_profile_and_roles(&stored, Some(&body))?;
     if !should_use_claude_ai_auth(&stored.scopes) {
         attach_created_api_key(&mut stored)?;
@@ -1644,6 +1612,31 @@ const OAUTH_JSON_CONTENT_TYPE: &str = "application/json";
 /// (`src/services/oauth/client.ts:132`).
 const OAUTH_TOKEN_TIMEOUT_SECS: u64 = 15;
 
+/// Token endpoints are small JSON documents. A bound here keeps a hostile or
+/// broken endpoint from making the CLI allocate an unbounded response body
+/// before it has any chance to reject the status or schema.
+const MAX_OAUTH_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// OAuth credentials are opaque but never this large. Rejecting oversized
+/// values prevents a malformed response from being persisted as a credential
+/// or copied into an authorization header.
+const MAX_OAUTH_TOKEN_BYTES: usize = 16 * 1024;
+const MAX_OAUTH_SCOPES_BYTES: usize = 8 * 1024;
+const MAX_OAUTH_EXPIRES_IN_SECS: u64 = 10 * 365 * 24 * 60 * 60;
+
+/// A credential file is a single small object. The cap applies before parsing,
+/// so a corrupt or replaced file cannot force a large allocation.
+const MAX_STORED_OAUTH_BYTES: u64 = 256 * 1024;
+
+/// New credential files wrap the JSON payload in a DPAPI envelope. The marker
+/// and scheme are deliberately distinct from the legacy plaintext record so a
+/// reader can migrate old files without guessing from the presence of token
+/// fields.
+const CREDENTIAL_ENVELOPE_FIELD: &str = "claudexCredential";
+const CREDENTIAL_ENVELOPE_VERSION: u32 = 1;
+const DPAPI_CURRENT_USER_PROTECTION: &str = "dpapi-current-user";
+const DPAPI_CREDENTIAL_ENTROPY: &[u8] = b"claudex.credential.v1";
+
 /// One token-endpoint request as data: where it goes, the `Content-Type`
 /// header, and the JSON body in legacy's key order.
 #[derive(Clone, PartialEq, Eq)]
@@ -1668,11 +1661,22 @@ impl std::fmt::Debug for TokenRequest {
 /// (`src/services/oauth/client.ts:135-143`): the status code, its reason phrase
 /// (axios's `statusText`, which the non-401 failure message interpolates) and
 /// the parsed JSON body.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TokenEndpointReply {
     pub status: u16,
     pub status_text: String,
     pub body: serde_json::Value,
+}
+
+impl std::fmt::Debug for TokenEndpointReply {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TokenEndpointReply")
+            .field("status", &self.status)
+            .field("status_text", &self.status_text)
+            .field("body", &"<redacted>")
+            .finish()
+    }
 }
 
 /// The single HTTP call the authorization-code exchange makes, behind a seam so
@@ -1704,11 +1708,17 @@ impl TokenTransport for ReqwestTokenTransport {
             .body(serde_json::to_string(&request.body)?)
             .send()?;
         let status = response.status();
+        let content_length = response.content_length();
+        let body = read_limited_body(
+            response,
+            content_length,
+            MAX_OAUTH_RESPONSE_BYTES,
+            "OAuth token endpoint",
+        )?;
         Ok(TokenEndpointReply {
             status: status.as_u16(),
             status_text: status.canonical_reason().unwrap_or_default().to_owned(),
-            body: response
-                .json()
+            body: serde_json::from_slice(&body)
                 .context("OAuth token endpoint returned invalid JSON")?,
         })
     }
@@ -1914,30 +1924,64 @@ fn code_exchange_outcome(reply: &TokenEndpointReply) -> ManualExchangeOutcome {
             ),
         };
     }
-    let Some(access_token) = reply
+    let access_token = match reply
         .body
         .get("access_token")
         .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-    else {
-        return ManualExchangeOutcome::Failed {
-            message: "OAuth response is missing access_token".to_owned(),
-        };
+        .map(|value| validate_oauth_token_value(value, "access_token"))
+    {
+        Some(Ok(value)) => value,
+        Some(Err(error)) => {
+            return ManualExchangeOutcome::Failed {
+                message: format!("{error:#}"),
+            };
+        }
+        None => {
+            return ManualExchangeOutcome::Failed {
+                message: "OAuth response is missing access_token".to_owned(),
+            };
+        }
+    };
+    let expires_at = match expires_at_from_body(&reply.body) {
+        Ok(expires_at) => expires_at,
+        Err(error) => {
+            return ManualExchangeOutcome::Failed {
+                message: format!("{error:#}"),
+            };
+        }
+    };
+    let refresh_token = match reply.body.get("refresh_token") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(value)) if value.trim().is_empty() => None,
+        Some(serde_json::Value::String(value)) => {
+            match validate_oauth_token_value(value, "refresh_token") {
+                Ok(value) => Some(value.to_owned()),
+                Err(error) => {
+                    return ManualExchangeOutcome::Failed {
+                        message: format!("{error:#}"),
+                    };
+                }
+            }
+        }
+        Some(_) => {
+            return ManualExchangeOutcome::Failed {
+                message: "OAuth response has a non-string refresh_token".to_owned(),
+            };
+        }
+    };
+    let scopes = match parse_oauth_scopes(reply.body.get("scope"), "") {
+        Ok(scopes) => scopes,
+        Err(error) => {
+            return ManualExchangeOutcome::Failed {
+                message: format!("{error:#}"),
+            };
+        }
     };
     ManualExchangeOutcome::Succeeded(OAuthCredential {
         access_token: access_token.to_owned(),
-        refresh_token: reply
-            .body
-            .get("refresh_token")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
-        expires_at: expires_at_from_seconds(
-            reply
-                .body
-                .get("expires_in")
-                .and_then(serde_json::Value::as_u64),
-        ),
-        scopes: parse_scopes(reply.body.get("scope").and_then(serde_json::Value::as_str)),
+        refresh_token,
+        expires_at,
+        scopes,
     })
 }
 
@@ -2135,50 +2179,15 @@ fn manual_login_capture(
     let status = format!("{} {}", reply.status, reply.status_text);
     let body = reply.body;
     if !(200..300).contains(&reply.status) {
-        let message = body
-            .get("error_description")
-            .or_else(|| body.get("error"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("authorization-code exchange failed");
+        let message = oauth_endpoint_error_message(&body, "authorization-code exchange failed");
         bail!("OAuth authorization-code exchange failed ({status}): {message}");
     }
-    let access_token = body
-        .get("access_token")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-        .context("OAuth response is missing access_token")?
-        .to_owned();
-    let expires_at = body
-        .get("expires_in")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|seconds| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-                .map(|now| now.as_secs().saturating_add(seconds))
-        });
+    let stored = stored_oauth_from_token_response(&body, None, &scopes)?;
+    let access_token = stored.access_token.clone();
     if setup_token {
         println!("Setup token generated. Set it in your shell as:");
         println!("CLAUDE_CODE_OAUTH_TOKEN={access_token}");
     } else {
-        let stored = StoredOAuth {
-            access_token,
-            refresh_token: body
-                .get("refresh_token")
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned),
-            expires_at,
-            scopes: body
-                .get("scope")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or(&scopes)
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect(),
-            subscription_type: None,
-            rate_limit_tier: None,
-            account: None,
-        };
         let mut stored = attach_profile_and_roles(&stored, Some(&body))?;
         if !should_use_claude_ai_auth(&stored.scopes) {
             attach_created_api_key(&mut stored)?;
@@ -2280,27 +2289,315 @@ fn receive_oauth_callback(
     Ok(code)
 }
 
-/// Write `oauth.json` atomically, tighten the Windows DACL, and report
-/// whether that tightening could not be applied.
+/// Write `oauth.json` through the protected credential writer.
 ///
-/// Legacy's non-keychain store writes plaintext and then returns
-/// `warning: 'Warning: Storing credentials in plaintext.'`
-/// (`src/utils/secureStorage/plainTextStorage.ts:57-65`). This Windows-only
-/// build mirrors the warning duty with an ACL attempt instead of a POSIX
-/// mode: `std::fs::Permissions` can only express a readonly bit on
-/// Windows, which is not an access control and must never be claimed as
-/// protection. After the atomic persist, [`tighten_windows_acl`] drops
-/// inheritance and grants full control only to the current user, SYSTEM
-/// and Administrators. It uses no new dependency (`icacls` ships with
-/// Windows). If `icacls` is unavailable or fails, the plaintext warning is
-/// returned instead of claiming a restriction that was not applied. Only
-/// the file's DACL is tightened; the parent directory keeps the inherited
-/// ACL, so every write re-applies this step.
+/// New files carry a DPAPI-encrypted payload rather than plaintext JSON. A
+/// legacy plaintext file is still readable by [`read_private_credential_file`]
+/// and is replaced with the protected form on the next write. After the atomic
+/// persist, [`tighten_windows_acl`] drops inheritance and grants full control
+/// only to the current user, SYSTEM and Administrators. If `icacls` is
+/// unavailable or fails, the returned warning names the reduced ACL protection
+/// instead of claiming a restriction that was not applied. Only the file's DACL
+/// is tightened; the parent directory keeps the inherited ACL, so every write
+/// re-applies this step.
 fn write_oauth_credentials(path: &Path, contents: &[u8]) -> Result<Option<&'static str>> {
+    write_private_credential_file(path, contents)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CredentialDocument<'a> {
+    claudex_credential: CredentialEnvelope<'a>,
+}
+
+#[derive(Serialize)]
+struct CredentialEnvelope<'a> {
+    version: u32,
+    protection: &'a str,
+    payload: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredCredentialEnvelope {
+    version: u32,
+    protection: String,
+    payload: String,
+}
+
+#[cfg(windows)]
+mod dpapi {
+    use super::DPAPI_CREDENTIAL_ENTROPY;
+    use anyhow::{Context, Result, bail};
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            description: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            description: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt: *mut c_void,
+            flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LocalFree(memory: *mut c_void) -> *mut c_void;
+    }
+
+    fn blob(bytes: &[u8]) -> Result<DataBlob> {
+        let length = u32::try_from(bytes.len())
+            .context("credential payload exceeded the Windows DPAPI size limit")?;
+        Ok(DataBlob {
+            cb_data: length,
+            pb_data: if bytes.is_empty() {
+                null_mut()
+            } else {
+                bytes.as_ptr().cast_mut()
+            },
+        })
+    }
+
+    fn copy_output(output: DataBlob) -> Vec<u8> {
+        let bytes = if output.pb_data.is_null() || output.cb_data == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: successful DPAPI calls return a LocalAlloc buffer of
+            // exactly `cb_data` bytes.
+            unsafe { std::slice::from_raw_parts(output.pb_data, output.cb_data as usize) }.to_vec()
+        };
+        if !output.pb_data.is_null() {
+            // SAFETY: DPAPI allocated this buffer with LocalAlloc.
+            unsafe {
+                std::ptr::write_bytes(output.pb_data, 0, output.cb_data as usize);
+                LocalFree(output.pb_data.cast());
+            }
+        }
+        bytes
+    }
+
+    pub(super) fn protect(plaintext: &[u8]) -> Result<Vec<u8>> {
+        let input = blob(plaintext)?;
+        let entropy = blob(DPAPI_CREDENTIAL_ENTROPY)?;
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: null_mut(),
+        };
+        // SAFETY: all pointers reference live inputs/outputs for the duration of
+        // the call, and no UI prompt is permitted.
+        let protected = unsafe {
+            CryptProtectData(
+                &input,
+                null(),
+                &entropy,
+                null_mut(),
+                null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if protected == 0 {
+            bail!(
+                "Windows DPAPI encryption failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(copy_output(output))
+    }
+
+    pub(super) fn unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let input = blob(ciphertext)?;
+        let entropy = blob(DPAPI_CREDENTIAL_ENTROPY)?;
+        let mut output = DataBlob {
+            cb_data: 0,
+            pb_data: null_mut(),
+        };
+        // SAFETY: all pointers reference live inputs/outputs for the duration of
+        // the call, and no UI prompt is permitted.
+        let plaintext = unsafe {
+            CryptUnprotectData(
+                &input,
+                null_mut(),
+                &entropy,
+                null_mut(),
+                null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        };
+        if plaintext == 0 {
+            bail!(
+                "Windows DPAPI decryption failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(copy_output(output))
+    }
+}
+
+#[cfg(windows)]
+fn protect_credential_payload(plaintext: &[u8]) -> Result<Vec<u8>> {
+    dpapi::protect(plaintext)
+}
+
+#[cfg(windows)]
+fn unprotect_credential_payload(ciphertext: &[u8]) -> Result<Vec<u8>> {
+    dpapi::unprotect(ciphertext)
+}
+
+#[cfg(not(windows))]
+fn protect_credential_payload(_plaintext: &[u8]) -> Result<Vec<u8>> {
+    bail!("Windows DPAPI credential protection is unavailable on this target")
+}
+
+#[cfg(not(windows))]
+fn unprotect_credential_payload(_ciphertext: &[u8]) -> Result<Vec<u8>> {
+    bail!("Windows DPAPI credential protection is unavailable on this target")
+}
+
+fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes)
+}
+
+fn encode_credential_document(contents: &[u8]) -> Result<Vec<u8>> {
+    let encrypted = protect_credential_payload(contents)
+        .context("could not protect credential payload with Windows DPAPI")?;
+    let payload = URL_SAFE_NO_PAD.encode(encrypted);
+    let document = CredentialDocument {
+        claudex_credential: CredentialEnvelope {
+            version: CREDENTIAL_ENVELOPE_VERSION,
+            protection: DPAPI_CURRENT_USER_PROTECTION,
+            payload: &payload,
+        },
+    };
+    serde_json::to_vec(&document).context("could not serialize the protected credential envelope")
+}
+
+/// Read a credential file with a hard size bound. A protected envelope is
+/// decrypted with current-user DPAPI; a legacy plaintext JSON document is
+/// returned as-is so existing installs keep working. An envelope that is
+/// present but malformed, unsupported, or undecryptable is an error rather than
+/// a plaintext fallback. Every direct reader of these files must call this
+/// helper; reading the envelope as JSON yields no credential fields.
+pub(crate) fn read_private_credential_file(
+    path: &Path,
+    max_bytes: u64,
+    what: &str,
+    recovery: &str,
+) -> Result<Vec<u8>> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("could not read {what} {}; {recovery}", path.display()))?;
+    if metadata.len() > max_bytes {
+        bail!(
+            "{what} {} exceeded the {max_bytes}-byte limit; {recovery}",
+            path.display()
+        );
+    }
+    let bytes = fs::read(path)
+        .with_context(|| format!("could not read {what} {}; {recovery}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!(
+            "{what} {} exceeded the {max_bytes}-byte limit; {recovery}",
+            path.display()
+        );
+    }
+    let document = strip_utf8_bom(&bytes);
+    let value: serde_json::Value = serde_json::from_slice(document)
+        .with_context(|| format!("invalid {what} {}; {recovery}", path.display()))?;
+    let Some(envelope_value) = value.get(CREDENTIAL_ENVELOPE_FIELD) else {
+        return Ok(document.to_vec());
+    };
+    let envelope: StoredCredentialEnvelope = serde_json::from_value(envelope_value.clone())
+        .with_context(|| {
+            format!(
+                "invalid protected credential envelope in {what} {}; {recovery}",
+                path.display()
+            )
+        })?;
+    if envelope.version != CREDENTIAL_ENVELOPE_VERSION {
+        bail!(
+            "{what} {} uses unsupported protected-credential version {}; {recovery}",
+            path.display(),
+            envelope.version
+        );
+    }
+    if envelope.protection != DPAPI_CURRENT_USER_PROTECTION {
+        bail!(
+            "{what} {} uses an unsupported credential protection scheme; {recovery}",
+            path.display()
+        );
+    }
+    let encrypted = URL_SAFE_NO_PAD
+        .decode(envelope.payload.as_bytes())
+        .with_context(|| {
+            format!(
+                "protected {what} {} has an invalid payload encoding; {recovery}",
+                path.display()
+            )
+        })?;
+    let plaintext = unprotect_credential_payload(&encrypted).with_context(|| {
+        format!(
+            "could not decrypt protected {what} {} for the current Windows user; {recovery}",
+            path.display()
+        )
+    })?;
+    if plaintext.len() as u64 > max_bytes {
+        bail!(
+            "decrypted {what} {} exceeded the {max_bytes}-byte limit; {recovery}",
+            path.display()
+        );
+    }
+    Ok(plaintext)
+}
+
+/// Shared private-file writer for credentials owned by this CLI. The plaintext
+/// is encrypted with current-user DPAPI, wrapped in a small JSON envelope, and
+/// written to an exclusively-created sibling. The DACL is tightened before the
+/// encrypted bytes are written when possible, and the replacement is atomic.
+pub(crate) fn write_private_credential_file(
+    path: &Path,
+    contents: &[u8],
+) -> Result<Option<&'static str>> {
+    let protected = encode_credential_document(contents)?;
+    write_atomic_private_credential_file(path, &protected)
+}
+
+fn write_atomic_private_credential_file(
+    path: &Path,
+    contents: &[u8],
+) -> Result<Option<&'static str>> {
     let parent = path
         .parent()
-        .context("OAuth credential file has no parent directory")?;
+        .context("credential file has no parent directory")?;
     fs::create_dir_all(parent)?;
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        bail!(
+            "refusing to replace credential file through symlink {}",
+            path.display()
+        );
+    }
     // A `NamedTempFile` is created exclusively in the destination directory, so
     // the token is never reachable under a predictable name, and it is removed
     // on any early return — unlike the previous fixed `oauth.json.tmp`, which
@@ -2312,6 +2609,9 @@ fn write_oauth_credentials(path: &Path, contents: &[u8]) -> Result<Option<&'stat
     if let Ok(metadata) = fs::metadata(path) {
         let _ = temporary.as_file().set_permissions(metadata.permissions());
     }
+    // Tighten before writing the secret. If this fails, the final ACL attempt
+    // after the rename still runs; the warning is based on that final result.
+    let _ = tighten_windows_acl(temporary.path());
     temporary.write_all(contents)?;
     temporary.as_file().sync_all()?;
     // `persist` replaces the destination rather than failing on it. On Windows
@@ -2321,14 +2621,15 @@ fn write_oauth_credentials(path: &Path, contents: &[u8]) -> Result<Option<&'stat
     temporary
         .persist(path)
         .map_err(|error| error.error)
-        .with_context(|| format!("could not replace OAuth credentials {}", path.display()))?;
-    if tighten_windows_acl(path) {
+        .with_context(|| format!("could not replace credential file {}", path.display()))?;
+    let post_tightened = tighten_windows_acl(path);
+    if post_tightened {
         Ok(None)
     } else {
         Ok(Some(
-            "Warning: stored OAuth credentials in plaintext; the Windows ACL \
-             tightening (icacls) did not run, so other accounts may be able to \
-             read the file.",
+            "Warning: credential file is DPAPI-encrypted, but the Windows ACL \
+             tightening (icacls) did not run; other processes running as this \
+             user may be able to read and decrypt it.",
         ))
     }
 }
@@ -2499,11 +2800,18 @@ pub fn inspect() -> Result<AuthStatus> {
 
 fn read_stored_oauth(config_dir: &Path) -> Result<StoredOAuth> {
     let path = config_dir.join("oauth.json");
-    let contents = fs::read_to_string(&path)
-        .with_context(|| format!("could not read OAuth credentials {}", path.display()))?;
-    let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-    serde_json::from_str(stripped)
-        .with_context(|| format!("invalid OAuth credentials {}", path.display()))
+    let contents = read_private_credential_file(
+        &path,
+        MAX_STORED_OAUTH_BYTES,
+        "OAuth credentials",
+        "run `claudex auth login` to replace the file",
+    )?;
+    serde_json::from_slice(&contents).with_context(|| {
+        format!(
+            "invalid OAuth credentials {}; run `claudex auth login` to replace the file",
+            path.display()
+        )
+    })
 }
 
 fn stored_oauth_is_usable(value: &StoredOAuth) -> bool {
@@ -2523,6 +2831,37 @@ pub(crate) fn stored_access_token(config_dir: &Path) -> Option<String> {
     }
     let stored = read_stored_oauth(config_dir).ok()?;
     (!stored.access_token.trim().is_empty()).then_some(stored.access_token)
+}
+
+/// The Claude OAuth token that may be placed in a repository secret for CI.
+///
+/// This is deliberately separate from [`stored_access_token`]: that reader is
+/// used for local transports and does not reject an expired record. A CI secret
+/// is long-lived, so an expired local access token would fail only after the
+/// workflow runs. The environment override wins, matching every other OAuth
+/// credential reader in this module.
+pub(crate) fn claude_oauth_token_for_ci(config_dir: &Path) -> Result<String> {
+    if let Ok(token) = env::var("CLAUDE_CODE_OAUTH_TOKEN")
+        && !token.trim().is_empty()
+    {
+        validate_oauth_token_value(&token, "CLAUDE_CODE_OAUTH_TOKEN")?;
+        return Ok(token);
+    }
+    let stored = read_stored_oauth(config_dir).with_context(|| {
+        "no Claude OAuth token is available; run `claudex auth login` or set \
+         CLAUDE_CODE_OAUTH_TOKEN"
+    })?;
+    let token = validate_oauth_token_value(&stored.access_token, "stored access_token")?;
+    if oauth_expired(stored.expires_at) {
+        bail!("the stored Claude OAuth token is expired; run `claudex auth login` again");
+    }
+    if !should_use_claude_ai_auth(&stored.scopes) {
+        bail!(
+            "the stored OAuth credential is not a Claude inference token; run \
+             `claudex auth login` again"
+        );
+    }
+    Ok(token.to_owned())
 }
 
 /// Legacy `getClaudeAIOAuthTokens()` (`src/utils/auth.ts:1259-1310`) for the
@@ -2698,6 +3037,155 @@ fn validate_oauth_endpoint(value: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+fn read_limited_body(
+    reader: impl Read,
+    content_length: Option<u64>,
+    limit: usize,
+    what: &str,
+) -> Result<Vec<u8>> {
+    if content_length.is_some_and(|length| length > limit as u64) {
+        bail!("{what} response exceeded the {limit}-byte limit");
+    }
+    let mut body = Vec::new();
+    reader
+        .take(limit as u64 + 1)
+        .read_to_end(&mut body)
+        .with_context(|| format!("could not read the {what} response"))?;
+    if body.len() > limit {
+        bail!("{what} response exceeded the {limit}-byte limit");
+    }
+    Ok(body)
+}
+
+fn read_oauth_json_response(
+    response: reqwest::blocking::Response,
+) -> Result<(reqwest::StatusCode, serde_json::Value)> {
+    let status = response.status();
+    let content_length = response.content_length();
+    let body = read_limited_body(
+        response,
+        content_length,
+        MAX_OAUTH_RESPONSE_BYTES,
+        "OAuth token endpoint",
+    )?;
+    let value =
+        serde_json::from_slice(&body).context("OAuth token endpoint returned invalid JSON")?;
+    Ok((status, value))
+}
+
+fn validate_oauth_token_value<'a>(value: &'a str, field: &str) -> Result<&'a str> {
+    if value.trim().is_empty() {
+        bail!("OAuth response contains an empty {field}");
+    }
+    if value.len() > MAX_OAUTH_TOKEN_BYTES {
+        bail!("OAuth response {field} exceeded the {MAX_OAUTH_TOKEN_BYTES}-byte limit");
+    }
+    if value
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        bail!("OAuth response {field} contains whitespace or control characters");
+    }
+    Ok(value)
+}
+
+fn parse_oauth_scopes(value: Option<&serde_json::Value>, fallback: &str) -> Result<Vec<String>> {
+    let value = match value {
+        None | Some(serde_json::Value::Null) => fallback,
+        Some(serde_json::Value::String(value)) => value,
+        Some(_) => bail!("OAuth response has a non-string scope"),
+    };
+    if value.len() > MAX_OAUTH_SCOPES_BYTES {
+        bail!("OAuth response scope exceeded the {MAX_OAUTH_SCOPES_BYTES}-byte limit");
+    }
+    if value
+        .chars()
+        .any(|character| character.is_control() && !character.is_whitespace())
+    {
+        bail!("OAuth response scope contains control characters");
+    }
+    Ok(value.split_whitespace().map(str::to_owned).collect())
+}
+
+fn expires_at_from_body(body: &serde_json::Value) -> Result<Option<u64>> {
+    let Some(value) = body.get("expires_in") else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let seconds = value
+        .as_u64()
+        .context("OAuth response has a non-numeric expires_in")?;
+    if seconds > MAX_OAUTH_EXPIRES_IN_SECS {
+        bail!("OAuth response expires_in exceeded the {MAX_OAUTH_EXPIRES_IN_SECS}-second limit");
+    }
+    Ok(expires_at_from_seconds(Some(seconds)))
+}
+
+fn stored_oauth_from_token_response(
+    body: &serde_json::Value,
+    previous_refresh_token: Option<&str>,
+    fallback_scope: &str,
+) -> Result<StoredOAuth> {
+    let access_token = body
+        .get("access_token")
+        .and_then(serde_json::Value::as_str)
+        .context("OAuth response is missing access_token")?;
+    let access_token = validate_oauth_token_value(access_token, "access_token")?.to_owned();
+    let refresh_token = match body.get("refresh_token") {
+        None | Some(serde_json::Value::Null) => previous_refresh_token
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned),
+        Some(serde_json::Value::String(value)) if value.trim().is_empty() => previous_refresh_token
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned),
+        Some(serde_json::Value::String(value)) => {
+            Some(validate_oauth_token_value(value, "refresh_token")?.to_owned())
+        }
+        Some(_) => bail!("OAuth response has a non-string refresh_token"),
+    };
+    Ok(StoredOAuth {
+        access_token,
+        refresh_token,
+        expires_at: expires_at_from_body(body)?,
+        scopes: parse_oauth_scopes(body.get("scope"), fallback_scope)?,
+        subscription_type: None,
+        rate_limit_tier: None,
+        account: None,
+    })
+}
+
+fn diagnostic_text(value: &str) -> String {
+    let redacted = crate::error_log::redact_credentials(value);
+    let text: String = redacted
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(512)
+        .collect();
+    let trimmed = text.trim();
+    if trimmed.len() == text.len() {
+        text
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn oauth_endpoint_error_message(body: &serde_json::Value, fallback: &str) -> String {
+    body.get("error_description")
+        .or_else(|| body.get("error"))
+        .and_then(serde_json::Value::as_str)
+        .map(diagnostic_text)
+        .filter(|message| !message.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
+}
+
 /// Outcome of a credential refresh attempt: the bearer token the transport
 /// must put in the rebuilt request.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2705,6 +3193,22 @@ pub struct RefreshedCredential {
     pub access_token: String,
     /// Unix seconds, when the provider told us when it dies.
     pub expires_at: Option<u64>,
+}
+
+fn adoptable_credential(
+    record: &StoredOAuth,
+    failed_access_token: &str,
+) -> Option<RefreshedCredential> {
+    if record.access_token.trim().is_empty()
+        || record.access_token == failed_access_token
+        || oauth_expired(record.expires_at)
+    {
+        return None;
+    }
+    Some(RefreshedCredential {
+        access_token: record.access_token.clone(),
+        expires_at: record.expires_at,
+    })
 }
 
 /// Legacy `isOAuthTokenExpired` (`src/services/oauth/client.ts:344-353`): a
@@ -2800,12 +3304,14 @@ pub(crate) fn stored_subscriber_flags(config_dir: &Path) -> (bool, bool) {
     .iter()
     .any(|name| js_truthy_env(name).is_some());
     let external_token = std::env::var("ANTHROPIC_AUTH_TOKEN").is_ok_and(|value| !value.is_empty());
-    let record = fs::read_to_string(config_dir.join("oauth.json"))
-        .ok()
-        .and_then(|contents| {
-            let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-            serde_json::from_str::<serde_json::Value>(stripped).ok()
-        });
+    let record = read_private_credential_file(
+        &config_dir.join("oauth.json"),
+        MAX_STORED_OAUTH_BYTES,
+        "OAuth credentials",
+        "run `claudex auth login` to replace the file",
+    )
+    .ok()
+    .and_then(|contents| serde_json::from_slice::<serde_json::Value>(&contents).ok());
     subscriber_flags_for(record.as_ref(), three_p, external_token)
 }
 
@@ -3240,11 +3746,6 @@ fn refresh_stored_oauth_with_wait(
         flight
     };
 
-    let adopt = |record: &StoredOAuth| RefreshedCredential {
-        access_token: record.access_token.clone(),
-        expires_at: record.expires_at,
-    };
-
     let stored = match read_stored_oauth(config_dir) {
         Ok(stored) => stored,
         // No credential file at all: nothing to refresh, and reading it again
@@ -3252,8 +3753,8 @@ fn refresh_stored_oauth_with_wait(
         Err(_) => return Ok(None),
     };
 
-    if !stored.access_token.is_empty() && stored.access_token != failed_access_token {
-        return Ok(Some(adopt(&stored)));
+    if let Some(credential) = adoptable_credential(&stored, failed_access_token) {
+        return Ok(Some(credential));
     }
 
     // The token itself is re-read under the lock; here only its presence (and
@@ -3288,8 +3789,8 @@ fn refresh_stored_oauth_with_wait(
         Ok(stored) => stored,
         Err(_) => return Ok(None),
     };
-    if !stored.access_token.is_empty() && stored.access_token != failed_access_token {
-        return Ok(Some(adopt(&stored)));
+    if let Some(credential) = adoptable_credential(&stored, failed_access_token) {
+        return Ok(Some(credential));
     }
 
     // Cross-process critical section. Another process may have refreshed the
@@ -3302,8 +3803,8 @@ fn refresh_stored_oauth_with_wait(
         Ok(stored) => stored,
         Err(_) => return Ok(None),
     };
-    if !stored.access_token.is_empty() && stored.access_token != failed_access_token {
-        return Ok(Some(adopt(&stored)));
+    if let Some(credential) = adoptable_credential(&stored, failed_access_token) {
+        return Ok(Some(credential));
     }
     let Some(refresh_token) = stored
         .refresh_token
@@ -3336,11 +3837,10 @@ fn refresh_stored_oauth_with_wait(
             // it.
             let current = read_stored_oauth(config_dir).ok();
             if let Some(current) = current.as_ref()
-                && !current.access_token.is_empty()
-                && current.access_token != failed_access_token
                 && current.access_token != fresh.access_token
+                && let Some(credential) = adoptable_credential(current, failed_access_token)
             {
-                return Ok(Some(adopt(current)));
+                return Ok(Some(credential));
             }
             // Persist to the SAME directory this call read: `persist_oauth`
             // resolves the process-wide config dir, which would write a
@@ -3402,11 +3902,10 @@ fn refresh_stored_oauth_with_wait(
                 let _enrich_lock = acquire_refresh_file_lock(config_dir, lock_wait);
                 let current = read_stored_oauth(config_dir).ok();
                 if let Some(current) = current.as_ref()
-                    && !current.access_token.is_empty()
-                    && current.access_token != failed_access_token
                     && current.access_token != fresh.access_token
+                    && let Some(credential) = adoptable_credential(current, failed_access_token)
                 {
-                    return Ok(Some(adopt(current)));
+                    return Ok(Some(credential));
                 }
                 if let Err(error) = persist_account_info(config_dir, &fresh) {
                     eprintln!(
@@ -3425,12 +3924,19 @@ fn refresh_stored_oauth_with_wait(
             // storage, because a concurrent process may have completed a
             // refresh in the meantime (`src/utils/auth.ts:1549-1560`).
             match read_stored_oauth(config_dir) {
-                Ok(current)
-                    if !current.access_token.is_empty()
-                        && current.access_token != failed_access_token =>
-                {
-                    Ok(Some(adopt(&current)))
-                }
+                Ok(current) => match adoptable_credential(&current, failed_access_token) {
+                    Some(credential) => Ok(Some(credential)),
+                    None => {
+                        // The provider's `error_description` is attacker-adjacent
+                        // text that can land in a captured stderr/log; scrub
+                        // credential shapes before printing it.
+                        eprintln!(
+                            "claudex: OAuth token refresh failed: {}",
+                            crate::error_log::redact_credentials(&format!("{error:#}"))
+                        );
+                        Ok(None)
+                    }
+                },
                 // Nothing recoverable. The provider's own 401/403 is the real
                 // failure (legacy logs this and returns false), so it is
                 // reported by the caller rather than thrown from here.
@@ -3470,71 +3976,10 @@ fn request_token_refresh(refresh_token: &str, scopes: &[String]) -> Result<Store
     // `CLAUDE_CODE_OAUTH_TOKEN_URL` now means "use the default" as it does at the
     // other two sites, where previously this site passed it to
     // `validate_oauth_endpoint` and failed the refresh.
-    let token_url = configured_token_url()?;
-    let endpoint = validate_oauth_endpoint(&token_url)?;
-    let client_id = env::var("CLAUDE_CODE_OAUTH_CLIENT_ID")
-        .unwrap_or_else(|_| "9d1c250a-e61b-44d9-88ed-5944d1962f5e".to_owned());
-    let response = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?
-        .post(endpoint)
-        .json(&serde_json::json!({
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": client_id,
-            "scope": scope,
-        }))
-        .send()
-        .context("OAuth token refresh request failed")?;
-    let status = response.status();
-    let body: serde_json::Value = response
-        .json()
-        .context("OAuth token endpoint returned invalid JSON")?;
-    if !status.is_success() {
-        let message = body
-            .get("error_description")
-            .or_else(|| body.get("error"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("token refresh failed");
-        bail!("OAuth token refresh failed ({status}): {message}");
-    }
-    let access_token = body
-        .get("access_token")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-        .context("OAuth response is missing access_token")?
-        .to_owned();
+    let body = request_refresh_token_body(refresh_token, &scope)?;
     // Legacy keeps the old refresh token when the response omits one
     // (`src/services/oauth/client.ts:178`).
-    let refresh_token = body
-        .get("refresh_token")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned)
-        .or_else(|| Some(refresh_token.to_owned()));
-    Ok(StoredOAuth {
-        access_token,
-        refresh_token,
-        expires_at: body
-            .get("expires_in")
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|seconds| {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()
-                    .map(|now| now.as_secs().saturating_add(seconds))
-            }),
-        scopes: body
-            .get("scope")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(&scope)
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect(),
-        subscription_type: None,
-        rate_limit_tier: None,
-        account: None,
-    })
+    stored_oauth_from_token_response(&body, Some(refresh_token), &scope)
 }
 
 fn is_safe_env_name(value: &str) -> bool {
@@ -7070,7 +7515,7 @@ mod tests {
         }
     }
 
-    fn write_oauth_for_lock_test(dir: &Path, access_token: &str) {
+    fn write_oauth_for_lock_test(dir: &Path, access_token: &str, expires_at: u64) {
         // Atomic replacement, like the production persist: a reader either sees
         // the old record or the new one, never a truncated JSON file.
         crate::fs_atomic::write_atomic(
@@ -7078,7 +7523,7 @@ mod tests {
             serde_json::json!({
                 "access_token": access_token,
                 "refresh_token": "old-refresh",
-                "expires_at": 1,
+                "expires_at": expires_at,
                 "scopes": ["user:inference"],
             })
             .to_string()
@@ -7106,7 +7551,7 @@ mod tests {
             env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &server.base_url);
         }
         let dir = tempfile::tempdir().unwrap();
-        write_oauth_for_lock_test(dir.path(), "old-token");
+        write_oauth_for_lock_test(dir.path(), "old-token", 1);
 
         // The peer process's critical section.
         let held = acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO)
@@ -7117,7 +7562,12 @@ mod tests {
         // Give the waiter time to pass its pre-lock reads and block on the
         // file lock, then complete the peer's refresh and release it.
         std::thread::sleep(std::time::Duration::from_millis(150));
-        write_oauth_for_lock_test(dir.path(), "new-token");
+        let future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3_600;
+        write_oauth_for_lock_test(dir.path(), "new-token", future);
         drop(held);
 
         let credential = waiter
@@ -7151,7 +7601,7 @@ mod tests {
             env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &server.base_url);
         }
         let dir = tempfile::tempdir().unwrap();
-        write_oauth_for_lock_test(dir.path(), "old-token");
+        write_oauth_for_lock_test(dir.path(), "old-token", 1);
 
         let held = acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO)
             .expect("the peer acquires the lock");
@@ -7167,7 +7617,12 @@ mod tests {
         });
         // The peer persists its token before the waiter's timeout expires.
         std::thread::sleep(std::time::Duration::from_millis(50));
-        write_oauth_for_lock_test(dir.path(), "new-token");
+        let future = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3_600;
+        write_oauth_for_lock_test(dir.path(), "new-token", future);
 
         let credential = waiter
             .join()
@@ -7324,9 +7779,8 @@ mod tests {
                 .expect("every caller must receive the refreshed token");
             assert_eq!(credential.access_token, "new-token");
         }
-        let stored = fs::read_to_string(dir.path().join("oauth.json")).unwrap();
-        assert!(stored.contains("new-token"));
-        assert!(!stored.contains("old-token"));
+        let stored = read_stored_oauth(dir.path()).unwrap();
+        assert_eq!(stored.access_token, "new-token");
     }
 
     #[test]
@@ -7882,9 +8336,9 @@ mod tests {
         restore_env("CLAUDE_CODE_OAUTH_CLIENT_ID", old_client);
         server.join().unwrap();
 
-        let stored = fs::read_to_string(dir.path().join("oauth.json")).unwrap();
-        assert!(stored.contains("access-secret"));
-        assert!(!stored.contains("refresh-old"));
+        let stored = read_stored_oauth(dir.path()).unwrap();
+        assert_eq!(stored.access_token, "access-secret");
+        assert_ne!(stored.refresh_token.as_deref(), Some("refresh-old"));
         let status = with_config_dir(dir.path(), inspect).unwrap();
         assert!(status.logged_in);
         assert_eq!(status.auth_method, "stored_credentials");
@@ -7943,10 +8397,9 @@ mod tests {
         restore_env("CLAUDE_CODE_OAUTH_AUTHORIZE_URL", old_auth);
         restore_env("CLAUDE_CODE_OAUTH_REDIRECT_URI", old_redirect);
         server.join().unwrap();
-        assert!(
-            fs::read_to_string(dir.path().join("oauth.json"))
-                .unwrap()
-                .contains("manual-access")
+        assert_eq!(
+            read_stored_oauth(dir.path()).unwrap().access_token,
+            "manual-access"
         );
     }
 
@@ -8201,9 +8654,18 @@ mod tests {
         // The warning is the ACL outcome: either the Windows DACL was
         // tightened (no warning) or `icacls` could not run.
         let _ = warning;
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("written-secret"), "{on_disk}");
+        assert!(on_disk.contains(CREDENTIAL_ENVELOPE_FIELD), "{on_disk}");
         assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            r#"{"access_token":"written-secret"}"#
+            read_private_credential_file(
+                &path,
+                MAX_STORED_OAUTH_BYTES,
+                "OAuth credentials",
+                "run `claudex auth login` to replace the file",
+            )
+            .unwrap(),
+            br#"{"access_token":"written-secret"}"#
         );
         // The previous implementation wrote a predictable `oauth.json.tmp` and
         // left it behind on a failed rename; a NamedTempFile cannot do that.
@@ -8226,23 +8688,27 @@ mod tests {
         let path = dir.path().join("oauth.json");
         write_oauth_credentials(&path, br#"{"access_token":"first"}"#).unwrap();
         write_oauth_credentials(&path, br#"{"access_token":"second"}"#).unwrap();
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            r#"{"access_token":"second"}"#
-        );
+        let plaintext = read_private_credential_file(
+            &path,
+            MAX_STORED_OAUTH_BYTES,
+            "OAuth credentials",
+            "run `claudex auth login` to replace the file",
+        )
+        .unwrap();
+        assert_eq!(plaintext, br#"{"access_token":"second"}"#);
     }
 
     #[test]
     fn credential_write_tightens_the_windows_acl_or_warns() {
         // Either the DACL is actually tightened (no warning, and `icacls`
-        // shows no read-execute ace), or the plaintext warning is returned.
-        // A mode bit must never be claimed as protection.
+        // shows no read-execute ace), or the reduced-ACL warning is returned.
+        // The payload itself is DPAPI-encrypted either way.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("oauth.json");
         let warning = write_oauth_credentials(&path, b"{}").unwrap();
         match warning {
             Some(warning) => assert!(
-                warning.contains("plaintext"),
+                warning.contains("DPAPI"),
                 "warning should name the exposure: {warning}"
             ),
             None => {
@@ -8258,6 +8724,122 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn protected_credential_envelope_roundtrips_and_migrates_legacy_plaintext() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth.json");
+        let legacy = br#"{"access_token":"legacy-token","refresh_token":"legacy-refresh"}"#;
+        fs::write(&path, legacy).unwrap();
+        assert_eq!(
+            read_private_credential_file(
+                &path,
+                MAX_STORED_OAUTH_BYTES,
+                "OAuth credentials",
+                "run `claudex auth login` to replace the file",
+            )
+            .unwrap(),
+            legacy,
+            "a legacy plaintext record remains readable for migration"
+        );
+
+        write_private_credential_file(&path, legacy).unwrap();
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("legacy-token"), "{on_disk}");
+        assert!(!on_disk.contains("legacy-refresh"), "{on_disk}");
+        let envelope: serde_json::Value = serde_json::from_str(&on_disk).unwrap();
+        assert_eq!(
+            envelope[CREDENTIAL_ENVELOPE_FIELD]["version"],
+            CREDENTIAL_ENVELOPE_VERSION
+        );
+        assert_eq!(
+            envelope[CREDENTIAL_ENVELOPE_FIELD]["protection"],
+            DPAPI_CURRENT_USER_PROTECTION
+        );
+        assert_eq!(
+            read_private_credential_file(
+                &path,
+                MAX_STORED_OAUTH_BYTES,
+                "OAuth credentials",
+                "run `claudex auth login` to replace the file",
+            )
+            .unwrap(),
+            legacy
+        );
+    }
+
+    #[test]
+    fn protected_credential_envelope_rejects_corruption_and_unsupported_schemes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth.json");
+        write_private_credential_file(&path, br#"{"access_token":"protected-token"}"#).unwrap();
+        let original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+
+        let mut tampered = original.clone();
+        tampered[CREDENTIAL_ENVELOPE_FIELD]["payload"] =
+            serde_json::Value::String("AAAA".to_owned());
+        fs::write(&path, serde_json::to_vec(&tampered).unwrap()).unwrap();
+        let error = read_private_credential_file(
+            &path,
+            MAX_STORED_OAUTH_BYTES,
+            "OAuth credentials",
+            "run `claudex auth login` to replace the file",
+        )
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("could not decrypt protected OAuth credentials"),
+            "{error:#}"
+        );
+
+        let mut unsupported_protection = original.clone();
+        unsupported_protection[CREDENTIAL_ENVELOPE_FIELD]["protection"] =
+            serde_json::Value::String("plaintext".to_owned());
+        fs::write(&path, serde_json::to_vec(&unsupported_protection).unwrap()).unwrap();
+        let error = read_private_credential_file(
+            &path,
+            MAX_STORED_OAUTH_BYTES,
+            "OAuth credentials",
+            "run `claudex auth login` to replace the file",
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported credential protection"),
+            "{error}"
+        );
+
+        let mut unsupported_version = original;
+        unsupported_version[CREDENTIAL_ENVELOPE_FIELD]["version"] =
+            serde_json::Value::from(CREDENTIAL_ENVELOPE_VERSION + 1);
+        fs::write(&path, serde_json::to_vec(&unsupported_version).unwrap()).unwrap();
+        let error = read_private_credential_file(
+            &path,
+            MAX_STORED_OAUTH_BYTES,
+            "OAuth credentials",
+            "run `claudex auth login` to replace the file",
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("version 2"), "{error}");
+    }
+
+    #[test]
+    fn stored_oauth_debug_redacts_both_tokens() {
+        let stored = StoredOAuth {
+            access_token: "access-debug-secret".to_owned(),
+            refresh_token: Some("refresh-debug-secret".to_owned()),
+            expires_at: None,
+            scopes: vec!["user:inference".to_owned()],
+            subscription_type: None,
+            rate_limit_tier: None,
+            account: None,
+        };
+        let debug = format!("{stored:?}");
+        assert!(!debug.contains("access-debug-secret"), "{debug}");
+        assert!(!debug.contains("refresh-debug-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 
     #[test]
@@ -9453,10 +10035,16 @@ mod tests {
         use std::io::Write;
         use std::net::TcpListener;
 
-        let listener = TcpListener::bind(("localhost", 0)).unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        // Connect to the listener's resolved socket address rather than
+        // resolving a hostname a second time: on Windows that second lookup
+        // can select the other address family, leaving the listener waiting
+        // forever for a callback the client thread failed to deliver. The
+        // callback parser itself is host-agnostic; production supplies the
+        // localhost-bound listener from `automatic_oauth_login`.
+        let address = listener.local_addr().unwrap();
         let browser = std::thread::spawn(move || {
-            let mut stream = std::net::TcpStream::connect(("localhost", port)).unwrap();
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                 .unwrap();
@@ -10945,5 +11533,165 @@ mod tests {
             }
         );
         assert!(transport.seen().is_empty(), "nothing may be sent");
+    }
+
+    #[test]
+    fn bounded_json_reader_rejects_oversized_content_length_and_body() {
+        let body = vec![b'x'; 8];
+        assert!(
+            read_limited_body(std::io::Cursor::new(body.clone()), Some(9), 8, "fixture").is_err()
+        );
+        assert!(read_limited_body(std::io::Cursor::new(body), None, 7, "fixture").is_err());
+        assert_eq!(
+            read_limited_body(std::io::Cursor::new(vec![b'x'; 8]), Some(8), 8, "fixture")
+                .unwrap()
+                .len(),
+            8
+        );
+    }
+
+    #[test]
+    fn token_response_parser_rejects_malformed_or_oversized_values() {
+        assert!(
+            stored_oauth_from_token_response(&serde_json::json!({}), None, "user:inference")
+                .unwrap_err()
+                .to_string()
+                .contains("access_token")
+        );
+        assert!(
+            stored_oauth_from_token_response(
+                &serde_json::json!({"access_token": "line\nbreak"}),
+                None,
+                "user:inference",
+            )
+            .is_err()
+        );
+        assert!(
+            stored_oauth_from_token_response(
+                &serde_json::json!({
+                    "access_token": "x".repeat(MAX_OAUTH_TOKEN_BYTES + 1),
+                }),
+                None,
+                "user:inference",
+            )
+            .is_err()
+        );
+        assert!(
+            stored_oauth_from_token_response(
+                &serde_json::json!({
+                    "access_token": "token",
+                    "expires_in": "tomorrow",
+                }),
+                None,
+                "user:inference",
+            )
+            .is_err()
+        );
+        assert!(
+            stored_oauth_from_token_response(
+                &serde_json::json!({
+                    "access_token": "token",
+                    "expires_in": MAX_OAUTH_EXPIRES_IN_SECS + 1,
+                }),
+                None,
+                "user:inference",
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn token_response_parser_preserves_the_previous_refresh_token() {
+        let parsed = stored_oauth_from_token_response(
+            &serde_json::json!({"access_token": "fresh"}),
+            Some("old-refresh"),
+            "user:inference",
+        )
+        .unwrap();
+        assert_eq!(parsed.refresh_token.as_deref(), Some("old-refresh"));
+        assert_eq!(parsed.scopes, vec!["user:inference"]);
+    }
+
+    #[test]
+    fn token_endpoint_debug_never_prints_credential_material() {
+        let reply = TokenEndpointReply {
+            status: 200,
+            status_text: "OK".to_owned(),
+            body: serde_json::json!({
+                "access_token": "access-debug-secret",
+                "refresh_token": "refresh-debug-secret",
+            }),
+        };
+        let text = format!("{reply:?}");
+        assert!(!text.contains("access-debug-secret"), "{text}");
+        assert!(!text.contains("refresh-debug-secret"), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+    }
+
+    #[test]
+    fn oversized_or_corrupt_stored_oauth_is_not_logged_in() {
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("oauth.json"),
+            vec![b'x'; MAX_STORED_OAUTH_BYTES as usize + 1],
+        )
+        .unwrap();
+        assert!(read_stored_oauth(dir.path()).is_err());
+        let status = with_config_dir(dir.path(), inspect).unwrap();
+        assert!(!status.logged_in);
+        assert!(!status.persistent_credentials);
+
+        fs::write(dir.path().join("oauth.json"), "{not-json").unwrap();
+        assert!(read_stored_oauth(dir.path()).is_err());
+        let status = with_config_dir(dir.path(), inspect).unwrap();
+        assert!(!status.logged_in);
+        assert_eq!(status.auth_method, "none");
+    }
+
+    #[test]
+    fn ci_oauth_selection_refuses_expired_or_non_inference_records() {
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("oauth.json"),
+            serde_json::json!({
+                "access_token": "ci-token",
+                "refresh_token": "refresh",
+                "expires_at": 1,
+                "scopes": ["user:inference"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(claude_oauth_token_for_ci(dir.path()).is_err());
+
+        fs::write(
+            dir.path().join("oauth.json"),
+            serde_json::json!({
+                "access_token": "ci-token",
+                "refresh_token": "refresh",
+                "scopes": ["org:create_api_key"],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(claude_oauth_token_for_ci(dir.path()).is_err());
+    }
+
+    #[test]
+    fn adoption_never_returns_an_expired_different_token() {
+        let record = StoredOAuth {
+            access_token: "stored-expired".to_owned(),
+            refresh_token: Some("refresh".to_owned()),
+            expires_at: Some(1),
+            scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()],
+            subscription_type: None,
+            rate_limit_tier: None,
+            account: None,
+        };
+        assert!(adoptable_credential(&record, "failed-token").is_none());
     }
 }

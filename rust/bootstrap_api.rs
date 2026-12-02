@@ -50,10 +50,10 @@
 //! unit/protocol tested but not yet invoked from `main.rs`. That is the named
 //! remainder, not a claim of reachability.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -71,6 +71,27 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_millis(5_000);
 
 /// The one bootstrap endpoint (`bootstrap.ts:63`).
 pub const BOOTSTRAP_PATH: &str = "/api/claude_cli/bootstrap";
+
+/// Stored OAuth records are small JSON documents. The DPAPI helper enforces
+/// this bound before parsing so a corrupt or replaced file cannot force an
+/// unbounded allocation.
+const MAX_STORED_OAUTH_BYTES: u64 = 256 * 1024;
+
+fn read_oauth_document(config_dir: &Path) -> Result<Value> {
+    let path = config_dir.join("oauth.json");
+    let contents = crate::auth::read_private_credential_file(
+        &path,
+        MAX_STORED_OAUTH_BYTES,
+        "OAuth credentials",
+        "run `claudex auth login` to replace the file",
+    )?;
+    serde_json::from_slice(&contents).with_context(|| {
+        format!(
+            "invalid OAuth credentials {}; run `claudex auth login` to replace the file",
+            path.display()
+        )
+    })
+}
 
 /// Legacy `getClaudeCodeUserAgent()` (`src/utils/userAgent.ts:8`):
 /// `claude-code/<version>`. The version is the crate's, matching
@@ -177,12 +198,11 @@ impl BootstrapInputs {
         let Ok(dir) = crate::auth::config_dir() else {
             return false;
         };
-        let path = dir.join("oauth.json");
-        let Ok(contents) = std::fs::read_to_string(&path) else {
-            return false;
-        };
-        let stripped = contents.strip_prefix('\u{feff}').unwrap_or(&contents);
-        let Ok(doc) = serde_json::from_str::<Value>(stripped) else {
+        Self::oauth_has_profile_scope_at(&dir)
+    }
+
+    fn oauth_has_profile_scope_at(config_dir: &Path) -> bool {
+        let Ok(doc) = read_oauth_document(config_dir) else {
             return false;
         };
         doc.get("scopes")
@@ -593,6 +613,31 @@ mod tests {
         assert_eq!(
             bootstrap_user_agent("0.1.0-legacy"),
             "claude-code/0.1.0-legacy"
+        );
+    }
+
+    #[test]
+    fn profile_scope_reader_handles_legacy_and_encrypted_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth.json");
+        let record = json!({"access_token": "token", "scopes": ["user:profile"]});
+        std::fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+        assert!(BootstrapInputs::oauth_has_profile_scope_at(dir.path()));
+
+        crate::auth::write_private_credential_file(
+            &path,
+            serde_json::to_string(&record).unwrap().as_bytes(),
+        )
+        .unwrap();
+        assert!(
+            BootstrapInputs::oauth_has_profile_scope_at(dir.path()),
+            "the DPAPI envelope must expose the same scopes"
+        );
+
+        std::fs::write(&path, "{corrupt").unwrap();
+        assert!(
+            !BootstrapInputs::oauth_has_profile_scope_at(dir.path()),
+            "a corrupt credential file must fail closed"
         );
     }
 

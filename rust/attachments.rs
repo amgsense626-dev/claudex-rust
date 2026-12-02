@@ -2754,7 +2754,7 @@ pub fn get_verify_plan_reminder_turn_count(messages: &[TurnMessage]) -> u64 {
     let mut turn_count = 0u64;
     for message in messages.iter().rev() {
         if message.is_human_turn() {
-            turn_count += 1;
+            turn_count = turn_count.saturating_add(1);
         }
         if message.kind == TurnKind::Attachment
             && message.attachment_type.as_deref() == Some("plan_mode_exit")
@@ -2796,7 +2796,7 @@ pub fn collect_surfaced_memories(messages: &[TurnMessage]) -> SurfacedMemories {
         };
         for memory in memories {
             paths.insert(memory.path.clone());
-            total_bytes += js_len(&memory.content);
+            total_bytes = total_bytes.saturating_add(js_len(&memory.content));
         }
     }
     SurfacedMemories { paths, total_bytes }
@@ -2878,7 +2878,9 @@ pub fn collect_recent_successful_tools(
 
 /// `ReadFileRangeResult` (`readFileInRange.ts:46-55`). Field-for-field, including
 /// the optional `truncatedByBytes`, which legacy only spreads into the object when
-/// truthy — so `Some(false)` never occurs and `None` is the normal case.
+/// truthy — so `Some(false)` never occurs and `None` is the normal case. The
+/// Rust-only `is_binary` bit is carried so attachment callers can reject a
+/// lossily decoded binary payload before it reaches the model.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadFileRangeResult {
     pub content: String,
@@ -2888,6 +2890,10 @@ pub struct ReadFileRangeResult {
     pub read_bytes: u64,
     pub mtime_ms: f64,
     pub truncated_by_bytes: bool,
+    /// Detected from the leading bytes before lossy UTF-8 conversion. The
+    /// legacy reader would hand a NUL-filled binary buffer to the model as
+    /// replacement text; attachment reads reject it instead.
+    pub is_binary: bool,
 }
 
 /// `FileTooLargeError` (`readFileInRange.ts:57-67`). The message text is
@@ -2937,6 +2943,75 @@ impl std::fmt::Display for ReadRangeError {
             ReadRangeError::Io(msg) => f.write_str(msg),
         }
     }
+}
+
+/// Bytes inspected for text/binary classification. Enough to catch the usual
+/// executable/archive/image magic and NUL-filled payloads without adding a
+/// dependency or reading a huge file twice.
+pub const BINARY_PROBE_BYTES: usize = 8 * 1024;
+
+/// Conservative binary sniff for attachment reads. NUL is decisive; otherwise
+/// only a high proportion of non-text control bytes flags the payload. Valid
+/// UTF-8 multibyte sequences are not inspected here — the caller still uses
+/// the legacy lossy decode, but NUL/control-heavy data must never be attached
+/// as if it were source text.
+pub fn looks_like_binary(bytes: &[u8]) -> bool {
+    let sample = &bytes[..bytes.len().min(BINARY_PROBE_BYTES)];
+    if sample.is_empty() {
+        return false;
+    }
+    if sample.contains(&0) {
+        return true;
+    }
+    let controls = sample
+        .iter()
+        .filter(|byte| **byte < 0x20 && !matches!(**byte, b'\n' | b'\r' | b'\t' | 0x0c | 0x08))
+        .count();
+    controls.saturating_mul(100) > sample.len().saturating_mul(30)
+}
+
+/// Media type from the leading magic bytes. The API accepts PNG, JPEG, GIF and
+/// WebP; an image extension alone is not proof, so callers can reject a
+/// mislabeled text/executable payload before building a data URL.
+pub fn image_media_type_from_header(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// A PDF must begin with `%PDF-` (an optional UTF-8 BOM is tolerated, matching
+/// the decoder's BOM handling). Extension-only validation lets any file become
+/// a `pdf_reference`; header validation keeps that path to real PDFs.
+pub fn pdf_header_is_valid(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"%PDF-")
+        || bytes
+            .strip_prefix(b"\xef\xbb\xbf")
+            .is_some_and(|rest| rest.starts_with(b"%PDF-"))
+}
+
+fn read_file_prefix(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(path)?;
+    let mut buffer = vec![0u8; max];
+    let mut filled = 0usize;
+    while filled < buffer.len() {
+        let read = file.read(&mut buffer[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    buffer.truncate(filled);
+    Ok(buffer)
 }
 
 /// `readFileInRange` (`readFileInRange.ts:73-122`).
@@ -2989,13 +3064,24 @@ pub fn read_file_in_range(
         }));
     }
 
+    if size > FAST_PATH_MAX_SIZE {
+        return read_file_in_range_streaming(
+            path,
+            mtime_ms,
+            offset,
+            max_lines,
+            truncate_on_byte_limit.then_some(max_bytes).flatten(),
+        );
+    }
+
     let raw = std::fs::read(path).map_err(|err| ReadRangeError::Io(err.to_string()))?;
+    let is_binary = looks_like_binary(&raw);
     // `readFile(..., {encoding:'utf8'})` on invalid UTF-8 yields U+FFFD
     // replacement text, and Node's `Buffer.byteLength` then measures that. Lossy
     // conversion is the same operation, so a binary file read through this path
     // produces the same (garbage) bytes as legacy rather than an error.
     let text = String::from_utf8_lossy(&raw).into_owned();
-    Ok(read_file_in_range_from_str(
+    let mut result = read_file_in_range_from_str(
         &text,
         mtime_ms,
         offset,
@@ -3005,7 +3091,131 @@ pub fn read_file_in_range(
         } else {
             None
         },
-    ))
+    );
+    result.is_binary = is_binary;
+    Ok(result)
+}
+
+fn select_range_line(
+    line: &str,
+    in_range: bool,
+    truncate_at_bytes: Option<usize>,
+    selected: &mut Vec<String>,
+    selected_bytes: &mut usize,
+    truncated_by_bytes: &mut bool,
+) {
+    if !in_range || *truncated_by_bytes {
+        return;
+    }
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    if let Some(limit) = truncate_at_bytes {
+        let sep = usize::from(!selected.is_empty());
+        let next = selected_bytes
+            .saturating_add(sep)
+            .saturating_add(line.len());
+        if next > limit {
+            *truncated_by_bytes = true;
+        } else {
+            *selected_bytes = next;
+            selected.push(line.to_owned());
+        }
+    } else {
+        selected.push(line.to_owned());
+    }
+}
+
+/// Streaming counterpart for files above [`FAST_PATH_MAX_SIZE`]. It keeps the
+/// line-selection contract of [`read_file_in_range_from_str`] but only retains
+/// the selected lines, so a multi-gigabyte file can be counted without a
+/// multi-gigabyte allocation.
+fn read_file_in_range_streaming(
+    path: &Path,
+    mtime_ms: f64,
+    offset: usize,
+    max_lines: Option<usize>,
+    truncate_at_bytes: Option<usize>,
+) -> Result<ReadFileRangeResult, ReadRangeError> {
+    use std::io::BufRead as _;
+
+    let file = std::fs::File::open(path).map_err(|err| ReadRangeError::Io(err.to_string()))?;
+    let mut reader = std::io::BufReader::new(file);
+    let end_line = max_lines.map_or(usize::MAX, |max_lines| offset.saturating_add(max_lines));
+    let mut selected: Vec<String> = Vec::new();
+    let mut selected_bytes = 0usize;
+    let mut truncated_by_bytes = false;
+    let mut line_index = 0usize;
+    let mut total_bytes = 0u64;
+    let mut first_line = true;
+    let mut last_had_newline = false;
+    let mut binary_probe = Vec::with_capacity(BINARY_PROBE_BYTES);
+    let mut raw_line = Vec::new();
+
+    loop {
+        raw_line.clear();
+        let read = reader
+            .read_until(b'\n', &mut raw_line)
+            .map_err(|err| ReadRangeError::Io(err.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        if binary_probe.len() < BINARY_PROBE_BYTES {
+            let take = (BINARY_PROBE_BYTES - binary_probe.len()).min(raw_line.len());
+            binary_probe.extend_from_slice(&raw_line[..take]);
+        }
+        total_bytes = total_bytes.saturating_add(read as u64);
+        last_had_newline = raw_line.last() == Some(&b'\n');
+        if last_had_newline {
+            raw_line.pop();
+        }
+        let mut line = String::from_utf8_lossy(&raw_line).into_owned();
+        if first_line {
+            first_line = false;
+            if let Some(stripped) = line.strip_prefix('\u{feff}') {
+                total_bytes = total_bytes.saturating_sub('\u{feff}'.len_utf8() as u64);
+                line = stripped.to_owned();
+            }
+        }
+        let in_range = line_index >= offset && line_index < end_line;
+        select_range_line(
+            &line,
+            in_range,
+            truncate_at_bytes,
+            &mut selected,
+            &mut selected_bytes,
+            &mut truncated_by_bytes,
+        );
+        line_index = line_index.saturating_add(1);
+        if !last_had_newline {
+            break;
+        }
+    }
+
+    // `split('\n')` always yields a final fragment, including the empty one
+    // after a trailing newline and the single empty line of an empty file.
+    if line_index == 0 || last_had_newline {
+        let in_range = line_index >= offset && line_index < end_line;
+        select_range_line(
+            "",
+            in_range,
+            truncate_at_bytes,
+            &mut selected,
+            &mut selected_bytes,
+            &mut truncated_by_bytes,
+        );
+        line_index = line_index.saturating_add(1);
+    }
+
+    let content = selected.join("\n");
+    Ok(ReadFileRangeResult {
+        truncated_by_bytes,
+        line_count: selected.len(),
+        total_lines: line_index as u64,
+        total_bytes,
+        read_bytes: content.len() as u64,
+        mtime_ms,
+        content,
+        is_binary: looks_like_binary(&binary_probe),
+    })
 }
 
 /// `readFileInRangeFast` (`readFileInRange.ts:128-194`), split out so the line
@@ -3017,7 +3227,7 @@ pub fn read_file_in_range_from_str(
     max_lines: Option<usize>,
     truncate_at_bytes: Option<usize>,
 ) -> ReadFileRangeResult {
-    let end_line = max_lines.map_or(usize::MAX, |max_lines| offset + max_lines);
+    let end_line = max_lines.map_or(usize::MAX, |max_lines| offset.saturating_add(max_lines));
     // BOM strip: `raw.charCodeAt(0) === 0xFEFF`.
     let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
 
@@ -3049,7 +3259,9 @@ pub fn read_file_in_range_from_str(
             // accumulation *without* being pushed.
             if let Some(limit) = truncate_at_bytes {
                 let sep = usize::from(!selected.is_empty());
-                let next = selected_bytes + sep + line.len();
+                let next = selected_bytes
+                    .saturating_add(sep)
+                    .saturating_add(line.len());
                 if next > limit {
                     truncated_by_bytes = true;
                 } else {
@@ -3072,6 +3284,7 @@ pub fn read_file_in_range_from_str(
         read_bytes: content.len() as u64,
         mtime_ms,
         content,
+        is_binary: looks_like_binary(raw.as_bytes()),
     }
 }
 
@@ -3158,6 +3371,11 @@ pub fn read_memory_for_surfacing(
         Some(MAX_MEMORY_BYTES),
         true,
     )?;
+    if result.is_binary {
+        return Err(ReadRangeError::Io(format!(
+            "refusing to surface binary memory file as text: {path}"
+        )));
+    }
     Ok(surfaced_memory_from_read(path, mtime_ms, now_ms, &result))
 }
 
@@ -3414,6 +3632,15 @@ pub fn try_get_pdf_reference_at(
         return None;
     }
     let stat = stat?;
+    // Extension-only references would let a renamed executable or text file
+    // reach the model as a "PDF". When the file is readable, the `%PDF-`
+    // header is authoritative; an unreadable path still falls through to the
+    // caller's normal read/error path.
+    if let Ok(prefix) = read_file_prefix(Path::new(filename), 8)
+        && !pdf_header_is_valid(&prefix)
+    {
+        return None;
+    }
     let effective_page_count =
         page_count.unwrap_or_else(|| js_ceil_div(stat.size as f64, PDF_BYTES_PER_PAGE as f64));
     if effective_page_count <= PDF_AT_MENTION_INLINE_THRESHOLD {
@@ -7476,6 +7703,74 @@ pub fn read_for_attachment(
 ) -> ReadOutcome {
     let offset = offset.unwrap_or(1);
     let line_offset = if offset == 0 { 0 } else { offset - 1 };
+    let extension = extension_lowercase(path);
+    let extension = extension.strip_prefix('.').unwrap_or(&extension);
+
+    if matches!(extension, "png" | "jpg" | "jpeg" | "gif" | "webp") {
+        let prefix = read_file_prefix(Path::new(path), 12)
+            .map_err(|error| ReadFailure::Other(error.to_string()))?;
+        let Some(_media_type) = image_media_type_from_header(&prefix) else {
+            return Err(ReadFailure::Other(format!(
+                "Image file has an unrecognized or malformed header: {path}"
+            )));
+        };
+        let size = std::fs::metadata(path)
+            .map_err(|error| ReadFailure::Other(error.to_string()))?
+            .len();
+        if size > FAST_PATH_MAX_SIZE {
+            return Err(ReadFailure::Other(format!(
+                "Image file is too large to attach safely: {path}"
+            )));
+        }
+        let file = crate::image_resizer::read_image_with_token_budget(
+            Path::new(path),
+            path,
+            usize::try_from(limits.max_tokens).unwrap_or(usize::MAX),
+        )
+        .map_err(|error| ReadFailure::Other(error.0))?;
+        return Ok(FileReadOutput::Image {
+            file: FileReadImageFile {
+                base64: file.base64,
+                r#type: file.media_type,
+                original_size: file.original_size as u64,
+                dimensions: file.dimensions.map(|dimensions| FileReadImageDimensions {
+                    original_width: dimensions.original_width.map(u64::from),
+                    original_height: dimensions.original_height.map(u64::from),
+                    display_width: dimensions.display_width.map(u64::from),
+                    display_height: dimensions.display_height.map(u64::from),
+                }),
+            },
+        });
+    }
+
+    if extension == "pdf" {
+        let prefix = read_file_prefix(Path::new(path), 8)
+            .map_err(|error| ReadFailure::Other(error.to_string()))?;
+        if !pdf_header_is_valid(&prefix) {
+            return Err(ReadFailure::Other(format!(
+                "PDF file has an invalid or missing %PDF- header: {path}"
+            )));
+        }
+        let size = std::fs::metadata(path)
+            .map_err(|error| ReadFailure::Other(error.to_string()))?
+            .len();
+        if size > FAST_PATH_MAX_SIZE {
+            return Err(ReadFailure::Other(format!(
+                "PDF file is too large to attach safely: {path}"
+            )));
+        }
+        let bytes = std::fs::read(path).map_err(|error| ReadFailure::Other(error.to_string()))?;
+        use base64::Engine as _;
+        let base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        return Ok(FileReadOutput::Pdf {
+            file: FileReadPdfFile {
+                file_path: path.to_owned(),
+                base64,
+                original_size: bytes.len() as u64,
+            },
+        });
+    }
+
     let result = read_file_in_range(
         Path::new(path),
         line_offset,
@@ -7495,11 +7790,16 @@ pub fn read_for_attachment(
         ReadRangeError::Io(message) => ReadFailure::Other(message),
     })?;
 
-    let extension = extension_lowercase(path);
-    let extension = extension.strip_prefix('.').unwrap_or(&extension);
-    if rough_token_count_for_file_type(&result.content, extension) > limits.max_tokens {
+    if result.is_binary {
+        return Err(ReadFailure::Other(format!(
+            "Refusing to attach binary file as text: {path}"
+        )));
+    }
+
+    let token_count = rough_token_count_for_file_type(&result.content, extension);
+    if token_count > limits.max_tokens {
         return Err(ReadFailure::MaxTokens {
-            token_count: rough_token_count_for_file_type(&result.content, extension) as f64,
+            token_count: token_count as f64,
             max_tokens: limits.max_tokens as f64,
         });
     }
@@ -9866,6 +10166,123 @@ mod tests {
             read_file_in_range(&missing, 0, None, None, false),
             Err(ReadRangeError::Io(_))
         ));
+        assert!(std::fs::remove_dir_all(&dir).is_ok());
+    }
+
+    #[test]
+    fn streaming_range_reader_matches_the_string_reader() {
+        let dir = temp_case_dir("streamparity");
+        let path = dir.join("sample.txt");
+        let text = "one\r\ntwo\nthree\n\n😀 tail";
+        std::fs::write(&path, text).unwrap();
+        for (offset, max_lines, truncate_at_bytes) in [
+            (0, None, None),
+            (1, Some(2), None),
+            (0, Some(10), Some(8)),
+            (2, Some(10), Some(1)),
+            (99, Some(2), None),
+        ] {
+            let expected =
+                read_file_in_range_from_str(text, 12.0, offset, max_lines, truncate_at_bytes);
+            let got =
+                read_file_in_range_streaming(&path, 12.0, offset, max_lines, truncate_at_bytes)
+                    .expect("stream");
+            assert_eq!(
+                (
+                    &got.content,
+                    got.line_count,
+                    got.total_lines,
+                    got.total_bytes,
+                    got.read_bytes,
+                    got.truncated_by_bytes,
+                    got.is_binary,
+                ),
+                (
+                    &expected.content,
+                    expected.line_count,
+                    expected.total_lines,
+                    expected.total_bytes,
+                    expected.read_bytes,
+                    expected.truncated_by_bytes,
+                    expected.is_binary,
+                ),
+                "offset={offset} max_lines={max_lines:?} bytes={truncate_at_bytes:?}"
+            );
+        }
+        assert!(std::fs::remove_dir_all(&dir).is_ok());
+    }
+
+    #[test]
+    fn payload_headers_and_binary_probe_are_conservative() {
+        assert_eq!(
+            image_media_type_from_header(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            image_media_type_from_header(b"\xff\xd8\xffrest"),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            image_media_type_from_header(b"GIF89arest"),
+            Some("image/gif")
+        );
+        assert_eq!(
+            image_media_type_from_header(b"RIFF\0\0\0\0WEBPrest"),
+            Some("image/webp")
+        );
+        assert_eq!(image_media_type_from_header(b"not-an-image"), None);
+        assert!(pdf_header_is_valid(b"%PDF-1.7\n"));
+        assert!(pdf_header_is_valid(b"\xef\xbb\xbf%PDF-1.7\n"));
+        assert!(!pdf_header_is_valid(b"%!PS-Adobe-3.0"));
+
+        assert!(looks_like_binary(b"abc\0def"));
+        assert!(!looks_like_binary("plain 🦀 text\r\n".as_bytes()));
+        assert!(!looks_like_binary(&[b'\t'; 128]));
+    }
+
+    #[test]
+    fn attachment_reads_reject_binary_and_mislabeled_payloads() {
+        let dir = temp_case_dir("payload-check");
+        let binary = dir.join("blob.txt");
+        std::fs::write(&binary, b"text\0binary").unwrap();
+        assert!(matches!(
+            read_for_attachment(&binary.to_string_lossy(), None, None, ReadLimits::default()),
+            Err(ReadFailure::Other(_))
+        ));
+
+        let fake_png = dir.join("fake.png");
+        std::fs::write(&fake_png, b"not a png").unwrap();
+        assert!(matches!(
+            read_for_attachment(
+                &fake_png.to_string_lossy(),
+                None,
+                None,
+                ReadLimits::default()
+            ),
+            Err(ReadFailure::Other(_))
+        ));
+
+        let fake_pdf = dir.join("fake.pdf");
+        std::fs::write(&fake_pdf, b"not a pdf").unwrap();
+        assert!(matches!(
+            read_for_attachment(
+                &fake_pdf.to_string_lossy(),
+                None,
+                None,
+                ReadLimits::default()
+            ),
+            Err(ReadFailure::Other(_))
+        ));
+
+        let pdf = dir.join("small.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n%%EOF\n").unwrap();
+        match read_for_attachment(&pdf.to_string_lossy(), None, None, ReadLimits::default()) {
+            Ok(FileReadOutput::Pdf { file }) => {
+                assert_eq!(file.original_size, 15);
+                assert!(!file.base64.is_empty());
+            }
+            other => panic!("expected a PDF read, got {other:?}"),
+        }
         assert!(std::fs::remove_dir_all(&dir).is_ok());
     }
 

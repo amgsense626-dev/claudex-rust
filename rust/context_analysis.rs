@@ -135,7 +135,7 @@ fn increment(
     value: i64,
 ) {
     if let Some(&position) = index.get(key) {
-        map[position].1 += value;
+        map[position].1 = map[position].1.saturating_add(value);
     } else {
         index.insert(key.to_owned(), map.len());
         map.push((key.to_owned(), value));
@@ -195,18 +195,18 @@ const OTHER_BLOCK_TYPES: [&str; 16] = [
 /// `processBlock` (`:99-189`).
 fn process_block(block: &Value, role: AnalysisRole, stats: &mut TokenStats, state: &mut WalkState) {
     let tokens = rough_token_count(&compact_json_stringify(block));
-    stats.total += tokens;
+    stats.total = stats.total.saturating_add(tokens);
 
     let block_type = block.get("type").and_then(Value::as_str);
     match block_type {
         Some("text") => {
             let text = block.get("text").and_then(Value::as_str).unwrap_or("");
             if role == AnalysisRole::User && text.contains("local-command-stdout") {
-                stats.local_command_outputs += tokens;
+                stats.local_command_outputs = stats.local_command_outputs.saturating_add(tokens);
             } else if role == AnalysisRole::User {
-                stats.human_messages += tokens;
+                stats.human_messages = stats.human_messages.saturating_add(tokens);
             } else {
-                stats.assistant_messages += tokens;
+                stats.assistant_messages = stats.assistant_messages.saturating_add(tokens);
             }
         }
         Some("tool_use") => {
@@ -262,8 +262,8 @@ fn process_block(block: &Value, role: AnalysisRole, stats: &mut TokenStats, stat
                 if let Some(path) = state.read_tool_paths.get(tool_use_id) {
                     if let Some(&position) = state.file_reads_index.get(path) {
                         let summary = &mut state.file_reads[position].1;
-                        summary.0 += 1;
-                        summary.1 += tokens;
+                        summary.0 = summary.0.saturating_add(1);
+                        summary.1 = summary.1.saturating_add(tokens);
                     } else {
                         state
                             .file_reads_index
@@ -301,15 +301,16 @@ pub fn analyze_context(attachment_types: &[&str], messages: &[AnalysisMessage]) 
         match &message.content {
             AnalysisContent::Text(content) => {
                 let tokens = rough_token_count(content);
-                stats.total += tokens;
+                stats.total = stats.total.saturating_add(tokens);
                 // `:63-68` — a plain string only mentions the marker; there
                 // are no block-level type checks here.
                 if message.role == AnalysisRole::User && content.contains("local-command-stdout") {
-                    stats.local_command_outputs += tokens;
+                    stats.local_command_outputs =
+                        stats.local_command_outputs.saturating_add(tokens);
                 } else if message.role == AnalysisRole::User {
-                    stats.human_messages += tokens;
+                    stats.human_messages = stats.human_messages.saturating_add(tokens);
                 } else {
-                    stats.assistant_messages += tokens;
+                    stats.assistant_messages = stats.assistant_messages.saturating_add(tokens);
                 }
             }
             AnalysisContent::Blocks(blocks) => {
@@ -329,7 +330,7 @@ pub fn analyze_context(attachment_types: &[&str], messages: &[AnalysisMessage]) 
                 path,
                 DuplicateRead {
                     count,
-                    tokens: average_tokens_per_read * (count - 1),
+                    tokens: average_tokens_per_read.saturating_mul(count - 1),
                 },
             ));
         }
@@ -347,6 +348,9 @@ fn js_round(value: f64) -> i64 {
 }
 
 fn percent(part: i64, total: i64) -> i64 {
+    if total <= 0 {
+        return 0;
+    }
     js_round((part as f64 / total as f64) * 100.0)
 }
 
@@ -377,15 +381,16 @@ pub fn token_stats_to_statsig_metrics(stats: &TokenStats) -> Vec<(String, i64)> 
         metrics.push((format!("tool_result_{tool}_tokens"), *tokens));
     }
 
-    let duplicate_total: i64 = stats
+    let duplicate_total = stats
         .duplicate_file_reads
         .iter()
-        .map(|(_, duplicate)| duplicate.tokens)
-        .sum();
+        .fold(0i64, |total, (_, duplicate)| {
+            total.saturating_add(duplicate.tokens)
+        });
     metrics.push(("duplicate_read_tokens".into(), duplicate_total));
     metrics.push((
         "duplicate_read_file_count".into(),
-        stats.duplicate_file_reads.len() as i64,
+        i64::try_from(stats.duplicate_file_reads.len()).unwrap_or(i64::MAX),
     ));
 
     if stats.total > 0 {
@@ -406,8 +411,14 @@ pub fn token_stats_to_statsig_metrics(stats: &TokenStats) -> Vec<(String, i64)> 
             percent(duplicate_total, stats.total),
         ));
 
-        let tool_request_total: i64 = stats.tool_requests.iter().map(|(_, tokens)| *tokens).sum();
-        let tool_result_total: i64 = stats.tool_results.iter().map(|(_, tokens)| *tokens).sum();
+        let tool_request_total = stats
+            .tool_requests
+            .iter()
+            .fold(0i64, |total, (_, tokens)| total.saturating_add(*tokens));
+        let tool_result_total = stats
+            .tool_results
+            .iter()
+            .fold(0i64, |total, (_, tokens)| total.saturating_add(*tokens));
         metrics.push((
             "tool_request_percent".into(),
             percent(tool_request_total, stats.total),
@@ -752,5 +763,51 @@ mod tests {
             empty.iter().all(|(name, _)| !name.ends_with("_percent")),
             "no ratios when there is nothing to divide by: {empty:?}"
         );
+    }
+
+    #[test]
+    fn extreme_metric_totals_saturate_instead_of_wrapping() {
+        let stats = TokenStats {
+            tool_requests: vec![
+                ("A".into(), i64::MAX),
+                ("B".into(), i64::MAX),
+                ("C".into(), i64::MIN),
+            ],
+            tool_results: vec![("Read".into(), i64::MAX)],
+            duplicate_file_reads: vec![
+                (
+                    "/a".into(),
+                    DuplicateRead {
+                        count: 2,
+                        tokens: i64::MAX,
+                    },
+                ),
+                (
+                    "/b".into(),
+                    DuplicateRead {
+                        count: 2,
+                        tokens: i64::MAX,
+                    },
+                ),
+            ],
+            total: i64::MAX,
+            ..TokenStats::default()
+        };
+        let metrics = token_stats_to_statsig_metrics(&stats);
+        assert_eq!(metric(&metrics, "duplicate_read_tokens"), Some(i64::MAX));
+        assert_eq!(
+            metric(&metrics, "tool_request_percent"),
+            Some(0),
+            "paired positive and negative extremes must not panic and stay bounded"
+        );
+    }
+
+    #[test]
+    fn increment_saturates() {
+        let mut map = Vec::new();
+        let mut index = HashMap::new();
+        increment(&mut map, &mut index, "tool", i64::MAX);
+        increment(&mut map, &mut index, "tool", 1);
+        assert_eq!(map, vec![("tool".to_owned(), i64::MAX)]);
     }
 }

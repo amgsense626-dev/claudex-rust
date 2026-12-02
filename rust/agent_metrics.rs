@@ -544,6 +544,9 @@ pub struct AgentSystemSummary {
 
 impl AgentSystemSummary {
     pub fn system_health_score(&self) -> u32 {
+        if self.total_agents == 0 {
+            return 100;
+        }
         let success = self.avg_success_rate as u32;
         let error_factor = if self.total_errors > 0 {
             100 - (self.total_errors.min(100) as u32)
@@ -701,5 +704,12 @@ mod tests {
 
         let summary = collector.summary();
         assert_eq!(summary.total_agents, 2);
+    }
+
+    #[test]
+    fn empty_system_summary_is_healthy_not_half_health() {
+        let summary = AgentSystemSummary::default();
+        assert_eq!(summary.total_agents, 0);
+        assert_eq!(summary.system_health_score(), 100);
     }
 }

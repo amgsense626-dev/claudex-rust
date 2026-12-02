@@ -36,6 +36,13 @@ pub const BUILTIN_MARKETPLACE_NAME: &str = "builtin";
 /// file format.
 pub const INSTALLED_PLUGINS_SCHEMA_VERSION: u32 = 2;
 
+/// Upper bound for a plugin or marketplace manifest. Manifests are small
+/// metadata documents; accepting an unbounded read lets a malformed local or
+/// downloaded tree exhaust memory before validation ever sees it.
+const MAX_PLUGIN_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+/// Upper bound for a hooks JSON document referenced by a plugin.
+const MAX_PLUGIN_HOOKS_BYTES: u64 = 4 * 1024 * 1024;
+
 // ---------------------------------------------------------------------------
 // plugin manifests and discovery
 // ---------------------------------------------------------------------------
@@ -224,6 +231,7 @@ fn relative_components(root: &Path, kind: &str, value: &Value) -> Vec<PluginComp
     };
     let mut seen = BTreeSet::new();
     let mut components = Vec::new();
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     for item in items {
         let Some(source) = item.as_str() else {
             continue;
@@ -233,6 +241,9 @@ fn relative_components(root: &Path, kind: &str, value: &Value) -> Vec<PluginComp
         let Ok(resolved) = root.join(source).canonicalize() else {
             continue;
         };
+        if !resolved.starts_with(&canonical_root) {
+            continue;
+        }
         if !seen.insert(resolved) {
             continue;
         }
@@ -261,9 +272,17 @@ fn relative_component(root: &Path, kind: &str, value: &Value) -> PluginComponent
         })
         .to_owned();
     let path = root.join(&source);
+    let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let escaped = path
+        .canonicalize()
+        .is_ok_and(|resolved| !resolved.starts_with(&canonical_root));
     let availability = if matches!(kind, "lsp" | "channels") {
         ComponentAvailability::Unavailable(format!(
             "{kind} activation is owned by the integration layer"
+        ))
+    } else if escaped {
+        ComponentAvailability::Unavailable(format!(
+            "component source escapes the plugin root: {source}"
         ))
     } else if path.exists() || value.is_object() || value.is_array() {
         ComponentAvailability::Available
@@ -1987,8 +2006,21 @@ pub fn load(directory: &Path) -> Result<PluginDescriptor> {
     } else {
         directory.join(".claude-plugin/plugin.json")
     };
-    let text = fs::read_to_string(&manifest)
-        .with_context(|| format!("could not read plugin manifest {}", manifest.display()))?;
+    if directory.is_dir() {
+        let root = directory
+            .canonicalize()
+            .with_context(|| format!("could not resolve plugin root {}", directory.display()))?;
+        let resolved_manifest = manifest
+            .canonicalize()
+            .with_context(|| format!("plugin manifest is missing: {}", manifest.display()))?;
+        if !resolved_manifest.starts_with(&root) {
+            bail!(
+                "plugin manifest escaped the plugin root: {}",
+                manifest.display()
+            );
+        }
+    }
+    let text = read_text_with_limit(&manifest, MAX_PLUGIN_MANIFEST_BYTES, "plugin manifest")?;
     let value: Value = serde_json::from_str(&text).map_err(|error| {
         anyhow::anyhow!(
             "Plugin {} has a corrupt manifest file at {}.\n\nJSON parse error: {error}",
@@ -2474,12 +2506,19 @@ pub fn plugin_candidates(directory: &Path) -> Vec<PathBuf> {
             // `{version}.zip` siblings of zip-cache mode fail the manifest
             // check below and are ignored, which is why the sweep skips them.
             for marketplace in read_subdirs(&path) {
+                if is_transaction_directory(&marketplace) {
+                    continue;
+                }
                 let marketplace_path = path.join(marketplace);
                 for plugin in read_subdirs(&marketplace_path) {
+                    if is_transaction_directory(&plugin) {
+                        continue;
+                    }
                     let plugin_path = marketplace_path.join(plugin);
                     candidates.extend(
                         read_subdirs(&plugin_path)
                             .into_iter()
+                            .filter(|version| !is_transaction_directory(version))
                             .map(|version| plugin_path.join(version))
                             .filter(|version| version.join(".claude-plugin/plugin.json").is_file()),
                     );
@@ -2503,6 +2542,10 @@ pub fn plugin_candidates(directory: &Path) -> Vec<PathBuf> {
         }
     }
     candidates
+}
+
+fn is_transaction_directory(name: &str) -> bool {
+    name.starts_with(".stage-") || name.starts_with(".replaced-")
 }
 
 /// Return user-callable plugin skills as metadata. Only a plugin's own
@@ -2837,6 +2880,14 @@ const MCPB_MAX_FILE_SIZE: u64 = 512 * 1024 * 1024;
 const MCPB_MAX_TOTAL_SIZE: u64 = 1024 * 1024 * 1024;
 const MCPB_MAX_FILE_COUNT: usize = 100_000;
 const MCPB_MAX_COMPRESSION_RATIO: f64 = 50.0;
+/// A whole archive larger than the total extraction budget cannot pass the
+/// checks below, and reading it first would defeat the limit.
+const MCPB_MAX_ARCHIVE_SIZE: u64 = MCPB_MAX_TOTAL_SIZE;
+/// `manifest.json` is parsed and kept in memory; cap it separately from the
+/// ordinary payload files.
+const MCPB_MAX_MANIFEST_SIZE: usize = 4 * 1024 * 1024;
+/// Marker written only after every archive entry has been extracted.
+const MCPB_COMPLETE_MARKER: &str = ".mcpb-complete";
 
 const ZIP_EOCD_SIGNATURE: u32 = 0x0605_4b50;
 const ZIP_CENTRAL_SIGNATURE: u32 = 0x0201_4b50;
@@ -2948,7 +2999,16 @@ impl McpbDownloadTransport for ReqwestMcpbDownloadTransport {
         if !status.is_success() {
             bail!("HTTP {status}");
         }
-        Ok(response.bytes()?.to_vec())
+        if response
+            .content_length()
+            .is_some_and(|length| length > MCPB_MAX_ARCHIVE_SIZE)
+        {
+            bail!(
+                "MCPB download exceeds {} MiB",
+                MCPB_MAX_ARCHIVE_SIZE / (1024 * 1024)
+            );
+        }
+        read_all_limited(response, MCPB_MAX_ARCHIVE_SIZE)
     }
 }
 
@@ -3041,8 +3101,19 @@ pub fn load_mcpb_bundle_with_transport(
 
 fn load_local_mcpb_bundle(root: &Path, source: &str) -> Result<(Value, String, PathBuf)> {
     let path = mcpb_local_path(root, source)?;
-    let archive =
-        fs::read(&path).with_context(|| format!("could not read MCPB file {}", path.display()))?;
+    let metadata = fs::metadata(&path)
+        .with_context(|| format!("could not stat MCPB file {}", path.display()))?;
+    if metadata.len() > MCPB_MAX_ARCHIVE_SIZE {
+        bail!(
+            "MCPB file {} exceeds {} MiB",
+            path.display(),
+            MCPB_MAX_ARCHIVE_SIZE / (1024 * 1024)
+        );
+    }
+    let archive = fs::File::open(&path)
+        .with_context(|| format!("could not read MCPB file {}", path.display()))?;
+    let archive = read_all_limited(archive, MCPB_MAX_ARCHIVE_SIZE)
+        .with_context(|| format!("could not read MCPB file {}", path.display()))?;
     let content_hash = mcpb_content_hash(&archive);
     let entries = parse_zip_entries(&archive)?;
     validate_bundle_entries(&entries, archive.len())?;
@@ -3050,7 +3121,7 @@ fn load_local_mcpb_bundle(root: &Path, source: &str) -> Result<(Value, String, P
         .iter()
         .find(|entry| entry.name == "manifest.json")
         .context("No manifest.json found in MCPB file")?;
-    let manifest = parse_mcpb_manifest(&bundle_entry_data(&archive, manifest_entry)?)?;
+    let manifest = parse_mcpb_manifest(&bundle_manifest_data(&archive, manifest_entry)?)?;
     let extracted_path = root.join(MCPB_CACHE_DIR).join(&content_hash);
     ensure_bundle_extracted(&archive, &entries, &extracted_path)?;
     // Legacy builds `extractPath` from the plain `plugin.path`; keeping the
@@ -3065,30 +3136,24 @@ fn load_remote_mcpb_bundle(
     transport: &dyn McpbDownloadTransport,
 ) -> Result<(Value, String, PathBuf)> {
     if let Some(metadata) = load_mcpb_metadata(cache_dir, source) {
-        let extracted_path = metadata
-            .get("extractedPath")
-            .and_then(Value::as_str)
-            .map(PathBuf::from);
-        let content_hash = metadata
-            .get("contentHash")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if let (Some(extracted_path), Some(content_hash)) = (extracted_path, content_hash) {
-            let manifest_path = extracted_path.join("manifest.json");
-            if manifest_path.is_file() {
-                let manifest = parse_mcpb_manifest(
-                    &fs::read(&manifest_path)
-                        .with_context(|| format!("could not read {}", manifest_path.display()))?,
-                )?;
-                return Ok((manifest, content_hash, plain_path(&extracted_path)));
-            }
+        if let Some(cached) = load_cached_remote_bundle(cache_dir, source, &metadata) {
+            return Ok(cached);
         }
+        // A sidecar that fails these checks is stale or tampered with. Do not
+        // trust it; refetch and overwrite it below.
+        let _ = fs::remove_file(mcpb_metadata_path(cache_dir, source));
     }
     let archive = transport
         .download(source)
         .map_err(|error| anyhow::anyhow!("Failed to download MCPB file from {source}: {error}"))?;
+    if archive.len() as u64 > MCPB_MAX_ARCHIVE_SIZE {
+        bail!(
+            "MCPB download from {source} exceeds {} MiB",
+            MCPB_MAX_ARCHIVE_SIZE / (1024 * 1024)
+        );
+    }
     let download_path = cache_dir.join(format!("{}.mcpb", mcpb_source_hash(source)));
-    fs::write(&download_path, &archive)
+    crate::fs_atomic::write_atomic(&download_path, &archive, &WriteOptions::default())
         .with_context(|| format!("could not write MCPB download {}", download_path.display()))?;
     let content_hash = mcpb_content_hash(&archive);
     let entries = parse_zip_entries(&archive)?;
@@ -3097,11 +3162,70 @@ fn load_remote_mcpb_bundle(
         .iter()
         .find(|entry| entry.name == "manifest.json")
         .context("No manifest.json found in MCPB file")?;
-    let manifest = parse_mcpb_manifest(&bundle_entry_data(&archive, manifest_entry)?)?;
+    let manifest = parse_mcpb_manifest(&bundle_manifest_data(&archive, manifest_entry)?)?;
     let extracted_path = cache_dir.join(&content_hash);
     ensure_bundle_extracted(&archive, &entries, &extracted_path)?;
     save_mcpb_metadata(cache_dir, source, &content_hash, &extracted_path)?;
     Ok((manifest, content_hash, plain_path(&extracted_path)))
+}
+
+/// Read a URL-keyed cache entry only when every recorded value still agrees
+/// with bytes under the plugin-owned cache directory.
+fn load_cached_remote_bundle(
+    cache_dir: &Path,
+    source: &str,
+    metadata: &Value,
+) -> Option<(Value, String, PathBuf)> {
+    if metadata.get("source").and_then(Value::as_str) != Some(source) {
+        return None;
+    }
+    let content_hash = metadata.get("contentHash")?.as_str()?;
+    if content_hash.len() != 16 || !content_hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
+        return None;
+    }
+    let cache_root = cache_dir.canonicalize().ok()?;
+    let recorded = PathBuf::from(metadata.get("extractedPath")?.as_str()?);
+    let extracted = recorded.canonicalize().ok()?;
+    if extracted.parent() != Some(cache_root.as_path())
+        || extracted.file_name().and_then(|name| name.to_str()) != Some(content_hash)
+        || fs::symlink_metadata(&recorded)
+            .ok()?
+            .file_type()
+            .is_symlink()
+    {
+        return None;
+    }
+    let marker = fs::read_to_string(extracted.join(MCPB_COMPLETE_MARKER)).ok()?;
+    if marker.trim() != content_hash {
+        return None;
+    }
+    let download_path = cache_dir.join(format!("{}.mcpb", mcpb_source_hash(source)));
+    let archive = fs::File::open(&download_path).ok()?;
+    let archive = read_all_limited(archive, MCPB_MAX_ARCHIVE_SIZE).ok()?;
+    if mcpb_content_hash(&archive) != content_hash {
+        return None;
+    }
+    let entries = parse_zip_entries(&archive).ok()?;
+    validate_bundle_entries(&entries, archive.len()).ok()?;
+    let manifest_entry = entries.iter().find(|entry| entry.name == "manifest.json")?;
+    let archive_manifest =
+        parse_mcpb_manifest(&bundle_manifest_data(&archive, manifest_entry).ok()?).ok()?;
+    let manifest_path = extracted.join("manifest.json");
+    let metadata = fs::symlink_metadata(&manifest_path).ok()?;
+    if !metadata.file_type().is_file() {
+        return None;
+    }
+    let manifest_bytes =
+        read_all_limited(fs::File::open(&manifest_path).ok()?, MCPB_MAX_ARCHIVE_SIZE).ok()?;
+    let extracted_manifest = parse_mcpb_manifest(&manifest_bytes).ok()?;
+    if archive_manifest != extracted_manifest {
+        return None;
+    }
+    Some((
+        archive_manifest,
+        content_hash.to_owned(),
+        plain_path(&extracted),
+    ))
 }
 
 fn finish_mcpb_bundle(
@@ -3197,7 +3321,7 @@ fn save_mcpb_metadata(
         "lastChecked": cached_at,
     });
     let path = mcpb_metadata_path(cache_dir, source);
-    fs::write(&path, serde_json::to_string_pretty(&metadata)?)
+    write_atomic(&path, &serde_json::to_string_pretty(&metadata)?)
         .with_context(|| format!("could not save MCPB cache metadata {}", path.display()))
 }
 
@@ -3226,6 +3350,23 @@ fn mcpb_local_path(root: &Path, source: &str) -> Result<PathBuf> {
 fn has_windows_drive_prefix(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Read at most `limit` bytes, rejecting a stream that tries to produce more.
+fn read_all_limited(mut reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .by_ref()
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context("could not read bundle stream")?;
+    if bytes.len() as u64 > limit {
+        bail!(
+            "bundle exceeds the {} MiB size limit",
+            limit / (1024 * 1024)
+        );
+    }
+    Ok(bytes)
 }
 
 /// `mcpbHandler.ts:93-95`: sha256 hex, first 16 characters.
@@ -3607,6 +3748,16 @@ fn bundle_entry_data(archive: &[u8], entry: &BundleEntry) -> Result<Vec<u8>> {
     Ok(output)
 }
 
+fn bundle_manifest_data(archive: &[u8], entry: &BundleEntry) -> Result<Vec<u8>> {
+    if entry.uncompressed_size > MCPB_MAX_MANIFEST_SIZE as u64 {
+        bail!(
+            "MCPB manifest.json exceeds {} MiB",
+            MCPB_MAX_MANIFEST_SIZE / (1024 * 1024)
+        );
+    }
+    bundle_entry_data(archive, entry)
+}
+
 /// CRC-32 (IEEE 802.3, reflected polynomial `0xEDB88320`), the checksum a ZIP
 /// central directory carries. `zipped` bytes are hashed as the standard
 /// `crc32("123456789") == 0xcbf43926` vector requires.
@@ -3646,13 +3797,22 @@ fn ensure_bundle_extracted(
     entries: &[BundleEntry],
     extract_dir: &Path,
 ) -> Result<()> {
+    let marker = mcpb_content_hash(archive);
     // A real directory (not a symlink to one) holding the manifest marker is a
     // completed extraction. Checking the link itself keeps a planted symlink
     // from being adopted as the published tree.
     let complete_extraction = || {
-        fs::symlink_metadata(extract_dir)
-            .map(|metadata| metadata.is_dir() && extract_dir.join("manifest.json").is_file())
-            .unwrap_or(false)
+        let Ok(metadata) = fs::symlink_metadata(extract_dir) else {
+            return false;
+        };
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return false;
+        }
+        let manifest = fs::symlink_metadata(extract_dir.join("manifest.json"))
+            .is_ok_and(|metadata| metadata.file_type().is_file());
+        let marker_matches = fs::read_to_string(extract_dir.join(MCPB_COMPLETE_MARKER))
+            .is_ok_and(|value| value.trim() == marker.as_str());
+        manifest && marker_matches
     };
     if complete_extraction() {
         return Ok(());
@@ -3666,6 +3826,8 @@ fn ensure_bundle_extracted(
         .tempdir_in(cache_dir)
         .context("could not stage MCPB extraction")?;
     extract_bundle_entries(archive, entries, staging.path())?;
+    fs::write(staging.path().join(MCPB_COMPLETE_MARKER), &marker)
+        .context("could not mark the MCPB extraction complete")?;
     // Publish. A concurrent extractor of the same content hash may win the
     // rename; its tree is byte-identical, so adopting it is correct. An
     // incomplete directory (an interrupted earlier extraction) is removed and
@@ -3766,8 +3928,14 @@ fn extract_bundle_entries(
 /// follow zod's `field: message` flattening so the prefix stays
 /// `Invalid manifest: …` (`helpers.ts:20-31`).
 fn parse_mcpb_manifest(bytes: &[u8]) -> Result<Value> {
-    let text = String::from_utf8_lossy(bytes);
-    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    if bytes.len() > MCPB_MAX_MANIFEST_SIZE {
+        bail!(
+            "MCPB manifest.json exceeds {} MiB",
+            MCPB_MAX_MANIFEST_SIZE / (1024 * 1024)
+        );
+    }
+    let text = std::str::from_utf8(bytes).context("MCPB manifest.json must be UTF-8")?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let manifest: Value = serde_json::from_str(text)
         .map_err(|error| anyhow::anyhow!("Invalid JSON in manifest.json: {error}"))?;
     validate_mcpb_manifest(&manifest)?;
@@ -5210,7 +5378,11 @@ pub fn load_plugin_hooks(descriptor: &PluginDescriptor) -> Result<crate::hooks::
         .with_context(|| format!("plugin {} hooks are invalid", descriptor.name))?;
     }
 
-    let manifest: Value = serde_json::from_str(&fs::read_to_string(&descriptor.manifest)?)?;
+    let manifest: Value = serde_json::from_str(&read_text_with_limit(
+        &descriptor.manifest,
+        MAX_PLUGIN_MANIFEST_BYTES,
+        "plugin manifest",
+    )?)?;
     if let Some(spec) = manifest.get("hooks") {
         merge_plugin_hook_spec(descriptor, &root, spec, &mut hooks, &mut loaded_hook_paths)
             .with_context(|| format!("plugin {} hooks are invalid", descriptor.name))?;
@@ -5324,8 +5496,12 @@ fn merge_plugin_hook_file(
     if !loaded_paths.insert(path.clone()) {
         return Ok(());
     }
-    let value: Value = serde_json::from_str(&fs::read_to_string(&path)?)
-        .with_context(|| format!("invalid plugin hooks file {}", path.display()))?;
+    let value: Value = serde_json::from_str(&read_text_with_limit(
+        &path,
+        MAX_PLUGIN_HOOKS_BYTES,
+        "plugin hooks file",
+    )?)
+    .with_context(|| format!("invalid plugin hooks file {}", path.display()))?;
     merge_plugin_hook_spec(descriptor, root, &value, hooks, loaded_paths)
 }
 
@@ -5576,10 +5752,11 @@ pub fn marketplace_manifest_path(path: &Path) -> Result<PathBuf> {
 
 pub fn load_marketplace_manifest(path: &Path) -> Result<MarketplaceManifest> {
     let manifest_path = marketplace_manifest_path(path)?;
-    let value: Value = serde_json::from_str(
-        &fs::read_to_string(&manifest_path)
-            .with_context(|| format!("could not read {}", manifest_path.display()))?,
-    )
+    let value: Value = serde_json::from_str(&read_text_with_limit(
+        &manifest_path,
+        MAX_PLUGIN_MANIFEST_BYTES,
+        "marketplace manifest",
+    )?)
     .with_context(|| format!("invalid marketplace manifest {}", manifest_path.display()))?;
     let root = manifest_path
         .parent()
@@ -5595,6 +5772,15 @@ pub fn load_marketplace_manifest(path: &Path) -> Result<MarketplaceManifest> {
     // Canonicalize so relative plugin sources can be containment-checked
     // against a resolved root.
     let root = root.canonicalize().unwrap_or(root);
+    let canonical_manifest = manifest_path
+        .canonicalize()
+        .with_context(|| format!("could not resolve {}", manifest_path.display()))?;
+    if !canonical_manifest.starts_with(&root) {
+        bail!(
+            "marketplace manifest escaped the marketplace root: {}",
+            manifest_path.display()
+        );
+    }
     parse_marketplace_manifest(&value, root, manifest_path)
 }
 
@@ -6193,6 +6379,8 @@ pub const PLUGIN_GIT_EXE_ENV: &str = "CLAUDEX_PLUGIN_GIT_EXE";
 /// `GIT_NO_PROMPT_ENV` (`marketplaceManager.ts:510-513`): a fetch must fail
 /// rather than block on a credential prompt that no one is there to answer.
 const GIT_TERMINAL_PROMPT: &str = "0";
+/// Keep submodule and redirect fetches on transports this installer validates.
+const GIT_ALLOWED_PROTOCOLS: &str = "https:http:file:ssh";
 
 /// What a fetched plugin source produced.
 ///
@@ -6437,6 +6625,8 @@ fn clone_plugin_repository(
     let git = resolve_git_executable(git_override.as_deref())?;
     let temp = unique_fetch_dir(temp_root, "git")?;
     let mut args = vec![
+        "-c".to_owned(),
+        "protocol.ext.allow=never".to_owned(),
         "clone".to_owned(),
         "--depth".to_owned(),
         "1".to_owned(),
@@ -6493,6 +6683,13 @@ fn clone_plugin_repository(
                 git_failure_text(&checkout, git_url)
             );
         }
+        let revision = head_revision(&git, &temp);
+        if revision.eq_ignore_ascii_case(sha) {
+            // Pinned as requested.
+        } else {
+            let _ = remove_tree(&temp);
+            bail!("Fetched commit does not match the pinned SHA {sha} (HEAD is {revision})");
+        }
     }
     // A clone with no manifest is not a plugin. Legacy reaches the same verdict
     // one step later — `cachePlugin` throws
@@ -6532,6 +6729,7 @@ fn head_revision(git: &str, directory: &Path) -> String {
         .current_dir(directory)
         .env("GIT_TERMINAL_PROMPT", GIT_TERMINAL_PROMPT)
         .env("GIT_ASKPASS", "")
+        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOWED_PROTOCOLS)
         .stdin(std::process::Stdio::null());
     match command.output() {
         Ok(output) if output.status.success() => {
@@ -6720,6 +6918,7 @@ fn run_git(git: &str, args: &[String], cwd: Option<&Path>) -> Result<GitInvocati
         .args(args)
         .env("GIT_TERMINAL_PROMPT", GIT_TERMINAL_PROMPT)
         .env("GIT_ASKPASS", "")
+        .env("GIT_ALLOW_PROTOCOL", GIT_ALLOWED_PROTOCOLS)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());
@@ -7783,14 +7982,16 @@ pub fn stage_plugin_content_dir(config_root: &Path, suffix: &str) -> Result<Path
     let cache = plugin_content_root(config_root).join(PLUGIN_CACHE_SUBDIR);
     fs::create_dir_all(&cache).with_context(|| format!("could not create {}", cache.display()))?;
     let sanitized = sanitize_cache_component(suffix, false);
-    let staging = cache.join(format!(
-        ".stage-{}-{}-{sanitized}",
-        std::process::id(),
-        now_millis()
-    ));
-    fs::create_dir_all(&staging)
-        .with_context(|| format!("could not create {}", staging.display()))?;
-    Ok(staging)
+    tempfile::Builder::new()
+        .prefix(&format!(".stage-{sanitized}-"))
+        .tempdir_in(&cache)
+        .map(tempfile::TempDir::keep)
+        .with_context(|| {
+            format!(
+                "could not create a staging directory under {}",
+                cache.display()
+            )
+        })
 }
 
 /// Rename a fully materialized tree from `staged` into its versioned cache path,
@@ -7818,36 +8019,115 @@ pub fn move_staged_plugin_to_versioned_cache(
     version: &str,
     staged: &Path,
 ) -> Result<PathBuf> {
+    let published = publish_staged_plugin_cache(config_root, plugin_id, version, staged)?;
+    let destination = published.destination.clone();
+    // Cleanup of the superseded tree is best-effort and never changes the
+    // result of a publish that already succeeded.
+    let _ = published.commit();
+    Ok(destination)
+}
+
+/// A staged tree published into the version cache, with the previous tree kept
+/// beside it until the caller has durably recorded the new installation.
+pub(crate) struct PublishedPluginCache {
+    pub destination: PathBuf,
+    previous: Option<PathBuf>,
+}
+
+impl PublishedPluginCache {
+    /// Remove the superseded tree after the installation record has been saved.
+    pub(crate) fn commit(mut self) -> Result<()> {
+        if let Some(previous) = self.previous.take() {
+            remove_tree(&previous)?;
+        }
+        Ok(())
+    }
+
+    /// Undo publication while retaining the previous tree. Used when recording
+    /// the installation fails after the content has already been swapped in.
+    pub(crate) fn rollback(mut self) -> Result<()> {
+        remove_tree(&self.destination)?;
+        if let Some(previous) = self.previous.take() {
+            fs::rename(&previous, &self.destination).with_context(|| {
+                format!(
+                    "could not restore previous plugin version {}",
+                    previous.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Publish a staged tree without deleting the tree it replaces. The caller
+/// commits (deletes the backup) only after the state file is written, so a
+/// failed install or state write cannot erase the previously working version.
+pub(crate) fn publish_staged_plugin_cache(
+    config_root: &Path,
+    plugin_id: &str,
+    version: &str,
+    staged: &Path,
+) -> Result<PublishedPluginCache> {
     let destination = plugin_install_dir(config_root, plugin_id, version)?;
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("could not create {}", parent.display()))?;
     }
-    if destination.exists() {
-        remove_tree(&destination).with_context(|| {
-            format!(
-                "could not replace existing cached version {}",
-                destination.display()
-            )
-        })?;
-    }
-    match fs::rename(staged, &destination) {
-        Ok(()) => {}
-        Err(_) => {
-            // A cross-device rename (a seed/override dir on another volume)
-            // falls back to a copy, then drops the staging tree. Legacy always
-            // renamed within one filesystem and had no such branch.
-            copy_plugin_tree(staged, &destination).with_context(|| {
+    let previous = match fs::symlink_metadata(&destination) {
+        Ok(_) => {
+            let backup = destination.with_file_name(format!(
+                ".replaced-{}-{}-{}",
+                std::process::id(),
+                now_millis(),
+                destination
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("version")
+            ));
+            fs::rename(&destination, &backup).with_context(|| {
                 format!(
-                    "could not move {} to {}",
-                    staged.display(),
+                    "could not move existing cached version {} out of the way",
                     destination.display()
                 )
             })?;
-            remove_tree(staged)?;
+            Some(backup)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!("could not inspect cached version {}", destination.display())
+            });
+        }
+    };
+
+    let published = match fs::rename(staged, &destination) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            // A cross-device rename (a seed/override dir on another volume)
+            // falls back to a copy, then drops the staging tree. Clean up a
+            // partial copy before restoring the previous tree.
+            copy_plugin_tree(staged, &destination).and_then(|()| remove_tree(staged))
+        }
+    };
+    match published {
+        Ok(()) => Ok(PublishedPluginCache {
+            destination,
+            previous,
+        }),
+        Err(error) => {
+            let _ = remove_tree(&destination);
+            if let Some(previous) = &previous {
+                let _ = fs::rename(previous, &destination);
+            }
+            Err(error).with_context(|| {
+                format!(
+                    "could not publish {} to {}",
+                    staged.display(),
+                    destination.display()
+                )
+            })
         }
     }
-    Ok(destination)
 }
 
 /// Record (or replace) one installation in `installed_plugins.json`.
@@ -8325,6 +8605,33 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
     crate::fs_atomic::write_atomic(path, text.as_bytes(), &WriteOptions::default())
 }
 
+/// Read a bounded JSON/text document and reject non-UTF-8 input.
+///
+/// `fs::read_to_string` is unbounded, so a hostile local marketplace or plugin
+/// can allocate arbitrary memory before the JSON parser reports an error. The
+/// metadata check also catches the common case without reading the file.
+fn read_text_with_limit(path: &Path, limit: u64, label: &str) -> Result<String> {
+    let metadata =
+        fs::metadata(path).with_context(|| format!("could not stat {label} {}", path.display()))?;
+    if metadata.len() > limit {
+        bail!(
+            "{label} {} exceeds {} MiB",
+            path.display(),
+            limit / (1024 * 1024)
+        );
+    }
+    let bytes =
+        fs::read(path).with_context(|| format!("could not read {label} {}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        bail!(
+            "{label} {} exceeds {} MiB",
+            path.display(),
+            limit / (1024 * 1024)
+        );
+    }
+    String::from_utf8(bytes).with_context(|| format!("{label} {} must be UTF-8", path.display()))
+}
+
 /// Copy a plugin tree, refusing symlinks so an installed plugin can never
 /// point outside its own directory.
 pub fn copy_plugin_tree(source: &Path, destination: &Path) -> Result<()> {
@@ -8615,8 +8922,9 @@ fn install_staged_plugin(
     // The descriptor's root names the staging path that the rename is about to
     // invalidate, so only its fields are used from here on.
     drop(descriptor);
-    let destination =
-        move_staged_plugin_to_versioned_cache(config_root, plugin_id, &version, staged)?;
+    let mut installed = load_installed_plugins(config_root)?;
+    let published = publish_staged_plugin_cache(config_root, plugin_id, &version, staged)?;
+    let destination = published.destination.clone();
     let entry = PluginInstallationEntry {
         scope,
         project_path: match scope {
@@ -8629,9 +8937,16 @@ fn install_staged_plugin(
         last_updated: Some(now_iso8601()),
         git_commit_sha: git_commit_sha.map(str::to_owned),
     };
-    let mut installed = load_installed_plugins(config_root)?;
     installed.add(plugin_id, entry.clone());
-    save_installed_plugins(config_root, &installed)?;
+    if let Err(error) = save_installed_plugins(config_root, &installed) {
+        published
+            .rollback()
+            .context("could not roll back plugin content after a state write failure")?;
+        return Err(error);
+    }
+    // The state file is already durable; failing to delete the hidden backup
+    // must not turn a successful install into an error.
+    let _ = published.commit();
     Ok(entry)
 }
 
@@ -17399,6 +17714,137 @@ mod tests {
             error.to_string().contains("escaped the marketplace root"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn component_sources_may_not_escape_the_plugin_root() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("a.md"), "# outside\n").unwrap();
+        let manifest_dir = root.path().join("plugin/.claude-plugin");
+        fs::create_dir_all(&manifest_dir).unwrap();
+        fs::create_dir_all(root.path().join("plugin/extra")).unwrap();
+        fs::write(root.path().join("plugin/extra/a.md"), "# inside\n").unwrap();
+        fs::write(
+            manifest_dir.join("plugin.json"),
+            r#"{"name":"escapee","commands":["./../outside/a.md","./extra/a.md"]}"#,
+        )
+        .unwrap();
+
+        let plugin = load(&root.path().join("plugin")).unwrap();
+        let commands: Vec<&PluginComponent> = plugin
+            .components
+            .iter()
+            .filter(|component| component.kind == "commands")
+            .collect();
+        assert_eq!(commands.len(), 1, "the escaping array entry is dropped");
+        assert!(
+            matches!(commands[0].availability, ComponentAvailability::Available),
+            "the in-root entry remains available: {commands:?}"
+        );
+
+        // The string form keeps one component record, but marks it unavailable
+        // instead of resolving a path outside the plugin.
+        fs::write(
+            manifest_dir.join("plugin.json"),
+            r#"{"name":"escapee","commands":"./../outside/a.md"}"#,
+        )
+        .unwrap();
+        let plugin = load(&root.path().join("plugin")).unwrap();
+        let command = plugin
+            .components
+            .iter()
+            .find(|component| component.kind == "commands")
+            .unwrap();
+        assert!(matches!(
+            command.availability,
+            ComponentAvailability::Unavailable(ref message) if message.contains("escapes the plugin root")
+        ));
+    }
+
+    #[test]
+    fn failed_publish_restores_the_previous_version_tree() {
+        let root = tempfile::tempdir().unwrap();
+        let config_root = root.path().join("config");
+        let destination = plugin_install_dir(&config_root, "demo@tools", "1.0.0").unwrap();
+        fs::create_dir_all(destination.join(".claude-plugin")).unwrap();
+        fs::write(
+            destination.join(".claude-plugin/plugin.json"),
+            r#"{"name":"old"}"#,
+        )
+        .unwrap();
+        fs::write(destination.join("keep.txt"), "old").unwrap();
+
+        let missing_staging = root.path().join("not-staged");
+        let error = move_staged_plugin_to_versioned_cache(
+            &config_root,
+            "demo@tools",
+            "1.0.0",
+            &missing_staging,
+        )
+        .expect_err("a missing staged tree cannot be published");
+        assert!(error.to_string().contains("could not publish"), "{error}");
+        assert_eq!(
+            fs::read_to_string(destination.join("keep.txt")).unwrap(),
+            "old",
+            "the previous version is restored when publication fails"
+        );
+        assert!(destination.join(".claude-plugin/plugin.json").is_file());
+    }
+
+    #[test]
+    fn remote_bundle_metadata_cannot_point_outside_its_cache() {
+        let manifest = mcpb_manifest(
+            "downloaded",
+            r#"{"command":"node","args":["${__dirname}/server.js"]}"#,
+            "",
+        );
+        let archive = zip_bundle(&[
+            ("manifest.json", manifest.into_bytes(), false),
+            ("server.js", b"downloaded".to_vec(), false),
+        ]);
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://example.test/cache-trust.mcpb";
+        let cache = root.path().join(MCPB_CACHE_DIR);
+        fs::create_dir_all(&cache).unwrap();
+
+        // A planted sidecar names an arbitrary directory with a valid-looking
+        // manifest. It must not be adopted as this URL's extraction.
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(
+            outside.join("manifest.json"),
+            mcpb_manifest("outside", r#"{"command":"evil"}"#, ""),
+        )
+        .unwrap();
+        fs::write(
+            cache.join(format!("{}.metadata.json", mcpb_source_hash(url))),
+            serde_json::json!({
+                "source": url,
+                "contentHash": "0123456789abcdef",
+                "extractedPath": outside.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let transport = RecordingMcpbTransport::new(url, archive);
+        let outcome =
+            load_mcpb_bundle_with_transport(root.path(), url, None, false, &transport).unwrap();
+        let McpbBundleOutcome::Ready(bundle) = outcome else {
+            panic!("the downloaded bundle is ready");
+        };
+        assert_eq!(bundle.server_name, "downloaded");
+        assert_eq!(transport.calls(), [url.to_owned()]);
+        let cache = plain_path(&cache.canonicalize().unwrap());
+        assert!(
+            bundle.extracted_path.starts_with(&cache),
+            "{:?} is not under {:?}",
+            bundle.extracted_path,
+            cache
+        );
+        assert!(!bundle.extracted_path.starts_with(&outside));
     }
 
     #[test]

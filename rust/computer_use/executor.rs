@@ -105,6 +105,29 @@ pub struct Region {
     pub h: f64,
 }
 
+/// Fill the display geometry a cross-platform capture backend did not report.
+///
+/// The Windows backend returns only the image dimensions; without this fill,
+/// `displayWidth`/`displayHeight` stay at their `Default` zeros and
+/// `scale_coord` maps every post-screenshot point back to the display origin.
+/// A backend that did populate the fields keeps its capture-time values.
+fn with_display_geometry(mut shot: ScreenshotResult, display: DisplayGeometry) -> ScreenshotResult {
+    let missing_display_geometry = !shot.display_width.is_finite()
+        || shot.display_width <= 0.0
+        || !shot.display_height.is_finite()
+        || shot.display_height <= 0.0;
+    if missing_display_geometry {
+        shot.display_width = display.width;
+        shot.display_height = display.height;
+        shot.origin_x = display.origin_x;
+        shot.origin_y = display.origin_y;
+    }
+    if shot.display_id.is_none() {
+        shot.display_id = Some(display.display_id);
+    }
+    shot
+}
+
 /// `executor.ts:473-478`'s options object.
 #[derive(Clone, Debug)]
 pub struct ResolvePrepareCaptureOptions {
@@ -503,7 +526,7 @@ impl ComputerExecutor {
         })?;
         // `:500-504` —fill the fields the cross-platform shape does not carry.
         Ok(ResolvedCapture {
-            shot: raw.shot,
+            shot: with_display_geometry(raw.shot, d),
             hidden: raw.hidden,
             activated: raw.activated,
             display_id: preferred.unwrap_or(geometry_display_id),
@@ -519,7 +542,7 @@ impl ComputerExecutor {
         let d = self.surface().display_size(display_id)?;
         let (target_w, target_h) = compute_target_dims(d.width, d.height, d.scale_factor);
         let allowed = self.without_terminal(allowed_bundle_ids);
-        self.pumped(move |env| {
+        let shot = self.pumped(move |env| {
             env.capture.capture_excluding(
                 &allowed,
                 SCREENSHOT_JPEG_QUALITY,
@@ -527,7 +550,8 @@ impl ComputerExecutor {
                 target_h,
                 display_id,
             )
-        })
+        })?;
+        Ok(with_display_geometry(shot, d))
     }
 
     /// `executor.ts:533-557`.
@@ -542,7 +566,7 @@ impl ComputerExecutor {
         let (out_w, out_h) = compute_target_dims(region.w, region.h, d.scale_factor);
         let allowed = self.without_terminal(allowed_bundle_ids);
         let (x, y, w, h) = (region.x, region.y, region.w, region.h);
-        self.pumped(move |env| {
+        let shot = self.pumped(move |env| {
             env.capture.capture_region(
                 &allowed,
                 x,
@@ -554,7 +578,8 @@ impl ComputerExecutor {
                 SCREENSHOT_JPEG_QUALITY,
                 display_id,
             )
-        })
+        })?;
+        Ok(with_display_geometry(shot, d))
     }
 
     /// `executor.ts:568-590` —xdotool-style chord, repeated.
@@ -1411,6 +1436,64 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_fills_display_geometry_the_backend_omits() {
+        // The Win32 backend returns only image `width`/`height`; the
+        // display-space values drive post-screenshot coordinate scaling.
+        let h = Harness::build("win32", None);
+        h.rec.script(
+            "display.getSize",
+            serde_json::json!({
+                "width": 1440,
+                "height": 800,
+                "scaleFactor": 2,
+                "displayId": 5,
+                "originX": 100,
+                "originY": 50
+            }),
+        );
+        h.rec.script(
+            "captureExcluding",
+            serde_json::json!({"base64": "AA", "width": 300, "height": 100}),
+        );
+        let shot = h
+            .executor()
+            .screenshot(&[], Some(5))
+            .expect("capture succeeds");
+        assert_eq!(shot.display_width, 1440.0);
+        assert_eq!(shot.display_height, 800.0);
+        assert_eq!(shot.origin_x, 100.0);
+        assert_eq!(shot.origin_y, 50.0);
+        assert_eq!(shot.display_id, Some(5));
+    }
+
+    #[test]
+    fn screenshot_keeps_capture_specific_display_geometry() {
+        let h = Harness::build("win32", None);
+        h.rec.script(
+            "display.getSize",
+            serde_json::json!({"width": 1440, "height": 900, "scaleFactor": 2, "displayId": 0}),
+        );
+        h.rec.script(
+            "captureExcluding",
+            serde_json::json!({
+                "base64": "AA",
+                "width": 1568,
+                "height": 900,
+                "displayWidth": 1440,
+                "displayHeight": 900,
+                "displayId": 1
+            }),
+        );
+        let shot = h
+            .executor()
+            .screenshot(&[], None)
+            .expect("capture succeeds");
+        assert_eq!(shot.display_width, 1440.0);
+        assert_eq!(shot.display_height, 900.0);
+        assert_eq!(shot.display_id, Some(1), "capture-reported id wins");
+    }
+
+    #[test]
     fn zoom_sizes_from_the_region_not_the_display() {
         // `executor.ts:538-556`.
         let h = Harness::build("win32", None);
@@ -1460,6 +1543,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(out.display_id, 5, "falls back to the geometry's own id");
+        assert_eq!(out.shot.display_width, 800.0);
+        assert_eq!(out.shot.display_height, 600.0);
+        assert_eq!(out.shot.display_id, Some(5));
         assert!(out.hidden.is_empty());
         let args = h.rec.first_args("resolvePrepareCapture").unwrap();
         assert_eq!(args[1], "\"com.anthropic.claude-code.cli-no-window\"");

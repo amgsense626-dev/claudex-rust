@@ -1,6 +1,34 @@
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
+/// CLDR cardinal plural categories used by the supported locales.
+///
+/// The shipped locales only need `one` and `other`, but keeping the complete
+/// vocabulary here means a future locale can select another category without a
+/// second plural API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluralCategory {
+    Zero,
+    One,
+    Two,
+    Few,
+    Many,
+    Other,
+}
+
+impl PluralCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Zero => "zero",
+            Self::One => "one",
+            Self::Two => "two",
+            Self::Few => "few",
+            Self::Many => "many",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// Supported locales in claudex
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Locale {
@@ -59,6 +87,20 @@ impl Locale {
     pub fn identifier(&self) -> String {
         format!("{}_{}", self.code().replace("-", "_"), self.region())
     }
+
+    /// The CLDR cardinal plural category for `count`.
+    ///
+    /// Chinese and Japanese have no grammatical singular, so every count is
+    /// `other`. English and Spanish use `one` only for exactly one. This is
+    /// intentionally a small, deterministic subset rather than a guessed
+    /// locale database.
+    pub fn plural_category(&self, count: usize) -> PluralCategory {
+        match self {
+            Self::ChineseSimplified | Self::Japanese => PluralCategory::Other,
+            Self::English | Self::Spanish if count == 1 => PluralCategory::One,
+            Self::English | Self::Spanish => PluralCategory::Other,
+        }
+    }
 }
 
 impl Default for Locale {
@@ -71,9 +113,18 @@ impl FromStr for Locale {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "en" | "en-us" | "en_us" | "english" => Ok(Locale::English),
-            "zh" | "zh-cn" | "zh_cn" | "chinese" | "simplified" => Ok(Locale::ChineseSimplified),
+        let normalized = s
+            .trim()
+            .split(['.', '@'])
+            .next()
+            .unwrap_or_default()
+            .replace('_', "-")
+            .to_ascii_lowercase();
+        match normalized.as_str() {
+            "en" | "en-us" | "english" => Ok(Locale::English),
+            "zh" | "zh-cn" | "zh-hans" | "zh-hans-cn" | "chinese" | "simplified" => {
+                Ok(Locale::ChineseSimplified)
+            }
             "ja" | "jp" | "japanese" => Ok(Locale::Japanese),
             "es" | "spanish" => Ok(Locale::Spanish),
             _ => Err(anyhow::anyhow!("Unknown locale: {}", s)),
@@ -126,19 +177,15 @@ impl LocaleDetector {
     }
 
     fn parse_lang_var(&self, lang: &str) -> Option<Locale> {
-        let lang = lang.split('.').next()?.to_lowercase();
-
-        if lang.contains("zh") {
-            Some(Locale::ChineseSimplified)
-        } else if lang.contains("ja") {
-            Some(Locale::Japanese)
-        } else if lang.contains("es") {
-            Some(Locale::Spanish)
-        } else if lang.starts_with("en") {
-            Some(Locale::English)
-        } else {
-            None
-        }
+        let normalized = lang
+            .trim()
+            .split(['.', '@'])
+            .next()
+            .unwrap_or_default()
+            .replace('_', "-")
+            .to_ascii_lowercase();
+        let primary = normalized.split('-').next().unwrap_or_default();
+        primary.parse::<Locale>().ok()
     }
 
     #[cfg(target_os = "windows")]
@@ -187,6 +234,40 @@ mod tests {
     fn test_locale_display() {
         assert_eq!(Locale::English.to_string(), "en");
         assert_eq!(Locale::ChineseSimplified.to_string(), "zh-CN");
+    }
+
+    #[test]
+    fn test_locale_parsing_accepts_environment_and_file_spellings() {
+        for value in [" zh_CN.UTF-8 ", "zh-Hans-CN", "zh-CN@euro"] {
+            assert_eq!(
+                value.parse::<Locale>().unwrap(),
+                Locale::ChineseSimplified,
+                "{value:?}"
+            );
+        }
+        for value in ["en_US.UTF-8", "en-US", "en@latin"] {
+            assert_eq!(
+                value.parse::<Locale>().unwrap(),
+                Locale::English,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_plural_categories_match_supported_grammar() {
+        assert_eq!(Locale::English.plural_category(1), PluralCategory::One);
+        assert_eq!(Locale::English.plural_category(0), PluralCategory::Other);
+        assert_eq!(Locale::Spanish.plural_category(1), PluralCategory::One);
+        for locale in [Locale::ChineseSimplified, Locale::Japanese] {
+            for count in [0, 1, 2, 10] {
+                assert_eq!(
+                    locale.plural_category(count),
+                    PluralCategory::Other,
+                    "{locale}/{count}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -48,7 +48,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -59,6 +59,35 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// Maximum bytes retained from either hook output stream (stdout or stderr).
+/// A hook that writes more than this is terminated instead of allowing the
+/// capture buffers to grow without bound.
+pub const MAX_HOOK_STREAM_OUTPUT_BYTES: usize = 1024 * 1024;
+
+const HOOK_OUTPUT_READ_CHUNK_BYTES: usize = 8192;
+const MAX_HOOK_RAW_OUTPUT_BYTES: usize = MAX_HOOK_STREAM_OUTPUT_BYTES * 2;
+
+/// The stream that crossed its capture limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HookOutputStream {
+    Stdout,
+    Stderr,
+}
+
+impl HookOutputStream {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdout => "stdout",
+            Self::Stderr => "stderr",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HookOutputOverflow {
+    stream: HookOutputStream,
+}
 
 /// Every hook event the legacy CLI accepts, in `HOOK_EVENTS` order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1942,18 +1971,121 @@ struct LiveHookOutput {
     stdout: String,
     stderr: String,
     raw: String,
+    stdout_seen_bytes: usize,
+    stderr_seen_bytes: usize,
+    overflow: Option<HookOutputOverflow>,
 }
 
-fn append_live(live: &Mutex<LiveHookOutput>, to_stderr: bool, text: &str) {
+fn append_bounded(target: &mut String, text: &str, limit: usize) {
+    if target.len() >= limit {
+        return;
+    }
+    let remaining = limit - target.len();
+    if text.len() <= remaining {
+        target.push_str(text);
+        return;
+    }
+    let mut end = remaining;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    target.push_str(&text[..end]);
+}
+
+fn append_live(
+    live: &Mutex<LiveHookOutput>,
+    stream: HookOutputStream,
+    text: &str,
+    source_bytes: usize,
+) {
     let Ok(mut live) = live.lock() else {
         return;
     };
-    if to_stderr {
-        live.stderr.push_str(text);
-    } else {
-        live.stdout.push_str(text);
+    let seen = match stream {
+        HookOutputStream::Stdout => &mut live.stdout_seen_bytes,
+        HookOutputStream::Stderr => &mut live.stderr_seen_bytes,
+    };
+    *seen = seen.saturating_add(source_bytes);
+    let exceeds_limit = *seen > MAX_HOOK_STREAM_OUTPUT_BYTES;
+    match stream {
+        HookOutputStream::Stdout => {
+            append_bounded(&mut live.stdout, text, MAX_HOOK_STREAM_OUTPUT_BYTES);
+        }
+        HookOutputStream::Stderr => {
+            append_bounded(&mut live.stderr, text, MAX_HOOK_STREAM_OUTPUT_BYTES);
+        }
     }
-    live.raw.push_str(text);
+    if exceeds_limit && live.overflow.is_none() {
+        live.overflow = Some(HookOutputOverflow { stream });
+    }
+    append_bounded(&mut live.raw, text, MAX_HOOK_RAW_OUTPUT_BYTES);
+}
+
+fn live_output_overflow(live: &Mutex<LiveHookOutput>) -> Option<HookOutputOverflow> {
+    match live.lock() {
+        Ok(live) => live.overflow,
+        Err(poisoned) => poisoned.into_inner().overflow,
+    }
+}
+
+fn hook_output_limit_error(command: &HookCommand, overflow: HookOutputOverflow) -> anyhow::Error {
+    hook_error(
+        HookErrorKind::Failed,
+        format!(
+            "hook {} {} exceeded the {} MiB output limit; process tree terminated",
+            command.command_text(),
+            overflow.stream.as_str(),
+            MAX_HOOK_STREAM_OUTPUT_BYTES / (1024 * 1024)
+        ),
+    )
+}
+
+/// Windows job-object membership for one hook child. Assignment happens
+/// immediately after spawn; when it succeeds, terminating or closing the job
+/// reaps descendants even if they detach from the shell that started them.
+/// `job == None` means the platform could not provide a job and the caller must
+/// use the portable/taskkill fallback.
+struct HookProcessTree {
+    #[cfg(windows)]
+    job: Option<crate::lifecycle::windows_process::JobHandle>,
+}
+
+impl HookProcessTree {
+    fn new() -> Self {
+        #[cfg(windows)]
+        {
+            Self {
+                job: crate::lifecycle::windows_process::JobHandle::kill_on_close().ok(),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {}
+        }
+    }
+
+    fn assign(&mut self, child: &Child) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            if let Some(job) = self.job.take()
+                && job.assign(child.as_raw_handle().cast()).is_ok()
+            {
+                self.job = Some(job);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+        }
+    }
+
+    #[cfg(windows)]
+    fn terminate(&self) -> bool {
+        self.job
+            .as_ref()
+            .is_some_and(|job| job.terminate(1).is_ok())
+    }
 }
 
 impl ProcessHooks {
@@ -2567,15 +2699,14 @@ impl ProcessHooks {
         }
     }
 
-    fn reap_child(child: &mut Child, timeout: Duration) {
+    fn reap_child(child: &mut Child, tree: &HookProcessTree, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
             if child.try_wait().ok().flatten().is_some() {
                 return;
             }
             if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_tree(child, tree);
                 return;
             }
             thread::sleep(Duration::from_millis(5));
@@ -3025,6 +3156,7 @@ impl ProcessHooks {
         if let Some(cwd) = &command.cwd {
             process.current_dir(cwd).env("CLAUDE_PLUGIN_ROOT", cwd);
         }
+        scrub_hook_environment(&mut process);
         // `subprocessEnv()` (`src/utils/subprocessEnv.ts:84-88`) spreads the
         // upstreamproxy map into every child, and shell hooks are one of the
         // five spawn sites it names (`:8-11`). Applied here, before any
@@ -3041,6 +3173,7 @@ impl ProcessHooks {
         {
             process.env("CLAUDE_ENV_FILE", env_file);
         }
+        let mut tree = HookProcessTree::new();
         let mut child = process.spawn().map_err(|error| {
             hook_error(
                 HookErrorKind::Failed,
@@ -3050,6 +3183,7 @@ impl ProcessHooks {
                 ),
             )
         })?;
+        tree.assign(&child);
         let mut stdin = child.stdin.take().context("hook stdin was not captured")?;
         let input = serde_json::to_vec(event_payload)?;
         // A pipe writer may block when a hook never reads stdin. Keep the
@@ -3076,57 +3210,61 @@ impl ProcessHooks {
         let live = Arc::new(Mutex::new(LiveHookOutput::default()));
         let live_stdout = Arc::clone(&live);
         let live_stderr = Arc::clone(&live);
+        let live_done = Arc::clone(&live);
         thread::spawn(move || {
-            let mut reader = BufReader::new(stdout);
             let stderr_handle = thread::spawn(move || {
                 let mut stderr_reader = BufReader::new(stderr);
-                let mut buffer = String::new();
-                let mut chunk = [0u8; 4096];
+                let mut chunk = [0u8; HOOK_OUTPUT_READ_CHUNK_BYTES];
                 loop {
                     match stderr_reader.read(&mut chunk) {
                         Ok(0) => break,
                         Ok(read) => {
-                            let text = String::from_utf8_lossy(&chunk[..read]).into_owned();
-                            buffer.push_str(&text);
-                            append_live(&live_stderr, true, &text);
+                            let text = String::from_utf8_lossy(&chunk[..read]);
+                            append_live(&live_stderr, HookOutputStream::Stderr, &text, read);
                         }
                         Err(_) => break,
                     }
                 }
-                buffer
             });
-            let mut first = String::new();
-            let read = reader.read_line(&mut first);
-            let first = match read {
-                Ok(0) => String::new(),
-                Ok(_) => first,
-                Err(error) => {
-                    let _ = line_sender.send(Err(error));
-                    return;
-                }
-            };
-            // Deliver the first line immediately: a hook that prints its
-            // decision and then keeps running must not wait for EOF.
-            append_live(&live_stdout, false, &first);
-            let _ = line_sender.send(Ok(first.clone()));
-            let mut rest = String::new();
-            let mut chunk = [0u8; 4096];
+            let mut reader = BufReader::new(stdout);
+            let mut stdout_text = String::new();
+            let mut first_line_sent = false;
+            let mut read_error = None;
+            let mut chunk = [0u8; HOOK_OUTPUT_READ_CHUNK_BYTES];
             loop {
                 match reader.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(read) => {
-                        let text = String::from_utf8_lossy(&chunk[..read]).into_owned();
-                        rest.push_str(&text);
-                        append_live(&live_stdout, false, &text);
+                        let text = String::from_utf8_lossy(&chunk[..read]);
+                        append_live(&live_stdout, HookOutputStream::Stdout, &text, read);
+                        append_bounded(&mut stdout_text, &text, MAX_HOOK_STREAM_OUTPUT_BYTES);
+                        if !first_line_sent && let Some(end) = stdout_text.find('\n') {
+                            first_line_sent = true;
+                            let _ = line_sender.send(Ok(stdout_text[..=end].to_owned()));
+                        }
                     }
-                    Err(_) => break,
+                    Err(error) => {
+                        read_error = Some(error);
+                        break;
+                    }
                 }
             }
+            if let Some(error) = read_error {
+                let _ = line_sender.send(Err(error));
+            } else if !first_line_sent {
+                // Deliver the first line at EOF too, including the empty
+                // stdout case: a decision printed without a trailing newline
+                // must reach the supervisor before exit processing.
+                let _ = line_sender.send(Ok(stdout_text.clone()));
+            }
             let stderr_text = match stderr_handle.join() {
-                Ok(text) => text,
+                Ok(()) => live_done
+                    .lock()
+                    .map(|live| live.stderr.clone())
+                    .unwrap_or_default(),
                 Err(_) => String::new(),
             };
-            let _ = done_sender.send((format!("{first}{rest}"), stderr_text));
+            let _ = done_sender.send((stdout_text, stderr_text));
         });
 
         let deadline = Instant::now() + timeout;
@@ -3149,11 +3287,15 @@ impl ProcessHooks {
                 next_progress += Duration::from_millis(1000);
             }
             if context.cancelled.load(Ordering::Acquire) {
-                Self::reap_child(&mut child, Duration::from_millis(100));
+                Self::reap_child(&mut child, &tree, Duration::from_millis(100));
                 return Err(hook_error(
                     HookErrorKind::Cancelled,
                     "hook execution cancelled",
                 ));
+            }
+            if let Some(overflow) = live_output_overflow(&live) {
+                Self::reap_child(&mut child, &tree, Duration::from_millis(100));
+                return Err(hook_output_limit_error(command, overflow));
             }
             match line_receiver.try_recv() {
                 Ok(Ok(line)) => {
@@ -3183,6 +3325,10 @@ impl ProcessHooks {
                             let deadline = Instant::now() + Duration::from_millis(500);
                             let mut exit_code = None;
                             while Instant::now() < deadline {
+                                if let Some(overflow) = live_output_overflow(&live) {
+                                    Self::reap_child(&mut child, &tree, Duration::from_millis(100));
+                                    return Err(hook_output_limit_error(command, overflow));
+                                }
                                 match child.try_wait() {
                                     Ok(Some(status)) => {
                                         exit_code = status.code();
@@ -3192,7 +3338,7 @@ impl ProcessHooks {
                                     Err(_) => break,
                                 }
                             }
-                            Self::reap_child(&mut child, Duration::ZERO);
+                            Self::reap_child(&mut child, &tree, Duration::ZERO);
                             // The reader threads keep draining after the
                             // decision line; take their snapshot so the frame
                             // carries the bytes written before the return
@@ -3203,6 +3349,9 @@ impl ProcessHooks {
                             let (stdout_text, stderr_text) = done_receiver
                                 .recv_timeout(Duration::from_millis(500))
                                 .unwrap_or_default();
+                            if let Some(overflow) = live_output_overflow(&live) {
+                                return Err(hook_output_limit_error(command, overflow));
+                            }
                             return Ok(HookRunResult {
                                 exit_code,
                                 stdout: Some(stdout_text.clone()),
@@ -3214,7 +3363,7 @@ impl ProcessHooks {
                     }
                 }
                 Ok(Err(read_error)) => {
-                    Self::reap_child(&mut child, Duration::ZERO);
+                    Self::reap_child(&mut child, &tree, Duration::ZERO);
                     return Err(hook_error(
                         HookErrorKind::Failed,
                         format!("hook stdout read failed: {read_error}"),
@@ -3228,7 +3377,14 @@ impl ProcessHooks {
                 Err(mpsc::TryRecvError::Disconnected) => {}
             }
 
-            if let Some(status) = child.try_wait().context("hook wait failed")? {
+            let child_status = match child.try_wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    kill_child_tree(&mut child, &tree);
+                    return Err(error).context("hook wait failed");
+                }
+            };
+            if let Some(status) = child_status {
                 // Observe the writer's result with a BOUNDED WAIT rather than a
                 // single `try_recv`. Once the child has exited, its read end is
                 // closed, so a parked `write_all` must complete or fail shortly:
@@ -3276,10 +3432,13 @@ impl ProcessHooks {
                 let (stdout_text, stderr_text) = done_receiver
                     .recv_timeout(std::time::Duration::from_secs(2))
                     .unwrap_or_default();
+                if let Some(overflow) = live_output_overflow(&live) {
+                    return Err(hook_output_limit_error(command, overflow));
+                }
                 return exit_code_result(command, event, &stdout_text, &stderr_text, status.code());
             }
             if Instant::now() >= deadline {
-                Self::reap_child(&mut child, Duration::from_millis(100));
+                Self::reap_child(&mut child, &tree, Duration::from_millis(100));
                 return Err(hook_error(
                     HookErrorKind::Timeout,
                     format!("hook {} timed out", command.command_text()),
@@ -3479,6 +3638,67 @@ fn effective_timeout(command: &HookCommand, context: &HookContext<'_>) -> Durati
     } else {
         context.timeout.min(command.timeout)
     }
+}
+
+/// Model and provider credentials are never needed by a shell hook. Project
+/// settings and third-party plugins both contribute hooks, so inheriting these
+/// values hands repository-controlled code a credential it was never granted.
+const HOOK_SECRET_ENV_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "CLAUDEX_API_KEY",
+    "CLAUDEX_VERTEX_ACCESS_TOKEN",
+    "DOGE_API_KEY",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_BRIDGE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_OAUTH_TOKEN_URL",
+];
+
+fn scrub_hook_environment(command: &mut Command) {
+    for name in HOOK_SECRET_ENV_VARS {
+        command.env_remove(name);
+    }
+}
+
+/// Kill a hook's whole process tree. On Windows the job object is the primary
+/// mechanism: it reclaims descendants even when they detach from the shell.
+/// `taskkill /T /F` remains the fallback when job creation/assignment was not
+/// available, and a direct `Child::kill` is the portable last resort.
+fn kill_child_tree(child: &mut Child, tree: &HookProcessTree) {
+    #[cfg(windows)]
+    {
+        if tree.terminate() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return;
+        }
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let taskkill = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .map(|root| root.join("System32").join("taskkill.exe"))
+            .filter(|path| path.is_file())
+            .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
+        let _ = Command::new(taskkill)
+            .args(["/PID", &child.id().to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = tree;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn truncate_for_message(text: &str) -> String {
@@ -10080,10 +10300,12 @@ mod tests {
         fn print_env_command() -> HookCommand {
             if cfg!(windows) {
                 HookCommand::new(
-                    "python",
+                    "powershell",
                     [
-                        "-c".into(),
-                        "import os;print(os.environ.get('CLAUDE_ENV_FILE',''))".into(),
+                        "-NoProfile".into(),
+                        "-NonInteractive".into(),
+                        "-Command".into(),
+                        "[Console]::Out.Write($env:CLAUDE_ENV_FILE)".into(),
                     ],
                 )
             } else {
@@ -12750,5 +12972,269 @@ hook stderr text"
         let plan = resolve_hook_permission_decision(Some(&pass), &input, false, false, || None);
         assert_eq!(plan.decision, HookPermissionDecision::CanUseTool(None));
         assert_eq!(plan.input, input);
+    }
+
+    #[test]
+    fn command_hooks_do_not_inherit_model_credentials() {
+        if !cfg!(windows) {
+            return;
+        }
+        let _env = crate::test_support::process_env_guard();
+        let previous = std::env::var_os("ANTHROPIC_API_KEY");
+        // SAFETY: the shared process-environment lock serialises this mutation.
+        unsafe { std::env::set_var("ANTHROPIC_API_KEY", "fixture-secret-not-real") };
+        let hooks = ProcessHooks::new().with_command(
+            HookEvent::PreToolUse,
+            HookCommand::new(
+                "cmd",
+                [
+                    "/c".to_owned(),
+                    "if defined ANTHROPIC_API_KEY (echo LEAK) else (echo CLEAN)".to_owned(),
+                ],
+            )
+            .timeout(Duration::from_secs(30)),
+        );
+        let result = hooks.run_result(
+            HookEvent::PreToolUse,
+            &json!({"tool_name": "Bash", "tool_input": {}}),
+            &HookContext {
+                cancelled: &AtomicBool::new(false),
+                timeout: NO_CALLER_BUDGET,
+            },
+        );
+        // SAFETY: same lock as above, and the guard restores process state.
+        unsafe {
+            match previous {
+                Some(value) => std::env::set_var("ANTHROPIC_API_KEY", value),
+                None => std::env::remove_var("ANTHROPIC_API_KEY"),
+            }
+        }
+        let result = result.expect("the hook itself succeeds");
+        assert_eq!(
+            result.stdout.as_deref().unwrap_or_default().trim(),
+            "CLEAN",
+            "the child must not see the model credential"
+        );
+    }
+
+    #[test]
+    fn cancelled_hook_terminates_its_descendant_process_tree() {
+        if !cfg!(windows) {
+            return;
+        }
+        let directory = crate::test_support::tempdir();
+        let pid_file = directory.path().join("child.pid");
+        let quoted = pid_file.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; \
+             $p.Id | Set-Content -LiteralPath '{quoted}'; \
+             Wait-Process -Id $p.Id"
+        );
+        let hooks = ProcessHooks::new().with_command(
+            HookEvent::PreToolUse,
+            HookCommand::new(
+                "powershell",
+                [
+                    "-NoProfile".to_owned(),
+                    "-NonInteractive".to_owned(),
+                    "-Command".to_owned(),
+                    script,
+                ],
+            )
+            .timeout(Duration::from_secs(60)),
+        );
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::clone(&cancelled);
+        let handle = thread::spawn(move || {
+            hooks.run_result(
+                HookEvent::PreToolUse,
+                &json!({"tool_name": "Bash", "tool_input": {}}),
+                &HookContext {
+                    cancelled: &cancel,
+                    timeout: NO_CALLER_BUDGET,
+                },
+            )
+        });
+
+        let mut child_pid = None;
+        for _ in 0..1500 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file)
+                && let Ok(pid) = text.trim().parse::<u32>()
+            {
+                child_pid = Some(pid);
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        cancelled.store(true, Ordering::Release);
+        let error = handle
+            .join()
+            .expect("hook thread")
+            .expect_err("the cancelled hook reports an error");
+        assert_eq!(hook_error_kind(&error), Some(HookErrorKind::Cancelled));
+        let child_pid = child_pid.expect("the fixture hook records its child PID");
+        let mut gone = false;
+        for _ in 0..150 {
+            if !crate::lifecycle::windows_process::presence(child_pid).unwrap_or(true) {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            gone,
+            "descendant process {child_pid} survived hook cancellation"
+        );
+    }
+
+    #[test]
+    fn hook_output_over_limit_fails_for_stdout_and_stderr() {
+        if !cfg!(windows) {
+            return;
+        }
+        for (stream, writer) in [
+            ("stdout", "[Console]::Out.Write"),
+            ("stderr", "[Console]::Error.Write"),
+        ] {
+            let script = format!("{writer}(('x' * {}))", MAX_HOOK_STREAM_OUTPUT_BYTES + 4096);
+            let command = HookCommand::new(
+                "powershell",
+                [
+                    "-NoProfile".to_owned(),
+                    "-NonInteractive".to_owned(),
+                    "-Command".to_owned(),
+                    script,
+                ],
+            )
+            .timeout(Duration::from_secs(30));
+            let error = ProcessHooks::new()
+                .with_command(HookEvent::PreToolUse, command)
+                .run_result(
+                    HookEvent::PreToolUse,
+                    &json!({"tool_name": "Bash", "tool_input": {}}),
+                    &HookContext {
+                        cancelled: &AtomicBool::new(false),
+                        timeout: NO_CALLER_BUDGET,
+                    },
+                )
+                .expect_err("an overflowing hook must fail instead of buffering forever");
+            assert_eq!(hook_error_kind(&error), Some(HookErrorKind::Failed));
+            let message = error.to_string();
+            assert!(message.contains(stream), "{stream}: {message}");
+            assert!(message.contains("output limit"), "{stream}: {message}");
+        }
+    }
+
+    #[test]
+    fn bounded_reader_still_parses_a_first_line_decision_and_plain_output() {
+        if !cfg!(windows) {
+            return;
+        }
+        let context = HookContext {
+            cancelled: &AtomicBool::new(false),
+            timeout: NO_CALLER_BUDGET,
+        };
+        let powershell = |script: &str| {
+            HookCommand::new(
+                "powershell",
+                [
+                    "-NoProfile".to_owned(),
+                    "-NonInteractive".to_owned(),
+                    "-Command".to_owned(),
+                    script.to_owned(),
+                ],
+            )
+            .timeout(Duration::from_secs(30))
+        };
+        let decision = ProcessHooks::new()
+            .with_command(
+                HookEvent::PreToolUse,
+                powershell(r#"[Console]::Out.WriteLine('{"decision":"approve"}')"#),
+            )
+            .run_result(
+                HookEvent::PreToolUse,
+                &json!({"tool_name": "Bash", "tool_input": {}}),
+                &context,
+            )
+            .expect("a first-line decision must pass through the bounded reader");
+        assert_eq!(decision.outcome, HookRunOutcome::Success);
+        assert_eq!(
+            decision.permission_behavior,
+            Some(PermissionBehavior::Allow)
+        );
+
+        let plain = ProcessHooks::new()
+            .with_command(
+                HookEvent::PreToolUse,
+                powershell("[Console]::Out.WriteLine('plain-output')"),
+            )
+            .run_result(
+                HookEvent::PreToolUse,
+                &json!({"tool_name": "Bash", "tool_input": {}}),
+                &context,
+            )
+            .expect("plain stdout must pass through the bounded reader");
+        assert_eq!(plain.outcome, HookRunOutcome::Success);
+        assert_eq!(plain.output.as_deref().map(str::trim), Some("plain-output"));
+    }
+
+    #[test]
+    fn overflowing_hook_terminates_its_descendant_process_tree() {
+        if !cfg!(windows) {
+            return;
+        }
+        let directory = crate::test_support::tempdir();
+        let pid_file = directory.path().join("overflow-child.pid");
+        let quoted = pid_file.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "$p = Start-Process -FilePath powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep -Seconds 60' -PassThru -WindowStyle Hidden; \
+             $p.Id | Set-Content -LiteralPath '{quoted}'; \
+             Start-Sleep -Milliseconds 200; \
+             [Console]::Out.Write(('x' * {})); \
+             Start-Sleep -Seconds 30",
+            MAX_HOOK_STREAM_OUTPUT_BYTES + 4096
+        );
+        let error = ProcessHooks::new()
+            .with_command(
+                HookEvent::PreToolUse,
+                HookCommand::new(
+                    "powershell",
+                    [
+                        "-NoProfile".to_owned(),
+                        "-NonInteractive".to_owned(),
+                        "-Command".to_owned(),
+                        script,
+                    ],
+                )
+                .timeout(Duration::from_secs(30)),
+            )
+            .run_result(
+                HookEvent::PreToolUse,
+                &json!({"tool_name": "Bash", "tool_input": {}}),
+                &HookContext {
+                    cancelled: &AtomicBool::new(false),
+                    timeout: NO_CALLER_BUDGET,
+                },
+            )
+            .expect_err("output overflow must terminate the hook");
+        assert_eq!(hook_error_kind(&error), Some(HookErrorKind::Failed));
+        assert!(error.to_string().contains("output limit"), "{error:#}");
+        let child_pid = std::fs::read_to_string(&pid_file)
+            .expect("the fixture hook records its child PID")
+            .trim()
+            .parse::<u32>()
+            .expect("fixture PID is numeric");
+        let mut gone = false;
+        for _ in 0..150 {
+            if !crate::lifecycle::windows_process::presence(child_pid).unwrap_or(true) {
+                gone = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            gone,
+            "descendant process {child_pid} survived output-overflow cleanup"
+        );
     }
 }

@@ -2313,7 +2313,8 @@ fn map_log_key(key: &KeyEvent) -> log_viewer::LogPickerKey {
     }
 }
 
-fn map_overlay_key(key: &KeyEvent, rewind: bool) -> InputEvent {    let control = key.modifiers.contains(KeyModifiers::CONTROL);
+fn map_overlay_key(key: &KeyEvent, rewind: bool) -> InputEvent {
+    let control = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
     match key.code {
@@ -2875,6 +2876,7 @@ struct SessionPreview {
     entry: log_selector::LogSessionEntry,
     lines: Vec<String>,
     messages: usize,
+    truncated: bool,
 }
 
 /// The transcript a legacy row restores from. A native row's [`LogSessionEntry::path`]
@@ -3066,13 +3068,20 @@ impl SessionPickerState {
         let Some(entry) = self.selected().cloned() else {
             return false;
         };
-        let Some(PreviewBody { lines, messages }) = self.preview_lines(&entry) else {
+        let Some(PreviewBody {
+            lines,
+            messages,
+            truncated,
+            ..
+        }) = self.preview_lines(&entry)
+        else {
             return false;
         };
         self.preview = Some(SessionPreview {
             entry,
             lines,
             messages,
+            truncated,
         });
         true
     }
@@ -3080,6 +3089,18 @@ impl SessionPickerState {
     fn preview_lines(&self, entry: &log_selector::LogSessionEntry) -> Option<PreviewBody> {
         if !entry.path.as_os_str().is_empty() {
             return self.legacy_preview_lines(&entry.path);
+        }
+        let session_path = crate::session::resolve_session_path(
+            &self.data_dir.join("sessions"),
+            &entry.session_id,
+        )
+        .ok()?;
+        if std::fs::metadata(&session_path)
+            .is_ok_and(|metadata| metadata.len() > resume_preview::NATIVE_PREVIEW_MAX_BYTES)
+        {
+            let mut preview = PreviewBody::default();
+            preview.mark_truncated();
+            return Some(preview);
         }
         let locator = crate::session::SessionLocator::new(&self.data_dir).ok()?;
         let session = locator.load(&entry.session_id).ok()?;
@@ -3099,13 +3120,7 @@ impl SessionPickerState {
 
     /// Preview the legacy main conversation chain without importing or writing it.
     fn legacy_preview_lines(&self, path: &std::path::Path) -> Option<PreviewBody> {
-        let locator = crate::session::SessionLocator::new(&self.data_dir).ok()?;
-        let transcript = locator.read_legacy(path).ok()?;
-        let mut preview = PreviewBody::default();
-        for index in transcript.main_conversation_chain() {
-            preview.push_legacy(&transcript.entries[index]);
-        }
-        Some(preview)
+        resume_preview::legacy_preview(path)
     }
 
     /// Enter `viewMode === "rename"` (`LogSelector.tsx:1122-1125`). The
@@ -3885,11 +3900,21 @@ impl SessionPickerState {
 
         if let Some(preview) = &self.preview {
             let room = usize::from(rows).saturating_sub(4);
-            for row in preview.lines.iter().take(room) {
+            let line_room = room.saturating_sub(usize::from(preview.truncated));
+            for row in preview.lines.iter().take(line_room) {
                 lines.push(Line::from(Span::raw(truncate_to_width(
                     row,
                     width_usize.saturating_sub(2),
                 ))));
+            }
+            if preview.truncated {
+                lines.push(Line::from(Span::styled(
+                    truncate_to_width(
+                        resume_preview::PREVIEW_TRUNCATED_NOTE,
+                        width_usize.saturating_sub(2),
+                    ),
+                    dim.add_modifier(Modifier::ITALIC),
+                )));
             }
             lines.push(Line::default());
             let meta = log_selector::format_log_metadata(
@@ -13456,6 +13481,10 @@ impl InteractiveState {
         // `handlePromptSubmit.ts:178-187` filters the paste store down to the
         // images whose chip survived the edit; the records themselves ride the
         // queued command so the attachment renderer can rebuild the blocks.
+        // Snapshot the draft BEFORE the buffer is cleared: an admission
+        // rejection (queue full / duplicate) must put the text back rather than
+        // discard it.
+        let draft = self.input_snapshot();
         let images = self.retained_image_pastes();
         self.input.clear();
         self.pasted_contents.clear();
@@ -13482,9 +13511,33 @@ impl InteractiveState {
         // inside the one already running.
         let typed_arg = std::mem::take(&mut self.bypass_arg_keys);
         if submission.handler == submit::SubmitHandler::Queue {
-            self.queue
-                .enqueue_user_prompt_with_pasted_contents(&submission.text, images);
-            return InteractiveOutcome::Queued(submission.text);
+            // Bounded admission: the legacy queue is unbounded, so a runaway
+            // producer could grow it without limit. Reject loudly and keep the
+            // draft when the queue is full or the exact prompt is already
+            // pending, instead of silently dropping the submission.
+            return match self.queue.try_enqueue_user_prompt_with_limit(
+                &submission.text,
+                images,
+                crate::command_queue::MAX_PENDING_TURN_COMMANDS,
+            ) {
+                crate::command_queue::PromptEnqueueOutcome::Enqueued(_) => {
+                    InteractiveOutcome::Queued(submission.text)
+                }
+                crate::command_queue::PromptEnqueueOutcome::Duplicate => {
+                    self.restore_input(draft);
+                    self.status = Some("already queued - prompt kept in the editor".into());
+                    InteractiveOutcome::Redraw
+                }
+                crate::command_queue::PromptEnqueueOutcome::Full => {
+                    self.restore_input(draft);
+                    self.status = Some("queue full - prompt kept in the editor".into());
+                    InteractiveOutcome::Redraw
+                }
+                crate::command_queue::PromptEnqueueOutcome::Empty => {
+                    self.restore_input(draft);
+                    InteractiveOutcome::Ignore
+                }
+            };
         }
         if !text.contains(['\r', '\n'])
             && submission.pre_expansion == submission.text
@@ -14177,7 +14230,8 @@ impl InteractiveState {
         InteractiveOutcome::Redraw
     }
 
-    fn apply_stats_dialog(&mut self, event: InputEvent) -> InteractiveOutcome {        let Some(key) = Self::editor_key(event) else {
+    fn apply_stats_dialog(&mut self, event: InputEvent) -> InteractiveOutcome {
+        let Some(key) = Self::editor_key(event) else {
             return InteractiveOutcome::Ignore;
         };
         if key == OverlayKey::Cancel {
@@ -22538,13 +22592,38 @@ fn run_tui(
                                     state.vim.set_mode(vim::VimMode::Insert);
                                 }
                             }
-                            if handled.is_ok()
-                                && let Some(argument) = plan_query
-                                && let Some(command) = state.queue.take_plan_description(&argument)
-                            {
-                                let action = Action::Prompt(command.value.extract_text());
-                                handled = handle(InteractiveRequest::Action(action))
-                                    .and_then(|reply| apply_mode_reply(&mut state, reply));
+                            if let Some(argument) = plan_query.as_deref() {
+                                if handled.is_ok()
+                                    && let Some(command) =
+                                        state.queue.take_plan_description(argument)
+                                {
+                                    let action = Action::Prompt(command.value.extract_text());
+                                    handled = handle(InteractiveRequest::Action(action))
+                                        .and_then(|reply| apply_mode_reply(&mut state, reply));
+                                }
+                                // The `/plan` enable arm queued this description
+                                // for the prompt it was about to start. If the
+                                // handler failed, the description is stale;
+                                // cancel it by origin filter so it cannot run
+                                // later against the un-changed plan state.
+                                if handled.is_err() {
+                                    let cancelled = state.queue.cancel_matching(&|command| {
+                                        command
+                                            .origin
+                                            .as_ref()
+                                            .and_then(|origin| origin["kind"].as_str())
+                                            == Some("plan-description")
+                                            && matches!(
+                                                &command.value,
+                                                crate::command_queue::PromptValue::Text(text)
+                                                    if text == argument
+                                            )
+                                    });
+                                    if !cancelled.is_empty() {
+                                        state.status =
+                                            Some("plan description discarded".into());
+                                    }
+                                }
                             }
                             // The handler is back: stop the pump and fold the
                             // draft/commits into the viewport before it
@@ -23136,6 +23215,9 @@ fn run_tui(
                 }
                 _ => {}
             }
+            // Move the event loop's queue-audit tail to the background sink on
+            // every pass, so an idle TUI cannot leave the bounded buffer full.
+            state.queue.flush_audit();
             // Copy-on-select and `selection:copy` both queue text on the state;
             // the escape sequence is written here, after the event is handled,
             // so the state machine itself never touches stdout.
@@ -25425,7 +25507,11 @@ mod picker_overlay_tests {
             OverlayKey::Tab,
             OverlayKey::Right,
         ] {
-            assert_eq!(picker.apply(key.clone()), InteractiveOutcome::Ignore, "{key:?}");
+            assert_eq!(
+                picker.apply(key.clone()),
+                InteractiveOutcome::Ignore,
+                "{key:?}"
+            );
         }
     }
 
@@ -28221,17 +28307,24 @@ mod interactive_tests {
         for width in [22, 60, 120] {
             state.resize(width, 24);
             let rows = ui::plain_rows(&ui::render(&state, width, now).buffer);
-            let hint = rows
-                .iter()
-                .position(|row| row.contains("? for shortcuts"))
-                .unwrap();
             let effort = rows.iter().position(|row| row.contains("● high"));
+            assert!(
+                effort.is_some(),
+                "the effort level must survive every usable width: {rows:?}"
+            );
             if width == 22 {
-                assert_eq!(
-                    effort, None,
-                    "a narrow frame drops the right segment: {rows:?}"
+                // A 22-column footer cannot carry both the hint and a level,
+                // so the level wins and the hint yields. The important part is
+                // that a bare `●` never replaces the word "high".
+                assert!(
+                    !rows.iter().any(|row| row.trim() == "●"),
+                    "a bare effort badge is ambiguous: {rows:?}"
                 );
             } else {
+                let hint = rows
+                    .iter()
+                    .position(|row| row.contains("? for shortcuts"))
+                    .unwrap();
                 assert_eq!(
                     effort,
                     Some(hint),
@@ -33722,7 +33815,7 @@ mod interactive_tests {
             band.set_draft(&mut output, vec!["> 下一条草稿".into()])
                 .unwrap();
             let rows = band.block_rows();
-            assert_eq!(rows.first().map(String::as_str), Some("● 实时回答"));
+            assert_eq!(rows.first().map(String::as_str), Some("● 实时回答\u{258c}"));
             let rule = "─".repeat(40);
             assert!(rows.iter().any(|row| row == "> 下一条草稿"));
             if rows.iter().any(|row| row == &rule) {
@@ -33790,7 +33883,7 @@ mod interactive_tests {
             let rows = band.block_rows();
             assert_eq!(
                 rows.first().map(String::as_str),
-                Some("● 首段中文"),
+                Some("● 首段中文\u{258c}"),
                 "budget={budget}"
             );
             assert!(rows.len() <= budget, "budget={budget}: {rows:?}");
@@ -33813,7 +33906,12 @@ mod interactive_tests {
             band.footer_rows().is_empty(),
             "the footer took the only prose row"
         );
-        assert_eq!(before, band.block_rows(), "a one-row band's paint changed");
+        assert_eq!(before, ["● streaming"]);
+        assert_eq!(
+            band.block_rows(),
+            ["● streaming\u{258c}"],
+            "the live cursor must not add a row"
+        );
         // With no prose, the busy indicator gets the row.
         let mut quiet = LiveBand::with_rows(80, 1);
         frame_installed(&mut quiet, 0, base);
@@ -37346,6 +37444,140 @@ mod command_queue_submit_tests {
             InteractiveOutcome::Submit("run now".into())
         );
         assert!(state.queue.is_empty());
+    }
+
+    /// Bounded admission at the shared busy submit: a full queue refuses the
+    /// prompt, keeps the buffer verbatim, and reports the rejection.
+    #[test]
+    fn busy_submit_when_full_restores_the_draft_and_reports_it() {
+        let now = Instant::now();
+        let mut state = state();
+        let cap = crate::command_queue::MAX_PENDING_TURN_COMMANDS;
+        for index in 0..cap {
+            state
+                .queue
+                .enqueue_user_prompt(&format!("filler {index}"))
+                .expect("filler is non-empty");
+        }
+        assert_eq!(state.queue.len(), cap);
+        state.busy = true;
+        state.input.set_text("  cannot fit \n");
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Redraw
+        );
+        assert_eq!(state.queue.len(), cap, "a full queue must not grow");
+        assert_eq!(
+            state.input.text(),
+            "  cannot fit \n",
+            "the rejected draft is restored verbatim"
+        );
+        assert!(
+            state
+                .status
+                .as_deref()
+                .is_some_and(|status| status.contains("queue full")),
+            "the status row explains the rejection: {:?}",
+            state.status
+        );
+    }
+
+    /// The identical prompt already pending is not queued twice; the second
+    /// submit restores the draft and reports the duplicate.
+    #[test]
+    fn duplicate_busy_submit_is_rejected_without_growing_the_queue() {
+        let now = Instant::now();
+        let mut state = state();
+        state.busy = true;
+        state.input.set_text("same prompt");
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Queued("same prompt".into())
+        );
+        assert_eq!(state.queue.len(), 1);
+        assert!(state.input.text().is_empty());
+
+        state.input.set_text(" same prompt ");
+        assert_eq!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Redraw
+        );
+        assert_eq!(state.queue.len(), 1, "the original stays queued once");
+        assert_eq!(state.input.text(), " same prompt ");
+        assert!(
+            state
+                .status
+                .as_deref()
+                .is_some_and(|status| status.contains("already queued")),
+            "the status row explains the duplicate: {:?}",
+            state.status
+        );
+    }
+
+    /// Cancellation by UUID and by predicate through the same queue handle the
+    /// TUI shares with the turn host; survivors keep their order.
+    #[test]
+    fn queued_commands_cancel_by_uuid_and_filter() {
+        let mut state = state();
+        for (text, uuid) in [("a", "u-a"), ("b", "u-b")] {
+            state
+                .queue
+                .enqueue_command(crate::command_queue::QueuedCommand {
+                    uuid: Some(uuid.to_owned()),
+                    ..crate::command_queue::QueuedCommand::prompt(text)
+                });
+        }
+        state.queue.enqueue_user_prompt("c").expect("non-empty");
+        assert_eq!(
+            state
+                .queue
+                .cancel_uuid("u-b")
+                .iter()
+                .map(|command| command.value.extract_text())
+                .collect::<Vec<_>>(),
+            ["b"]
+        );
+        assert_eq!(
+            state
+                .queue
+                .cancel_matching(&|command| command.uuid.is_some())
+                .iter()
+                .map(|command| command.value.extract_text())
+                .collect::<Vec<_>>(),
+            ["a"]
+        );
+        assert_eq!(
+            state
+                .queue
+                .snapshot()
+                .iter()
+                .map(|command| command.value.extract_text())
+                .collect::<Vec<_>>(),
+            ["c"]
+        );
+    }
+
+    /// Session reset (the `/clear`, resume/fork and shutdown hook) drops queued
+    /// commands and the audit events that belonged to the old session.
+    #[test]
+    fn session_reset_clears_the_shared_queue() {
+        let now = Instant::now();
+        let mut state = state();
+        state.busy = true;
+        state.input.set_text("stale prompt");
+        assert!(matches!(
+            state.apply(InputEvent::Submit, now),
+            InteractiveOutcome::Queued(_)
+        ));
+        assert_eq!(state.queue.len(), 1);
+        let stale_ops = state.queue.reset_for_session();
+        assert_eq!(
+            stale_ops.len(),
+            1,
+            "the old enqueue audit event is returned"
+        );
+        assert!(state.queue.is_empty());
+        assert!(state.queue.drain_ops().is_empty());
     }
 
     /// A task notification producer uses the queue's own mode and default
@@ -42486,5 +42718,176 @@ mod frame_fit_tests {
             state.apply(InputEvent::Picker(PickerInput::Accept), now),
             InteractiveOutcome::SelectModel(_)
         ));
+    }
+
+    #[test]
+    fn live_prompt_layout_stays_inside_its_width_and_inline_row_budget() {
+        for help_open in [false, true] {
+            for width in [40u16, 60, 80, 120] {
+                for height in [2u16, 3, 4, 6, 8, 12, 24] {
+                    let now = Instant::now();
+                    let mut state = state(width, height);
+                    state.show_welcome = false;
+                    state.help_open = help_open;
+                    state.identity.model = "claude-opus-5".to_owned();
+                    let rendered = ui::render(&state, width, now);
+                    let rows = ui::plain_rows(&rendered.buffer);
+                    assert_eq!(
+                        usize::from(rendered.buffer.area.height),
+                        rows.len(),
+                        "buffer rows disagree at {width}x{height} help={help_open}"
+                    );
+                    assert_eq!(
+                        ui::viewport_height(&state, now),
+                        rendered.buffer.area.height,
+                        "viewport disagrees with the frame at {width}x{height} help={help_open}"
+                    );
+                    assert!(
+                        rows.len() <= ui::inline_row_limit(height),
+                        "frame overran the inline budget at {width}x{height} help={help_open}: {rows:?}"
+                    );
+                    assert!(
+                        rows.iter()
+                            .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                        "row wider than {width} at {width}x{height} help={help_open}: {rows:?}"
+                    );
+                    let text = rows.join("\n");
+                    if height >= 4 && (!help_open || height >= 6) {
+                        assert!(
+                            text.contains("claude-opus-5") && text.contains("high"),
+                            "model/effort vanished at {width}x{height} help={help_open}: {text}"
+                        );
+                    }
+                    if help_open {
+                        if height >= 3 {
+                            assert!(
+                                text.contains("Shortcuts") && text.contains("to close"),
+                                "help title lost at {width}x{height}: {text}"
+                            );
+                        }
+                        if height >= 4 {
+                            assert!(
+                                rows.last()
+                                    .is_some_and(|row| row.starts_with('╰') && row.ends_with('╯')),
+                                "help box lost its closing border at {width}x{height}: {rows:?}"
+                            );
+                        }
+                    } else if height >= 3 {
+                        assert!(
+                            text.contains("? for shortcuts"),
+                            "shortcut footer vanished at {width}x{height}: {text}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_busy_frames_keep_progress_and_the_model_effort_rail_bounded() {
+        let now = Instant::now();
+        for width in [40u16, 60, 80, 120] {
+            for height in [4u16, 6, 8, 12, 24] {
+                let mut state = state(width, height);
+                state.show_welcome = false;
+                state.identity.model = "claude-opus-5".to_owned();
+                state.busy = true;
+                state.progress.begin("call-1", "Bash", now);
+                state.input.set_text("draft");
+                let rendered = ui::render(&state, width, now);
+                let rows = ui::plain_rows(&rendered.buffer);
+                assert_eq!(
+                    ui::viewport_height(&state, now),
+                    rendered.buffer.area.height,
+                    "{width}x{height}"
+                );
+                assert!(
+                    rows.len() <= ui::inline_row_limit(height),
+                    "{width}x{height}: {rows:?}"
+                );
+                assert!(
+                    rows.iter()
+                        .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                    "{width}x{height}: {rows:?}"
+                );
+                let text = rows.join("\n");
+                assert!(text.contains("Bash"), "{width}x{height}: {text}");
+                assert!(
+                    text.contains("high effort requested"),
+                    "{width}x{height}: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transcript_and_dialog_sweeps_stay_inside_the_audited_viewport() {
+        let now = Instant::now();
+        for width in [40u16, 60, 80, 120] {
+            for height in [2u16, 3, 4, 6, 8, 12, 24] {
+                let mut state = state(width, height);
+                for index in 0..20 {
+                    state.push_transcript(TranscriptEntry::user(format!("row {index}")));
+                }
+                state.screen = Screen::Transcript;
+                let rendered = ui::render(&state, width, now);
+                assert_eq!(
+                    rendered.buffer.area.height,
+                    transcript_frame_height(height),
+                    "{width}x{height}: transcript frame"
+                );
+                assert_eq!(
+                    ui::viewport_height(&state, now),
+                    rendered.buffer.area.height,
+                    "{width}x{height}: transcript viewport"
+                );
+                assert!(
+                    rendered.buffer.area.height <= ui::inline_row_limit(height) as u16,
+                    "{width}x{height}: transcript overran the inline budget"
+                );
+                assert!(
+                    ui::plain_rows(&rendered.buffer)
+                        .iter()
+                        .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                    "{width}x{height}: transcript row too wide"
+                );
+            }
+
+            for height in [3u16, 4, 6, 8, 12] {
+                let mut state = state(width, height);
+                state.show_welcome = false;
+                state.open_model_picker(
+                    ModelPickerCatalog {
+                        options: (0..8)
+                            .map(|index| model_picker::ModelPickerOption {
+                                model: Some(format!("model-{index}")),
+                                provider_id: None,
+                                label: format!("Model {index}"),
+                                description: "local catalog entry".to_owned(),
+                                effort: Default::default(),
+                            })
+                            .collect(),
+                        ..Default::default()
+                    },
+                    ModelPickerOrigin::Hotkey,
+                );
+                let rendered = ui::render(&state, width, now);
+                assert!(
+                    rendered.buffer.area.height <= ui::inline_row_limit(height) as u16,
+                    "{width}x{height}: dialog overran the inline budget"
+                );
+                assert_eq!(
+                    ui::viewport_height(&state, now),
+                    rendered.buffer.area.height,
+                    "{width}x{height}: dialog viewport"
+                );
+                assert!(
+                    ui::plain_rows(&rendered.buffer)
+                        .iter()
+                        .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                    "{width}x{height}: dialog row too wide"
+                );
+            }
+        }
     }
 }

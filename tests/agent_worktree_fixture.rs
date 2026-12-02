@@ -184,7 +184,7 @@ fn cli(dir: &Path, url: &str) -> Output {
     }
 }
 
-fn result<'a>(request: &'a Value, id: &str) -> &'a str {
+fn result(request: &Value, id: &str) -> String {
     let block = request["messages"]
         .as_array()
         .unwrap()
@@ -194,7 +194,18 @@ fn result<'a>(request: &'a Value, id: &str) -> &'a str {
         .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == id)
         .unwrap_or_else(|| panic!("missing result {id}: {request}"));
     assert_ne!(block["is_error"], true, "result {id}: {block}");
-    block["content"].as_str().unwrap()
+    // A tool result may be carried as a plain string or as an array of text
+    // blocks (the executor's `content_blocks` handoff). The worktree report is
+    // what this fixture checks, so flatten both shapes to text.
+    match &block["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        other => panic!("unexpected tool result content for {id}: {other}"),
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) {

@@ -5,25 +5,70 @@
 
 ---
 
+## 2026-12 continuous hardening iteration (unreleased follow-up)
+
+This addendum records changes and clarifications made after the v0.2.0
+snapshot. It does not rewrite the release itself.
+
+- TUI: busy turns keep a live draft and prompt queue, cancellation stops only
+  the in-flight request, and the effort chip distinguishes the sent request
+  from a pending `/effort` change.
+- Models and effort: capability tiers, opaque deployment IDs, environment
+  precedence, capability-checked thinking budgets, and final-wire effort
+  reporting are documented against the current implementation.
+- Safety: agent worktree cleanup fails closed; transport, background-job,
+  cron, MCP, plugin, and skill limits are explicit; credential files use
+  DPAPI plus a hardened DACL, and OAuth refresh now has both an in-process
+  single-flight and an `oauth.refresh.lock` cross-process lock.
+
+- The TUI busy turn is now usable while a request is running on Windows:
+  drafts stay editable, `Enter` queues the next prompt, and `Esc`/`Ctrl+C`
+  cancel only the live request. The status row shows the last sent effort and
+  any pending `/effort` change separately.
+- MCP runtime discovery and execution cover stdio, HTTP, SSE, and WebSocket,
+  including IDE SSE/WS and claude.ai proxy entries. The Rust-only explicit
+  config helpers remain stdio-oriented.
+- Clean agent worktrees are removed on early returns, panics, launch failures,
+  and background settlement; dirty or ahead worktrees are kept and reported.
+- `oauth.json` and `github_token.json` use a current-user DPAPI envelope and a
+  hardened Windows file DACL. The MCP OAuth/IDP store remains a separate
+  plaintext JSON file and is not covered by that writer.
+- Plugin bundles, skills, MCP servers, and background jobs are documented
+  against their current size, timeout, trust, path, and retention limits.
+- The build and test flow documents `bin/claudex.cjs`, the Node launcher
+  suite, the `python`-on-PATH fixture requirement, and target-directory
+  handling through `CLAUDEX_BINARY`.
+- Documentation paths and commands now match the current tree (`rust/tty/`,
+  `rust/tools/`, `rust/mcp/`); the historical `tty_modules/` and
+  `bun run legacy:dev` claims are removed.
+
+---
+
 ## 🎯 Major Improvements
 
 ### Code Quality & Maintainability
 - **Unwrap Elimination**: Converted ~100 `.unwrap()` calls to proper `Result<T, E>` error handling
-- **TUI Modularization**: Split 36,000-line tty.rs into focused modules (input, output, encoding, windows)
+- **TUI Modularization**: `rust/tty.rs` is the UI root and state/event loop;
+  focused surfaces live under `rust/tty/` (renderer/UI, dialogs, keybindings,
+  markdown, stats, themes, and input helpers)
 - **MCP Refactoring**: Modularized MCP implementation for better testability
 
 ### Documentation
-- **Comprehensive CLAUDE.md**: 150+ lines documenting architecture, conventions, testing
-- **Rustdoc Generation**: Full API documentation with 205 doc warnings resolved
+- **Architecture and contribution docs**: `ARCHITECTURE.md`, `CONTRIBUTING.md`,
+  and `README.md` describe the current module map, flows, tests, and boundaries
+- **Rustdoc Generation**: `cargo doc --all-features --no-deps` builds from the
+  binary crate; CI gates broken intra-doc links
 - **Performance Guide**: BENCHMARKS.md with profiling and optimization guidance
 
 ### Performance Infrastructure
-- **Criterion.rs Benchmarks**: 4 benchmark suites covering:
+- **Criterion.rs Benchmarks**: Benchmark targets cover:
   - API calls (JSON serialization/deserialization, schema validation)
   - Command parsing and execution
   - MCP tool protocol operations
   - Session metadata and history operations
-- **CI Integration**: Automated benchmark regression detection
+  - Compilation, concurrency, and performance-monitoring overhead
+- **CI Integration**: Benchmark jobs run and upload results; automatic
+  threshold enforcement is still a TODO in the workflow
 - **Baseline Recording**: Performance baselines for future optimization tracking
 
 ### Authentication
@@ -40,8 +85,11 @@
 - **Documentation**: 2m 51s (171 seconds)
 
 ### Binary Size
-- **Debug**: 34MB (bin/claudex.exe)
-- **Release**: 36MB (E:\cargo-target/release/claudex.exe)
+- **Debug**: measured size from the v0.2.0 snapshot; path is Cargo's
+  `target_directory` plus `debug\claudex.exe`
+- **Release**: measured size from the v0.2.0 snapshot; path is Cargo's
+  `target_directory` plus `release\claudex.exe` (or the target-triple
+  subdirectory)
 
 ### Runtime Benchmarks (averages)
 - **JSON Serialization**: 2.58 µs (large requests)
@@ -60,8 +108,8 @@
 ### Code Metrics
 - **Files Changed**: 50+
 - **Lines Modified**: ~15,000+
-- **Warnings Cleaned**: 2,904 warnings addressed
-- **Tests**: Compilation successful (integration testing ongoing)
+- **Tests**: The current tree carries unit, integration, nextest, PTY, and
+  launcher suites; see README/CONTRIBUTING for prerequisites
 
 ### Dependencies
 - Criterion.rs 0.5 for benchmarking
@@ -85,9 +133,11 @@
 None. This release is fully backward compatible with v0.1.0.
 
 ### Known Issues
-- 2,904 compiler warnings (mostly unused code, FFI signature mismatches)
-- Some test compilation errors being addressed
-- Documentation link ambiguity warnings
+- The TUI second pass is incomplete (account catalogs and some interactive
+  pickers).
+- The MCP OAuth/IDP store remains a plaintext JSON file outside the
+  DPAPI/DACL credential writer.
+- Benchmark regression thresholds are documented but not enforced by CI yet.
 
 ### Migration Guide
 No migration required. Existing configurations and data remain compatible.
@@ -128,19 +178,26 @@ This release represents collaborative work across multiple parallel development 
 # From source
 git clone https://github.com/claudex/claudex
 cd claudex
-cargo build --release
+cargo build --locked --release --bin claudex
 
-# Binary available at ./bin/claudex.exe (Windows)
+# Binary is at target\release\claudex.exe (Windows)
+# unless CARGO_TARGET_DIR or --target-dir selects another root
 ```
+
+`bin/claudex.cjs` is the tracked Node launcher. It defaults to
+`target\release\claudex.exe`; set `CLAUDEX_BINARY` (or
+`CLAUDEX_NATIVE_BINARY`) when Cargo uses a custom target directory or target
+triple.
 
 ---
 
 ## 📚 Documentation
 
-- **API Docs**: E:\cargo-target\doc\claudex\index.html
-- **Architecture**: CLAUDE.md
+- **API Docs**: `cargo doc --all-features --no-deps`; output is under Cargo's
+  `target_directory\doc\claudex\`
+- **Architecture**: ARCHITECTURE.md
 - **Performance**: BENCHMARKS.md
-- **Contributing**: See documentation session notes
+- **Contributing**: CONTRIBUTING.md
 
 ---
 

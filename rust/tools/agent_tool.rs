@@ -2240,7 +2240,7 @@ mod tests {
             .expect("Explore");
         let input = parse_agent_tool_input(&input(json!({
             "subagent_type": "Explore",
-            "model": "haiku",
+            "model": "Lab/Scout:v2",
         })))
         .expect("valid input");
         let mut context = context();
@@ -2250,7 +2250,7 @@ mod tests {
         let request = build_request(&definition, &input, &context);
         assert_eq!(request.agent_type, "Explore");
         assert_eq!(request.prompt, "the work");
-        assert_eq!(request.model.as_deref(), Some("haiku"));
+        assert_eq!(request.model.as_deref(), Some("Lab/Scout:v2"));
         assert_eq!(request.model_tier, None);
         assert_eq!(request.cwd, PathBuf::from("/work"));
         assert_eq!(

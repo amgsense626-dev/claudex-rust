@@ -16,7 +16,7 @@ A Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completions endpoin
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** - System design, module structure, and data flow
 - **[CONTRIBUTING.md](CONTRIBUTING.md)** - Development setup, coding standards, and contribution workflow
 - **[CHANGELOG.md](CHANGELOG.md)** - Version history and release notes
-- **[API Documentation](https://docs.rs/claudex)** - Generated rustdoc for public APIs
+- **Local rustdoc** - Build with `cargo doc --all-features --no-deps`
 
 ## Features
 
@@ -35,7 +35,7 @@ A Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completions endpoin
 - WebSocket remote sessions
 - OAuth PKCE authentication flow
 - Hooks system (command, HTTP)
-- Plugin system (prompt-only, local/remote sources)
+- Plugin system (commands, skills, hooks and MCP declarations from local/remote sources)
 - Slash commands for common workflows
 
 **Migration Status**: The Rust migration is in progress. The executable in this checkout is the Rust CLI; the remaining TypeScript files under `src/` are historical reference material, not a runnable fallback. See [CHANGELOG.md](CHANGELOG.md) for detailed feature status.
@@ -58,7 +58,7 @@ To start the TUI, omit `-p` in the same interactive PowerShell window:
 cargo run --locked -- --api-format $apiFormat --base-url $baseUrl --model $deployment
 ```
 
-**TUI behavior.** The TUI starts only when both stdin and stdout are terminals; set `CLAUDEX_PLAIN_REPL=1` for the line-oriented interface. At the prompt, `Enter` sends and queues a message while a reply is streaming; `F6` opens multiline editing; `Shift+Tab` (or `Alt+M`) cycles the permission mode without interrupting the reply; `?` opens shortcut help; `Ctrl+O` opens the read-only transcript; and `PgUp` holds a snapshot of the answer that is still arriving. The current TUI is the first pass: the second pass, including account catalogs, live cancellation, and some remaining interactive pickers, is still migration work and is not claimed as complete.
+**TUI behavior.** The TUI starts only when both stdin and stdout are terminals; set `CLAUDEX_PLAIN_REPL=1` for the line-oriented interface. At the prompt, `Enter` sends and queues a message while a reply is streaming; `F6` opens multiline editing; `Shift+Tab` (or `Alt+M`) cycles the permission mode without interrupting the reply; `?` opens shortcut help; `Ctrl+O` opens the read-only transcript; and `PgUp` holds a snapshot of the answer that is still arriving. While a turn is live, `Esc` or `Ctrl+C` cancels the request without discarding the draft or queued prompts; a request parked in a blocking socket read stops at its next cancellation check. Account catalogs and some remaining interactive pickers are still migration work and are not claimed as complete.
 
 - **Write a draft:** Press `F6` before typing or pasting. `Enter` inserts a line; `Tab` inserts four spaces and `Shift+Tab` removes up to four leading spaces. Press `Esc` or `F6` to return to the prompt without sending. Drafts also work while a reply is streaming. If your terminal intercepts `F6`, rebind `chat:toggleMultiline` in the `Chat` context; `?` and `/help` show the active binding.
 - **Keep typing after sending:** On Windows, start your next message as soon as you press `Enter`. During a reply, `Enter` queues the message; unsubmitted text and its cursor stay in the editor when the next reply starts or finishes.
@@ -100,8 +100,13 @@ Rust 1.98+ is required (the minimum version declared by `Cargo.toml`). `rust/mai
 cargo build --locked --release --bin claudex
 cargo run --locked --release --bin claudex -- --help
 cargo test --locked
-cargo fmt --check
+cargo fmt -- --check
 ```
+
+**Test prerequisites.** The test suite spawns fixture processes by name:
+
+- `python` (Python 3.8+) must be on `PATH`. The Windows PTY acceptance suite in `tests\tui_pty_acceptance.rs` (including prompt/transcript editor handoff and terminal copy/clipboard cases), permission-prompt tests, and many MCP fixtures declare `"command": "python"`. The Windows `py` launcher alone does not satisfy that declaration.
+- Node 24+ must be on `PATH`. `cargo test --locked` runs `tests\package_launcher_fixture.rs`, which invokes Node, and the launcher-only suite is `node --test tests\package_launcher.test.cjs`. CI installs Node 24 before both.
 
 **Clean-environment tests.** Tests that resolve model names, effort, fast mode, or credentials read the process environment. A desktop shell that injects `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, or `DOGE_*` values can make unrelated tests fail before product code runs. Remove those variables for a representative run; on Windows PowerShell use `Remove-Item Env:NAME -ErrorAction SilentlyContinue` rather than `env -i`. Use `scripts\test.bat serial` for the process-global, loopback, and timing-sensitive groups. See [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment) for the full cleanup and group list.
 
@@ -128,7 +133,13 @@ scripts\tui_snapshots.bat generate target\release\claudex.exe       # recapture 
 
 For the release TUI, run `cargo run --locked --release --bin claudex` from an interactive terminal without `-p`. Set `$env:CLAUDEX_PLAIN_REPL = "1"` to request the line-oriented interface instead.
 
-Cargo reports its configured output root as `target_directory` in `cargo metadata --format-version 1 --no-deps`. A native build normally puts the binary under `release\claudex.exe` inside that root; a configured target triple adds a target-specific directory. The release helper below prints the actual executable reported by Cargo. It does not replace the tracked `bin\claudex.exe`.
+Cargo reports its configured output root as `target_directory` in `cargo metadata --format-version 1 --no-deps`. A native build normally puts the binary under `release\claudex.exe` inside that root; a configured target triple adds a target-specific directory. The release helper below prints the actual executable reported by Cargo.
+
+### Native launcher and target directory
+
+`bin/claudex.cjs` is the tracked Node launcher. It is Windows-only and resolves `CLAUDEX_BINARY`, then `CLAUDEX_NATIVE_BINARY`, then `<package root>\target\release\claudex.exe`. It does not search `PATH` or `PATHEXT`, and it forwards arguments, stdio, signals, and the child exit status. The launcher's default path is fixed at `target\release`, so if Cargo uses `CARGO_TARGET_DIR`, `--target-dir`, or a target-triple subdirectory, set `CLAUDEX_BINARY` to the reported executable before launching. The same rule applies to `scripts\tui_snapshots.bat`, which otherwise looks under `target\release` and then `target\debug`; pass the binary explicitly when those are not the active Cargo output.
+
+The release helper does not create `bin\claudex.exe` or modify the tracked launcher.
 
 ### Local release and historical package metadata
 
@@ -139,7 +150,7 @@ Cargo reports its configured output root as `target_directory` in `cargo metadat
 
 Run the printed executable with `--help`, or install with Cargo as shown above. The helper neither installs the executable nor publishes a package.
 
-The npm manifest is a historical reference, not a working installation method for this checkout. `package.json` maps `claudex启动` to `bin/claudex.cjs` and `claudex-legacy` to `src/bootstrap-entry.ts`; neither entry file is present. Some manifest scripts are Cargo wrappers, but the Rust CLI does not require npm, Bun, or the historical TypeScript runtime.
+The npm manifest is a historical reference, not a working installation method for this checkout. `package.json` maps `claudex启动` to `bin/claudex.cjs` (a tracked launcher that expects a built native Windows binary) and `claudex-legacy` to `src/bootstrap-entry.ts`, which is not present. Some manifest scripts are Cargo wrappers, but the Rust CLI does not require npm, Bun, or the historical TypeScript runtime.
 
 ## CI/CD Pipeline
 
@@ -151,15 +162,15 @@ The [CI](.github/workflows/ci.yml), [security](.github/workflows/security.yml), 
 
 - **cargo-audit**: Scans dependencies for known security vulnerabilities from the RustSec Advisory Database. Runs on every PR/push and weekly on schedule.
 - **cargo-deny**: Enforces dependency policies (licenses, sources, duplicates, advisories).
-- **Security-focused clippy**: Checks `suspicious`, `perf`, and `correctness` lints on Windows and denies `unwrap_used` and `expect_used`.
+- **Security-focused clippy**: Runs `suspicious`, `perf`, and `correctness` lints on Windows with `-D clippy::unwrap_used -D clippy::expect_used`. This step is advisory today (`continue-on-error: true`) because of pre-existing debt; `cargo-audit` and `cargo-deny` remain blocking.
 - **Unsafe block monitoring**: Tracks usage of unsafe code blocks.
 
 ### Quality Gates
 
 **Workflow**: `.github/workflows/quality.yml`
 
-- **Code formatting**: `cargo fmt -- --check` ensures consistent code style.
-- **Clippy lints**: Runs the all-feature/all-target configuration shown in `.github/workflows/quality.yml`, including pedantic and nursery warning groups.
+- **Code formatting**: `cargo fmt -- --check` checks style. It is advisory until the existing formatting debt is cleared.
+- **Clippy lints**: Runs the all-feature/all-target configuration shown in `.github/workflows/quality.yml`, including pedantic and nursery warning groups. It is advisory for the same reason.
 - **Code coverage**: The workflow generates `cargo-llvm-cov` reports and checks the configured 70% threshold.
 - **Code metrics**: Tracks lines of code, complexity, and binary bloat with `tokei` and `cargo-bloat`.
 
@@ -168,10 +179,11 @@ The [CI](.github/workflows/ci.yml), [security](.github/workflows/security.yml), 
 **Workflow**: `.github/workflows/ci.yml`
 
 - The Windows runner builds the release executable and runs unit and integration tests.
+- A Node 24 step runs `node --test tests/package_launcher.test.cjs`; the Rust suite separately runs `tests/package_launcher_fixture.rs`, so both the launcher-only and compiled-binary paths are covered.
 - A serial lane reruns the process-global, loopback-socket, and timing-sensitive groups with `--test-threads=1`; these are listed in [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment). The default parallel job skips the three background-shell tests and the status cwd lookup by name so the serial lanes own them.
 - A nextest lane runs the binary unit tests under `.config/nextest.toml`, which supplies slow-timeouts and the serial shell/plan/worktree/voice/MCP-loopback groups. It uploads `junit.xml` and has no retries.
 - Jobs clear host-injected `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, and `DOGE_*` variables before running tests, so a developer shell or runner image cannot change model/effort/credential resolution.
-- The documentation job runs `cargo doc` with `-D warnings` on Windows. The package has no library doctests; `cargo test --all-features` includes eligible doctests automatically if a library is added.
+- The documentation job runs `cargo doc --locked --all-features --no-deps --document-private-items` on Windows with `RUSTDOCFLAGS=-D rustdoc::broken_intra_doc_links`. The package has no library doctests; `cargo test --all-features` includes eligible doctests automatically if a library is added.
 
 ### Running Checks Locally
 
@@ -188,6 +200,9 @@ cargo clippy --all-features --all-targets -- -D warnings
 # Run the grouped suite with slow-timeouts (install once)
 cargo install cargo-nextest --locked
 cargo nextest run --locked --all-features -E 'binary(claudex)'
+
+# Run the Node launcher suite (Node 24+)
+node --test tests/package_launcher.test.cjs
 
 # Compare the TUI goldens (Windows ConPTY; build the binary first)
 scripts\tui_snapshots.bat check
@@ -308,7 +323,8 @@ missing keychain support instead of silently selecting stale plaintext data.
 Cargo's `claudex` binary is the Rust-native primary entry point. Its core
 chain is bootstrap classification, clap parsing, provider-independent
 validation, settings resolution, Anthropic/OpenAI requests, Rust-native
-session state, local tools, MCP stdio discovery/execution, hooks, and result
+session state, local tools, MCP discovery/execution across stdio, HTTP, SSE and
+WebSocket transports, hooks, and result
 output. Rust also owns local prompt-plugin and marketplace lifecycle
 operations, background jobs, Git worktrees, direct-connect `open`, and a
 headless SSH prompt path. The Windows interactive terminal UI is implemented in Rust. Start it from a terminal, without `-p` or a redirected stdin/stdout. Set `CLAUDEX_PLAIN_REPL=1` if you prefer the line-oriented interface.
@@ -320,8 +336,8 @@ and terminal handoff. Paste references, history, stash and undo carry their inpu
 metadata through that workflow. Verification uses fixture editor processes and
 recorded terminal effects, not real GUI applications or a full physical-terminal
 comparison. Alt+P and `/model` now use a production model-picker host with
-source-measured provider/effort selection and duplicate-key navigation. Account
-catalogs, live cancellation and remaining interactive surfaces still require
+source-measured provider/effort selection and duplicate-key navigation.
+Account catalogs and a few remaining interactive surfaces still require
 migration.
 
 Ordinary Rust requests now assemble the external default system-prompt
@@ -331,11 +347,12 @@ append/resume metadata are separate from generated request-only context.
 Auto-memory defaults use the native home, read legacy indexes without changing
 them, and honor valid explicit non-legacy directory overrides. Full memory
 permissions/extraction, conditional attachments and API framing/cache metadata
-remain unfinished. Detailed acceptance is in `docs/rust-rewrite/PROGRESS.md`.
+remain unfinished. The detailed migration acceptance ledger is not present in
+this checkout.
 
 Rust session operations are explicit and local: `--continue` selects the newest valid Rust session, `--resume ID` loads a Rust session by ID, `--fork-session --resume ID --session-id NEW_ID` copies its messages into a new lineage, and `--rewind-to N --resume ID` truncates to a message checkpoint before the next request. Damaged newest Rust files are skipped read-only while searching; discovery never renames or writes legacy files. Legacy JSONL is not an implicit fallback. Use `--migrate-session PATH` (and, when the transcript has no session ID, `--session-id NEW_ID`) to request a one-way, collision-checked import. Text user/assistant entries are converted; tool blocks, progress, hooks, sidechains, and other entries without a lossless Rust representation are reported as migration warnings or abort the import, never silently flattened. The source JSONL remains unchanged.
 
-`text` output is plain text. `json` and `stream-json` emit a stable Rust result envelope. `stream-json` is final-result NDJSON plus opt-in tool/partial events; it is not a byte-for-byte legacy event stream. Provider HTTP status, provider error body/type, connection, timeout, empty-text, and unsupported tool-only/reasoning-only responses are surfaced as diagnostics. Browser OAuth login is available through `claudex auth login`, which runs the PKCE authorize URL and captures the redirect on a loopback listener; legacy's post-login bookkeeping (profile/roles fetch, Console API-key creation, `oauthAccount`) is not ported, so a Console-account sign-in yields a bearer token rather than an API key; other unported services such as interactive SSH/auth proxy flows, remote-control transport, update/install, tmux, Chrome/computer-use, and unsupported plugin component types return an unavailable error and a non-zero exit status. `doctor`, `config`, MCP stdio, local tools, prompt-only plugins, local marketplace lifecycle, GitHub/Git/npm/pip plugin sources, background jobs, worktrees, headless SSH, and direct-connect server sessions are available.
+`text` output is plain text. `json` and `stream-json` emit a stable Rust result envelope. `stream-json` is final-result NDJSON plus opt-in tool/partial events; it is not a byte-for-byte legacy event stream. Provider HTTP status, provider error body/type, connection, timeout, empty-text, and unsupported tool-only/reasoning-only responses are surfaced as diagnostics. Browser OAuth login is available through `claudex auth login`, which runs the PKCE authorize URL and captures the redirect on a loopback listener; legacy's post-login bookkeeping (profile/roles fetch, Console API-key creation, `oauthAccount`) is not ported, so a Console-account sign-in yields a bearer token rather than an API key; other unported services such as interactive SSH/auth proxy flows, full interactive remote-control transport, update/install/rollback service parity, tmux, Chrome/computer-use CLI integration, and unsupported plugin component types return an unavailable error and a non-zero exit status. `doctor`, `config`, MCP transports, local tools, prompt/command plugins, local marketplace lifecycle, GitHub/Git/npm/pip plugin sources, background jobs, worktrees, headless SSH, and direct-connect server sessions are available.
 
 Background requests are available in print mode through `claudex --background -p
 "prompt"`. Use `claudex ps`, `claudex logs ID`, `claudex logs ID --follow`,
@@ -367,6 +384,9 @@ Shell completion scripts are available through
 `CLAUDE_CODE_OAUTH_REFRESH_TOKEN` and stores the resulting Rust bearer
 credentials under the Claudex config directory. `claudex auth logout` clears
 that Rust-managed file (environment variables remain owned by the parent shell),
+and CLI-managed `oauth.json`/`github_token.json` files are protected with
+current-user DPAPI and a hardened Windows ACL. The separate MCP OAuth/IDP JSON
+store is not yet covered by that writer.
 `claudex provider set INDEX|ID` edits a provider's non-secret API format, base
 URL, default model, token limit, or API-key environment variable; raw API keys
 are rejected and must remain in the named environment variable. `/model NAME` switches the active model
@@ -386,12 +406,14 @@ it does not execute shell substitutions or modify files locally.
 the model/agent must perform any settings changes explicitly.
 `/init-verifiers` expands to the legacy verifier-skill setup prompt; it does
 not install tools or claim files were written locally.
-`/insights`, `/commit`, and `/commit-push-pr` remain explicit unavailable
-boundaries because their legacy implementations perform complex analytics or
-git/PR side effects not yet ported.
-`/cost`, `/stats`, and `/usage` also fail explicitly: Rust sessions do not yet
-persist the provider usage/cost and account-limit data required for equivalent
-reports.
+`/insights` runs the Rust report path in `rust/insights.rs`; `/commit` and
+`/commit-push-pr` expand to prompt templates and leave the git/PR work to the
+model and tools rather than running `gh` locally. `/cost` reports the live
+process accounting and per-model usage. `/stats` aggregates the Rust session
+store plus legacy stats files, with the interactive panel handling tabs, date
+ranges, source switching, and copy. `/usage` requires a claude.ai subscription;
+it renders `usage.json`/`limits.json` when present and otherwise says that plan
+limits are not queried by the Rust CLI.
 `--add-dir PATH` adds an additional validated
 workspace root for local tools without widening access outside the declared
 roots. `/resume SESSION_ID` restores a Rust-native session by explicit ID;
@@ -425,27 +447,34 @@ until a fresh login or refresh succeeds. `/init` is a prompt-only migration of
 the legacy static codebase-analysis prompt: the model may create or improve
 `CLAUDE.md`, while Rust does not claim to have written the file itself. The
 new interactive NEW_INIT questionnaire and optional skills/hooks setup remain
-unavailable. These commands never print API key values. MCP stdio discovery and local plugin
-metadata discovery are available, including local stdio MCP servers declared
-by a plugin manifest or `.mcp.json`, local command/HTTP hooks from
-`hooks/hooks.json`, and GitHub/Git/npm/pip plugin sources. Prompt/agent hooks,
-URL plugin sources, LSP, remote MCP, and native component activation remain
-unavailable.
+unavailable. These commands never print API key values. MCP discovery and local plugin
+metadata discovery are available, including stdio, SSE, HTTP and WebSocket MCP
+servers declared by a plugin manifest or `.mcp.json`; MCP OAuth/IDP
+authentication and health checks use the same transport layer. Local
+command/HTTP hooks from `hooks/hooks.json` and GitHub/Git/npm/pip plugin
+sources are also available. Prompt and agent hooks run through the production
+model-hook transport. The LSP tool is advertised only when `ENABLE_LSP_TOOL` is
+truthy and a configured LSP server is connected. Arbitrary archive-URL plugin
+sources and native component activation remain unavailable.
 Interactive `/plan` switches the active process to a conservative read-only
 tool policy (reads remain allowed; writes, process tools, and MCP tools are
 denied). Rust text mode does not yet persist or open the legacy plan file, and
 it does not auto-submit a follow-up planning request; `/plan open` reports that
 boundary explicitly.
-For an explicit stdio config file, `claudex mcp add CONFIG NAME -- COMMAND
-[ARGS...]`, `claudex mcp get CONFIG NAME`, `claudex mcp remove CONFIG NAME`,
+The standard MCP verbs manage transport-aware server configuration:
+`claudex mcp add --transport stdio|sse|http NAME ...`,
+`claudex mcp add-json`, `claudex mcp list`, `claudex mcp get`, and
+`claudex mcp remove` operate on the user, local, or project scopes. Runtime
+startup discovery and connections additionally support WebSocket, IDE SSE/WS,
+and claude.ai proxy entries, with OAuth/IDP flows for remote servers.
+The Rust-only explicit-config helpers are stdio-oriented:
+`claudex mcp add CONFIG NAME -- COMMAND [ARGS...]`,
+`claudex mcp get CONFIG NAME`, `claudex mcp remove CONFIG NAME`,
 `claudex mcp list CONFIG`, `claudex mcp prompts CONFIG`,
 `claudex mcp resources CONFIG`, `claudex mcp prompt CONFIG SERVER NAME
-[ARGS_JSON]`, and `claudex mcp resource CONFIG SERVER URI`
-manage and inspect the Rust-supported MCP subset; remote HTTP/SSE and OAuth
-scope management remain unavailable. Prompt/resource discovery and reads are
-read-only;
-`mcp get` reports only metadata and
-environment/header names, never secret values.
+[ARGS_JSON]`, and `claudex mcp resource CONFIG SERVER URI`.
+Prompt/resource discovery and reads are read-only; `mcp get` reports only
+metadata and environment/header names, never secret values.
 
 For development and installation, use the [Cargo instructions](#build). The manifest's `dev` and `start` scripts delegate to Cargo; its historical `legacy:*` scripts do not provide a second runnable TUI.
 

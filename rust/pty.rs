@@ -17,10 +17,13 @@
 use std::ffi::{OsStr, OsString, c_void};
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+
+use crate::lifecycle::windows_process::JobHandle;
 
 /// `EXTENDED_STARTUPINFO_PRESENT` is 0x0008_0000, **not** 0x0001_0000.
 ///
@@ -50,6 +53,12 @@ const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
 const MAX_PIPE_BYTES: usize = 64 * 1024;
+const IO_CHUNK_BYTES: usize = 4 * 1024;
+const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CAPTURED_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
+/// A caller that writes to a child which is not reading must not park this
+/// thread forever on a full ConPTY input pipe.
+pub const DEFAULT_INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const DEFAULT_COLUMNS: u16 = 120;
 const DEFAULT_ROWS: u16 = 30;
 const MIN_COLUMNS: u16 = 2;
@@ -202,6 +211,7 @@ unsafe extern "system" {
         written: *mut u32,
         overlapped: *mut c_void,
     ) -> i32;
+    fn CancelSynchronousIo(thread: *mut c_void) -> i32;
     fn PeekNamedPipe(
         handle: *mut c_void,
         buffer: *mut c_void,
@@ -211,6 +221,16 @@ unsafe extern "system" {
         left: *mut u32,
     ) -> i32;
     fn GetLastError() -> u32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn DuplicateHandle(
+        source_process: *mut c_void,
+        source_handle: *mut c_void,
+        target_process: *mut c_void,
+        target_handle: *mut *mut c_void,
+        desired_access: u32,
+        inherit_handle: i32,
+        options: u32,
+    ) -> i32;
     #[allow(clashing_extern_declarations)]
     fn GetStdHandle(which: i32) -> *mut c_void;
 }
@@ -223,6 +243,8 @@ const FILE_SHARE_READ: u32 = 0x0000_0001;
 const FILE_SHARE_WRITE: u32 = 0x0000_0002;
 const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+const ERROR_NOT_FOUND: i32 = 1168;
 const INVALID_HANDLE_VALUE: isize = -1;
 const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
 
@@ -310,10 +332,13 @@ pub struct PtySession {
     process: *mut c_void,
     thread: *mut c_void,
     process_id: u32,
+    job: Option<JobHandle>,
     input_write: *mut c_void,
     output_read: *mut c_void,
     size: PtySize,
     child: ChildState,
+    output_truncated: bool,
+    input_write_pending: Option<std::thread::JoinHandle<()>>,
 }
 
 // The session owns raw handles.  It is not marked Send/Sync: every method
@@ -381,6 +406,9 @@ impl PtySession {
             unsafe { CreatePseudoConsole(size.coord(), input_read, output_write, 0, &mut console) };
         if console.is_null() || hr != 0 {
             unsafe {
+                if !console.is_null() {
+                    ClosePseudoConsole(console);
+                }
                 close_if_live(input_read);
                 close_if_live(input_write);
                 close_if_live(output_read);
@@ -569,21 +597,35 @@ impl PtySession {
         }
         if process_info.process.is_null() || process_info.thread.is_null() {
             unsafe {
+                if !process_info.process.is_null() {
+                    TerminateProcess(process_info.process, 1);
+                    close_if_live(process_info.process);
+                }
+                if !process_info.thread.is_null() {
+                    close_if_live(process_info.thread);
+                }
                 ClosePseudoConsole(console);
                 close_if_live(input_write);
                 close_if_live(output_read);
             }
             bail!("pty child process created without handles");
         }
+        let job = match JobHandle::kill_on_close() {
+            Ok(job) if job.assign(process_info.process).is_ok() => Some(job),
+            _ => None,
+        };
         Ok(Self {
             console,
             process: process_info.process,
             thread: process_info.thread,
             process_id: process_info.process_id,
+            job,
             input_write,
             output_read,
             size,
             child: ChildState::Running,
+            output_truncated: false,
+            input_write_pending: None,
         })
     }
 
@@ -613,27 +655,128 @@ impl PtySession {
 
     /// Write keystrokes to the child's console input.
     pub fn write_input(&mut self, bytes: &[u8]) -> Result<usize> {
+        self.write_input_timeout(bytes, DEFAULT_INPUT_WRITE_TIMEOUT)
+    }
+
+    /// Write keystrokes with an explicit deadline. The actual `WriteFile`
+    /// runs on a helper thread because a full anonymous pipe has no supported
+    /// overlapped-write path. At most one timed-out writer may remain pending;
+    /// another call fails fast until it unblocks and exits.
+    pub fn write_input_timeout(&mut self, bytes: &[u8], timeout: Duration) -> Result<usize> {
         if self.child != ChildState::Running || self.try_wait()?.is_some() {
             bail!("pty child is no longer running; cannot write input");
         }
         if bytes.is_empty() {
             return Ok(0);
         }
-        let mut written: u32 = 0;
-        // SAFETY: `bytes` is a live slice; `written` is a live u32 out-param.
-        let ok = unsafe {
-            WriteFile(
-                self.input_write,
-                bytes.as_ptr() as *const c_void,
-                bytes.len() as u32,
-                &mut written,
-                std::ptr::null_mut(),
-            ) != 0
-        };
-        if !ok {
-            return Err(io::Error::last_os_error()).context("could not write to pty input pipe");
+        if bytes.len() > MAX_WRITE_BYTES {
+            bail!("pty input exceeds the {MAX_WRITE_BYTES}-byte limit");
         }
-        Ok(written as usize)
+        if timeout.is_zero() {
+            bail!("pty input write timeout must be greater than zero");
+        }
+        self.reap_finished_input_writer();
+        if self.input_write_pending.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a previous pty input write is still blocked",
+            ))
+            .context("could not write to pty input pipe");
+        }
+
+        let receiver = self.start_input_writer(bytes)?;
+
+        match receiver.recv_timeout(timeout) {
+            Ok(Ok(written)) => {
+                self.finish_input_writer();
+                Ok(written)
+            }
+            Ok(Err(error)) => {
+                self.finish_input_writer();
+                Err(error).context("could not write to pty input pipe")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "pty input write timed out after {}ms; the input may be partially written",
+                    timeout.as_millis()
+                ),
+            ))
+            .context("could not write to pty input pipe"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.finish_input_writer();
+                Err(io::Error::other(
+                    "pty input writer ended without reporting a result",
+                ))
+                .context("could not write to pty input pipe")
+            }
+        }
+    }
+
+    fn start_input_writer(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<std::sync::mpsc::Receiver<io::Result<usize>>> {
+        self.reap_finished_input_writer();
+        if self.input_write_pending.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "a previous pty input write is still blocked",
+            ))
+            .context("could not write to pty input pipe");
+        }
+        let mut owned = duplicate_input_handle(self.input_write)
+            .context("could not duplicate the pty input pipe")?;
+        let data = bytes.to_vec();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let writer = std::thread::Builder::new()
+            .name("pty-input-write".into())
+            .spawn(move || {
+                let result = owned.write_all(&data);
+                let _ = sender.send(result);
+            })
+            .context("could not start pty input writer")?;
+        self.input_write_pending = Some(writer);
+        Ok(receiver)
+    }
+
+    fn finish_input_writer(&mut self) {
+        if let Some(writer) = self.input_write_pending.take() {
+            let _ = writer.join();
+        }
+    }
+
+    fn reap_finished_input_writer(&mut self) {
+        if self
+            .input_write_pending
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+            && let Some(writer) = self.input_write_pending.take()
+        {
+            let _ = writer.join();
+        }
+    }
+
+    /// Stop a writer blocked in `WriteFile` before closing the console.
+    ///
+    /// A duplicated pipe handle keeps a synchronous write alive independently
+    /// of the session's own handle. If that write is still pending when the
+    /// child exits, `ClosePseudoConsole` and the output-pipe EOF both wait on
+    /// it. `CancelSynchronousIo` targets the writer thread without closing a
+    /// handle underneath an in-flight I/O; repeat it to cover the writer moving
+    /// between 4 KiB chunks.
+    fn cancel_pending_input_writer(&mut self) {
+        let Some(writer) = self.input_write_pending.take() else {
+            return;
+        };
+        let thread = writer.as_raw_handle() as *mut c_void;
+        while !writer.is_finished() {
+            let canceled = unsafe { CancelSynchronousIo(thread) } != 0;
+            if !canceled && io::Error::last_os_error().raw_os_error() == Some(ERROR_NOT_FOUND) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let _ = writer.join();
     }
 
     /// Read once from the child's console output.  Returns 0 on EOF.
@@ -699,6 +842,7 @@ impl PtySession {
     }
 
     fn begin_final_flush(&mut self) -> Result<()> {
+        self.cancel_pending_input_writer();
         if self.console.is_null() {
             return Ok(());
         }
@@ -726,6 +870,7 @@ impl PtySession {
     pub fn read_until_exit(&mut self, timeout: Duration) -> Result<(Vec<u8>, u32)> {
         let started = std::time::Instant::now();
         let mut output = Vec::new();
+        self.output_truncated = false;
         let mut buffer = [0u8; 8192];
         loop {
             let status = self.try_wait()?;
@@ -739,7 +884,10 @@ impl PtySession {
                 Some(n) if n > 0 => {
                     let room = buffer.len().min(n as usize);
                     let n = self.read_output(&mut buffer[..room])?;
-                    output.extend_from_slice(&buffer[..n]);
+                    let available = MAX_CAPTURED_OUTPUT_BYTES.saturating_sub(output.len());
+                    let keep = available.min(n);
+                    output.extend_from_slice(&buffer[..keep]);
+                    self.output_truncated |= keep < n;
                     if n == 0
                         && let Some(code) = status
                     {
@@ -792,8 +940,12 @@ impl PtySession {
         if self.child == ChildState::Running
             && self.wait_for_process(0).is_ok_and(|code| code.is_none())
         {
+            let terminated_by_job = self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.terminate(1).is_ok());
             // SAFETY: target only the child owned by this session. The Win32 call is asynchronous.
-            if unsafe { TerminateProcess(self.process, 1) } != 0 {
+            if terminated_by_job || unsafe { TerminateProcess(self.process, 1) } != 0 {
                 self.child = ChildState::Terminating;
             }
         }
@@ -803,6 +955,7 @@ impl PtySession {
 impl Drop for PtySession {
     fn drop(&mut self) {
         self.terminate();
+        self.cancel_pending_input_writer();
         // Drop discards any unread output. Release the pipes before waiting so a
         // full pipe cannot strand the console writer during shutdown.
         unsafe {
@@ -835,6 +988,65 @@ unsafe fn close_if_live(handle: *mut c_void) {
     }
 }
 
+fn write_all(handle: *mut c_void, bytes: &[u8]) -> io::Result<usize> {
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let end = (offset + IO_CHUNK_BYTES).min(bytes.len());
+        let mut written: u32 = 0;
+        // SAFETY: `bytes[offset..end]` is a live slice and `written` is a live
+        // out-parameter. The handle is owned by the session for this call.
+        let ok = unsafe {
+            WriteFile(
+                handle,
+                bytes[offset..end].as_ptr() as *const c_void,
+                (end - offset) as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            ) != 0
+        };
+        if !ok {
+            return Err(io::Error::last_os_error());
+        }
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "pty input pipe accepted no bytes",
+            ));
+        }
+        offset += written as usize;
+    }
+    Ok(offset)
+}
+
+struct OwnedInputHandle(OwnedHandle);
+
+impl OwnedInputHandle {
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        write_all(self.0.as_raw_handle().cast(), bytes)
+    }
+}
+
+fn duplicate_input_handle(handle: *mut c_void) -> io::Result<OwnedInputHandle> {
+    let mut duplicate: *mut c_void = std::ptr::null_mut();
+    // SAFETY: both process handles are the current-process pseudo-handle;
+    // `handle` is live and `duplicate` is a writable out-parameter.
+    let duplicated = unsafe {
+        DuplicateHandle(
+            GetCurrentProcess(),
+            handle,
+            GetCurrentProcess(),
+            &mut duplicate,
+            0,
+            0,
+            DUPLICATE_SAME_ACCESS,
+        )
+    } != 0;
+    if !duplicated {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedInputHandle(OwnedHandle::from_raw_handle(duplicate as RawHandle)) })
+}
+
 /// Result of one `spawn_and_collect` run.
 #[derive(Debug)]
 pub struct PtyOutput {
@@ -842,6 +1054,7 @@ pub struct PtyOutput {
     pub exit_code: u32,
     pub process_id: u32,
     pub size: PtySize,
+    pub output_truncated: bool,
 }
 
 /// Spawn `command_line` under a pseudo-console, optionally write `input`,
@@ -856,15 +1069,28 @@ pub fn spawn_and_collect(
 ) -> Result<PtyOutput> {
     let mut session = PtySession::spawn(command_line, cwd, size)?;
     let process_id = session.process_id();
+    let size = session.size();
     if let Some(bytes) = input {
-        session.write_input(bytes)?;
+        if bytes.len() > MAX_WRITE_BYTES {
+            bail!("pty input exceeds the {MAX_WRITE_BYTES}-byte limit");
+        }
+        if !session.input_write.is_null() {
+            // The writer owns a duplicate; `read_until_exit` cancels it when
+            // the child exits so console shutdown never waits on a full input
+            // pipe that the child stopped reading.
+            session.start_input_writer(bytes)?;
+        }
     }
-    let (bytes, exit_code) = session.read_until_exit(timeout)?;
+    let read = session.read_until_exit(timeout);
+    let output_truncated = session.output_truncated;
+    drop(session);
+    let (bytes, exit_code) = read?;
     Ok(PtyOutput {
         bytes,
         exit_code,
         process_id,
         size,
+        output_truncated,
     })
 }
 
@@ -1128,5 +1354,104 @@ mod tests {
             assert_eq!(out.exit_code, 0);
             assert!(String::from_utf8_lossy(&out.bytes).contains("seq"));
         }
+    }
+
+    #[test]
+    fn concurrent_input_writer_prevents_the_output_pipe_deadlock() {
+        // The child fills the console output pipe before it ever reads stdin.
+        // The old collect path wrote all input first, so both pipes filled and
+        // neither side could make progress. The writer thread lets this thread
+        // drain output while the write is pending. Keep the producer cheap:
+        // PowerShell startup made this fixture exceed its own 30 s deadline
+        // under normal build load, which hid the pipe-liveness assertion.
+        let input = vec![b'x'; 128 * 1024];
+        let out = spawn_and_collect(
+            "cmd.exe /D /S /C \"for /L %i in (1,1,8000) do @echo 012345678901234567890123456789\"",
+            &std::env::temp_dir(),
+            PtySize::new(80, 24).unwrap(),
+            Some(&input),
+            Duration::from_secs(20),
+        )
+        .expect("large input + large output must not deadlock");
+        // Closing the child's input after the pending write can surface as
+        // STATUS_CONTROL_C_EXIT; the lifecycle assertion here is that both
+        // pipes drained and the process terminated instead of deadlocking.
+        assert!(
+            matches!(out.exit_code, 0 | 0xC000_013A),
+            "unexpected exit code {:#x}",
+            out.exit_code
+        );
+        assert!(
+            String::from_utf8_lossy(&out.bytes).contains("012345678901234567890123456789"),
+            "the large output must be drained"
+        );
+        assert!(!out.output_truncated);
+    }
+
+    #[test]
+    fn cancelling_a_blocked_input_writer_finishes_before_console_shutdown() {
+        let mut session = PtySession::spawn(
+            "cmd.exe /D /S /C \"ping -n 30 127.0.0.1 >nul\"",
+            &std::env::temp_dir(),
+            PtySize::default_size(),
+        )
+        .unwrap();
+        let input = vec![b'x'; 4 * 1024 * 1024];
+        session
+            .start_input_writer(&input)
+            .expect("start background input writer");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            session
+                .input_write_pending
+                .as_ref()
+                .is_some_and(|writer| !writer.is_finished()),
+            "the unread child must leave the input writer blocked"
+        );
+
+        let started = std::time::Instant::now();
+        session.cancel_pending_input_writer();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancelling a blocked writer took {:?}",
+            started.elapsed()
+        );
+        assert!(session.input_write_pending.is_none());
+
+        session.terminate();
+        let _ = session.read_until_exit(Duration::from_secs(10));
+    }
+
+    #[test]
+    fn write_input_deadline_bounds_an_unread_child() {
+        let mut session = PtySession::spawn(
+            "cmd.exe /D /S /C \"ping -n 30 127.0.0.1 >nul\"",
+            &std::env::temp_dir(),
+            PtySize::default_size(),
+        )
+        .unwrap();
+        let input = vec![b'x'; 4 * 1024 * 1024];
+        let started = std::time::Instant::now();
+        let error = session
+            .write_input_timeout(&input, Duration::from_millis(250))
+            .expect_err("a child that never reads must fill the input pipe");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "write_input_timeout blocked for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::TimedOut),
+            "{error:#}"
+        );
+        // Do not queue a second blocked writer behind the timed-out one.
+        assert!(
+            session
+                .write_input_timeout(b"next", Duration::from_millis(10))
+                .is_err()
+        );
+        session.terminate();
+        let _ = session.read_until_exit(Duration::from_secs(10));
     }
 }

@@ -2670,6 +2670,7 @@ $apps | Select-Object -Unique | Select-Object -First 300
 /// the primary screen, exactly as the source's `${displayId ?? -1}` test does.
 pub fn capture_screen_ps(display_id: Option<i64>, tmp_file: &str) -> String {
     let id = display_id.unwrap_or(-1);
+    let tmp_file = ps_escape(tmp_file);
     format!(
         r#"
 Add-Type -AssemblyName System.Windows.Forms
@@ -2689,6 +2690,7 @@ $bmp.Dispose()
 
 /// `platforms/win32.ts:captureRegion`'s CopyFromScreen PowerShell.
 pub fn capture_region_ps(x: f64, y: f64, w: f64, h: f64, tmp_file: &str) -> String {
+    let tmp_file = ps_escape(tmp_file);
     format!(
         r#"
 Add-Type -AssemblyName System.Windows.Forms
@@ -2868,7 +2870,8 @@ impl Win32Input {
             ScrollDirection::Horizontal => "MOUSEEVENTF_HWHEEL",
         };
         format!(
-            "{WIN32_TYPES}; $i = New-Object CuWin32+INPUT; $i.type=[CuWin32]::INPUT_MOUSE; $i.mi.dwFlags=[CuWin32]::${flag}; $i.mi.mouseData={}; [CuWin32]::SendInput(1, @($i), [Runtime.InteropServices.Marshal]::SizeOf($i)) | Out-Null",
+            "{WIN32_TYPES}; $i = New-Object CuWin32+INPUT; $i.type=[CuWin32]::INPUT_MOUSE; $i.mi.dwFlags=[CuWin32]::{}; $i.mi.mouseData={}; [CuWin32]::SendInput(1, @($i), [Runtime.InteropServices.Marshal]::SizeOf($i)) | Out-Null",
+            flag,
             amount * 120.0
         )
     }
@@ -2938,12 +2941,23 @@ impl InputPlatform for Win32Input {
             MouseButton::Right => ("MOUSEEVENTF_RIGHTDOWN", "MOUSEEVENTF_RIGHTUP"),
             MouseButton::Middle => ("MOUSEEVENTF_MIDDLEDOWN", "MOUSEEVENTF_MIDDLEUP"),
         };
+        // `getInput()` calls `platform.click(0, 0, button)` after moving the
+        // real cursor; `(0, 0)` is a sentinel there, not a target. Reissuing
+        // SetCursorPos(0, 0) would undo every move before the click.
+        let position = if x == 0.0 && y == 0.0 {
+            String::new()
+        } else {
+            format!(
+                "[CuWin32]::SetCursorPos({}, {}) | Out-Null; ",
+                x.round(),
+                y.round()
+            )
+        };
         let _ = ps(
             &*self.shell,
             &format!(
-                "{WIN32_TYPES}; [CuWin32]::SetCursorPos({}, {}) | Out-Null; $i = New-Object CuWin32+INPUT; $i.type=[CuWin32]::INPUT_MOUSE; $i.mi.dwFlags=[CuWin32]::${down}; [CuWin32]::SendInput(1, @($i), [Runtime.InteropServices.Marshal]::SizeOf($i)) | Out-Null; $i.mi.dwFlags=[CuWin32]::${up}; [CuWin32]::SendInput(1, @($i), [Runtime.InteropServices.Marshal]::SizeOf($i)) | Out-Null",
-                x.round(),
-                y.round()
+                "{WIN32_TYPES}; {position}$i = New-Object CuWin32+INPUT; $i.type=[CuWin32]::INPUT_MOUSE; $i.mi.dwFlags=[CuWin32]::{}; [CuWin32]::SendInput(1, @($i), [Runtime.InteropServices.Marshal]::SizeOf($i)) | Out-Null; $i.mi.dwFlags=[CuWin32]::{}; [CuWin32]::SendInput(1, @($i), [Runtime.InteropServices.Marshal]::SizeOf($i)) | Out-Null",
+                down, up
             ),
         );
         Ok(())
@@ -3099,6 +3113,12 @@ impl ScreenshotPlatform for Win32Backend {
         &self,
         display_id: Option<i64>,
     ) -> Result<crate::computer_use::seams::ScreenshotResult, String> {
+        if display_id.is_some_and(|id| id < -1) {
+            return Err(format!(
+                "display id {} is invalid: expected -1 or a non-negative index",
+                display_id.unwrap_or_default()
+            ));
+        }
         let tmp = capture_tmp_file("cu_screen");
         let raw = ps(&*self.shell, &capture_screen_ps(display_id, &tmp));
         let (w, h) = raw.split_once(',').unwrap_or(("0", "0"));
@@ -3128,6 +3148,17 @@ impl ScreenshotPlatform for Win32Backend {
         w: f64,
         h: f64,
     ) -> Result<crate::computer_use::seams::ScreenshotResult, String> {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+        {
+            return Err(
+                "capture region must have finite coordinates and positive width/height".to_owned(),
+            );
+        }
         let tmp = capture_tmp_file("cu_region");
         let _ = ps(&*self.shell, &capture_region_ps(x, y, w, h, &tmp));
         match read_capture_file(&tmp) {
@@ -4794,6 +4825,8 @@ mod tests {
         let scripts = shell.scripts();
         assert_eq!(scripts.len(), 1);
         assert!(scripts[0].contains("MOUSEEVENTF_WHEEL"));
+        assert!(scripts[0].contains("[CuWin32]::MOUSEEVENTF_WHEEL"));
+        assert!(!scripts[0].contains("::$"));
     }
 
     #[test]
@@ -4819,7 +4852,29 @@ mod tests {
         assert!(script.contains("SetCursorPos(13, 34)"));
         assert!(script.contains("MOUSEEVENTF_LEFTDOWN"));
         assert!(script.contains("MOUSEEVENTF_LEFTUP"));
+        assert!(script.contains("[CuWin32]::MOUSEEVENTF_LEFTDOWN"));
+        assert!(!script.contains("::$"), "static members need no `$`");
         assert!(!script.contains("WinMsg"));
+    }
+
+    #[test]
+    fn global_sentinel_click_preserves_the_cursor_the_executor_moved() {
+        // `PlatformInput` moves first, then calls `click(0, 0, ..)`.
+        let shell = RecordingShell::new(&[]);
+        input_with(Arc::clone(&shell), no_target)
+            .click(0.0, 0.0, MouseButton::Left)
+            .unwrap();
+        let scripts = shell.scripts();
+        assert_eq!(scripts.len(), 1);
+        assert!(
+            !scripts[0].contains("[CuWin32]::SetCursorPos("),
+            "the sentinel must not reset the cursor: {}",
+            scripts[0]
+        );
+        assert!(scripts[0].contains("MOUSEEVENTF_LEFTDOWN"));
+        assert!(scripts[0].contains("MOUSEEVENTF_LEFTUP"));
+        assert!(scripts[0].contains("[CuWin32]::MOUSEEVENTF_LEFTDOWN"));
+        assert!(!scripts[0].contains("::$"));
     }
 
     #[test]
@@ -4980,6 +5035,41 @@ mod tests {
         let script = shell.seen.lock().unwrap()[0].clone();
         assert_eq!(script.matches("$bmp.Save('").count(), 1);
         assert!(!std::path::Path::new(capture_tmp_path(&script)).exists());
+    }
+
+    #[test]
+    fn capture_rejects_invalid_display_and_region_arguments_before_spawning() {
+        #[derive(Default)]
+        struct NoShell(std::sync::Mutex<usize>);
+        impl Shell for NoShell {
+            fn run(&self, _command: &str, _args: &[String], _input: Option<&str>) -> ExecOutput {
+                *self.0.lock().unwrap() += 1;
+                ExecOutput::failed(1)
+            }
+        }
+
+        let shell = Arc::new(NoShell::default());
+        let backend = Win32Backend::new(Arc::clone(&shell) as Arc<dyn Shell>);
+        assert!(backend.capture_screen(Some(-2)).is_err());
+        assert!(backend.capture_region(0.0, 0.0, 0.0, 10.0).is_err());
+        assert!(
+            backend
+                .capture_region(0.0, 0.0, 10.0, f64::INFINITY)
+                .is_err()
+        );
+        assert_eq!(*shell.0.lock().unwrap(), 0, "no PowerShell was spawned");
+    }
+
+    #[test]
+    fn capture_scripts_escape_the_scratch_path() {
+        let path = r"C:\tmp\o'brien.jpg";
+        let screen = capture_screen_ps(None, path);
+        let region = capture_region_ps(1.0, 2.0, 3.0, 4.0, path);
+        let escaped = ps_escape(path);
+        assert!(screen.contains(&format!("$bmp.Save('{escaped}'")));
+        assert!(region.contains(&format!("$bmp.Save('{escaped}'")));
+        assert!(!screen.contains(&format!("$bmp.Save('{path}'")));
+        assert!(!region.contains(&format!("$bmp.Save('{path}'")));
     }
 
     #[test]

@@ -1,10 +1,31 @@
 use crate::i18n::locale::Locale;
-use anyhow::Result;
+use crate::i18n::normalize_translation;
+use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
-static TRANSLATIONS: OnceLock<TranslationData> = OnceLock::new();
+/// Upper bound for a locale pack. Embedded translations are tiny; this leaves
+/// ample room for a community pack while preventing a malformed or hostile
+/// file from turning into an unbounded allocation.
+pub const MAX_LOCALE_FILE_BYTES: u64 = 256 * 1024;
+const MAX_LOCALE_DEPTH: usize = 16;
+const MAX_LOCALE_KEYS: usize = 4096;
+const MAX_LOCALE_KEY_BYTES: usize = 256;
+const MAX_LOCALE_VALUE_BYTES: usize = 16 * 1024;
+
+/// Optional directory of validated `<locale>.json` overlays.
+///
+/// Invalid, oversized, or unknown files are ignored so the embedded English
+/// catalog remains a safe fallback.
+pub const LOCALES_DIR_ENV: &str = "CLAUDEX_LOCALES_DIR";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocaleLoadIssue {
+    pub path: PathBuf,
+    pub message: String,
+}
 
 #[derive(Debug, Clone)]
 pub struct TranslationData {
@@ -25,47 +46,237 @@ impl TranslationData {
 
     fn get(&self, locale: Locale, key: &str) -> Option<String> {
         let locale_key = locale.code();
+        let normalized_key = crate::i18n::normalize_translation(key);
         self.data.get(locale_key).and_then(|locale_data| {
-            let parts: Vec<&str> = key.split('.').collect();
             let mut current = locale_data;
-
-            for part in parts {
-                current = &current[part];
-                if current.is_null() {
-                    return None;
-                }
+            for part in normalized_key.split('.') {
+                current = current.as_object()?.get(part)?;
             }
-
             current.as_str().map(|s| s.to_string())
         })
     }
-}
 
-pub struct TranslationLoader;
-
-impl TranslationLoader {
-    pub fn new() -> Result<Self> {
-        Self::load_all_translations()?;
-        Ok(Self)
-    }
-
-    fn load_all_translations() -> Result<()> {
-        let _ = TRANSLATIONS.get_or_init(|| {
-            let mut data = TranslationData::new();
-
-            data.insert_locale(Locale::English, Self::english_translations());
-            data.insert_locale(Locale::ChineseSimplified, Self::chinese_translations());
-            data.insert_locale(Locale::Japanese, Self::japanese_translations());
-            data.insert_locale(Locale::Spanish, Self::spanish_translations());
-
-            data
-        });
-
+    fn merge_locale(&mut self, locale: Locale, overlay: Value) -> Result<()> {
+        let key = locale.code().to_string();
+        match self.data.get_mut(&key) {
+            Some(existing) => merge_value(existing, overlay),
+            None => {
+                self.data.insert(key, overlay);
+            }
+        }
         Ok(())
     }
 
+    fn apply_locale_bytes(&mut self, locale: Locale, bytes: &[u8]) -> Result<()> {
+        let overlay = parse_locale_pack(bytes)?;
+        self.merge_locale(locale, overlay)
+    }
+}
+
+fn merge_value(base: &mut Value, overlay: Value) {
+    match (base, overlay) {
+        (Value::Object(base), Value::Object(overlay)) => {
+            for (key, value) in overlay {
+                match base.get_mut(&key) {
+                    Some(existing) => merge_value(existing, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (base, overlay) => *base = overlay,
+    }
+}
+
+/// Parse and normalize one locale pack without mutating any catalog.
+///
+/// The file must be a UTF-8 JSON object whose leaves are strings. A single
+/// malformed leaf rejects the whole pack rather than leaving a half-applied
+/// catalog, and all accepted strings are NFC-normalized and stripped of
+/// terminal/bidi controls.
+pub fn parse_locale_pack(bytes: &[u8]) -> Result<Value> {
+    if bytes.len() as u64 > MAX_LOCALE_FILE_BYTES {
+        bail!(
+            "locale file is {} bytes; limit is {} bytes",
+            bytes.len(),
+            MAX_LOCALE_FILE_BYTES
+        );
+    }
+    let value: Value = serde_json::from_slice(bytes).context("invalid locale JSON")?;
+    if !value.is_object() {
+        bail!("locale file root must be a JSON object");
+    }
+    let mut entries = 0usize;
+    let normalized = normalize_pack_value(&value, 0, &mut entries)?;
+    Ok(normalized)
+}
+
+fn normalize_pack_value(value: &Value, depth: usize, entries: &mut usize) -> Result<Value> {
+    if depth > MAX_LOCALE_DEPTH {
+        bail!("locale nesting exceeds {MAX_LOCALE_DEPTH} levels");
+    }
+    match value {
+        Value::Object(map) => {
+            let mut normalized = serde_json::Map::new();
+            for (key, value) in map {
+                if key.is_empty() {
+                    bail!("locale keys must not be empty");
+                }
+                if key.len() > MAX_LOCALE_KEY_BYTES {
+                    bail!("locale key is longer than {MAX_LOCALE_KEY_BYTES} bytes");
+                }
+                if key.contains('.') {
+                    bail!("locale key segment {key:?} must not contain '.'");
+                }
+                if key.chars().any(is_terminal_or_bidi_control) {
+                    bail!("locale key contains terminal or bidi controls");
+                }
+                let key = normalize_translation(key);
+                if key.is_empty() {
+                    bail!("locale keys must not be empty after normalization");
+                }
+                *entries += 1;
+                if *entries > MAX_LOCALE_KEYS {
+                    bail!("locale pack exceeds {MAX_LOCALE_KEYS} keys");
+                }
+                normalized.insert(key, normalize_pack_value(value, depth + 1, entries)?);
+            }
+            Ok(Value::Object(normalized))
+        }
+        Value::String(text) => {
+            if text.len() > MAX_LOCALE_VALUE_BYTES {
+                bail!("locale value is longer than {MAX_LOCALE_VALUE_BYTES} bytes");
+            }
+            Ok(Value::String(normalize_translation(text)))
+        }
+        _ => bail!("locale leaves must be strings or nested objects"),
+    }
+}
+
+fn is_terminal_or_bidi_control(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{061c}'
+                | '\u{200b}'
+                | '\u{200e}'
+                | '\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+#[derive(Clone)]
+pub struct TranslationLoader {
+    data: Arc<TranslationData>,
+}
+
+impl TranslationLoader {
+    pub fn new() -> Result<Self> {
+        let mut loader = Self::builtin();
+        if let Some(dir) = std::env::var_os(LOCALES_DIR_ENV) {
+            loader.load_overlay_dir(Path::new(&dir));
+        }
+        Ok(loader)
+    }
+
+    pub fn builtin() -> Self {
+        static BUILTINS: OnceLock<TranslationData> = OnceLock::new();
+        Self {
+            data: Arc::new(
+                BUILTINS
+                    .get_or_init(|| {
+                        let mut data = TranslationData::new();
+                        data.insert_locale(Locale::English, Self::english_translations());
+                        data.insert_locale(Locale::ChineseSimplified, Self::chinese_translations());
+                        data.insert_locale(Locale::Japanese, Self::japanese_translations());
+                        data.insert_locale(Locale::Spanish, Self::spanish_translations());
+                        data
+                    })
+                    .clone(),
+            ),
+        }
+    }
+
     pub fn get(&self, locale: Locale, key: &str) -> Option<String> {
-        TRANSLATIONS.get().and_then(|trans| trans.get(locale, key))
+        self.data.get(locale, key)
+    }
+
+    /// Merge one validated JSON pack into a locale.
+    pub fn apply_locale_bytes(&mut self, locale: Locale, bytes: &[u8]) -> Result<()> {
+        Arc::make_mut(&mut self.data).apply_locale_bytes(locale, bytes)
+    }
+
+    /// Merge one locale file, rejecting oversized files before reading them.
+    pub fn apply_locale_file(&mut self, locale: Locale, path: &Path) -> Result<()> {
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("failed to stat locale file {}", path.display()))?;
+        if metadata.len() > MAX_LOCALE_FILE_BYTES {
+            bail!(
+                "locale file {} is {} bytes; limit is {} bytes",
+                path.display(),
+                metadata.len(),
+                MAX_LOCALE_FILE_BYTES
+            );
+        }
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("failed to read locale file {}", path.display()))?;
+        self.apply_locale_bytes(locale, &bytes)
+    }
+
+    /// Load every recognized `<locale>.json` in a directory.
+    ///
+    /// The returned issues are informational: valid files still apply, while a
+    /// malformed file is skipped and the embedded catalog remains available.
+    pub fn load_overlay_dir(&mut self, dir: &Path) -> Vec<LocaleLoadIssue> {
+        let mut issues = Vec::new();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(error) => {
+                issues.push(LocaleLoadIssue {
+                    path: dir.to_path_buf(),
+                    message: format!("failed to read locale directory: {error}"),
+                });
+                return issues;
+            }
+        };
+
+        let mut paths = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"))
+            })
+            .collect::<Vec<_>>();
+        paths.sort();
+
+        for path in paths {
+            let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let Ok(locale) = stem.parse::<Locale>() else {
+                continue;
+            };
+            if let Err(error) = self.apply_locale_file(locale, &path) {
+                issues.push(LocaleLoadIssue {
+                    path,
+                    message: error.to_string(),
+                });
+            }
+        }
+        issues
+    }
+
+    /// A fresh built-in loader with one overlay applied.
+    pub fn with_locale_bytes(locale: Locale, bytes: &[u8]) -> Result<Self> {
+        let mut loader = Self::builtin();
+        loader.apply_locale_bytes(locale, bytes)?;
+        Ok(loader)
     }
 
     fn english_translations() -> Value {
@@ -303,7 +514,7 @@ impl TranslationLoader {
 
 impl Default for TranslationLoader {
     fn default() -> Self {
-        Self::new().unwrap_or_else(|_| Self)
+        Self::new().unwrap_or_else(|_| Self::builtin())
     }
 }
 
@@ -336,5 +547,93 @@ mod tests {
         let loader = TranslationLoader::new().unwrap();
         let missing = loader.get(Locale::English, "nonexistent.key");
         assert!(missing.is_none());
+    }
+
+    #[test]
+    fn test_overlay_merges_and_missing_keys_keep_english_fallback() {
+        let mut loader = TranslationLoader::builtin();
+        loader
+            .apply_locale_bytes(
+                Locale::Japanese,
+                r#"{"messages":{"welcome":"ようこそ"}}"#.as_bytes(),
+            )
+            .unwrap();
+        assert_eq!(
+            loader.get(Locale::Japanese, "messages.welcome"),
+            Some("ようこそ".to_string())
+        );
+        // The key was not replaced, so the embedded Japanese string remains.
+        assert_eq!(
+            loader.get(Locale::Japanese, "menu.file"),
+            Some("ファイル".to_string())
+        );
+    }
+
+    #[test]
+    fn test_malformed_and_wrong_shape_locale_files_are_rejected() {
+        for bytes in [
+            b"{".as_slice(),
+            br#"[]"#.as_slice(),
+            br#"{"app":{"title":42}}"#.as_slice(),
+            br#"{"bad.key":{"title":"x"}}"#.as_slice(),
+        ] {
+            assert!(parse_locale_pack(bytes).is_err());
+        }
+        // A failed pack leaves the built-ins untouched.
+        let mut loader = TranslationLoader::builtin();
+        assert!(loader.apply_locale_bytes(Locale::English, b"{").is_err());
+        assert_eq!(
+            loader.get(Locale::English, "app.title"),
+            Some("Claude Code".to_string())
+        );
+    }
+
+    #[test]
+    fn test_oversized_locale_file_is_rejected() {
+        let bytes = vec![b' '; MAX_LOCALE_FILE_BYTES as usize + 1];
+        assert!(parse_locale_pack(&bytes).is_err());
+    }
+
+    #[test]
+    fn overlay_directory_applies_valid_files_and_skips_malformed_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("en.json"),
+            br#"{"extra":{"label":"from pack"}}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("ja.json"), b"{").unwrap();
+
+        let mut loader = TranslationLoader::builtin();
+        let issues = loader.load_overlay_dir(dir.path());
+        assert_eq!(issues.len(), 1, "{issues:?}");
+        assert_eq!(issues[0].path.file_name().unwrap(), "ja.json");
+        assert_eq!(
+            loader.get(Locale::English, "extra.label"),
+            Some("from pack".to_string())
+        );
+        assert_eq!(
+            loader.get(Locale::Japanese, "menu.file"),
+            Some("ファイル".to_string())
+        );
+    }
+
+    #[test]
+    fn test_locale_pack_normalizes_unicode_and_strips_terminal_controls() {
+        let loader = TranslationLoader::with_locale_bytes(
+            Locale::English,
+            br#"{"menu":{"file":"cafe\u0301\u001b[31m\u202e.txt"},"caf\u00e9":"ok"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            loader.get(Locale::English, "menu.file"),
+            Some("café [31m.txt".to_string())
+        );
+        assert_eq!(
+            loader.get(Locale::English, "cafe\u{301}"),
+            Some("ok".to_string()),
+            "keys normalize to NFC"
+        );
+        assert!(parse_locale_pack(br#"{"bad\u001bkey":"x"}"#).is_err());
     }
 }

@@ -15,6 +15,13 @@ use crate::{
     tools::{ToolCall, ToolDefinition},
 };
 
+/// Terminal error envelopes are machine-readable, so one oversized provider
+/// body must not turn the frame into an unbounded write. The full error still
+/// reaches the log path; the result envelope keeps a bounded, valid UTF-8 head
+/// with an explicit marker.
+const MAX_ERROR_ENTRY_BYTES: usize = 32 * 1024;
+const ERROR_TRUNCATION_SUFFIX: &str = "\n[truncated]";
+
 /// Validated, local-only JSON Schema. External references are deliberately disabled.
 pub struct OutputSchema {
     schema: Value,
@@ -2012,7 +2019,7 @@ impl OutputWriter {
         if self.format == OutputFormat::Text {
             bail!("terminal error envelope requires --output-format json or stream-json");
         }
-        let entry = kind.legacy_error_entry(error);
+        let entry = bounded_error_entry(&kind.legacy_error_entry(error));
         let mut envelope = json!({
             "type": "result", "subtype": kind.as_legacy_str(),
             "is_error": true, "errors": [entry],
@@ -2983,6 +2990,17 @@ pub struct SystemInitDiscovery {
     pub slash_commands: Vec<String>,
 }
 
+fn bounded_error_entry(error: &str) -> String {
+    if error.len() <= MAX_ERROR_ENTRY_BYTES {
+        return error.to_owned();
+    }
+    let mut end = MAX_ERROR_ENTRY_BYTES - ERROR_TRUNCATION_SUFFIX.len();
+    while end > 0 && !error.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{ERROR_TRUNCATION_SUFFIX}", &error[..end])
+}
+
 #[cfg(test)]
 static INIT_DISCOVERY_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -3925,6 +3943,20 @@ mod tests {
             ),
             "Failed to provide valid structured output after 12 attempts"
         );
+    }
+
+    #[test]
+    fn failure_envelopes_bound_oversized_errors_on_a_utf8_boundary() {
+        let writer = writer(&["--output-format", "stream-json", "--verbose"]);
+        let error = format!("provider body: {}", "界".repeat(MAX_ERROR_ENTRY_BYTES));
+        let mut bytes = Vec::new();
+        writer.write_failure(&error, &mut bytes).unwrap();
+        let envelope: Value = serde_json::from_slice(&bytes).unwrap();
+        let entry = envelope["errors"][0].as_str().unwrap();
+        assert!(entry.len() <= MAX_ERROR_ENTRY_BYTES);
+        assert!(entry.ends_with(ERROR_TRUNCATION_SUFFIX));
+        assert!(entry.starts_with("provider body: "));
+        assert!(std::str::from_utf8(entry.as_bytes()).is_ok());
     }
 
     #[test]

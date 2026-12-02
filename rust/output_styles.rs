@@ -12,6 +12,11 @@ use anyhow::{Context, Result};
 use serde_json::Value;
 use walkdir::WalkDir;
 
+/// Output styles are short prompt fragments. A user/project/plugin tree must
+/// not be able to inject an unbounded file into the system prompt.
+const MAX_OUTPUT_STYLE_BYTES: u64 = 1024 * 1024;
+const MAX_OUTPUT_STYLE_FILES: usize = 10_000;
+
 use crate::config::{SettingSource, SettingsPaths};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -249,8 +254,12 @@ fn read_directory(
     plugin: Option<&str>,
     seen: &mut HashSet<(u64, u64)>,
 ) -> Vec<LoadedStyle> {
+    let Ok(boundary) = directory.canonicalize() else {
+        return Vec::new();
+    };
     let mut files = WalkDir::new(directory)
         .follow_links(plugin.is_none())
+        .max_depth(16)
         .sort_by_file_name()
         .into_iter()
         .filter_map(std::result::Result::ok)
@@ -269,21 +278,32 @@ fn read_directory(
         })
         .collect::<Vec<_>>();
     files.sort();
+    files.truncate(MAX_OUTPUT_STYLE_FILES);
     files
         .into_iter()
         .filter_map(|path| {
+            let canonical = path.canonicalize().ok()?;
+            if !canonical.starts_with(&boundary) {
+                return None;
+            }
             if let Some(identity) = file_identity(&path)
                 && !seen.insert(identity)
             {
                 return None;
             }
-            read_style(&path, plugin)
+            read_style(&canonical, plugin)
         })
         .collect()
 }
 
 fn read_style(path: &Path, plugin: Option<&str>) -> Option<LoadedStyle> {
-    let raw = String::from_utf8_lossy(&fs::read(path).ok()?).into_owned();
+    if fs::metadata(path).ok()?.len() > MAX_OUTPUT_STYLE_BYTES {
+        return None;
+    }
+    let raw = String::from_utf8(fs::read(path).ok()?).ok()?;
+    if raw.len() as u64 > MAX_OUTPUT_STYLE_BYTES {
+        return None;
+    }
     // The shared memory parser strips BOMs, while output-style source does not
     // recognize frontmatter preceded by a BOM.
     let (fields, body) = if raw.starts_with('\u{feff}') {
@@ -920,5 +940,34 @@ mod tests {
         // only `value !== undefined && value !== 'default'`.
         assert!(has_custom_output_style(Some("missing-style")));
         assert!(has_custom_output_style(Some("")));
+    }
+
+    #[test]
+    fn oversized_and_non_utf8_styles_are_not_loaded() {
+        let root = tempfile::tempdir().unwrap();
+        let oversize = root.path().join("oversize.md");
+        fs::write(&oversize, vec![b'x'; MAX_OUTPUT_STYLE_BYTES as usize + 1]).unwrap();
+        assert!(read_style(&oversize, None).is_none());
+
+        let invalid = root.path().join("invalid.md");
+        fs::write(&invalid, [0xff, 0xfe, 0xfd]).unwrap();
+        assert!(read_style(&invalid, None).is_none());
+    }
+
+    #[test]
+    fn custom_style_walks_stay_inside_the_starting_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let styles = root.path().join("styles");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&styles).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("escaped.md"), "---\nname: escaped\n---\nbody").unwrap();
+        if std::os::windows::fs::symlink_file(outside.join("escaped.md"), styles.join("escaped.md"))
+            .is_err()
+        {
+            return;
+        }
+        let loaded = read_directory(&styles, None, &mut HashSet::new());
+        assert!(loaded.is_empty(), "a symlinked style escaped its root");
     }
 }

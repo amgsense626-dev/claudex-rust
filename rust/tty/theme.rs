@@ -1208,6 +1208,49 @@ mod tests {
         assert!(raw_ratio < MIN_SURFACE_CONTRAST, "{raw_ratio}");
     }
 
+    /// Accessibility roles are resolved through the same public colour contract
+    /// as every render site. Selection has both a non-colour focus marker (the
+    /// picker's `❯`) and a surface that stays distinct from the page; any
+    /// foreground painted on it has a WCAG-AA fallback. This pins the role
+    /// semantics without changing a single palette value.
+    #[test]
+    fn test_focus_and_selection_roles_stay_readable_on_rgb_themes() {
+        for name in [
+            "dark",
+            "light",
+            "solarized-dark",
+            "solarized-light",
+            "nord",
+            "eye-care",
+            "high-contrast-dark",
+            "high-contrast-light",
+        ] {
+            let theme = Theme::from_name(name);
+            for role in ["background", "text", "selectionBg", "promptBorder"] {
+                assert!(theme.color(role).is_some(), "{name}/{role}");
+            }
+            let background = relative_luminance(theme.color("background").unwrap()).unwrap();
+            let selection = relative_luminance(theme.color("selectionBg").unwrap()).unwrap();
+            assert!(
+                contrast_ratio(background, selection) >= MIN_SURFACE_CONTRAST,
+                "{name}/selectionBg"
+            );
+
+            let selection_bg = theme.color("selectionBg").unwrap();
+            let foreground = theme.readable_foreground_on(selection_bg);
+            let foreground = relative_luminance(foreground).unwrap();
+            assert!(
+                contrast_ratio(foreground, selection) >= MIN_DIFF_TEXT_CONTRAST - 0.01,
+                "{name}/selection foreground"
+            );
+            assert_ne!(
+                theme.color("promptBorder"),
+                theme.color("background"),
+                "{name}/promptBorder"
+            );
+        }
+    }
+
     #[test]
     fn test_auto_is_a_resolution_step_not_a_seventh_palette() {
         // The premise defect this lane was sent to check: 'auto' must never become a row.

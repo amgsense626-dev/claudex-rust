@@ -5,6 +5,10 @@ use std::path::Path;
 
 #[cfg(windows)]
 #[allow(dead_code)]
+#[path = "support/pty_lifecycle.rs"]
+mod lifecycle;
+#[cfg(windows)]
+#[allow(dead_code)]
 #[path = "../rust/pty.rs"]
 mod pty;
 

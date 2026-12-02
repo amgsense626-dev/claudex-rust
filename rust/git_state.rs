@@ -1019,20 +1019,56 @@ fn which_sync(command: &str) -> Option<String> {
 /// or signal death reads as `1` (`execFileNoThrow.ts:132-140`).
 struct GitRun {
     stdout: String,
+    stderr: String,
     code: i32,
 }
 
 fn run_git(cwd: &Path, args: &[&str]) -> GitRun {
-    match Command::new(git_exe()).args(args).current_dir(cwd).output() {
+    match Command::new(git_exe())
+        .args(args)
+        .current_dir(cwd)
+        // Local operations only: never block on a credential prompt, never take
+        // an optional index lock for a read, and treat paths as literal so a
+        // repository file named like a pathspec cannot widen an `add`.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .output()
+    {
         Ok(output) => GitRun {
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             code: output.status.code().unwrap_or(1),
         },
         Err(_) => GitRun {
             stdout: String::new(),
+            stderr: String::new(),
             code: 1,
         },
     }
+}
+
+/// Another process holding `index.lock` is transient. Never remove the lock
+/// file: the holder may still be writing through it.
+fn is_transient_lock_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("index.lock")
+        || lower.contains("another git process")
+        || lower.contains("could not lock")
+}
+
+fn run_git_with_lock_retry(cwd: &Path, args: &[&str]) -> GitRun {
+    let mut last = None;
+    for attempt in 0..4u32 {
+        let run = run_git(cwd, args);
+        if run.code == 0 || !is_transient_lock_error(&run.stderr) {
+            return run;
+        }
+        last = Some(run);
+        std::thread::sleep(std::time::Duration::from_millis(50 * (1u64 << attempt)));
+    }
+    last.expect("at least one attempt ran")
 }
 
 /// `getIsHeadOnRemote` (`src/utils/git.ts:340-345`): `git rev-parse @{u}`.
@@ -1163,16 +1199,37 @@ pub fn stash_to_clean_state(cwd: &Path, message: Option<&str>) -> bool {
             )
         });
 
-    let status = get_file_status(cwd);
-    if !status.untracked.is_empty() {
-        let mut args = vec!["add"];
-        args.extend(status.untracked.iter().map(String::as_str));
-        if run_git(cwd, &args).code != 0 {
+    let untracked = untracked_paths(cwd);
+    // Stage in bounded batches: an untracked-tree enumeration can be very long,
+    // and Windows caps a command line at 32 Ki characters.
+    for batch in untracked.chunks(64) {
+        let mut args: Vec<&str> = vec!["add", "--"];
+        args.extend(batch.iter().map(String::as_str));
+        if run_git_with_lock_retry(cwd, &args).code != 0 {
             return false;
         }
     }
 
-    run_git(cwd, &["stash", "push", "--message", &stash_message]).code == 0
+    run_git_with_lock_retry(cwd, &["stash", "push", "--message", &stash_message]).code == 0
+}
+
+/// Untracked paths, raw and NUL-separated.
+///
+/// `get_file_status` keeps the legacy porcelain spelling (git quotes names with
+/// spaces and escapes them), which is safe for display but not for `git add`:
+/// the quoted form is not a path. `ls-files -z` emits the exact bytes git will
+/// accept, and `--`/`GIT_LITERAL_PATHSPECS` keep a name like `--force` or
+/// `:(exclude)…` from becoming an option or pathspec magic.
+fn untracked_paths(cwd: &Path) -> Vec<String> {
+    let run = run_git(cwd, &["ls-files", "--others", "--exclude-standard", "-z"]);
+    if run.code != 0 {
+        return Vec::new();
+    }
+    run.stdout
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// `getGitState` (`src/utils/git.ts:472-502`): the six reads combined. `None`
@@ -1283,7 +1340,7 @@ pub fn find_remote_base(cwd: &Path) -> Option<String> {
     );
     if tracking.code == 0 {
         let branch = tracking.stdout.trim();
-        if !branch.is_empty() {
+        if is_argument_safe_revision(branch) {
             return Some(branch.to_owned());
         }
     }
@@ -1291,7 +1348,10 @@ pub fn find_remote_base(cwd: &Path) -> Option<String> {
     let remote_refs = run_git(cwd, &["remote", "show", "origin", "--", "HEAD"]);
     if remote_refs.code == 0 {
         if let Some(branch) = parse_head_branch(&remote_refs.stdout) {
-            return Some(format!("origin/{branch}"));
+            let remote_base = format!("origin/{branch}");
+            if is_argument_safe_revision(&remote_base) {
+                return Some(remote_base);
+            }
         }
     }
 
@@ -1301,6 +1361,17 @@ pub fn find_remote_base(cwd: &Path) -> Option<String> {
         }
     }
     None
+}
+
+/// A revision handed to a later `git` command must not look like an option or
+/// carry control/whitespace. Whatever git printed for the upstream is still
+/// repository-controlled data, not a reason to trust it as argv.
+fn is_argument_safe_revision(value: &str) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && !value
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
 }
 
 /// `/HEAD branch: (\S+)/` (`src/utils/git.ts:583`).
@@ -1422,7 +1493,20 @@ fn capture_untracked_files(cwd: &Path) -> Vec<UntrackedFile> {
             continue;
         }
 
-        let path = cwd.join(file_path);
+        // `ls-files` prints repository-relative paths. Refuse anything that
+        // resolves outside the directory being captured: a hostile repository
+        // must not turn untracked-file capture into an arbitrary read.
+        let Some(path) = join_within(cwd, file_path) else {
+            continue;
+        };
+        // Do not follow a symlink out of the repository (a junction is still a
+        // directory entry; reading through a file symlink is the readable leak).
+        let Ok(link_metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if link_metadata.file_type().is_symlink() {
+            continue;
+        }
         let Ok(metadata) = fs::metadata(&path) else {
             continue;
         };
@@ -1473,6 +1557,17 @@ fn capture_untracked_files(cwd: &Path) -> Vec<UntrackedFile> {
     }
 
     result
+}
+
+fn join_within(base: &Path, relative: &str) -> Option<PathBuf> {
+    let candidate = Path::new(relative);
+    if candidate.is_absolute() {
+        return None;
+    }
+    let joined = base.join(candidate);
+    let base = lexically_absolute(base);
+    let joined = lexically_absolute(&joined);
+    joined.starts_with(&base).then_some(joined)
 }
 
 /// `hasBinaryExtension` (`src/constants/files.ts:117-120`). The legacy

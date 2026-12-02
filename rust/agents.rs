@@ -23,6 +23,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env, fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -45,6 +46,11 @@ use crate::{
 
 const MAX_AGENT_BYTES: u64 = 64 * 1024;
 const MAX_AGENT_DEPTH: usize = 2;
+/// Maximum bytes read from one instruction or memory file (CLAUDE.md, a rule,
+/// or an `@include`). The metadata check rejects a known-oversized file before
+/// its contents are allocated; the bounded read catches files that grow while
+/// being opened.
+pub const MAX_MEMORY_FILE_BYTES: usize = 1024 * 1024;
 
 /// Tool name the parent uses to spawn a subagent.
 pub const AGENT_TOOL_NAME: &str = "Agent";
@@ -3685,6 +3691,52 @@ fn log_failed_worktree_cleanup(worktree: Option<&AgentWorktree>) {
     }
 }
 
+/// Release an agent worktree that was created but whose run never started or
+/// whose synchronous path is returning an error.
+///
+/// `cleanup_agent_worktree` keeps dirty trees on purpose, so this only removes
+/// a tree that is still provably clean. A removal failure is logged rather
+/// than hidden behind the "kept because dirty" outcome.
+pub fn cleanup_unspawned_agent_worktree(worktree: Option<&AgentWorktree>) {
+    log_failed_worktree_cleanup(worktree);
+}
+
+/// Panic-safe owning guard for the worktree a foreground run created.
+///
+/// The normal path disarms the guard and applies [`cleanup_agent_worktree`]
+/// itself so it can report a kept dirty tree. Every early return and an
+/// unwinding panic drop the guard, which removes a clean tree instead of
+/// leaking it. `Option` makes explicit cleanup and `Drop` idempotent.
+struct PendingWorktreeCleanup {
+    worktree: Option<AgentWorktree>,
+}
+
+impl PendingWorktreeCleanup {
+    fn new(worktree: Option<&AgentWorktree>) -> Self {
+        Self {
+            worktree: worktree.cloned(),
+        }
+    }
+
+    /// Apply the failure rule exactly once.
+    fn cleanup(&mut self) {
+        if let Some(worktree) = self.worktree.take() {
+            log_failed_worktree_cleanup(Some(&worktree));
+        }
+    }
+
+    /// The normal path took ownership of the worktree's keep/remove decision.
+    fn disarm(&mut self) {
+        self.worktree = None;
+    }
+}
+
+impl Drop for PendingWorktreeCleanup {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
 /// Allocate the child id, build its request, and fire `SubagentStart`.
 fn start_subagent(
     definition: &AgentDefinition,
@@ -3939,6 +3991,9 @@ pub fn run_subagent_with_cancel(
         // with `isolation`.
         input.cwd = Some(worktree.path.clone());
     }
+    // Every exit below that does not hand the tree to a background handle or
+    // the normal sync cleanup runs this guard, including a panicking runner.
+    let mut pending_worktree = PendingWorktreeCleanup::new(worktree.as_ref());
     let (agent_id, request) =
         match start_subagent(definition, &input, options, hooks, agent_id, cancel) {
             Ok(pair) => pair,
@@ -3946,9 +4001,7 @@ pub fn run_subagent_with_cancel(
                 // `runAgent`'s failure path is inside the try whose finally calls
                 // `cleanupWorktreeIfNeeded` (`AgentTool.tsx:1198-1201`), so a
                 // `SubagentStart` hook error must not leave the tree behind.
-                if let Some(worktree) = worktree.as_ref() {
-                    log_failed_worktree_cleanup(Some(worktree));
-                }
+                pending_worktree.cleanup();
                 return Err(error);
             }
         };
@@ -3973,14 +4026,15 @@ pub fn run_subagent_with_cancel(
         if let Some(cancel) = cancel
             && let Err(error) = cancel.check()
         {
-            if let Some(worktree) = worktree.as_ref() {
-                log_failed_worktree_cleanup(Some(worktree));
-            }
+            pending_worktree.cleanup();
             return Err(error);
         }
         let output_file = std::env::temp_dir()
             .join("claudex-agent-output")
             .join(format!("{agent_id}.json"));
+        // The handle owns the tree from here; its (background) executor applies
+        // the keep/remove rule when the run settles.
+        pending_worktree.disarm();
         return Ok(Err(BackgroundAgentHandle {
             agent_id,
             agent_type: definition.agent_type.clone(),
@@ -4011,12 +4065,19 @@ pub fn run_subagent_with_cancel(
         Err(error) => {
             // `cleanupWorktreeIfNeeded` runs on the error/abort path too
             // (`AgentTool.tsx:1198-1201`).
-            if let Some(worktree) = worktree.as_ref() {
-                log_failed_worktree_cleanup(Some(worktree));
-            }
+            pending_worktree.cleanup();
             return Err(error);
         }
     };
+    // The trait's default `run_with_cancel` checks the token after the run; the
+    // production runner does not, so an abort that lands after the final model
+    // reply must still win over the report the parent would otherwise receive.
+    if let Some(cancel) = cancel
+        && let Err(error) = cancel.check()
+    {
+        pending_worktree.cleanup();
+        return Err(error);
+    }
     let duration_ms = started.elapsed().as_millis() as u64;
     // A post-run hook or worktree-cleanup failure must not throw away a report
     // the child already produced. Keep the outcome and append the problem as a
@@ -4032,8 +4093,11 @@ pub fn run_subagent_with_cancel(
     ) {
         Ok(additional) => additional,
         Err(error) => {
-            if let Some(worktree) = worktree.as_ref() {
-                log_failed_worktree_cleanup(Some(worktree));
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                // A cancellation during `SubagentStop` is an abort, not a hook
+                // failure to append as a warning to a successful report.
+                pending_worktree.cleanup();
+                return Err(error);
             }
             warnings.push(format!("subagent stop hook failed: {error:#}"));
             Vec::new()
@@ -4043,6 +4107,9 @@ pub fn run_subagent_with_cancel(
     // run's session hooks end with the run. The early returns above take the
     // same path by dropping the container.
     session_hooks.clear_session_hooks(&agent_id);
+    // Exactly one keep/remove decision runs on the normal path; the early
+    // cleanup above only fires when the run is returning an error.
+    pending_worktree.disarm();
     let kept = match cleanup_worktree_result(worktree.as_ref()) {
         Ok(kept) => kept,
         Err(error) => {
@@ -5913,6 +5980,7 @@ struct MemoryReadPolicy<'a> {
     cwd: &'a Path,
     options: &'a MemoryLoadOptions,
     cancelled: Option<&'a dyn Fn() -> bool>,
+    oversized: Option<&'a Mutex<Vec<String>>>,
 }
 
 pub fn load_memory_files_with_options(
@@ -5920,7 +5988,7 @@ pub fn load_memory_files_with_options(
     enabled: &[crate::config::SettingSource],
     options: &MemoryLoadOptions,
 ) -> Vec<MemoryFile> {
-    load_memory_files_inner(paths, enabled, options, None)
+    load_memory_files_inner(paths, enabled, options, None, None)
 }
 
 /// A cancelled scan never returns a partial set of files for injection or
@@ -5935,9 +6003,18 @@ pub fn load_memory_files_with_options_cancellable(
     if cancelled() {
         bail!("conversation context loading cancelled");
     }
-    let files = load_memory_files_inner(paths, enabled, options, Some(cancelled));
+    let oversized = Mutex::new(Vec::new());
+    let files = load_memory_files_inner(paths, enabled, options, Some(cancelled), Some(&oversized));
     if cancelled() {
         bail!("conversation context loading cancelled");
+    }
+    let mut oversized = oversized
+        .into_inner()
+        .map_err(|_| anyhow::anyhow!("instruction file read error tracking was poisoned"))?;
+    oversized.sort();
+    oversized.dedup();
+    if !oversized.is_empty() {
+        bail!("{}", oversized.join("; "));
     }
     Ok(files)
 }
@@ -5947,6 +6024,7 @@ fn load_memory_files_inner(
     enabled: &[crate::config::SettingSource],
     options: &MemoryLoadOptions,
     cancelled: Option<&dyn Fn() -> bool>,
+    oversized: Option<&Mutex<Vec<String>>>,
 ) -> Vec<MemoryFile> {
     let mut processed: HashSet<String> = HashSet::new();
     let mut visited_rules = HashSet::new();
@@ -5955,6 +6033,7 @@ fn load_memory_files_inner(
         cwd: &paths.cwd,
         options,
         cancelled,
+        oversized,
     });
     use crate::config::{MemoryType, SettingSource};
 
@@ -6143,6 +6222,71 @@ fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// A memory-file read failure worth distinguishing from the legacy silent-skip
+/// behavior. Oversized files get a clear error when the caller has an error
+/// channel (lazy loads and cancellable eager loads); ordinary I/O failures keep
+/// their historical skip behavior.
+#[derive(Debug)]
+enum MemoryReadError {
+    TooLarge { path: PathBuf },
+    Io(io::Error),
+}
+
+impl std::fmt::Display for MemoryReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge { path } => write!(
+                formatter,
+                "instruction file {} exceeds the {} MiB limit",
+                path.display(),
+                MAX_MEMORY_FILE_BYTES / (1024 * 1024)
+            ),
+            Self::Io(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for MemoryReadError {}
+
+impl From<io::Error> for MemoryReadError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+fn read_memory_file_bytes(path: &Path) -> Result<Vec<u8>, MemoryReadError> {
+    let mut file = fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.len() > MAX_MEMORY_FILE_BYTES as u64 {
+        return Err(MemoryReadError::TooLarge {
+            path: path.to_path_buf(),
+        });
+    }
+    let capacity = usize::try_from(metadata.len())
+        .unwrap_or(MAX_MEMORY_FILE_BYTES)
+        .min(MAX_MEMORY_FILE_BYTES);
+    let mut bytes = Vec::with_capacity(capacity);
+    file.by_ref()
+        .take(MAX_MEMORY_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_MEMORY_FILE_BYTES {
+        return Err(MemoryReadError::TooLarge {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(bytes)
+}
+
+fn read_memory_file_text(path: &Path) -> Result<String, MemoryReadError> {
+    let bytes = read_memory_file_bytes(path)?;
+    String::from_utf8(bytes).map_err(|_| {
+        MemoryReadError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("instruction file {} must be UTF-8 text", path.display()),
+        ))
+    })
+}
+
 /// Read one memory file and its `@path` includes, parent first.
 fn push_memory_file(
     path: PathBuf,
@@ -6195,8 +6339,12 @@ fn push_memory_file_with_parent(
         return;
     }
     processed.insert(key);
-    let Ok(raw) = fs::read_to_string(&resolved) else {
-        return;
+    let raw = match read_memory_file_text(&resolved) {
+        Ok(raw) => raw,
+        Err(error) => {
+            record_memory_read_error(policy, &error);
+            return;
+        }
     };
     let Some(content) = prepare_memory_content(&raw) else {
         return;
@@ -6230,6 +6378,19 @@ fn memory_load_cancelled(policy: Option<MemoryReadPolicy<'_>>) -> bool {
     policy
         .and_then(|policy| policy.cancelled)
         .is_some_and(|cancelled| cancelled())
+}
+
+fn record_memory_read_error(policy: Option<MemoryReadPolicy<'_>>, error: &MemoryReadError) {
+    if !matches!(error, MemoryReadError::TooLarge { .. }) {
+        return;
+    }
+    let Some(sink) = policy.and_then(|policy| policy.oversized) else {
+        return;
+    };
+    match sink.lock() {
+        Ok(mut messages) => messages.push(error.to_string()),
+        Err(poisoned) => poisoned.into_inner().push(error.to_string()),
+    }
 }
 
 fn memory_path_is_within(path: &Path, root: &Path) -> bool {
@@ -6383,8 +6544,12 @@ fn push_rules_dir_with_policy(
         {
             continue;
         }
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
+        let raw = match read_memory_file_text(&path) {
+            Ok(raw) => raw,
+            Err(error) => {
+                record_memory_read_error(policy, &error);
+                continue;
+            }
         };
         let (fields, _) = parse_memory_frontmatter(&raw);
         // A rule with `paths:` is conditional and belongs to the target-path
@@ -6543,8 +6708,12 @@ impl LazyInstructionLoader<'_> {
         if !fs::metadata(&resolved).is_ok_and(|metadata| metadata.is_file()) {
             return Ok(Vec::new());
         }
-        let Ok(bytes) = fs::read(&resolved) else {
-            return Ok(Vec::new());
+        let bytes = match read_memory_file_bytes(&resolved) {
+            Ok(bytes) => bytes,
+            Err(error @ MemoryReadError::TooLarge { .. }) => {
+                return Err(anyhow::Error::new(error));
+            }
+            Err(MemoryReadError::Io(_)) => return Ok(Vec::new()),
         };
         check_lazy_cancelled(self.cancelled)?;
         let raw = String::from_utf8_lossy(&bytes).into_owned();
@@ -7019,7 +7188,7 @@ pub fn conditional_rules_for_target(
                     {
                         continue;
                     }
-                    let Ok(raw) = fs::read_to_string(&path) else {
+                    let Ok(raw) = read_memory_file_text(&path) else {
                         continue;
                     };
                     let (fields, _) = parse_memory_frontmatter(&raw);
@@ -7225,7 +7394,7 @@ mod tests {
             "description": "region child",
             "prompt": "look around",
             "subagent_type": "general-purpose",
-            "model": "haiku"
+            "model": "Lab/Child:v2"
         }))
         .unwrap();
         let options = SubagentRunOptions {
@@ -7233,11 +7402,11 @@ mod tests {
             ..SubagentRunOptions::default()
         };
         let request = build_subagent_request(&general, &input, &options, "agent-region");
-        assert_eq!(request.model.as_deref(), Some("haiku"));
+        assert_eq!(request.model.as_deref(), Some("Lab/Child:v2"));
         assert_eq!(request.model_tier, None);
         let options = SubagentRunOptions::default();
         let request = build_subagent_request(&general, &input, &options, "agent-region-default");
-        assert_eq!(request.model.as_deref(), Some("haiku"));
+        assert_eq!(request.model.as_deref(), Some("Lab/Child:v2"));
         assert_eq!(request.model_tier, None);
     }
 
@@ -7418,6 +7587,176 @@ mod tests {
         assert!(!clean.path.exists());
     }
 
+    fn worktree_entries(repo: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(repo.join(".claude").join("worktrees"))
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.expect("worktree entry").path())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn worktree_input(prompt: &str) -> AgentToolInput {
+        parse_agent_tool_input(&json!({
+            "description": "worktree child",
+            "prompt": prompt,
+            "subagent_type": "general-purpose",
+            "isolation": "worktree"
+        }))
+        .unwrap()
+    }
+
+    fn general_purpose() -> AgentDefinition {
+        built_in_agents()
+            .into_iter()
+            .find(|agent| agent.agent_type == "general-purpose")
+            .unwrap()
+    }
+
+    struct PanickingRunner;
+
+    impl SubagentRunner for PanickingRunner {
+        fn run(&self, _request: &SubagentRequest) -> Result<SubagentOutcome> {
+            panic!("runner exploded")
+        }
+    }
+
+    /// A foreground panic must not strand the isolated tree: the run's guard
+    /// applies the same keep/remove rule the error path does.
+    #[test]
+    fn panicking_foreground_run_removes_its_clean_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = committed_repo(dir.path());
+        let options = SubagentRunOptions {
+            cwd: repo.clone(),
+            ..SubagentRunOptions::default()
+        };
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = run_subagent(
+                &general_purpose(),
+                &worktree_input("panic"),
+                &options,
+                &PanickingRunner,
+                None,
+            );
+        }));
+
+        assert!(result.is_err(), "the runner panic must propagate");
+        assert!(
+            worktree_entries(&repo).is_empty(),
+            "a panic left a clean worktree behind: {:?}",
+            worktree_entries(&repo)
+        );
+    }
+
+    struct CancelAfterRunRunner {
+        token: CancellationToken,
+    }
+
+    impl SubagentRunner for CancelAfterRunRunner {
+        fn run(&self, _request: &SubagentRequest) -> Result<SubagentOutcome> {
+            panic!("the cancellation path must use run_with_cancel")
+        }
+
+        fn run_with_cancel(
+            &self,
+            _request: &SubagentRequest,
+            _cancel: &CancellationToken,
+        ) -> Result<SubagentOutcome> {
+            // The production runner does not re-check the token after the loop
+            // returns, so the parent boundary is the only place that can make
+            // an abort win over an already-produced report.
+            self.token.cancel();
+            Ok(SubagentOutcome {
+                content: vec![SubagentTextBlock {
+                    text: "must not reach the parent".into(),
+                }],
+                ..SubagentOutcome::default()
+            })
+        }
+    }
+
+    #[test]
+    fn cancellation_after_the_child_finishes_still_wins_and_cleans_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = committed_repo(dir.path());
+        let options = SubagentRunOptions {
+            cwd: repo.clone(),
+            ..SubagentRunOptions::default()
+        };
+        let token = CancellationToken::new();
+        let runner = CancelAfterRunRunner {
+            token: token.clone(),
+        };
+
+        let error = run_subagent_with_cancel(
+            &general_purpose(),
+            &worktree_input("cancel"),
+            &options,
+            &runner,
+            None,
+            Some(&token),
+        )
+        .expect_err("an abort after the run must not be reported as success");
+
+        assert!(
+            error.to_string().contains("cancelled"),
+            "unexpected cancellation error: {error}"
+        );
+        assert!(
+            worktree_entries(&repo).is_empty(),
+            "the aborted run left its clean worktree behind"
+        );
+    }
+
+    #[test]
+    fn stop_hook_failure_keeps_the_cleanup_result_truthful() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = committed_repo(dir.path());
+        let options = SubagentRunOptions {
+            cwd: repo.clone(),
+            parent_session_id: "session-1".into(),
+            ..SubagentRunOptions::default()
+        };
+        // A hook that cannot start fails the `SubagentStop` batch. The child's
+        // report still survives as a warning, but the worktree decision must be
+        // made exactly once: the clean tree is removed and no `worktreePath`
+        // pointing at a deleted directory is reported.
+        let hooks = crate::hooks::ProcessHooks::new().with_command(
+            crate::hooks::HookEvent::SubagentStop,
+            crate::hooks::HookCommand::new(
+                "claudex-test-hook-that-does-not-exist",
+                Vec::<String>::new(),
+            ),
+        );
+
+        let result = run_subagent(
+            &general_purpose(),
+            &worktree_input("stop hook"),
+            &options,
+            &EchoRunner,
+            Some(&hooks),
+        )
+        .unwrap()
+        .expect("sync agent returns a result");
+
+        assert!(
+            result
+                .content
+                .iter()
+                .any(|block| block.text.starts_with("Warning: subagent stop hook failed")),
+            "{:?}",
+            result.content
+        );
+        assert_eq!(
+            result.worktree_path, None,
+            "a removed worktree must not be reported"
+        );
+        assert!(worktree_entries(&repo).is_empty());
+    }
+
     /// `findCanonicalGitRoot` (`src/utils/git.ts:188-210`), delegated to
     /// `git_state`: a session already running inside a linked worktree must
     /// still place agent worktrees in the main repository's `.claude/worktrees/`.
@@ -7459,7 +7798,7 @@ mod tests {
         let valid = root.path().join("review.md");
         fs::write(
             &valid,
-            "---\nname: review\ndescription: Review code\nmodel: sonnet\nmemory: project\n---\nPrompt",
+            "---\nname: review\ndescription: Review code\nmodel: Lab/Review:v1\nmemory: project\n---\nPrompt",
         )
         .unwrap();
         let invalid = root.path().join("invalid.md");
@@ -7467,7 +7806,7 @@ mod tests {
         let agents = discover(root.path(), AgentSource::Project);
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].agent_type, "review");
-        assert_eq!(agents[0].model.as_deref(), Some("sonnet"));
+        assert_eq!(agents[0].model.as_deref(), Some("Lab/Review:v1"));
         assert_eq!(agents[0].model_tier, None);
         assert_eq!(agents[0].memory, Some(AgentMemoryScope::Project));
     }
@@ -7758,11 +8097,11 @@ mod tests {
         );
         write(
             "home/work/repo/.claude/agents/dup-agent.md",
-            "---\nname: dup-agent\ndescription: Shallow duplicate\nmodel: opus\n---\nShallow",
+            "---\nname: dup-agent\ndescription: Shallow duplicate\nmodel: Lab/Shallow:v2\n---\nShallow",
         );
         write(
             "home/work/repo/sub/deeper/.claude/agents/dup-agent.md",
-            "---\nname: dup-agent\ndescription: Deep duplicate\nmodel: sonnet\n---\nDeep",
+            "---\nname: dup-agent\ndescription: Deep duplicate\nmodel: Lab/Deep:v2\n---\nDeep",
         );
 
         let sources: BTreeSet<String> = ["user", "project"].into_iter().map(String::from).collect();
@@ -7793,7 +8132,7 @@ mod tests {
             .filter(|agent| agent.agent_type == "dup-agent")
             .collect();
         assert_eq!(active_dups.len(), 1, "one active definition per type");
-        assert_eq!(active_dups[0].model.as_deref(), Some("opus"));
+        assert_eq!(active_dups[0].model.as_deref(), Some("Lab/Shallow:v2"));
         assert_eq!(active_dups[0].model_tier, None);
     }
 
@@ -7843,7 +8182,7 @@ mod tests {
     #[test]
     fn json_agents_parse_and_require_prompt_and_description() {
         let value = json!({"agents": {
-            "researcher": {"description":"Finds sources","prompt":"Research","tools":["Read"],"model":"haiku"}
+            "researcher": {"description":"Finds sources","prompt":"Research","tools":["Read"],"model":"Lab/Researcher:v1"}
         }});
         let agents = parse_agents_json(&value, AgentSource::Flag).unwrap();
         assert_eq!(agents.len(), 1);
@@ -7851,7 +8190,7 @@ mod tests {
         assert_eq!(agents[0].source, AgentSource::Flag);
         // The model stays the opaque configured value; no legacy family
         // rewrite happens in the parser.
-        assert_eq!(agents[0].model.as_deref(), Some("haiku"));
+        assert_eq!(agents[0].model.as_deref(), Some("Lab/Researcher:v1"));
         assert_eq!(agents[0].model_tier, None);
         // A missing prompt or description is rejected by the per-agent parser.
         assert!(
@@ -8248,7 +8587,7 @@ mod tests {
         // Everything a plugin might try to buy for itself, plus everything a
         // plugin is allowed to set — so over-stripping fails loudly too.
         let markdown = "---\nname: worker\ndescription: Does work\ntools: Read, Grep\n\
-             disallowedTools: Bash\nskills: review, simplify\nmodel: sonnet\neffort: high\n\
+             disallowedTools: Bash\nskills: review, simplify\nmodel: Lab/Worker:v1\neffort: high\n\
              maxTurns: 7\nbackground: true\ncolor: blue\nmemory: project\n\
              isolation: worktree\n\
              permissionMode: bypassPermissions\nmcpServers: [\"github\"]\nhooks: PreToolUse\n\
@@ -8324,7 +8663,7 @@ mod tests {
             Some(&["Bash".to_owned()][..])
         );
         assert_eq!(plugin.skills, ["review", "simplify"]);
-        assert_eq!(plugin.model.as_deref(), Some("sonnet"));
+        assert_eq!(plugin.model.as_deref(), Some("Lab/Worker:v1"));
         assert_eq!(plugin.model_tier, None);
         assert_eq!(plugin.effort.as_deref(), Some("high"));
         assert_eq!(plugin.max_turns, Some(7));
@@ -9046,14 +9385,14 @@ mod tests {
             "description": "Find code",
             "prompt": "Find the parser",
             "subagent_type": "Explore",
-            "model": "haiku",
+            "model": "Lab/Scout:v2",
             "run_in_background": true,
             "name": "scout"
         }))
         .unwrap();
         assert_eq!(input.description, "Find code");
         assert_eq!(input.resolved_agent_type(), "Explore");
-        assert_eq!(input.model.as_deref(), Some("haiku"));
+        assert_eq!(input.model.as_deref(), Some("Lab/Scout:v2"));
         assert_eq!(input.model_tier, None);
         assert!(input.run_in_background);
         assert_eq!(input.name.as_deref(), Some("scout"));
@@ -9941,6 +10280,48 @@ mod tests {
 
     fn lazy_contents(reads: &[InstructionRead]) -> Vec<&str> {
         reads.iter().map(|read| read.file.content.trim()).collect()
+    }
+
+    #[test]
+    fn oversized_memory_files_are_skipped_eagerly_and_reported_when_cancellable() {
+        let root = HermeticWorkspace::new();
+        let paths = memory_paths(root.path());
+        let file = paths.memory_path(crate::config::MemoryType::User);
+        write_file(&file, &"x".repeat(MAX_MEMORY_FILE_BYTES + 1));
+        let enabled =
+            crate::config::get_enabled_setting_sources(&[crate::config::SettingSource::User]);
+        assert!(
+            load_memory_files(&paths, &enabled).is_empty(),
+            "an oversized instruction file must not be injected by the legacy Vec API"
+        );
+        let error = load_memory_files_with_options_cancellable(
+            &paths,
+            &enabled,
+            &MemoryLoadOptions::default(),
+            &|| false,
+        )
+        .expect_err("the cancellable loader has an error channel for oversized files");
+        let message = error.to_string();
+        assert!(message.contains("exceeds the 1 MiB limit"), "{message}");
+        assert!(message.contains(&file.display().to_string()), "{message}");
+    }
+
+    #[test]
+    fn oversized_lazy_instruction_files_fail_before_parsing() {
+        let (_root, paths, target) = lazy_fixture();
+        let file = paths.cwd.join("src/CLAUDE.md");
+        write_file(&file, &"x".repeat(MAX_MEMORY_FILE_BYTES + 1));
+        let error = load_lazy_instructions(
+            &paths,
+            &crate::config::SettingSource::ALL,
+            &MemoryLoadOptions::default(),
+            &target,
+            &|| false,
+        )
+        .expect_err("lazy loading must reject an oversized instruction file");
+        let message = error.to_string();
+        assert!(message.contains("exceeds the 1 MiB limit"), "{message}");
+        assert!(message.contains("CLAUDE.md"), "{message}");
     }
 
     #[test]

@@ -520,17 +520,35 @@ impl BusyKeyboard {
                         return self.bump();
                     }
                     let submitted = prompt_editor::expand_pasted_text(trimmed, &Default::default());
-                    if self.queue.enqueue_user_prompt(&submitted).is_some() {
-                        self.input.clear();
-                        self.literal_draft = false;
-                        self.status = Some("queued for next turn".into());
-                        self.commits.push(submitted.clone());
-                        self.bump();
-                        return BusyKeyAction::Queued(submitted);
+                    // Bounded admission: the pump is the live producer while a
+                    // turn runs, so it must not grow the shared queue without
+                    // limit. On a rejection the draft stays in the editor (the
+                    // pump does not clear it) and the footer says why.
+                    match self.queue.try_enqueue_user_prompt_with_limit(
+                        &submitted,
+                        Vec::new(),
+                        crate::command_queue::MAX_PENDING_TURN_COMMANDS,
+                    ) {
+                        crate::command_queue::PromptEnqueueOutcome::Enqueued(_) => {
+                            self.input.clear();
+                            self.literal_draft = false;
+                            self.status = Some("queued for next turn".into());
+                            self.commits.push(submitted.clone());
+                            self.bump();
+                            BusyKeyAction::Queued(submitted)
+                        }
+                        crate::command_queue::PromptEnqueueOutcome::Duplicate => {
+                            self.status = Some("already queued - prompt kept in the editor".into());
+                            self.bump()
+                        }
+                        crate::command_queue::PromptEnqueueOutcome::Full => {
+                            self.status = Some("queue full - prompt kept in the editor".into());
+                            self.bump()
+                        }
+                        // Empty is rejected by the trim guard above, so this is
+                        // unreachable; keep the key a no-op rather than panic.
+                        crate::command_queue::PromptEnqueueOutcome::Empty => self.bump(),
                     }
-                    // `enqueue_user_prompt` returns None only for empty
-                    // input, which the guard above already rejected.
-                    self.bump()
                 }
                 InputEvent::Interrupt | InputEvent::Cancel => {
                     if task_live {
@@ -2236,5 +2254,63 @@ mod tests {
             Some(&BusyKeyAction::Queued("pump me".into()))
         );
         assert_eq!(queued_texts(&queue), vec!["pump me"]);
+    }
+
+    /// Bounded admission at the live busy producer: once the queue is at the
+    /// interactive cap, Enter is refused loudly and the draft stays in the
+    /// editor instead of being silently discarded.
+    #[test]
+    fn busy_submit_when_full_keeps_the_draft_and_reports_it() {
+        let (mut kb, queue) = keyboard();
+        let cap = crate::command_queue::MAX_PENDING_TURN_COMMANDS;
+        for index in 0..cap {
+            queue
+                .enqueue_user_prompt(&format!("filler {index}"))
+                .expect("filler is non-empty");
+        }
+        let mut events = typed("overflow");
+        events.push(press(KeyCode::Enter));
+        let actions = drive(&mut kb, events, true);
+        assert_eq!(actions.last(), Some(&BusyKeyAction::Redraw));
+        assert_eq!(queue.len(), cap, "a full queue must not grow");
+        assert_eq!(kb.input.text(), "overflow", "the draft is kept");
+        assert!(
+            kb.commits().is_empty(),
+            "a rejected submit is not a committed prompt"
+        );
+        assert!(
+            kb.status
+                .as_deref()
+                .is_some_and(|status| status.contains("queue full")),
+            "the draft footer explains the rejection: {:?}",
+            kb.status
+        );
+    }
+
+    /// The identical prompt already pending is not queued twice; the second
+    /// Enter is a no-op that keeps the draft and says why.
+    #[test]
+    fn busy_submit_rejects_a_duplicate_and_keeps_the_draft() {
+        let (mut kb, queue) = keyboard();
+        let mut first = typed("again");
+        first.push(press(KeyCode::Enter));
+        let actions = drive(&mut kb, first, true);
+        assert_eq!(actions.last(), Some(&BusyKeyAction::Queued("again".into())));
+        assert_eq!(queued_texts(&queue), ["again"]);
+        assert!(kb.input.is_empty());
+
+        let mut second = typed("again");
+        second.push(press(KeyCode::Enter));
+        let actions = drive(&mut kb, second, true);
+        assert_eq!(actions.last(), Some(&BusyKeyAction::Redraw));
+        assert_eq!(queued_texts(&queue), ["again"], "no duplicate is added");
+        assert_eq!(kb.input.text(), "again", "the draft is kept");
+        assert!(
+            kb.status
+                .as_deref()
+                .is_some_and(|status| status.contains("already queued")),
+            "the draft footer explains the duplicate: {:?}",
+            kb.status
+        );
     }
 }

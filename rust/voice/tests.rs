@@ -245,6 +245,47 @@ fn stt_4xx_upgrade_is_rejected() {
 }
 
 #[test]
+fn stt_rejects_header_injection_and_non_websocket_urls_before_connecting() {
+    let token = stt::connect("ws://127.0.0.1:1/voice", "bearer\r\nX-Injected: 1");
+    assert!(matches!(token, Err(stt::ConnectError::Transport(_))));
+    let scheme = stt::connect("https://127.0.0.1:1/voice", "token");
+    assert!(matches!(scheme, Err(stt::ConnectError::Transport(_))));
+}
+
+#[test]
+fn stt_connect_deadline_bounds_a_stalled_upgrade() {
+    let _serial = voice_loopback_test_lock();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let address = listener.local_addr().expect("local address");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept loopback");
+        let mut request = [0u8; 1024];
+        let _ = stream.read(&mut request);
+        thread::sleep(Duration::from_millis(750));
+    });
+
+    let started = std::time::Instant::now();
+    let error = match stt::connect_with_timeout(
+        &format!("ws://{address}/voice"),
+        "test-token",
+        Duration::from_millis(200),
+    ) {
+        Ok(_) => panic!("a server that never upgrades must hit the deadline"),
+        Err(error) => error,
+    };
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "connect blocked for {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(&error, stt::ConnectError::Transport(message) if message.contains("timed out")),
+        "{error}"
+    );
+    server.join().expect("server thread");
+}
+
+#[test]
 fn protocol_query_matches_legacy_order() {
     let _serial = voice_loopback_test_lock();
     let options = protocol::StreamOptions {
@@ -284,6 +325,56 @@ fn protocol_nova3_and_keyterms_are_appended() {
         protocol::query_string(&options),
         "encoding=linear16&sample_rate=16000&channels=1&endpointing_ms=300&utterance_end_ms=1000&language=fr&use_conversation_engine=true&stt_provider=deepgram-nova3&keyterms=hello+world&keyterms=TypeScript&keyterms=a%26b%3Dc&keyterms=%E6%97%A5%E6%9C%AC%E8%AA%9E"
     );
+}
+
+#[test]
+fn protocol_stream_options_reject_unbounded_or_unsafe_fields() {
+    let valid_terms = vec!["TypeScript".to_owned(), "日本語".to_owned()];
+    let valid = protocol::StreamOptions {
+        language: "en-US",
+        keyterms: &valid_terms,
+        nova3: false,
+    };
+    assert_eq!(valid.validate(), Ok(()));
+
+    for language in ["", "zz", "english", "en;rm -rf", "en\r\nx"] {
+        let options = protocol::StreamOptions {
+            language,
+            keyterms: &[],
+            nova3: false,
+        };
+        assert!(options.validate().is_err(), "{language:?}");
+    }
+
+    let too_many = vec!["term".to_owned(); protocol::MAX_KEYTERMS + 1];
+    assert!(
+        protocol::StreamOptions {
+            language: "en",
+            keyterms: &too_many,
+            nova3: false,
+        }
+        .validate()
+        .is_err()
+    );
+    for invalid in [
+        String::new(),
+        "   ".to_owned(),
+        "x".repeat(protocol::MAX_KEYTERM_UTF16 + 1),
+        "line\nbreak".to_owned(),
+        "nul\0byte".to_owned(),
+    ] {
+        let terms = [invalid.clone()];
+        assert!(
+            protocol::StreamOptions {
+                language: "en",
+                keyterms: &terms,
+                nova3: false,
+            }
+            .validate()
+            .is_err(),
+            "{invalid:?}"
+        );
+    }
 }
 
 #[test]
@@ -354,6 +445,103 @@ fn protocol_non_cumulative_text_auto_finalizes_the_previous_segment() {
         nova3.push_text("Hello."),
         vec![protocol::TranscriptEvent::Interim("Hello.".to_owned())]
     );
+}
+
+#[test]
+fn protocol_transcript_accumulator_caps_partial_and_final_text() {
+    let _serial = voice_loopback_test_lock();
+    let mut accumulator = protocol::TranscriptAccumulator::new(false);
+    let oversized = "a".repeat(protocol::MAX_TRANSCRIPT_BYTES + 4096);
+    let events = accumulator.push_text(&oversized);
+    let [protocol::TranscriptEvent::Interim(interim)] = events.as_slice() else {
+        panic!("expected one bounded interim, got {events:?}");
+    };
+    assert_eq!(interim.len(), protocol::MAX_TRANSCRIPT_BYTES);
+    assert!(accumulator.take_truncated());
+    assert_eq!(
+        accumulator.pending_interim().map(str::len),
+        Some(protocol::MAX_TRANSCRIPT_BYTES)
+    );
+
+    let protocol::TranscriptEvent::Final(final_text) = accumulator
+        .endpoint()
+        .expect("endpoint finalizes the interim")
+    else {
+        panic!("endpoint must produce a final event");
+    };
+    assert_eq!(final_text.len(), protocol::MAX_TRANSCRIPT_BYTES);
+    assert_eq!(
+        accumulator.take_pending().len(),
+        protocol::MAX_TRANSCRIPT_BYTES
+    );
+}
+
+#[test]
+fn protocol_transcript_cap_preserves_utf8_boundaries() {
+    let _serial = voice_loopback_test_lock();
+    let mut accumulator = protocol::TranscriptAccumulator::new(false);
+    accumulator.push_text("ab");
+    accumulator.endpoint().expect("commit the prefix");
+    // `ab` plus the joining space leaves an odd number of bytes, so a naive
+    // byte truncation would split the next two-byte character.
+    let oversized = "é".repeat(protocol::MAX_TRANSCRIPT_BYTES / 2 + 16);
+    let events = accumulator.push_text(&oversized);
+    let [protocol::TranscriptEvent::Interim(interim)] = events.as_slice() else {
+        panic!("expected one bounded interim, got {events:?}");
+    };
+    assert!(interim.len() < protocol::MAX_TRANSCRIPT_BYTES);
+    assert!(interim.is_char_boundary(interim.len()));
+    assert!(interim.chars().all(|ch| ch == 'é'));
+    assert!(accumulator.take_truncated());
+}
+
+#[test]
+fn stt_transcript_overflow_surfaces_an_explicit_truncation_error() {
+    let _serial = voice_loopback_test_lock();
+    let (url, _handshake, server) = spawn_ws_server(|mut socket| {
+        match socket.read().expect("keepalive frame") {
+            WsMessage::Text(text) => assert_eq!(text.as_str(), protocol::KEEPALIVE_MSG),
+            other => panic!("first frame was not KeepAlive: {other:?}"),
+        }
+        for index in 0..6 {
+            let chunk = format!("{index}").repeat(200_000);
+            let text = serde_json::json!({
+                "type": "TranscriptText",
+                "data": chunk,
+            })
+            .to_string();
+            socket.send(WsMessage::text(text)).expect("transcript text");
+            socket
+                .send(WsMessage::text(r#"{"type":"TranscriptEndpoint"}"#))
+                .expect("transcript endpoint");
+        }
+        match socket.read().expect("close stream frame") {
+            WsMessage::Text(text) => assert_eq!(text.as_str(), protocol::CLOSE_STREAM_MSG),
+            other => panic!("expected CloseStream, got {other:?}"),
+        }
+        socket
+            .send(WsMessage::Close(None))
+            .expect("server close frame");
+    });
+
+    let mut client = stt::connect(&url, "test-token").expect("voice stream connect");
+    let mut events = Vec::new();
+    for _ in 0..8 {
+        events.extend(client.poll());
+        thread::sleep(Duration::from_millis(5));
+    }
+    client.finalize();
+    events.extend(client.take_events());
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            stt::VoiceEvent::TranscriptError(message)
+                if message.contains("transcript exceeded") && message.contains("truncated")
+        )),
+        "missing explicit truncation error: {events:?}"
+    );
+    assert!(client.take_pending().len() <= protocol::MAX_TRANSCRIPT_BYTES);
+    server.join().expect("server thread");
 }
 
 #[test]
@@ -1150,6 +1338,25 @@ fn replay_buffer_frames_the_take_at_legacys_32k_slices() {
         20_000,
         "the trailing partial frame stays whole"
     );
+}
+
+#[test]
+fn replay_buffer_splits_a_single_oversized_chunk_into_bounded_frames() {
+    let mut buffer = session::ReplayBuffer::default();
+    let oversized = vec![0x5Au8; session::REPLAY_SLICE * 2 + 17];
+    buffer.push(&oversized);
+    let frames = buffer.frames();
+    assert_eq!(frames.len(), 3);
+    assert_eq!(frames[0].len(), session::REPLAY_SLICE);
+    assert_eq!(frames[1].len(), session::REPLAY_SLICE);
+    assert_eq!(frames[2].len(), 17);
+    assert!(
+        frames
+            .iter()
+            .all(|frame| frame.len() <= session::REPLAY_SLICE),
+        "a capture chunk must not escape the 32,000-byte replay bound"
+    );
+    assert_eq!(frames.iter().map(Vec::len).sum::<usize>(), oversized.len());
 }
 
 /// Legacy's seven-term trigger, with the two focus-mode terms structurally

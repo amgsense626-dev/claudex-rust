@@ -63,6 +63,14 @@ use serde_json::{Value, json};
 
 use crate::teleport::{environment_headers, sessions_headers};
 
+/// A real GitHub token is short. Refuse oversized `gh` output before it is
+/// wrapped or persisted; this also bounds the header/body we later build.
+const MAX_GITHUB_TOKEN_BYTES: usize = 16 * 1024;
+/// `gh auth token` should only ever emit one short line.
+const MAX_GH_STDOUT_BYTES: usize = 64 * 1024;
+/// Server replies for these two setup calls are tiny status envelopes.
+const MAX_WEB_SETUP_RESPONSE_BYTES: usize = 1024 * 1024;
+
 /// `api.ts:7`.
 pub const CCR_BYOC_BETA_HEADER: &str = "ccr-byoc-2025-07-29";
 
@@ -103,6 +111,14 @@ impl RedactedGithubToken {
     /// The single sanctioned read (`api.ts:21-23`).
     pub fn reveal(&self) -> &str {
         &self.value
+    }
+
+    /// Provider tokens are opaque but never contain CR/LF or other controls,
+    /// and are far below this bound. Reject before any request is built.
+    pub fn is_usable(&self) -> bool {
+        !self.value.is_empty()
+            && self.value.len() <= MAX_GITHUB_TOKEN_BYTES
+            && !self.value.chars().any(char::is_control)
     }
 }
 
@@ -171,8 +187,13 @@ pub fn check_login_state(
         GhAuthStatus::Authenticated => {}
     }
     match token {
-        Some(raw) if !raw.trim().is_empty() => {
-            CheckResult::HasGhToken(RedactedGithubToken::new(raw.trim()))
+        Some(raw) => {
+            let token = RedactedGithubToken::new(raw.trim());
+            if token.is_usable() {
+                CheckResult::HasGhToken(token)
+            } else {
+                CheckResult::GhNotAuthenticated
+            }
         }
         // `if (!trimmed) return { status: 'gh_not_authenticated' }` (:52-56).
         _ => CheckResult::GhNotAuthenticated,
@@ -235,10 +256,12 @@ fn run_gh(args: &[&str], capture_stdout: bool) -> GhRun {
         child
             .stdout
             .take()
-            .map(|mut pipe| {
+            .map(|pipe| {
                 use std::io::Read;
                 let mut text = String::new();
-                let _ = pipe.read_to_string(&mut text);
+                let _ = pipe
+                    .take(MAX_GH_STDOUT_BYTES as u64)
+                    .read_to_string(&mut text);
                 text
             })
             .unwrap_or_default()
@@ -395,6 +418,7 @@ pub fn import_token_result(send: ImportTokenSend) -> Result<ImportTokenResult, I
 
 /// `errorMessage` (`remote-setup.tsx:62-73`), verbatim.
 pub fn import_error_message(err: &ImportTokenError, code_url: &str) -> String {
+    let code_url = terminal_safe(code_url, 2_048);
     match err {
         ImportTokenError::NotSignedIn => {
             format!("Login failed. Please visit {code_url} and login using the GitHub App")
@@ -413,10 +437,33 @@ pub fn import_error_message(err: &ImportTokenError, code_url: &str) -> String {
 /// `Connected as ${result.github_username}. Opened ${url}` — with JS's
 /// interpolation of an absent username, which is the literal `undefined`.
 pub fn success_message(github_username: Option<&str>, code_url: &str) -> String {
-    format!(
-        "Connected as {}. Opened {code_url}",
-        github_username.unwrap_or("undefined")
-    )
+    let username = github_username
+        .map(|name| terminal_safe(name, 80))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "undefined".to_owned());
+    let code_url = terminal_safe(code_url, 2_048);
+    format!("Connected as {username}. Opened {code_url}")
+}
+
+/// Values in this module's messages can come from the API (the GitHub
+/// username) or a caller-supplied URL. Strip terminal control characters and
+/// cap the display length so a response cannot rewrite the terminal state.
+fn terminal_safe(value: &str, limit: usize) -> String {
+    value
+        .chars()
+        .filter(|character| {
+            !character.is_control()
+                && !matches!(
+                    character,
+                    '\u{200b}'..='\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{2028}'
+                        | '\u{2029}'
+                )
+        })
+        .take(limit)
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -519,6 +566,9 @@ pub fn upload_github_token(
     import_send: impl FnOnce(WireRequest) -> ImportTokenSend,
     create_send: impl FnOnce(WireRequest) -> CreateEnvironmentSend,
 ) -> UploadOutcome {
+    if !token.is_usable() {
+        return UploadOutcome::ImportFailed(ImportTokenError::InvalidToken);
+    }
     let (access_token, org_uuid) = match creds {
         // `prepareApiRequest()` throwing → `{ kind: 'not_signed_in' }`
         // (`api.ts:57-62`).
@@ -589,6 +639,10 @@ impl WebSetupHttp {
     pub fn new() -> anyhow::Result<Self> {
         let client = reqwest::blocking::Client::builder()
             .timeout(WEB_SETUP_TIMEOUT)
+            // These POSTs carry a GitHub token in the body. A redirect is not
+            // part of the wire contract and following one could replay that
+            // body to an unexpected origin.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         Ok(Self { client })
@@ -599,6 +653,8 @@ impl WebSetupHttp {
     /// what an import 200 with an unparseable body means downstream (an absent
     /// `github_username`), so the status map is untouched.
     fn post(&self, request: &WireRequest) -> Result<(u16, Value), String> {
+        use std::io::Read as _;
+
         let mut call = self
             .client
             .post(&request.url)
@@ -609,7 +665,17 @@ impl WebSetupHttp {
         let body = serde_json::to_string(&request.body).map_err(|error| error.to_string())?;
         let response = call.body(body).send().map_err(|error| error.to_string())?;
         let status = response.status().as_u16();
-        let text = response.text().map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        response
+            .take((MAX_WEB_SETUP_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() > MAX_WEB_SETUP_RESPONSE_BYTES {
+            return Err(format!(
+                "response body exceeds {MAX_WEB_SETUP_RESPONSE_BYTES} bytes"
+            ));
+        }
+        let text = String::from_utf8_lossy(&bytes);
         Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
     }
 }
@@ -748,6 +814,19 @@ mod tests {
                 check_login_state(true, GhAuthStatus::Authenticated, empty),
                 CheckResult::GhNotAuthenticated,
                 "empty-ish token must not authenticate"
+            );
+        }
+    }
+
+    #[test]
+    fn control_bearing_and_oversized_gh_tokens_are_not_authenticated() {
+        for token in [
+            "gho_header\nInjected: yes".to_owned(),
+            "x".repeat(MAX_GITHUB_TOKEN_BYTES + 1),
+        ] {
+            assert_eq!(
+                check_login_state(true, GhAuthStatus::Authenticated, Some(token)),
+                CheckResult::GhNotAuthenticated
             );
         }
     }
@@ -975,6 +1054,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn terminal_messages_strip_controls_from_server_and_url_text() {
+        let message = success_message(
+            Some("user\u{1b}[2J\nforged"),
+            "https://claude.ai/code\r\n\u{9b}2J",
+        );
+        assert_eq!(
+            message,
+            "Connected as user[2Jforged. Opened https://claude.ai/code2J"
+        );
+        assert!(!message.chars().any(char::is_control));
+    }
+
     // --- default environment (api.ts:102-168) ---------------------------------
 
     #[test]
@@ -1101,6 +1193,22 @@ mod tests {
                 }
             },
             |_| panic!("create must not run after a failed import"),
+        );
+        assert_eq!(
+            outcome,
+            UploadOutcome::ImportFailed(ImportTokenError::InvalidToken)
+        );
+    }
+
+    #[test]
+    fn an_unusable_token_is_rejected_before_credentials_or_network() {
+        let outcome = upload_github_token(
+            &RedactedGithubToken::new("gho_bad\nvalue"),
+            Ok(("oauth".to_owned(), "org".to_owned())),
+            Ok(vec![]),
+            "https://api.anthropic.com",
+            |_| panic!("import must not receive a control-bearing token"),
+            |_| panic!("create must not run after a rejected token"),
         );
         assert_eq!(
             outcome,

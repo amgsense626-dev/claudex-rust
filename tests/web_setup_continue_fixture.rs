@@ -91,6 +91,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "support/pty_lifecycle.rs"]
+mod lifecycle;
 #[path = "../rust/pty.rs"]
 mod pty;
 

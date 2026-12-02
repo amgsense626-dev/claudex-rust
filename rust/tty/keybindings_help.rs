@@ -181,77 +181,202 @@ impl KeybindingsHelpPanel {
     }
 
     /// Render the help panel as a list of lines.
+    ///
+    /// The historical 79-column frame is kept as the default so existing
+    /// callers do not change width; new callers should pass their terminal
+    /// width to [`Self::render_lines_at`].
     pub fn render_lines(&self, platform: DisplayPlatform) -> Vec<String> {
+        self.render_lines_at(79, platform)
+    }
+
+    /// Render the help panel as a frame exactly `width` columns wide.
+    ///
+    /// Every row is padded or ellipsized to the same width, so a narrow
+    /// terminal no longer clips the closing border and the `q to close`
+    /// action is the last thing dropped from the filter row.
+    pub fn render_lines_at(&self, width: u16, platform: DisplayPlatform) -> Vec<String> {
+        // A box needs two borders and at least two cells of content.
+        let width = usize::from(width.max(4));
+        let inner = width - 2;
         let mut lines = Vec::new();
 
-        // Header
         let title = if let Some(ref preset) = self.preset_name {
             format!("Keybindings - {} Preset", preset)
         } else {
             "Keybindings".to_string()
         };
-        lines.push(format!("╭─ {} ─╮", title));
+        lines.push(top_border(inner, &title));
 
-        // Filter info
-        let filter_info = match (&self.selected_context, self.search_query.is_empty()) {
-            (Some(ctx), true) => {
-                format!("Context: {} | Tab to cycle | / to search | q to close", ctx)
-            }
-            (Some(ctx), false) => format!(
-                "Context: {} | Search: \"{}\" | Tab to cycle | q to close",
-                ctx, self.search_query
-            ),
-            (None, true) => "All contexts | Tab to cycle | / to search | q to close".to_string(),
-            (None, false) => format!(
-                "All contexts | Search: \"{}\" | Tab to cycle | q to close",
-                self.search_query
-            ),
-        };
-        lines.push(format!("│ {} │", filter_info));
-        lines.push(
-            "├─────────────────────────────────────────────────────────────────────────────┤"
-                .to_string(),
+        let filter = filter_text(
+            self.selected_context.as_deref(),
+            &self.search_query,
+            inner.saturating_sub(1),
         );
+        lines.push(content_row(inner, &format!(" {filter}")));
+        lines.push(format!("├{}┤", "─".repeat(inner)));
 
-        // Bindings grouped by context
         let groups = self.grouped_bindings();
-
         if groups.is_empty() {
-            lines.push(
-                "│ No keybindings match the current filter.                                   │"
-                    .to_string(),
-            );
+            lines.push(content_row(
+                inner,
+                " No keybindings match the current filter.",
+            ));
         } else {
             for (context, bindings) in groups {
-                // Context header
-                lines.push(format!("│ ▸ {}:", context));
-                lines.push("│".to_string());
+                lines.push(content_row(inner, &format!(" ▸ {context}:")));
+                lines.push(content_row(inner, ""));
 
-                // Sort bindings by action for consistency
                 let mut sorted_bindings = bindings;
                 sorted_bindings
                     .sort_by_key(|b| b.action.as_ref().map(|a| a.as_str()).unwrap_or(""));
 
+                let chord_width = 20.min(inner.saturating_sub(6).max(1));
                 for binding in sorted_bindings {
                     let chord = chord_to_display_string(&binding.chord, platform);
                     let action = binding.action.as_deref().unwrap_or("(unbound)");
-
-                    // Format: │   ctrl+p  →  history:previous
-                    let line = format!("│   {:20} → {}", chord, action);
-                    lines.push(line);
+                    let row = format!("   {chord:<chord_width$} → {action}");
+                    lines.push(content_row(inner, &row));
                 }
 
-                lines.push("│".to_string()); // Empty line between groups
+                lines.push(content_row(inner, ""));
             }
         }
 
-        lines.push(
-            "╰─────────────────────────────────────────────────────────────────────────────╯"
-                .to_string(),
-        );
-
+        lines.push(format!("╰{}╯", "─".repeat(inner)));
         lines
     }
+}
+
+/// Display columns used by `text`, matching the terminal's own measurement.
+fn display_width(text: &str) -> usize {
+    ratatui::text::Span::raw(text).width()
+}
+
+/// Pad or ellipsize `text` to exactly `room` display columns.
+fn fit_cell(text: &str, room: usize) -> String {
+    let mut out = crate::tty::truncate_to_width(text, room);
+    out.push_str(&" ".repeat(room.saturating_sub(display_width(&out))));
+    out
+}
+
+fn content_row(inner: usize, text: &str) -> String {
+    format!("│{}│", fit_cell(text, inner))
+}
+
+fn top_border(inner: usize, title: &str) -> String {
+    // Keep the historical `╭─ Title …` shape so existing snapshots and the
+    // `starts_with("╭─")` contract still hold.
+    let label = format!("─ {title} ");
+    if display_width(&label) <= inner {
+        format!("╭{label}{}╮", "─".repeat(inner - display_width(&label)))
+    } else {
+        format!("╭{}╮", fit_cell(&label, inner))
+    }
+}
+
+/// Choose the widest filter hint that fits, keeping `q to close` longest.
+fn filter_text(context: Option<&str>, query: &str, room: usize) -> String {
+    let scope = match (context, query.is_empty()) {
+        (Some(ctx), true) => format!("Context: {ctx}"),
+        (Some(ctx), false) => format!("Context: {ctx} | Search: \"{query}\""),
+        (None, true) => "All contexts".to_owned(),
+        (None, false) => format!("All contexts | Search: \"{query}\""),
+    };
+    let candidates = [
+        format!("{scope} | Tab to cycle | / to search | q to close"),
+        format!("{scope} | Tab cycle | / search | q close"),
+        format!("{scope} | / search | q close"),
+        format!("{scope} | q close"),
+        "q to close".to_owned(),
+    ];
+    candidates
+        .into_iter()
+        .find(|candidate| display_width(candidate) <= room)
+        .unwrap_or_else(|| "q close".to_owned())
+}
+
+/// Lay out the live `?` menu's fixed legacy shortcut sheet.
+///
+/// This is the same data the `?` footer has always printed. The difference is
+/// that the columns are chosen from the room actually available *inside* the
+/// border, and every row is clipped with the terminal's width rules, so a
+/// narrow frame cannot push the box's right edge off screen. Wide frames keep
+/// the original three-column shape; medium frames use two columns; narrow
+/// frames print one action per row.
+pub(crate) fn shortcut_menu_rows(width: usize, rows: &[[&str; 3]]) -> Vec<String> {
+    let fitted = |line: String| crate::tty::truncate_to_width(&line, width);
+    let three: Vec<String> = rows
+        .iter()
+        .map(|[first, second, third]| {
+            format!("  {}{}{}", pad_to(first, 24), pad_to(second, 35), third)
+        })
+        .collect();
+    if three.iter().all(|line| display_width(line) <= width) {
+        return three;
+    }
+    if width >= 64 {
+        let two: Vec<String> = rows
+            .iter()
+            .flat_map(|[first, second, third]| {
+                [
+                    format!("  {}{}", pad_to(first, 24), second),
+                    format!("  {third}"),
+                ]
+            })
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        return two.into_iter().map(fitted).collect();
+    }
+    rows.iter()
+        .flatten()
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| fitted(format!("  {entry}")))
+        .collect()
+}
+
+/// Render the live `?` shortcut menu as a width-exact bordered block.
+///
+/// `budget` is the total number of terminal rows the menu may occupy,
+/// including both borders. When there is room for two rows the closing border
+/// is reserved even if that means showing fewer actions; a short terminal gets
+/// a smaller menu, never a clipped border or an over-budget frame. The title
+/// carries the dismiss affordance so it survives even on a two-row menu.
+pub(crate) fn render_shortcut_menu_at(
+    width: u16,
+    budget: usize,
+    title: &str,
+    rows: &[[&str; 3]],
+) -> Vec<String> {
+    if budget == 0 {
+        return Vec::new();
+    }
+    let width = usize::from(width.max(4));
+    let inner = width - 2;
+    let mut lines = vec![top_border(inner, title)];
+    if budget == 1 {
+        return lines;
+    }
+
+    let body = shortcut_menu_rows(inner, rows);
+    let available = budget - 2;
+    let omitted = body.len() > available;
+    let take = available.saturating_sub(usize::from(omitted && available >= 2));
+    lines.extend(
+        body.into_iter()
+            .take(take)
+            .map(|entry| content_row(inner, &entry)),
+    );
+    if omitted && lines.len() + 1 < budget {
+        lines.push(content_row(inner, "  /help for more"));
+    }
+    lines.push(format!("╰{}╯", "─".repeat(inner)));
+    lines
+}
+
+fn pad_to(text: &str, room: usize) -> String {
+    let mut out = crate::tty::truncate_to_width(text, room);
+    out.push_str(&" ".repeat(room.saturating_sub(display_width(&out))));
+    out
 }
 
 /// Action to take after handling a key in the help panel.
@@ -464,6 +589,126 @@ mod tests {
         let text = lines.join("\n");
         assert!(text.contains("Global"));
         assert!(text.contains("Chat"));
+    }
+
+    #[test]
+    fn frame_is_width_bounded_and_keeps_the_close_action_on_narrow_terminals() {
+        let bindings = vec![
+            test_binding("Global", "ctrl+c", "app:interrupt"),
+            test_binding("Chat", "enter", "chat:submit"),
+        ];
+        let panel = KeybindingsHelpPanel::new(bindings, Some("Vim".to_string()));
+        for width in [4u16, 8, 12, 20, 40, 79, 120] {
+            let lines = panel.render_lines_at(width, DisplayPlatform::Windows);
+            assert!(!lines.is_empty(), "{width}");
+            for line in &lines {
+                assert!(
+                    display_width(line) <= usize::from(width.max(4)),
+                    "width {width}: {line:?}"
+                );
+            }
+            assert!(
+                lines[0].starts_with('╭') && lines[0].ends_with('╮'),
+                "width {width}: {lines:?}"
+            );
+            assert!(
+                lines.last().unwrap().starts_with('╰') && lines.last().unwrap().ends_with('╯'),
+                "width {width}: {lines:?}"
+            );
+            // The filter row always keeps the exit affordance whenever there
+            // is room for the phrase itself.
+            if width >= 14 {
+                assert!(
+                    lines.iter().any(|line| line.contains("close")),
+                    "width {width}: {lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn live_shortcut_menu_is_budgeted_width_exact_and_keeps_its_borders() {
+        let rows = [
+            [
+                "! for bash mode",
+                "double tap esc to clear input",
+                "ctrl + shift + - to undo",
+            ],
+            [
+                "/ for commands",
+                "shift + tab to auto-accept edits",
+                "alt + v to paste images",
+            ],
+            [
+                "@ for file paths",
+                "ctrl + o for verbose output",
+                "meta + p to switch model",
+            ],
+            [
+                "& for background",
+                "ctrl + t to toggle tasks",
+                "meta + o to toggle fast mode",
+            ],
+            [
+                "/btw for side question",
+                "backslash (\\) + return (\u{23ce}) for",
+                "ctrl + s to stash prompt",
+            ],
+            [
+                "F6 for multiline drafts",
+                "newline",
+                "ctrl + g to edit in $EDITOR",
+            ],
+        ];
+        for width in [4u16, 8, 12, 20, 40, 60, 80, 120] {
+            let title = if width >= 36 {
+                "Shortcuts · Esc or ? to close"
+            } else if width >= 14 {
+                "Esc to close"
+            } else {
+                "Esc"
+            };
+            for budget in [0usize, 1, 2, 3, 4, 6, 12, 24] {
+                let lines = render_shortcut_menu_at(width, budget, title, &rows);
+                assert!(
+                    lines.len() <= budget,
+                    "width={width} budget={budget}: {lines:?}"
+                );
+                for line in &lines {
+                    assert_eq!(
+                        display_width(line),
+                        usize::from(width.max(4)),
+                        "width={width} budget={budget}: {line:?}"
+                    );
+                }
+                if budget >= 1 {
+                    let top = &lines[0];
+                    assert!(
+                        top.starts_with('╭') && top.ends_with('╮'),
+                        "width={width} budget={budget}: missing top border in {lines:?}"
+                    );
+                }
+                if budget >= 2 {
+                    let bottom = lines.last().unwrap();
+                    assert!(
+                        bottom.starts_with('╰') && bottom.ends_with('╯'),
+                        "width={width} budget={budget}: missing bottom border in {lines:?}"
+                    );
+                }
+                if budget >= 1 && width >= 20 {
+                    assert!(
+                        lines.iter().any(|line| line.contains("to close")),
+                        "width={width} budget={budget}: dismiss hint vanished in {lines:?}"
+                    );
+                }
+                if budget >= 1 && width >= 40 {
+                    assert!(
+                        lines.iter().all(|line| !line.contains('\u{2026}')),
+                        "width={width} budget={budget}: an action was clipped in {lines:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

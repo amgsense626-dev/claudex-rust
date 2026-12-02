@@ -381,14 +381,30 @@ pub(crate) fn builtin_id_for_tier(kind: ProviderKind, tier: ModelTier) -> Option
 pub(crate) fn provider_model_id<'a>(kind: ProviderKind, canonical: &'a str) -> &'a str {
     match (kind, canonical) {
         (ProviderKind::Bedrock, "claude-sonnet-4-6") => "us.anthropic.claude-sonnet-4-6",
+        (ProviderKind::Bedrock, "claude-opus-4-5-20251101") => {
+            "us.anthropic.claude-opus-4-5-20251101-v1:0"
+        }
         (ProviderKind::Bedrock, "claude-sonnet-4-5-20250929") => {
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+        }
+        (ProviderKind::Bedrock, "claude-sonnet-4-20250514") => {
+            "us.anthropic.claude-sonnet-4-20250514-v1:0"
+        }
+        (ProviderKind::Bedrock, "claude-opus-4-1-20250805") => {
+            "us.anthropic.claude-opus-4-1-20250805-v1:0"
+        }
+        (ProviderKind::Bedrock, "claude-opus-4-20250514") => {
+            "us.anthropic.claude-opus-4-20250514-v1:0"
         }
         (ProviderKind::Bedrock, "claude-haiku-4-5-20251001") => {
             "us.anthropic.claude-haiku-4-5-20251001-v1:0"
         }
         (ProviderKind::Bedrock, "claude-opus-4-6") => "us.anthropic.claude-opus-4-6-v1",
+        (ProviderKind::Vertex, "claude-opus-4-5-20251101") => "claude-opus-4-5@20251101",
         (ProviderKind::Vertex, "claude-sonnet-4-5-20250929") => "claude-sonnet-4-5@20250929",
+        (ProviderKind::Vertex, "claude-sonnet-4-20250514") => "claude-sonnet-4@20250514",
+        (ProviderKind::Vertex, "claude-opus-4-1-20250805") => "claude-opus-4-1@20250805",
+        (ProviderKind::Vertex, "claude-opus-4-20250514") => "claude-opus-4@20250514",
         (ProviderKind::Vertex, "claude-haiku-4-5-20251001") => "claude-haiku-4-5@20251001",
         _ => canonical,
     }
@@ -397,22 +413,15 @@ pub(crate) fn provider_model_id<'a>(kind: ProviderKind, canonical: &'a str) -> &
 /// The capability a shipped tier default stands for. Used only for display:
 /// selection always starts from a tier or an explicit deployment.
 pub(crate) fn tier_for_builtin_id(reference: &str) -> Option<ModelTier> {
-    let base = reference.trim();
-    let base = base.strip_suffix(']').map_or(base, |trimmed| {
-        trimmed
-            .rfind('[')
-            .map_or(base, |open| base[..open].trim_end())
-    });
-    match base {
-        "claude-haiku-4-5-20251001"
-        | "us.anthropic.claude-haiku-4-5-20251001-v1:0"
-        | "claude-haiku-4-5@20251001" => Some(ModelTier::Fast),
-        "claude-sonnet-4-6"
-        | "us.anthropic.claude-sonnet-4-6"
-        | "claude-sonnet-4-5-20250929"
-        | "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
-        | "claude-sonnet-4-5@20250929" => Some(ModelTier::Balance),
-        "claude-opus-4-6" | "us.anthropic.claude-opus-4-6-v1" => Some(ModelTier::Quality),
+    let normalized = normalize_model(reference)?;
+    let id = CLAUDE_ENTRIES
+        .iter()
+        .find(|entry| matches_id(&normalized, entry.id))?
+        .id;
+    match id {
+        "claude-haiku-4-5" => Some(ModelTier::Fast),
+        "claude-sonnet-4-6" | "claude-sonnet-4-5" => Some(ModelTier::Balance),
+        "claude-opus-4-6" => Some(ModelTier::Quality),
         _ => None,
     }
 }
@@ -602,13 +611,39 @@ fn normalize_model(model: &str) -> Option<String> {
     if lower.starts_with("claude-") {
         return Some(lower);
     }
-    let marker = "anthropic.claude-";
-    if let Some(index) = lower.find(marker) {
-        return Some(format!("claude-{}", &lower[index + marker.len()..]));
+    if let Some(id) = strip_bedrock_model_prefix(&lower) {
+        return Some(id.to_owned());
     }
     // OpenAI ids are opaque but still exact/version matched (`gpt-4o`,
     // `gpt-4o-2024-08-06`). Keep them lowercased for comparison.
     Some(lower)
+}
+
+/// Strip a recognised Bedrock deployment prefix.
+///
+/// Bedrock ids arrive in several shapes: `anthropic.claude-…`, a regional
+/// inference profile (`us.anthropic.claude-…`, `eu.…`, `apac.…`, `global.…`,
+/// `us-gov.…`), or a full ARN whose model resource is one of those forms. A
+/// bare substring such as `fake.anthropic.claude-…` is not a provider alias and
+/// must stay unknown.
+fn strip_bedrock_model_prefix(model: &str) -> Option<&str> {
+    if let Some(id) = model.strip_prefix("anthropic.") {
+        return id.starts_with("claude-").then_some(id);
+    }
+    for region in ["us.", "eu.", "apac.", "global.", "us-gov."] {
+        if let Some(rest) = model.strip_prefix(region)
+            && let Some(id) = rest.strip_prefix("anthropic.")
+            && id.starts_with("claude-")
+        {
+            return Some(id);
+        }
+    }
+    if model.starts_with("arn:")
+        && let Some((_, resource)) = model.rsplit_once('/')
+    {
+        return strip_bedrock_model_prefix(resource);
+    }
+    None
 }
 
 fn matches_id(normalized: &str, family: &str) -> bool {
@@ -630,18 +665,37 @@ fn is_version_suffix(suffix: &str) -> bool {
     let Some(rest) = suffix.strip_prefix('-') else {
         return false;
     };
-    if rest == "latest" {
+    if rest.eq_ignore_ascii_case("latest") {
         return true;
     }
-    let rest = rest.strip_prefix('v').unwrap_or(rest);
-    !rest.is_empty()
-        && rest
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_digit())
-        && rest
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'-' | b':' | b'.' | b'v'))
+    let parts: Vec<_> = rest.split('-').collect();
+    if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
+        return false;
+    }
+    let mut saw_numeric = false;
+    for (index, part) in parts.iter().enumerate() {
+        if part.bytes().all(|byte| byte.is_ascii_digit()) {
+            saw_numeric = true;
+            continue;
+        }
+        if index + 1 == parts.len() && is_bedrock_revision(part) {
+            return true;
+        }
+        return false;
+    }
+    saw_numeric
+}
+
+/// Accept Bedrock's `v1` / `v1:0` revision spelling, but not arbitrary text
+/// containing a `v` (`4v`, `v1:0x`).
+fn is_bedrock_revision(part: &str) -> bool {
+    let Some(rest) = part.strip_prefix('v') else {
+        return false;
+    };
+    let (major, minor) = rest.split_once(':').unwrap_or((rest, ""));
+    !major.is_empty()
+        && major.bytes().all(|byte| byte.is_ascii_digit())
+        && (minor.is_empty() || minor.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// Legacy `stripModelContextSuffix` (`src/utils/context.ts:78-80`).
@@ -1093,5 +1147,292 @@ mod tests {
             catalog.lookup("my-opus-4-6-clone", ProviderKind::Anthropic),
             catalog.default_descriptor(ProviderKind::Anthropic)
         );
+    }
+
+    #[test]
+    fn provider_prefixes_are_anchored_and_arns_resolve() {
+        let catalog = ModelCatalog::builtin();
+        for (id, provider) in [
+            ("anthropic.claude-opus-4-6", ProviderKind::Bedrock),
+            ("us.anthropic.claude-opus-4-6-v1:0", ProviderKind::Bedrock),
+            (
+                "eu.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                ProviderKind::Bedrock,
+            ),
+            (
+                "apac.anthropic.claude-haiku-4-5-20251001-v1:0",
+                ProviderKind::Bedrock,
+            ),
+            (
+                "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-opus-4-6-v1:0",
+                ProviderKind::Bedrock,
+            ),
+            (
+                "arn:aws:bedrock:us-west-2:123456789012:foundation-model/anthropic.claude-sonnet-4-5-20250929-v1:0",
+                ProviderKind::Bedrock,
+            ),
+        ] {
+            assert!(
+                catalog.lookup_known(id, provider).is_some(),
+                "{id} {provider:?}"
+            );
+        }
+
+        for id in [
+            "fake.anthropic.claude-opus-4-6",
+            "xanthropic.claude-opus-4-6",
+            "not-claude-opus-4-6",
+            "arn:aws:bedrock:us-east-1:123456789012:inference-profile/fake.anthropic.claude-opus-4-6",
+        ] {
+            assert!(
+                catalog.lookup_known(id, ProviderKind::Bedrock).is_none(),
+                "{id} must not be treated as a provider alias"
+            );
+        }
+    }
+
+    #[test]
+    fn version_suffixes_are_numeric_dates_or_bedrock_revisions() {
+        let catalog = ModelCatalog::builtin();
+        for id in [
+            "claude-opus-4-5-20251101",
+            "claude-opus-4-5-20251101-v1:0",
+            "claude-opus-4-5-v1",
+            "claude-opus-4-5-v1:0",
+            "claude-opus-4-5@20251101",
+            "claude-opus-4-5-latest",
+            "gpt-4o-2024-08-06",
+            "gpt-4-0613",
+            "gpt-5.4-2025-08-07",
+        ] {
+            let provider = if id.starts_with("gpt-") {
+                ProviderKind::OpenAiChat
+            } else {
+                ProviderKind::Anthropic
+            };
+            assert!(
+                catalog.lookup_known(id, provider).is_some(),
+                "{id} should be a recognised version spelling"
+            );
+        }
+
+        for id in [
+            "claude-opus-4-5-preview",
+            "claude-opus-4-5-20251101-preview",
+            "claude-opus-4-5-4v",
+            "claude-opus-4-5-v1:0x",
+            "claude-opus-4-5-2025.11",
+            "claude-opus-4-5@",
+            "claude-opus-4-5@2025-11-01",
+            "claude-opus-4-5-",
+        ] {
+            assert!(
+                catalog.lookup_known(id, ProviderKind::Anthropic).is_none(),
+                "{id} must stay unknown"
+            );
+        }
+    }
+
+    #[test]
+    fn versioned_aliases_resolve_to_the_most_specific_entry() {
+        let catalog = ModelCatalog::builtin();
+        for (id, provider, display_name) in [
+            (
+                "gpt-4o-mini-2024-07-18",
+                ProviderKind::OpenAiChat,
+                "GPT-4o mini",
+            ),
+            ("gpt-4o-2024-08-06", ProviderKind::OpenAiResponses, "GPT-4o"),
+            ("o3-mini-2025-01-31", ProviderKind::OpenAiChat, "o3-mini"),
+            (
+                "claude-haiku-4-5-20251001",
+                ProviderKind::Anthropic,
+                "Haiku 4.5",
+            ),
+            (
+                "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+                ProviderKind::Bedrock,
+                "Sonnet 4.5",
+            ),
+        ] {
+            assert_eq!(
+                catalog.lookup_known(id, provider).unwrap().display_name,
+                Some(display_name),
+                "{id} {provider:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_tier_labels_accept_provider_and_version_spellings() {
+        for (id, tier) in [
+            ("claude-haiku-4-5-20251001", ModelTier::Fast),
+            ("claude-haiku-4-5@20251001", ModelTier::Fast),
+            (
+                "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+                ModelTier::Fast,
+            ),
+            ("claude-sonnet-4-6-20260101", ModelTier::Balance),
+            ("eu.anthropic.claude-sonnet-4-6", ModelTier::Balance),
+            ("claude-sonnet-4-5@20250929", ModelTier::Balance),
+            ("claude-opus-4-6[1m]", ModelTier::Quality),
+            ("us.anthropic.claude-opus-4-6-v1", ModelTier::Quality),
+        ] {
+            assert_eq!(tier_for_builtin_id(id), Some(tier), "{id}");
+        }
+        for id in [
+            "claude-opus-4-5-20251101",
+            "claude-sonnet-4-20250514",
+            "gpt-4o",
+        ] {
+            assert_eq!(tier_for_builtin_id(id), None, "{id}");
+        }
+    }
+
+    #[test]
+    fn provider_model_ids_use_each_provider_versions_spelling() {
+        for (kind, canonical, provider_id) in [
+            (
+                ProviderKind::Bedrock,
+                "claude-opus-4-5-20251101",
+                "us.anthropic.claude-opus-4-5-20251101-v1:0",
+            ),
+            (
+                ProviderKind::Bedrock,
+                "claude-sonnet-4-20250514",
+                "us.anthropic.claude-sonnet-4-20250514-v1:0",
+            ),
+            (
+                ProviderKind::Bedrock,
+                "claude-opus-4-6",
+                "us.anthropic.claude-opus-4-6-v1",
+            ),
+            (
+                ProviderKind::Vertex,
+                "claude-opus-4-5-20251101",
+                "claude-opus-4-5@20251101",
+            ),
+            (
+                ProviderKind::Vertex,
+                "claude-sonnet-4-20250514",
+                "claude-sonnet-4@20250514",
+            ),
+            (
+                ProviderKind::Vertex,
+                "claude-opus-4-1-20250805",
+                "claude-opus-4-1@20250805",
+            ),
+        ] {
+            assert_eq!(provider_model_id(kind, canonical), provider_id, "{kind:?}");
+        }
+        assert_eq!(
+            provider_model_id(ProviderKind::Anthropic, "claude-opus-4-6"),
+            "claude-opus-4-6"
+        );
+    }
+
+    #[test]
+    fn capability_matrix_tracks_provider_and_model_differences() {
+        let catalog = ModelCatalog::builtin();
+        for (id, kind, effort, thinking, adaptive, pdf, tool_search) in [
+            (
+                "claude-opus-4-6",
+                ProviderKind::Anthropic,
+                true,
+                true,
+                true,
+                true,
+                true,
+            ),
+            (
+                "claude-opus-4-6",
+                ProviderKind::Bedrock,
+                true,
+                true,
+                true,
+                true,
+                true,
+            ),
+            (
+                "claude-haiku-4-5",
+                ProviderKind::Anthropic,
+                false,
+                true,
+                false,
+                true,
+                false,
+            ),
+            (
+                "claude-haiku-4-5",
+                ProviderKind::Bedrock,
+                false,
+                false,
+                false,
+                true,
+                false,
+            ),
+            (
+                "claude-3-7-sonnet",
+                ProviderKind::Anthropic,
+                false,
+                false,
+                false,
+                true,
+                true,
+            ),
+            (
+                "gpt-4o",
+                ProviderKind::OpenAiChat,
+                false,
+                true,
+                true,
+                true,
+                true,
+            ),
+            (
+                "gpt-5.4",
+                ProviderKind::OpenAiResponses,
+                true,
+                true,
+                true,
+                true,
+                true,
+            ),
+        ] {
+            let descriptor = catalog.lookup_known(id, kind).unwrap();
+            let capabilities = descriptor.capabilities;
+            assert_eq!(capabilities.effort, effort, "effort {id} {kind:?}");
+            assert_eq!(capabilities.thinking, thinking, "thinking {id} {kind:?}");
+            assert_eq!(
+                capabilities.adaptive_thinking, adaptive,
+                "adaptive {id} {kind:?}"
+            );
+            assert_eq!(capabilities.pdf, pdf, "pdf {id} {kind:?}");
+            assert_eq!(
+                capabilities.tool_search, tool_search,
+                "tool_search {id} {kind:?}"
+            );
+        }
+
+        let opus = catalog
+            .lookup_known("claude-opus-4-6", ProviderKind::Bedrock)
+            .unwrap();
+        assert!(!opus.capabilities.structured_outputs);
+        assert!(!opus.capabilities.fast_mode);
+        assert_eq!(
+            (
+                opus.context_window,
+                opus.max_output_default,
+                opus.max_output_upper,
+                opus.thinking_budget_upper
+            ),
+            (200_000, 64_000, 128_000, 128_000)
+        );
+        let haiku = catalog
+            .lookup_known("claude-haiku-4-5", ProviderKind::Vertex)
+            .unwrap();
+        assert!(haiku.capabilities.context_management);
+        assert!(haiku.capabilities.web_search);
+        assert!(!haiku.capabilities.thinking);
     }
 }

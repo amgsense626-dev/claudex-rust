@@ -699,11 +699,11 @@ fn flush_session_section(
     let mut kept_lines: Vec<String> = vec![section_header.to_string()];
     for line in section_lines {
         let len = utf16_len(line);
-        if char_count + len + 1 > max_chars_per_section {
+        if char_count.saturating_add(len).saturating_add(1) > max_chars_per_section {
             break;
         }
         kept_lines.push(line.clone());
-        char_count += len + 1;
+        char_count = char_count.saturating_add(len).saturating_add(1);
     }
     kept_lines.push("\n[... section truncated for length ...]".to_string());
     (kept_lines, true)
@@ -921,14 +921,17 @@ impl SessionMemoryState {
 
     /// `hasMetInitializationThreshold` — `>=`, boundary inclusive.
     pub fn has_met_initialization_threshold(&self, current_token_count: i64) -> bool {
-        current_token_count >= self.config.minimum_message_tokens_to_init as i64
+        current_token_count
+            >= i64::try_from(self.config.minimum_message_tokens_to_init).unwrap_or(i64::MAX)
     }
 
     /// `hasMetUpdateThreshold` — growth since the last extraction, `>=`;
     /// negative growth fails (see the i64 note above).
     pub fn has_met_update_threshold(&self, current_token_count: i64) -> bool {
-        let tokens_since_last_extraction = current_token_count - self.tokens_at_last_extraction;
-        tokens_since_last_extraction >= self.config.minimum_tokens_between_update as i64
+        let tokens_since_last_extraction =
+            current_token_count.saturating_sub(self.tokens_at_last_extraction);
+        tokens_since_last_extraction
+            >= i64::try_from(self.config.minimum_tokens_between_update).unwrap_or(i64::MAX)
     }
 
     /// `getToolCallsBetweenUpdates`
@@ -2647,5 +2650,23 @@ mod tests {
         assert!(!session_memory_dir(&project_dir, "sess-off").exists());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn token_threshold_growth_and_config_casts_saturate() {
+        let mut state = SessionMemoryState::new();
+        state.record_extraction_token_count(i64::MAX);
+        assert!(
+            !state.has_met_update_threshold(i64::MIN),
+            "negative growth after a shrink must not wrap into a huge positive value"
+        );
+        state.set_config(SessionMemoryConfigPatch {
+            minimum_message_tokens_to_init: Some(u64::MAX),
+            minimum_tokens_between_update: Some(u64::MAX),
+            tool_calls_between_updates: None,
+        });
+        assert!(!state.has_met_initialization_threshold(i64::MAX - 1));
+        state.record_extraction_token_count(0);
+        assert!(!state.has_met_update_threshold(i64::MAX - 1));
     }
 }

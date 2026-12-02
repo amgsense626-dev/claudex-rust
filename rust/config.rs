@@ -141,7 +141,11 @@ struct ProviderProfile {
     api_key_env: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+/// The credential reader must not parse an arbitrarily large `oauth.json`
+/// (including a protected envelope) before it can reject it.
+const MAX_OAUTH_FILE_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Default, Deserialize)]
 #[serde(default)]
 struct OAuthFile {
     access_token: Option<String>,
@@ -149,6 +153,23 @@ struct OAuthFile {
     #[serde(default, deserialize_with = "deserialize_expires_at")]
     expires_at: Option<u64>,
     scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for OAuthFile {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = |value: &Option<String>| match value {
+            None => "<absent>",
+            Some(value) if value.is_empty() => "<empty>",
+            Some(_) => "<redacted>",
+        };
+        formatter
+            .debug_struct("OAuthFile")
+            .field("access_token", &redacted(&self.access_token))
+            .field("refresh_token", &redacted(&self.refresh_token))
+            .field("expires_at", &self.expires_at)
+            .field("scopes", &self.scopes)
+            .finish()
+    }
 }
 
 /// Resolved runtime configuration.
@@ -1382,10 +1403,18 @@ fn doge_api_key(provider: Option<&doge_config::Provider>) -> Option<String> {
 
 fn read_oauth_file(config_dir: &Path) -> Result<OAuthFile> {
     let path = config_dir.join("oauth.json");
-    let contents = fs::read_to_string(&path)
-        .with_context(|| format!("could not read OAuth credentials {}", path.display()))?;
-    serde_json::from_str(&contents)
-        .with_context(|| format!("invalid OAuth credentials {}", path.display()))
+    let contents = crate::auth::read_private_credential_file(
+        &path,
+        MAX_OAUTH_FILE_BYTES,
+        "OAuth credentials",
+        "run `claudex auth login` to replace the file",
+    )?;
+    serde_json::from_slice(&contents).with_context(|| {
+        format!(
+            "invalid OAuth credentials {}; run `claudex auth login` to replace the file",
+            path.display()
+        )
+    })
 }
 
 fn oauth_expired(expires_at: Option<u64>) -> bool {
@@ -10480,6 +10509,46 @@ mod tests {
             .unwrap()
             .as_secs();
         assert!(!oauth_expired(Some(now + 3600)));
+    }
+
+    #[test]
+    fn oauth_file_reader_bounds_corruption_and_decrypts_protected_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth.json");
+        let legacy = br#"{"access_token":"legacy-token","scopes":["user:inference"]}"#;
+        fs::write(&path, legacy).unwrap();
+        let parsed = read_oauth_file(dir.path()).unwrap();
+        assert_eq!(parsed.access_token.as_deref(), Some("legacy-token"));
+
+        let _warning = crate::auth::write_private_credential_file(&path, legacy).unwrap();
+        let on_disk = fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("legacy-token"), "{on_disk}");
+        let parsed = read_oauth_file(dir.path()).unwrap();
+        assert_eq!(parsed.access_token.as_deref(), Some("legacy-token"));
+
+        fs::write(&path, "{not-json").unwrap();
+        let error = read_oauth_file(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("invalid OAuth credentials"), "{error}");
+        assert!(error.contains("claudex auth login"), "{error}");
+
+        fs::write(&path, vec![b'x'; MAX_OAUTH_FILE_BYTES as usize + 1]).unwrap();
+        let error = read_oauth_file(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("exceeded"), "{error}");
+        assert!(error.contains("claudex auth login"), "{error}");
+    }
+
+    #[test]
+    fn oauth_file_debug_redacts_tokens() {
+        let oauth = OAuthFile {
+            access_token: Some("config-debug-access".to_owned()),
+            refresh_token: Some("config-debug-refresh".to_owned()),
+            expires_at: None,
+            scopes: vec!["user:inference".to_owned()],
+        };
+        let debug = format!("{oauth:?}");
+        assert!(!debug.contains("config-debug-access"), "{debug}");
+        assert!(!debug.contains("config-debug-refresh"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
     }
 
     // -----------------------------------------------------------------------

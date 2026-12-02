@@ -637,7 +637,15 @@ fn wrap_lines(
 /// `wrap_band_text` returns no rows there today.
 #[allow(dead_code)]
 pub(crate) fn wrap_plain_rows(text: &str, columns: usize) -> Vec<String> {
-    super::wrap::wrap(text, columns)
+    // Match the transcript renderer's sanitizer: keep line breaks and tabs,
+    // drop other control characters. In particular, a lone `\r` must not
+    // survive as a visible cell in the live band while `wrap_styled` removes
+    // it, or the two wrapping seams disagree on row boundaries.
+    let cleaned: String = text
+        .chars()
+        .filter(|character| !character.is_control() || matches!(character, '\n' | '\t'))
+        .collect();
+    super::wrap::wrap(&cleaned, columns)
         .split('\n')
         .map(str::to_owned)
         .collect()

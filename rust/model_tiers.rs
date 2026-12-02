@@ -18,6 +18,7 @@ impl ModelTier {
     pub const ALL: [Self; 3] = [Self::Fast, Self::Balance, Self::Quality];
 
     pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
         Self::ALL
             .into_iter()
             .find(|tier| tier.as_str().eq_ignore_ascii_case(value))
@@ -304,30 +305,34 @@ fn legacy_alias(reference: &str) -> Option<ModelAliasTarget> {
 }
 
 pub(crate) fn is_legacy_alias(reference: &str) -> bool {
-    legacy_model_migration_enabled()
-        && matches!(
-            split_context_suffix(reference)
-                .0
-                .to_ascii_lowercase()
-                .as_str(),
-            "haiku" | "sonnet" | "opus" | "fable" | "best" | "opusplan"
-        )
+    let base = split_context_suffix(reference).0.to_ascii_lowercase();
+    // Role aliases describe intent and remain valid without the migration
+    // switch. Only the retired vendor-family names are gated.
+    matches!(base.as_str(), "best" | "plan" | "opusplan")
+        || (legacy_model_migration_enabled()
+            && matches!(base.as_str(), "haiku" | "sonnet" | "opus" | "fable"))
 }
 
 pub(crate) fn is_legacy_alias_literal(reference: &str) -> bool {
-    legacy_model_migration_enabled()
-        && matches!(
-            reference.trim().to_ascii_lowercase().as_str(),
-            "haiku"
-                | "sonnet"
-                | "opus"
-                | "fable"
-                | "best"
-                | "opusplan"
-                | "sonnet[1m]"
-                | "opus[1m]"
-                | "fable[1m]"
-        )
+    let reference = reference.trim().to_ascii_lowercase();
+    matches!(reference.as_str(), "best" | "plan" | "opusplan")
+        || (legacy_model_migration_enabled()
+            && matches!(
+                reference.as_str(),
+                "haiku" | "sonnet" | "opus" | "fable" | "sonnet[1m]" | "opus[1m]" | "fable[1m]"
+            ))
+}
+
+/// The retired family names still need family-aware allowlist narrowing even
+/// when they are not accepted as aliases without the migration switch.
+pub(crate) fn is_legacy_family_literal(reference: &str) -> bool {
+    matches!(
+        split_context_suffix(reference)
+            .0
+            .to_ascii_lowercase()
+            .as_str(),
+        "haiku" | "sonnet" | "opus" | "fable"
+    )
 }
 
 fn legacy_capability_for_vendor_id(reference: &str) -> Option<ModelAliasTarget> {
@@ -500,6 +505,7 @@ mod tests {
     fn capability_parsing_stays_canonical_and_roles_are_explicit() {
         let _migration = crate::env_guard::EnvGuard::remove("CLAUDEX_LEGACY_MODEL_MIGRATION");
         assert_eq!(ModelTier::parse("BALANCE"), Some(ModelTier::Balance));
+        assert_eq!(ModelTier::parse(" quality \t"), Some(ModelTier::Quality));
         assert_eq!(ModelTier::parse("sonnet"), None);
         assert_eq!(
             model_alias(&json!({}), "best"),

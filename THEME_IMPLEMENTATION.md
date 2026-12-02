@@ -2,7 +2,7 @@
 
 ## Interactive TUI
 
-`/theme` previews the focused row. Enter saves the selection in `config.json` and applies it to the current session; Esc discards the preview. The six original palettes and the `auto` setting remain compatible. The extra palettes described below belong to the separate extended-theme API, not the interactive picker.
+`/theme` previews the focused row. Enter saves the selection in `config.json` and applies it to the current session; Esc discards the preview. The interactive picker renders the legacy six-palette vocabulary (the compiled build keeps the gated `auto` row out of the picker). The extra palettes described below are added to the renderer and can be selected by name with `/theme <name>` or a persisted `theme` value; they are not rendered as picker rows.
 
 Customize individual roles in `$CLAUDEX_CONFIG_DIR/config.json` (normally `~/.claudex/config.json`), then restart. Overrides follow the resolved palette, including when `theme` is `auto`. Unknown roles and malformed values are ignored. Use `#RRGGBB` or a named `ansi:` color.
 
@@ -41,7 +41,7 @@ The default dark and light RGB themes use separate colors for code keywords, fun
 
 ## Extended API overview
 
-Comprehensive theme system for claudex terminal UI with 12 built-in themes, runtime switching, font/spacing configuration, and persistent storage.
+The extended API exposes 12 palette names, runtime switching, font/spacing configuration, and a separate persistent store. It is compiled into the binary alongside the interactive TUI theme path.
 
 ## Architecture
 
@@ -122,7 +122,7 @@ ThemeConfig {
 }
 ```
 
-Stored in: `~/.claudex/theme.json`
+Stored in: `~/.claudex/theme.json` by the extended API. The `/theme` command persists its `theme` value in `config.json` instead.
 
 ## Runtime Theme Switching
 
@@ -176,13 +176,11 @@ Extended themes integrate transparently via `theme_extended::extended_palette()`
 
 ## Command Interface
 
-### Slash Commands (future integration)
-- `/theme <name>` - Switch theme
-- `/theme-list` - Show available themes
-- `/theme-preview <name>` - Preview without saving
-- `/theme-accept` - Save previewed theme
-- `/theme-cancel` - Cancel preview
-- `/theme-info` - Display current theme config
+### Slash commands
+- `/theme` - Open the interactive picker (or list the available names when no picker is active)
+- `/theme <name>` - Persist a legacy or extended palette name to `config.json`
+
+The `theme_commands` preview/accept/cancel API is programmatic; it is not exposed as separate `/theme-list`, `/theme-preview`, `/theme-accept`, `/theme-cancel`, or `/theme-info` slash commands.
 
 ### Programmatic
 ```rust
@@ -231,13 +229,17 @@ rust/
 │   ├── palettes.rs (6 new palettes)
 │   ├── switcher.rs (ThemeSwitcher)
 │   └── tests.rs (unit tests)
+├── tty.rs (declares `mod theme_extended`)
 └── tty/
-    ├── tty.rs (added mod theme_extended)
     ├── theme.rs (original theme system)
     ├── theme_corpus.rs (original 6 palettes)
     ├── theme_picker.rs (theme selection dialog)
     └── theme_extended.rs (bridge to new themes)
 ```
+
+There is no `rust/tty/tty.rs` file. The interactive picker keeps the legacy
+six-palette vocabulary, while `/theme <name>` and a persisted `theme` value can
+select the extended palettes.
 
 ## Dependencies
 

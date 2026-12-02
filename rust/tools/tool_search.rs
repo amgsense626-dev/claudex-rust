@@ -54,6 +54,10 @@ pub const TOOL_SEARCH_TOOL_NAME: &str = "ToolSearch";
 
 /// `maxResultSizeChars: 100_000` (`ToolSearchTool.ts:315`).
 pub const TOOL_SEARCH_MAX_RESULT_SIZE_CHARS: usize = 100_000;
+/// Upper bound on a single search query. The provider-facing schema has no
+/// length limit, so a malformed model call could otherwise force lowercasing,
+/// tokenization, and repeated substring scans over an arbitrarily large string.
+pub const TOOL_SEARCH_MAX_QUERY_CHARS: usize = 8_192;
 
 /// `PROMPT_HEAD` (`prompt.ts:27-29`) — includes the blank line that follows it.
 pub const PROMPT_HEAD: &str =
@@ -881,6 +885,11 @@ pub fn execute(
         .get("query")
         .and_then(Value::as_str)
         .ok_or_else(|| "query must be a string".to_owned())?;
+    if crate::session_memory::utf16_len(query) > TOOL_SEARCH_MAX_QUERY_CHARS {
+        return Err(format!(
+            "query exceeds the maximum length of {TOOL_SEARCH_MAX_QUERY_CHARS} characters"
+        ));
+    }
     let max_results = max_results_from(input)?;
     Ok(run(query, max_results, pool, deferred, pending_mcp_servers)
         .to_json()
@@ -1311,6 +1320,21 @@ mod tests {
             execute(&json!({"query": "x", "max_results": "5"}), &p, &d, &[]).unwrap_err(),
             "max_results must be a number"
         );
+    }
+
+    #[test]
+    fn execute_rejects_an_oversized_query_before_scoring() {
+        let p = pool();
+        let d = deferred_of(&p);
+        let oversized = "x".repeat(TOOL_SEARCH_MAX_QUERY_CHARS + 1);
+        assert_eq!(
+            execute(&json!({"query": oversized}), &p, &d, &[]).unwrap_err(),
+            format!(
+                "query exceeds the maximum length of {TOOL_SEARCH_MAX_QUERY_CHARS} characters"
+            )
+        );
+        let exact = "x".repeat(TOOL_SEARCH_MAX_QUERY_CHARS);
+        assert!(execute(&json!({"query": exact}), &p, &d, &[]).is_ok());
     }
 
     #[test]

@@ -42,6 +42,7 @@ use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -507,11 +508,12 @@ fn git_stdout_with_timeout(cwd: &Path, args: &[&str], timeout: Duration) -> Opti
         .spawn()
         .ok()?;
     let mut pipe = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
         use std::io::Read as _;
         let mut buffer = Vec::new();
         let _ = pipe.read_to_end(&mut buffer);
-        buffer
+        let _ = sender.send(buffer);
     });
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -521,19 +523,23 @@ fn git_stdout_with_timeout(cwd: &Path, args: &[&str], timeout: Duration) -> Opti
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader.join();
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => {
                 let _ = child.kill();
-                let _ = reader.join();
+                let _ = child.wait();
                 return None;
             }
         }
     };
-    let bytes = reader.join().unwrap_or_default();
+    // A grandchild can keep the inherited stdout pipe open after `git` exits.
+    // Waiting on `read_to_end` would then hang `list_sessions` indefinitely, so
+    // the drain thread reports through a channel and is abandoned on timeout.
+    // Killing the direct child above is best-effort; the caller still returns.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let bytes = receiver.recv_timeout(remaining).ok()?;
     if !status.success() {
         return None;
     }
@@ -1352,6 +1358,18 @@ mod tests {
             ]
         );
         assert!(parse_worktree_listing("").is_empty());
+    }
+
+    #[test]
+    fn missing_cwd_does_not_block_worktree_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-repo");
+        let started = Instant::now();
+        assert!(get_worktree_paths_portable(&missing).is_empty());
+        assert!(
+            started.elapsed() < WORKTREE_GIT_TIMEOUT,
+            "a missing cwd must fail immediately, not wait for the git timeout"
+        );
     }
 
     #[test]

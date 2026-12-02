@@ -469,7 +469,11 @@ impl TaskStore {
     pub fn create(&self, data: &TaskData) -> Result<String> {
         self.ensure_dir()?;
         let _lock = FileLock::acquire(self.list_lock_path())?;
-        let id = (self.highest_task_id() + 1).to_string();
+        let id = self
+            .highest_task_id()
+            .checked_add(1)
+            .context("task id space exhausted at u64::MAX; reset the task list")?
+            .to_string();
         self.write_task(&id, data)?;
         Ok(id)
     }
@@ -3025,6 +3029,15 @@ mod tests {
         // the task and must not count the mark as one.
         assert_eq!(store.list().len(), 1);
         assert_eq!(store.create(&TaskData::default()).unwrap(), "51");
+    }
+
+    #[test]
+    fn exhausted_task_id_space_fails_without_panicking() {
+        let (_dir, store) = fixture();
+        store.write_high_water_mark(u64::MAX).unwrap();
+        let error = store.create(&TaskData::default()).unwrap_err().to_string();
+        assert!(error.contains("task id space exhausted"), "{error}");
+        assert!(store.list().is_empty(), "no partial task file was written");
     }
 
     // ------------------------------------------------------------------

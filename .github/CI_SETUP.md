@@ -4,10 +4,18 @@ This document provides a quick reference for the CI/CD pipeline configuration.
 
 ## Overview
 
-The project uses GitHub Actions with three main workflows:
+The project uses GitHub Actions with these workflows:
 - **ci.yml** - Main test suite and Windows builds
 - **security.yml** - Security scanning and vulnerability detection
 - **quality.yml** - Code quality gates and metrics
+- **benchmarks.yml** - Performance benchmark runs
+- **release.yml** - Windows release packaging on version tags or manual dispatch
+
+## Local prerequisites
+
+- **Python**: `python` (3.8+) must be on `PATH` for the Windows PTY acceptance fixtures (`tests/tui_pty_acceptance.rs`, including prompt/transcript editor handoff and terminal copy/clipboard cases), permission-prompt tests, and many MCP fixtures. The Windows `py` launcher alone does not satisfy a fixture that declares `"command": "python"`.
+- **Node**: Node 24+ must be on `PATH` for `tests/package_launcher_fixture.rs`, which `cargo test` invokes, and for the launcher-only suite `node --test tests/package_launcher.test.cjs`.
+- **Target directory**: CI sets `CARGO_TARGET_DIR=target`. The Node launcher defaults to `<package root>/target/release/claudex.exe`; with a custom target directory or target triple, set `CLAUDEX_BINARY` (or pass the binary to `scripts\tui_snapshots.bat`). `scripts\release.bat --print-target-dir` and `cargo metadata` report the actual root.
 
 ## Status Badges
 
@@ -40,6 +48,7 @@ Add these badges to README.md after setting up the repository:
 - **Purpose**: Additional security lints
 - **Flags**: `-D clippy::unwrap_used -D clippy::expect_used -W clippy::suspicious -W clippy::perf -W clippy::correctness`
 - **Runs**: All features and targets on Windows
+- **Gate**: Advisory (`continue-on-error: true`) while pre-existing debt is paid down; dependency advisories and policies remain blocking.
 
 ## Quality Gates (quality.yml)
 
@@ -47,12 +56,12 @@ Add these badges to README.md after setting up the repository:
 - **Purpose**: Enforce consistent code style
 - **Command**: `cargo fmt -- --check`
 - **Fix**: `cargo fmt` to auto-format
-- **Blocks PR**: Yes
+- **Blocks PR**: No (advisory until the baseline is formatted)
 
 ### Clippy Pedantic
 - **Purpose**: High-quality code standards
 - **Command**: `cargo clippy --all-features --all-targets -- -D warnings -W clippy::pedantic`
-- **Blocks PR**: Yes
+- **Blocks PR**: No (advisory until the baseline warning set is cleared)
 
 ### Code Coverage
 - **Purpose**: Ensure adequate test coverage
@@ -66,19 +75,25 @@ Add these badges to README.md after setting up the repository:
 ### Test Suite
 - **Platform**: Windows x64 (MSVC); Linux runners are used only for host-independent work
 - **Commands**:
-  - `cargo build --verbose`
-  - `cargo test --verbose --all-features`
-  - `cargo build --release --verbose`
+  - `cargo build --locked --verbose`
+  - `cargo test --locked --verbose --all-features -- --skip background_command_survives_the_call_and_its_output_file_grows --skip task_stop_kills_a_background_shell_and_the_output_stops_growing --skip run_in_background_spawns_a_registered_task --skip status_text_delegates_to_its_own_cwd_lookup`
+  - `cargo build --locked --release --verbose`
+- The parallel lane skips the four serial-only tests above; the serial and nextest lanes run them with one thread.
+
+### Node launcher tests
+- **Setup**: `actions/setup-node@v4` with Node 24
+- **Command**: `node --test tests/package_launcher.test.cjs`
+- **Rust counterpart**: `tests/package_launcher_fixture.rs` runs in the Cargo test suite and invokes the same `bin/claudex.cjs` against a built binary.
 
 ### Documentation
 - **Purpose**: Validate all documentation builds
-- **Command**: `cargo doc --all-features --no-deps --document-private-items`
-- **Flags**: `RUSTDOCFLAGS=-D warnings`
+- **Command**: `cargo doc --locked --all-features --no-deps --document-private-items`
+- **Flags**: `RUSTDOCFLAGS=-D rustdoc::broken_intra_doc_links`
 - The package has no library doctest target. The normal all-feature test suite includes library doctests automatically if one is added.
 
 ### Integration Tests
 - **Platform**: Windows
-- **Command**: `cargo test --test '*' --all-features`
+- **Command**: `cargo test --locked --test '*' --all-features`
 
 ### Nextest unit groups
 - **Platform**: Windows
@@ -103,11 +118,14 @@ cargo fmt
 # Run all checks
 cargo fmt -- --check
 cargo clippy --all-features --all-targets -- -D warnings
-cargo test --all-features
+cargo test --locked --all-features
 cargo nextest run --locked --all-features -E 'binary(claudex)'
+node --test tests/package_launcher.test.cjs
 scripts\tui_snapshots.bat check
 cargo audit
 ```
+
+`cargo fmt --check` and clippy are advisory in CI today; run them locally before sending a change, but do not assume a red advisory job blocks the merge.
 
 ### Install All CI Tools
 ```bash
@@ -126,7 +144,7 @@ cargo install tokei cargo-bloat
 # 1. Format check
 cargo fmt -- --check
 
-# 2. Clippy (pedantic)
+# 2. Clippy (pedantic; advisory in CI)
 cargo clippy --all-features --all-targets -- \
   -D warnings \
   -W clippy::pedantic \
@@ -176,11 +194,11 @@ The workflow uses `codecov/codecov-action@v5` to upload `lcov.info`. Uploads are
 
 ### Format check fails
 - Run `cargo fmt` locally before committing
-- CI runs `cargo fmt -- --check` which only validates
+- CI runs `cargo fmt -- --check` as an advisory step; it reports the diff but does not block the merge today
 
-### Clippy warnings fail CI
-- CI uses `-D warnings` to treat warnings as errors
-- Fix all clippy suggestions before pushing
+### Clippy warnings appear in CI
+- The Clippy jobs use `-D warnings` but run with `continue-on-error: true` while the baseline debt is cleared
+- Fix suggestions in the files you touch; a green advisory job is not a merge requirement yet
 - Some lints can be allowed with `#[allow(clippy::lint_name)]` if justified
 
 ### Coverage below threshold

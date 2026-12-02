@@ -117,15 +117,20 @@
 //!    does too — `readCurrentCustomApiProvider` yields a typed row and the
 //!    `if (currentProvider?.baseURL)` guards assign the value unchanged.
 //! 3. macOS keychain secrets are NOT readable here; `read_legacy_documents`
-//!    only sees the plaintext fallback file, exactly like
-//!    `doge_config::read_all` which hard-bails on macOS. On this host
-//!    (Windows/Linux) the plaintext file is the storage.
+//!    only sees the fallback sidecar, exactly like `doge_config::read_all`
+//!    which hard-bails on macOS. On Windows the sidecar may be legacy
+//!    plaintext (still readable) or the DPAPI envelope written by this port.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use serde_json::{Map, Value, json};
+
+/// Provider sidecars carry small JSON documents (ids, provider metadata, and
+/// API keys). The shared private-credential reader enforces this bound before
+/// parsing and again after decryption.
+const MAX_PROVIDER_CREDENTIAL_BYTES: u64 = 1024 * 1024;
 
 /// Result of resolving where an explicit import should read from and write to.
 pub struct ImportTarget {
@@ -269,30 +274,85 @@ pub fn parse_legacy_documents(credentials_src: &str, global_src: &str) -> (Value
 
 /// File-system read-through for the import pipeline, using the legacy root
 /// contract (`dogeConfigDir.ts:4-9`: `CLAUDE_CONFIG_DIR ?? ~/.doge`; the
-/// caller supplies the resolved root). Read failures fall back to `Null` per
-/// document, same as `parse_legacy_documents`.
+/// caller supplies the resolved root).
+///
+/// `.credentials.json` goes through the shared bounded/DPAPI reader: a legacy
+/// plaintext document remains readable, while corruption, oversize, or a
+/// malformed/unsupported protected envelope is a hard error. `.claude.json` is
+/// public metadata and keeps the legacy lenient parse (a broken file behaves
+/// like an absent one).
+fn read_legacy_credentials(root: &Path) -> anyhow::Result<Value> {
+    let credentials_path = root.join(".credentials.json");
+    if std::fs::symlink_metadata(&credentials_path)
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    {
+        bail!(
+            "refusing to read provider credentials through symlink {}",
+            credentials_path.display()
+        );
+    }
+    match std::fs::metadata(&credentials_path) {
+        Ok(_) => {
+            let bytes = crate::auth::read_private_credential_file(
+                &credentials_path,
+                MAX_PROVIDER_CREDENTIAL_BYTES,
+                "legacy provider credentials",
+                "remove or restore the credential sidecar before reading or replacing it",
+            )?;
+            Ok(serde_json::from_slice(&bytes).with_context(|| {
+                format!(
+                    "invalid legacy provider credentials {}; remove or restore the \
+                     credential sidecar before reading or replacing it",
+                    credentials_path.display()
+                )
+            })?)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "could not read legacy provider credentials {}",
+                credentials_path.display()
+            )
+        }),
+    }
+}
+
 pub fn read_legacy_documents(root: &Path) -> (Value, Value) {
-    let read = |name: &str| match std::fs::read_to_string(root.join(name)) {
+    match read_legacy_documents_checked(root) {
+        Ok(documents) => documents,
+        Err(error) => {
+            eprintln!("Warning: could not read legacy provider credentials: {error:#}");
+            (Value::Null, Value::Null)
+        }
+    }
+}
+
+/// Checked form of [`read_legacy_documents`] for callers that must surface a
+/// corrupt/oversized/wrong-envelope credential sidecar instead of treating it
+/// as an absent document.
+pub fn read_legacy_documents_checked(root: &Path) -> anyhow::Result<(Value, Value)> {
+    let credentials = read_legacy_credentials(root)?;
+    let global = match std::fs::read_to_string(root.join(".claude.json")) {
         Ok(contents) => serde_json::from_str(&contents).unwrap_or(Value::Null),
         Err(_) => Value::Null,
     };
-    (read(".credentials.json"), read(".claude.json"))
+    Ok((credentials, global))
 }
 
 /// Write the secure sidecar document (`~/.claudex/.credentials.json`) in the
 /// same `{customApiEndpoint:{providers:[{id,apiKey}]}}` shape legacy uses
 /// (`customApiStorage.ts:236` / `plainTextStorage.ts:15`). Legacy's `0o600`
-/// (`plainTextStorage.ts:64`) is not expressible on Windows; after the atomic
-/// write the writer tightens the Windows DACL to the current user, SYSTEM and
-/// Administrators (with a warning if `icacls` cannot run), matching
-/// `auth.rs::tighten_windows_acl`.
+/// (`plainTextStorage.ts:64`) is not expressible on Windows, so the shared
+/// writer encrypts the document with current-user DPAPI and tightens the DACL
+/// to the current user, SYSTEM and Administrators (warning if `icacls` fails).
 ///
 /// The secure entries are `{id, apiKey}` pairs only — never profile fields,
-/// never `apiKeyHelper`, never `primaryApiKey`. Atomic via
-/// The shared atomic writer (tempfile + fsync + persist), so a crash leaves the
-/// old file or the new one, never a half-written document. Unlike ordinary
-/// settings, credential writes refuse a symlink: following one would let a
-/// planted link redirect a secret into an unrelated file.
+/// never `apiKeyHelper`, never `primaryApiKey`. The document is encrypted with
+/// current-user DPAPI and written through the shared atomic private writer
+/// (exclusive tempfile + fsync + persist), so a crash leaves the old file or
+/// the new one, never a half-written document. Unlike ordinary settings,
+/// credential writes refuse a symlink: following one would let a planted link
+/// redirect a secret into an unrelated file.
 pub fn write_secure_sidecar(native_home: &Path, secure_entries: &[Value]) -> anyhow::Result<()> {
     let mut providers = Vec::with_capacity(secure_entries.len());
     for entry in secure_entries {
@@ -310,37 +370,12 @@ pub fn write_secure_sidecar(native_home: &Path, secure_entries: &[Value]) -> any
     let mut doc = Map::new();
     doc.insert("customApiEndpoint".to_owned(), Value::Object(endpoint));
     let value = Value::Object(doc);
-    let mut contents = serde_json::to_string_pretty(&value)?;
-    contents.push('\n');
-    std::fs::create_dir_all(native_home)
-        .with_context(|| format!("could not create {}", native_home.display()))?;
     let path = native_home.join(".credentials.json");
-    if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
-        bail!(
-            "refusing to write provider credentials through symlink {}",
-            path.display()
-        );
-    }
-    crate::fs_atomic::write_atomic(
-        &path,
-        contents.as_bytes(),
-        &crate::fs_atomic::WriteOptions::default(),
-    )?;
-    // This file holds provider API keys. Legacy's `0o600` has no Windows
-    // equivalent, so drop inherited ACEs and grant full control only to the
-    // current user, SYSTEM and Administrators (the same helper `auth.rs` uses
-    // for `oauth.json`). A failed `icacls` must not silently look secure: the
-    // plaintext sidecar is already on disk, so warn exactly like `auth.rs`
-    // instead of failing the import or claiming a restriction that is absent.
-    #[cfg(windows)]
-    {
-        if !crate::auth::tighten_windows_acl(&path) {
-            eprintln!(
-                "Warning: stored provider credentials in plaintext; the Windows ACL tightening \
-                 (icacls) did not run, so other accounts may be able to read {}.",
-                path.display()
-            );
-        }
+    // Refuse to replace an existing unreadable sidecar with a fresh one.
+    read_legacy_credentials(native_home)?;
+    let contents = serde_json::to_string(&value)?;
+    if let Some(warning) = crate::auth::write_private_credential_file(&path, contents.as_bytes())? {
+        eprintln!("{warning}");
     }
     Ok(())
 }
@@ -407,7 +442,7 @@ pub fn run_import_legacy_providers(
         .map(|name| std::fs::read(legacy_root.join(name)).ok())
         .collect();
 
-    let (credentials, global) = read_legacy_documents(legacy_root);
+    let (credentials, global) = read_legacy_documents_checked(legacy_root)?;
     let import = import_legacy_providers(&credentials, &global);
 
     // The settings document must contain no key material.
@@ -988,7 +1023,7 @@ mod tests {
             .iter()
             .map(|name| std::fs::read(dir.path().join(name)).unwrap())
             .collect();
-        let (credentials, global) = read_legacy_documents(dir.path());
+        let (credentials, global) = read_legacy_documents_checked(dir.path()).unwrap();
         assert_eq!(
             credentials,
             serde_json::from_str::<Value>(CREDENTIALS).unwrap()
@@ -1002,7 +1037,7 @@ mod tests {
         // Missing files are absent documents, not errors.
         let missing = tempfile::tempdir().unwrap();
         assert_eq!(
-            read_legacy_documents(missing.path()),
+            read_legacy_documents_checked(missing.path()).unwrap(),
             (Value::Null, Value::Null)
         );
     }
@@ -1017,7 +1052,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".credentials.json"), CREDENTIALS).unwrap();
         std::fs::write(dir.path().join(".claude.json"), GLOBAL).unwrap();
-        let (credentials, global) = read_legacy_documents(dir.path());
+        let (credentials, global) = read_legacy_documents_checked(dir.path()).unwrap();
         let import = import_legacy_providers(&credentials, &global);
         let settings_text = serde_json::to_string(&import.settings_file).unwrap();
         for secret in ["fake-alpha-key", "fake-beta-key", "apiKey", "baseURL"] {
@@ -1030,6 +1065,106 @@ mod tests {
         let exported = export_legacy_providers(&import.settings_file, &import.secure_entries)
             .expect("imported shape always exports");
         assert_eq!(exported, merged(&credentials, &global));
+    }
+
+    #[test]
+    fn secure_sidecar_is_dpapi_encrypted_and_reads_legacy_plaintext() {
+        let legacy_dir = tempfile::tempdir().unwrap();
+        std::fs::write(legacy_dir.path().join(".credentials.json"), CREDENTIALS).unwrap();
+        let (credentials, global) = read_legacy_documents_checked(legacy_dir.path()).unwrap();
+        assert_eq!(global, Value::Null);
+        assert_eq!(
+            credentials,
+            serde_json::from_str::<Value>(CREDENTIALS).unwrap()
+        );
+
+        let native_home = tempfile::tempdir().unwrap();
+        let import = import_legacy_providers(&credentials, &global);
+        write_secure_sidecar(native_home.path(), &import.secure_entries).unwrap();
+        let path = native_home.path().join(".credentials.json");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        for secret in ["fake-alpha-key", "fake-beta-key"] {
+            assert!(
+                !on_disk.contains(secret),
+                "plaintext leaked {secret}: {on_disk}"
+            );
+        }
+        let envelope: Value = serde_json::from_str(&on_disk).unwrap();
+        assert_eq!(envelope["claudexCredential"]["version"], 1);
+        assert_eq!(
+            envelope["claudexCredential"]["protection"],
+            "dpapi-current-user"
+        );
+
+        // The encrypted file is read back through the same legacy document
+        // shape, so export metadata/import compatibility is unchanged.
+        let (decoded, _) = read_legacy_documents_checked(native_home.path()).unwrap();
+        assert_eq!(
+            decoded["customApiEndpoint"]["providers"],
+            json!([
+                {"id":"p1","apiKey":"fake-alpha-key"},
+                {"id":"p2","apiKey":"fake-beta-key"},
+                {"id":"p3","apiKey":""}
+            ])
+        );
+    }
+
+    #[test]
+    fn corrupt_oversized_and_wrong_envelope_credentials_fail_closed() {
+        let legacy_dir = tempfile::tempdir().unwrap();
+        let path = legacy_dir.path().join(".credentials.json");
+        let native_home = tempfile::tempdir().unwrap();
+
+        std::fs::write(&path, "{broken").unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert!(read_legacy_documents_checked(legacy_dir.path()).is_err());
+        assert!(run_import_legacy_providers(legacy_dir.path(), native_home.path()).is_err());
+        assert!(!native_home.path().join("config.json").exists());
+        assert!(!native_home.path().join(".credentials.json").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+
+        let oversized = vec![b'x'; MAX_PROVIDER_CREDENTIAL_BYTES as usize + 1];
+        std::fs::write(&path, &oversized).unwrap();
+        let error = read_legacy_documents_checked(legacy_dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exceeded the"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), oversized);
+
+        let wrong_envelope = json!({
+            "claudexCredential": {
+                "version": 1,
+                "protection": "plaintext",
+                "payload": "AAAA"
+            }
+        });
+        std::fs::write(&path, wrong_envelope.to_string()).unwrap();
+        let error = read_legacy_documents_checked(legacy_dir.path())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("unsupported credential protection"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            wrong_envelope.to_string()
+        );
+
+        // A write into a native home whose existing sidecar is unreadable must
+        // leave that file untouched.
+        std::fs::write(&path, "{broken").unwrap();
+        let native_path = native_home.path().join(".credentials.json");
+        std::fs::create_dir_all(native_home.path()).unwrap();
+        std::fs::write(&native_path, "{broken").unwrap();
+        let error = write_secure_sidecar(native_home.path(), &[])
+            .expect_err("a corrupt native sidecar must fail closed");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid legacy provider credentials")
+        );
+        assert_eq!(std::fs::read_to_string(&native_path).unwrap(), "{broken");
     }
 
     #[test]
@@ -1076,8 +1211,16 @@ mod tests {
         assert_eq!(settings["current_provider_id"], "p1");
 
         // Sidecar: keys present, no helper/primary key material.
-        let sidecar_text =
-            std::fs::read_to_string(native_home.path().join(".credentials.json")).unwrap();
+        let sidecar_text = String::from_utf8(
+            crate::auth::read_private_credential_file(
+                &native_home.path().join(".credentials.json"),
+                MAX_PROVIDER_CREDENTIAL_BYTES,
+                "provider credentials",
+                "test",
+            )
+            .unwrap(),
+        )
+        .unwrap();
         assert!(sidecar_text.contains("fake-alpha-key"));
         assert!(sidecar_text.contains("fake-beta-key"));
         assert!(!sidecar_text.contains("apiKeyHelper"));
@@ -1095,7 +1238,7 @@ mod tests {
         assert!(!meta.permissions().readonly());
 
         // Re-export restores the merged legacy document (reversibility).
-        let (credentials, global) = read_legacy_documents(legacy_dir.path());
+        let (credentials, global) = read_legacy_documents_checked(legacy_dir.path()).unwrap();
         let import = import_legacy_providers(&credentials, &global);
         let exported = export_legacy_providers(&import.settings_file, &import.secure_entries)
             .expect("imported shape always exports");
@@ -1103,7 +1246,13 @@ mod tests {
 
         // Idempotency: a second run produces the same settings file.
         let first_settings = std::fs::read(native_home.path().join("config.json")).unwrap();
-        let first_sidecar = std::fs::read(native_home.path().join(".credentials.json")).unwrap();
+        let first_sidecar = crate::auth::read_private_credential_file(
+            &native_home.path().join(".credentials.json"),
+            MAX_PROVIDER_CREDENTIAL_BYTES,
+            "provider credentials",
+            "test",
+        )
+        .unwrap();
         run_import_legacy_providers(legacy_dir.path(), native_home.path()).unwrap();
         assert_eq!(
             std::fs::read(native_home.path().join("config.json")).unwrap(),
@@ -1111,9 +1260,15 @@ mod tests {
             "second import must be a fixpoint"
         );
         assert_eq!(
-            std::fs::read(native_home.path().join(".credentials.json")).unwrap(),
+            crate::auth::read_private_credential_file(
+                &native_home.path().join(".credentials.json"),
+                MAX_PROVIDER_CREDENTIAL_BYTES,
+                "provider credentials",
+                "test",
+            )
+            .unwrap(),
             first_sidecar,
-            "second import must be a fixpoint"
+            "second import must preserve the decoded sidecar"
         );
     }
 

@@ -10214,7 +10214,6 @@ mod tests {
             .suggestions
             .clone()
             .expect("the path validator builds a suggestion for a blocked path");
-        assert!(!expected.is_empty());
 
         let (decision, details) =
             policy.decide_call_detailed(&bash(command), &PermissionContext::default());

@@ -105,6 +105,11 @@ pub const ABORTED_MESSAGE: &str = "Permission prompt was aborted.";
 /// `print.ts:4250`.
 pub const INVALID_RESULT_MESSAGE: &str = "Permission prompt tool returned an invalid result. Expected a single text block param with type=\"text\" and a string text value.";
 
+/// A permission reply is a small control payload, never a document. Reject a
+/// pathological tool response before it can be parsed into an unbounded value;
+/// the caller treats this like every other invalid reply and denies safely.
+pub const MAX_PERMISSION_PROMPT_REPLY_BYTES: usize = 256 * 1024;
+
 /// The sentinel that selects the SDK stdio round-trip (`print.ts:4273`).
 pub const STDIO_TOOL_NAME: &str = "stdio";
 
@@ -561,6 +566,12 @@ fn permission_update_is_valid(update: &Value) -> bool {
 /// `updatedPermissions` element check described on
 /// [`permission_update_is_valid`].
 pub fn parse_permission_prompt_reply(text: &str) -> Result<PermissionPromptReply, CanUseToolError> {
+    if text.len() > MAX_PERMISSION_PROMPT_REPLY_BYTES {
+        return Err(CanUseToolError::InvalidReply(format!(
+            "reply is {} bytes; the maximum is {MAX_PERMISSION_PROMPT_REPLY_BYTES}",
+            text.len()
+        )));
+    }
     let value = safe_parse_json(text).ok_or_else(|| {
         CanUseToolError::InvalidReply(
             "reply text is empty, has a BOM-only body, or is not valid JSON".to_string(),
@@ -1618,6 +1629,14 @@ mod tests {
         let error =
             allow_run(&mut invoker, &p, &mut || PermissionDecision::NeedsApproval).unwrap_err();
         assert!(matches!(error, CanUseToolError::InvalidReply(_)));
+    }
+
+    #[test]
+    fn oversized_permission_reply_is_rejected_before_json_parsing() {
+        let oversized = "x".repeat(MAX_PERMISSION_PROMPT_REPLY_BYTES + 1);
+        let error = parse_permission_prompt_reply(&oversized).unwrap_err();
+        assert!(matches!(error, CanUseToolError::InvalidReply(_)));
+        assert!(error.to_string().contains("maximum is"));
     }
 
     #[test]

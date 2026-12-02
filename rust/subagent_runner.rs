@@ -1152,6 +1152,18 @@ impl Drop for ToolTimeout {
     }
 }
 
+/// The per-tool budget, capped by the run's own deadline. A configured
+/// five-minute tool timeout must not let one call outlive a run whose
+/// `max_duration` expires in five seconds.
+fn effective_tool_timeout(
+    monitor: &crate::agent_diagnostics::AgentRunMonitor,
+) -> std::time::Duration {
+    let configured = monitor.tool_timeout();
+    monitor
+        .time_remaining()
+        .map_or(configured, |remaining| configured.min(remaining))
+}
+
 impl SubagentRunner for SubagentRunnerImpl {
     fn set_parent_turn(&self, model: String, options: &RichOptions) {
         *self.parent_turn.lock().unwrap_or_else(|e| e.into_inner()) = ParentTurn {
@@ -1876,8 +1888,8 @@ impl SubagentRunnerImpl {
                         }
                     }
                 } else {
-                    let timeout =
-                        ToolTimeout::new(monitor.tool_timeout(), Arc::clone(&cancellation.flag));
+                    let tool_timeout = effective_tool_timeout(monitor);
+                    let timeout = ToolTimeout::new(tool_timeout, Arc::clone(&cancellation.flag));
                     let mut result = dispatch_one(&actual, decision, |call| {
                         child_mcp
                             .execute(call, &cancellation.flag)
@@ -1892,10 +1904,7 @@ impl SubagentRunnerImpl {
                     if timeout.expired() && !result.is_error {
                         result = ToolResult::failure(
                             &actual.id,
-                            format!(
-                                "tool execution timed out after {:?}",
-                                monitor.tool_timeout()
-                            ),
+                            format!("tool execution timed out after {:?}", tool_timeout),
                         );
                     }
                     monitor.complete_tool_call(
@@ -1908,7 +1917,7 @@ impl SubagentRunnerImpl {
                     if cancellation.flag.load(Ordering::Acquire) && !cancelled() {
                         return Err(timed_out_run().context(format!(
                             "tool execution timed out after {:?}",
-                            monitor.tool_timeout()
+                            tool_timeout
                         )));
                     }
                     // `PostToolUse` / `PostToolUseFailure` (`toolExecution.ts`):
@@ -5664,12 +5673,12 @@ mod tests {
         );
         let resolve = |id| routes.resolve(Some(id), "current-actual", kind);
         assert_eq!(
-            resolve("opus").unwrap(),
-            "opus",
+            resolve("Lab/Opaque:V2").unwrap(),
+            "Lab/Opaque:V2",
             "a model value is an opaque deployment id"
         );
-        assert_eq!(resolve("OpUs").unwrap(), "OpUs");
-        assert_eq!(resolve("Lab/Fable-A").unwrap(), "Lab/Fable-A");
+        assert_eq!(resolve("Lab/OPAQUE:V2").unwrap(), "Lab/OPAQUE:V2");
+        assert_eq!(resolve("Lab/Opaque-A").unwrap(), "Lab/Opaque-A");
         let aliased = AgentModelRoutes::from_settings(
             &json!({
                 "modelAliases": {"review": "quality"},
@@ -5691,7 +5700,7 @@ mod tests {
             ProviderKind::OpenAiResponses,
             ProviderKind::Gemini,
         ] {
-            for id in ["opus", "sonnet", "haiku", "fable", "best", "opusplan"] {
+            for id in ["Lab/Opus-Alt", "Lab/Sonnet-Alt", "Lab/Haiku-Alt"] {
                 assert_eq!(routes.resolve(Some(id), "real", kind).unwrap(), id);
             }
             assert_eq!(
@@ -6900,6 +6909,7 @@ while True:
     /// copy — is shared.
     #[test]
     fn a_child_advertises_lsp_and_answers_through_the_parent_pool() {
+        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
         let sandbox = tempfile::tempdir().unwrap();
         let project = sandbox.path().join("project");
         let config_home = sandbox.path().join("config");

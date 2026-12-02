@@ -3527,7 +3527,7 @@ pub fn install_from_artifactory(
         }
     }
 
-    let Some(auth_token) = auth_token.filter(|token| !token.is_empty()) else {
+    let Some(auth_token) = auth_token.filter(|token| valid_artifactory_token(token)) else {
         return Err("No artifactory auth token found in ~/.npmrc".to_string());
     };
 
@@ -3539,6 +3539,9 @@ pub fn install_from_artifactory(
     };
     if version.is_empty() {
         return Err("No version found in artifactory response".to_string());
+    }
+    if !valid_artifactory_version(&version) {
+        return Err("Invalid version returned by artifactory".to_string());
     }
 
     // Download the .vsix file from artifactory
@@ -3584,6 +3587,23 @@ pub fn install_from_artifactory(
     let _ = fs.unlink(&temp_vsix_path);
 
     result
+}
+
+fn valid_artifactory_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 16 * 1024 && !token.chars().any(char::is_control)
+}
+
+/// The version becomes both a URL path segment and part of a temp filename.
+/// Keep it to the semver/tag alphabet so it cannot traverse either.
+fn valid_artifactory_version(version: &str) -> bool {
+    !version.is_empty()
+        && version.len() <= 128
+        && !version.contains("..")
+        && !version.starts_with('.')
+        && !version.ends_with('.')
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b'+'))
 }
 
 fn map_artifactory_fetch_error(error: &HttpError) -> String {
@@ -4094,6 +4114,7 @@ pub fn add_ide_dynamic_config(detected: &DetectedIdeInfo) -> (IdeDynamicConfig, 
         .auth_token
         .as_ref()
         .and_then(serde_json::Value::as_str)
+        .filter(|token| valid_ide_auth_token(token))
         .map(str::to_owned);
     // Legacy passes `ide.authToken` straight through as `authToken?: string`. In
     // practice lockfiles carry a string, but legacy never narrows — a non-string
@@ -4112,6 +4133,13 @@ pub fn add_ide_dynamic_config(detected: &DetectedIdeInfo) -> (IdeDynamicConfig, 
         },
         auth_token,
     )
+}
+
+/// Lockfiles are writable by the same desktop user but are still input to an
+/// HTTP header. Accept only a bounded, single-line token; a control character
+/// here would otherwise reach the MCP transport as header-injection material.
+fn valid_ide_auth_token(token: &str) -> bool {
+    !token.is_empty() && token.len() <= 16 * 1024 && !token.chars().any(char::is_control)
 }
 
 /// The transport-bearing half of legacy's `dynamicMcpConfig.ide` entry
@@ -5250,10 +5278,17 @@ mod tests {
         // `add_ide_dynamic_config`.
         let weird = DetectedIdeInfo {
             auth_token: Some(json!(42)),
-            ..ws
+            ..ws.clone()
         };
         let (_, token) = add_ide_dynamic_config(&weird);
         assert_eq!(token, None);
+
+        let injected = DetectedIdeInfo {
+            auth_token: Some(json!("tok\r\nX-Injected: yes")),
+            ..ws
+        };
+        let (_, token) = add_ide_dynamic_config(&injected);
+        assert_eq!(token, None, "header controls never reach the transport");
     }
 
     #[test]
@@ -6391,6 +6426,38 @@ mod tests {
             fetch_err,
             Err("Failed to fetch extension version from artifactory: no route".into())
         );
+    }
+
+    #[test]
+    fn artifactory_rejects_traversing_version_and_control_bearing_tokens() {
+        assert!(!valid_artifactory_version("../../outside"));
+        assert!(!valid_artifactory_version(".."));
+        assert!(!valid_artifactory_version("1.2.3\nX-Injected: yes"));
+        assert!(valid_artifactory_version("1.4.2-beta.1+build_7"));
+        assert!(!valid_artifactory_token("sec\r\nX-Injected: yes"));
+
+        let env = install_env();
+        let runner = FakeRunner::default();
+        let fs = FakeFs::default();
+        fs.file(
+            "C:\\home\\.npmrc",
+            "//artifactory.infra.ant.dev/artifactory/api/npm/npm-all/:_authToken=sec\n",
+        );
+        let http = FakeHttp::default();
+        http.text.borrow_mut().insert(
+            "https://artifactory.infra.ant.dev/artifactory/armorcode-claude-code-internal/claude-vscode-releases/stable".into(),
+            Ok("../../outside".into()),
+        );
+        let sleeper = FakeSleeper::default();
+        assert_eq!(
+            install_from_artifactory("code.cmd", &env, &runner, &fs, &http, &sleeper, 0.0),
+            Err("Invalid version returned by artifactory".into())
+        );
+        assert!(
+            http.downloads.borrow().is_empty(),
+            "the download URL is never built from an invalid version"
+        );
+        assert!(runner.calls.borrow().is_empty());
     }
 
     #[test]

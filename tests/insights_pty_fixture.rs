@@ -67,6 +67,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+#[path = "support/pty_lifecycle.rs"]
+mod lifecycle;
 #[path = "../rust/pty.rs"]
 mod pty;
 

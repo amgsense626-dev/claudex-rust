@@ -9,20 +9,27 @@
 //! `bingAdapter.ts` and `types.ts`) — and [`factory`] reproduces that single
 //! choice.
 use super::html::decode_entities;
+use super::web_fetch::{build_pinned_client, is_binary_content_type, resolve_public_host};
 use super::workspace::Workspace;
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::Datelike;
 use regex::Regex;
-use reqwest::{Url, blocking::Client};
+use reqwest::Url;
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::io::Read;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub const WEB_SEARCH_TOOL_NAME: &str = "WebSearch";
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RESULTS: usize = 50;
+/// A Bing HTML result page is a few hundred KB; anything far larger is either
+/// broken or hostile, and the scraper must not buffer it without bound.
+const MAX_SEARCH_BYTES: usize = 5 * 1024 * 1024;
+const MAX_SEARCH_REDIRECTS: usize = 5;
+const MAX_QUERY_BYTES: usize = 2048;
 
 /// Browser-like headers so Bing serves the JS-free HTML result page.
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0";
@@ -46,9 +53,9 @@ pub trait SearchBackend: Send + Sync {
 
 /// `BingSearchAdapter`: fetch the Bing result page and extract `b_algo` blocks.
 pub struct BingBackend {
-    client: Client,
     timeout: Duration,
     base_url: String,
+    allow_private_networks: bool,
 }
 
 impl BingBackend {
@@ -58,15 +65,23 @@ impl BingBackend {
 
     /// Point the scraper at another origin (test seam for a local server).
     pub fn with_base_url(timeout: Duration, base_url: impl Into<String>) -> Result<Self> {
-        let client = Client::builder()
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .build()
-            .context("could not build the WebSearch client")?;
         Ok(Self {
-            client,
             timeout,
             base_url: base_url.into(),
+            allow_private_networks: false,
+        })
+    }
+
+    /// Test-only variant that allows plaintext loopback fixtures. Production
+    /// construction keeps the private-network guard enabled.
+    pub fn with_base_url_allowing_private(
+        timeout: Duration,
+        base_url: impl Into<String>,
+    ) -> Result<Self> {
+        Ok(Self {
+            timeout,
+            base_url: base_url.into(),
+            allow_private_networks: true,
         })
     }
 }
@@ -83,6 +98,16 @@ pub fn factory_at(timeout: Duration, base_url: &str) -> Result<Arc<dyn SearchBac
     Ok(Arc::new(BingBackend::with_base_url(timeout, base_url)?))
 }
 
+/// [`factory_at`] with the loopback guard disabled: the offline-fixture seam.
+pub fn factory_at_allowing_private(
+    timeout: Duration,
+    base_url: &str,
+) -> Result<Arc<dyn SearchBackend>> {
+    Ok(Arc::new(BingBackend::with_base_url_allowing_private(
+        timeout, base_url,
+    )?))
+}
+
 impl SearchBackend for BingBackend {
     fn search(
         &self,
@@ -90,46 +115,16 @@ impl SearchBackend for BingBackend {
         allowed_domains: &[String],
         blocked_domains: &[String],
     ) -> Result<Vec<SearchHit>> {
+        if query.len() > MAX_QUERY_BYTES {
+            bail!("query is too long");
+        }
         let url = format!(
             "{}/search?q={}&setmkt=en-US",
             self.base_url,
             url_encode(query)
         );
-        // The headers mirror legacy `BROWSER_HEADERS` from `bingAdapter.ts`: a
-        // Microsoft Edge on macOS fingerprint so Bing serves its JS-free HTML
-        // result page. `Accept-Encoding: gzip, deflate, br` from legacy is
-        // deliberately NOT sent: this crate builds reqwest with
-        // `default-features = false` (no gzip/brotli), so explicitly asking
-        // for compression would deliver bodies reqwest cannot decode; without
-        // the header Bing serves identity-encoded HTML.
-        let response = self
-            .client
-            .get(&url)
-            .timeout(self.timeout)
-            .header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT)
-            .header(
-                reqwest::header::ACCEPT,
-                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
-            )
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
-            .header(reqwest::header::CACHE_CONTROL, "no-cache")
-            .header(reqwest::header::PRAGMA, "no-cache")
-            .header(
-                "Sec-Ch-Ua",
-                "\"Microsoft Edge\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
-            )
-            .header("Sec-Ch-Ua-Mobile", "?0")
-            .header("Sec-Ch-Ua-Platform", "\"macOS\"")
-            .header("Sec-Fetch-Dest", "document")
-            .header("Sec-Fetch-Mode", "navigate")
-            .header("Sec-Fetch-Site", "none")
-            .header("Sec-Fetch-User", "?1")
-            .header("Upgrade-Insecure-Requests", "1")
-            .send()
-            .context("could not reach the search backend")?;
-        let html = response
-            .text()
-            .context("could not read the search backend response")?;
+        let body = self.get_html(&url)?;
+        let html = String::from_utf8_lossy(&body).into_owned();
         let hits = extract_bing_results(&html);
         Ok(hits
             .into_iter()
@@ -139,15 +134,122 @@ impl SearchBackend for BingBackend {
     }
 }
 
+impl BingBackend {
+    /// Fetch the result page, following a bounded number of redirects while
+    /// re-checking the scheme, host and resolved address of every hop.
+    fn get_html(&self, url: &str) -> Result<Vec<u8>> {
+        let mut current = url.to_owned();
+        for hop in 0..=MAX_SEARCH_REDIRECTS {
+            let parsed = Url::parse(&current).context("invalid search backend URL")?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                bail!("search backend returned a non-HTTP URL");
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                bail!("search backend returned a URL with embedded credentials");
+            }
+            let host = parsed.host_str().unwrap_or_default();
+            let port = parsed
+                .port_or_known_default()
+                .context("invalid search backend URL")?;
+            let addresses = resolve_public_host(host, port, self.allow_private_networks)?;
+            let client = build_pinned_client(
+                self.timeout,
+                reqwest::redirect::Policy::none(),
+                host,
+                &addresses,
+            )?;
+            // The headers mirror legacy `BROWSER_HEADERS` from
+            // `bingAdapter.ts`: a Microsoft Edge on macOS fingerprint so Bing
+            // serves its JS-free HTML result page. Identity encoding is
+            // requested because this build's reqwest has no decompression
+            // features; a compressed body would otherwise be unreadable.
+            let response = client
+                .get(&current)
+                .timeout(self.timeout)
+                .header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT)
+                .header(reqwest::header::ACCEPT_ENCODING, "identity")
+                .header(
+                    reqwest::header::ACCEPT,
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+                )
+                .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+                .header(reqwest::header::CACHE_CONTROL, "no-cache")
+                .header(reqwest::header::PRAGMA, "no-cache")
+                .header(
+                    "Sec-Ch-Ua",
+                    "\"Microsoft Edge\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"",
+                )
+                .header("Sec-Ch-Ua-Mobile", "?0")
+                .header("Sec-Ch-Ua-Platform", "\"macOS\"")
+                .header("Sec-Fetch-Dest", "document")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header("Sec-Fetch-Site", "none")
+                .header("Sec-Fetch-User", "?1")
+                .header("Upgrade-Insecure-Requests", "1")
+                .send()
+                .context("could not reach the search backend")?;
+            let status = response.status();
+            if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                let Some(location) = location else {
+                    bail!("search backend redirect is missing Location");
+                };
+                if hop == MAX_SEARCH_REDIRECTS {
+                    bail!("too many search backend redirects");
+                }
+                current = parsed.join(&location)?.to_string();
+                continue;
+            }
+            if !status.is_success() {
+                bail!("search backend returned HTTP {}", status.as_u16());
+            }
+            if let Some(encoding) = response.headers().get(reqwest::header::CONTENT_ENCODING) {
+                let encoding = encoding.to_str().unwrap_or("").trim();
+                if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
+                    bail!("search backend returned an unsupported content encoding");
+                }
+            }
+            let content_type = response
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            if is_binary_content_type(&content_type) {
+                bail!("search backend returned non-text content");
+            }
+            if let Some(length) = response
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.trim().parse::<u64>().ok())
+            {
+                if length > MAX_SEARCH_BYTES as u64 {
+                    bail!("search backend response is too large");
+                }
+            }
+            let mut body = Vec::new();
+            response
+                .take(MAX_SEARCH_BYTES as u64 + 1)
+                .read_to_end(&mut body)
+                .context("could not read the search backend response")?;
+            if body.len() > MAX_SEARCH_BYTES {
+                bail!("search backend response is too large");
+            }
+            return Ok(body);
+        }
+        bail!("too many search backend redirects")
+    }
+}
+
 /// `extractBingResults` from `bingAdapter.ts`.
 pub fn extract_bing_results(html: &str) -> Vec<SearchHit> {
-    let Ok(block_regex) = Regex::new(r#"(?is)<li\s+class="b_algo"[^>]*>(.*?)</li>"#) else {
-        return Vec::new();
-    };
-    let Ok(link_regex) = Regex::new(r#"(?is)<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>"#)
-    else {
-        return Vec::new();
-    };
+    let block_regex = block_regex();
+    let link_regex = link_regex();
     let mut results = Vec::new();
     for block in block_regex.captures_iter(html) {
         let Some(block) = block.get(1) else {
@@ -171,16 +273,28 @@ pub fn extract_bing_results(html: &str) -> Vec<SearchHit> {
     results
 }
 
+fn block_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r#"(?is)<li\s+class="b_algo"[^>]*>(.*?)</li>"#)
+            .expect("the Bing block regex is valid")
+    })
+}
+
+fn link_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r#"(?is)<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>"#)
+            .expect("the Bing link regex is valid")
+    })
+}
+
 fn extract_snippet(block: &str) -> Option<String> {
-    let patterns = [
-        r#"(?is)<p[^>]*class="b_lineclamp[^"]*"[^>]*>(.*?)</p>"#,
-        r#"(?is)<div[^>]*class="b_caption[^"]*"[^>]*>.*?<p[^>]*>(.*?)</p>"#,
-        r#"(?is)<div[^>]*class="b_caption[^"]*"[^>]*>(.*?)</div>"#,
-    ];
-    for pattern in patterns {
-        let Ok(regex) = Regex::new(pattern) else {
-            continue;
-        };
+    for regex in [
+        snippet_lineclamp_regex(),
+        snippet_caption_paragraph_regex(),
+        snippet_caption_regex(),
+    ] {
         let Some(captures) = regex.captures(block) else {
             continue;
         };
@@ -190,6 +304,30 @@ fn extract_snippet(block: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn snippet_lineclamp_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r#"(?is)<p[^>]*class="b_lineclamp[^"]*"[^>]*>(.*?)</p>"#)
+            .expect("the Bing snippet regex is valid")
+    })
+}
+
+fn snippet_caption_paragraph_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r#"(?is)<div[^>]*class="b_caption[^"]*"[^>]*>.*?<p[^>]*>(.*?)</p>"#)
+            .expect("the Bing caption regex is valid")
+    })
+}
+
+fn snippet_caption_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r#"(?is)<div[^>]*class="b_caption[^"]*"[^>]*>(.*?)</div>"#)
+            .expect("the Bing caption block regex is valid")
+    })
 }
 
 /// `resolveBingUrl`: unwrap `bing.com/ck/a?...&u=a1<base64url>` redirects and
@@ -227,17 +365,36 @@ pub fn resolve_bing_url(raw_url: &str) -> Option<String> {
 }
 
 fn strip_tags(html: &str) -> String {
+    let bytes = html.as_bytes();
     let mut out = String::with_capacity(html.len());
-    let mut depth = 0usize;
-    for ch in html.chars() {
-        match ch {
-            '<' => depth += 1,
-            '>' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => out.push(ch),
-            _ => {}
+    let mut index = 0;
+    let mut in_tag = false;
+    while index < bytes.len() {
+        if !in_tag && bytes[index] == b'<' && looks_like_tag(bytes, index) {
+            in_tag = true;
+            index += 1;
+            continue;
         }
+        if in_tag {
+            if bytes[index] == b'>' {
+                in_tag = false;
+            }
+            index += 1;
+            continue;
+        }
+        let ch = html[index..].chars().next().unwrap_or('\u{fffd}');
+        out.push(ch);
+        index += ch.len_utf8();
     }
-    out
+    // A snippet is rendered on one Markdown line; collapse source newlines and
+    // control characters rather than letting them break the list structure.
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn looks_like_tag(bytes: &[u8], index: usize) -> bool {
+    bytes
+        .get(index + 1)
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'/' | b'!' | b'?'))
 }
 
 fn domain_allowed(url: &str, allowed: &[String], blocked: &[String]) -> bool {
@@ -247,7 +404,15 @@ fn domain_allowed(url: &str, allowed: &[String], blocked: &[String]) -> bool {
     let Some(host) = parsed.host_str() else {
         return false;
     };
-    let matches = |domain: &String| host == domain || host.ends_with(&format!(".{domain}"));
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let matches = |domain: &String| {
+        let domain = domain
+            .trim()
+            .trim_start_matches('.')
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        !domain.is_empty() && (host == domain || host.ends_with(&format!(".{domain}")))
+    };
     if !allowed.is_empty() && !allowed.iter().any(matches) {
         return false;
     }
@@ -289,16 +454,28 @@ pub fn parse_input(input: &Value) -> Result<(String, Vec<String>, Vec<String>)> 
     if query.chars().count() < 2 {
         bail!("query must be at least 2 characters");
     }
+    if query.len() > MAX_QUERY_BYTES {
+        bail!("query is too long");
+    }
     let domains = |name: &str| -> Result<Vec<String>> {
         match input.get(name) {
             None | Some(Value::Null) => Ok(Vec::new()),
             Some(Value::Array(values)) => values
                 .iter()
                 .map(|value| {
-                    value
+                    let domain = value
                         .as_str()
                         .map(str::to_owned)
-                        .with_context(|| format!("{name} must be an array of strings"))
+                        .with_context(|| format!("{name} must be an array of strings"))?;
+                    let domain = domain.trim().trim_start_matches('.').trim_end_matches('.');
+                    if domain.is_empty()
+                        || domain.contains('/')
+                        || domain.contains(':')
+                        || domain.chars().any(char::is_whitespace)
+                    {
+                        bail!("{name} must contain plain domain names");
+                    }
+                    Ok(domain.to_owned())
                 })
                 .collect(),
             Some(_) => bail!("{name} must be an array of strings"),
@@ -696,11 +873,38 @@ mod tests {
         (format!("http://127.0.0.1:{port}"), receiver, handle)
     }
 
+    /// Serve a fixed sequence of pre-built HTTP responses on one ephemeral
+    /// port. Relative `Location` headers make redirect fixtures self-contained.
+    fn serve_scripted(responses: Vec<String>) -> (String, thread::JoinHandle<()>) {
+        use std::io::{Read as _, Write as _};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for response in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), handle)
+    }
+
+    fn http_response(status_line: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status_line}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
     #[test]
     fn the_adapter_factory_resolves_to_the_bing_scraper() {
         let html = r#"<li class="b_algo"><h2><a href="https://example.com/f">F</a></h2></li>"#;
         let (base, _requests, handle) = serve_capturing(html);
-        let backend = factory_at(Duration::from_secs(5), base.as_str()).unwrap();
+        let backend = factory_at_allowing_private(Duration::from_secs(5), base.as_str()).unwrap();
         let hits = backend.search("factory", &[], &[]).unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].url, "https://example.com/f");
@@ -711,7 +915,9 @@ mod tests {
     fn bing_requests_carry_the_edge_browser_headers() {
         let html = r#"<li class="b_algo"><h2><a href="https://example.com/x">X</a></h2></li>"#;
         let (base, requests, handle) = serve_capturing(html);
-        let backend = BingBackend::with_base_url(Duration::from_secs(5), base.as_str()).unwrap();
+        let backend =
+            BingBackend::with_base_url_allowing_private(Duration::from_secs(5), base.as_str())
+                .unwrap();
         let hits = backend.search("rust lang", &[], &[]).unwrap();
         assert_eq!(hits.len(), 1, "{hits:?}");
         let request = requests.recv().unwrap();
@@ -736,12 +942,11 @@ mod tests {
                 "missing {expected:?} in:\n{request}"
             );
         }
-        // Deliberately not sent (see the header comment in `search`): this
-        // build's reqwest has no gzip/brotli features, so it could not decode
-        // a compressed body.
+        // Identity is requested because this build's reqwest has no
+        // gzip/brotli features; the server must not compress the body.
         assert!(
-            !lower.contains("accept-encoding"),
-            "unexpected Accept-Encoding in:\n{request}"
+            lower.contains("accept-encoding: identity"),
+            "missing identity Accept-Encoding in:\n{request}"
         );
         // The query reaches Bing percent-encoded, as `encodeURIComponent` did.
         assert!(
@@ -749,5 +954,88 @@ mod tests {
             "{request}"
         );
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn same_origin_redirects_are_followed() {
+        let html = r#"<li class="b_algo"><h2><a href="https://example.com/r">R</a></h2></li>"#;
+        let responses = vec![
+            "HTTP/1.1 302 Found\r\nLocation: /results\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            http_response("200 OK", "Content-Type: text/html\r\n", html),
+        ];
+        let (base, handle) = serve_scripted(responses);
+        let backend =
+            BingBackend::with_base_url_allowing_private(Duration::from_secs(5), base).unwrap();
+        let hits = backend.search("redirect", &[], &[]).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].url, "https://example.com/r");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn non_success_statuses_and_binary_bodies_are_rejected() {
+        let (base, handle) = serve_scripted(vec![http_response(
+            "503 Service Unavailable",
+            "Content-Type: text/html\r\n",
+            "<html>down</html>",
+        )]);
+        let backend =
+            BingBackend::with_base_url_allowing_private(Duration::from_secs(5), base).unwrap();
+        let error = backend.search("q1", &[], &[]).unwrap_err();
+        assert!(error.to_string().contains("HTTP 503"), "{error}");
+        handle.join().unwrap();
+
+        let (base, handle) = serve_scripted(vec![http_response(
+            "200 OK",
+            "Content-Type: application/pdf\r\n",
+            "%PDF",
+        )]);
+        let backend =
+            BingBackend::with_base_url_allowing_private(Duration::from_secs(5), base).unwrap();
+        let error = backend.search("q1", &[], &[]).unwrap_err();
+        assert!(error.to_string().contains("non-text"), "{error}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn compressed_and_oversized_responses_are_rejected() {
+        let (base, handle) = serve_scripted(vec![http_response(
+            "200 OK",
+            "Content-Type: text/html\r\nContent-Encoding: gzip\r\n",
+            "<html></html>",
+        )]);
+        let backend =
+            BingBackend::with_base_url_allowing_private(Duration::from_secs(5), base).unwrap();
+        let error = backend.search("q1", &[], &[]).unwrap_err();
+        assert!(error.to_string().contains("content encoding"), "{error}");
+        handle.join().unwrap();
+
+        let oversized: &'static str = Box::leak("x".repeat(MAX_SEARCH_BYTES + 1).into_boxed_str());
+        let (base, handle) = serve_scripted(vec![http_response(
+            "200 OK",
+            "Content-Type: text/html\r\n",
+            oversized,
+        )]);
+        let backend =
+            BingBackend::with_base_url_allowing_private(Duration::from_secs(5), base).unwrap();
+        let error = backend.search("q1", &[], &[]).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn strip_tags_keeps_literal_less_than_text() {
+        assert_eq!(strip_tags("1 < 2 and <b>3</b> > 0"), "1 < 2 and 3 > 0");
+        assert_eq!(strip_tags("<p>a\n  b</p>"), "a b");
+    }
+
+    #[test]
+    fn oversized_queries_and_malformed_domains_are_rejected() {
+        let query = "a".repeat(MAX_QUERY_BYTES + 1);
+        assert!(parse_input(&json!({"query": query})).is_err());
+        assert!(
+            parse_input(&json!({"query": "ok", "allowed_domains": ["https://x.com"]})).is_err()
+        );
+        assert!(parse_input(&json!({"query": "ok", "blocked_domains": ["a b.com"]})).is_err());
     }
 }

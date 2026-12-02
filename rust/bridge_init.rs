@@ -65,6 +65,39 @@ pub const INITIAL_HISTORY_CAP_DEFAULT: u64 = 200;
 /// Refresh TTL for the same GrowthBook value — `initReplBridge.ts:400`.
 pub const INITIAL_HISTORY_CAP_TTL_MS: u64 = 5 * 60 * 1000;
 
+/// Stored OAuth records and the legacy secure-storage sidecar are small JSON
+/// documents. Both are read through the DPAPI-aware helper with an explicit
+/// bound so a corrupt or replaced file fails closed.
+const MAX_STORED_OAUTH_BYTES: u64 = 256 * 1024;
+const MAX_SECURE_STORAGE_BYTES: u64 = 1024 * 1024;
+
+fn read_oauth_document(config_dir: &std::path::Path) -> anyhow::Result<serde_json::Value> {
+    let path = config_dir.join("oauth.json");
+    let contents = crate::auth::read_private_credential_file(
+        &path,
+        MAX_STORED_OAUTH_BYTES,
+        "OAuth credentials",
+        "run `claudex auth login` to replace the file",
+    )?;
+    serde_json::from_slice(&contents).map_err(|error| {
+        anyhow::anyhow!(
+            "invalid OAuth credentials {}; run `claudex auth login` to replace the file: {error}",
+            path.display()
+        )
+    })
+}
+
+fn read_private_json_document(path: &std::path::Path) -> Option<serde_json::Value> {
+    let contents = crate::auth::read_private_credential_file(
+        path,
+        MAX_SECURE_STORAGE_BYTES,
+        "secure credential store",
+        "re-enroll the trusted device or repair the credentials file",
+    )
+    .ok()?;
+    serde_json::from_slice(&contents).ok()
+}
+
 /// `MAX_CONVERSATION_TEXT` — `src/utils/sessionTitle.ts:26`.
 pub const MAX_CONVERSATION_TEXT: usize = 1000;
 
@@ -613,8 +646,7 @@ impl BridgeDeps for ProductionBridgeDeps {
     }
 
     fn oauth_tokens(&mut self) -> Option<OAuthTokens> {
-        let raw = std::fs::read_to_string(self.config_dir.join("oauth.json")).ok()?;
-        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let value = read_oauth_document(&self.config_dir).ok()?;
         let record = value.get("account").unwrap_or(&value);
         let access_token = record
             .get("access_token")
@@ -666,8 +698,7 @@ impl BridgeDeps for ProductionBridgeDeps {
     }
 
     fn organization_uuid(&mut self) -> Option<String> {
-        let raw = std::fs::read_to_string(self.config_dir.join("oauth.json")).ok()?;
-        let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let value = read_oauth_document(&self.config_dir).ok()?;
         let account = value.get("account").unwrap_or(&value);
         account
             .get("organization")
@@ -1711,7 +1742,7 @@ where
         let Some(home) = stored_home.as_ref() else {
             return None;
         };
-        let document = read_json_document(&home.join(".credentials.json"));
+        let document = read_private_json_document(&home.join(".credentials.json"));
         stored_trusted_device_token(document.as_ref())
     };
     crate::bridge_api::trusted_device_token_provider(gate, env, stored)
@@ -2913,5 +2944,78 @@ mod tests {
         .unwrap();
         let provider = trusted_device_token_provider_from_paths(Some(off_paths), |_| None);
         assert_eq!(provider(), None);
+    }
+
+    #[test]
+    fn production_oauth_readers_decrypt_encrypted_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = serde_json::json!({
+            "account": {
+                "access_token": "encrypted-access",
+                "expires_at": 123,
+                "organization": {"uuid": "org-encrypted"},
+            }
+        });
+        crate::auth::write_private_credential_file(
+            &dir.path().join("oauth.json"),
+            serde_json::to_string(&record).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        let mut deps = ProductionBridgeDeps::new(dir.path().to_path_buf());
+        let tokens = deps.oauth_tokens().expect("encrypted OAuth tokens");
+        assert_eq!(tokens.access_token, "encrypted-access");
+        assert_eq!(tokens.expires_at, Some(123));
+        assert_eq!(deps.organization_uuid().as_deref(), Some("org-encrypted"));
+
+        std::fs::write(dir.path().join("oauth.json"), "{corrupt").unwrap();
+        assert!(deps.oauth_tokens().is_none(), "corruption must fail closed");
+        assert!(
+            read_oauth_document(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("invalid OAuth credentials")
+        );
+    }
+
+    #[test]
+    fn production_trusted_device_provider_decrypts_encrypted_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::config::SettingsPaths::from_parts(
+            dir.path().join("claudex"),
+            dir.path().join("legacy"),
+            dir.path().join("cwd"),
+            dir.path().join("managed"),
+        );
+        std::fs::create_dir_all(&paths.legacy_home).unwrap();
+        std::fs::write(
+            paths.legacy_global_config_file(),
+            serde_json::to_string(&global_config_with(features_with_gate(serde_json::json!(
+                true
+            ))))
+            .unwrap(),
+        )
+        .unwrap();
+        let credential_path = paths.legacy_home.join(".credentials.json");
+        crate::auth::write_private_credential_file(
+            &credential_path,
+            br#"{"trustedDeviceToken":"TD-TEST-ENCRYPTED"}"#,
+        )
+        .unwrap();
+
+        let provider = trusted_device_token_provider_from_paths(Some(paths), |_| None);
+        assert_eq!(provider().as_deref(), Some("TD-TEST-ENCRYPTED"));
+
+        std::fs::write(&credential_path, "{corrupt").unwrap();
+        let provider = trusted_device_token_provider_from_paths(
+            Some(crate::config::SettingsPaths::from_parts(
+                dir.path().join("claudex"),
+                dir.path().join("legacy"),
+                dir.path().join("cwd"),
+                dir.path().join("managed"),
+            )),
+            |_| None,
+        );
+        assert_eq!(provider(), None, "corruption must fail closed");
     }
 }

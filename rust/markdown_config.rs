@@ -793,6 +793,7 @@ fn canonical_path_identity(path: &Path) -> Option<FileIdentity> {
 /// as legacy logs and continues.
 fn collect_markdown_files(
     directory: &Path,
+    boundary: &Path,
     depth: usize,
     visited_dirs: &mut HashSet<String>,
     seen_files: &mut HashSet<FileIdentity>,
@@ -802,7 +803,8 @@ fn collect_markdown_files(
     /// only stops a pathological symlink tree that path canonicalization did
     /// not already cycle out.
     const MAX_DEPTH: usize = 32;
-    if depth > MAX_DEPTH {
+    const MAX_FILES: usize = 10_000;
+    if depth > MAX_DEPTH || files.len() >= MAX_FILES {
         return;
     }
     // `metadata` follows symlinks, matching ripgrep's `--follow`.
@@ -815,6 +817,9 @@ fn collect_markdown_files(
     let key = std::fs::canonicalize(directory)
         .map(|path| comparison_key(&path))
         .unwrap_or_else(|_| comparison_key(directory));
+    if !std::fs::canonicalize(directory).is_ok_and(|canonical| canonical.starts_with(boundary)) {
+        return;
+    }
     if !visited_dirs.insert(key) {
         return;
     }
@@ -829,10 +834,13 @@ fn collect_markdown_files(
             continue;
         };
         if metadata.is_dir() {
-            collect_markdown_files(&path, depth + 1, visited_dirs, seen_files, files);
+            collect_markdown_files(&path, boundary, depth + 1, visited_dirs, seen_files, files);
             continue;
         }
         if !metadata.is_file() || path.extension().and_then(|ext| ext.to_str()) != Some("md") {
+            continue;
+        }
+        if !std::fs::canonicalize(&path).is_ok_and(|canonical| canonical.starts_with(boundary)) {
             continue;
         }
         if first_sighting(&path, seen_files) {
@@ -854,8 +862,12 @@ pub fn config_markdown_files(inputs: &MarkdownRootInputs<'_>) -> Vec<PathBuf> {
         let mut subdir_inputs = *inputs;
         subdir_inputs.subdir = subdir;
         for root in markdown_roots(&subdir_inputs) {
+            let Ok(boundary) = root.path.canonicalize() else {
+                continue;
+            };
             collect_markdown_files(
                 &root.path,
+                &boundary,
                 0,
                 &mut visited_dirs,
                 &mut seen_files,

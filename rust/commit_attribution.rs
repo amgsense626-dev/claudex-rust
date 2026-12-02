@@ -186,6 +186,29 @@ pub fn compute_content_hash(content: &str) -> String {
     hex
 }
 
+fn is_absolute_path_string(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with('/')
+        || path.starts_with('\\')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+}
+
+/// Snapshot keys normally come from [`normalize_file_path`], which makes
+/// in-repo paths relative. An absolute key therefore means a file outside the
+/// repository, i.e. a user path. Keep the entry's identity stable for restore
+/// without persisting the path itself.
+fn snapshot_path_key(path: &str) -> String {
+    if !is_absolute_path_string(path) {
+        return path.to_owned();
+    }
+    let digest = Sha256::digest(path.as_bytes());
+    let mut out = String::from("[REDACTED_PATH]/");
+    for byte in &digest[..8] {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
 /// `path.sep` on Windows (`src/utils/commitAttribution.ts:3`).
 pub const SEP_WIN: char = '\\';
 /// `path.sep` on POSIX.
@@ -867,7 +890,11 @@ pub fn state_to_snapshot_message(
     message_id: &str,
 ) -> AttributionSnapshotMessage {
     // :876-880 — Map to plain object
-    let file_states = state.file_states.clone();
+    let file_states = state
+        .file_states
+        .iter()
+        .map(|(path, file_state)| (snapshot_path_key(path), file_state.clone()))
+        .collect();
     // :882-893
     AttributionSnapshotMessage {
         kind: "attribution-snapshot".to_owned(),
@@ -3905,6 +3932,36 @@ mod tests {
             "attribution-snapshot",
             "discriminator key name is unchanged"
         );
+    }
+
+    #[test]
+    fn snapshots_hash_absolute_external_paths_instead_of_persisting_them() {
+        let mut state = AttributionState::create_empty("cli");
+        state.file_states.insert(
+            r"C:\Users\alice\private\secret.txt".to_owned(),
+            FileAttributionState {
+                content_hash: compute_content_hash("secret file body"),
+                claude_contribution: 3,
+                mtime: 1,
+            },
+        );
+        state.file_states.insert(
+            "src/local.rs".to_owned(),
+            FileAttributionState {
+                content_hash: compute_content_hash("local"),
+                claude_contribution: 1,
+                mtime: 1,
+            },
+        );
+
+        let snap = state_to_snapshot_message(&state, "m");
+        let json = serde_json::to_string(&snap).unwrap();
+        assert!(!json.contains("alice"), "{json}");
+        assert!(!json.contains("private"), "{json}");
+        assert!(!json.contains("secret file body"), "{json}");
+        assert!(json.contains("[REDACTED_PATH]/"), "{json}");
+        assert!(snap.file_states.contains_key("src/local.rs"));
+        assert_eq!(snap.file_states.len(), 2);
     }
 
     #[test]

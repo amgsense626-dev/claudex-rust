@@ -56,6 +56,8 @@
 // surfaces that the renderer does not print from warning.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
+
 use serde_json::Value;
 
 // ===========================================================================
@@ -147,7 +149,7 @@ fn json_string(value: &Value) -> String {
 /// `Math.max(0, x - TOOL_TOKEN_COUNT_OVERHEAD)`, as performed at `:640` and
 /// `:426`/`:477`.
 fn subtract_overhead(count: i64) -> i64 {
-    (count - TOOL_TOKEN_COUNT_OVERHEAD).max(0)
+    count.saturating_sub(TOOL_TOKEN_COUNT_OVERHEAD).max(0)
 }
 
 /// `[{ role: 'user', content }]` — the shape legacy counts a bare string in
@@ -579,9 +581,11 @@ pub fn loaded_tool_names_from_rich(history: &[crate::api::RichMessage]) -> Vec<S
 /// `cached_tokens`; the fallbacks match `attachments::token_count_from_usage`.
 pub fn api_usage_from_usage(usage: &serde_json::Value) -> Option<ApiUsage> {
     let number = |name: &str| {
-        usage
-            .get(name)
-            .and_then(|value| value.as_i64().or_else(|| value.as_u64().map(|v| v as i64)))
+        usage.get(name).and_then(|value| {
+            value
+                .as_i64()
+                .or_else(|| value.as_u64().map(|v| i64::try_from(v).unwrap_or(i64::MAX)))
+        })
     };
     let input_tokens = number("input_tokens").or_else(|| number("prompt_tokens"))?;
     Some(ApiUsage {
@@ -943,7 +947,10 @@ pub fn extract_section_name(content: &str) -> String {
 /// `estimates` proportionally, each `Math.round`-ed, with legacy's `|| 1` guard
 /// on a zero estimate total (`:662`, `:423`).
 fn distribute(bulk: i64, estimates: &[i64]) -> Vec<i64> {
-    let total = estimates.iter().sum::<i64>().max(1);
+    let total = estimates
+        .iter()
+        .fold(0i64, |total, estimate| total.saturating_add(*estimate))
+        .max(1);
     let distributable = subtract_overhead(bulk);
     estimates
         .iter()
@@ -1012,7 +1019,7 @@ pub fn count_system_tokens(
                 })
             })
             .unwrap_or(0);
-        total += tokens;
+        total = total.saturating_add(tokens);
         sections.push(NamedTokens { name, tokens });
     }
     (total, sections)
@@ -1045,7 +1052,7 @@ pub fn count_memory_file_tokens(
                     })
                 })
                 .unwrap_or(0);
-            total += tokens;
+            total = total.saturating_add(tokens);
             MemoryFileDetail {
                 path: file.path.clone(),
                 file_type: file.file_type.clone(),
@@ -1115,7 +1122,10 @@ pub fn count_builtin_tool_tokens(
                 .iter()
                 .map(|t| rough_tokens(&json_string(&t.input_schema)))
                 .collect();
-            let total = estimates.iter().sum::<i64>().max(1);
+            let total = estimates
+                .iter()
+                .fold(0i64, |total, estimate| total.saturating_add(*estimate))
+                .max(1);
             let distributable = subtract_overhead(always_loaded_tokens);
             let mut details: Vec<NamedTokens> = rows
                 .iter()
@@ -1144,7 +1154,7 @@ pub fn count_builtin_tool_tokens(
         let deferred_tokens =
             count_tool_definition_tokens(&deferred, tool_search_defers, api_count);
         return BuiltinToolCounts {
-            built_in_tool_tokens: always_loaded_tokens + deferred_tokens,
+            built_in_tool_tokens: always_loaded_tokens.saturating_add(deferred_tokens),
             system_tool_details,
             ..Default::default()
         };
@@ -1158,9 +1168,9 @@ pub fn count_builtin_tool_tokens(
         let raw = count_tool_definition_tokens(&[tool], true, api_count);
         let tokens = subtract_overhead(raw);
         let is_loaded = loaded_tool_names.iter().any(|n| *n == tool.name);
-        all_total += tokens;
+        all_total = all_total.saturating_add(tokens);
         if is_loaded {
-            loaded_total += tokens;
+            loaded_total = loaded_total.saturating_add(tokens);
         }
         details.push(DeferredBuiltinDetail {
             name: tool.name.clone(),
@@ -1170,9 +1180,9 @@ pub fn count_builtin_tool_tokens(
     }
 
     BuiltinToolCounts {
-        built_in_tool_tokens: always_loaded_tokens + loaded_total,
+        built_in_tool_tokens: always_loaded_tokens.saturating_add(loaded_total),
         deferred_builtin_details: details,
-        deferred_builtin_tokens: all_total - loaded_total, // :512
+        deferred_builtin_tokens: all_total.saturating_sub(loaded_total), // :512
         system_tool_details,
     }
 }
@@ -1245,9 +1255,9 @@ pub fn count_mcp_tool_tokens(
     let mut deferred_tokens = 0i64;
     for detail in &details {
         if detail.is_loaded {
-            loaded_tokens += detail.tokens;
+            loaded_tokens = loaded_tokens.saturating_add(detail.tokens);
         } else if tool_search_defers {
-            deferred_tokens += detail.tokens;
+            deferred_tokens = deferred_tokens.saturating_add(detail.tokens);
         }
     }
 
@@ -1284,7 +1294,7 @@ pub fn count_custom_agents(
                     })
                 })
                 .unwrap_or(0);
-            total += tokens;
+            total = total.saturating_add(tokens);
             AgentDetail {
                 agent_type: a.agent_type.clone(),
                 source: a.source.clone(),
@@ -1353,7 +1363,9 @@ pub fn summarize_skills(skills: &[(String, String, String, String)]) -> (i64, Op
             },
         )
         .collect();
-    let tokens: i64 = frontmatter.iter().map(|s| s.tokens).sum();
+    let tokens = frontmatter
+        .iter()
+        .fold(0i64, |total, skill| total.saturating_add(skill.tokens));
     let info = (tokens > 0).then(|| SkillInfo {
         total_skills: skills.len() as i64,
         included_skills: skills.len() as i64, // :600-601: both are skills.length
@@ -1400,7 +1412,10 @@ pub fn command_info_from_skills(skills: &[(String, String, String, String)]) -> 
 /// attributed to the tool that produced it; an unmatched id yields `'unknown'`
 /// (`:827`).
 pub fn approximate_message_breakdown(messages: &[BreakdownMessage]) -> MessageBreakdown {
-    let mut id_to_name: Vec<(String, String)> = Vec::new();
+    // Legacy builds `Map<toolUseId, toolName>` first, then reads it once per
+    // result. A `Vec` scan here was O(tool_uses * tool_results); the index map
+    // keeps the same `Map.set` overwrite semantics in O(1) per block.
+    let mut id_to_name: HashMap<String, String> = HashMap::new();
     for msg in messages {
         if msg.role != MessageRole::Assistant {
             continue;
@@ -1410,7 +1425,7 @@ pub fn approximate_message_breakdown(messages: &[BreakdownMessage]) -> MessageBr
                 // :877-881 ('name' in block ? block.name : undefined) || 'unknown'
                 let key = if name.is_empty() { "unknown" } else { name };
                 if !id.is_empty() {
-                    id_to_name.push((id.clone(), key.to_owned()));
+                    id_to_name.insert(id.clone(), key.to_owned());
                 }
             }
         }
@@ -1418,8 +1433,11 @@ pub fn approximate_message_breakdown(messages: &[BreakdownMessage]) -> MessageBr
 
     let mut out = MessageBreakdown::default();
     let mut calls: Vec<(String, i64)> = Vec::new();
+    let mut call_index: HashMap<String, usize> = HashMap::new();
     let mut results: Vec<(String, i64)> = Vec::new();
+    let mut result_index: HashMap<String, usize> = HashMap::new();
     let mut attachments: Vec<(String, i64)> = Vec::new();
+    let mut attachment_index: HashMap<String, usize> = HashMap::new();
 
     for msg in messages {
         match msg.role {
@@ -1428,49 +1446,51 @@ pub fn approximate_message_breakdown(messages: &[BreakdownMessage]) -> MessageBr
                     let tokens = block.tokens();
                     match block {
                         BreakdownBlock::ToolUse { name, .. } => {
-                            out.tool_call_tokens += tokens;
+                            out.tool_call_tokens = out.tool_call_tokens.saturating_add(tokens);
                             let key = if name.is_empty() { "unknown" } else { name };
-                            bump(&mut calls, key.to_owned(), tokens);
+                            bump_indexed(&mut calls, &mut call_index, key.to_owned(), tokens);
                         }
                         // :798 else-branch: text and everything non-tool_use
-                        _ => out.assistant_message_tokens += tokens,
+                        _ => {
+                            out.assistant_message_tokens =
+                                out.assistant_message_tokens.saturating_add(tokens);
+                        }
                     }
                 }
             }
             MessageRole::User => {
                 if let Some(text) = &msg.string_content {
                     // :811-816 string content, no block loop
-                    out.user_message_tokens += rough_tokens(text);
+                    out.user_message_tokens =
+                        out.user_message_tokens.saturating_add(rough_tokens(text));
                     continue;
                 }
                 for block in &msg.blocks {
                     let tokens = block.tokens();
                     match block {
                         BreakdownBlock::ToolResult { tool_use_id, .. } => {
-                            out.tool_result_tokens += tokens;
+                            out.tool_result_tokens = out.tool_result_tokens.saturating_add(tokens);
                             let name = tool_use_id
                                 .as_ref()
-                                .and_then(|id| {
-                                    id_to_name
-                                        .iter()
-                                        .find(|(k, _)| k == id)
-                                        .map(|(_, n)| n.clone())
-                                })
+                                .and_then(|id| id_to_name.get(id).cloned())
                                 .unwrap_or_else(|| "unknown".to_owned());
-                            bump(&mut results, name, tokens);
+                            bump_indexed(&mut results, &mut result_index, name, tokens);
                         }
-                        _ => out.user_message_tokens += tokens,
+                        _ => {
+                            out.user_message_tokens =
+                                out.user_message_tokens.saturating_add(tokens);
+                        }
                     }
                 }
             }
             MessageRole::Attachment => {
                 for block in &msg.blocks {
                     let tokens = block.tokens();
-                    out.attachment_tokens += tokens;
+                    out.attachment_tokens = out.attachment_tokens.saturating_add(tokens);
                     let kind = block
                         .attachment_type()
                         .unwrap_or_else(|| "unknown".to_owned());
-                    bump(&mut attachments, kind, tokens);
+                    bump_indexed(&mut attachments, &mut attachment_index, kind, tokens);
                 }
             }
         }
@@ -1479,30 +1499,40 @@ pub fn approximate_message_breakdown(messages: &[BreakdownMessage]) -> MessageBr
     // :1299-1314 merge the two tool maps by name; a name with only results keeps
     // callTokens 0 and vice versa.
     let mut merged: Vec<ToolTypeTokens> = Vec::new();
+    let mut merged_index: HashMap<String, usize> = HashMap::new();
     for (name, call) in &calls {
-        match merged.iter_mut().find(|e| &e.name == name) {
-            Some(e) => e.call_tokens = *call,
-            None => merged.push(ToolTypeTokens {
-                name: name.clone(),
-                call_tokens: *call,
-                result_tokens: 0,
-            }),
+        match merged_index.get(name) {
+            Some(&index) => merged[index].call_tokens = *call,
+            None => {
+                merged_index.insert(name.clone(), merged.len());
+                merged.push(ToolTypeTokens {
+                    name: name.clone(),
+                    call_tokens: *call,
+                    result_tokens: 0,
+                });
+            }
         }
     }
     for (name, result) in &results {
-        match merged.iter_mut().find(|e| &e.name == name) {
-            Some(e) => e.result_tokens = *result,
-            None => merged.push(ToolTypeTokens {
-                name: name.clone(),
-                call_tokens: 0,
-                result_tokens: *result,
-            }),
+        match merged_index.get(name) {
+            Some(&index) => merged[index].result_tokens = *result,
+            None => {
+                merged_index.insert(name.clone(), merged.len());
+                merged.push(ToolTypeTokens {
+                    name: name.clone(),
+                    call_tokens: 0,
+                    result_tokens: *result,
+                });
+            }
         }
     }
     // :1323 sort by (call + result) descending; sort_by is stable, as V8's sort
     // is for the array forms legacy builds.
-    merged
-        .sort_by(|a, b| (b.call_tokens + b.result_tokens).cmp(&(a.call_tokens + a.result_tokens)));
+    merged.sort_by(|a, b| {
+        b.call_tokens
+            .saturating_add(b.result_tokens)
+            .cmp(&a.call_tokens.saturating_add(a.result_tokens))
+    });
     out.tool_calls_by_type = merged;
 
     attachments.sort_by(|a, b| b.1.cmp(&a.1)); // :1331
@@ -1513,10 +1543,18 @@ pub fn approximate_message_breakdown(messages: &[BreakdownMessage]) -> MessageBr
     out
 }
 
-fn bump(map: &mut Vec<(String, i64)>, key: String, tokens: i64) {
-    match map.iter_mut().find(|(k, _)| *k == key) {
-        Some(entry) => entry.1 += tokens,
-        None => map.push((key, tokens)),
+fn bump_indexed(
+    map: &mut Vec<(String, i64)>,
+    index: &mut HashMap<String, usize>,
+    key: String,
+    tokens: i64,
+) {
+    match index.get(&key) {
+        Some(&position) => map[position].1 = map[position].1.saturating_add(tokens),
+        None => {
+            index.insert(key.clone(), map.len());
+            map.push((key, tokens));
+        }
     }
 }
 
@@ -1615,7 +1653,9 @@ pub fn build_categories(totals: &CategoryTotals, user_type_ant: bool) -> Vec<Con
         } else {
             "System tools"
         },
-        totals.built_in_tool_tokens - totals.skill_frontmatter_tokens,
+        totals
+            .built_in_tool_tokens
+            .saturating_sub(totals.skill_frontmatter_tokens),
         "inactive",
         false,
     );
@@ -1674,8 +1714,9 @@ pub fn actual_usage(categories: &[ContextCategory]) -> i64 {
                 && c.name != RESERVED_CATEGORY_NAME
                 && c.name != MANUAL_COMPACT_BUFFER_NAME
         })
-        .map(|c| c.tokens)
-        .sum::<i64>()
+        .fold(0i64, |total, category| {
+            total.saturating_add(category.tokens)
+        })
 }
 
 /// The whole of `analyzeContextUsage` (`:918`) minus its I/O, which the inputs
@@ -1752,10 +1793,13 @@ pub fn analyze_context(inputs: &BreakdownInputs<'_>) -> ContextData {
     // (:1134/:1142) — the buffer is deliberately outside `actualUsage`, so the
     // order here is load-bearing.
     let mut cats = build_categories(&totals, inputs.user_type_ant);
-    let usage = cats
-        .iter()
-        .map(|c| if c.is_deferred { 0 } else { c.tokens })
-        .sum::<i64>();
+    let usage = cats.iter().fold(0i64, |total, category| {
+        if category.is_deferred {
+            total
+        } else {
+            total.saturating_add(category.tokens)
+        }
+    });
 
     // :1112-1147 reserved buffer
     let mut reserved_tokens = 0i64;
@@ -1763,7 +1807,7 @@ pub fn analyze_context(inputs: &BreakdownInputs<'_>) -> ContextData {
         // :1128 no buffer row at all — reactive compaction is transparent.
     } else if inputs.auto_compact_enabled {
         if let Some(threshold) = inputs.auto_compact_threshold {
-            reserved_tokens = inputs.context_window - threshold;
+            reserved_tokens = inputs.context_window.saturating_sub(threshold);
             cats.push(ContextCategory {
                 name: RESERVED_CATEGORY_NAME.to_owned(),
                 tokens: reserved_tokens,
@@ -1782,7 +1826,11 @@ pub fn analyze_context(inputs: &BreakdownInputs<'_>) -> ContextData {
     }
 
     // :1150 Free space
-    let free_tokens = (inputs.context_window - usage - reserved_tokens).max(0);
+    let free_tokens = inputs
+        .context_window
+        .saturating_sub(usage)
+        .saturating_sub(reserved_tokens)
+        .max(0);
     cats.push(ContextCategory {
         name: FREE_SPACE_CATEGORY_NAME.to_owned(),
         tokens: free_tokens,
@@ -1792,7 +1840,10 @@ pub fn analyze_context(inputs: &BreakdownInputs<'_>) -> ContextData {
 
     // :1163-1174 real API usage beats the estimate for the displayed total
     let total_tokens = match &inputs.api_usage {
-        Some(u) => u.input_tokens + u.cache_creation_input_tokens + u.cache_read_input_tokens,
+        Some(u) => u
+            .input_tokens
+            .saturating_add(u.cache_creation_input_tokens)
+            .saturating_add(u.cache_read_input_tokens),
         None => usage,
     };
 
@@ -3404,5 +3455,121 @@ mod tests {
             Some(11)
         );
         assert_eq!(api_usage_from_usage(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn category_and_usage_math_saturates_at_i64_bounds() {
+        let totals = CategoryTotals {
+            built_in_tool_tokens: i64::MAX,
+            skill_frontmatter_tokens: 1,
+            mcp_tool_tokens: i64::MAX,
+            agent_tokens: i64::MAX,
+            claude_md_tokens: i64::MAX,
+            message_tokens: i64::MAX,
+            ..CategoryTotals::default()
+        };
+        let categories = build_categories(&totals, false);
+        assert_eq!(
+            categories
+                .iter()
+                .find(|category| category.name == "System tools")
+                .map(|category| category.tokens),
+            Some(i64::MAX - 1),
+            "built-in tools minus skills must saturate, not wrap"
+        );
+        assert_eq!(
+            actual_usage(&categories),
+            i64::MAX,
+            "summing category maxima must saturate"
+        );
+
+        let data = analyze_context(&BreakdownInputs {
+            context_window: 1,
+            auto_compact_enabled: false,
+            api_usage: Some(ApiUsage {
+                input_tokens: i64::MAX,
+                output_tokens: 0,
+                cache_creation_input_tokens: i64::MAX,
+                cache_read_input_tokens: i64::MAX,
+            }),
+            ..Default::default()
+        });
+        assert_eq!(data.total_tokens, i64::MAX);
+        assert_eq!(
+            data.categories.last().map(|category| category.tokens),
+            Some(0),
+            "free space cannot underflow below zero"
+        );
+    }
+
+    #[test]
+    fn duplicate_tool_use_ids_use_the_last_map_set_value() {
+        let messages = vec![
+            BreakdownMessage::blocks(
+                MessageRole::Assistant,
+                vec![BreakdownBlock::ToolUse {
+                    id: "call-1".into(),
+                    name: "Bash".into(),
+                    input: serde_json::json!({"command": "true"}),
+                }],
+            ),
+            BreakdownMessage::blocks(
+                MessageRole::Assistant,
+                vec![BreakdownBlock::ToolUse {
+                    id: "call-1".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({"file_path": "/a"}),
+                }],
+            ),
+            BreakdownMessage::blocks(
+                MessageRole::User,
+                vec![BreakdownBlock::ToolResult {
+                    tool_use_id: Some("call-1".into()),
+                    content: Some(Value::String("ok".into())),
+                }],
+            ),
+        ];
+        let breakdown = approximate_message_breakdown(&messages);
+        let read = breakdown
+            .tool_calls_by_type
+            .iter()
+            .find(|row| row.name == "Read")
+            .expect("the last tool_use name wins, as Map.set does");
+        assert!(read.result_tokens > 0);
+        assert!(
+            breakdown
+                .tool_calls_by_type
+                .iter()
+                .find(|row| row.name == "Bash")
+                .is_some_and(|row| row.result_tokens == 0)
+        );
+    }
+
+    #[test]
+    fn long_tool_result_sessions_keep_order_without_quadratic_scans() {
+        const CALLS: usize = 2_000;
+        let mut messages = Vec::with_capacity(CALLS * 2);
+        for index in 0..CALLS {
+            let id = format!("call-{index}");
+            messages.push(BreakdownMessage::blocks(
+                MessageRole::Assistant,
+                vec![BreakdownBlock::ToolUse {
+                    id: id.clone(),
+                    name: "Read".into(),
+                    input: serde_json::json!({"file_path": format!("/{index}")}),
+                }],
+            ));
+            messages.push(BreakdownMessage::blocks(
+                MessageRole::User,
+                vec![BreakdownBlock::ToolResult {
+                    tool_use_id: Some(id),
+                    content: Some(Value::String("x".into())),
+                }],
+            ));
+        }
+        let breakdown = approximate_message_breakdown(&messages);
+        assert_eq!(breakdown.tool_calls_by_type.len(), 1);
+        assert!(breakdown.tool_calls_by_type[0].call_tokens > 0);
+        assert!(breakdown.tool_calls_by_type[0].result_tokens > 0);
     }
 }

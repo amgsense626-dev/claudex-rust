@@ -331,6 +331,21 @@ mod tests {
     }
 
     #[test]
+    fn a_large_near_miss_scan_terminates_without_matches() {
+        let huge = format!("{}needle", "a".repeat(1_000_000));
+        let rows = [row(huge, 0, Hard)];
+        let query = format!("{}b", "a".repeat(100_000));
+        let started = std::time::Instant::now();
+        let result = find_hits(&rows, 2_000_000, &query);
+        assert!(result.hits.is_empty());
+        assert!(!result.limited);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "KMP scan should stay bounded"
+        );
+    }
+
+    #[test]
     fn fallback_for_partial_prefixes_matches_str_match_indices_across_soft_rows() {
         let bytes = "ababaabababa aabbab";
         for split in 0..=bytes.len() {

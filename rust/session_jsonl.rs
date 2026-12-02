@@ -24,6 +24,12 @@ use std::{
     fs,
     io::{BufRead, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
@@ -31,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::api::{ContentBlock, Message, RichMessage};
+use crate::command_queue::{QueueAuditSink, QueueAuditSinkMetrics, QueueOperation};
 use crate::commit_attribution::{AttributionSnapshotMessage, FileAttributionState};
 use crate::session::{Session, validate_session_id};
 use crate::tools::{ToolCall, ToolResult};
@@ -1169,6 +1176,25 @@ pub struct LegacyTranscript {
     pub entries: Vec<TranscriptEntry>,
     /// Malformed lines, isolated rather than fatal.
     pub quarantine: Vec<QuarantinedEntry>,
+    /// Bounded-read accounting for callers that need to distinguish a clean
+    /// transcript from one whose corrupt or oversized records were skipped.
+    pub stats: TranscriptReadStats,
+}
+
+/// Accounting for one JSONL read.
+///
+/// `quarantined` counts every malformed record, while `oversized_lines` is the
+/// subset rejected before decoding or JSON parsing. `truncated` is set only by
+/// readers that deliberately stop at a byte window (currently the resume
+/// preview); the full readers return an error instead.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TranscriptReadStats {
+    pub bytes_read: u64,
+    pub lines_read: usize,
+    pub entries: usize,
+    pub quarantined: usize,
+    pub oversized_lines: usize,
+    pub truncated: bool,
 }
 
 /// One `*.jsonl` file found under a legacy projects directory.
@@ -1291,6 +1317,23 @@ pub const MAX_TRANSCRIPT_READ_BYTES: u64 = 50 * 1024 * 1024;
 /// bounded head/tail window that `readLiteMetadata` scans for the resume list.
 pub const LITE_READ_BUF_SIZE: u64 = 64 * 1024;
 
+/// Largest JSONL record this reader will decode and hand to `serde_json`.
+///
+/// The whole-file caps below bound the total read, but a single corrupt line
+/// could still be tens of MiB. Keeping records bounded prevents one bad append
+/// from turning a session picker/stat scan into a large allocation. The line is
+/// consumed and skipped once it crosses this limit; the following records are
+/// still read.
+pub const MAX_TRANSCRIPT_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Upper bound on the raw text retained for a quarantined record. Diagnostics
+/// keep a useful prefix without copying an attacker-sized malformed line.
+pub const MAX_QUARANTINE_RAW_BYTES: usize = 512;
+
+/// Byte window used when a resume picker wants a preview rather than the full
+/// transcript. The loader stops at the last complete record inside this window.
+pub const TRANSCRIPT_PREVIEW_READ_BYTES: u64 = 2 * 1024 * 1024;
+
 /// Read and parse a legacy transcript without modifying it.
 ///
 /// Unreadable file → error. Malformed *lines* → quarantined.
@@ -1316,30 +1359,148 @@ pub fn read_transcript(path: &Path) -> Result<LegacyTranscript> {
     let file = fs::File::open(path)
         .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
     // `take` also bounds a file that is one huge line with no newline:
-    // `read_until` cannot grow the reusable buffer past the cap plus one byte.
+    // `read_line_capped` cannot grow the reusable buffer past the per-record
+    // cap, and the outer `take` still bounds a file that grows while it is read.
     let mut reader =
         std::io::BufReader::new(file).take(MAX_TRANSCRIPT_READ_BYTES.saturating_add(1));
     let mut parser = TranscriptParser::new(path);
     let mut line = Vec::new();
     let mut consumed = 0u64;
     loop {
-        line.clear();
-        let read = reader.read_until(b'\n', &mut line).with_context(|| {
-            format!("could not read legacy JSONL transcript {}", path.display())
-        })?;
-        if read == 0 {
+        let (outcome, line_bytes) =
+            read_line_capped(&mut reader, MAX_TRANSCRIPT_LINE_BYTES, &mut line).with_context(
+                || format!("could not read legacy JSONL transcript {}", path.display()),
+            )?;
+        if outcome == LineOutcome::Eof {
             break;
         }
-        consumed = consumed.saturating_add(read as u64);
+        consumed = consumed.saturating_add(line_bytes as u64);
         if consumed > MAX_TRANSCRIPT_READ_BYTES {
             bail!(
                 "legacy JSONL transcript {} grew past the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; reading stopped",
                 path.display()
             );
         }
-        parser.push_encoded_line(&line);
+        match outcome {
+            LineOutcome::Line => parser.push_encoded_line(&line),
+            LineOutcome::Oversized => {
+                parser.lines_read += 1;
+                parser.bytes_read = parser.bytes_read.saturating_add(line_bytes as u64);
+                parser.push_oversized_line(line.len());
+            }
+            LineOutcome::Eof => unreachable!(),
+        }
     }
+    parser.bytes_read = consumed;
     Ok(parser.finish())
+}
+
+/// Read a bounded prefix of a transcript for a resume preview.
+///
+/// Unlike [`read_transcript`], a file larger than `max_bytes` is intentionally
+/// accepted: the reader stops at the last complete record inside the window and
+/// sets [`TranscriptReadStats::truncated`]. A record that crosses the window is
+/// discarded rather than parsed as a torn JSON object.
+pub fn read_transcript_preview(path: &Path, max_bytes: u64) -> Result<LegacyTranscript> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
+    let mut truncated = metadata.len() > max_bytes;
+    let file = fs::File::open(path)
+        .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
+    let mut reader = std::io::BufReader::new(file.take(max_bytes.saturating_add(1)));
+    let mut parser = TranscriptParser::new(path);
+    let mut line = Vec::new();
+    let mut consumed = 0u64;
+    loop {
+        let (outcome, line_bytes) =
+            read_line_capped(&mut reader, MAX_TRANSCRIPT_LINE_BYTES, &mut line).with_context(
+                || format!("could not read legacy JSONL transcript {}", path.display()),
+            )?;
+        if outcome == LineOutcome::Eof {
+            break;
+        }
+        if consumed.saturating_add(line_bytes as u64) > max_bytes {
+            truncated = true;
+            break;
+        }
+        consumed = consumed.saturating_add(line_bytes as u64);
+        match outcome {
+            LineOutcome::Line => parser.push_encoded_line(&line),
+            LineOutcome::Oversized => {
+                parser.lines_read += 1;
+                parser.bytes_read = parser.bytes_read.saturating_add(line_bytes as u64);
+                parser.push_oversized_line(line.len());
+            }
+            LineOutcome::Eof => unreachable!(),
+        }
+    }
+    parser.bytes_read = consumed;
+    let mut transcript = parser.finish();
+    transcript.stats.truncated = truncated;
+    Ok(transcript)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineOutcome {
+    Eof,
+    Line,
+    Oversized,
+}
+
+/// Read one physical line while retaining at most `limit` bytes.
+///
+/// `BufRead::read_until` grows its buffer to the size of the line, so a corrupt
+/// 40 MiB record inside an otherwise-small session would still be allocated in
+/// full. On overflow this helper clears the retained prefix and consumes the
+/// remainder through the next newline; the caller can then count and skip the
+/// record without parsing it.
+fn read_line_capped<R: BufRead>(
+    reader: &mut R,
+    limit: usize,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<(LineOutcome, usize)> {
+    buffer.clear();
+    let mut oversized = false;
+    let mut read_any = false;
+    let mut consumed = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if !read_any {
+                return Ok((LineOutcome::Eof, 0));
+            }
+            return Ok((
+                if oversized {
+                    LineOutcome::Oversized
+                } else {
+                    LineOutcome::Line
+                },
+                consumed,
+            ));
+        }
+        read_any = true;
+        let newline = available.iter().position(|byte| *byte == b'\n');
+        let take = newline.map_or(available.len(), |index| index + 1);
+        if !oversized && buffer.len().saturating_add(take) > limit {
+            oversized = true;
+            buffer.clear();
+        }
+        if !oversized {
+            buffer.extend_from_slice(&available[..take]);
+        }
+        reader.consume(take);
+        consumed = consumed.saturating_add(take);
+        if newline.is_some() {
+            return Ok((
+                if oversized {
+                    LineOutcome::Oversized
+                } else {
+                    LineOutcome::Line
+                },
+                consumed,
+            ));
+        }
+    }
 }
 
 /// Read a transcript only when the file is at or below `max_bytes`.
@@ -1422,9 +1583,12 @@ fn scan_pre_boundary_metadata(path: &Path, end_offset: u64) -> Result<Vec<String
     let mut lines = Vec::new();
     let mut buffer = Vec::new();
     loop {
-        buffer.clear();
-        if reader.read_until(b'\n', &mut buffer)? == 0 {
+        let (outcome, _) = read_line_capped(&mut reader, MAX_TRANSCRIPT_LINE_BYTES, &mut buffer)?;
+        if outcome == LineOutcome::Eof {
             break;
+        }
+        if outcome == LineOutcome::Oversized {
+            continue;
         }
         let line = String::from_utf8_lossy(&buffer);
         let line = line.trim_end_matches(|character| character == '\r' || character == '\n');
@@ -1892,6 +2056,8 @@ struct TranscriptParser<'a> {
     seen_uuids: HashSet<String>,
     /// Number of physical lines fed so far, 1-based for the next call.
     lines_read: usize,
+    oversized_lines: usize,
+    bytes_read: u64,
 }
 
 impl<'a> TranscriptParser<'a> {
@@ -1903,12 +2069,18 @@ impl<'a> TranscriptParser<'a> {
             metadata: LegacyMetadata::default(),
             seen_uuids: HashSet::new(),
             lines_read: 0,
+            oversized_lines: 0,
+            bytes_read: 0,
         }
     }
 
     /// Feed one decoded line with no trailing line ending.
     fn push_line(&mut self, line: &str) {
         self.lines_read += 1;
+        if line.len() > MAX_TRANSCRIPT_LINE_BYTES {
+            self.push_oversized_line(line.len());
+            return;
+        }
         let line = if self.lines_read == 1 {
             strip_document_bom(line)
         } else {
@@ -1924,7 +2096,7 @@ impl<'a> TranscriptParser<'a> {
                         self.quarantine.push(QuarantinedEntry {
                             line: self.lines_read,
                             reason: format!("duplicate uuid {uuid}"),
-                            raw: line.to_owned(),
+                            raw: quarantine_prefix(line),
                         });
                         return;
                     }
@@ -1935,9 +2107,20 @@ impl<'a> TranscriptParser<'a> {
             Err(reason) => self.quarantine.push(QuarantinedEntry {
                 line: self.lines_read,
                 reason,
-                raw: line.to_owned(),
+                raw: quarantine_prefix(line),
             }),
         }
+    }
+
+    fn push_oversized_line(&mut self, line_bytes: usize) {
+        self.oversized_lines += 1;
+        self.quarantine.push(QuarantinedEntry {
+            line: self.lines_read,
+            reason: format!(
+                "line is {line_bytes} bytes, above the {MAX_TRANSCRIPT_LINE_BYTES}-byte record limit; it was skipped"
+            ),
+            raw: String::new(),
+        });
     }
 
     /// Feed one physical line including its `\n`/`\r\n` ending, if any.
@@ -1945,6 +2128,12 @@ impl<'a> TranscriptParser<'a> {
     /// Only a `\r` immediately before `\n` is removed, exactly like
     /// `str::lines`; a lone trailing `\r` at EOF stays content.
     fn push_encoded_line(&mut self, bytes: &[u8]) {
+        self.bytes_read = self.bytes_read.saturating_add(bytes.len() as u64);
+        if bytes.len() > MAX_TRANSCRIPT_LINE_BYTES.saturating_add(2) {
+            self.lines_read += 1;
+            self.push_oversized_line(bytes.len());
+            return;
+        }
         let mut line = bytes;
         if let Some(rest) = line.strip_suffix(b"\n") {
             line = rest;
@@ -1974,6 +2163,14 @@ impl<'a> TranscriptParser<'a> {
         LegacyTranscript {
             path: self.path.to_path_buf(),
             metadata: self.metadata,
+            stats: TranscriptReadStats {
+                bytes_read: self.bytes_read,
+                lines_read: self.lines_read,
+                entries: self.entries.len(),
+                quarantined: self.quarantine.len(),
+                oversized_lines: self.oversized_lines,
+                truncated: false,
+            },
             entries: self.entries,
             quarantine: self.quarantine,
         }
@@ -1984,10 +2181,19 @@ impl<'a> TranscriptParser<'a> {
 /// quarantine rules are testable without touching the filesystem.
 pub fn parse_transcript(path: &Path, contents: &str) -> LegacyTranscript {
     let mut parser = TranscriptParser::new(path);
+    parser.bytes_read = contents.len() as u64;
     for line in contents.lines() {
         parser.push_line(line);
     }
     parser.finish()
+}
+
+fn quarantine_prefix(line: &str) -> String {
+    let mut end = line.len().min(MAX_QUARANTINE_RAW_BYTES);
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].to_owned()
 }
 
 fn absorb_metadata(metadata: &mut LegacyMetadata, entry: &TranscriptEntry) {
@@ -4743,6 +4949,263 @@ fn legacy_queue_operation_line(
     Ok(line)
 }
 
+/// Append-only sidecar for the queue's runtime audit events.
+///
+/// The main transcript is rewritten/appended from conversation turns and
+/// synthesizes its own `queue-operation` pairs. Interleaving live queue events
+/// into that file would make its mirror bookkeeping disagree with the bytes on
+/// disk, so the runtime audit trail gets its own durable JSONL beside the
+/// session transcript. It uses the same project directory and session id, which
+/// makes it easy to correlate with the transcript without ever touching the
+/// resume chain.
+pub fn queue_audit_path(config_home: &Path, cwd: &Path, session_id: &str) -> PathBuf {
+    legacy_transcript_path(config_home, cwd, session_id)
+        .with_file_name(format!("{session_id}.queue-audit.jsonl"))
+}
+
+fn append_queue_operations_with_stamp(
+    path: &Path,
+    session_id: &str,
+    ops: &[QueueOperation],
+    last_stamp_ms: &mut i64,
+) -> Result<usize> {
+    if ops.is_empty() {
+        return Ok(0);
+    }
+    let now_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let mut stamp_ms = (*last_stamp_ms).max(now_ms as i64);
+    let mut body = String::new();
+    for op in ops {
+        stamp_ms += 1;
+        let line = legacy_queue_operation_line(
+            op.operation.as_legacy(),
+            session_id,
+            &crate::timestamps::iso_millis(stamp_ms),
+            op.content.as_deref(),
+        )?;
+        body.push_str(&line);
+        body.push('\n');
+    }
+    append_mirror_line(path, body.as_bytes())?;
+    *last_stamp_ms = stamp_ms;
+    Ok(ops.len())
+}
+
+/// Persist one already-drained batch to the session's queue-audit JSONL.
+///
+/// Exposed for tests and for callers that need a synchronous durability point;
+/// production uses [`QueueAuditFileSink`] so the queue/UI path never waits on
+/// the filesystem.
+pub fn append_queue_operations(
+    path: &Path,
+    session_id: &str,
+    ops: &[QueueOperation],
+) -> Result<usize> {
+    let mut last_stamp_ms = 0;
+    append_queue_operations_with_stamp(path, session_id, ops, &mut last_stamp_ms)
+}
+
+#[derive(Debug, Default)]
+struct QueueAuditCounters {
+    persisted: AtomicU64,
+    dropped: AtomicU64,
+    failed: AtomicU64,
+}
+
+impl QueueAuditCounters {
+    fn metrics(&self) -> QueueAuditSinkMetrics {
+        QueueAuditSinkMetrics {
+            persisted: self.persisted.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            failed: self.failed.load(Ordering::Relaxed),
+        }
+    }
+}
+
+enum QueueAuditMessage {
+    Ops(Vec<QueueOperation>),
+    Flush(mpsc::Sender<Result<(), String>>),
+}
+
+const QUEUE_AUDIT_FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Background writer for [`QueueOperation`] events.
+///
+/// `record` only performs a bounded `try_send`; the worker owns all file I/O.
+/// A full channel or a failed append increments visible counters and emits one
+/// warning per sink, so persistence trouble can never stall the queue or the
+/// event producer.
+#[derive(Debug)]
+pub struct QueueAuditFileSink {
+    tx: mpsc::SyncSender<QueueAuditMessage>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    counters: Arc<QueueAuditCounters>,
+    warned_overflow: AtomicBool,
+    warned_failure: AtomicBool,
+}
+
+impl QueueAuditFileSink {
+    pub fn start_for_session(config_home: &Path, cwd: &Path, session_id: &str) -> Result<Self> {
+        validate_session_id(session_id)?;
+        Ok(Self::start(
+            queue_audit_path(config_home, cwd, session_id),
+            session_id.to_owned(),
+        ))
+    }
+
+    pub fn start(path: PathBuf, session_id: String) -> Self {
+        let (tx, rx) = mpsc::sync_channel(64);
+        let counters = Arc::new(QueueAuditCounters::default());
+        let worker_counters = Arc::clone(&counters);
+        let worker = std::thread::Builder::new()
+            .name("claudex-queue-audit".to_owned())
+            .spawn(move || run_queue_audit_worker(rx, path, session_id, worker_counters))
+            .ok();
+        Self {
+            tx,
+            worker: Mutex::new(worker),
+            counters,
+            warned_overflow: AtomicBool::new(false),
+            warned_failure: AtomicBool::new(false),
+        }
+    }
+
+    fn warn_overflow(&self, dropped: usize) {
+        self.counters
+            .dropped
+            .fetch_add(dropped as u64, Ordering::Relaxed);
+        if !self.warned_overflow.swap(true, Ordering::Relaxed) {
+            eprintln!(
+                "claudex: queue audit writer is full; dropping audit events ({dropped} in this batch)"
+            );
+        }
+    }
+}
+
+impl QueueAuditSink for QueueAuditFileSink {
+    fn record(&self, ops: Vec<QueueOperation>) {
+        if ops.is_empty() {
+            return;
+        }
+        let count = ops.len();
+        match self.tx.try_send(QueueAuditMessage::Ops(ops)) {
+            Ok(()) => {}
+            Err(mpsc::TrySendError::Full(_)) => self.warn_overflow(count),
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                self.counters
+                    .failed
+                    .fetch_add(count as u64, Ordering::Relaxed);
+                if !self.warned_failure.swap(true, Ordering::Relaxed) {
+                    eprintln!(
+                        "claudex: queue audit writer stopped; dropping audit events ({count} in this batch)"
+                    );
+                }
+            }
+        }
+    }
+
+    fn flush(&self) -> QueueAuditSinkMetrics {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        let deadline = std::time::Instant::now() + QUEUE_AUDIT_FLUSH_TIMEOUT;
+        let mut pending = QueueAuditMessage::Flush(ack_tx);
+        loop {
+            match self.tx.try_send(pending) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(message)) => {
+                    pending = message;
+                    if std::time::Instant::now() >= deadline {
+                        self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                        if !self.warned_failure.swap(true, Ordering::Relaxed) {
+                            eprintln!(
+                                "claudex: queue audit flush timed out; continuing without blocking"
+                            );
+                        }
+                        return self.counters.metrics();
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                    if !self.warned_failure.swap(true, Ordering::Relaxed) {
+                        eprintln!("claudex: queue audit writer stopped; flush skipped");
+                    }
+                    return self.counters.metrics();
+                }
+            }
+        }
+        match ack_rx.recv_timeout(QUEUE_AUDIT_FLUSH_TIMEOUT) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                if !self.warned_failure.swap(true, Ordering::Relaxed) {
+                    eprintln!("claudex: could not persist queue audit events: {error}");
+                }
+            }
+            Err(_) => {
+                self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                if !self.warned_failure.swap(true, Ordering::Relaxed) {
+                    eprintln!("claudex: queue audit flush timed out; continuing without blocking");
+                }
+            }
+        }
+        self.counters.metrics()
+    }
+
+    fn metrics(&self) -> QueueAuditSinkMetrics {
+        self.counters.metrics()
+    }
+}
+
+impl Drop for QueueAuditFileSink {
+    fn drop(&mut self) {
+        // Dropping `tx` makes the receiver drain what it already accepted and
+        // then exit. The worker is detached: shutdown must never turn exit or
+        // a session reset into an unbounded wait on a wedged filesystem.
+        let _ = self.worker.lock().map(|mut worker| worker.take());
+    }
+}
+
+fn run_queue_audit_worker(
+    rx: mpsc::Receiver<QueueAuditMessage>,
+    path: PathBuf,
+    session_id: String,
+    counters: Arc<QueueAuditCounters>,
+) {
+    let mut last_stamp_ms = 0;
+    let mut last_error: Option<String> = None;
+    while let Ok(message) = rx.recv() {
+        match message {
+            QueueAuditMessage::Ops(ops) => {
+                let count = ops.len();
+                match append_queue_operations_with_stamp(
+                    &path,
+                    &session_id,
+                    &ops,
+                    &mut last_stamp_ms,
+                ) {
+                    Ok(written) => {
+                        counters
+                            .persisted
+                            .fetch_add(written as u64, Ordering::Relaxed);
+                        last_error = None;
+                    }
+                    Err(error) => {
+                        counters.failed.fetch_add(count as u64, Ordering::Relaxed);
+                        last_error = Some(format!("{error:#}"));
+                        eprintln!(
+                            "claudex: could not persist queue audit events to {}: {error:#}",
+                            path.display()
+                        );
+                    }
+                }
+            }
+            QueueAuditMessage::Flush(ack) => {
+                let _ = ack.send(last_error.clone().map_or(Ok(()), Err));
+            }
+        }
+    }
+}
+
 /// Build the legacy JSONL lines for a session, one line per transcript event.
 ///
 /// Every message line is a [`TranscriptWrite`], so it starts with
@@ -6696,6 +7159,68 @@ mod tests {
         assert_eq!(streamed.metadata.tag.as_deref(), Some("last"));
     }
 
+    #[test]
+    fn oversized_records_are_skipped_and_counted_without_copying_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized-line.jsonl");
+        let valid =
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"kept\"}}\n".to_owned();
+        let huge = "x".repeat(MAX_TRANSCRIPT_LINE_BYTES + 64);
+        let source = format!("{huge}\n{valid}");
+        fs::write(&path, &source).unwrap();
+
+        let transcript = read_transcript(&path).unwrap();
+        assert_eq!(transcript.entries.len(), 1, "{transcript:?}");
+        assert_eq!(transcript.quarantine.len(), 1, "{transcript:?}");
+        assert_eq!(transcript.stats.oversized_lines, 1);
+        assert_eq!(transcript.stats.quarantined, 1);
+        assert_eq!(transcript.stats.lines_read, 2);
+        assert_eq!(transcript.stats.bytes_read, source.len() as u64);
+        assert!(
+            transcript.quarantine[0].raw.is_empty(),
+            "an oversized record must not be copied into quarantine"
+        );
+        assert!(transcript.quarantine[0].reason.contains("record limit"));
+    }
+
+    #[test]
+    fn malformed_records_are_counted_with_valid_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("malformed.jsonl");
+        let source = concat!(
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"kept\"}}\n",
+            "{not json}\n",
+            "{\"type\":\"assistant\",\"uuid\":\"a1\",\"message\":{\"content\":\"also kept\"}}\n",
+        );
+        fs::write(&path, source).unwrap();
+
+        let transcript = read_transcript(&path).unwrap();
+        assert_eq!(transcript.entries.len(), 2);
+        assert_eq!(transcript.stats.quarantined, 1);
+        assert_eq!(transcript.stats.oversized_lines, 0);
+        assert_eq!(transcript.stats.lines_read, 3);
+        assert!(transcript.quarantine[0].raw.len() <= MAX_QUARANTINE_RAW_BYTES);
+    }
+
+    #[test]
+    fn preview_reader_stops_at_the_byte_window_and_reports_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.jsonl");
+        let first =
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"first\"}}\n".to_owned();
+        let second = format!(
+            "{{\"type\":\"assistant\",\"uuid\":\"a1\",\"message\":{{\"content\":\"{}\"}}}}\n",
+            "x".repeat(TRANSCRIPT_PREVIEW_READ_BYTES as usize + 64)
+        );
+        fs::write(&path, format!("{first}{second}")).unwrap();
+
+        let transcript = read_transcript_preview(&path, TRANSCRIPT_PREVIEW_READ_BYTES).unwrap();
+        assert!(transcript.stats.truncated);
+        assert_eq!(transcript.entries.len(), 1);
+        assert_eq!(transcript.entries[0].uuid.as_deref(), Some("u1"));
+        assert_eq!(transcript.stats.bytes_read, first.len() as u64);
+    }
+
     // --- chunked compact-boundary load reader -------------------------------
 
     /// A real boundary line: `type: "system"` / `subtype: "compact_boundary"`,
@@ -8455,5 +8980,104 @@ mod p4c_legacy_session_tests {
             assert!(line.contains(key), "missing {key} in {line}");
         }
         assert!(!line.contains('\n'), "one entry is one line");
+    }
+}
+
+#[cfg(test)]
+mod queue_audit_sink_tests {
+    use super::*;
+    use crate::command_queue::{QueueAuditSink, QueueOperationKind};
+
+    fn ops(values: &[(&str, Option<&str>)]) -> Vec<QueueOperation> {
+        values
+            .iter()
+            .map(|(operation, content)| QueueOperation {
+                operation: match *operation {
+                    "enqueue" => QueueOperationKind::Enqueue,
+                    "dequeue" => QueueOperationKind::Dequeue,
+                    "remove" => QueueOperationKind::Remove,
+                    _ => QueueOperationKind::PopAll,
+                },
+                content: content.map(str::to_owned),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn append_queue_operations_preserves_batch_order_and_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.queue-audit.jsonl");
+        let batch = ops(&[
+            ("enqueue", Some("first")),
+            ("dequeue", None),
+            ("enqueue", Some("second")),
+        ]);
+        assert_eq!(
+            append_queue_operations(&path, "session-1", &batch).unwrap(),
+            3
+        );
+
+        let lines = fs::read_to_string(&path).unwrap();
+        let lines = lines.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("\"operation\":\"enqueue\""));
+        assert!(lines[0].contains("\"content\":\"first\""));
+        assert!(lines[1].contains("\"operation\":\"dequeue\""));
+        assert!(lines[2].contains("\"content\":\"second\""));
+        let stamps = lines
+            .iter()
+            .map(|line| {
+                line.split("\"timestamp\":\"")
+                    .nth(1)
+                    .and_then(|rest| rest.split('"').next())
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            stamps.windows(2).all(|pair| pair[0] < pair[1]),
+            "{stamps:?}"
+        );
+    }
+
+    #[test]
+    fn background_sink_flushes_every_event_before_reporting_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.queue-audit.jsonl");
+        let sink = QueueAuditFileSink::start(path.clone(), "session-1".to_owned());
+        sink.record(ops(&[
+            ("enqueue", Some("one")),
+            ("dequeue", None),
+            ("enqueue", Some("two")),
+        ]));
+        let metrics = sink.flush();
+        assert_eq!(metrics.persisted, 3, "{metrics:?}");
+        assert_eq!(metrics.failed, 0, "{metrics:?}");
+
+        let lines = fs::read_to_string(path).unwrap();
+        assert_eq!(lines.lines().count(), 3);
+        let enqueues = lines
+            .lines()
+            .filter(|line| line.contains("\"operation\":\"enqueue\""))
+            .collect::<Vec<_>>();
+        assert_eq!(enqueues.len(), 2);
+        assert!(enqueues[0].contains("\"content\":\"one\""));
+        assert!(enqueues[1].contains("\"content\":\"two\""));
+    }
+
+    #[test]
+    fn persistence_failure_is_counted_without_panicking_or_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        fs::write(&blocker, "x").unwrap();
+        let path = blocker.join("s.queue-audit.jsonl");
+        let sink = QueueAuditFileSink::start(path, "session-1".to_owned());
+        sink.record(ops(&[("enqueue", Some("lost"))]));
+        let metrics = sink.flush();
+        assert!(metrics.failed >= 1, "{metrics:?}");
+        assert_eq!(metrics.persisted, 0, "{metrics:?}");
+        // The call returned; a second batch is still accepted without panic.
+        sink.record(ops(&[("dequeue", None)]));
+        let metrics = sink.flush();
+        assert!(metrics.failed >= 2, "{metrics:?}");
     }
 }

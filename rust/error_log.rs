@@ -73,10 +73,41 @@ static AUTH_SCHEME_VALUE: LazyLock<Regex> = LazyLock::new(|| {
 /// Provider/VCS token shapes that are self-identifying even without a key.
 static TOKEN_SHAPE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?i)\b(?:sk-ant-[a-z0-9_-]{8,}|sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{16,}|github_pat_[a-z0-9_]{16,}|xox[abprs]-[a-z0-9-]{8,})\b",
+        r"(?i)\b(?:sk-ant-[a-z0-9_-]{8,}|sk-(?:proj-)?[a-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[a-z0-9]{16,}|gh[pousr]_[a-z0-9]{16,}|github_pat_[a-z0-9_]{16,}|xox[abprs]-[a-z0-9-]{8,}|AIza[0-9a-z_-]{35}|AKIA[0-9A-Z]{16})\b",
     )
     .expect("token shape regex")
 });
+
+/// Raw JWTs carry an OAuth bearer token even when no key name precedes them.
+static JWT_SHAPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+        .expect("jwt shape regex")
+});
+
+/// PEM private-key blocks are never useful in a log.
+static PRIVATE_KEY_BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
+        .expect("private key regex")
+});
+
+/// A whole home-directory path (`C:\Users\alice\secret`, `/home/alice/.ssh`,
+/// `/mnt/c/Users/alice/...`). The account name alone is not enough: project and
+/// file names below the home directory are still user paths.
+static HOME_USER_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?i)(^|[\s"'=(:])(?:[a-z]:[\\/]Users[\\/]|/Users/|/home/|/mnt/[a-z]/Users/)[^\s"'<>|,;]*"#,
+    )
+    .expect("home path regex")
+});
+
+/// Terminal escape sequences (CSI and two-byte forms). OSC is handled first
+/// because its payload may contain CSI-looking bytes.
+static ANSI_OSC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?s)\x1B\].*?(?:\x07|\x1B\\)").expect("osc regex"));
+static ANSI_CSI: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\x1B\[[0-?]*[ -/]*[@-~]").expect("csi regex"));
+static ANSI_TWO_BYTE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\x1B[@-_]").expect("two-byte escape regex"));
 
 /// A sensitive key whose value is quoted (`"access_token": "…"`).
 static SENSITIVE_QUOTED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
@@ -96,39 +127,201 @@ static SENSITIVE_UNQUOTED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("unquoted credential regex")
 });
 
+/// Remove terminal control sequences and dangerous formatting characters
+/// without changing ordinary text. This is applied to *displayed* log text,
+/// not only disk output: an error string is rendered in the `/logs` pane and
+/// may otherwise contain an escape sequence that rewrites the terminal.
+pub(crate) fn sanitize_terminal_text(text: &str) -> String {
+    let without_osc = ANSI_OSC.replace_all(text, "");
+    let without_csi = ANSI_CSI.replace_all(&without_osc, "");
+    let without_escape = ANSI_TWO_BYTE.replace_all(&without_csi, "");
+    without_escape
+        .chars()
+        .filter(|character| {
+            let code = *character as u32;
+            !matches!(code, 0x00..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f | 0x7f..=0x9f)
+                && !matches!(code, 0x202a..=0x202e | 0x2066..=0x2069)
+        })
+        .collect()
+}
+
 /// Replace credentials with `[REDACTED]` before a line reaches disk.
 ///
 /// The sink receives free-form strings (`error` text, MCP server stderr, debug
 /// dumps) that may accidentally carry a bearer header, an OAuth token or a
 /// serialized request body. This is deliberately a best-effort textual scrub:
 /// false positives cost a little diagnostic detail, while a missed credential
-/// is written to a log the user may share. In-memory errors stay unredacted so
-/// the TUI keeps the exact provider message.
-pub(crate) fn redact_credentials(text: &str) -> String {
-    let bearer = AUTH_SCHEME_VALUE.replace_all(text, |captures: &regex::Captures| {
-        let matched = captures.get(0).expect("whole match").as_str();
-        let scheme = matched.split_whitespace().next().unwrap_or("Bearer");
-        format!("{scheme} [REDACTED]")
-    });
-    let shaped = TOKEN_SHAPE.replace_all(bearer.as_ref(), "[REDACTED]");
-    let quoted =
-        SENSITIVE_QUOTED_VALUE.replace_all(shaped.as_ref(), |captures: &regex::Captures| {
-            format!(
-                "{}[REDACTED]{}",
-                captures.get(1).expect("prefix").as_str(),
-                captures.get(2).expect("closing quote").as_str()
-            )
+/// is written to a log the user may share. It also strips terminal controls and
+/// the account segment of home-directory paths, both of which are unsafe to
+/// persist or render.
+pub(crate) fn redact_for_log(text: &str) -> String {
+    let safe = sanitize_terminal_text(text);
+    let private_key = PRIVATE_KEY_BLOCK.replace_all(safe.as_ref(), "[REDACTED_PRIVATE_KEY]");
+    let bearer =
+        AUTH_SCHEME_VALUE.replace_all(private_key.as_ref(), |captures: &regex::Captures| {
+            let matched = captures.get(0).expect("whole match").as_str();
+            let scheme = matched.split_whitespace().next().unwrap_or("Bearer");
+            format!("{scheme} [REDACTED]")
         });
-    SENSITIVE_UNQUOTED_VALUE
-        .replace_all(quoted.as_ref(), |captures: &regex::Captures| {
+    let shaped = TOKEN_SHAPE.replace_all(bearer.as_ref(), "[REDACTED]");
+    let jwt = JWT_SHAPE.replace_all(shaped.as_ref(), "[REDACTED]");
+    let quoted = SENSITIVE_QUOTED_VALUE.replace_all(jwt.as_ref(), |captures: &regex::Captures| {
+        format!(
+            "{}[REDACTED]{}",
+            captures.get(1).expect("prefix").as_str(),
+            captures.get(2).expect("closing quote").as_str()
+        )
+    });
+    let unquoted =
+        SENSITIVE_UNQUOTED_VALUE.replace_all(quoted.as_ref(), |captures: &regex::Captures| {
             let value = captures.get(2).expect("value").as_str();
             if value == "[REDACTED]" {
                 captures.get(0).expect("whole match").as_str().to_owned()
             } else {
                 format!("{}[REDACTED]", captures.get(1).expect("prefix").as_str())
             }
+        });
+    HOME_USER_PATH
+        .replace_all(unquoted.as_ref(), |captures: &regex::Captures| {
+            format!(
+                "{}[REDACTED_PATH]",
+                captures.get(1).expect("prefix").as_str()
+            )
         })
         .into_owned()
+}
+
+/// Backwards-compatible name used by auth, plugin, and OAuth call sites.
+pub(crate) fn redact_credentials(text: &str) -> String {
+    redact_for_log(text)
+}
+
+fn key_is_private_content(key: &str) -> bool {
+    let normalized = key.trim_matches('_').replace('-', "_").to_ascii_lowercase();
+    let compact: String = normalized
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect();
+    matches!(
+        normalized.as_str(),
+        "content"
+            | "contents"
+            | "file_content"
+            | "file_content_text"
+            | "prompt"
+            | "user_prompt"
+            | "system_prompt"
+            | "messages"
+            | "message"
+            | "text"
+            | "body"
+            | "code"
+            | "source"
+            | "stdout"
+            | "stderr"
+            | "tool_input"
+            | "tool_result"
+            | "input"
+            | "output"
+            | "file_data"
+            | "image_data"
+    ) || matches!(
+        compact.as_str(),
+        "content"
+            | "filecontent"
+            | "prompt"
+            | "userprompt"
+            | "systemprompt"
+            | "messages"
+            | "message"
+            | "text"
+            | "body"
+            | "code"
+            | "stdout"
+            | "stderr"
+            | "toolinput"
+            | "toolresult"
+            | "filedata"
+            | "imagedata"
+    ) || normalized.ends_with("_content")
+        || normalized.ends_with("_prompt")
+        || normalized.ends_with("_messages")
+        || normalized.ends_with("_stdout")
+        || normalized.ends_with("_stderr")
+        || normalized.ends_with("_file_data")
+}
+
+fn key_is_credential(key: &str) -> bool {
+    let key = key.replace('-', "_").to_ascii_lowercase();
+    let compact: String = key
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .collect();
+    [
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "oauth_token",
+        "auth_token",
+        "api_token",
+        "bearer_token",
+        "token",
+        "api_key",
+        "apikey",
+        "client_secret",
+        "secret",
+        "password",
+        "passwd",
+        "cookie",
+        "authorization",
+        "set_cookie",
+        "credential",
+        "private_key",
+    ]
+    .iter()
+    .any(|needle| {
+        key == *needle
+            || key.starts_with(&format!("{needle}_"))
+            || key.ends_with(&format!("_{needle}"))
+            || key.ends_with(needle)
+            || compact == needle.replace('_', "")
+            || compact.ends_with(&needle.replace('_', ""))
+    })
+}
+
+/// Recursively redact JSON-shaped log metadata. Credential and private-content
+/// keys become `[REDACTED]`; every other string still gets the textual scrub
+/// for embedded secrets, home paths, and terminal controls.
+pub(crate) fn redact_json_for_log(value: &Value) -> Value {
+    match value {
+        Value::String(text) => Value::String(redact_for_log(text)),
+        Value::Array(items) => Value::Array(items.iter().map(redact_json_for_log).collect()),
+        Value::Object(object) => {
+            let mut redacted = serde_json::Map::new();
+            for (key, value) in object {
+                let value = if key_is_credential(key) || key_is_private_content(key) {
+                    Value::String("[REDACTED]".to_owned())
+                } else {
+                    redact_json_for_log(value)
+                };
+                redacted.insert(key.clone(), value);
+            }
+            Value::Object(redacted)
+        }
+        other => other.clone(),
+    }
+}
+
+/// Redact a captured API request body before it is retained for a debug dump.
+/// Valid JSON gets a structural pass so `messages[].content`, prompts, file
+/// bodies, and image data are all replaced even when they are nested; arbitrary
+/// text still gets the textual scrub.
+pub(crate) fn redact_api_request_body(request: &str) -> String {
+    let scrubbed = redact_for_log(request);
+    match serde_json::from_str::<Value>(&scrubbed) {
+        Ok(value) => redact_json_for_log(&value).to_string(),
+        Err(_) => scrubbed,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,7 +406,7 @@ fn push_entry(state: &mut ErrorLogState, error: &str) {
     }
     state.next_seq += 1;
     state.entries.push_back(ErrorLogEntry {
-        error: error.to_owned(),
+        error: redact_for_log(error),
         timestamp: now_iso(),
         seq: state.next_seq,
     });
@@ -473,7 +666,7 @@ impl ErrorLogSink for FileErrorLogSink {
         self.append(json!({
             "timestamp": Self::now_seconds(),
             "type": "error",
-            "message": redact_credentials(error),
+            "message": redact_for_log(error),
         }));
     }
 
@@ -481,8 +674,8 @@ impl ErrorLogSink for FileErrorLogSink {
         self.append(json!({
             "timestamp": Self::now_seconds(),
             "type": "mcp_error",
-            "server": server_name,
-            "message": redact_credentials(error),
+            "server": redact_for_log(server_name),
+            "message": redact_for_log(error),
         }));
     }
 
@@ -490,8 +683,8 @@ impl ErrorLogSink for FileErrorLogSink {
         self.append(json!({
             "timestamp": Self::now_seconds(),
             "type": "mcp_debug",
-            "server": server_name,
-            "message": redact_credentials(message),
+            "server": redact_for_log(server_name),
+            "message": redact_for_log(message),
         }));
     }
 
@@ -546,7 +739,7 @@ pub fn capture_api_request(request: &str) -> Option<String> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .last_api_request
-        .replace(redact_credentials(request))
+        .replace(redact_api_request_body(request))
 }
 
 pub fn last_api_request() -> Option<String> {
@@ -1072,6 +1265,17 @@ mod tests {
         assert!(redacted.contains("keep"), "{redacted}");
     }
 
+    #[test]
+    fn credential_redaction_scrubs_jwts_and_private_key_blocks() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSJ9.c2lnbmF0dXJlLXNlY3JldA";
+        let pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEsecret\n-----END RSA PRIVATE KEY-----";
+        let redacted = redact_for_log(&format!("token {jwt}\n{pem}"));
+        assert!(!redacted.contains(jwt), "{redacted}");
+        assert!(!redacted.contains("MIIEsecret"), "{redacted}");
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("[REDACTED_PRIVATE_KEY]"), "{redacted}");
+    }
+
     /// The on-disk sink redacts before serializing; the in-memory ring is left
     /// untouched so the UI keeps the provider's exact message.
     #[test]
@@ -1089,17 +1293,48 @@ mod tests {
     }
 
     #[test]
-    fn api_request_capture_redacts_credentials_but_keeps_the_body_shape() {
+    fn api_request_capture_redacts_credentials_prompts_and_file_contents() {
         let _guard = fresh_state();
         let _ = capture_api_request(
-            r#"{"access_token":"token-value","messages":[{"role":"user","content":"hello"}],"model":"m"}"#,
+            r#"{"access_token":"token-value","messages":[{"role":"user","content":"private prompt"}],"system":[{"type":"text","text":"system prompt"}],"tools":[{"name":"Read","input":{"file_content":"file body"}}],"model":"m"}"#,
         );
         let captured = capture_api_request("{}").expect("the previous capture");
         assert!(!captured.contains("token-value"), "{captured}");
         assert!(captured.contains("[REDACTED]"), "{captured}");
-        assert!(captured.contains("\"messages\""), "{captured}");
-        assert!(captured.contains("hello"), "{captured}");
+        assert!(
+            captured.contains("\"messages\":\"[REDACTED]\""),
+            "{captured}"
+        );
+        assert!(!captured.contains("private prompt"), "{captured}");
+        assert!(!captured.contains("system prompt"), "{captured}");
+        assert!(!captured.contains("file body"), "{captured}");
         assert!(captured.contains("\"model\":\"m\""), "{captured}");
+    }
+
+    /// Logs render in terminals, so control bytes and home-directory account
+    /// names must not survive even when no credential is present.
+    #[test]
+    fn log_text_strips_ansi_and_user_path_segments() {
+        let input = "open \x1b]8;;https://evil.invalid\x07here\x1b]8;;\x07 C:\\Users\\alice\\repo /home/bob/project";
+        let redacted = redact_for_log(input);
+        assert!(!redacted.contains('\x1b'), "{redacted:?}");
+        assert!(!redacted.contains("alice"), "{redacted}");
+        assert!(!redacted.contains("bob"), "{redacted}");
+        assert!(redacted.contains("[REDACTED_PATH]"), "{redacted}");
+        assert!(redacted.contains("open here"), "{redacted}");
+    }
+
+    #[test]
+    fn the_in_memory_ring_never_keeps_credentials_or_paths() {
+        let _guard = fresh_state();
+        log_error(
+            "failed in C:\\Users\\alice\\repo with Authorization: Bearer sk-ant-abcdefghijklmnop",
+        );
+        let entry = in_memory_errors().pop().unwrap();
+        assert!(!entry.error.contains("alice"), "{}", entry.error);
+        assert!(!entry.error.contains("abcdefghijklmnop"), "{}", entry.error);
+        assert!(entry.error.contains("[REDACTED_PATH]"), "{}", entry.error);
+        assert!(entry.error.contains("[REDACTED]"), "{}", entry.error);
     }
 
     #[test]

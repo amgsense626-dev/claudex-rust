@@ -2207,6 +2207,14 @@ pub struct TranscriptStats {
     /// touch a memory file, in the same slice
     /// (`countMemoryFileAccessFromEntries`, `:225-243`).
     pub memory_access_count: u32,
+    /// Raw JSONL records that were parsed and considered by the counters.
+    pub records_scanned: u32,
+    /// Non-empty records skipped because `serde_json` rejected them.
+    pub malformed_lines: u32,
+    /// Records skipped before parsing because they exceeded the record cap.
+    pub oversized_lines: u32,
+    /// The file reader stopped before the end of the file.
+    pub truncated: bool,
 }
 
 /// `getTranscriptStats()` (`src/utils/attribution.ts:251-282`): the prompt count
@@ -2290,8 +2298,12 @@ pub fn transcript_stats_from_jsonl(
     jsonl: &str,
     memory_env: &crate::memory_file_detection::MemoryDetectionEnv,
 ) -> TranscriptStats {
-    let entries = parse_transcript_jsonl(jsonl);
-    transcript_stats_from_entries(&entries, memory_env)
+    let (entries, scan) = parse_transcript_jsonl_with_stats(jsonl);
+    let mut stats = transcript_stats_from_entries(&entries, memory_env);
+    stats.records_scanned = scan.records_scanned;
+    stats.malformed_lines = scan.malformed_lines;
+    stats.oversized_lines = scan.oversized_lines;
+    stats
 }
 
 /// `parseJSONL<Entry>` (`src/utils/json.ts:182`, string path `:153-171`): split on
@@ -2300,10 +2312,26 @@ pub fn transcript_stats_from_jsonl(
 /// two count functions walk. The typed `session_jsonl::parse_transcript` is NOT a
 /// substitute for the reasons in [`transcript_stats`]'s reader note.
 pub fn parse_transcript_jsonl(jsonl: &str) -> Vec<Value> {
+    parse_transcript_jsonl_with_stats(jsonl).0
+}
+
+#[derive(Default)]
+struct TranscriptJsonlScan {
+    records_scanned: u32,
+    malformed_lines: u32,
+    oversized_lines: u32,
+}
+
+fn parse_transcript_jsonl_with_stats(jsonl: &str) -> (Vec<Value>, TranscriptJsonlScan) {
     let mut entries = Vec::new();
+    let mut scan = TranscriptJsonlScan::default();
     for line in jsonl.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > session_jsonl::MAX_TRANSCRIPT_LINE_BYTES {
+            scan.oversized_lines = scan.oversized_lines.saturating_add(1);
             continue;
         }
         // A non-object top level (a bare number, a string) parses but is not an
@@ -2312,9 +2340,12 @@ pub fn parse_transcript_jsonl(jsonl: &str) -> Vec<Value> {
         // to match `parseJSONL` (which pushes whatever `JSON.parse` returned).
         if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
             entries.push(value);
+            scan.records_scanned = scan.records_scanned.saturating_add(1);
+        } else {
+            scan.malformed_lines = scan.malformed_lines.saturating_add(1);
         }
     }
-    entries
+    (entries, scan)
 }
 
 /// The counting half over already-parsed RAW entries. `entries` is the full
@@ -2325,8 +2356,10 @@ pub fn transcript_stats_from_entries(
 ) -> TranscriptStats {
     let post_boundary = slice_after_last_compact_boundary(entries);
     TranscriptStats {
-        prompt_count: count_user_prompts_from_entries(post_boundary) as u32,
+        prompt_count: count_user_prompts_from_entries(post_boundary).min(u32::MAX as usize) as u32,
         memory_access_count: count_memory_file_access(memory_env, post_boundary),
+        records_scanned: entries.len().min(u32::MAX as usize) as u32,
+        ..TranscriptStats::default()
     }
 }
 
@@ -2443,7 +2476,7 @@ fn count_memory_file_access(
                 name,
                 block.get("input").unwrap_or(&Value::Null),
             ) {
-                count += 1;
+                count = count.saturating_add(1);
             }
         }
     }
@@ -10674,6 +10707,62 @@ mod transcript_stats {
             transcript_stats(missing, &env),
             TranscriptStats::default(),
             "a stat/read failure folds to the zero pair, never a panic and never a Result"
+        );
+    }
+
+    #[test]
+    fn transcript_stats_skip_oversized_and_malformed_lines_with_counters() {
+        let env = detection_env(Path::new("unused-root"));
+        let valid = json!({
+            "type":"user",
+            "uuid":"u1",
+            "message":{"role":"user","content":"one real prompt"}
+        })
+        .to_string();
+        let oversized = "x".repeat(session_jsonl::MAX_TRANSCRIPT_LINE_BYTES + 64);
+        let jsonl = format!("{oversized}\n{{broken\n{valid}\n");
+
+        let stats = transcript_stats_from_jsonl(&jsonl, &env);
+        assert_eq!(stats.prompt_count, 1);
+        assert_eq!(stats.records_scanned, 1);
+        assert_eq!(stats.malformed_lines, 1);
+        assert_eq!(stats.oversized_lines, 1);
+    }
+
+    #[test]
+    fn transcript_stats_stay_linear_over_a_large_valid_prefix() {
+        let env = detection_env(Path::new("unused-root"));
+        let mut jsonl = String::new();
+        for index in 0..10_000 {
+            jsonl.push_str(
+                &json!({
+                    "type":"assistant",
+                    "uuid":format!("a{index}"),
+                    "message":{"role":"assistant","content":"ok"}
+                })
+                .to_string(),
+            );
+            jsonl.push('\n');
+        }
+        jsonl.push_str(
+            &json!({
+                "type":"user",
+                "uuid":"u1",
+                "message":{"role":"user","content":"final prompt"}
+            })
+            .to_string(),
+        );
+
+        let stats = transcript_stats_from_jsonl(&jsonl, &env);
+        assert_eq!(stats.prompt_count, 1);
+        assert_eq!(stats.records_scanned, 10_001);
+        assert_eq!(
+            (
+                stats.malformed_lines,
+                stats.oversized_lines,
+                stats.truncated
+            ),
+            (0, 0, false)
         );
     }
 

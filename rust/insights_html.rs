@@ -1755,6 +1755,7 @@ fn not_generated_html(data: &AggregatedData, facets_missing: bool, missing: &[&s
 /// names, tool names and summaries are all user-controlled, so every
 /// interpolated string goes through here.
 fn escape_html(text: &str) -> String {
+    let text = crate::error_log::sanitize_terminal_text(text);
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         match character {
@@ -1895,6 +1896,20 @@ mod tests {
             "{html}"
         );
         assert!(!html.contains("<script>alert(1)</script>"), "{html}");
+    }
+
+    #[test]
+    fn html_escaping_removes_terminal_controls_and_keeps_markup_inert() {
+        let mut data = AggregatedData::default();
+        data.projects.insert(
+            "\u{1b}[31m</script><script>alert(1)</script>\u{1b}]8;;https://evil\u{07}".to_owned(),
+            1,
+        );
+        let html = render_html(&data);
+        assert!(!html.contains('\u{1b}'), "{html:?}");
+        assert!(!html.contains("<script>alert(1)</script>"), "{html}");
+        assert!(html.contains("&lt;/script&gt;"), "{html}");
+        assert!(!html.contains("evil"), "{html}");
     }
 
     /// Fails unless every needle appears in `html` in the given order.

@@ -614,6 +614,8 @@ mod tests {
 
     const DEFAULT_PR: &str = "🤖 Generated with [Claude Code](https://claude.com/claude-code)";
     const DEFAULT_COMMIT: &str = "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>";
+    const FALLBACK_COMMIT: &str =
+        "Co-Authored-By: Claude (unrecognized deployment) <noreply@anthropic.com>";
 
     #[test]
     fn default_commit_trailer_bytes_are_exact() {
@@ -710,7 +712,10 @@ mod tests {
         // model → FALLBACK_MODEL_NAME, so a codename cannot leak.
         let mut i = inputs("tengu-internal-v3");
         i.repo_class = RepoClass::External;
-        assert_eq!(get_attribution_texts(&i).commit, DEFAULT_COMMIT);
+        let texts = get_attribution_texts(&i);
+        assert_eq!(texts.commit, FALLBACK_COMMIT);
+        // Only the model name is guarded; the PR line is unchanged.
+        assert_eq!(texts.pr, DEFAULT_PR);
     }
 
     #[test]
@@ -735,7 +740,7 @@ mod tests {
             i.repo_class = class;
             assert_eq!(
                 get_attribution_texts(&i).commit,
-                DEFAULT_COMMIT,
+                FALLBACK_COMMIT,
                 "{class:?}"
             );
         }
@@ -755,7 +760,7 @@ mod tests {
         // matches a public name and the external fallback applies.
         i.one_m_context_disabled = true;
         i.repo_class = RepoClass::External;
-        assert_eq!(get_attribution_texts(&i).commit, DEFAULT_COMMIT);
+        assert_eq!(get_attribution_texts(&i).commit, FALLBACK_COMMIT);
 
         // …while an internal repo leaks the raw suffixed id instead.
         i.repo_class = RepoClass::Internal;

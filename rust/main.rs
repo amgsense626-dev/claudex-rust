@@ -319,7 +319,7 @@ use api::{
 };
 use bootstrap::{DispatchTarget, apply_rewrites, classify};
 use cli_args::{InputFormat, Options, OutputFormat, PermissionMode};
-use command_queue::{PromptInputMode, QueuePriority, TurnQueue};
+use command_queue::{PromptInputMode, QueueAuditSink, QueuePriority, TurnQueue};
 use commands::dispatch_command;
 use config::ApiFormat;
 use config::Settings;
@@ -2943,6 +2943,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // Both child completions and busy TUI submissions wake the same turn queue.
     // Bind the runner only after the parent model, effort and hooks are final.
     let queue = TurnQueue::new();
+    bind_queue_audit(&queue, &session_state);
     install_child_runner(
         &mut registry,
         &client,
@@ -4034,6 +4035,10 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
         commands::install_slash_runtime(previous_slash_runtime);
         interactive
     })();
+    // The session's turn loop has returned: normal exit or shutdown, either way
+    // any commands a producer left queued are stale. Persist their audit tail to
+    // the session that produced it, then drop the queue before teardown.
+    end_queue_audit_session(&queue);
     registry.sync_model_hooks(&client);
     let stop_hook = run_lifecycle_hook(
         &registry,
@@ -6383,10 +6388,26 @@ fn handle_action(
             // user types next. Gated on `CLAUDE_CODE_RESUME_INTERRUPTED_TURN`,
             // like legacy; with the gate off the prompt stays in the
             // transcript.
+            //
+            // The queue still belongs to the conversation being replaced, so
+            // drop it before the resumed prompt is re-queued: stale commands
+            // must never leak into the restored session.
+            end_queue_audit_session(queue);
             if cli_args::resume_interrupted_turn_enabled()
                 && let Some(prompt) = session.take_interrupted_prompt(interruption)
             {
-                queue.enqueue_user_prompt(&prompt.content);
+                if !matches!(
+                    queue.try_enqueue_user_prompt(&prompt.content),
+                    command_queue::PromptEnqueueOutcome::Enqueued(_)
+                ) {
+                    if options.print {
+                        println!("Resumed prompt was not queued (queue full or duplicate).");
+                    } else {
+                        print_tui_system_message(
+                            "Resumed prompt was not queued (queue full or duplicate).",
+                        );
+                    }
+                }
             }
             let mut restored_messages = session.messages.clone();
             let cancel = api::CancellationToken::from_shutdown(&shutdown.cancellation_token());
@@ -6407,6 +6428,7 @@ fn handle_action(
             api::set_process_session_id(&session.id);
             rebind_mcp_results(registry, tool_result_budget_dir());
             state.session = Some(session);
+            bind_queue_audit(queue, state);
             install_file_history(
                 registry,
                 state,
@@ -6523,6 +6545,11 @@ fn handle_action(
             let history = fork
                 .session
                 .replay_history_for_provider(client.api_format())?;
+            // A branch is a new lineage: queued work from the source session
+            // must not run against the fork's transcript. Reset only once the
+            // fork's history is safely resolved, so a replay failure leaves the
+            // source session's queue intact.
+            end_queue_audit_session(queue);
             *messages = fork.session.messages.clone();
             registry.history = history;
             // Legacy success message (`branch.ts:275-277`): the quoted title is
@@ -6536,6 +6563,7 @@ fn handle_action(
             api::set_process_session_id(&fork.session.id);
             rebind_mcp_results(registry, tool_result_budget_dir());
             state.session = Some(fork.session);
+            bind_queue_audit(queue, state);
             // `REPL.tsx:1918-1923`: the `'fork'` resume arm re-saves the
             // process's live worktree after `clearSessionMetadata` wiped it,
             // because `forkLog` carries no `worktreeSession` (`:1905`) — "same
@@ -6745,8 +6773,19 @@ fn handle_action(
                     if query {
                         if registry.live_controls.is_some() {
                             queue.enqueue_plan_description(&argument);
-                        } else {
-                            queue.enqueue_user_prompt(&argument);
+                        } else if !matches!(
+                            queue.try_enqueue_user_prompt(&argument),
+                            command_queue::PromptEnqueueOutcome::Enqueued(_)
+                        ) {
+                            if options.print {
+                                println!(
+                                    "Plan description was not queued (queue full or duplicate)."
+                                );
+                            } else {
+                                print_tui_system_message(
+                                    "Plan description was not queued (queue full or duplicate).",
+                                );
+                            }
                         }
                     }
                 }
@@ -7334,7 +7373,12 @@ fn handle_action(
             outcome
         }
         slash::Action::Clear => {
+            // `/clear` starts a fresh conversation: queued work (and its audit
+            // events) belongs to the conversation being discarded. Reset first
+            // so nothing from the old session survives into the new one.
+            end_queue_audit_session(queue);
             state.clear_conversation(messages, &mut registry.history)?;
+            bind_queue_audit(queue, state);
             if state.locator.is_none() {
                 bind_session_task_outputs(registry, state)?;
             } else {
@@ -7599,6 +7643,49 @@ fn session_transcript_path(state: &SessionState, session_id: &str) -> Option<Str
         .as_ref()
         .and_then(|locator| locator.store().resolve_path(session_id).ok())
         .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// Build the queue audit sink for the session that currently owns the queue.
+///
+/// The sink writes a sidecar JSONL beside the legacy transcript projection. It
+/// is deliberately not the transcript itself: that file's append bookkeeping
+/// assumes every line is a conversation turn or a synthetic queue pair, while
+/// live audit events include cancellations and removes the mirror does not
+/// model. The sidecar keeps those events durable without making the next
+/// transcript save think its tail was edited.
+fn queue_audit_sink_for(state: &SessionState) -> Option<Arc<dyn QueueAuditSink>> {
+    let session = state.session.as_ref()?;
+    let home = session::legacy_config_home().ok()?;
+    let cwd = session
+        .metadata
+        .cwd
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())?;
+    match session_jsonl::QueueAuditFileSink::start_for_session(&home, &cwd, &session.id) {
+        Ok(sink) => Some(Arc::new(sink)),
+        Err(error) => {
+            eprintln!(
+                "claudex: could not start the queue audit writer for {}: {error:#}",
+                session.id
+            );
+            None
+        }
+    }
+}
+
+/// Point the shared queue at the active session's audit sink.
+fn bind_queue_audit(queue: &TurnQueue, state: &SessionState) {
+    queue.replace_audit_sink(queue_audit_sink_for(state));
+}
+
+/// Flush the old session's audit events, then clear both the commands and the
+/// writer before the next session is bound. Callers that immediately resume or
+/// branch call [`bind_queue_audit`] after installing the new session.
+fn end_queue_audit_session(queue: &TurnQueue) {
+    queue.flush_and_reset_for_session();
+    let _ = queue.flush_audit_sink();
+    queue.replace_audit_sink(None);
 }
 
 fn compact_transcript(session: &Session, prefix_count: usize) -> String {
@@ -12295,6 +12382,10 @@ fn ask_with_cancel_and_sdk_permission(
     let mut pending = std::collections::VecDeque::new();
     pending.push_back((prompt.to_owned(), None::<bool>));
     while let Some((raw_prompt, queued_visible)) = pending.pop_front() {
+        // Idle producers may have accumulated audit events since the previous
+        // turn boundary. Move them to the sink before this turn starts so the
+        // bounded queue stays drained even across long tool/model pauses.
+        queue.flush_audit();
         let live_policy = registry.live_controls.as_ref().map(|control| {
             let mut policy = permissions.clone();
             policy.apply_mode(control.mode());
@@ -12559,6 +12650,7 @@ fn ask_with_cancel_and_sdk_permission(
                 ));
             }
         }
+        queue.flush_audit();
     }
     Ok(())
 }
@@ -22203,6 +22295,7 @@ fn ask_rich(
                 QueuePriority::Next
             };
             let drained = queue.take_between_rounds(max_priority);
+            queue.flush_audit();
             if !drained.is_empty() {
                 for command in &drained {
                     // Legacy renders a mid-turn human prompt in the transcript;
@@ -25241,7 +25334,7 @@ mod coststatus_lane_r132_tests {
     fn cli_agent_and_resumed_agent_setting_apply_the_expected_overrides() {
         let roster = agents::parse_agents_json(
             &serde_json::json!({"agents":{
-                "researcher":{"description":"Finds sources","prompt":"Research deeply","tools":["Read"],"model":"haiku"},
+                "researcher":{"description":"Finds sources","prompt":"Research deeply","tools":["Read"],"model":"Lab/Researcher:v1"},
                 "reviewer":{"description":"Reviews","prompt":"Review","model":"inherit"}
             }}),
             agents::AgentSource::Flag,
@@ -25252,7 +25345,7 @@ mod coststatus_lane_r132_tests {
         // the definition's prompt/model (`src/main.tsx:2059-2121`).
         let cli = resolve_main_thread_agent(Some("researcher"), None, Some("reviewer"), &roster);
         assert_eq!(cli.agent_type.as_deref(), Some("researcher"));
-        assert_eq!(cli.model_override.as_deref(), Some("haiku"));
+        assert_eq!(cli.model_override.as_deref(), Some("Lab/Researcher:v1"));
         assert_eq!(cli.model_tier, None);
         assert_eq!(cli.system_prompt.as_deref(), Some("Research deeply"));
 
@@ -25260,7 +25353,7 @@ mod coststatus_lane_r132_tests {
         // (`sessionRestore.ts:200-242`).
         let resumed = resolve_main_thread_agent(None, None, Some("researcher"), &roster);
         assert_eq!(resumed.agent_type.as_deref(), Some("researcher"));
-        assert_eq!(resumed.model_override.as_deref(), Some("haiku"));
+        assert_eq!(resumed.model_override.as_deref(), Some("Lab/Researcher:v1"));
         assert_eq!(resumed.model_tier, None);
 
         // An explicit user model wins over the agent's model.

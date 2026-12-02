@@ -108,7 +108,7 @@ impl ModelRuntime {
         options: &Options,
         settings: &Settings,
         mut paths: SettingsPaths,
-        active_catalog: ProviderCatalog,
+        mut active_catalog: ProviderCatalog,
     ) -> Result<Self> {
         if paths.flag.is_none() {
             if let Some(explicit) = options.settings.as_deref() {
@@ -137,13 +137,14 @@ impl ModelRuntime {
         // and correct: that is a human actively choosing a row, which legacy
         // reports through `validateModel` (`validateModel.ts:34-39`) rather than
         // silently falling back.
+        let kind = settings
+            .provider
+            .unwrap_or_else(|| ProviderKind::from_format(settings.api_format));
+        bind_catalog_to_provider(&mut active_catalog, kind, &settings.base_url);
         let provider_model = active_catalog
             .current()
             .and_then(|entry| entry.model.clone())
             .filter(|model| !model.trim().is_empty());
-        let kind = settings
-            .provider
-            .unwrap_or_else(|| ProviderKind::from_format(settings.api_format));
         // Only preserve CLAUDEX_MODEL when SettingsResolver chose it over the other sources.
         let native_env_model = env::var("CLAUDEX_MODEL")
             .ok()
@@ -226,9 +227,7 @@ impl ModelRuntime {
             active_catalog,
             app_effort,
             active_model: settings.model.clone(),
-            active_kind: settings
-                .provider
-                .unwrap_or_else(|| ProviderKind::from_format(settings.api_format)),
+            active_kind: kind,
             // Settings does not carry subscription entitlements. An OAuth
             // session must not be presented as a PAYG account with 1M access.
             unknown_oauth_account: settings.bearer_auth,
@@ -236,7 +235,12 @@ impl ModelRuntime {
     }
 
     pub fn catalog(&self, options: &Options, client: &ApiClient) -> Result<ModelPickerCatalog> {
-        let providers = Settings::provider_catalog(options)?;
+        let mut providers = Settings::provider_catalog(options)?;
+        bind_catalog_to_provider(
+            &mut providers,
+            client.provider(),
+            &client.settings_snapshot().base_url,
+        );
         let settings = self.merged_settings(options);
         let environment = ModelEnvironment::read();
         let defaults = account_defaults(
@@ -465,7 +469,12 @@ impl ModelRuntime {
         client: &mut ApiClient,
         selection: ModelPickerSelection,
     ) -> Result<Option<String>> {
-        let providers = Settings::provider_catalog(options)?;
+        let mut providers = Settings::provider_catalog(options)?;
+        bind_catalog_to_provider(
+            &mut providers,
+            client.provider(),
+            &client.settings_snapshot().base_url,
+        );
         let merged = self.merged_settings(options);
         let environment = ModelEnvironment::read();
         let defaults = account_defaults(
@@ -521,6 +530,7 @@ impl ModelRuntime {
             .provider
             .unwrap_or_else(|| ProviderKind::from_format(next_settings.api_format));
         let next_bearer_auth = next_settings.bearer_auth;
+        let next_base_url = next_settings.base_url.clone();
         let mut next_client = rebuild_client(client, next_settings)?;
         self.configure_fallback(options, &mut next_client)?;
         let user_path = self.paths.user_settings_file();
@@ -584,10 +594,13 @@ impl ModelRuntime {
                 notice.push_str(&warning);
             }
         }
+        let mut active_catalog = providers;
         if let Some(id) = route {
-            self.active_catalog = providers;
-            self.active_catalog.current_provider_id = Some(id);
+            active_catalog.current_provider_id = Some(id);
+        } else {
+            bind_catalog_to_provider(&mut active_catalog, next_kind, &next_base_url);
         }
+        self.active_catalog = active_catalog;
         Ok(Some(notice))
     }
 
@@ -661,7 +674,12 @@ impl ModelRuntime {
 
     /// Restore request-time model association without changing persisted stores.
     pub fn reconcile_client(&mut self, options: &Options, client: &mut ApiClient) -> Result<bool> {
-        let providers = Settings::provider_catalog(options)?;
+        let mut providers = Settings::provider_catalog(options)?;
+        bind_catalog_to_provider(
+            &mut providers,
+            client.provider(),
+            &client.settings_snapshot().base_url,
+        );
         let merged = self.merged_settings(options);
         let environment = ModelEnvironment::read();
         let defaults = account_defaults(
@@ -697,6 +715,7 @@ impl ModelRuntime {
             .provider
             .unwrap_or_else(|| ProviderKind::from_format(next.api_format));
         let bearer = next.bearer_auth;
+        let next_base_url = next.base_url.clone();
         let changed = previous.model != next.model
             || !same_credential_scope(&previous, client.provider(), &next, kind);
         if changed {
@@ -709,10 +728,13 @@ impl ModelRuntime {
         self.active_model = model;
         self.active_kind = kind;
         self.unknown_oauth_account = bearer;
+        let mut active_catalog = providers;
         if let Some(id) = route {
-            self.active_catalog = providers;
-            self.active_catalog.current_provider_id = Some(id);
+            active_catalog.current_provider_id = Some(id);
+        } else {
+            bind_catalog_to_provider(&mut active_catalog, kind, &next_base_url);
         }
+        self.active_catalog = active_catalog;
         Ok(changed)
     }
 
@@ -854,6 +876,58 @@ fn same_credential_scope(
         && previous.config_dir == next.config_dir
 }
 
+fn catalog_entry_kind(entry: &ProviderCatalogEntry) -> ProviderKind {
+    match entry.provider {
+        Some(ProviderKind::OpenAiChat)
+            if ProviderKind::from_format(entry.api_format) == ProviderKind::OpenAiResponses =>
+        {
+            ProviderKind::OpenAiResponses
+        }
+        Some(kind) => kind,
+        None => ProviderKind::from_format(entry.api_format),
+    }
+}
+
+fn same_endpoint(entry: &ProviderCatalogEntry, base_url: &str) -> bool {
+    entry.base_url.as_deref().is_some_and(|configured| {
+        let configured = configured.trim();
+        !configured.is_empty()
+            && configured.trim_end_matches('/') == base_url.trim().trim_end_matches('/')
+    })
+}
+
+/// Rebind a freshly read provider catalog to the client that is actually live.
+///
+/// `current_provider_id` is persisted settings state, while a session can be
+/// launched with `--provider`/`--base-url` or switched in memory. Using the
+/// persisted row without this check lets a stale catalog drive tier defaults,
+/// model-picker effort, and the Agent routing snapshot on the wrong endpoint.
+fn bind_catalog_to_provider(catalog: &mut ProviderCatalog, kind: ProviderKind, base_url: &str) {
+    let exact: Vec<_> = catalog
+        .providers
+        .iter()
+        .filter(|entry| catalog_entry_kind(entry) == kind && same_endpoint(entry, base_url))
+        .map(|entry| entry.id.clone())
+        .collect();
+    if exact.len() == 1 {
+        catalog.current_provider_id = exact.into_iter().next();
+        return;
+    }
+
+    let current_matches = catalog.current().is_some_and(|entry| {
+        catalog_entry_kind(entry) == kind
+            && (entry
+                .base_url
+                .as_deref()
+                .is_none_or(|configured| same_endpoint(entry, base_url) || configured.is_empty()))
+    });
+    if current_matches {
+        return;
+    }
+
+    catalog.current_provider_id = None;
+}
+
 /// [`ModelDefaults`] with the account tier attached from this CLI's own
 /// credential store (`$CLAUDEX_CONFIG_DIR/oauth.json`).
 fn account_defaults(
@@ -877,10 +951,27 @@ fn account_defaults(
     defaults.with_account(tier)
 }
 
+const MAX_STORED_OAUTH_BYTES: u64 = 256 * 1024;
+
+fn read_oauth_document(config_dir: &Path) -> Result<Value> {
+    let path = config_dir.join("oauth.json");
+    let contents = crate::auth::read_private_credential_file(
+        &path,
+        MAX_STORED_OAUTH_BYTES,
+        "OAuth credentials",
+        "run `claudex auth login` to replace the file",
+    )?;
+    serde_json::from_slice(&contents).with_context(|| {
+        format!(
+            "invalid OAuth credentials {}; run `claudex auth login` to replace the file",
+            path.display()
+        )
+    })
+}
+
 fn oauth_file_has_token(claudex_home: &Path) -> bool {
-    fs::read_to_string(claudex_home.join("oauth.json"))
+    read_oauth_document(claudex_home)
         .ok()
-        .and_then(|contents| serde_json::from_str::<Value>(&contents).ok())
         .and_then(|value| {
             value
                 .get("accessToken")
@@ -1584,10 +1675,7 @@ impl AccountTier {
 /// the record format, `commands.rs` already consults it from the same file for
 /// `/upgrade`, and a record that DOES carry it must get the tier it names.
 pub(crate) fn stored_account_tier(config_dir: &Path) -> (Option<String>, Option<String>) {
-    let Ok(contents) = fs::read_to_string(config_dir.join("oauth.json")) else {
-        return (None, None);
-    };
-    let Ok(value) = serde_json::from_str::<Value>(&contents) else {
+    let Ok(value) = read_oauth_document(config_dir) else {
         return (None, None);
     };
     let record = value.get("account").unwrap_or(&value);
@@ -1903,7 +1991,7 @@ fn model_allowed(model: &str, settings: &Value, defaults: &ModelDefaults) -> boo
         .filter_map(Value::as_str)
         .map(|entry| entry.trim().to_ascii_lowercase())
         .collect::<Vec<_>>();
-    let family = |entry: &str| crate::model_tiers::is_legacy_alias_literal(entry);
+    let family = |entry: &str| crate::model_tiers::is_legacy_family_literal(entry);
     let narrowed = |name: &str| {
         entries.iter().any(|entry| {
             !family(entry)
@@ -2530,6 +2618,35 @@ mod tests {
             data_dir: root.join("data"),
         }
     }
+
+    #[test]
+    fn model_metadata_readers_decrypt_oauth_records_and_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = json!({
+            "access_token": "encrypted-token",
+            "subscriptionType": "team",
+            "rateLimitTier": "default_claude_max_20x",
+        });
+        crate::auth::write_private_credential_file(
+            &dir.path().join("oauth.json"),
+            serde_json::to_string(&record).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        assert!(oauth_file_has_token(dir.path()));
+        assert_eq!(
+            stored_account_tier(dir.path()),
+            (
+                Some("team".to_owned()),
+                Some("default_claude_max_20x".to_owned())
+            )
+        );
+
+        fs::write(dir.path().join("oauth.json"), "{corrupt").unwrap();
+        assert!(!oauth_file_has_token(dir.path()));
+        assert_eq!(stored_account_tier(dir.path()), (None, None));
+    }
+
     fn pick(
         origin: ModelPickerOrigin,
         model: Option<&str>,
@@ -2553,6 +2670,29 @@ mod tests {
             ]
         }).to_string()).unwrap();
         path
+    }
+    fn catalog_entry(
+        id: &str,
+        kind: ProviderKind,
+        base_url: &str,
+        model: &str,
+    ) -> ProviderCatalogEntry {
+        ProviderCatalogEntry {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            api_format: match kind {
+                ProviderKind::OpenAiResponses => config::ApiFormat::OpenaiResponses,
+                ProviderKind::OpenAiChat | ProviderKind::Gemini => config::ApiFormat::Openai,
+                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => {
+                    config::ApiFormat::Anthropic
+                }
+            },
+            provider: Some(kind),
+            base_url: Some(base_url.to_owned()),
+            model: Some(model.to_owned()),
+            saved_models: Vec::new(),
+            has_api_key: true,
+        }
     }
     fn server() -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -2607,6 +2747,79 @@ mod tests {
             String::from_utf8(bytes).unwrap()
         });
         (url, server)
+    }
+
+    #[test]
+    fn provider_catalog_binding_uses_the_live_endpoint_not_the_persisted_id() {
+        let mut catalog = ProviderCatalog {
+            backend: config::ProviderCatalogBackend::Native,
+            current_provider_id: Some("stale".into()),
+            providers: vec![
+                catalog_entry(
+                    "stale",
+                    ProviderKind::Anthropic,
+                    "https://stale.example/v1",
+                    "stale-model",
+                ),
+                catalog_entry(
+                    "live",
+                    ProviderKind::OpenAiChat,
+                    "https://live.example/v1/",
+                    "live-model",
+                ),
+            ],
+        };
+        bind_catalog_to_provider(
+            &mut catalog,
+            ProviderKind::OpenAiChat,
+            "https://live.example/v1",
+        );
+        assert_eq!(catalog.current_provider_id.as_deref(), Some("live"));
+
+        bind_catalog_to_provider(
+            &mut catalog,
+            ProviderKind::OpenAiChat,
+            "https://unknown.example/v1",
+        );
+        assert_eq!(
+            catalog.current_provider_id, None,
+            "an unverified persisted row must not survive a provider switch"
+        );
+    }
+
+    #[test]
+    fn runtime_catalog_selection_follows_the_live_provider_model() {
+        let root = tempfile::tempdir().unwrap();
+        let options = effort_options(&[]);
+        let providers = ProviderCatalog {
+            backend: config::ProviderCatalogBackend::Native,
+            current_provider_id: Some("stale".into()),
+            providers: vec![
+                catalog_entry(
+                    "stale",
+                    ProviderKind::Anthropic,
+                    "https://stale.example/v1",
+                    "stale-model",
+                ),
+                catalog_entry(
+                    "live",
+                    ProviderKind::OpenAiChat,
+                    "https://live.example/v1",
+                    "live-model",
+                ),
+            ],
+        };
+        let mut initial = settings(root.path(), "https://live.example/v1", "");
+        initial.api_format = config::ApiFormat::Openai;
+        initial.provider = Some(ProviderKind::OpenAiChat);
+        let runtime =
+            ModelRuntime::with_catalog(&options, &initial, paths(root.path()), providers).unwrap();
+        assert_eq!(runtime.selected_model.as_deref(), Some("live-model"));
+        assert_eq!(runtime.active_kind, ProviderKind::OpenAiChat);
+        assert_eq!(
+            runtime.active_catalog.current_provider_id.as_deref(),
+            Some("live")
+        );
     }
 
     #[test]
@@ -2742,6 +2955,7 @@ mod tests {
 
     #[test]
     fn compat_deployment_policy_does_not_expand_a_literal_id_to_an_allowed_alias_target() {
+        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
         let settings =
             json!({"availableModels":["Lab/Allowed"], "modelSelection":{"quality":"Lab/Allowed"}});
         let defaults = ModelDefaults::new(
@@ -3443,6 +3657,7 @@ mod tests {
 
     #[test]
     fn tier_alias_cycles_fall_back_and_context_suffix_is_carried() {
+        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
         let settings = json!({"modelSelection":{"balance":{"model":"opus","providerId":"b"},"quality":"sonnet"}});
         let defaults = ModelDefaults::new(
             ProviderKind::Anthropic,
@@ -3471,6 +3686,7 @@ mod tests {
     /// would pass the first leg and silently break this one.
     #[test]
     fn empty_default_model_variables_fall_through_like_js_truthiness() {
+        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
         let settings = json!({});
         let empty = ModelEnvironment(
             [
@@ -3551,6 +3767,7 @@ mod tests {
     /// happens before the one-token probe, with legacy's exact strings.
     #[test]
     fn validate_model_locally_pins_the_empty_and_allowlist_messages() {
+        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
         let env = ModelEnvironment::default();
         assert_eq!(
             validate_model_locally("", &json!({}), ProviderKind::Anthropic, &env, false, false),
@@ -3628,6 +3845,7 @@ mod tests {
     /// and cache all short-circuit ahead of the probe.
     #[test]
     fn validate_model_locally_matches_every_pre_probe_acceptance() {
+        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
         let env = ModelEnvironment(BTreeMap::from([(
             "ANTHROPIC_CUSTOM_MODEL_OPTION".to_owned(),
             "prevalidated-model".to_owned(),
@@ -3943,6 +4161,7 @@ mod tests {
     /// normalization rules `resolve_inner` previously missed.
     #[test]
     fn alias_resolution_drops_best_context_and_remaps_legacy_first_party_opus() {
+        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
         let env = ModelEnvironment::default();
         let defaults = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &env);
         assert_eq!(defaults.resolve("sonnet[1m]"), "claude-sonnet-4-6[1m]");

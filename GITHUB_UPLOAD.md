@@ -108,21 +108,30 @@ curl.exe -sS -i `
 
 ## 3. 生成源码白名单
 
-本项目只保留以下内容：
+当前本地 Git 索引是上传白名单的事实来源。以 `git ls-files` 为准，保留以下内容：
 
-- 根目录的 `README.md`、`LICENSE`、`Cargo.toml`、`Cargo.lock`、`build.rs`、`deny.toml`、`package.json` 和 Git 属性文件。
+- 根目录的 `README.md`、`LICENSE`、`Cargo.toml`、`Cargo.lock`、`build.rs`、`deny.toml`、`package.json`、`.gitattributes` 和 `.gitignore`。
+- 全部已跟踪的说明文档：`ARCHITECTURE.md`、`CHANGELOG.md`、`CONTRIBUTING.md`、`ACCESSIBILITY.md`、`THEME_IMPLEMENTATION.md`、`GITHUB_UPLOAD.md`、`RELEASE-NOTES-v0.2.0.md`、`BENCHMARKS.md`、`I18N.md`、`.github/CI_SETUP.md`、`baseline_data/README.md`、`rust/perf/README.md`、`rust/prompts/security_review.md` 和 `scripts/README.md`。
 - `rust/` 中的源码和运行时 prompt。
 - `tests/` 中的 Rust 测试、fixture 和 oracle 数据。
-- `benches/`、`locales/`、`src/` 和必要脚本。
+- `benches/`、`src/` 和必要脚本。当前没有已跟踪的 `locales/` 目录。
 - `.github/workflows/` 和 `dependabot.yml`。
 - `baseline_data/` 中的数据文件。
+- `bin/claudex.cjs`：已跟踪的 Node 启动器，运行时查找本机构建的
+  `CLAUDEX_BINARY`、`CLAUDEX_NATIVE_BINARY`，否则使用
+  `target/release/claudex.exe`；它不是 Windows 二进制本身。
 
 排除规则：
 
-- 排除 `target/`、`results/`、`.work/`、`.lane/` 和 `bin/`。
+- 排除 `target/`、`results/`、`.work/`、`.lane/` 和未跟踪的 `bin/*.exe`。
+- `bin/` 只保留已跟踪的 `bin/claudex.cjs`；不要上传 `claudex.exe`、
+  `claudex.previous.exe` 或其他本地二进制。
 - 排除 `.exe`、`.dll`、`.rlib`、`.pdb`、日志、临时文件、CSV、压缩包和测试报告。
-- Markdown 只保留根 `README.md`、`rust/prompts/security_review.md` 和本说明 `GITHUB_UPLOAD.md`。
-- 排除符号链接。本项目中的 `tests/golden/fast100/latest` 指向调试日志，不属于源码。
+- 排除根目录的 `$null`（0 字节误重定向产生的未跟踪文件）、`libenv_guard.rlib`
+  和其他构建产物。它们不应进入上传快照。
+- 排除符号链接。当前 `tests/golden/fast100/latest` 是已跟踪的 43 字节文本
+  fixture，内容只是 `tests/golden/fast100/legacy_proxy_debug.log` 这个路径；
+  该日志本身未跟踪。它不是符号链接；如果对象类型改变，先重新确认再上传。
 - 使用临时 Git index 或隔离快照，避免修改当前工作树历史。
 
 `.gitignore` 会忽略 `*.json`。如果证书 fixture 或测试 JSON 已被 Git 跟踪，快照构建时必须使用 `git add -f`，否则它们会被漏掉。

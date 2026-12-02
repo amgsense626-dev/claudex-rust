@@ -2,6 +2,10 @@
 
 Real-time performance monitoring for claudex with metrics collection, visualization, alerting, and diagnostics.
 
+These examples describe code inside the `claudex` binary. The package has no
+library target, so use `crate::perf::{...}`; external `use claudex::perf::{...}`
+code does not compile against this checkout.
+
 ## Architecture
 
 The monitoring system is modular and consists of:
@@ -18,11 +22,10 @@ The monitoring system is modular and consists of:
 ### Basic Setup
 
 ```rust
-use claudex::perf::{
-    MetricsCollector, MetricsStore, StorageConfig, 
-    SystemCollector, Dashboard, AlertingSystem, AlertingConfig
+use crate::perf::{
+    AlertingConfig, AlertingSystem, Dashboard, MetricsCollector, MetricsStore,
+    PerformanceSnapshot, StorageConfig, SystemCollector,
 };
-use std::time::Duration;
 
 // Create collector
 let collector = MetricsCollector::new();
@@ -78,7 +81,7 @@ for alert in triggered {
 dashboard.render(&store)?;
 
 // Get diagnostics
-use claudex::perf::DiagnosticEngine;
+use crate::perf::DiagnosticEngine;
 
 let hotspots = DiagnosticEngine::identify_hotspots(&store, 0.7);
 let memory_analysis = DiagnosticEngine::analyze_memory(&store);
@@ -145,7 +148,7 @@ The monitoring system integrates with existing criterion benchmarks:
 cargo bench --bench perf_monitoring
 
 # Results show:
-# - Monitoring overhead (< 1μs per operation)
+# - Monitoring overhead measured by the benchmark
 # - Metrics collection performance
 # - Concurrent collection throughput
 ```
@@ -194,8 +197,10 @@ if report.memory_analysis.potential_leak {
 
 ## Performance Characteristics
 
-- **Overhead**: < 1μs per metric operation
-- **Memory**: ~8KB per 1000 samples stored
+- **Overhead**: measured by `benches/perf_monitoring.rs`; treat the benchmark
+  result as authoritative rather than a fixed guarantee
+- **Memory**: bounded by the sample/alert limits below; actual footprint scales
+  with the stored `PerformanceSnapshot` size
 - **Thread-safe**: Atomic counters for the hot path; bounded locks for the
   response-time ring and collection interval
 - **Bounded history**: 10k response samples, 1k alert transitions, 10k stored

@@ -234,13 +234,13 @@ pub fn evaluate_gates(
     }
 
     // --- Time gate, `autoDream.ts:140-141` ---
-    let hours_since = (now_ms - last_consolidated_at_ms) as f64 / 3_600_000.0;
+    let hours_since = now_ms.saturating_sub(last_consolidated_at_ms) as f64 / 3_600_000.0;
     if !force && hours_since < thresholds.min_hours {
         return Err(GateStop::TimeGate);
     }
 
     // --- Scan throttle, `autoDream.ts:144-151` ---
-    let since_scan_ms = now_ms - scan.last_session_scan_at_ms;
+    let since_scan_ms = now_ms.saturating_sub(scan.last_session_scan_at_ms);
     if !force && since_scan_ms < SESSION_SCAN_INTERVAL_MS {
         return Err(GateStop::ScanThrottle);
     }
@@ -377,8 +377,12 @@ use std::{
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
+        .map(millis_since_epoch)
         .unwrap_or(0)
+}
+
+fn millis_since_epoch(duration: std::time::Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// `consolidationLock.ts:29-36` — mtime of the lock file, 0 when absent or
@@ -388,7 +392,7 @@ pub fn read_last_consolidated_at(memory_dir: &Path) -> i64 {
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
+        .map(millis_since_epoch)
         .unwrap_or(0)
 }
 
@@ -407,18 +411,17 @@ pub fn try_acquire_consolidation_lock(
 ) -> Option<i64> {
     let path = memory_dir.join(LOCK_FILE_NAME);
     let stat = fs::metadata(&path).ok();
-    let mtime_ms = stat.as_ref().and_then(|m| m.modified().ok()).and_then(|t| {
-        t.duration_since(UNIX_EPOCH)
-            .ok()
-            .map(|d| d.as_millis() as i64)
-    });
+    let mtime_ms = stat
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok().map(millis_since_epoch));
     // `:50-58` — stat and body together, body parse tolerant: an unparseable
     // body reads as `undefined`, which falls to the reclaim branch below.
     let holder = fs::read_to_string(&path)
         .ok()
         .and_then(|raw| raw.trim().parse::<i64>().ok());
     if let Some(mtime) = mtime_ms {
-        if now_ms - mtime < HOLDER_STALE_MS {
+        if now_ms.saturating_sub(mtime) < HOLDER_STALE_MS {
             // `:61` — a live PID under the stale window blocks; dead PID or
             // unparseable body reclaim. `is_process_running` applies the
             // PID <= 1 guard legacy's `Number.isFinite` does not need.
@@ -511,7 +514,7 @@ pub fn sessions_touched_since(
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_millis() as i64)
+            .map(millis_since_epoch)
             .unwrap_or(0);
         if touched <= since_ms {
             continue;
@@ -656,11 +659,11 @@ impl AutoDreamRunner {
         }
 
         let last_at = read_last_consolidated_at(paths.memory_dir);
-        let hours_since = (now_ms - last_at) as f64 / 3_600_000.0;
+        let hours_since = now_ms.saturating_sub(last_at) as f64 / 3_600_000.0;
         if !force && hours_since < thresholds.min_hours {
             return DreamOutcome::TimeGate { hours_since };
         }
-        let since_scan_ms = now_ms - self.scan.last_session_scan_at_ms;
+        let since_scan_ms = now_ms.saturating_sub(self.scan.last_session_scan_at_ms);
         if !force && since_scan_ms < SESSION_SCAN_INTERVAL_MS {
             return DreamOutcome::ScanThrottle { since_scan_ms };
         }

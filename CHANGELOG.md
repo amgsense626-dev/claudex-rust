@@ -7,21 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 2026-12 continuous hardening iteration
+- TUI: the busy turn keeps the composer live (draft plus queued prompts),
+  `Esc`/`Ctrl+C` cancel only the in-flight request, the effort chip shows the
+  sent and pending request separately, and the inline preview/transcript
+  supports read, find, expand, and resize without stealing the editor row.
+- Models and effort: capability tiers and opaque deployment IDs are resolved
+  against provider policy, environment effort overrides mask the session
+  preference, thinking budgets are capability-checked and rebuilt after an
+  output-cap retry, and the reported effort comes from the final wire fields.
+- Safety: agent worktrees fail closed on dirty/ahead/unprovable state and are
+  cleaned through panic and background-settlement paths; remote transports,
+  background jobs, cron, MCP frames, plugin bundles, and skill paths have
+  explicit size, timeout, trust, and retention bounds.
+- Credentials: `oauth.json` and `github_token.json` use a current-user DPAPI
+  envelope plus a hardened DACL, OAuth refresh uses an in-process single-flight
+  and an `oauth.refresh.lock` cross-process lock, and diagnostics still report
+  sources without values. The MCP OAuth/IDP store remains plaintext.
+
 ### Added
 - Capability-tier model selection (`fast` / `balance` / `quality`) through `modelSelection`, `modelTier` (`model_tier`), and explicit `modelAliases`; agent `model` values are opaque deployment IDs, `inherit`, or configured aliases.
 - Model metadata catalog (`model_catalog.rs`) with provider-scoped capabilities, context/output/thinking limits, pricing, conservative unknown-model defaults, and an optional replaceable table. Known IDs use prefix plus recognised version/provider suffix matching; unknown IDs never inherit a family from a substring.
 - Shared atomic writer (`fs_atomic.rs`) for settings, plugin state, and task-store documents. It writes a sibling temp file, fsyncs, optionally applies an ACL, and commits with `tempfile::persist`, so a failed commit leaves the previous document intact.
 - Session index sidecar (`.sessions-index.json`) for `list`, `latest`, and `search`. Entries are validated by schema version, size, mtime, and content hash; a warm index lists many sessions without reading their bodies.
-- In-process OAuth refresh single-flight keyed by config directory. Concurrent 401 refreshes queue, re-read storage, adopt another caller's token, and otherwise perform exactly one token POST.
+- In-process OAuth refresh single-flight keyed by config directory, plus an `oauth.refresh.lock` file around the exchange-and-persist window. Concurrent 401 refreshes queue, re-read storage, adopt another caller's token, and otherwise perform exactly one token POST.
 - Error-log sink groundwork: a 100-entry in-memory ring, a bounded pre-sink event queue with eviction count, a turn-scoped watermark, and an append-only JSONL file sink at the config directory's `error.log`.
 - Keyboard-accessible bypass mode in the `Shift+Tab` permission cycle for local sessions, still subject to policy and remote-session restrictions.
 - Semantic diff colouring, surface contrast separation, and an extended theme resolver in the TUI.
 - Agent resource limits (turns, tokens, duration, tool timeout) and bounded diagnostics retention.
 
 ### Changed
+- TUI busy turns now keep the composer live on Windows: typing edits a draft,
+  `Enter` queues the next prompt, and `Esc`/`Ctrl+C` cancel only the in-flight
+  request while preserving the draft and queue. The status row shows the next
+  request's effort without relabelling the request already sent; the effort
+  chip degrades from the full label to the level and then to its symbol.
+- MCP runtime discovery and execution cover stdio, HTTP, SSE, and WebSocket
+  servers (including IDE SSE/WS and claude.ai proxy entries) with the shared
+  OAuth/IDP flow. The Rust-only explicit-config helpers remain stdio-oriented.
+- Worktree isolation is guarded through early returns, panics, launch failures,
+  and background settlement. Clean trees are removed; dirty or ahead trees are
+  kept and reported; cleanup failures are surfaced rather than disguised as an
+  intentional keep.
 - Agent `model` values are opaque deployment references; `modelTier` is the capability selector. Legacy family names are no longer rewritten for agent definitions. Child selection is: call selectors → run override → agent definition → `CLAUDE_CODE_SUBAGENT_MODEL` → parent; an unmapped tier inherits the parent and a cross-provider mapping is refused.
 - Effort resolves in one documented order: `CLAUDE_CODE_EFFORT_LEVEL` → the current in-process choice (`/effort` over `--effort`, then agent `effort`, then `--thinking enabled` implied `high`) → saved `effortLevel`/disabled setting → provider default. `auto`/`unset` in the environment masks the session preference.
-- TUI first pass: the same prompt marker and bottom rule during a busy turn, permission cycling without interrupting a reply, `/effort` and `/model` pickers, transcript/read/find/expand flows, and extended theme handling. The second TUI pass is not complete; account catalogs, live cancellation, and some remaining interactive pickers are still migration work.
+- TUI first pass: the same prompt marker and bottom rule during a busy turn, permission cycling without interrupting a reply, live cancellation with `Esc`/`Ctrl+C`, `/effort` and `/model` pickers, transcript/read/find/expand flows, and extended theme handling. The second TUI pass is not complete; account catalogs and some remaining interactive pickers are still migration work.
 - Busy-turn composer uses the same prompt marker and keeps its bottom rule while a draft is present.
 - Thinking/effort resolution now respects provider capabilities, advertises ignored budgets, and degrades safely at budget boundaries.
 - Windows credential files for custom API keys and OAuth sidecars inherit the hardened DACL used by `oauth.json`.
@@ -39,17 +69,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--effort max` / thinking budgets and provider-specific effort fields stay consistent between the status line and the request body.
 
 ### Security
+- Windows credential writes for `oauth.json` and `github_token.json` use a
+  current-user DPAPI envelope and re-apply a hardened file DACL after the atomic
+  commit; a failed `icacls` step returns an explicit warning instead of
+  claiming protection. Imported provider credentials keep the same DACL step.
+- MCP startup and tool execution enforce bounded frames, request/connection and
+  tool timeouts, workspace trust for project servers and `headersHelper`, and
+  first-wins tool-name collision handling.
+- Plugin component paths and `.mcpb`/`.dxt` archives reject path and symlink
+  escapes and oversized inputs; extraction applies per-file, total-size,
+  entry-count, and compression-ratio limits. Skill-relative references reject
+  absolute/drive paths, `..`, colons, and empty segments.
 - Persistent documents (settings, plugin state, task store) share one atomic commit path; a failed commit never deletes the previous file.
-- OAuth refresh callers in one process collapse to a single exchange and adopt the winning credential; the remaining cross-process window is narrowed by re-reading storage before the write and recovered by the 401 retry path.
+- OAuth refresh callers collapse to a single exchange in-process, and a cross-process `oauth.refresh.lock` serializes the exchange/persist window; if the advisory lock is unavailable, the CAS re-read and 401 retry path remain the fallback.
 - Credential files keep the hardened Windows DACL, and diagnostics continue to report credential sources without printing secret values.
 
 ### Known Limitations
 - Three timing-sensitive tests are known to be flaky when the whole suite runs with default parallelism: the session-index warm-list timing check, the MCP `headersHelper` deadline check, and the MCP loopback OAuth flow/reconnect check. They pass with `--test-threads=1` or in their module's serial lock; see [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment).
-- The TUI second pass is incomplete (account catalogs, live cancellation, some interactive pickers).
-- OAuth refresh is single-flight within one process only; a cross-process refresh lock file is not implemented. Concurrent processes rely on the storage re-read, CAS before write, and the 401 retry path.
+- The TUI second pass is incomplete (account catalogs and some interactive pickers).
+- The cross-process OAuth refresh lock is advisory: an unsupported filesystem, permission failure, or 20-second wait timeout degrades to the storage re-read, CAS-before-write, and 401 retry path.
 - The model catalog is built-in; unknown IDs use conservative provider defaults or the owning module's legacy fallback rather than being inferred from their spelling.
+- The MCP OAuth/IDP store remains a separate plaintext JSON file; it does not use
+  the DPAPI envelope or the hardened ACL writer used by `oauth.json`.
 
 ### Documentation
+- Corrected stale `tty_modules/` and root `mcp.rs` references and implicit
+  `bun run legacy:dev` claims. `rust/tty.rs` is the real UI root; focused
+  modules live in `rust/tty/`, tools in `rust/tools/`, and MCP in `rust/mcp/`.
+- Documented TUI layout and effort status, provider/model/effort resolution,
+  agent worktree and lifecycle safety, transport bounds, credential/ACL
+  behavior, plugin/skill/MCP hardening, and background job limits.
+- Documented the current build/test/launcher flow: `bin/claudex.cjs`, the Node
+  launcher suite, the `python`-on-PATH fixture requirement, and
+  `CLAUDEX_BINARY`/target-directory handling.
+- Updated the GitHub upload runbook for the tracked `bin/claudex.cjs` launcher,
+  the complete tracked Markdown set, ignored binaries/targets, and the stray
+  `$null` artifact.
 - Added ARCHITECTURE.md with system design documentation
 - Added CONTRIBUTING.md with development guidelines
 - Added comprehensive CHANGELOG.md
@@ -85,7 +140,7 @@ Initial Rust implementation of Claudex CLI. This release represents the migratio
 - Process execution: `Bash` with security analysis
 - Subagent spawning: `Agent` tool
 - Plan mode: `EnterPlanMode`, `ExitPlanMode`
-- Background tasks: `Monitor`, `CronCreate`, `CronDelete`, `CronList`
+- Background tasks: `TaskOutput`, `TaskStop`, `CronCreate`, `CronDelete`, `CronList`
 - User interaction: `AskUserQuestion`
 
 #### MCP Integration
@@ -219,12 +274,17 @@ Initial Rust implementation of Claudex CLI. This release represents the migratio
 ### Known Limitations
 - **Platform**: Windows only (macOS/Linux builds fail at compile time)
 - **TUI**: Some interactive pickers not yet ported (model picker uses production implementation)
-- **Plugins**: Prompt-only (native components not supported)
-- **Hooks**: Command/HTTP only (agent hooks declared but not wired)
-- **MCP**: stdio only (HTTP/SSE transport declared but incomplete)
+- **Plugins at 0.1.0**: Prompt-only; the current Unreleased tree also loads
+  commands, hooks and MCP declarations, but not native components
+- **Hooks at 0.1.0**: Command/HTTP only; the current Unreleased tree also runs
+  prompt and agent hooks through the model-hook transport
+- **MCP at 0.1.0**: stdio only; the current Unreleased tree adds HTTP, SSE,
+  WebSocket, IDE and claude.ai proxy transports
 - **Remote Control**: Headless WebSocket only (full bidirectional not ported)
 - **Legacy Sessions**: Read-only migration available (`--migrate-session`), no auto-fallback
-- **Slash Commands**: Some remain unavailable (`/insights`, `/commit`, `/commit-push-pr`, `/cost`, `/stats`, `/usage`)
+- **Slash Commands at 0.1.0**: `/insights`, `/commit`, `/commit-push-pr`,
+  `/cost`, `/stats`, and `/usage` were unavailable; the current Unreleased tree
+  has handlers for them
 
 ### Migration Notes
 
@@ -233,10 +293,12 @@ Initial Rust implementation of Claudex CLI. This release represents the migratio
 - **Session Format**: JSONL → versioned JSON (use `--migrate-session` for one-way import)
 - **API Keys**: Now read from `CLAUDEX_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`
 - **Legacy Compatibility**: Rust can read legacy Doge config (read-only, no writes)
-- **Legacy Runtime**: Still available via `bun run legacy:dev` for unported features
+- **Legacy Runtime**: No runnable Bun fallback exists in this checkout; `src/`
+  remains reference material
 
 #### Coexistence
-- Rust binary and TypeScript runtime can coexist
+- Rust binary and the historical TypeScript sources can coexist; the Bun entry
+  points are not runnable in this checkout
 - Separate data directories (no conflicts)
 - Legacy config read-through enabled by default
 - Use `CLAUDEX_CONFIG_DIR` to fully isolate Rust configuration

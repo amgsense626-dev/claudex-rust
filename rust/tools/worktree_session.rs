@@ -176,6 +176,116 @@ pub fn worktree_path_for(repo_root: &Path, slug: &str) -> PathBuf {
         .join(flatten_slug(slug))
 }
 
+/// `HEAD` values this tool hands back to git as a revision. `original_head_commit`
+/// round-trips through the session transcript, so a tampered record must not be
+/// able to turn `git rev-list` into an option parse.
+fn is_valid_git_sha(value: &str) -> bool {
+    (value.len() == 40 || value.len() == 64)
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Allowlist for a branch we are willing to delete. This is stricter than git's
+/// own `check-ref-format` in the places that matter for an argv position: no
+/// leading dash, no parent traversal, no control/space characters.
+fn is_safe_branch_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with(".lock")
+        || name == "@"
+        || name.contains("..")
+        || name.contains("@{")
+    {
+        return false;
+    }
+    if name
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return false;
+    }
+    name.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'+' | b'-' | b'@')
+    })
+}
+
+/// Collapse `.`/`..` and unify separators without touching the filesystem.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                // A `..` above a drive/UNC prefix stays at the root, like
+                // `path.resolve` on Windows.
+                let _ = out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn absolute_path(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    // Verbatim (`\\?\C:\…`) is the form `canonicalize` produces but not the form
+    // records or git speak; normalize it away so both sides compare equal.
+    normalize_path(&display_path(&joined))
+}
+
+/// Real identity when possible, lexical identity for a path that no longer
+/// exists (the stale-worktree case this module must still clean up).
+fn path_identity(path: &Path) -> PathBuf {
+    fs::canonicalize(path)
+        .map(|resolved| normalize_path(&display_path(&resolved)))
+        .unwrap_or_else(|_| absolute_path(path))
+}
+
+/// A git-created worktree may only be removed when the record still names the
+/// exact location this tool derives from the repository and slug. The record is
+/// attacker-controlled session data; without this check a forged
+/// `worktree_path` / `worktree_name` pair could direct `git worktree remove` at
+/// another tree under the same repository.
+///
+/// Both `.claude` (this port) and `.doge` (the legacy brand the prompt text
+/// mentions) are accepted as managed roots so a resumed legacy record is still
+/// removable; anything else is refused.
+fn ensure_contained_worktree(repository: &Path, name: &str, path: &Path) -> Result<()> {
+    validate_worktree_slug(name)?;
+    let leaf = flatten_slug(name);
+    let repository = absolute_path(repository);
+    let actual = absolute_path(path);
+    let candidates: Vec<PathBuf> = [".claude", ".doge"]
+        .iter()
+        .map(|dir| repository.join(dir).join("worktrees").join(&leaf))
+        .collect();
+
+    if candidates.iter().any(|candidate| candidate == &actual) {
+        return Ok(());
+    }
+    let actual_identity = path_identity(&actual);
+    if candidates
+        .iter()
+        .any(|candidate| path_identity(candidate) == actual_identity)
+    {
+        return Ok(());
+    }
+
+    bail!(
+        "Refusing to remove worktree outside the managed roots for {}: {} (record name {:?})",
+        display_path(&repository).display(),
+        path.display(),
+        name
+    )
+}
+
 /// What `EnterWorktree` records for the session (`WorktreeSession`,
 /// `src/utils/worktree.ts:140-154`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -396,8 +506,39 @@ fn git(args: &[&str], cwd: &Path) -> Result<std::process::Output> {
         .current_dir(cwd)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
+        // Every command here either is read-only or takes its own required
+        // lock; never let a read opportunistically rewrite the index and collide
+        // with a concurrent worktree operation.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .with_context(|| format!("could not run git {}", args.join(" ")))
+}
+
+/// A lock wait is transient: another git process holds `index.lock` or a
+/// worktree admin lock for a moment. Retry those; never unlink the lock file
+/// ourselves, because the holder may still be writing to it.
+fn is_transient_git_lock(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("index.lock")
+        || lower.contains("another git process")
+        || lower.contains("could not lock")
+        || (lower.contains("unable to create") && lower.contains(".lock"))
+}
+
+fn git_with_lock_retry(args: &[&str], cwd: &Path) -> Result<std::process::Output> {
+    let mut last = None;
+    for attempt in 0..4u32 {
+        let output = git(args, cwd)?;
+        if output.status.success() {
+            return Ok(output);
+        }
+        if !is_transient_git_lock(&String::from_utf8_lossy(&output.stderr)) {
+            return Ok(output);
+        }
+        last = Some(output);
+        std::thread::sleep(std::time::Duration::from_millis(50 * (1u64 << attempt)));
+    }
+    Ok(last.expect("at least one attempt ran"))
 }
 
 fn rev_parse_head(cwd: &Path) -> Option<String> {
@@ -419,30 +560,91 @@ pub fn create_worktree(
     // the workspace root arrives canonicalized (`\\?\C:\…` on Windows) and git
     // cannot create a path it takes literally.
     let repo_root = display_path(repo_root);
+    let repo_absolute = absolute_path(&repo_root);
     let path = display_path(&worktree_path_for(&repo_root, slug));
     let branch = worktree_branch_name(slug);
     if path.join(".git").exists() {
-        // Resume path: legacy reads HEAD without re-adding.
-        let head = rev_parse_head(&path);
-        return Ok((path, branch, head, true));
+        // Resume path: legacy reads HEAD without re-adding. A `.git` marker git
+        // cannot resolve is a damaged/stale tree, not a resumable worktree; do
+        // not hand it back with an unknown baseline.
+        match rev_parse_head(&path) {
+            Some(head) => return Ok((path, branch, Some(head), true)),
+            None => bail!(
+                "Worktree path {} exists but is not a usable git worktree (git cannot resolve HEAD); refusing to reuse it",
+                path.display()
+            ),
+        }
+    }
+    if path.exists() {
+        // `git worktree add` refuses a non-empty destination. An empty leftover
+        // directory is safe to reclaim; anything else may hold user data and is
+        // never deleted here.
+        let empty = fs::read_dir(&path)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if !empty {
+            bail!(
+                "Worktree path {} already exists and is not a git worktree; refusing to overwrite it",
+                path.display()
+            );
+        }
+        fs::remove_dir(&path)
+            .with_context(|| format!("could not remove empty worktree path {}", path.display()))?;
     }
     let parent = path.parent().context("worktree path has no parent")?;
     fs::create_dir_all(parent).with_context(|| format!("could not create {}", parent.display()))?;
+    // SECURITY: `.claude` is repository content and may be a junction/symlink in
+    // a downloaded repository. Refuse to create the worktree if the resolved
+    // parent escaped the repository root.
+    let parent_real = fs::canonicalize(parent)
+        .with_context(|| format!("could not resolve {}", parent.display()))?;
+    let repo_real = fs::canonicalize(&repo_absolute)
+        .with_context(|| format!("could not resolve {}", repo_absolute.display()))?;
+    if !parent_real.starts_with(&repo_real) {
+        bail!(
+            "Refusing to create a worktree outside {}: {} resolves to {}",
+            display_path(&repo_real).display(),
+            parent.display(),
+            parent_real.display()
+        );
+    }
+    // Drop admin entries whose working directories vanished; otherwise a stale
+    // registration can make `worktree add` fail for a name that is otherwise free.
+    let _ = git(&["worktree", "prune"], &repo_root);
     // `-B` resets the branch if it survived an earlier directory removal, which
     // is what legacy relies on when reusing a named worktree.
     let path_text = path.to_string_lossy().into_owned();
-    let output = git(
-        &["worktree", "add", "-B", &branch, &path_text, "HEAD"],
+    let output = git_with_lock_retry(
+        &["worktree", "add", "-B", &branch, "--", &path_text, "HEAD"],
         &repo_root,
     )?;
     if !output.status.success() {
-        bail!(
-            "git worktree add failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        // No orphaned directory on a partial `add`: remove only empty
+        // directories this call could have created, never anything with content.
+        remove_empty_dirs(&path, &repo_absolute);
+        let _ = git(&["worktree", "prune"], &repo_root);
+        bail!("git worktree add failed: {stderr}");
     }
     let head = rev_parse_head(&path);
     Ok((path, branch, head, false))
+}
+
+/// Remove `start` and its ancestors while they are empty and still inside
+/// `stop`. `remove_dir` is the only primitive used: a directory with any content
+/// stops the walk, so no user file is ever deleted.
+fn remove_empty_dirs(start: &Path, stop: &Path) {
+    let stop = absolute_path(stop);
+    let mut current = Some(absolute_path(start));
+    while let Some(directory) = current {
+        if directory == stop || !directory.starts_with(&stop) {
+            break;
+        }
+        if fs::remove_dir(&directory).is_err() {
+            break;
+        }
+        current = directory.parent().map(Path::to_path_buf);
+    }
 }
 
 /// `countWorktreeChanges`: `(uncommitted files, commits since the baseline)`.
@@ -452,7 +654,17 @@ pub fn count_worktree_changes(
     worktree_path: &Path,
     original_head_commit: Option<&str>,
 ) -> Result<Option<(usize, usize)>> {
-    let status = git(&["status", "--porcelain"], worktree_path)?;
+    // A worktree directory that vanished makes `git` fail to spawn (the cwd no
+    // longer exists). That is exactly the "state cannot be trusted" answer, not
+    // an error the caller must abort on: `exit` still needs to prune the stale
+    // registration when the user supplied `discard_changes`.
+    let status = match git(
+        &["--no-optional-locks", "status", "--porcelain"],
+        worktree_path,
+    ) {
+        Ok(output) => output,
+        Err(_) => return Ok(None),
+    };
     if !status.status.success() {
         return Ok(None);
     }
@@ -465,8 +677,16 @@ pub fn count_worktree_changes(
         // the commit count is unknowable. Fail closed rather than claim 0.
         return Ok(None);
     };
+    if !is_valid_git_sha(baseline) {
+        // A tampered transcript must not turn the rev-list argument into an
+        // option (e.g. `--all..HEAD`).
+        return Ok(None);
+    }
     let range = format!("{baseline}..HEAD");
-    let rev_list = git(&["rev-list", "--count", range.as_str()], worktree_path)?;
+    let rev_list = match git(&["rev-list", "--count", range.as_str()], worktree_path) {
+        Ok(output) => output,
+        Err(_) => return Ok(None),
+    };
     if !rev_list.status.success() {
         return Ok(None);
     }
@@ -483,9 +703,11 @@ fn remove_worktree(repository: &Path, path: &Path, force: bool) -> Result<()> {
     if force {
         args.push("--force");
     }
+    // End option parsing: the recorded path must never be read as a flag.
+    args.push("--");
     let path_text = path.to_string_lossy().into_owned();
     args.push(&path_text);
-    let output = git(&args, repository)?;
+    let output = git_with_lock_retry(&args, repository)?;
     if !output.status.success() {
         bail!(
             "git worktree remove failed: {}",
@@ -493,6 +715,76 @@ fn remove_worktree(repository: &Path, path: &Path, force: bool) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Paths `git worktree list` reports for this repository, normalized so Windows
+/// forward-slash output compares equal to the native recorded form.
+fn registered_worktree_paths(repository: &Path) -> Result<Vec<PathBuf>> {
+    let output = git(&["worktree", "list", "--porcelain"], repository)?;
+    if !output.status.success() {
+        bail!(
+            "git worktree list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.trim_end_matches('\r').strip_prefix("worktree "))
+        .map(|path| absolute_path(display_path(Path::new(path.trim())).as_path()))
+        .collect())
+}
+
+fn is_registered_worktree(repository: &Path, path: &Path) -> Result<bool> {
+    let target = path_identity(path);
+    Ok(registered_worktree_paths(repository)?
+        .iter()
+        .any(|candidate| path_identity(candidate) == target))
+}
+
+/// Delete only the branch this tool derives for the recorded slug. A forged
+/// `worktree_branch` ("main", "release", …) is ignored instead of deleting a
+/// user branch.
+fn delete_worktree_branch(record: &WorktreeSession, repository: &Path) {
+    let Some(branch) = record.worktree_branch.as_deref() else {
+        return;
+    };
+    let expected = match validate_worktree_slug(&record.worktree_name) {
+        Ok(()) => worktree_branch_name(&record.worktree_name),
+        Err(error) => {
+            crate::diagnostics::log_for_debugging(
+                &format!(
+                    "Could not delete worktree branch {branch}: invalid worktree name {:?}: {error}",
+                    record.worktree_name
+                ),
+                crate::diagnostics::DebugLogLevel::Error,
+            );
+            return;
+        }
+    };
+    if branch != expected || !is_safe_branch_name(branch) {
+        crate::diagnostics::log_for_debugging(
+            &format!(
+                "Refusing to delete unexpected worktree branch {branch} for worktree {:?}",
+                record.worktree_name
+            ),
+            crate::diagnostics::DebugLogLevel::Error,
+        );
+        return;
+    }
+    match git(&["branch", "-D", "--", branch], repository) {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => crate::diagnostics::log_for_debugging(
+            &format!(
+                "Could not delete worktree branch {branch}: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            crate::diagnostics::DebugLogLevel::Error,
+        ),
+        Err(error) => crate::diagnostics::log_for_debugging(
+            &format!("Could not delete worktree branch {branch}: {error}"),
+            crate::diagnostics::DebugLogLevel::Error,
+        ),
+    }
 }
 
 /// `executeWorktreeRemoveHook` (`src/utils/hooks.ts:4960-5003`): run every
@@ -649,26 +941,52 @@ fn remove_recorded_worktree(
             },
         );
     }
+    // The git arm is the only arm that deletes anything, so it is the only one
+    // that must prove the record still names a tree this tool owns.
+    ensure_contained_worktree(repository, &record.worktree_name, worktree_path)?;
+    if !worktree_path.exists() {
+        // The directory is already gone. Prune the admin entry (when one exists)
+        // so the next `worktree add` for this slug is not blocked by a dangling
+        // registration, and drop the branch only when that registration proves
+        // this tool created it.
+        let registered = is_registered_worktree(repository, worktree_path)?;
+        if registered {
+            crate::diagnostics::log_for_debugging(
+                &format!(
+                    "Worktree directory {} is already gone; pruning its registration",
+                    worktree_path.display()
+                ),
+                crate::diagnostics::DebugLogLevel::Warn,
+            );
+            let _ = git(&["worktree", "prune"], repository);
+            delete_worktree_branch(record, repository);
+        } else {
+            crate::diagnostics::log_for_debugging(
+                &format!(
+                    "Worktree directory {} and its registration are already gone; leaving branch {:?} untouched",
+                    worktree_path.display(),
+                    record.worktree_branch
+                ),
+                crate::diagnostics::DebugLogLevel::Warn,
+            );
+            let _ = git(&["worktree", "prune"], repository);
+        }
+        return Ok(RemovalOutcome::GitRemoved);
+    }
+    if !is_registered_worktree(repository, worktree_path)? {
+        // A directory under the managed root that git does not list is not ours:
+        // it may be leftover user data. Never `--force` it away.
+        bail!(
+            "Refusing to remove {}: it is not a registered worktree of {}",
+            worktree_path.display(),
+            repository.display()
+        );
+    }
     remove_worktree(repository, worktree_path, force)?;
     // `cleanupWorktree` deletes the temporary worktree branch after a
     // successful `git worktree remove` (`src/utils/worktree.ts:869-884`); a
     // failure is logged, never raised, so the exit still reports success.
-    if let Some(branch) = record.worktree_branch.as_deref() {
-        match git(&["branch", "-D", branch], repository) {
-            Ok(output) if output.status.success() => {}
-            Ok(output) => crate::diagnostics::log_for_debugging(
-                &format!(
-                    "Could not delete worktree branch {branch}: {}",
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-                crate::diagnostics::DebugLogLevel::Error,
-            ),
-            Err(error) => crate::diagnostics::log_for_debugging(
-                &format!("Could not delete worktree branch {branch}: {error}"),
-                crate::diagnostics::DebugLogLevel::Error,
-            ),
-        }
-    }
+    delete_worktree_branch(record, repository);
     Ok(RemovalOutcome::GitRemoved)
 }
 
@@ -1752,6 +2070,211 @@ mod tests {
         assert!(existed2, "a second call resumes the same worktree");
         assert_eq!(path2, path);
         assert!(create_worktree(&repo, "bad name").is_err());
+    }
+
+    #[test]
+    fn create_worktree_reclaims_an_empty_leftover_but_never_foreign_content() {
+        let (_dir, repo) = repository();
+        let worktrees = plain(&repo).join(".claude").join("worktrees");
+        let leftover = worktrees.join("leftover");
+        fs::create_dir_all(&leftover).unwrap();
+        let (path, _, head, existed) = create_worktree(&repo, "leftover").unwrap();
+        assert!(!existed);
+        assert!(head.is_some());
+        assert_eq!(path, leftover);
+        assert!(path.join(".git").exists());
+
+        let foreign = worktrees.join("foreign");
+        fs::create_dir_all(&foreign).unwrap();
+        fs::write(foreign.join("keep.txt"), "user data\n").unwrap();
+        let error = create_worktree(&repo, "foreign").unwrap_err().to_string();
+        assert!(
+            error.contains("already exists and is not a git worktree"),
+            "{error}"
+        );
+        assert!(
+            foreign.join("keep.txt").is_file(),
+            "a non-empty directory must never be deleted"
+        );
+    }
+
+    #[test]
+    fn create_worktree_refuses_a_damaged_git_marker() {
+        let (_dir, repo) = repository();
+        let path = plain(&repo)
+            .join(".claude")
+            .join("worktrees")
+            .join("damaged");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(".git"), "gitdir: C:\\missing\\nowhere\n").unwrap();
+        let error = create_worktree(&repo, "damaged").unwrap_err().to_string();
+        assert!(error.contains("not a usable git worktree"), "{error}");
+        assert!(
+            path.join(".git").is_file(),
+            "the damaged marker is left alone"
+        );
+    }
+
+    #[test]
+    fn a_slug_that_looks_like_an_option_is_still_a_plain_worktree() {
+        let (_dir, repo) = repository();
+        let (path, branch, _, existed) = create_worktree(&repo, "-rf").unwrap();
+        assert!(!existed);
+        assert_eq!(path.file_name().and_then(|name| name.to_str()), Some("-rf"));
+        assert_eq!(branch, "worktree--rf");
+        assert!(path.join(".git").exists());
+        // `--` in add and remove keeps the value out of option parsing.
+        remove_worktree(&plain(&repo), &path, true).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn count_worktree_changes_treats_a_non_sha_baseline_as_unknown() {
+        let (_dir, repo) = repository();
+        let (path, _, _, _) = create_worktree(&repo, "baseline").unwrap();
+        assert_eq!(count_worktree_changes(&path, Some("--all")).unwrap(), None);
+        assert_eq!(count_worktree_changes(&path, Some("abc")).unwrap(), None);
+        let head = rev_parse_head(&path).expect("fresh worktree has HEAD");
+        assert!(
+            count_worktree_changes(&path, Some(&head))
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn lock_contention_is_detected_but_real_failures_are_not_retried() {
+        assert!(is_transient_git_lock(
+            "fatal: Unable to create 'C:/repo/.git/index.lock': File exists."
+        ));
+        assert!(is_transient_git_lock(
+            "fatal: Another git process seems to be running in this repository"
+        ));
+        assert!(is_transient_git_lock("error: could not lock config file"));
+        assert!(!is_transient_git_lock(
+            "fatal: 'C:/repo/x' is not a working tree"
+        ));
+    }
+
+    #[test]
+    fn concurrent_worktree_creation_in_one_repository_both_succeed() {
+        let (_dir, repo) = repository();
+        let first_repo = repo.clone();
+        let second_repo = repo.clone();
+        let first = std::thread::spawn(move || create_worktree(&first_repo, "concurrent-a"));
+        let second = std::thread::spawn(move || create_worktree(&second_repo, "concurrent-b"));
+        let first = first.join().unwrap().unwrap();
+        let second = second.join().unwrap().unwrap();
+        assert!(first.0.join(".git").exists(), "{:?}", first.0);
+        assert!(second.0.join(".git").exists(), "{:?}", second.0);
+        assert_ne!(first.1, second.1);
+        remove_worktree(&plain(&repo), &first.0, true).unwrap();
+        remove_worktree(&plain(&repo), &second.0, true).unwrap();
+    }
+
+    #[test]
+    fn exit_remove_cleans_a_stale_registration_whose_directory_vanished() {
+        let _process = crate::test_support::CwdGuard::hold();
+        let (_dir, repo) = repository();
+        let mut workspace = Workspace::new(&repo, &[]).unwrap();
+        let mut session = None;
+        enter(&mut workspace, &mut session, &json!({"name": "stale"}), "x").unwrap();
+        let worktree_path = PathBuf::from(session.clone().unwrap().worktree_path.clone());
+        fs::remove_dir_all(&worktree_path).unwrap();
+        assert!(!worktree_path.exists());
+
+        let message = exit(
+            &mut workspace,
+            &mut session,
+            &json!({"action": "remove", "discard_changes": true}),
+        )
+        .unwrap();
+        assert!(message.contains("Exited and removed worktree"), "{message}");
+        assert!(session.is_none());
+
+        let listed = Command::new("git")
+            .args(["branch", "--list"])
+            .current_dir(plain(&repo))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&listed.stdout);
+        assert!(
+            !text.contains("worktree-stale"),
+            "the stale branch registration must be pruned: {text}"
+        );
+    }
+
+    #[test]
+    fn exit_remove_refuses_a_forged_path_outside_the_managed_roots() {
+        let _process = crate::test_support::CwdGuard::hold();
+        let (_dir, repo) = repository();
+        let mut workspace = Workspace::new(&repo, &[]).unwrap();
+        let outside = crate::test_support::tempdir();
+        let victim = outside.path().join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep.txt"), "keep\n").unwrap();
+
+        let mut session = Some(WorktreeSession {
+            original_cwd: plain(&repo).to_string_lossy().into_owned(),
+            worktree_path: victim.to_string_lossy().into_owned(),
+            worktree_name: "forged".to_owned(),
+            worktree_branch: Some("worktree-forged".to_owned()),
+            original_branch: None,
+            original_head_commit: None,
+            repository: plain(&repo).to_string_lossy().into_owned(),
+            tmux_session_name: None,
+            hook_based: false,
+            session_id: None,
+        });
+        let error = exit(
+            &mut workspace,
+            &mut session,
+            &json!({"action": "remove", "discard_changes": true}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("Refusing to remove worktree outside"),
+            "{error}"
+        );
+        assert!(victim.join("keep.txt").is_file());
+        assert!(session.is_some(), "a refused removal keeps the session");
+    }
+
+    #[test]
+    fn exit_remove_never_deletes_a_branch_it_did_not_derive() {
+        let _process = crate::test_support::CwdGuard::hold();
+        let (_dir, repo) = repository();
+        let mut workspace = Workspace::new(&repo, &[]).unwrap();
+        let mut session = None;
+        enter(
+            &mut workspace,
+            &mut session,
+            &json!({"name": "branchguard"}),
+            "x",
+        )
+        .unwrap();
+        session.as_mut().unwrap().worktree_branch = Some("main".to_owned());
+        let worktree_path = PathBuf::from(session.clone().unwrap().worktree_path.clone());
+
+        exit(
+            &mut workspace,
+            &mut session,
+            &json!({"action": "remove", "discard_changes": true}),
+        )
+        .unwrap();
+        assert!(!worktree_path.exists());
+
+        let listed = Command::new("git")
+            .args(["branch", "--list"])
+            .current_dir(plain(&repo))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&listed.stdout);
+        assert!(
+            text.contains("main"),
+            "a forged record must not delete main: {text}"
+        );
     }
 
     #[test]

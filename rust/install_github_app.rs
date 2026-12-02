@@ -201,6 +201,49 @@ pub fn compare_url(repo: &str, base: &str, branch: &str) -> String {
     )
 }
 
+fn valid_secret_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+}
+
+fn looks_like_github_credential(value: &str) -> bool {
+    ["gho_", "ghu_", "ghs_", "ghr_", "ghp_", "github_pat_"]
+        .iter()
+        .any(|prefix| value.starts_with(prefix))
+}
+
+fn validate_secret_token(secret: &str, token: &str) -> Result<(), SetupError> {
+    if token != token.trim() {
+        return Err(SetupError::Secret(
+            "the secret value has leading or trailing whitespace".to_owned(),
+        ));
+    }
+    if secret == OAUTH_SECRET && looks_like_github_credential(token) {
+        return Err(SetupError::Secret(
+            "refusing to use a GitHub access token as CLAUDE_CODE_OAUTH_TOKEN; \
+             the workflow needs a Claude OAuth token from `claudex auth login` \
+             or `claudex setup-token`"
+                .to_owned(),
+        ));
+    }
+    if secret == OAUTH_SECRET && token.starts_with("sk-ant-api") {
+        return Err(SetupError::Secret(
+            "refusing to use an Anthropic API key as CLAUDE_CODE_OAUTH_TOKEN; \
+             the workflow's OAuth field needs a token from `claudex auth login` \
+             or `claudex setup-token`"
+                .to_owned(),
+        ));
+    }
+    if token.chars().any(char::is_control) {
+        return Err(SetupError::Secret(
+            "the secret value contains control characters".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// One `execFileNoThrow` result (`src/utils/execFileNoThrow.ts:27-44`): the
 /// call never throws, so a non-zero exit is data.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -309,6 +352,15 @@ pub fn setup_github_actions(
     plan: &SetupPlan,
 ) -> Result<SetupReport, SetupError> {
     use base64::Engine as _;
+
+    if !valid_secret_name(&plan.secret) {
+        return Err(SetupError::Secret(
+            "secret name must match ^[a-zA-Z0-9_]+$".to_owned(),
+        ));
+    }
+    if let Some(token) = plan.token.as_deref() {
+        validate_secret_token(&plan.secret, token)?;
+    }
 
     let repo = plan.repo.as_str();
     // Two separate `repos/<repo>` calls, as legacy makes them.
@@ -604,5 +656,61 @@ mod tests {
         assert!(url.contains("&body="));
         assert!(!url.contains(' '), "{url}");
         assert!(url.contains("%20") || url.contains('+'), "{url}");
+    }
+
+    #[test]
+    fn oauth_secret_rejects_a_github_access_token() {
+        let runner = RecordingGh {
+            outputs: std::cell::RefCell::new(std::collections::VecDeque::new()),
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+        let plan = SetupPlan {
+            repo: "owner/repo".to_owned(),
+            branch: "b".to_owned(),
+            secret: OAUTH_SECRET.to_owned(),
+            token: Some("gho_github_device_token".to_owned()),
+            skip_workflow: false,
+        };
+        let error = setup_github_actions(&runner, &plan).unwrap_err();
+        assert!(
+            matches!(error, SetupError::Secret(ref message) if message.contains("GitHub access token")),
+            "{error:?}"
+        );
+        assert!(
+            runner.calls.borrow().is_empty(),
+            "a cross-provider token must be refused before any gh call"
+        );
+
+        let api_key_plan = SetupPlan {
+            repo: "owner/repo".to_owned(),
+            branch: "b".to_owned(),
+            secret: OAUTH_SECRET.to_owned(),
+            token: Some("sk-ant-api03-api-key".to_owned()),
+            skip_workflow: false,
+        };
+        let error = setup_github_actions(&runner, &api_key_plan).unwrap_err();
+        assert!(
+            matches!(error, SetupError::Secret(ref message) if message.contains("API key")),
+            "{error:?}"
+        );
+        assert!(runner.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn setup_rejects_an_invalid_secret_name_before_gh_runs() {
+        let runner = RecordingGh {
+            outputs: std::cell::RefCell::new(std::collections::VecDeque::new()),
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+        let plan = SetupPlan {
+            repo: "owner/repo".to_owned(),
+            branch: "b".to_owned(),
+            secret: "BAD-NAME".to_owned(),
+            token: Some("sk-ant-valid".to_owned()),
+            skip_workflow: false,
+        };
+        let error = setup_github_actions(&runner, &plan).unwrap_err();
+        assert!(matches!(error, SetupError::Secret(_)), "{error:?}");
+        assert!(runner.calls.borrow().is_empty());
     }
 }

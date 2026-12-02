@@ -282,7 +282,7 @@ pub fn effective_context_window_size(
         Some(parsed) if parsed > 0 => context_window.min(parsed),
         _ => context_window,
     };
-    window - reserved
+    window.saturating_sub(reserved)
 }
 
 /// `getAutoCompactThreshold` (autoCompact.ts:72), including the
@@ -296,7 +296,7 @@ pub fn auto_compact_threshold(
 ) -> i64 {
     let effective =
         effective_context_window_size(context_window, max_output_tokens, window_override);
-    let autocompact_threshold = effective - AUTOCOMPACT_BUFFER_TOKENS;
+    let autocompact_threshold = effective.saturating_sub(AUTOCOMPACT_BUFFER_TOKENS);
     let Some(raw) = percent_override else {
         return autocompact_threshold;
     };
@@ -372,13 +372,13 @@ pub fn calculate_token_warning_state(
     };
 
     let percent_left = js_max_zero(js_round(
-        ((threshold - token_usage) as f64 / threshold as f64) * 100.0,
+        (threshold.saturating_sub(token_usage) as f64 / threshold as f64) * 100.0,
     ));
 
-    let warning_threshold = threshold - WARNING_THRESHOLD_BUFFER_TOKENS;
-    let error_threshold = threshold - ERROR_THRESHOLD_BUFFER_TOKENS;
+    let warning_threshold = threshold.saturating_sub(WARNING_THRESHOLD_BUFFER_TOKENS);
+    let error_threshold = threshold.saturating_sub(ERROR_THRESHOLD_BUFFER_TOKENS);
 
-    let default_blocking_limit = effective - MANUAL_COMPACT_BUFFER_TOKENS;
+    let default_blocking_limit = effective.saturating_sub(MANUAL_COMPACT_BUFFER_TOKENS);
     let blocking_limit = match blocking_limit_override {
         Some(parsed) if parsed > 0 => parsed,
         _ => default_blocking_limit,
@@ -529,14 +529,14 @@ pub fn calculate_tool_result_tokens(content: &Option<ToolResultContent>) -> i64 
     match content {
         None => 0,
         Some(ToolResultContent::Text(text)) => rough_token_count(text),
-        Some(ToolResultContent::Blocks(blocks)) => blocks
-            .iter()
-            .map(|block| match block {
+        Some(ToolResultContent::Blocks(blocks)) => blocks.iter().fold(0i64, |total, block| {
+            let tokens = match block {
                 ToolResultInner::Text(text) => rough_token_count(text),
                 ToolResultInner::Media => IMAGE_MAX_TOKEN_SIZE,
                 ToolResultInner::Ignored => 0,
-            })
-            .sum::<i64>(),
+            };
+            total.saturating_add(tokens)
+        }),
     }
 }
 
@@ -566,7 +566,9 @@ fn estimator_block_tokens(block: &EstimatorBlock) -> i64 {
 /// (measured: oracle-micro.json `combos["progress/attachment message types
 /// ignored"] = 0` and `["string-content-ignored"] = 0`).
 pub fn raw_message_tokens(blocks: &[EstimatorBlock]) -> i64 {
-    blocks.iter().map(estimator_block_tokens).sum::<i64>()
+    blocks.iter().fold(0i64, |total, block| {
+        total.saturating_add(estimator_block_tokens(block))
+    })
 }
 
 /// The `Math.ceil(totalTokens * (4 / 3))` pad of `estimateMessageTokens`.
@@ -588,10 +590,9 @@ pub fn pad_token_estimate(raw: i64) -> i64 {
 
 /// `estimateMessageTokens` (microCompact.ts:164).
 pub fn estimate_message_tokens(messages: &[Vec<EstimatorBlock>]) -> i64 {
-    let total = messages
-        .iter()
-        .map(|blocks| raw_message_tokens(blocks))
-        .sum::<i64>();
+    let total = messages.iter().fold(0i64, |total, blocks| {
+        total.saturating_add(raw_message_tokens(blocks))
+    });
     pad_token_estimate(total)
 }
 
@@ -1596,7 +1597,11 @@ impl PostCompactSectionSizes {
     /// `buildPostCompactMessages(result).length` — the fixed order of the
     /// five sections compact.ts:330-338 concatenates.
     pub fn total(&self) -> usize {
-        self.boundary + self.summary + self.keep + self.attachments + self.hook_results
+        self.boundary
+            .saturating_add(self.summary)
+            .saturating_add(self.keep)
+            .saturating_add(self.attachments)
+            .saturating_add(self.hook_results)
     }
 }
 
@@ -1626,7 +1631,7 @@ pub fn ptl_retry_drop_count(
             let mut acc: i64 = 0;
             let mut drops = 0usize;
             for weight in group_token_weights.iter().take(groups) {
-                acc += weight;
+                acc = acc.saturating_add(*weight);
                 drops += 1;
                 if acc >= gap {
                     break;
@@ -2080,10 +2085,9 @@ pub fn estimate_rich_messages_tokens(messages: &[crate::api::RichMessage]) -> i6
     let total = messages
         .iter()
         .filter(|msg| matches!(msg.role.as_str(), "user" | "assistant"))
-        .map(|msg| {
-            msg.content
-                .iter()
-                .map(|block| match block {
+        .fold(0i64, |total, msg| {
+            let message_tokens = msg.content.iter().fold(0i64, |total, block| {
+                let tokens = match block {
                     ContentBlock::Text(text) => rough_token_count(text),
                     ContentBlock::Reasoning(thinking) | ContentBlock::Thinking { thinking, .. } => {
                         rough_token_count(thinking)
@@ -2099,10 +2103,11 @@ pub fn estimate_rich_messages_tokens(messages: &[crate::api::RichMessage]) -> i6
                     ContentBlock::ToolResult(result) => rough_token_count(&result.content),
                     ContentBlock::ToolReferences { .. }
                     | ContentBlock::InstructionAttachment { .. } => 0,
-                })
-                .sum::<i64>()
-        })
-        .sum::<i64>();
+                };
+                total.saturating_add(tokens)
+            });
+            total.saturating_add(message_tokens)
+        });
     pad_token_estimate(total)
 }
 
@@ -2154,7 +2159,7 @@ pub fn maybe_time_based_microcompact(
                     // The old estimate cloned the whole result body into an
                     // `EstimatorBlock` just to measure it before overwriting it.
                     // A text result's estimate is exactly `rough_token_count`.
-                    tokens_saved += rough_token_count(&result.content);
+                    tokens_saved = tokens_saved.saturating_add(rough_token_count(&result.content));
                     result.content = TIME_BASED_MC_CLEARED_MESSAGE.to_owned();
                     cleared_count += 1;
                 }
@@ -2504,7 +2509,7 @@ pub fn calculate_messages_to_keep_index(
     let mut total_tokens: i64 = 0;
     let mut text_block_message_count: i64 = 0;
     for i in start_index..messages.len() {
-        total_tokens += weights[i];
+        total_tokens = total_tokens.saturating_add(weights[i]);
         if has_text_blocks(&messages[i]) {
             text_block_message_count += 1;
         }
@@ -2521,11 +2526,11 @@ pub fn calculate_messages_to_keep_index(
         return adjust_index_to_preserve_api_invariants(messages, start_index);
     }
 
-    let floor = last_boundary_index.map_or(0, |index| index + 1);
+    let floor = last_boundary_index.map_or(0, |index| index.saturating_add(1));
     let mut i = start_index;
     while i > floor {
         i -= 1;
-        total_tokens += weights[i];
+        total_tokens = total_tokens.saturating_add(weights[i]);
         if has_text_blocks(&messages[i]) {
             text_block_message_count += 1;
         }
@@ -2793,12 +2798,12 @@ pub fn session_memory_compaction_decision(
     // boundary entry is a `system` message, which the estimator skips; the
     // summary, kept messages, attachments and hook results are summed RAW and
     // padded once, not per message.
+    let kept_tokens = messages_to_keep.iter().fold(0i64, |total, index| {
+        total.saturating_add(input.raw_weights[*index])
+    });
     let raw_tokens = raw_message_tokens(&[EstimatorBlock::Text(summary_message.clone())])
-        + messages_to_keep
-            .iter()
-            .map(|index| input.raw_weights[*index])
-            .sum::<i64>()
-        + input.extra_raw_tokens;
+        .saturating_add(kept_tokens)
+        .saturating_add(input.extra_raw_tokens);
     let post_compact_token_count = pad_token_estimate(raw_tokens);
     if input
         .auto_compact_threshold
@@ -2876,7 +2881,7 @@ impl AutoCompactTracking {
     /// `if (tracking?.compacted) tracking.turnCounter++` (`query.ts:1524`).
     pub fn record_compacted_turn(&mut self) {
         if self.compacted {
-            self.turn_counter += 1;
+            self.turn_counter = self.turn_counter.saturating_add(1);
         }
     }
 
@@ -7181,5 +7186,79 @@ mod model_catalog_compact_differential_tests {
             model_thinking_budget_upper("claude-opus-4-6-preview"),
             64_000
         );
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+
+    #[test]
+    fn context_window_and_warning_math_saturate() {
+        assert_eq!(effective_context_window_size(i64::MIN, 0, None), i64::MIN);
+        assert_eq!(
+            effective_context_window_size(0, i64::MAX, None),
+            -MAX_OUTPUT_TOKENS_FOR_SUMMARY
+        );
+        assert_eq!(
+            auto_compact_threshold(0, i64::MAX, None, None),
+            -MAX_OUTPUT_TOKENS_FOR_SUMMARY - AUTOCOMPACT_BUFFER_TOKENS
+        );
+        let state = calculate_token_warning_state(i64::MAX, i64::MIN, 0, None, true, None, None);
+        assert!(state.percent_left.is_finite());
+        assert!(state.is_above_warning_threshold);
+        assert!(state.is_at_blocking_limit);
+    }
+
+    #[test]
+    fn estimator_accumulators_and_section_totals_saturate() {
+        assert_eq!(
+            pad_token_estimate(i64::MAX),
+            i64::MAX,
+            "float-to-int conversion saturates instead of wrapping"
+        );
+        assert_eq!(
+            PostCompactSectionSizes {
+                boundary: usize::MAX,
+                summary: 1,
+                keep: 1,
+                attachments: 1,
+                hook_results: 1,
+            }
+            .total(),
+            usize::MAX
+        );
+    }
+
+    #[test]
+    fn session_memory_post_compact_sum_saturates() {
+        let messages = vec![SmMessage::Other];
+        let uuids = vec!["u".to_owned()];
+        let weights = vec![1i64];
+        let raw_weights = vec![i64::MAX];
+        let boundaries = vec![false];
+        let decision = session_memory_compaction_decision(&SessionMemoryCompactionInput {
+            enabled: true,
+            messages: &messages,
+            uuids: &uuids,
+            weights: &weights,
+            raw_weights: &raw_weights,
+            compact_boundaries: &boundaries,
+            extra_raw_tokens: i64::MAX,
+            session_memory: Some("# Notes\nkept"),
+            session_memory_is_empty: false,
+            last_summarized_message_id: None,
+            config: &DEFAULT_SM_COMPACT_CONFIG,
+            last_boundary_index: Some(usize::MAX),
+            transcript_path: None,
+            session_memory_path: None,
+            auto_compact_threshold: None,
+        });
+        match decision {
+            SessionMemoryCompactDecision::Compact(result) => {
+                assert_eq!(result.post_compact_token_count, i64::MAX);
+            }
+            other => panic!("expected a compact decision, got {other:?}"),
+        }
     }
 }

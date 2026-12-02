@@ -1012,6 +1012,9 @@ impl SessionsWebSocket {
             self.log.debug("[SessionsWebSocket] Already connecting");
             return;
         }
+        if let Some(timer_id) = self.reconnect_timer.take() {
+            self.scheduler.cancel(timer_id);
+        }
         self.state = WebSocketState::Connecting;
 
         let base_url = websocket_base_url(&self.base_api_url);
@@ -1302,6 +1305,12 @@ impl SessionsWebSocket {
         self.session_not_found_retries = 0;
         self.close();
         self.reconnect_timer = Some(self.scheduler.schedule(FORCED_RECONNECT_DELAY_MS));
+    }
+}
+
+impl Drop for SessionsWebSocket {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -2653,6 +2662,18 @@ mod tests {
                 .debug_lines()
                 .contains(&"[SessionsWebSocket] Already connecting".to_string())
         );
+    }
+
+    #[test]
+    fn manual_connect_cancels_a_pending_reconnect_timer() {
+        let mut harness = WsHarness::new();
+        harness.open();
+        harness.ws.handle_close(1000);
+        let timer = harness.sched.pending_ids()[0];
+        harness.ws.connect();
+        assert!(harness.sched.cancelled().contains(&timer));
+        assert!(harness.sched.pending_ids().is_empty());
+        assert_eq!(harness.ws.state(), WebSocketState::Connecting);
     }
 
     #[test]

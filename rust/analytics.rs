@@ -64,6 +64,7 @@
 
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 
 // ---------------------------------------------------------------------------
 // Metadata shape (index.ts LogEventMetadata)
@@ -102,6 +103,17 @@ pub fn strip_proto_fields(metadata: Value) -> Value {
         }
     }
     Value::Object(kept)
+}
+
+/// Apply the shared log scrubber to an analytics payload. The metadata contract
+/// excludes free-form content, but callers can still pass a string by mistake;
+/// this is the sink-side backstop that keeps credentials, prompts, file bodies,
+/// terminal controls, and home paths out of a queued record.
+pub fn redact_analytics_metadata(metadata: &LogEventMetadata) -> LogEventMetadata {
+    match crate::error_log::redact_json_for_log(&Value::Object(metadata.clone())) {
+        Value::Object(redacted) => redacted,
+        _ => LogEventMetadata::new(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -882,6 +894,7 @@ pub fn build_datadog_record(
             all_data.insert(key.clone(), value.clone());
         }
     }
+    all_data = redact_analytics_metadata(&all_data);
     all_data.insert("userBucket".into(), Value::Number(ctx.user_bucket.into()));
 
     // Normalize MCP tool names to "mcp" — a per-server name would blow up
@@ -1044,7 +1057,7 @@ pub fn route_event(
         return None;
     }
 
-    let mut enriched = metadata.clone();
+    let mut enriched = redact_analytics_metadata(metadata);
     if let SampleDecision::Sampled(rate) = sample_decision {
         // Only a *positive* rate is recorded; `null` means log without
         // annotating, so no `sample_rate` key appears.
@@ -1115,12 +1128,26 @@ pub struct QueuedEvent {
 /// there is no event loop to yield to, and the ordering contract still holds.
 #[derive(Debug, Default)]
 pub struct EventQueue {
-    events: Vec<QueuedEvent>,
+    events: VecDeque<QueuedEvent>,
+    dropped_events: u64,
 }
 
+/// The pre-sink queue is a startup buffer, not durable storage. Keep the newest
+/// events and count evictions so a failure storm before attachment cannot grow
+/// memory without bound.
+pub const MAX_QUEUED_EVENTS: usize = 1024;
+
 impl EventQueue {
-    pub fn push(&mut self, event: QueuedEvent) {
-        self.events.push(event);
+    /// Returns `true` when the event was retained. At the cap the oldest event
+    /// is evicted, preserving drain order for everything still in the queue.
+    pub fn push(&mut self, event: QueuedEvent) -> bool {
+        self.events.push_back(event);
+        if self.events.len() > MAX_QUEUED_EVENTS {
+            self.events.pop_front();
+            self.dropped_events = self.dropped_events.saturating_add(1);
+            return false;
+        }
+        true
     }
 
     pub fn len(&self) -> usize {
@@ -1136,7 +1163,11 @@ impl EventQueue {
     /// so an event logged from inside a sink re-entry queues fresh rather
     /// than being visited twice.
     pub fn drain(&mut self) -> Vec<QueuedEvent> {
-        std::mem::take(&mut self.events)
+        self.events.drain(..).collect()
+    }
+
+    pub fn dropped_event_count(&self) -> u64 {
+        self.dropped_events
     }
 
     /// The `analytics_sink_attached` event that `USER_TYPE=ant` builds to
@@ -1150,6 +1181,12 @@ impl EventQueue {
             "queued_event_count".into(),
             Value::Number(self.events.len().into()),
         );
+        if self.dropped_events > 0 {
+            metadata.insert(
+                "queued_event_drop_count".into(),
+                Value::Number(self.dropped_events.into()),
+            );
+        }
         Some(QueuedEvent {
             event_name: "analytics_sink_attached".into(),
             metadata,
@@ -2411,16 +2448,16 @@ mod tests {
     #[test]
     fn queue_drains_in_logging_order_and_empties() {
         let mut queue = EventQueue::default();
-        queue.push(QueuedEvent {
+        assert!(queue.push(QueuedEvent {
             event_name: "first".into(),
             metadata: md(&[]),
             async_: false,
-        });
-        queue.push(QueuedEvent {
+        }));
+        assert!(queue.push(QueuedEvent {
             event_name: "second".into(),
             metadata: md(&[]),
             async_: true,
-        });
+        }));
         assert_eq!(queue.len(), 2);
         let drained = queue.drain();
         assert_eq!(drained.len(), 2);
@@ -2429,6 +2466,65 @@ mod tests {
         assert!(queue.is_empty());
         // Draining twice must not re-dispatch.
         assert!(queue.drain().is_empty());
+    }
+
+    #[test]
+    fn queue_is_bounded_and_counts_evicted_events() {
+        let mut queue = EventQueue::default();
+        for index in 0..(MAX_QUEUED_EVENTS + 3) {
+            queue.push(QueuedEvent {
+                event_name: index.to_string(),
+                metadata: md(&[]),
+                async_: false,
+            });
+        }
+        assert_eq!(queue.len(), MAX_QUEUED_EVENTS);
+        assert_eq!(queue.dropped_event_count(), 3);
+
+        let drained = queue.drain();
+        assert_eq!(drained.first().unwrap().event_name, "3");
+        assert_eq!(
+            drained.last().unwrap().event_name,
+            (MAX_QUEUED_EVENTS + 2).to_string(),
+            "drain preserves the surviving insertion order"
+        );
+    }
+
+    #[test]
+    fn analytics_payloads_never_carry_credentials_prompts_or_home_paths() {
+        let metadata = md(&[
+            ("apiKey", json!("sk-ant-abcdefghijklmnop")),
+            ("userPrompt", json!("private prompt")),
+            ("path", json!(r"C:\Users\alice\repo")),
+            ("_PROTO_raw_name", json!("unredacted-but-non-secret")),
+            ("safe", json!("keep")),
+        ]);
+
+        let routed = route_event(
+            "tengu_init",
+            &metadata,
+            SampleDecision::Unsampled,
+            true,
+            false,
+        )
+        .expect("not sampled out");
+
+        for payload in [routed.datadog.unwrap(), routed.first_party.unwrap()] {
+            assert_eq!(payload["apiKey"], "[REDACTED]");
+            assert_eq!(payload["userPrompt"], "[REDACTED]");
+            assert_eq!(payload["path"], "[REDACTED_PATH]");
+            assert_eq!(payload["safe"], "keep");
+        }
+
+        let TrackOutcome::Queued(record) =
+            build_datadog_record("tengu_init", &metadata, &md(&[]), &prod_ctx(), true)
+        else {
+            panic!("expected a queued record");
+        };
+        let json = record.to_json().to_string();
+        assert!(!json.contains("sk-ant-"), "{json}");
+        assert!(!json.contains("private prompt"), "{json}");
+        assert!(!json.contains("alice"), "{json}");
     }
 
     #[test]

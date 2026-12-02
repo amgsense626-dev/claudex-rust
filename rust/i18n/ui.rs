@@ -1,4 +1,4 @@
-use crate::i18n::{I18n, Locale};
+use crate::i18n::{I18n, Locale, truncate_to_width};
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
@@ -104,7 +104,10 @@ impl LanguageSelector {
             .split(dialog_area);
 
         // Render title
-        let title = self.i18n.t("menu.language");
+        let title = truncate_to_width(
+            &self.i18n.t("menu.language"),
+            usize::from(chunks[0].width.saturating_sub(2).max(1)),
+        );
         let title_widget = Paragraph::new(title)
             .style(
                 Style::default()
@@ -125,8 +128,10 @@ impl LanguageSelector {
                 let is_selected = i == self.selected_index;
                 let is_current = *locale == self.i18n.current_locale();
 
-                let prefix = if is_current { "● " } else { "  " };
-                let display = format!("{}{}", prefix, locale.native_name());
+                let display = truncate_to_width(
+                    &language_row_label(is_selected, is_current, locale.native_name()),
+                    usize::from(chunks[1].width.saturating_sub(2).max(1)),
+                );
 
                 let style = if is_selected {
                     Style::default()
@@ -190,6 +195,13 @@ pub fn create_language_menu_item(i18n: &I18n) -> String {
     format!("{}: {}", label, current)
 }
 
+/// A language row carries focus and selection as text, not colour alone.
+fn language_row_label(selected: bool, current: bool, native_name: &str) -> String {
+    let pointer = if selected { "\u{276f} " } else { "  " };
+    let marker = if current { "\u{25cf} " } else { "  " };
+    format!("{pointer}{marker}{native_name}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,5 +244,21 @@ mod tests {
         let key = KeyEvent::from(KeyCode::Up);
         let _ = selector.handle_key(key);
         assert_eq!(selector.selected_index(), initial_index);
+    }
+
+    #[test]
+    fn test_focus_and_current_language_have_text_markers() {
+        assert_eq!(
+            language_row_label(true, false, "English"),
+            "\u{276f}   English"
+        );
+        assert_eq!(
+            language_row_label(false, true, "English"),
+            "  \u{25cf} English"
+        );
+        assert_eq!(
+            language_row_label(true, true, "English"),
+            "\u{276f} \u{25cf} English"
+        );
     }
 }

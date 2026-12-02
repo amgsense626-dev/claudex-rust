@@ -159,7 +159,11 @@ pub(in crate::tty) fn file_code_line(
     line: &str,
     theme: &super::theme::Theme,
 ) -> Vec<Span<'static>> {
-    CodeInk::new(ext, theme).map_or_else(|| vec![Span::raw(line.to_owned())], |ink| ink.line(line))
+    let line = sanitize_markdown_text(line);
+    match CodeInk::new(ext, theme) {
+        Some(ink) => ink.line(&line),
+        None => vec![Span::raw(line.into_owned())],
+    }
 }
 
 /// The block-level shapes `formatToken` branches on, as far as this port
@@ -307,6 +311,7 @@ pub(crate) fn style_inline(text: &str) -> Vec<Span<'static>> {
 /// chat path passes the session theme; previews and the width-probe callers
 /// pass `None` and get the preserved ANSI fallback.
 fn style_inline_with(text: &str, theme: Option<&super::theme::Theme>) -> Vec<Span<'static>> {
+    let text = sanitize_markdown_text(text);
     let characters: Vec<char> = text.chars().collect();
     style_inline_at(
         &characters,
@@ -685,6 +690,8 @@ fn parse_rows(
     theme: Option<&super::theme::Theme>,
     lead: Lead,
 ) -> Vec<StyledRow> {
+    let text = sanitize_markdown_text(text);
+    let text = text.as_ref();
     let mut rows: Vec<StyledRow> = Vec::new();
     if lead.first.is_none()
         && lead.fence.is_none()
@@ -776,6 +783,7 @@ fn parse_rows(
             // recorded in the module header, not hidden in code.
             let paragraph_successor = atx_heading(line).is_none()
                 && fence_marker(line).is_none()
+                && html_block_start(line).is_none()
                 && !line.trim_start().starts_with('>')
                 && list_item(line).is_none();
             if table.is_none()
@@ -804,6 +812,33 @@ fn parse_rows(
             previous_blank = true;
             continue;
         }
+        // HTML block: marked emits the block's raw text as one token, so none
+        // of the Markdown-looking lines inside it (headings, emphasis, table
+        // delimiters, fences) are interpreted. Type-1/2/3/4/5 blocks run to
+        // their own terminator; type-6 block tags run to the next blank line.
+        if let Some(end) = html_block_start(line) {
+            loop {
+                let raw = lines[index];
+                rows.push(StyledRow {
+                    block: Block::Plain,
+                    spans: vec![Span::raw(raw.to_owned())],
+                });
+                index += 1;
+                if html_block_ends(raw, end) {
+                    break;
+                }
+                if index >= lines.len() {
+                    break;
+                }
+                if end == HtmlBlockEnd::BlankLine
+                    && lines.get(index).is_none_or(|next| next.trim().is_empty())
+                {
+                    break;
+                }
+            }
+            previous_blank = true;
+            continue;
+        }
         // ATX heading.
         if let Some(depth) = atx_heading(line) {
             let body = line
@@ -824,7 +859,7 @@ fn parse_rows(
         }
         // Setext heading: a `===` run converts the paragraph row built
         // directly above it (`markdown.ts` marked tokenizer; oracle
-        // `setext_h1`), and a `---` run of 3+ does the same for h2 (oracle
+        // `setext_h1`), and a `--` run of 2+ does the same for h2 (oracle
         // `setext_h2`) — but only when that above-line is a non-blank
         // paragraph line, and for `-` only when the *previous source line*
         // was not blank (a blank above makes it an hr: oracle
@@ -878,8 +913,8 @@ fn parse_rows(
         // with no bar (oracle `blockquote`, `quote_lazy`). A lazy continuation
         // line (no `>` marker) is folded into this quote's paragraph by the
         // run below.
-        if line.trim_start().starts_with('>') {
-            let body = line.trim_start()[1..].trim_start().to_owned();
+        if let Some((quote_depth, body)) = quote_body(line) {
+            let body = body.to_owned();
             if body.trim().is_empty() {
                 rows.push(StyledRow {
                     block: Block::Quote { bar: false },
@@ -887,9 +922,13 @@ fn parse_rows(
                 });
             } else {
                 let italic = Style::default().add_modifier(Modifier::ITALIC);
+                let mut spans = patch_all(style_inline_with(&body, theme), italic);
+                if let Some(bar) = nested_quote_bar(quote_depth, theme) {
+                    spans.insert(0, bar);
+                }
                 rows.push(StyledRow {
                     block: Block::Quote { bar: true },
-                    spans: patch_all(style_inline_with(&body, theme), italic),
+                    spans,
                 });
             }
             index += 1;
@@ -911,9 +950,13 @@ fn parse_rows(
                 if let Some((token, next)) = parse_table(&lines, index) {
                     let italic = Style::default().add_modifier(Modifier::ITALIC);
                     for cells in format_token_table_lines(&token) {
+                        let mut spans = patch_all(cells, italic);
+                        if let Some(bar) = nested_quote_bar(quote_depth, theme) {
+                            spans.insert(0, bar);
+                        }
                         rows.push(StyledRow {
                             block: Block::Quote { bar: true },
-                            spans: patch_all(cells, italic),
+                            spans,
                         });
                     }
                     index = next;
@@ -939,9 +982,13 @@ fn parse_rows(
                 while index < lines.len() && is_lazy_quote_continuation(lines[index]) {
                     let italic = Style::default().add_modifier(Modifier::ITALIC);
                     let cont = lines[index].trim_start();
+                    let mut spans = patch_all(style_inline_with(cont, theme), italic);
+                    if let Some(bar) = nested_quote_bar(quote_depth, theme) {
+                        spans.insert(0, bar);
+                    }
                     rows.push(StyledRow {
                         block: Block::Quote { bar: true },
-                        spans: patch_all(style_inline_with(cont, theme), italic),
+                        spans,
                     });
                     index += 1;
                 }
@@ -1340,9 +1387,10 @@ fn closes_fence(line: &str, marker: u8, minimum_length: usize) -> bool {
 
 /// A `===`/`---` underline converts the paragraph row built directly above
 /// it into a heading, marked's rule as the oracle pins it (`setext_h1`:
-/// `Title\n=====`; `setext_h2`: `Title\n-----`). A `---` run of only 2 is
-/// not setext (marked requires 3 for the underline to win over the list/hr
-/// tokenizers). `=` under anything renders nothing in the oracle's path
+/// `Title\n=====`; `setext_h2`: `Title\n-----`). A single `-` is the list
+/// tokenizer's empty-list marker, so the underline needs at least two; a
+/// three-dash line after a blank is an hr, which `previous_blank` distinguishes
+/// from the paragraph case. `=` under anything renders nothing in the oracle's path
 /// except under text, and `---` under a *blank* line is an hr, which the
 /// caller checks next — `previous_blank` distinguishes them.
 fn setext_depth(line: &str, rows: &[StyledRow], previous_blank: bool) -> Option<usize> {
@@ -1376,6 +1424,35 @@ fn is_indented_code(line: &str) -> bool {
     line.starts_with("    ") || line.starts_with('\t')
 }
 
+/// Consume every leading `>` marker on one line and return the nesting depth
+/// with the remaining content. CommonMark permits up to three spaces before the
+/// first marker; a tab or four spaces makes the line indented code instead.
+fn quote_body(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    if trimmed.is_empty() || line.len() - trimmed.len() > 3 || !trimmed.starts_with('>') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut rest = trimmed;
+    while let Some(after_marker) = rest.strip_prefix('>') {
+        depth += 1;
+        rest = after_marker.trim_start();
+    }
+    Some((depth, rest))
+}
+
+/// The extra bars for a nested quote. The first bar is supplied by the row's
+/// `Block::Quote` chrome; each deeper marker is body content so it still reaches
+/// the transcript without changing the block type every caller matches on.
+fn nested_quote_bar(depth: usize, theme: Option<&super::theme::Theme>) -> Option<Span<'static>> {
+    (depth > 1).then(|| {
+        Span::styled(
+            format!("{QUOTE_BAR} ").repeat(depth - 1),
+            theme.map_or_else(Style::default, quote_bar_style),
+        )
+    })
+}
+
 /// Whether `line` is a LAZY CONTINUATION of an open blockquote: a non-blank
 /// line that is not itself a block start, so marked folds it into the quote's
 /// own paragraph (see the loop in [`styled_rows`]). Excludes every branch the
@@ -1390,7 +1467,11 @@ fn is_lazy_quote_continuation(line: &str) -> bool {
     if t.starts_with('>') {
         return false;
     }
-    if fence_marker(line).is_some() || is_hr(line) || atx_heading(line).is_some() {
+    if fence_marker(line).is_some()
+        || is_hr(line)
+        || atx_heading(line).is_some()
+        || html_block_start(line).is_some()
+    {
         return false;
     }
     if list_item(line).is_some() || is_indented_code(line) {
@@ -1415,6 +1496,161 @@ fn is_hr(line: &str) -> bool {
     compact.len() >= 3
         && matches!(compact.chars().next(), Some('-' | '*' | '_'))
         && compact.chars().all(|c| Some(c) == compact.chars().next())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HtmlBlockEnd {
+    BlankLine,
+    Marker(&'static str),
+    RawTag(&'static str),
+}
+
+/// CommonMark's type-6 block tag names. Inline tags (`span`, `b`, …) are not
+/// block starts; a line carrying one keeps flowing through the inline scanner.
+const HTML_BLOCK_TAGS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "base",
+    "basefont",
+    "blockquote",
+    "body",
+    "caption",
+    "center",
+    "col",
+    "colgroup",
+    "dd",
+    "details",
+    "dialog",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "frame",
+    "frameset",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hr",
+    "html",
+    "iframe",
+    "legend",
+    "li",
+    "link",
+    "main",
+    "menu",
+    "menuitem",
+    "nav",
+    "noframes",
+    "ol",
+    "optgroup",
+    "option",
+    "p",
+    "param",
+    "search",
+    "section",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "ul",
+];
+
+/// The HTML block forms the transcript must not let its inline scanner rewrite.
+/// Type 1 raw-text tags and comment/processing/declaration/CDATA blocks run to
+/// their terminator; type-6 block tags run to the next blank line. Up to three
+/// leading spaces are allowed, exactly like the other block starters.
+fn html_block_start(line: &str) -> Option<HtmlBlockEnd> {
+    let trimmed = line.trim_start_matches(' ');
+    if trimmed.is_empty() || line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    if trimmed.starts_with("<!--") {
+        return Some(HtmlBlockEnd::Marker("-->"));
+    }
+    if trimmed.starts_with("<?") {
+        return Some(HtmlBlockEnd::Marker("?>"));
+    }
+    if trimmed.starts_with("<![CDATA[") {
+        return Some(HtmlBlockEnd::Marker("]]>"));
+    }
+    if trimmed.starts_with("<!")
+        && trimmed
+            .as_bytes()
+            .get(2)
+            .is_some_and(u8::is_ascii_uppercase)
+    {
+        return Some(HtmlBlockEnd::Marker(">"));
+    }
+    let after = trimmed.strip_prefix('<')?;
+    let closing = after.starts_with('/');
+    let after = after.strip_prefix('/').unwrap_or(after);
+    let name_len = after
+        .bytes()
+        .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        .count();
+    if name_len == 0 {
+        return None;
+    }
+    let name = &after[..name_len];
+    let rest = &after[name_len..];
+    let boundary = rest.is_empty()
+        || rest.chars().next().is_some_and(|character| {
+            character.is_ascii_whitespace() || matches!(character, '>' | '/')
+        });
+    if !boundary {
+        return None;
+    }
+    if !closing {
+        for (tag, terminator) in [
+            ("script", "</script>"),
+            ("pre", "</pre>"),
+            ("style", "</style>"),
+            ("textarea", "</textarea>"),
+        ] {
+            if name.eq_ignore_ascii_case(tag) {
+                return Some(HtmlBlockEnd::RawTag(terminator));
+            }
+        }
+    }
+    HTML_BLOCK_TAGS
+        .iter()
+        .any(|tag| name.eq_ignore_ascii_case(tag))
+        .then_some(HtmlBlockEnd::BlankLine)
+}
+
+fn html_block_ends(line: &str, end: HtmlBlockEnd) -> bool {
+    match end {
+        HtmlBlockEnd::BlankLine => line.trim().is_empty(),
+        HtmlBlockEnd::Marker(marker) => line.contains(marker),
+        HtmlBlockEnd::RawTag(tag) => contains_ascii_case_insensitive(line, tag),
+    }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    needle.is_empty()
+        || (haystack.len() >= needle.len()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle)))
 }
 
 /// Greedy word wrap over styled spans, the same break rule `wrap_words`
@@ -1448,13 +1684,21 @@ pub(crate) fn wrap_styled(spans: &[Span<'static>], room: usize) -> Vec<Vec<Span<
     if room == 0 || spans.iter().all(|span| span.content.is_empty()) {
         return Vec::new();
     }
+    // A span is the renderer's own style carrier; escape bytes in its content
+    // are model/tool text, not formatting. Remove them before the ANSI bridge
+    // below sees them, otherwise an OSC/CSI sequence would be re-interpreted as
+    // styling or measured as visible columns.
+    let spans = strip_ansi_spans(spans);
+    if spans.iter().all(|span| span.content.is_empty()) {
+        return Vec::new();
+    }
     // Legacy Ink measures and breaks the *ANSI* string: `render-node-to-output`
     // turns each styled run into SGR-decorated text, then `wrap-text.ts` calls
     // `wrapAnsi(text, width, { trim: false, hard: true })` (Bun 1.4.0's native
     // implementation). Encoding the spans and replaying the oracle-pinned
     // wrapper is what makes the row breaks match, including trim:false's
     // separator-only rows, which the previous hand-rolled packer dropped.
-    let ansi = spans_to_ansi(spans);
+    let ansi = spans_to_ansi(&spans);
     ansi_to_rows(&super::wrap::wrap(&ansi, room))
 }
 
@@ -1854,65 +2098,131 @@ pub(crate) fn band_styled_rows_from(
     out
 }
 
-/// Remove ANSI escape sequences from a styled run, keeping each surviving
+/// Remove terminal control sequences from a styled run, keeping each surviving
 /// character's style.
 ///
 /// Only the sequences `Span::width` would otherwise mis-measure matter, but
-/// stripping the whole CSI/OSC family is simpler and matches
+/// stripping the whole escape family is simpler and matches
 /// `tty::strip_ansi_sequences` (`tty.rs:8644`) in intent. `ESC` alone (a bare
-/// 0x1B with no sequence) is dropped too: it draws nothing.
-#[allow(dead_code)]
+/// 0x1B with no sequence) is dropped too: it draws nothing. This covers CSI,
+/// OSC, DCS/SOS/PM/APC string controls (both 7-bit `ESC …` and 8-bit C1 forms),
+/// and their `BEL`/`ST` terminators.
 fn strip_ansi_chars(flat: Vec<StyledChar>) -> Vec<StyledChar> {
     let mut out: Vec<StyledChar> = Vec::with_capacity(flat.len());
     let mut index = 0usize;
     while index < flat.len() {
         let (character, style) = flat[index];
-        if character != '\u{1b}' {
-            out.push((character, style));
-            index += 1;
-            continue;
-        }
-        index += 1;
-        match flat.get(index).map(|(c, _)| *c) {
-            // CSI: `ESC [ params… final` where final is 0x40..=0x7E.
-            Some('[') => {
+        match character {
+            '\u{1b}' => {
                 index += 1;
-                while index < flat.len() {
-                    let (c, _) = flat[index];
-                    index += 1;
-                    if ('\u{40}'..='\u{7e}').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            // OSC: `ESC ] … BEL` or `… ESC \`.
-            Some(']') => {
-                index += 1;
-                while index < flat.len() {
-                    let (c, _) = flat[index];
-                    index += 1;
-                    if c == '\u{7}' {
-                        break;
-                    }
-                    if c == '\u{1b}' && flat.get(index).map(|(c, _)| *c) == Some('\\') {
+                match flat.get(index).map(|(c, _)| *c) {
+                    // CSI: `ESC [ params… final` where final is 0x40..=0x7E.
+                    Some('[') => {
                         index += 1;
-                        break;
+                        skip_csi_chars(&flat, &mut index);
                     }
+                    // OSC: `ESC ] … BEL` or `… ESC \`.
+                    Some(']') => {
+                        index += 1;
+                        skip_string_control_chars(&flat, &mut index);
+                    }
+                    // DCS, SOS, PM and APC are string controls too.
+                    Some('P' | 'X' | '^' | '_') => {
+                        index += 1;
+                        skip_string_control_chars(&flat, &mut index);
+                    }
+                    // Any other two-character escape: drop the introducer's partner.
+                    Some('\n' | '\t') => {}
+                    Some(_) => index += 1,
+                    None => {}
                 }
             }
-            // Any other two-character escape: drop the introducer's partner.
-            Some(_) => index += 1,
-            None => {}
+            // 8-bit C1 controls with a 7-bit CSI/OSC/string-control equivalent.
+            '\u{9b}' => {
+                index += 1;
+                skip_csi_chars(&flat, &mut index);
+            }
+            '\u{9d}' => {
+                index += 1;
+                skip_string_control_chars(&flat, &mut index);
+            }
+            '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => {
+                index += 1;
+                skip_string_control_chars(&flat, &mut index);
+            }
+            // Keep layout whitespace; drop every other C0/C1 control.
+            '\n' | '\t' => {
+                out.push((character, style));
+                index += 1;
+            }
+            character if character.is_control() => index += 1,
+            _ => {
+                out.push((character, style));
+                index += 1;
+            }
         }
     }
     out
 }
 
+fn skip_csi_chars(flat: &[StyledChar], index: &mut usize) {
+    while *index < flat.len() {
+        let (character, _) = flat[*index];
+        if ('\u{20}'..='\u{3f}').contains(&character) {
+            *index += 1;
+            continue;
+        }
+        if ('\u{40}'..='\u{7e}').contains(&character) {
+            *index += 1;
+            break;
+        }
+        break;
+    }
+}
+
+fn skip_string_control_chars(flat: &[StyledChar], index: &mut usize) {
+    while *index < flat.len() {
+        let (character, _) = flat[*index];
+        *index += 1;
+        if character == '\u{7}' {
+            break;
+        }
+        if character == '\u{1b}' && flat.get(*index).map(|(c, _)| *c) == Some('\\') {
+            *index += 1;
+            break;
+        }
+    }
+}
+
 /// [`strip_ansi_chars`] over spans, re-grouping runs that share a style.
-#[allow(dead_code)]
 fn strip_ansi_spans(spans: &[Span<'static>]) -> Vec<Span<'static>> {
     let cleaned = strip_ansi_chars(flatten_spans(spans));
     spans_from_flat(&cleaned, &[(0, cleaned.len())])
+}
+
+/// Sanitize model/tool text before it reaches the Markdown scanner.
+///
+/// The transcript's `display_text` already strips terminal sequences, but
+/// `markdown::styled_rows`, direct table parsing and `file_code_line` are also
+/// callable on raw tool output. Keeping this at the renderer boundary means an
+/// escape cannot become a styled span, a table-width character, or a fence
+/// delimiter merely because a caller skipped the UI pre-pass.
+fn sanitize_markdown_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text
+        .chars()
+        .any(|character| character.is_control() && !matches!(character, '\n' | '\t'))
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let flat: Vec<StyledChar> = text
+        .chars()
+        .map(|character| (character, Style::default()))
+        .collect();
+    let cleaned: String = strip_ansi_chars(flat)
+        .into_iter()
+        .map(|(character, _)| character)
+        .collect();
+    std::borrow::Cow::Owned(cleaned)
 }
 
 // ---------------------------------------------------------------------------
@@ -2111,6 +2421,7 @@ pub(crate) fn parse_table(lines: &[&str], start: usize) -> Option<(TableToken, u
             .chars()
             .take_while(|character| character.is_whitespace())
             .any(|character| character != ' ')
+        || html_block_start(header_line).is_some()
     {
         return None;
     }
@@ -4485,5 +4796,234 @@ mod tests {
                 "leading-whitespace divergence in `{name}`"
             );
         }
+    }
+
+    fn assert_no_terminal_controls(text: &str) {
+        assert!(
+            !text
+                .chars()
+                .any(|character| character.is_control() && !matches!(character, '\n' | '\t')),
+            "terminal control survived: {text:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_control_sequences_are_stripped_at_every_markdown_boundary() {
+        for attack in [
+            "\u{1b}]0;owned\u{7}",
+            "\u{1b}Pownership\u{1b}\\",
+            "\u{1b}_owned\u{1b}\\",
+            "\u{1b}Xowned\u{1b}\\",
+            "\u{1b}^owned\u{1b}\\",
+            "\u{9b}31m",
+            "\u{9d}0;owned\u{7}",
+            "\u{0}\u{8}\u{c}",
+        ] {
+            let inline = flatten(&style_inline(&format!("before {attack} after")));
+            assert_no_terminal_controls(&inline);
+            assert!(
+                inline.contains("before") && inline.contains("after"),
+                "{inline:?}"
+            );
+            assert!(!inline.contains("owned"), "{inline:?}");
+
+            let source =
+                format!("```rust\nlet s = \"{attack}\";\n```\n\n| h |\n|---|\n| {attack} |");
+            for row in styled_rows(&source) {
+                let text = flatten(&row.spans);
+                assert_no_terminal_controls(&text);
+                assert!(!text.contains("owned"), "{text:?}");
+            }
+
+            let wrapped = wrap_styled(&[Span::raw(format!("a{attack}b"))], 80);
+            assert_eq!(wrapped.len(), 1);
+            assert_no_terminal_controls(&flatten(&wrapped[0]));
+            assert_eq!(flatten(&wrapped[0]), "ab");
+
+            let theme = super::super::theme::Theme::from_name("dark");
+            let code = file_code_line("rs", &format!("let s = \"{attack}\";"), &theme);
+            assert_no_terminal_controls(&flatten(&code));
+            assert!(!flatten(&code).contains("owned"));
+        }
+
+        for truncated in ["\u{1b}", "\u{1b}[31"] {
+            let source = format!("```\n{truncated}\n**line**\n```");
+            let rows = styled_rows(&source);
+            assert_eq!(
+                rows.iter()
+                    .map(|row| flatten(&row.spans))
+                    .collect::<Vec<_>>(),
+                ["", "**line**"]
+            );
+            assert!(rows.iter().all(|row| row.block == Block::Code));
+        }
+    }
+
+    #[test]
+    fn html_blocks_are_raw_and_do_not_parse_markdown_inside_them() {
+        let rows = styled_rows("<div>\n# raw\n**raw**\n\n# styled `x`");
+        assert_eq!(
+            rows.iter()
+                .map(|row| flatten(&row.spans))
+                .collect::<Vec<_>>(),
+            ["<div>", "# raw", "**raw**", "", "styled x"]
+        );
+        assert_eq!(rows[0].block, Block::Plain);
+        assert_eq!(rows[1].block, Block::Plain);
+        assert_eq!(rows[2].block, Block::Plain);
+        assert!(matches!(rows[4].block, Block::Heading(1)));
+
+        let rows = styled_rows("<!--\n# hidden\n-->\n# shown `x`");
+        assert_eq!(
+            rows.iter()
+                .map(|row| flatten(&row.spans))
+                .collect::<Vec<_>>(),
+            ["<!--", "# hidden", "-->", "shown x"]
+        );
+        assert!(matches!(rows[3].block, Block::Heading(1)));
+
+        let rows = styled_rows("<script>\n# hidden\n\n**hidden**\n</script>\n**shown**");
+        assert_eq!(
+            rows.iter()
+                .map(|row| flatten(&row.spans))
+                .collect::<Vec<_>>(),
+            [
+                "<script>",
+                "# hidden",
+                "",
+                "**hidden**",
+                "</script>",
+                "shown"
+            ]
+        );
+        assert!(rows[5].spans.iter().any(|span| span.style == bold()));
+
+        // An HTML block ends a paragraph context: a following underline is an
+        // hr, not a setext heading that restyles the raw HTML line above it.
+        let rows = styled_rows("<!-- raw -->\n---");
+        assert_eq!(
+            rows.iter()
+                .map(|row| flatten(&row.spans))
+                .collect::<Vec<_>>(),
+            ["<!-- raw -->", "---"]
+        );
+        assert!(rows.iter().all(|row| row.block == Block::Plain));
+    }
+
+    #[test]
+    fn four_space_indented_html_and_quotes_stay_literal_code() {
+        let rows = styled_rows("text\n\n    <div>\n    **literal**");
+        assert_eq!(
+            rows.iter()
+                .map(|row| flatten(&row.spans))
+                .collect::<Vec<_>>(),
+            ["text", "", "<div>", "**literal**"]
+        );
+        assert!(rows[2..].iter().all(|row| row.block == Block::Plain));
+        assert!(
+            rows[2..]
+                .iter()
+                .flat_map(|row| &row.spans)
+                .all(|span| span.style == Style::default())
+        );
+
+        let rows = styled_rows("text\n\n    > literal");
+        assert_eq!(flatten(&rows[2].spans), "> literal");
+        assert_eq!(rows[2].block, Block::Plain);
+    }
+
+    #[test]
+    fn nested_quote_markers_keep_every_bar_and_the_same_inline_styles() {
+        assert_eq!(render_with_chrome("> > deep"), ["▎ ▎ deep"]);
+        assert_eq!(
+            render_with_chrome("> > first\nsecond"),
+            ["▎ ▎ first", "▎ ▎ second"]
+        );
+        let rows = styled_rows("> > **bold**");
+        assert_eq!(rows[0].block, Block::Quote { bar: true });
+        assert_eq!(flatten(&rows[0].spans), "▎ bold");
+        assert_eq!(
+            rows[0].spans[1].style,
+            italic().add_modifier(Modifier::BOLD)
+        );
+    }
+
+    #[test]
+    fn setext_underlines_accept_two_dashes_but_not_the_list_marker() {
+        let rows = styled_rows("text `x`\nTitle\n--\nnext");
+        assert!(matches!(rows[1].block, Block::Heading(2)));
+        assert_eq!(flatten(&rows[1].spans), "Title");
+
+        let rows = styled_rows("text `x`\nTitle\n-\nnext");
+        assert_eq!(
+            rows.iter()
+                .map(|row| flatten(&row.spans))
+                .collect::<Vec<_>>(),
+            ["text x", "Title", "-", "next"]
+        );
+        assert!(matches!(rows[1].block, Block::Plain));
+    }
+
+    #[test]
+    fn malformed_table_rows_pad_truncate_and_keep_escaped_wide_cells_safe() {
+        let lines = ["| a | b |", "|---|:-:|", "| 1 | 2 | 3 |", "| only |"];
+        let (token, next) = parse_table(&lines, 0).expect("two-column table");
+        assert_eq!(next, lines.len());
+        assert_eq!(token.header, ["a", "b"]);
+        assert_eq!(token.align, [None, Some(TableAlign::Center)]);
+        assert_eq!(
+            token.rows,
+            [
+                vec!["1".to_owned(), "2".to_owned()],
+                vec!["only".to_owned(), String::new()]
+            ]
+        );
+
+        let escaped = ["| a | b |", "|---|---|", "| x\\|y | z |"];
+        let (token, _) = parse_table(&escaped, 0).expect("escaped pipe table");
+        assert_eq!(token.rows[0], ["x|y", "z"]);
+
+        assert!(parse_table(&["| a | b |", "|---|"], 0).is_none());
+        assert!(parse_table(&["<div>", "|---|---|"], 0).is_none());
+
+        let md = "| h |\n|---|\n| 中🙂\u{1b}]0;owned\u{7} |";
+        let rows = message_rows(md, 12, &super::super::theme::Theme::from_name("dark"));
+        assert!(!rows.is_empty());
+        for row in &rows {
+            let text = flatten(&row.spans);
+            assert_no_terminal_controls(&text);
+            assert!(!text.contains("owned"));
+        }
+        assert!(rows.iter().any(|row| flatten(&row.spans).contains("中🙂")));
+
+        for width in 1..=24 {
+            let _ = table_lines(&token, width);
+        }
+    }
+
+    #[test]
+    fn fenced_code_keeps_tabs_wide_glyphs_and_three_space_fences_but_not_four() {
+        let source = "   ```rust\n\tlet s = \"\u{1b}]0;owned\u{7}中🙂\";\n   ```\n**after**";
+        let rows = styled_rows(source);
+        assert_eq!(rows[0].block, Block::Code);
+        let code = flatten(&rows[0].spans);
+        assert_eq!(code, "\tlet s = \"中🙂\";");
+        assert_no_terminal_controls(&code);
+        assert_eq!(rows[1].block, Block::Plain);
+        assert_eq!(flatten(&rows[1].spans), "after");
+        assert!(rows[1].spans.iter().any(|span| span.style == bold()));
+
+        let rows = styled_rows("    ```rust\n    let x = 1;\n    ```");
+        assert_eq!(
+            rows.iter()
+                .map(|row| flatten(&row.spans))
+                .collect::<Vec<_>>(),
+            ["```rust", "let x = 1;", "```"]
+        );
+        assert!(rows.iter().all(|row| row.block == Block::Plain));
+
+        let long = format!("```\n{}\n```", "中🙂".repeat(10_000));
+        let rows = styled_rows(&long);
+        assert_eq!(flatten(&rows[0].spans).chars().count(), 20_000);
     }
 }

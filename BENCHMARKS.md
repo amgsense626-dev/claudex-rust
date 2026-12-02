@@ -17,7 +17,9 @@ benches/
 ├── api_calls.rs       # API request/response serialization
 ├── commands.rs        # Command parsing and execution
 ├── compilation.rs     # Compilation time tracking
+├── concurrency.rs     # Concurrency and synchronization paths
 ├── mcp_tools.rs       # MCP tool call performance
+├── perf_monitoring.rs # Performance-monitoring overhead
 └── session_ops.rs     # Session management operations
 
 baseline_data/
@@ -41,6 +43,9 @@ results/                   # Benchmark results (gitignored)
 
 ## Running Benchmarks
 
+The `.sh` helpers and POSIX shell snippets below require Git Bash or WSL. The
+Cargo and `hyperfine` commands themselves also run from PowerShell.
+
 ### Quick Start
 
 ```bash
@@ -51,7 +56,7 @@ cargo bench
 cargo bench --bench api_calls
 
 # View HTML reports
-open target/criterion/report/index.html
+start target/criterion/report/index.html
 ```
 
 ### Complete Suite
@@ -120,7 +125,7 @@ Measured with **hyperfine**:
 ```bash
 hyperfine --warmup 3 --runs 50 'claudex --help'
 hyperfine --warmup 3 --runs 50 'claudex --version'
-hyperfine --warmup 3 --runs 50 'claudex list-sessions'
+hyperfine --warmup 3 --runs 50 'claudex session list'
 ```
 
 ### 4. Memory Usage
@@ -133,6 +138,7 @@ Track memory consumption:
 
 # Check binary size
 ls -lh target/release/claudex.exe
+# With CARGO_TARGET_DIR or --target-dir, use that target root instead.
 
 # Windows: Task Manager / Resource Monitor
 # Linux: valgrind --tool=massif
@@ -141,11 +147,14 @@ ls -lh target/release/claudex.exe
 
 ## Baseline Data
 
-Baselines recorded in `baseline_data/` with:
+Baseline files in `baseline_data/` carry:
 - Date and commit hash
 - System specifications
 - Rust version
-- Measured values
+- Measured values where recorded
+
+Some snapshot fields are still placeholders (`[TO BE MEASURED]` /
+`[TO BE RECORDED]`); treat those as open items, not recorded numbers.
 
 Update baselines after:
 - Major optimizations
@@ -156,14 +165,21 @@ Update baselines after:
 
 GitHub Actions workflow (`.github/workflows/benchmarks.yml`):
 
-- **On PR**: Compare against main branch
-- **On push to main**: Update baselines
-- **Nightly**: Regression detection report
+- **On PR**: Runs the Criterion suites, saves a `pr` baseline, checks out
+  `origin/main` for one `api_calls` comparison run, and uploads results
+- **On push to main**: Runs the same benchmark job and uploads artifacts
+- **Nightly**: Runs the benchmark job and a placeholder report job
+- **Baseline files**: The workflow does not commit updated `baseline_data/`
+  files; recording them remains a manual step
 
-Fails if:
+The documented regression thresholds are:
 - Performance degrades >10% without justification
 - Memory usage increases >15%
 - Compilation time increases >20%
+
+They are not enforced automatically yet: the PR regression step currently
+prints `Performance regression check: PASS` and contains a TODO for parsing
+Criterion results.
 
 ## Regression Detection
 

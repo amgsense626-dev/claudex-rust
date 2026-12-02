@@ -430,17 +430,19 @@ mod tests {
                 .is_some_and(|row| row.to_string().ends_with('\u{258c}')),
             "the last streamed row carries the live cursor: {answer_rows:?}"
         );
-        let full = "x".repeat(40);
+        // The assistant gutter consumes two cells, so 38 body cells is the
+        // first row that exactly fills this 40-column band.
+        let full = "x".repeat(38);
         band.apply(
             &mut Vec::new(),
             &TurnEvent::AssistantText(format!("\n{full}")),
         )
         .unwrap();
         let painted = band.block_parts();
-        let last = &painted.rows[painted.answer_rows - 1];
-        assert!(band_width(&last.to_string()) <= 40, "{last:?}");
+        let last = painted.rows[painted.answer_rows - 1].to_string();
+        assert_eq!(band_width(&last), 40, "{last:?}");
         assert!(
-            !last.to_string().ends_with('\u{258c}'),
+            !last.ends_with('\u{258c}'),
             "a row that fills the width must not reflow for the cursor"
         );
     }

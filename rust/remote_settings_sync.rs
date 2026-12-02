@@ -348,6 +348,36 @@ fn environment_inputs(
     }
 }
 
+const MAX_STORED_OAUTH_BYTES: u64 = 256 * 1024;
+
+fn read_oauth_document(config_dir: &Path) -> anyhow::Result<Value> {
+    let path = config_dir.join("oauth.json");
+    let contents = crate::auth::read_private_credential_file(
+        &path,
+        MAX_STORED_OAUTH_BYTES,
+        "OAuth credentials",
+        "run `claudex auth login` to replace the file",
+    )?;
+    serde_json::from_slice(&contents).map_err(|error| {
+        anyhow::anyhow!(
+            "invalid OAuth credentials {}; run `claudex auth login` to replace the file: {error}",
+            path.display()
+        )
+    })
+}
+
+fn stored_subscription_type(config_dir: &Path) -> Option<Option<String>> {
+    let record = read_oauth_document(config_dir).ok()?;
+    record
+        .get("subscriptionType")
+        .or_else(|| record.get("subscription_type"))
+        .map(|value| match value {
+            Value::Null => None,
+            Value::String(value) => Some(value.clone()),
+            _ => None,
+        })
+}
+
 /// The OAuth half of [`environment_inputs`], with legacy's `null` vs
 /// `undefined` distinction preserved in `subscription_type`.
 fn oauth_metadata(
@@ -368,22 +398,7 @@ fn oauth_metadata(
     let Some((token, scopes)) = crate::auth::settings_sync_oauth_tokens(&paths.claudex_home) else {
         return (None, Vec::new(), None);
     };
-    let subscription_type = std::fs::read_to_string(paths.claudex_home.join("oauth.json"))
-        .ok()
-        .and_then(|contents| {
-            let contents = contents.strip_prefix('\u{FEFF}').unwrap_or(&contents);
-            serde_json::from_str::<Value>(contents).ok()
-        })
-        .and_then(|record| {
-            record
-                .get("subscriptionType")
-                .or_else(|| record.get("subscription_type"))
-                .map(|value| match value {
-                    Value::Null => None,
-                    Value::String(value) => Some(value.clone()),
-                    _ => None,
-                })
-        });
+    let subscription_type = stored_subscription_type(&paths.claudex_home);
     (Some(token), scopes, subscription_type)
 }
 
@@ -1058,6 +1073,28 @@ mod tests {
             oauth_scopes: vec![CLAUDE_AI_INFERENCE_SCOPE.to_owned()],
             subscription_type: Some(Some("enterprise".to_owned())),
         }
+    }
+
+    #[test]
+    fn oauth_subscription_metadata_decrypts_stored_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = serde_json::json!({
+            "access_token": "encrypted-token",
+            "subscriptionType": "enterprise",
+        });
+        crate::auth::write_private_credential_file(
+            &dir.path().join("oauth.json"),
+            serde_json::to_string(&record).unwrap().as_bytes(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            stored_subscription_type(dir.path()),
+            Some(Some("enterprise".to_owned()))
+        );
+
+        std::fs::write(dir.path().join("oauth.json"), "{corrupt").unwrap();
+        assert_eq!(stored_subscription_type(dir.path()), None);
     }
 
     #[test]

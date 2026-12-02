@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "support/pty_lifecycle.rs"]
+mod lifecycle;
 #[path = "../rust/pty.rs"]
 mod pty;
 

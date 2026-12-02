@@ -473,16 +473,23 @@ impl AgentRuntimeMonitor {
             if let Some(state) = runtime.lifecycle.get_state(&agent_id)
                 && !state.is_terminal()
             {
-                let terminal = if state == AgentLifecycleState::Created {
-                    AgentLifecycleState::Failed
-                } else {
-                    AgentLifecycleState::Failed
-                };
-                let _ = runtime.lifecycle.transition(&agent_id, terminal);
+                let _ = runtime
+                    .lifecycle
+                    .transition(&agent_id, AgentLifecycleState::Failed);
             }
             let _ = runtime.executor.remove(&agent_id);
             let _ = runtime.metrics.remove_agent(&agent_id);
             runtime.health.remove(&agent_id);
+            // A start that never produced a monitor would otherwise leave a
+            // terminal lifecycle entry behind forever, making the id look
+            // "already exists" to the next attempt.
+            if runtime
+                .lifecycle
+                .get_state(&agent_id)
+                .is_some_and(AgentLifecycleState::is_terminal)
+            {
+                let _ = runtime.lifecycle.remove_agent(&agent_id);
+            }
             return Err(error);
         }
         drop(runtime);
@@ -659,6 +666,16 @@ impl AgentRunMonitor {
     pub fn tool_timeout(&self) -> Duration {
         self.with_context(|context| Ok(context.limits.tool_timeout))
             .unwrap_or(Duration::from_secs(300))
+    }
+
+    /// Time left before this run's `max_duration` deadline, if one is set.
+    ///
+    /// A tool call must not be allowed to outlive the run deadline just
+    /// because its per-tool timeout is longer.
+    pub fn time_remaining(&self) -> Option<Duration> {
+        self.with_context(|context| Ok(context.time_remaining()))
+            .ok()
+            .flatten()
     }
 
     pub fn complete_tool_call(
@@ -916,6 +933,86 @@ fn capture_diagnostics(runtime: &mut AgentRuntimeMonitor, agent_id: &str) -> Res
 mod tests {
     use super::*;
     use crate::agent_health::HealthCheckResult;
+
+    fn request(agent_id: &str) -> crate::agents::SubagentRequest {
+        crate::agents::SubagentRequest {
+            agent_id: agent_id.to_owned(),
+            session_id: "session".to_owned(),
+            parent_tool_use_id: None,
+            agent_type: "general-purpose".to_owned(),
+            system_prompt: String::new(),
+            prompt: "p".to_owned(),
+            tools: Vec::new(),
+            model: None,
+            model_tier: None,
+            effort: None,
+            permission_mode: None,
+            max_turns: None,
+            cwd: std::env::temp_dir(),
+            additional_contexts: Vec::new(),
+            initial_user_message: None,
+            is_async: false,
+            background: false,
+            parent_advertised_tools: None,
+            critical_system_reminder: None,
+        }
+    }
+
+    #[test]
+    fn failed_start_releases_the_lifecycle_id_for_a_retry() {
+        let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new()));
+        {
+            let mut runtime = runtime.lock().unwrap();
+            // Leave a stale execution context so `start_inner` fails after the
+            // lifecycle has already moved to `Starting`.
+            runtime
+                .executor
+                .start(
+                    "agent-retry".to_owned(),
+                    "general-purpose".to_owned(),
+                    "session".to_owned(),
+                    ResourceLimits::default(),
+                )
+                .unwrap();
+        }
+
+        let error = match AgentRuntimeMonitor::start(&runtime, &request("agent-retry")) {
+            Ok(_) => panic!("a duplicate execution context must fail the start"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("already exists"), "{error}");
+
+        let mut runtime = runtime.lock().unwrap();
+        assert!(
+            runtime.lifecycle.get_state("agent-retry").is_none(),
+            "a failed start must not leave a terminal lifecycle entry behind"
+        );
+        runtime
+            .lifecycle
+            .create_agent("agent-retry".to_owned())
+            .expect("the released id must be reusable");
+    }
+
+    #[test]
+    fn monitor_reports_the_remaining_run_deadline() {
+        let limits = ResourceLimits {
+            max_duration: Some(Duration::from_secs(60)),
+            ..ResourceLimits::default()
+        };
+        let runtime = Arc::new(Mutex::new(
+            AgentRuntimeMonitor::new().with_resource_limits(limits),
+        ));
+        let monitor =
+            AgentRuntimeMonitor::start(&runtime, &request("agent-deadline")).expect("start");
+        let remaining = monitor.time_remaining().expect("deadline is configured");
+        assert!(
+            remaining <= Duration::from_secs(60),
+            "remaining {remaining:?}"
+        );
+        monitor
+            .finish(AgentTerminalOutcome::Completed, None)
+            .expect("settle");
+    }
 
     #[test]
     fn test_diagnostics_creation() {

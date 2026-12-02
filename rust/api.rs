@@ -4165,10 +4165,27 @@ fn apply_max_tokens_override(wire_body: &mut Value, client: &ApiClient, max_toke
 /// The live request credential. A refresh swaps it while a caller holds the
 /// client as `&self` (legacy rebuilds the SDK client object instead), so the
 /// transport reads it through a lock rather than through immutable settings.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct ClientCredential {
     api_key: String,
     bearer_auth: bool,
+}
+
+impl std::fmt::Debug for ClientCredential {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClientCredential")
+            .field(
+                "api_key",
+                &if self.api_key.is_empty() {
+                    "<empty>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .field("bearer_auth", &self.bearer_auth)
+            .finish()
+    }
 }
 
 pub struct ApiClient {
@@ -10134,6 +10151,25 @@ mod tests {
             event: Some(event.to_owned()),
             data: data.to_owned(),
         }
+    }
+
+    #[test]
+    fn client_credential_debug_never_prints_the_token() {
+        let credential = ClientCredential {
+            api_key: "sk-ant-debug-secret".to_owned(),
+            bearer_auth: true,
+        };
+        let debug = format!("{credential:?}");
+        assert!(!debug.contains("sk-ant-debug-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+
+        let empty = ClientCredential {
+            api_key: String::new(),
+            bearer_auth: false,
+        };
+        let debug = format!("{empty:?}");
+        assert!(!debug.contains("sk-ant-debug-secret"), "{debug}");
+        assert!(debug.contains("<empty>"), "{debug}");
     }
 
     #[test]
@@ -20644,7 +20680,7 @@ mod advisor_tests {
         ] {
             // `with_query_source` consumes the builder, so each case gets its
             // own client over the same config home.
-            let client = advisor_client(dir.path(), &json!({"advisorModel": "opus"}))
+            let client = advisor_client(dir.path(), &json!({"advisorModel": "claude-opus-4-6"}))
                 .with_query_source(source);
             let wire = built_request_body(
                 client
@@ -20698,26 +20734,31 @@ mod advisor_tests {
         let state = crate::commands::SlashState::at(dir.path(), dir.path());
 
         assert_eq!(
-            advisor_model_for(&state, "claude-opus-4-6", Some("opus"), true),
+            advisor_model_for(&state, "claude-opus-4-6", Some("claude-opus-4-6"), true),
             Some("claude-opus-4-6".to_owned())
         );
         assert_eq!(
-            advisor_model_for(&state, "claude-opus-4-6[1m]", Some("sonnet"), true),
+            advisor_model_for(
+                &state,
+                "claude-opus-4-6[1m]",
+                Some("claude-sonnet-4-6"),
+                true
+            ),
             Some("claude-sonnet-4-6".to_owned()),
             "the context suffix drops and the alias resolves"
         );
         assert_eq!(
-            advisor_model_for(&state, "claude-sonnet-4-5", Some("opus"), true),
+            advisor_model_for(&state, "claude-sonnet-4-5", Some("claude-opus-4-6"), true),
             None,
             "the base model must support an advisor"
         );
         assert_eq!(
-            advisor_model_for(&state, "claude-opus-4-6", Some("haiku"), true),
+            advisor_model_for(&state, "claude-opus-4-6", Some("claude-haiku-4-5"), true),
             None,
             "the advisor model must be one that may serve as an advisor"
         );
         assert_eq!(
-            advisor_model_for(&state, "claude-opus-4-6", Some("opus"), false),
+            advisor_model_for(&state, "claude-opus-4-6", Some("claude-opus-4-6"), false),
             None,
             "a non-agentic query never carries the model"
         );

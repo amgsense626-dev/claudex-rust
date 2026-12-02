@@ -249,14 +249,20 @@ impl WorkspaceManager {
         path: PathBuf,
         template_id: Option<String>,
     ) -> Result<String> {
-        let workspaces = self
-            .workspaces
-            .lock()
-            .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
-
-        if workspaces.len() >= MAX_WORKSPACES {
-            bail!("maximum number of workspaces ({}) reached", MAX_WORKSPACES);
-        }
+        // Resolve the template before taking the workspace lock; the template
+        // lock is never nested under it, so the two maps cannot deadlock.
+        let template = match template_id {
+            Some(template_id) => {
+                let templates = self
+                    .templates
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("template lock poisoned"))?;
+                templates
+                    .get(&template_id)
+                    .map(|template| (template_id, template.settings.clone()))
+            }
+            None => None,
+        };
 
         // Generate unique workspace ID
         let id = uuid_short();
@@ -265,31 +271,29 @@ impl WorkspaceManager {
         let mut config = WorkspaceConfig::new(id.clone(), name, path)?;
 
         // Apply template if specified
-        if let Some(template_id) = template_id {
-            let templates = self
-                .templates
-                .lock()
-                .map_err(|_| anyhow::anyhow!("template lock poisoned"))?;
-            if let Some(template) = templates.get(&template_id) {
-                config.template = Some(template_id.clone());
-                // Apply template settings
-                for (key, value) in &template.settings {
-                    config.set_setting(key.clone(), value.clone());
-                }
+        if let Some((template_id, settings)) = template {
+            config.template = Some(template_id);
+            for (key, value) in settings {
+                config.set_setting(key, value);
             }
         }
 
-        drop(workspaces);
-
-        // Store and persist
         let mut workspaces = self
             .workspaces
             .lock()
             .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
-        workspaces.insert(id.clone(), config);
-        drop(workspaces);
 
-        self.save_workspaces()?;
+        if workspaces.len() >= MAX_WORKSPACES {
+            bail!("maximum number of workspaces ({}) reached", MAX_WORKSPACES);
+        }
+
+        workspaces.insert(id.clone(), config);
+        // Roll the in-memory insert back when the commit fails, so a caller that
+        // sees an error cannot still observe a workspace that was never saved.
+        if let Err(error) = self.write_workspaces_map(&workspaces) {
+            workspaces.remove(&id);
+            return Err(error);
+        }
 
         Ok(id)
     }
@@ -301,57 +305,69 @@ impl WorkspaceManager {
             .lock()
             .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
 
-        if !workspaces.contains_key(workspace_id) {
+        let Some(removed_config) = workspaces.remove(workspace_id) else {
             bail!("workspace not found: {}", workspace_id);
-        }
-
-        workspaces.remove(workspace_id);
-        drop(workspaces);
-
-        // Also remove session state
+        };
+        // Always lock workspaces before sessions; no path takes them in the
+        // opposite order, so holding both across the two commits is safe.
         let mut sessions = self
             .sessions
             .lock()
             .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
-        sessions.remove(workspace_id);
-        drop(sessions);
+        let removed_session = sessions.remove(workspace_id);
 
-        // Check if this is the current workspace
+        if let Err(error) = self.write_workspaces_map(&workspaces) {
+            workspaces.insert(workspace_id.to_string(), removed_config);
+            if let Some(state) = removed_session {
+                sessions.insert(workspace_id.to_string(), state);
+            }
+            return Err(error);
+        }
+        if let Err(error) = self.write_session_states_map(&sessions) {
+            // The workspace document was already committed. Restore both maps
+            // and rewrite the first document so memory and disk agree again.
+            workspaces.insert(workspace_id.to_string(), removed_config);
+            if let Some(state) = removed_session.clone() {
+                sessions.insert(workspace_id.to_string(), state);
+            }
+            let _ = self.write_workspaces_map(&workspaces);
+            return Err(error);
+        }
+        drop(sessions);
+        drop(workspaces);
+
+        // Check if this is the current workspace. `current_workspace` is
+        // process state, not a persisted document, so it is updated last.
         let mut current = self
             .current_workspace
             .lock()
             .map_err(|_| anyhow::anyhow!("current workspace lock poisoned"))?;
-        if current.as_ref() == Some(&workspace_id.to_string()) {
+        if current.as_deref() == Some(workspace_id) {
             *current = None;
         }
-
-        self.save_workspaces()?;
-        self.save_session_states()?;
 
         Ok(())
     }
 
     /// Switch to a workspace
     pub fn switch_workspace(&self, workspace_id: &str) -> Result<()> {
-        let workspaces = self
-            .workspaces
-            .lock()
-            .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
-
-        if !workspaces.contains_key(workspace_id) {
-            bail!("workspace not found: {}", workspace_id);
-        }
-
-        let mut config = workspaces.get(workspace_id).unwrap().clone();
-        drop(workspaces);
-
-        // Update last accessed time
-        config.touch();
         let mut workspaces = self
             .workspaces
             .lock()
             .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
-        workspaces.insert(workspace_id.to_string(), config);
+
+        let Some(previous) = workspaces.get(workspace_id).cloned() else {
+            bail!("workspace not found: {}", workspace_id);
+        };
+
+        // Update last accessed time
+        if let Some(config) = workspaces.get_mut(workspace_id) {
+            config.touch();
+        }
+        if let Err(error) = self.write_workspaces_map(&workspaces) {
+            workspaces.insert(workspace_id.to_string(), previous);
+            return Err(error);
+        }
         drop(workspaces);
 
         // Set as current workspace
@@ -360,8 +376,6 @@ impl WorkspaceManager {
             .lock()
             .map_err(|_| anyhow::anyhow!("current workspace lock poisoned"))?;
         *current = Some(workspace_id.to_string());
-
-        self.save_workspaces()?;
 
         Ok(())
     }
@@ -413,10 +427,18 @@ impl WorkspaceManager {
             .sessions
             .lock()
             .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
-        sessions.insert(workspace_id.to_string(), state);
-        drop(sessions);
-
-        self.save_session_states()?;
+        let previous = sessions.insert(workspace_id.to_string(), state);
+        if let Err(error) = self.write_session_states_map(&sessions) {
+            match previous {
+                Some(previous) => {
+                    sessions.insert(workspace_id.to_string(), previous);
+                }
+                None => {
+                    sessions.remove(workspace_id);
+                }
+            }
+            return Err(error);
+        }
 
         Ok(())
     }
@@ -427,15 +449,24 @@ impl WorkspaceManager {
             .sessions
             .lock()
             .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
+        let previous = sessions.get(workspace_id).cloned();
 
         let state = sessions
             .entry(workspace_id.to_string())
             .or_insert_with(WorkspaceSessionState::default);
 
         state.add_session(session_id.to_string());
-        drop(sessions);
-
-        self.save_session_states()?;
+        if let Err(error) = self.write_session_states_map(&sessions) {
+            match previous {
+                Some(previous) => {
+                    sessions.insert(workspace_id.to_string(), previous);
+                }
+                None => {
+                    sessions.remove(workspace_id);
+                }
+            }
+            return Err(error);
+        }
 
         Ok(())
     }
@@ -461,13 +492,7 @@ impl WorkspaceManager {
             .workspaces
             .lock()
             .map_err(|_| anyhow::anyhow!("workspace lock poisoned"))?;
-
-        let path = self.config_dir.join(WORKSPACES_FILE);
-        let value = serde_json::to_value(&*workspaces).context("failed to serialize workspaces")?;
-
-        write_json_atomic(&path, &value)?;
-
-        Ok(())
+        self.write_workspaces_map(&workspaces)
     }
 
     /// Load session states from disk
@@ -491,14 +516,25 @@ impl WorkspaceManager {
             .sessions
             .lock()
             .map_err(|_| anyhow::anyhow!("session lock poisoned"))?;
+        self.write_session_states_map(&sessions)
+    }
 
+    /// Commit a workspace map while the caller already holds its lock.
+    fn write_workspaces_map(&self, workspaces: &BTreeMap<String, WorkspaceConfig>) -> Result<()> {
+        let path = self.config_dir.join(WORKSPACES_FILE);
+        let value = serde_json::to_value(workspaces).context("failed to serialize workspaces")?;
+        write_json_atomic(&path, &value)
+    }
+
+    /// Commit a session-state map while the caller already holds its lock.
+    fn write_session_states_map(
+        &self,
+        sessions: &BTreeMap<String, WorkspaceSessionState>,
+    ) -> Result<()> {
         let path = self.config_dir.join(SESSION_STATE_FILE);
         let value =
-            serde_json::to_value(&*sessions).context("failed to serialize workspace sessions")?;
-
-        write_json_atomic(&path, &value)?;
-
-        Ok(())
+            serde_json::to_value(sessions).context("failed to serialize workspace sessions")?;
+        write_json_atomic(&path, &value)
     }
 
     /// Initialize default templates
@@ -753,5 +789,71 @@ mod tests {
                 "{label}: recovery must clear the broken file"
             );
         }
+    }
+
+    /// A failed atomic commit must not leave the new workspace visible in
+    /// memory. On Windows a read-only destination makes `MOVEFILE_REPLACE_EXISTING`
+    /// fail (measured in `fs_atomic`'s own test), which is the seam used here.
+    #[cfg(windows)]
+    #[test]
+    fn failed_workspace_save_rolls_back_the_in_memory_insert() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = WorkspaceManager::new(dir.path().to_path_buf()).unwrap();
+        let first = manager
+            .create_workspace("first".to_string(), dir.path().to_path_buf(), None)
+            .unwrap();
+        let file = dir.path().join(WORKSPACES_FILE);
+
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions.clone()).unwrap();
+        let result = manager.create_workspace("second".to_string(), dir.path().to_path_buf(), None);
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(&file, permissions).unwrap();
+
+        assert!(
+            result.is_err(),
+            "a read-only destination must fail the save"
+        );
+        let listed = manager.list_workspaces().unwrap();
+        assert_eq!(listed.len(), 1, "the failed insert must be rolled back");
+        assert_eq!(listed[0].id, first);
+        let on_disk: BTreeMap<String, WorkspaceConfig> =
+            serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(on_disk.len(), 1);
+        assert!(on_disk.contains_key(&first));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_session_state_save_rolls_back_the_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = WorkspaceManager::new(dir.path().to_path_buf()).unwrap();
+        let mut state = WorkspaceSessionState::default();
+        state.add_session("session-1".to_string());
+        manager.update_session_state("ws", state).unwrap();
+        let file = dir.path().join(SESSION_STATE_FILE);
+
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&file, permissions.clone()).unwrap();
+        let mut replacement = WorkspaceSessionState::default();
+        replacement.add_session("session-2".to_string());
+        let result = manager.update_session_state("ws", replacement);
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(&file, permissions).unwrap();
+
+        assert!(
+            result.is_err(),
+            "a read-only destination must fail the save"
+        );
+        let current = manager.get_session_state("ws").unwrap();
+        assert_eq!(
+            current.get_last_session().as_deref(),
+            Some("session-1"),
+            "the failed update must restore the previous state"
+        );
     }
 }

@@ -13,6 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use terminal_view::screen_view;
 
+#[path = "support/pty_lifecycle.rs"]
+mod lifecycle;
 #[path = "../rust/pty.rs"]
 mod pty;
 

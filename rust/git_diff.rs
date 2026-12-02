@@ -325,27 +325,25 @@ fn split_file_diffs(stdout: &str) -> Vec<&str> {
 pub fn parse_git_numstat(stdout: &str) -> NumstatResult {
     // `stdout.trim().split('\n').filter(Boolean)` — note `.trim()` only strips
     // the *whole* output, so intermediate CRLF lines keep their `\r`.
-    let lines: Vec<&str> = js_trim(stdout)
-        .split('\n')
-        .filter(|line| !line.is_empty())
-        .collect();
     let mut stats = GitDiffStats::default();
     let mut per_file_stats = OrderedMap::new();
 
-    for line in lines {
+    for line in js_trim(stdout).split('\n').filter(|line| !line.is_empty()) {
         let parts: Vec<&str> = line.split('\t').collect();
         if parts.len() < 3 {
             continue;
         }
-        stats.files_count += 1;
+        stats.files_count = stats.files_count.saturating_add(1);
         let add = parts[0];
         let remove = parts[1];
         let file_path = parts[2..].join("\t");
         let is_binary = add == "-" || remove == "-";
         let file_added = if is_binary { 0 } else { js_parse_int10(add) };
         let file_removed = if is_binary { 0 } else { js_parse_int10(remove) };
-        stats.lines_added += file_added;
-        stats.lines_removed += file_removed;
+        // A crafted numstat document can repeat `i64::MAX`; saturate instead of
+        // panicking in debug builds.
+        stats.lines_added = stats.lines_added.saturating_add(file_added);
+        stats.lines_removed = stats.lines_removed.saturating_add(file_removed);
         if per_file_stats.len() < MAX_FILES {
             per_file_stats.insert(
                 file_path,
@@ -388,9 +386,9 @@ pub fn parse_git_diff(stdout: &str) -> OrderedMap<Vec<PatchHunk>> {
         if js_length(file_diff) > MAX_DIFF_SIZE_BYTES {
             continue;
         }
-        let lines: Vec<&str> = file_diff.split('\n').collect();
+        let mut lines = file_diff.split('\n');
         let Some(header) = lines
-            .first()
+            .next()
             .and_then(|line| file_header_re().captures(line))
         else {
             continue;
@@ -405,7 +403,7 @@ pub fn parse_git_diff(stdout: &str) -> OrderedMap<Vec<PatchHunk>> {
         let mut current_hunk: Option<PatchHunk> = None;
         let mut line_count = 0usize;
 
-        for line in lines.iter().skip(1) {
+        for line in lines {
             if let Some(captures) = hunk_header_re().captures(line) {
                 if let Some(hunk) = current_hunk.take() {
                     file_hunks.push(hunk);
@@ -458,10 +456,16 @@ pub fn parse_git_diff(stdout: &str) -> OrderedMap<Vec<PatchHunk>> {
 }
 
 fn capture_u64(captures: &regex::Captures<'_>, index: usize, default: u64) -> u64 {
-    captures
-        .get(index)
-        .and_then(|capture| capture.as_str().parse().ok())
-        .unwrap_or(default)
+    match captures.get(index) {
+        // The hunk-header regex only admits ASCII digits. Accumulate with
+        // saturation so a crafted header cannot panic or silently wrap.
+        Some(capture) => capture.as_str().bytes().fold(0u64, |value, byte| {
+            value
+                .saturating_mul(10)
+                .saturating_add(u64::from(byte - b'0'))
+        }),
+        None => default,
+    }
 }
 
 /// `parseShortstat` (`src/utils/gitDiff.ts:371-382`).
@@ -479,9 +483,11 @@ pub fn parse_shortstat(stdout: &str) -> Option<GitDiffStats> {
     });
     let captures = regex.captures(stdout)?;
     Some(GitDiffStats {
-        files_count: capture_u64(&captures, 1, 0) as usize,
-        lines_added: capture_u64(&captures, 2, 0) as i64,
-        lines_removed: capture_u64(&captures, 3, 0) as i64,
+        // `[0-9]+` can describe more than the destination type holds in a
+        // malformed/hostile output; saturate rather than wrap.
+        files_count: usize::try_from(capture_u64(&captures, 1, 0)).unwrap_or(usize::MAX),
+        lines_added: i64::try_from(capture_u64(&captures, 2, 0)).unwrap_or(i64::MAX),
+        lines_removed: i64::try_from(capture_u64(&captures, 3, 0)).unwrap_or(i64::MAX),
     })
 }
 
@@ -506,9 +512,9 @@ pub fn parse_raw_diff_to_tool_use_diff(
         if in_hunks {
             patch_lines.push(line);
             if line.starts_with('+') && !line.starts_with("+++") {
-                additions += 1;
+                additions = additions.saturating_add(1);
             } else if line.starts_with('-') && !line.starts_with("---") {
-                deletions += 1;
+                deletions = deletions.saturating_add(1);
             }
         }
     }
@@ -517,7 +523,7 @@ pub fn parse_raw_diff_to_tool_use_diff(
         status,
         additions,
         deletions,
-        changes: additions + deletions,
+        changes: additions.saturating_add(deletions),
         patch: patch_lines.join("\n"),
         repository: None,
     }
@@ -545,9 +551,9 @@ pub fn synthetic_diff_from_content(filename: &str, content: &str) -> ToolUseDiff
     ToolUseDiff {
         filename: filename.to_owned(),
         status: ToolUseDiffStatus::Added,
-        additions: line_count as i64,
+        additions: i64::try_from(line_count).unwrap_or(i64::MAX),
         deletions: 0,
-        changes: line_count as i64,
+        changes: i64::try_from(line_count).unwrap_or(i64::MAX),
         patch,
         repository: None,
     }
@@ -774,5 +780,81 @@ mod tests {
         assert_eq!(js_parse_int10("0x10"), 0);
         assert_eq!(js_parse_int10("\u{a0} 7"), 7);
         assert_eq!(js_parse_int10(""), 0);
+    }
+
+    #[test]
+    fn numstat_saturates_absurd_counts_instead_of_overflowing() {
+        let huge = "9".repeat(30);
+        let input = format!("{huge}\t{huge}\ta\n{huge}\t1\tb\n");
+        let parsed = parse_git_numstat(&input);
+        assert_eq!(parsed.stats.files_count, 2);
+        assert_eq!(parsed.stats.lines_added, i64::MAX);
+        assert_eq!(parsed.stats.lines_removed, i64::MAX);
+    }
+
+    #[test]
+    fn numstat_skips_malformed_lines_and_keeps_tabbed_filenames() {
+        let input = "1\t2\ta\nonly-one-field\n\n3\t4\tpath\twith\ttabs\n";
+        let parsed = parse_git_numstat(input);
+        assert_eq!(parsed.stats.files_count, 2);
+        assert_eq!(parsed.stats.lines_added, 4);
+        assert_eq!(parsed.stats.lines_removed, 6);
+        assert!(parsed.per_file_stats.get("a").is_some());
+        assert!(parsed.per_file_stats.get("path\twith\ttabs").is_some());
+    }
+
+    #[test]
+    fn shortstat_saturates_absurd_counts_instead_of_wrapping() {
+        let huge = "9".repeat(40);
+        let parsed = parse_shortstat(&format!(
+            " {huge} files changed, {huge} insertions(+), {huge} deletions(-)"
+        ))
+        .expect("matches");
+        assert_eq!(parsed.files_count, usize::MAX);
+        assert_eq!(parsed.lines_added, i64::MAX);
+        assert_eq!(parsed.lines_removed, i64::MAX);
+    }
+
+    #[test]
+    fn unusual_paths_are_returned_verbatim_and_never_resolved() {
+        let input = concat!(
+            "diff --git a/../outside.txt b/../outside.txt\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/naïve 文件.txt b/naïve 文件.txt\n@@ -1 +1 @@\n-a\n+b\n",
+            "diff --git a/old name.txt b/new name.txt\n@@ -1 +1 @@\n-a\n+b\n",
+        );
+        let parsed = parse_git_diff(input);
+        assert!(parsed.get("../outside.txt").is_some());
+        assert!(parsed.get("naïve 文件.txt").is_some());
+        // Renames keep the `b/` side, exactly like the legacy parser.
+        assert!(parsed.get("new name.txt").is_some());
+    }
+
+    #[test]
+    fn binary_and_header_only_diffs_produce_no_hunks() {
+        let input = concat!(
+            "diff --git a/img.png b/img.png\n",
+            "index 111..222 100644\n",
+            "Binary files a/img.png and b/img.png differ\n",
+            "diff --git a/mode.sh b/mode.sh\n",
+            "old mode 100644\nnew mode 100755\n",
+        );
+        assert!(parse_git_diff(input).is_empty());
+    }
+
+    #[test]
+    fn malformed_hunk_headers_are_ignored_without_panicking() {
+        let input = concat!(
+            "diff --git a/x b/x\n",
+            "@@ broken @@\n",
+            "+content\n",
+            "diff --git a/y b/y\n",
+            "@@ -1,999999999999999999999999 +1 @@\n",
+            "-a\n+b\n",
+        );
+        let parsed = parse_git_diff(input);
+        assert!(parsed.get("x").is_none());
+        let y = parsed.get("y").expect("the valid header still parses");
+        assert_eq!(y[0].old_start, 1);
+        assert_eq!(y[0].old_lines, u64::MAX, "a too-large count saturates");
     }
 }

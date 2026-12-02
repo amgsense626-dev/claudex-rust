@@ -3241,15 +3241,36 @@ impl LocalTools {
         Self::build(root, additional, config_home, web)
     }
 
+    #[cfg(test)]
+    fn new_with_web_settings_allowing_private(
+        root: &Path,
+        additional: &[PathBuf],
+        config_home: Option<PathBuf>,
+        web: WebSettings,
+    ) -> Result<Self> {
+        Self::build_with_web_config(root, additional, config_home, web, true)
+    }
+
     fn build(
         root: &Path,
         additional: &[PathBuf],
         config_home: Option<PathBuf>,
         web: WebSettings,
     ) -> Result<Self> {
+        Self::build_with_web_config(root, additional, config_home, web, false)
+    }
+
+    fn build_with_web_config(
+        root: &Path,
+        additional: &[PathBuf],
+        config_home: Option<PathBuf>,
+        web: WebSettings,
+        allow_private_networks: bool,
+    ) -> Result<Self> {
         let workspace = Workspace::new(root, additional)?;
-        let fetcher =
-            WebFetcher::with_anthropic_gate(WebConfig::with_settings(web), web.skip_preflight)?;
+        let mut web_config = WebConfig::with_settings(web);
+        web_config.allow_private_networks = allow_private_networks;
+        let fetcher = WebFetcher::with_anthropic_gate(web_config, web.skip_preflight)?;
         let search = web_search::factory(std::time::Duration::from_secs(30))
             .context("could not build the WebSearch backend")?;
         Ok(Self {
@@ -3835,20 +3856,19 @@ impl LocalTools {
             }
             Ok(agent_tool::AgentRun::Background(mut handle)) => {
                 let Some(spawner) = self.background_spawner.clone() else {
-                    let cleanup = handle
-                        .worktree
-                        .as_ref()
-                        .map(crate::agents::cleanup_agent_worktree);
-                    let cleanup_message = match cleanup {
-                        Some(crate::agents::AgentWorktreeCleanup::RemovalFailed {
-                            message,
-                            ..
-                        }) => format!("; additionally, {message}"),
-                        _ => String::new(),
-                    };
-                    bail!("background agent spawner is not configured{cleanup_message}");
+                    crate::agents::cleanup_unspawned_agent_worktree(handle.worktree.as_ref());
+                    bail!("background agent spawner is not configured");
                 };
-                let background = self.background_tasks()?;
+                // A handle owns its isolated tree until the worker is launched.
+                // Any failure before `spawn_background` (which applies its own
+                // cleanup) must not strand a clean worktree.
+                let background = match self.background_tasks() {
+                    Ok(background) => background,
+                    Err(error) => {
+                        crate::agents::cleanup_unspawned_agent_worktree(handle.worktree.as_ref());
+                        return Err(error);
+                    }
+                };
                 // The Agent builder has no task-list context and starts with a
                 // process-temp output placeholder. TaskOutput and the legacy
                 // Read/Bash progress path resolve output through the current
@@ -3862,13 +3882,20 @@ impl LocalTools {
                 );
                 task.prompt = Some(handle.prompt.clone());
                 task.output_file = Some(handle.output_file.clone());
-                background.attach(task).with_context(|| {
+                if let Err(error) = background.attach(task).with_context(|| {
                     format!("could not register background agent {}", handle.agent_id)
-                })?;
+                }) {
+                    crate::agents::cleanup_unspawned_agent_worktree(handle.worktree.as_ref());
+                    return Err(error);
+                }
                 if let Err(error) = spawner.spawn_background(&handle, &background) {
                     // Registration precedes launch to match legacy lifecycle;
                     // remove it when launch fails so callers can retry cleanly.
                     let _ = background.remove(&handle.agent_id);
+                    // The production spawner applies this rule itself before
+                    // returning; repeating it is idempotent and keeps a custom
+                    // spawner from leaking the handle's tree.
+                    crate::agents::cleanup_unspawned_agent_worktree(handle.worktree.as_ref());
                     return Err(error.context("could not launch background agent"));
                 }
                 let can_read = agent_tool::can_read_output_file(&advertised);
@@ -5484,7 +5511,7 @@ mod tests {
                 .unwrap();
         });
         let dir = tempfile::tempdir().unwrap();
-        let mut tools = LocalTools::new_with_web_settings(
+        let mut tools = LocalTools::new_with_web_settings_allowing_private(
             dir.path(),
             &[],
             None,

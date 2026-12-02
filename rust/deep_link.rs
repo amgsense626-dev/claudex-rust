@@ -42,6 +42,11 @@ const MAX_QUERY_LENGTH: usize = 5000;
 /// `MAX_CWD_LENGTH` (`parseDeepLink.ts:77`).
 const MAX_CWD_LENGTH: usize = 4096;
 
+/// A bound before percent-decoding or repeated sanitization. Legitimate links
+/// are far smaller; this keeps a protocol invocation from becoming an
+/// allocation/CPU sink.
+const MAX_URI_LENGTH: usize = 64 * 1024;
+
 /// `MAX_ITERATIONS` in `partiallySanitizeUnicode`
 /// (`src/utils/sanitization.ts:29`).
 const MAX_SANITIZE_ITERATIONS: usize = 10;
@@ -62,6 +67,11 @@ pub struct DeepLinkAction {
 /// `parseDeepLink` (`parseDeepLink.ts:84-153`). The `Err` payload is the
 /// legacy `Error.message`, which is what `--handle-uri` prints.
 pub fn parse_deep_link(uri: &str) -> Result<DeepLinkAction, String> {
+    if utf16_len(uri) > MAX_URI_LENGTH {
+        return Err(format!(
+            "Deep link exceeds the maximum length of {MAX_URI_LENGTH} characters"
+        ));
+    }
     // `uri.startsWith(protocol + '://') ? uri : startsWith(protocol + ':') ?
     //  uri.replace(protocol + ':', protocol + '://') : null` (`:86-90`).
     // String.prototype.replace with a string pattern replaces the first
@@ -499,7 +509,7 @@ fn search_param_encode(value: &str) -> String {
 fn contains_control_chars(value: &str) -> bool {
     value
         .chars()
-        .any(|character| character <= '\u{1f}' || character == '\u{7f}')
+        .any(|character| character.is_control() || matches!(character, '\u{2028}' | '\u{2029}'))
 }
 
 /// `cwd.startsWith('/') || /^[a-zA-Z]:[/\\]/.test(cwd)`
@@ -809,6 +819,19 @@ mod tests {
             |_| Err(std::io::Error::other("no such directory")),
         );
         assert_eq!(exit, 1);
+    }
+
+    #[test]
+    fn deep_link_rejects_oversized_inputs_and_c1_controls() {
+        let oversized = format!("claude-cli://open?q={}", "a".repeat(MAX_URI_LENGTH));
+        let error = parse_deep_link(&oversized).unwrap_err();
+        assert_eq!(
+            error,
+            format!("Deep link exceeds the maximum length of {MAX_URI_LENGTH} characters")
+        );
+
+        let c1 = parse_deep_link("claude-cli://open?q=a%C2%9Bb").unwrap_err();
+        assert_eq!(c1, "Deep link query contains disallowed control characters");
     }
 
     #[test]

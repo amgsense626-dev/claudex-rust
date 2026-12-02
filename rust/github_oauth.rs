@@ -9,9 +9,9 @@
 //! 3. Poll for access token while user completes authorization
 //! 4. Store the token securely
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// GitHub's OAuth device authorization endpoint
@@ -21,14 +21,37 @@ const ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
 /// Default client ID for Claudex (matches Doge Code's public client)
 const DEFAULT_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
 
+/// GitHub's JSON responses are small. Bound them before parsing so a broken or
+/// hostile endpoint cannot force an unbounded allocation.
+const MAX_GITHUB_RESPONSE_BYTES: usize = 64 * 1024;
+const MAX_GITHUB_TOKEN_BYTES: u64 = 64 * 1024;
+const MAX_DEVICE_CODE_BYTES: usize = 4 * 1024;
+const MAX_USER_CODE_BYTES: usize = 64;
+const MAX_ACCESS_TOKEN_BYTES: usize = 16 * 1024;
+const MAX_POLL_INTERVAL_SECS: u64 = 60;
+const MAX_DEVICE_EXPIRES_IN_SECS: u64 = 24 * 60 * 60;
+
 /// Response from GitHub's device code endpoint
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct DeviceCodeResponse {
     pub device_code: String,
     pub user_code: String,
     pub verification_uri: String,
     pub expires_in: u64,
     pub interval: u64,
+}
+
+impl std::fmt::Debug for DeviceCodeResponse {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeviceCodeResponse")
+            .field("device_code", &"<redacted>")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish()
+    }
 }
 
 /// Response from GitHub's access token endpoint
@@ -39,11 +62,28 @@ pub enum TokenResponse {
     Error(TokenError),
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct AccessToken {
     pub access_token: String,
+    #[serde(default = "default_token_type")]
     pub token_type: String,
+    #[serde(default)]
     pub scope: String,
+}
+
+fn default_token_type() -> String {
+    "bearer".to_owned()
+}
+
+impl std::fmt::Debug for AccessToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AccessToken")
+            .field("access_token", &"<redacted>")
+            .field("token_type", &self.token_type)
+            .field("scope", &self.scope)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -53,13 +93,108 @@ pub struct TokenError {
 }
 
 /// Stored token with metadata
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub struct StoredToken {
     pub access_token: String,
     pub token_type: String,
     pub scope: String,
     #[serde(with = "time::serde::timestamp")]
     pub created_at: time::OffsetDateTime,
+}
+
+impl std::fmt::Debug for StoredToken {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StoredToken")
+            .field("access_token", &"<redacted>")
+            .field("token_type", &self.token_type)
+            .field("scope", &self.scope)
+            .field("created_at", &self.created_at)
+            .finish()
+    }
+}
+
+async fn read_limited_async_response(
+    mut response: reqwest::Response,
+    limit: usize,
+    what: &str,
+) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        bail!("{what} response exceeded the {limit}-byte limit");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .with_context(|| format!("could not read the {what} response"))?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            bail!("{what} response exceeded the {limit}-byte limit");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn validate_component(value: &str, field: &str, max_bytes: usize) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("GitHub {field} is empty");
+    }
+    if value.len() > max_bytes {
+        bail!("GitHub {field} exceeded the {max_bytes}-byte limit");
+    }
+    if value
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        bail!("GitHub {field} contains whitespace or control characters");
+    }
+    Ok(())
+}
+
+fn validate_device_response(response: DeviceCodeResponse) -> Result<DeviceCodeResponse> {
+    validate_component(&response.device_code, "device_code", MAX_DEVICE_CODE_BYTES)?;
+    validate_component(&response.user_code, "user_code", MAX_USER_CODE_BYTES)?;
+    if response.expires_in == 0 || response.expires_in > MAX_DEVICE_EXPIRES_IN_SECS {
+        bail!(
+            "GitHub device authorization expiry is outside the supported range \
+             (1..={MAX_DEVICE_EXPIRES_IN_SECS} seconds)"
+        );
+    }
+    let verification = reqwest::Url::parse(&response.verification_uri)
+        .context("GitHub returned an invalid device verification URL")?;
+    if verification.scheme() != "https"
+        || verification.host_str() != Some("github.com")
+        || !verification.username().is_empty()
+        || verification.password().is_some()
+    {
+        bail!("GitHub returned an unexpected device verification URL; refusing to display it");
+    }
+    Ok(response)
+}
+
+fn diagnostic_text(value: &str) -> String {
+    let redacted = crate::error_log::redact_credentials(value);
+    redacted
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .take(512)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn validate_access_token(token: &str, field: &str) -> Result<()> {
+    validate_component(token, field, MAX_ACCESS_TOKEN_BYTES)
 }
 
 /// Device flow orchestrator
@@ -81,7 +216,11 @@ impl DeviceFlow {
 
     /// Initiate with a custom client ID (for testing or custom apps)
     pub async fn initiate_with_client_id(client_id: &str) -> Result<Self> {
-        let client = reqwest::Client::new();
+        validate_component(client_id, "client_id", 256)?;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .context("Failed to build GitHub OAuth client")?;
 
         let response = client
             .post(DEVICE_CODE_URL)
@@ -91,27 +230,30 @@ impl DeviceFlow {
             .await
             .context("Failed to request device code from GitHub")?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response.text().await.unwrap_or_default();
-            anyhow::bail!(
-                "GitHub device code request failed with status {}: {}",
-                status,
-                body
+        let status = response.status();
+        let body =
+            read_limited_async_response(response, MAX_GITHUB_RESPONSE_BYTES, "GitHub device code")
+                .await?;
+        if !status.is_success() {
+            let detail = String::from_utf8_lossy(&body);
+            bail!(
+                "GitHub device code request failed with status {status}: {}",
+                diagnostic_text(&detail)
             );
         }
 
-        let device_response: DeviceCodeResponse = response
-            .json()
-            .await
-            .context("Failed to parse device code response")?;
+        let device_response: DeviceCodeResponse =
+            serde_json::from_slice(&body).context("Failed to parse device code response")?;
+        let device_response = validate_device_response(device_response)?;
 
         Ok(Self {
             client_id: client_id.to_owned(),
             device_code: device_response.device_code,
             user_code: device_response.user_code,
             verification_uri: device_response.verification_uri,
-            interval: Duration::from_secs(device_response.interval),
+            interval: Duration::from_secs(
+                device_response.interval.clamp(1, MAX_POLL_INTERVAL_SECS),
+            ),
             expires_at: std::time::Instant::now() + Duration::from_secs(device_response.expires_in),
         })
     }
@@ -130,14 +272,22 @@ impl DeviceFlow {
     /// Poll for the access token until authorization completes or expires.
     /// This is a blocking call that handles the polling loop internally.
     pub async fn poll_token(&self) -> Result<AccessToken> {
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .context("Failed to build GitHub OAuth client")?;
+        let mut interval = self.interval;
 
         loop {
-            if std::time::Instant::now() > self.expires_at {
-                anyhow::bail!("Device authorization expired. Please try again.");
+            let now = std::time::Instant::now();
+            if now >= self.expires_at {
+                bail!("Device authorization expired. Please try again.");
             }
 
-            tokio::time::sleep(self.interval).await;
+            tokio::time::sleep(interval.min(self.expires_at - now)).await;
+            if std::time::Instant::now() >= self.expires_at {
+                bail!("Device authorization expired. Please try again.");
+            }
 
             let response = client
                 .post(ACCESS_TOKEN_URL)
@@ -151,23 +301,27 @@ impl DeviceFlow {
                 .await
                 .context("Failed to poll for access token")?;
 
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                anyhow::bail!(
-                    "GitHub token polling failed with status {}: {}",
-                    status,
-                    body
+            let status = response.status();
+            let body = read_limited_async_response(
+                response,
+                MAX_GITHUB_RESPONSE_BYTES,
+                "GitHub token polling",
+            )
+            .await?;
+            if !status.is_success() {
+                let detail = String::from_utf8_lossy(&body);
+                bail!(
+                    "GitHub token polling failed with status {status}: {}",
+                    diagnostic_text(&detail)
                 );
             }
 
-            let token_response: TokenResponse = response
-                .json()
-                .await
-                .context("Failed to parse token response")?;
+            let token_response: TokenResponse =
+                serde_json::from_slice(&body).context("Failed to parse token response")?;
 
             match token_response {
                 TokenResponse::Success(token) => {
+                    validate_access_token(&token.access_token, "access_token")?;
                     println!("✓ Authorization successful!");
                     return Ok(token);
                 }
@@ -177,8 +331,11 @@ impl DeviceFlow {
                         continue;
                     }
                     "slow_down" => {
-                        // We're polling too fast, add extra delay
-                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        // RFC 8628: increase the polling interval by five seconds
+                        // for this and every subsequent request.
+                        interval = interval
+                            .saturating_add(Duration::from_secs(5))
+                            .min(Duration::from_secs(MAX_POLL_INTERVAL_SECS));
                         continue;
                     }
                     "expired_token" => {
@@ -188,10 +345,10 @@ impl DeviceFlow {
                         anyhow::bail!("Authorization was denied by the user.");
                     }
                     _ => {
-                        anyhow::bail!(
+                        bail!(
                             "GitHub authorization error: {} - {}",
                             error.error,
-                            error.error_description.unwrap_or_default()
+                            diagnostic_text(&error.error_description.unwrap_or_default())
                         );
                     }
                 },
@@ -209,17 +366,19 @@ impl DeviceFlow {
 
 /// Get the path to the token storage file: ~/.claudex/github_token.json
 pub fn token_path() -> Result<PathBuf> {
-    let home = dirs::home_dir().context("Failed to determine home directory")?;
-    Ok(home.join(".claudex").join("github_token.json"))
+    Ok(crate::auth::config_dir()?.join("github_token.json"))
 }
 
 /// Store an access token to ~/.claudex/github_token.json
 pub fn store_token(token: &AccessToken) -> Result<()> {
     let path = token_path()?;
+    store_token_at(&path, token)
+}
 
-    // Ensure parent directory exists
+fn store_token_at(path: &Path, token: &AccessToken) -> Result<()> {
+    validate_access_token(&token.access_token, "access_token")?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).context("Failed to create .claudex directory")?;
+        std::fs::create_dir_all(parent).context("Failed to create the claudex config directory")?;
     }
 
     let stored = StoredToken {
@@ -231,45 +390,63 @@ pub fn store_token(token: &AccessToken) -> Result<()> {
 
     let json = serde_json::to_string_pretty(&stored).context("Failed to serialize token")?;
 
-    std::fs::write(&path, json).context("Failed to write token file")?;
-
-    // Set restrictive permissions (Unix only)
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&path)?.permissions();
-        perms.set_mode(0o600); // rw-------
-        std::fs::set_permissions(&path, perms)?;
+    if let Some(warning) = crate::auth::write_private_credential_file(path, json.as_bytes())? {
+        eprintln!("{warning}");
     }
-
     Ok(())
 }
 
 /// Load the stored token from ~/.claudex/github_token.json
 pub fn load_token() -> Result<StoredToken> {
     let path = token_path()?;
-    let json = std::fs::read_to_string(&path)
-        .context("Failed to read token file (use /install-github-app --oauth to authenticate)")?;
+    load_token_at(&path)
+}
 
-    serde_json::from_str(&json).context("Failed to parse token file")
+fn load_token_at(path: &Path) -> Result<StoredToken> {
+    let json = crate::auth::read_private_credential_file(
+        path,
+        MAX_GITHUB_TOKEN_BYTES,
+        "GitHub token file",
+        "authenticate again with /install-github-app --oauth",
+    )?;
+    let token: StoredToken = serde_json::from_slice(&json).with_context(|| {
+        format!(
+            "Failed to parse token file {}; authenticate again with \
+             /install-github-app --oauth",
+            path.display()
+        )
+    })?;
+    validate_access_token(&token.access_token, "stored access_token")?;
+    Ok(token)
+}
+
+fn has_token_at(path: &Path) -> bool {
+    load_token_at(path).is_ok()
 }
 
 /// Check if a valid token exists
 pub fn has_token() -> bool {
-    token_path()
-        .ok()
-        .and_then(|path| std::fs::metadata(path).ok())
-        .is_some()
+    token_path().is_ok_and(|path| has_token_at(&path))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn access_token(value: &str) -> AccessToken {
+        AccessToken {
+            access_token: value.to_owned(),
+            token_type: "bearer".to_owned(),
+            scope: "repo,workflow".to_owned(),
+        }
+    }
+
     #[test]
     fn token_path_uses_home_claudex() {
         let path = token_path().expect("token path");
-        assert!(path.to_string_lossy().contains(".claudex"));
+        if std::env::var_os("CLAUDEX_CONFIG_DIR").is_none() {
+            assert!(path.to_string_lossy().contains(".claudex"));
+        }
         assert!(path.to_string_lossy().ends_with("github_token.json"));
     }
 
@@ -294,5 +471,154 @@ mod tests {
         assert_eq!(parsed.access_token, stored.access_token);
         assert_eq!(parsed.token_type, stored.token_type);
         assert_eq!(parsed.scope, stored.scope);
+    }
+
+    #[test]
+    fn token_debug_never_prints_the_secret() {
+        let token = access_token("gho_debug_secret");
+        let access = format!("{token:?}");
+        assert!(!access.contains("gho_debug_secret"), "{access}");
+        assert!(access.contains("<redacted>"), "{access}");
+        let stored = StoredToken {
+            access_token: token.access_token.clone(),
+            token_type: token.token_type,
+            scope: token.scope,
+            created_at: time::OffsetDateTime::now_utc(),
+        };
+        let stored = format!("{stored:?}");
+        assert!(!stored.contains("gho_debug_secret"), "{stored}");
+        assert!(stored.contains("<redacted>"), "{stored}");
+    }
+
+    #[test]
+    fn token_file_roundtrip_is_atomic_and_recovers_from_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("github_token.json");
+        std::fs::write(&path, "{not-json").unwrap();
+
+        store_token_at(&path, &access_token("gho_roundtrip")).unwrap();
+        let loaded = load_token_at(&path).unwrap();
+        assert_eq!(loaded.access_token, "gho_roundtrip");
+        assert!(has_token_at(&path));
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("gho_roundtrip"), "{on_disk}");
+        assert!(on_disk.contains("claudexCredential"), "{on_disk}");
+
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != "github_token.json")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary credential file left behind: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn corrupt_and_oversized_token_files_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let corrupt = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt, "{}").unwrap();
+        assert!(load_token_at(&corrupt).is_err());
+        assert!(!has_token_at(&corrupt));
+
+        let oversized = dir.path().join("oversized.json");
+        std::fs::write(&oversized, vec![b'x'; MAX_GITHUB_TOKEN_BYTES as usize + 1]).unwrap();
+        let error = load_token_at(&oversized).unwrap_err().to_string();
+        assert!(error.contains("exceeded"), "{error}");
+    }
+
+    #[test]
+    fn token_file_accepts_a_bom_but_rejects_control_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("github_token.json");
+        std::fs::write(
+            &path,
+            format!(
+                "\u{feff}{}",
+                serde_json::json!({
+                    "access_token": "gho_bom",
+                    "token_type": "bearer",
+                    "scope": "repo",
+                    "created_at": 1_700_000_000_i64,
+                })
+            ),
+        )
+        .unwrap();
+        assert_eq!(load_token_at(&path).unwrap().access_token, "gho_bom");
+
+        assert!(validate_access_token("gho_line\nbreak", "access_token").is_err());
+        assert!(store_token_at(&path, &access_token("gho_line\nbreak")).is_err());
+        assert!(!dir.path().join("oauth.json.tmp").exists());
+    }
+
+    #[test]
+    fn tampered_protected_token_file_fails_without_a_plaintext_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("github_token.json");
+        store_token_at(&path, &access_token("gho_tamper_secret")).unwrap();
+        let mut envelope: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        envelope["claudexCredential"]["payload"] = serde_json::Value::String("AAAA".to_owned());
+        std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+
+        let error = load_token_at(&path).unwrap_err();
+        assert!(!format!("{error:#}").contains("gho_tamper_secret"));
+        assert!(
+            format!("{error:#}").contains("could not decrypt protected GitHub token file"),
+            "{error:#}"
+        );
+        assert!(!has_token_at(&path));
+    }
+
+    #[test]
+    fn device_response_validation_rejects_unsafe_values() {
+        let valid = DeviceCodeResponse {
+            device_code: "device".to_owned(),
+            user_code: "ABCD-EFGH".to_owned(),
+            verification_uri: "https://github.com/login/device".to_owned(),
+            expires_in: 900,
+            interval: 5,
+        };
+        assert!(validate_device_response(valid).is_ok());
+
+        for verification_uri in [
+            "http://github.com/login/device",
+            "https://github.com.evil.test/login/device",
+            "https://user:pw@github.com/login/device",
+            "javascript:alert(1)",
+        ] {
+            let response = DeviceCodeResponse {
+                device_code: "device".to_owned(),
+                user_code: "ABCD-EFGH".to_owned(),
+                verification_uri: verification_uri.to_owned(),
+                expires_in: 900,
+                interval: 5,
+            };
+            assert!(
+                validate_device_response(response).is_err(),
+                "{verification_uri}"
+            );
+        }
+
+        let zero_interval = DeviceCodeResponse {
+            device_code: "device".to_owned(),
+            user_code: "ABCD-EFGH".to_owned(),
+            verification_uri: "https://github.com/login/device".to_owned(),
+            expires_in: 900,
+            interval: 0,
+        };
+        assert!(validate_device_response(zero_interval).is_ok());
+
+        let expired = DeviceCodeResponse {
+            device_code: "device".to_owned(),
+            user_code: "ABCD-EFGH".to_owned(),
+            verification_uri: "https://github.com/login/device".to_owned(),
+            expires_in: 0,
+            interval: 5,
+        };
+        assert!(validate_device_response(expired).is_err());
     }
 }

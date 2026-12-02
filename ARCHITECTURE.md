@@ -4,6 +4,13 @@
 
 Claudex is a Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completions endpoints. This document describes the architecture of the Rust implementation, which is migrating functionality from the original TypeScript codebase.
 
+The checked-in executable is Windows-only: `Cargo.toml` declares a single
+`claudex` binary at `rust/main.rs`, and that file emits a compile error on any
+other target. The old `src/` tree is reference material, not a second runtime:
+the npm legacy entry point is historical and `src/bootstrap-entry.ts` is absent.
+The Rust crate has no library target, so module examples in this document are
+internal (`crate::...`) and local rustdoc is built with `cargo doc`.
+
 ## System Architecture
 
 ### High-Level Components
@@ -43,18 +50,18 @@ Claudex is a Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completi
 
 - **Bootstrap Classification**: Determines if the invocation is a fast path (version, help) or requires full initialization
 - **Main**: Orchestrates the full request lifecycle
-- **Platform**: Windows-only by design (compile-time guard at `main.rs:1-2`)
+- **Platform**: Windows-only by design (compile-time guard in `rust/main.rs`)
 
 ### Configuration (`config.rs`, `doge_config.rs`)
 
 **Purpose**: Settings resolution from environment, files, and CLI arguments.
 
-**Resolution Order** (highest to lowest precedence):
-1. CLI arguments (`--model`, `--base-url`, etc.)
-2. `CLAUDEX_*` environment variables
-3. Explicit config file (`--settings`)
-4. Default config (`~/.claudex/config.json`)
-5. Legacy Doge config (read-through only, `~/.doge/.claude.json`)
+**Resolution Order**: Settings resolution is field-specific, not one global
+ladder. The general model is CLI argument, then the explicit `--settings`
+document or selected profile and the matching environment override, then the
+merged default config, then legacy Doge read-through. `config.rs` owns the exact
+per-field order; provider-family switches (`CLAUDE_CODE_USE_*`), provider base
+URL variables, and credential sources each have their own documented rung.
 
 **Key Types**:
 - `Config`: Merged runtime configuration
@@ -72,9 +79,22 @@ Claudex is a Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completi
 
 **Supported Providers**:
 - Anthropic (Messages API v1)
-- OpenAI-compatible endpoints (Chat Completions)
+- OpenAI-compatible endpoints (Chat Completions and Responses)
+- Gemini-compatible requests
+- Bedrock and Vertex Anthropic wire variants
 
-**OAuth refresh single-flight.** `auth::refresh_stored_oauth` keys an in-process refresh mutex by config directory. The first caller performs the token exchange after re-reading `oauth.json`; concurrent callers queue on the same mutex, re-read the file, and adopt the winning token instead of posting a second refresh. The write is guarded by a compare-before-commit check. A cross-process lock file is not implemented: another process can still write between the final read and the rename, which the storage re-read and the 401 retry path narrow and recover. `api::ApiClient` refreshes at most once per request run. `apiKeyHelper` execution has a separate single-flight (`API_KEY_HELPER_RUN`) so concurrent cold reads run the helper once.
+**OAuth refresh single-flight.** `auth::refresh_stored_oauth` layers an
+in-process refresh mutex keyed by config directory over a cross-process
+`oauth.refresh.lock` file beside `oauth.json`. The in-process caller re-reads
+`oauth.json` and adopts a winning token instead of posting a second refresh.
+The exchange and persist window then takes the file lock (20 s wait, 25 ms
+poll); inside it the caller re-reads storage again, performs at most one token
+POST, and commits with a compare-before-commit write. If the lock cannot be
+opened or locked, the refresh continues unsynchronized because the CAS re-read
+and the 401 retry path remain the correctness backstop. `api::ApiClient`
+refreshes at most once per request run. `apiKeyHelper` execution has a separate
+single-flight (`API_KEY_HELPER_RUN`) so concurrent cold reads run the helper
+once.
 
 ### Model Catalog and Capability Tiers (`model_catalog.rs`, `model_tiers.rs`)
 
@@ -122,32 +142,78 @@ Claudex is a Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completi
 
 **Atomic persistence (`fs_atomic.rs`).** One writer backs settings, plugin state, and task-store documents. It creates a temporary file in the destination's own directory, writes and optionally fsyncs the bytes, preserves the existing permissions, optionally applies an ACL callback, and commits with `tempfile::persist`. On Windows, `persist` uses `MOVEFILE_REPLACE_EXISTING`; a failed commit drops the temp file and leaves the previous destination untouched. Callers must create the parent directory; the writer deliberately does not resolve symlinks. `auth.rs`, `model_runtime.rs`, and `doge_config.rs` still carry their own writers and are migration candidates.
 
-### Tool System (`tools/mod.rs`, `tools/*.rs`)
+### Tool System (`rust/tools/mod.rs`, `rust/tools/*.rs`)
 
 **Purpose**: Extensible tool execution with permission control.
 
 **Built-in Tools**:
 - **File Operations**: `Read`, `Write`, `Edit`, `Glob`
 - **Search**: `Grep` (content search)
-- **Process**: `Bash` (shell command execution)
-- **Agent**: Subagent spawning
+- **Process**: `Bash`, `PowerShell`
+- **Agent**: Subagent spawning, `TaskOutput`, `TaskStop`
 - **Plan Mode**: `EnterPlanMode`, `ExitPlanMode`
-- **Background Tasks**: `Monitor`, `CronCreate`
+- **Background / Scheduling**: `CronCreate`, `CronDelete`, `CronList`
+- **Worktrees**: `EnterWorktree`, `ExitWorktree`
+- **Interaction / Web**: `AskUserQuestion`, `WebFetch`, `WebSearch`
+- **Workflow / skills**: `TodoWrite`, `TaskCreate`, `TaskGet`, `TaskList`,
+  `TaskUpdate`, `Skill`
+- **LSP**: `LSP`, advertised only when `ENABLE_LSP_TOOL` is truthy and a server
+  is connected
 - **MCP**: Dynamic tool discovery from MCP servers
 
-**Permission System** (`permissions.rs`, `permission_prompt.rs`):
+**Permission System** (`rust/permissions.rs`, `rust/permission_prompt.rs`):
 - Permission modes: `default`, `acceptEdits`, `bypassPermissions`, `dontAsk`, `plan`
 - Path validation: Sandbox enforcement, working directory boundaries
 - Security gates: Bash command analysis, destructive operation detection
 
-### MCP Integration (`mcp.rs`, `child_mcp.rs`)
+### Agent Worktrees and Lifecycle Safety
+
+`isolation: "worktree"` is created by `rust/agents.rs` under
+`<repo>/.claude/worktrees/<slug>` on branch `worktree-<slug>` (a nested `/` in
+the slug flattens to `+` in the branch). Slugs are limited to 64 bytes and
+reject empty, `.`, `..`, traversal, and non-portable segments.
+The base is an already-present `origin/HEAD` when it resolves, otherwise the
+current `HEAD`; this port does not fetch during worktree creation.
+
+Cleanup fails closed. A worktree with a dirty status or commits after its
+creation head is kept and its path/branch are reported. A missing creation head
+is treated as "cannot prove clean" and is kept. A provably clean tree is removed
+with `git worktree remove --force` and its temporary branch is deleted; a
+removal failure is surfaced separately rather than reported as an intentional
+keep.
+
+Foreground runs hold a `PendingWorktreeCleanup` guard, so every early return or
+unwinding panic removes a clean tree and never leaks it. Background runs wrap
+the execution phase in `catch_unwind`, settle the task registry even on panic,
+release `TaskOutput` before potentially slow Git cleanup, and keep the resume
+lease until cleanup and notification finish so a retry cannot overlap them. A
+launch that fails before the worker thread starts applies the same keep/remove
+rule immediately.
+
+The agent lifecycle state machine is `Created -> Starting -> Running`, with
+`Paused`, `WaitingForInput`, `Stopping`, and the terminal states `Stopped`,
+`Failed`, and `Cancelled`. Terminal states are irreversible. Cleanup handlers
+run once at settlement; one failing handler does not prevent later handlers from
+running, and the failure is reported on the lifecycle event. The lifecycle
+event log is capped at 10,000 entries.
+
+Resource limits are explicit and validated before a run: the default is 100
+turns, 500 tool calls, 400,000 input tokens, 16,000 output tokens, one hour,
+2048 MB peak memory, and a five-minute per-tool timeout. Terminal diagnostics
+are retained for at most 256 agents.
+
+### MCP Integration (`rust/mcp/mod.rs`, `rust/mcp/legacy.rs`, `rust/child_mcp.rs`)
 
 **Purpose**: Model Context Protocol server lifecycle and tool discovery.
 
 **Supported Transports**:
 - **stdio**: Child process communication
-- **HTTP / SSE / WebSocket**: Remote MCP servers (`rust/mcp/legacy.rs` parses and
-  labels all three; the same registry drives every transport)
+- **HTTP / SSE / WebSocket**: Remote MCP servers. The startup registry connects
+  the same `McpServerEntry` set through stdio, HTTP, SSE, WebSocket, IDE
+  SSE/WS, or claude.ai proxy clients. `mcp add` writes stdio, SSE, or HTTP
+  entries; WebSocket entries are accepted from configuration.
+- The Rust-only `mcp <config.json> ...` helpers load explicit **stdio** config
+  files and are not the general transport registry.
 
 **Operations**:
 - Server discovery from `.mcp.json`, plugin manifests, explicit config
@@ -157,13 +223,19 @@ Claudex is a Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completi
 
 **Command Interface**:
 ```bash
-claudex mcp add CONFIG NAME -- COMMAND [ARGS...]
-claudex mcp list CONFIG
-claudex mcp prompts CONFIG
-claudex mcp resource CONFIG SERVER URI
+claudex mcp add --transport stdio|sse|http NAME ...   # configured scopes
+claudex mcp add-json NAME '{"type":"sse","url":"..."}'
+claudex mcp list
+claudex mcp get NAME
+claudex mcp remove NAME
+
+# Rust-only explicit stdio config helpers
+claudex mcp list CONFIG.json
+claudex mcp prompts CONFIG.json
+claudex mcp resource CONFIG.json SERVER URI
 ```
 
-### Terminal UI (`tty.rs`, `tty_modules/`)
+### Terminal UI (`rust/tty.rs`, `rust/tty/`)
 
 **Purpose**: Interactive REPL with editor integration.
 
@@ -172,11 +244,31 @@ claudex mcp resource CONFIG SERVER URI
 - History navigation
 - Model picker (Alt+P)
 - Slash command expansion
-- Progress rendering
+- Live busy-turn composer and cancellation
+- Progress and transcript rendering
 - OSC-52 clipboard integration
 
-**Modularization** (in progress):
-- `tty_modules/`: Breaking monolithic `tty.rs` into focused modules
+`rust/tty.rs` owns shared state and the event loop; focused modules live in
+`rust/tty/` (`ui.rs`, `ui/design.rs`, `live_band_layout.rs`, `pending_effort.rs`,
+`theme*.rs`, dialogs, keybindings, and input helpers). The inline prompt surface
+is a priority stack, not a second transcript:
+
+- **Session rail**: one non-wrapping row with the model first, then project,
+  billing, and a short session id as width allows. Compact terminals keep only
+  the model.
+- **Conversation preview**: newest transcript rows capped at 3 / 6 / 8 for
+  Compact / Standard / Wide. It never takes the editor or status row and is
+  suppressed while a dialog, search, suggestion list, or multiline editor owns
+  the screen.
+- **Composer and primary status row**: the composer is mandatory. When rows are
+  scarce, preview and welcome chrome are dropped first, then progress and
+  panels, then secondary status rows; the editor and one status row survive.
+
+The effort chip is part of the primary status row. It shows the session's
+resolved effort report, with a symbol plus text: `● high requested`, compact
+`● high`, or the bare `●` before it is dropped. During a busy turn, the status
+row can also show a pending `/effort` change as
+`next request: ...`; it does not relabel the request already in flight.
 
 ### Output System (`output.rs`, `print_io.rs`, `structured_io.rs`)
 
@@ -198,6 +290,38 @@ claudex mcp resource CONFIG SERVER URI
 - `attach_error_log_sink` is idempotent: the first sink wins, and queued events are replayed outside the lock. `attach_default_file_sink` installs the append-only JSONL `FileErrorLogSink` at `<config>/error.log`; the sink has its own write lock so concurrent callbacks cannot interleave lines.
 - `ErrorLogWatermark` plus `errors_since` scope `error_during_execution.errors[]`-style reads to the current turn. `main` attaches the default file sink as early as possible and logs the final run error; a missing or unwritable config directory is non-fatal.
 
+### Transport Bounds
+
+Remote and local transports are bounded rather than relying on the OS or peer
+to close a bad connection:
+
+- **SSE transport** (`remote_transport.rs`): reconnect backoff is 1 s to 30 s
+  with a 10-minute give-up budget; the stream idle timeout is 60 s; the
+  undecoded frame-tail cap is 1 MiB on the transport and 8 MiB on the general
+  byte decoder; the inbound event queue is 1,024; POST retries are bounded to
+  10 attempts, a 60 s retry budget, and a 15 s per-request timeout.
+- **Hybrid transport**: WebSocket reads with HTTP POST writes, a 100 ms stream
+  event flush window, 500-message batches, a 100,000-message queue cap, a 15 s
+  POST timeout, and a 3 s close grace period.
+- **WebSocket transport**: 1,024-frame inbound queue, 1 s to 30 s reconnect
+  backoff, 10-minute give-up budget, and 1002/4001/4003 as permanent close
+  codes.
+- **Direct connect** (`direct_connect.rs`): 30 s session-creation HTTP timeout,
+  1 MiB bounded JSON response, and a 10-minute WebSocket read timeout by
+  default.
+- **Upstream proxy** (`upstream_proxy.rs`): 512 KiB tunnel chunks, 8 KiB
+  `CONNECT` header budget, 5 s CA fetch, 25 ms duplex poll, and a 30 s
+  application keepalive.
+- **MCP** (`mcp/legacy.rs`): 8 MiB JSON-RPC frame/SSE body cap; 30 s connect
+  deadline; 60 s per-request deadline; tool calls use the legacy
+  100,000,000 ms default unless `MCP_TOOL_TIMEOUT` overrides it; remote HTTP and
+  WebSocket clients enforce the same frame bound. `headersHelper` has a 10 s
+  deadline and the process is killed at the deadline.
+
+These are fail-closed bounds: a silent stream, an unterminated frame, or a peer
+that stops reading produces a readable error or a bounded retry, not an
+unbounded buffer or parked thread.
+
 ### Hooks System (`hooks.rs`)
 
 **Purpose**: User-defined command/HTTP hooks triggered at lifecycle events.
@@ -205,12 +329,17 @@ claudex mcp resource CONFIG SERVER URI
 **Hook Types**:
 - **Command hooks**: Shell commands with environment variables
 - **HTTP hooks**: POST requests with JSON payloads
-- **Agent hooks**: Model-driven hooks (declared but not fully wired)
+- **Prompt hooks**: One model call behind `PromptHookModelRunner`
+- **Agent hooks**: Multi-turn model/tool run behind `AgentHookModelRunner`;
+  `main.rs` installs the production runner
 
 **Events**:
-- `before_request`, `after_response`
-- `tool_call`, `tool_result`
-- Session lifecycle events
+- Tool: `PreToolUse`, `PostToolUse`, `PostToolUseFailure`
+- Session/prompt: `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `Stop`,
+  `StopFailure`, `SubagentStart`, `SubagentStop`
+- Compaction/config/worktree: `PreCompact`, `PostCompact`, `ConfigChange`,
+  `WorktreeCreate`, `WorktreeRemove`, plus the remaining names in
+  `HookEvent::ALL`
 
 ### Background Jobs (`tools/background_tasks.rs`, `tools/cron.rs`)
 
@@ -225,9 +354,18 @@ claudex attach ID                 # Attach to job (headless)
 claudex kill ID                   # Stop job
 ```
 
-**Cron-style Scheduling**:
-- `CronCreate`: Schedule recurring requests
-- Persistent across process restarts
+**Limits**:
+- `--background` workers use a per-session JSON registry with atomic record
+  replacement and a lock whose liveness check uses process creation identity,
+  not a reusable PID. `kill` refuses a reused or unprovable PID.
+- `logs` reads at most the last 1 MiB, and `attach` replays the log then follows
+  until the worker is terminal.
+- Tool background shells cap combined output at 5 GiB, stop appending and kill
+  the process tree at the cap, and `TaskOutput` reads at most 8 MiB per call.
+  Its wait timeout is capped at 600,000 ms.
+- `CronCreate` allows at most 50 session and durable jobs combined. Recurring
+  jobs auto-expire after seven days; one-shot jobs fire once and delete.
+- The shared turn queue admits at most 512 pending user prompts.
 
 ### Git Integration (`git_state.rs`, `git_operation.rs`, `git_diff.rs`)
 
@@ -245,9 +383,11 @@ claudex worktree create NAME [REPOSITORY]
 claudex worktree remove PATH
 ```
 
-### Plugins (`plugins.rs`, `plugin_grammar.rs`)
+### Plugins and Skills (`plugins.rs`, `plugin_grammar.rs`, `skills.rs`)
 
-**Purpose**: Prompt-only plugin loading from local/remote sources.
+**Purpose**: Plugin and skill discovery from local/remote sources. Plugins may
+contribute commands, prompt skills, command/HTTP hooks, and MCP server
+declarations. Native plugin components are not activated.
 
 **Supported Sources**:
 - Local directories
@@ -262,6 +402,72 @@ claudex worktree remove PATH
 - Project `.claude/` directories
 - User plugin directory (`~/.claudex/plugins/`)
 - Marketplace manifests
+
+**Hardening**:
+- Plugin manifests and hook documents are read with 4 MiB limits. Component
+  source paths are canonicalized and must stay inside the plugin root.
+- `.mcpb` / `.dxt` extraction enforces a 1 GiB total archive cap, 512 MiB
+  per-file cap, 100,000-entry cap, and a 50:1 compression-ratio limit before
+  extraction; ZIP paths, methods, CRCs and sizes are parsed in-tree.
+- Downloads cap redirects at five and reject an oversized `Content-Length`
+  before reading the body.
+- Skill `SKILL.md` files are size-limited (1 MiB) and parsed as structured
+  metadata. Skill-relative file references reject absolute paths, drive paths,
+  `..` traversal, colons, and empty segments. Listing descriptions are capped
+  at 250 characters, and a skill's `allowed-tools` is validated against the
+  available tool pool before activation.
+
+### MCP and Tool Hardening
+
+- Project-scope `.mcp.json` entries remain pending until workspace trust
+  approves them; rejected servers stay rejected and `enableAllProjectMcpServers`
+  can approve the set. Project/local `headersHelper` commands do not run in an
+  interactive untrusted session.
+- Enterprise `managed-mcp.json` is exclusive: it replaces user/project/plugin
+  sources instead of adding to them. Policy gates can also lock sources or the
+  whole MCP surface.
+- Server names are validated before write, URLs with embedded credentials are
+  rejected, and unsupported transport names fail closed. Missing `${VAR}`
+  references are reported by name, not value.
+- MCP output defaults to 25,000 tokens (100,000 characters). The general
+  tool-result ceiling is 100,000 tokens (400,000 bytes); per-result persistence
+  uses the tool's declared threshold, clamped to 50,000 characters, and the
+  per-message aggregate cap is 200,000 characters. Oversized results are
+  written to a session-private tool-result directory with sanitized path
+  components.
+- MCP tool-name collisions resolve first-wins in discovery order, so an
+  ambiguous public name never silently routes to a later server.
+
+### Credential Storage and Windows ACLs
+
+Environment variables remain the highest-precedence credential source. The CLI
+also persists some credentials:
+
+- `auth login` and refresh-token login write `oauth.json`.
+- GitHub device-flow login writes `github_token.json`.
+- Imported custom-provider API keys write the secure sidecar
+  `.credentials.json`, separate from the public provider document.
+
+`oauth.json` and `github_token.json` use `write_private_credential_file`:
+the JSON payload is encrypted with current-user Windows DPAPI, wrapped in a
+versioned `claudexCredential` envelope, written to an exclusively created
+sibling temp file, fsynced, and committed with `tempfile::persist`. A symlink
+destination is refused. Legacy plaintext files are still readable and are
+replaced with the protected form on the next write. Credential reads are
+size-bounded and reject corrupt or unsupported envelopes.
+
+After the atomic commit, the writer drops inherited ACEs and grants full control
+only to the current user, `SYSTEM`, and `BUILTIN\Administrators` with `icacls`.
+The parent directory keeps its inherited ACL, so each write re-applies the file
+ACL. If `icacls` is missing, the username is unavailable, or the command fails,
+the operation returns an explicit reduced-ACL warning instead of claiming
+protection. Plaintext provider sidecars apply the same DACL step.
+
+The MCP OAuth/IDP store is a separate JSON file and currently uses a direct
+plaintext write without the DPAPI envelope or ACL helper. Its file is still
+inside the Claudex config directory; the hardened writer above does not cover
+it. Diagnostics report credential source names and presence, never secret
+values.
 
 ### Remote Connectivity (`direct_connect.rs`, `remote_transport.rs`)
 
@@ -347,6 +553,24 @@ Model selection                          Effort selection
 
 **Provider mapping.** Anthropic Messages uses `output_config.effort` for a named level and `thinking.budget_tokens` for manual thinking. OpenAI Chat standard uses `max_completion_tokens` plus `reasoning_effort`; Responses uses `max_output_tokens` plus `reasoning.effort`. Gateway Chat uses `enable_thinking` and may carry `thinking_budget`. Numeric effort retains legacy compatibility: Responses maps it to `high`, Gemini maps it to 8192, and Anthropic rejects it with an actionable budget hint. A budget is clamped below the actual output cap; the Anthropic 1024 floor is applied only when the cap can carry it. When the cap cannot hold a valid budget, the wire degrades to adaptive/off and the report follows that wire result.
 
+**Provider selection.** `ProviderKind` distinguishes Anthropic Messages,
+OpenAI Chat, OpenAI Responses, Gemini-compatible requests, and the cloud
+Anthropic variants. `ModelCatalog` is provider-scoped: exact known IDs get
+capabilities, context/output/thinking limits and pricing; unknown IDs get the
+provider's conservative descriptor or that adapter's legacy fallback. An
+unknown spelling never inherits a family from a substring.
+
+`Chat` has a separate gateway negotiation mode. `CLAUDEX_CHAT_EFFORT_MODE=auto`
+uses standard `reasoning_effort` only at `api.openai.com`; other hosts use
+`enable_thinking` and include a level when selected. `standard` forces the
+standard fields, and `toggle-only` omits the gateway level. A one-time field
+rejection retry is remembered per `(gateway origin, model)` and cleared by an
+explicit effort change, model swap, or provider rebuild. A request already in
+flight is never restarted by `/effort` or `/model`.
+
+`--fallback-model` is an overload-only switch on the same provider. It is not a
+family alias and does not change the selected model for normal requests.
+
 **Retry behavior.** A `max_tokens` context-overflow retry lowers the output ceiling. The next attempt rebuilds the provider body, so a budget generated or clamped from the old ceiling is recomputed against the new one. A cached Chat effort rejection is scoped to the gateway origin and model; `/effort`, a model swap, or a provider rebuild clears it before the next request. An in-flight request is never restarted by `/effort` or `/model`.
 
 Known model IDs consult `ModelCatalog` for capabilities and limits; unknown IDs use the conservative descriptor or the owning module's legacy fallback. Effort availability is checked with the same provider/model tuple used by the adapter. If a model does not support effort, the request omits the field and the report says unavailable instead of claiming agreement; no silently cached downgrade is kept.
@@ -371,7 +595,7 @@ list / latest / search
   full Session read only when the caller asks for content
 ```
 
-### OAuth Refresh Flow (Single-Flight)
+### OAuth Refresh Flow (Single-Flight and Cross-Process Lock)
 
 ```
 provider returns 401
@@ -385,11 +609,15 @@ provider returns 401
   re-read oauth.json
         ├─ another caller stored a different token → adopt it
         ├─ locally fresh / no refresh token / wrong scopes → stop
-        └─ otherwise → one token POST
+        └─ otherwise → acquire oauth.refresh.lock (20 s wait)
                           ↓
-                    compare-before-commit write
-                          ↓
-                    release mutex; queued callers re-read/adopt
+                    re-read oauth.json inside the file lock
+                          ├─ another process stored a different token → adopt it
+                          └─ otherwise → one token POST
+                                            ↓
+                                      compare-before-commit write
+                                            ↓
+                    release file lock and mutex; queued callers re-read/adopt
 ```
 
 ### Error Logging Flow
@@ -442,7 +670,8 @@ Discover MCP Configs
   └─ Explicit config file
   ↓
 For Each Server:
-  ├─ Spawn stdio Process
+  ├─ Apply policy, scope, approval and transport gates
+  ├─ Connect stdio child, HTTP/SSE/WS endpoint, IDE transport or proxy
   ├─ Initialize Handshake
   ├─ List Tools
   └─ Build Tool Definitions
@@ -501,31 +730,37 @@ main
 - API communication
 - Session persistence (Rust format)
 - Local tool execution
-- MCP stdio
+- MCP discovery/execution (stdio, HTTP, SSE, WebSocket, IDE and claude.ai proxy)
 - Background jobs
 - Git worktrees
-- Auth (OAuth PKCE flow)
+- OAuth login/refresh and credential storage
 
 **Partially Ported**:
-- TUI (most surfaces are wired; `rust/tty.rs` is still one ~42k-line file whose
-  contents are being moved into `rust/tty/*`; several dialogs live in `tty.rs`
-  rather than their own module)
-- Plugins (prompt-only, no native components)
-- Hooks (command/HTTP, agent hooks declared)
+- TUI (Windows terminal surfaces are implemented; account catalogs and some
+  remaining interactive pickers are still migration work)
+- Plugins (commands, skills, hooks and MCP declarations; native components not
+  activated)
+- Hooks (all `HookEvent` variants load; command, HTTP, prompt, agent, and
+  worktree executors are wired)
 
-**Not Yet Ported** (TypeScript retained):
-- Chrome/computer-use integrations
-- Update/install/rollback services
-- Remote-control transport (full bidirectional)
-- OAuth profile management (Console API key creation)
-- Legacy JSONL session format (read-only migration available)
+**Not Yet Ported or Explicitly Unavailable**:
+- Interactive Chrome/computer-use CLI integration
+- Update/install/rollback service parity
+- Full bidirectional remote-control transport
+- Console API-key creation from OAuth profile management
+- Native plugin components
+- Automatic legacy JSONL fallback (one-way import is available)
 
 ### Coexistence Model
 
-- **Rust Binary**: `target/release/claudex.exe` (Windows-only)
-- **TypeScript Runtime**: `bun run legacy:dev` (full legacy features)
-- **Separate Data Directories**: `~/.claudex/` (Rust), `~/.doge/` (legacy)
-- **Read-Through**: Rust can read legacy Doge config (no writes)
+- **Rust Binary**: `claudex.exe` under Cargo's configured `target_directory`
+  (`release\` for a native build; Windows-only)
+- **No Second Runtime**: `src/` is reference material; the npm legacy entry
+  point is historical and `src/bootstrap-entry.ts` is absent
+- **Separate Data Directories**: `~/.claudex/` (Rust), `~/.doge/` (legacy
+  compatibility read-through)
+- **Read-Through**: Rust can read selected legacy Doge provider configuration
+  without writing it
 - **Migration Path**: `--migrate-session` for one-way JSONL import
 
 ## Testing Strategy
@@ -546,11 +781,14 @@ main
 ### Verification
 
 ```bash
-cargo test                     # All tests
-cargo test --test session      # Specific integration test
-cargo fmt --check              # Code formatting
-cargo clippy                   # Linting
+cargo test --locked                          # All tests
+cargo test --locked --test <target>          # One integration target
+cargo fmt -- --check                         # Code formatting
+cargo clippy --locked --all-features --all-targets -- -D warnings
 ```
+
+The Windows PTY/MCP fixtures spawn `python` by name, and the launcher tests
+require Node 24+ on `PATH`; neither dependency is a Rust crate.
 
 ### Clean and serial test runs
 
@@ -588,8 +826,13 @@ Process-global state (current directory, environment, background registry, hook 
 
 ### Credential Handling
 
-- **Environment Variables Only**: Never persisted to config files
-- **OAuth Tokens**: Stored in separate credential file (not in config.json)
+- **Environment First**: Environment variables outrank stored CLI credentials
+- **Protected OAuth Files**: `oauth.json` and `github_token.json` use a
+  current-user DPAPI envelope plus a hardened Windows DACL
+- **Separate Provider Sidecar**: Custom-provider API keys live in
+  `.credentials.json`, never in the public config or provider document
+- **MCP OAuth Store**: A separate plaintext JSON file; it is not covered by the
+  DPAPI/ACL credential writer
 - **TLS Enforcement**: HTTP rejected for non-loopback endpoints
 
 ### Permission System
@@ -602,7 +845,7 @@ Process-global state (current directory, environment, background registry, hook 
 
 ### Adding a New Tool
 
-1. Define tool schema in `tools/mod.rs`
+1. Define tool schema in `rust/tools/mod.rs`
 2. Implement execution logic in dedicated module
 3. Add permission classification
 4. Register in tool list builder
@@ -610,7 +853,7 @@ Process-global state (current directory, environment, background registry, hook 
 
 ### Adding a New Provider
 
-1. Implement request format in `api/providers.rs`
+1. Implement request format in `rust/providers.rs`
 2. Add authentication method in `auth.rs`
 3. Update `ProviderKind` enum
 4. Add CLI arguments in `cli_args.rs`
@@ -627,9 +870,7 @@ Process-global state (current directory, environment, background registry, hook 
 
 ### Planned Improvements
 
-- **Modularize `tty.rs`**: Complete migration to `tty_modules/`
 - **Async Tool Execution**: Parallel tool calls with `tokio`
-- **Remote MCP**: Full HTTP/SSE transport support
 - **Native Plugins**: Wasm or native .so/.dll components
 - **Cross-Platform**: Remove Windows-only restriction
 
@@ -642,5 +883,5 @@ Process-global state (current directory, environment, background registry, hook 
 
 ---
 
-**Last Updated**: 2026-12-02  
+**Last Updated**: 2026-12-03
 **Version**: 0.2.0 (Unreleased changes)

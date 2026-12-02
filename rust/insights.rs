@@ -1251,7 +1251,7 @@ fn session_meta(
             .or_else(|| transcript.metadata.cwd.clone())
             .unwrap_or_default(),
         start_time: timestamp_string(created_ms),
-        duration_minutes: ((modified_ms - created_ms) as f64 / 60_000.0).round() as i64,
+        duration_minutes: (modified_ms.saturating_sub(created_ms) as f64 / 60_000.0).round() as i64,
         summary: transcript
             .metadata
             .summaries
@@ -1271,20 +1271,25 @@ fn session_meta(
                     last_assistant_timestamp = Some(timestamp.to_owned());
                 }
                 if let Some(usage) = entry.raw.pointer("/message/usage") {
-                    meta.input_tokens += usage
-                        .get("input_tokens")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    meta.output_tokens += usage
-                        .get("output_tokens")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
+                    meta.input_tokens = meta.input_tokens.saturating_add(
+                        usage
+                            .get("input_tokens")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0),
+                    );
+                    meta.output_tokens = meta.output_tokens.saturating_add(
+                        usage
+                            .get("output_tokens")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0),
+                    );
                 }
                 for block in &entry.blocks {
                     let TranscriptBlock::ToolUse { name, input, .. } = block else {
                         continue;
                     };
-                    *meta.tool_counts.entry(name.clone()).or_default() += 1;
+                    let count = meta.tool_counts.entry(name.clone()).or_default();
+                    *count = count.saturating_add(1);
                     if name == "Agent" || name == "Task" {
                         meta.uses_task_agent = true;
                     }
@@ -1303,7 +1308,8 @@ fn session_meta(
                         .unwrap_or_default();
                     if !file_path.is_empty() {
                         if let Some(language) = language_for_path(file_path) {
-                            *meta.languages.entry(language.to_owned()).or_default() += 1;
+                            let count = meta.languages.entry(language.to_owned()).or_default();
+                            *count = count.saturating_add(1);
                             if !meta.language_order.iter().any(|seen| seen == &language) {
                                 meta.language_order.push(language.to_owned());
                             }
@@ -1322,8 +1328,8 @@ fn session_meta(
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or_default();
                         let (added, removed) = line_diff_counts(old_string, new_string);
-                        meta.lines_added += added;
-                        meta.lines_removed += removed;
+                        meta.lines_added = meta.lines_added.saturating_add(added);
+                        meta.lines_removed = meta.lines_removed.saturating_add(removed);
                     }
                     if name == "Write" {
                         let content = input
@@ -1331,16 +1337,18 @@ fn session_meta(
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or_default();
                         if !content.is_empty() {
-                            meta.lines_added += content.matches('\n').count() as u64 + 1;
+                            meta.lines_added = meta
+                                .lines_added
+                                .saturating_add(content.matches('\n').count() as u64 + 1);
                         }
                     }
                     if let Some(command) = input.get("command").and_then(serde_json::Value::as_str)
                     {
                         if command.contains("git commit") {
-                            meta.git_commits += 1;
+                            meta.git_commits = meta.git_commits.saturating_add(1);
                         }
                         if command.contains("git push") {
-                            meta.git_pushes += 1;
+                            meta.git_pushes = meta.git_pushes.saturating_add(1);
                         }
                     }
                 }
@@ -1349,7 +1357,7 @@ fn session_meta(
                 let text = user_text(entry);
                 let is_human = !text.trim().is_empty();
                 if is_human {
-                    meta.user_message_count += 1;
+                    meta.user_message_count = meta.user_message_count.saturating_add(1);
                     if let Some(timestamp) = entry.timestamp.as_deref() {
                         if let Some(hour) = local_hour(timestamp) {
                             meta.message_hours.push(hour);
@@ -1361,7 +1369,7 @@ fn session_meta(
                             if let (Some(assistant_ms), Some(user_ms)) =
                                 (timestamp_millis(previous), timestamp_millis(timestamp))
                             {
-                                let seconds = (user_ms - assistant_ms) as f64 / 1000.0;
+                                let seconds = user_ms.saturating_sub(assistant_ms) as f64 / 1000.0;
                                 // Legacy keeps think time only (`insights.ts:626-636`).
                                 if seconds > 2.0 && seconds < 3600.0 {
                                     meta.user_response_times.push(seconds);
@@ -1371,7 +1379,7 @@ fn session_meta(
                     }
                 }
                 if text.contains("[Request interrupted by user") {
-                    meta.user_interruptions += 1;
+                    meta.user_interruptions = meta.user_interruptions.saturating_add(1);
                 }
                 for block in &entry.blocks {
                     let TranscriptBlock::ToolResult {
@@ -1381,11 +1389,12 @@ fn session_meta(
                         continue;
                     };
                     if *is_error {
-                        meta.tool_errors += 1;
-                        *meta
+                        meta.tool_errors = meta.tool_errors.saturating_add(1);
+                        let count = meta
                             .tool_error_categories
                             .entry(tool_error_category(content).to_owned())
-                            .or_default() += 1;
+                            .or_default();
+                        *count = count.saturating_add(1);
                     }
                 }
             }
@@ -1551,7 +1560,9 @@ fn detect_multi_clauding(sessions: &[SessionMeta]) -> MultiClauding {
         let session_id = *session_id;
 
         // Shrink the window from the left (`insights.ts:1099-1108`).
-        while window_start < index && millis - messages[window_start].0 > OVERLAP_WINDOW_MS {
+        while window_start < index
+            && millis.saturating_sub(messages[window_start].0) > OVERLAP_WINDOW_MS
+        {
             let expiring = messages[window_start].1;
             if session_last_index.get(expiring).copied() == Some(window_start) {
                 session_last_index.remove(expiring);
@@ -1600,19 +1611,28 @@ fn aggregate(sessions: &[SessionMeta]) -> AggregatedData {
     let mut response_times = Vec::new();
     for session in sessions {
         dates.push(session.start_time.clone());
-        result.total_messages += session.user_message_count;
+        result.total_messages = result
+            .total_messages
+            .saturating_add(session.user_message_count);
         result.total_duration_hours += session.duration_minutes as f64 / 60.0;
-        result.total_input_tokens += session.input_tokens;
-        result.total_output_tokens += session.output_tokens;
-        result.git_commits += session.git_commits;
-        result.git_pushes += session.git_pushes;
-        result.total_interruptions += session.user_interruptions;
-        result.total_tool_errors += session.tool_errors;
+        result.total_input_tokens = result
+            .total_input_tokens
+            .saturating_add(session.input_tokens);
+        result.total_output_tokens = result
+            .total_output_tokens
+            .saturating_add(session.output_tokens);
+        result.git_commits = result.git_commits.saturating_add(session.git_commits);
+        result.git_pushes = result.git_pushes.saturating_add(session.git_pushes);
+        result.total_interruptions = result
+            .total_interruptions
+            .saturating_add(session.user_interruptions);
+        result.total_tool_errors = result.total_tool_errors.saturating_add(session.tool_errors);
         for (category, count) in &session.tool_error_categories {
-            *result
+            let total = result
                 .tool_error_categories
                 .entry(category.clone())
-                .or_default() += count;
+                .or_default();
+            *total = total.saturating_add(*count);
         }
         response_times.extend(session.user_response_times.iter().copied());
         if session.uses_task_agent {
@@ -1627,17 +1647,23 @@ fn aggregate(sessions: &[SessionMeta]) -> AggregatedData {
         if session.uses_web_fetch {
             result.sessions_using_web_fetch += 1;
         }
-        result.total_lines_added += session.lines_added;
-        result.total_lines_removed += session.lines_removed;
-        result.total_files_modified += session.files_modified;
+        result.total_lines_added = result.total_lines_added.saturating_add(session.lines_added);
+        result.total_lines_removed = result
+            .total_lines_removed
+            .saturating_add(session.lines_removed);
+        result.total_files_modified = result
+            .total_files_modified
+            .saturating_add(session.files_modified);
         result
             .message_hours
             .extend(session.message_hours.iter().copied());
         for (tool, count) in &session.tool_counts {
-            *result.tool_counts.entry(tool.clone()).or_default() += count;
+            let total = result.tool_counts.entry(tool.clone()).or_default();
+            *total = total.saturating_add(*count);
         }
         for (language, count) in &session.languages {
-            *result.languages.entry(language.clone()).or_default() += count;
+            let total = result.languages.entry(language.clone()).or_default();
+            *total = total.saturating_add(*count);
         }
         for language in &session.language_order {
             if !result.language_order.iter().any(|seen| seen == language) {
@@ -1645,10 +1671,11 @@ fn aggregate(sessions: &[SessionMeta]) -> AggregatedData {
             }
         }
         if !session.project_path.is_empty() {
-            *result
+            let total = result
                 .projects
                 .entry(session.project_path.clone())
-                .or_default() += 1;
+                .or_default();
+            *total = total.saturating_add(1);
         }
         if result.session_summaries.len() < MAX_SESSION_SUMMARIES {
             let summary = session
@@ -2807,6 +2834,41 @@ mod tests {
         let last = data.session_summaries.last().expect("one summary");
         assert_eq!(first.id, "s00");
         assert_eq!(last.id, "s49");
+    }
+
+    #[test]
+    fn aggregate_saturates_extreme_cached_counts() {
+        let mut first = synthetic_meta(1, None);
+        first.user_message_count = u64::MAX;
+        first.input_tokens = u64::MAX;
+        first.output_tokens = u64::MAX;
+        first.git_commits = u64::MAX;
+        first.git_pushes = u64::MAX;
+        first.user_interruptions = u64::MAX;
+        first.tool_errors = u64::MAX;
+        first.lines_added = u64::MAX;
+        first.lines_removed = u64::MAX;
+        first.files_modified = u64::MAX;
+        first.tool_counts.insert("Bash".into(), u64::MAX);
+        first.languages.insert("Rust".into(), u64::MAX);
+        first.tool_error_categories.insert("other".into(), u64::MAX);
+        let mut second = first.clone();
+        second.session_id = "s02".into();
+
+        let data = aggregate(&[first, second]);
+        assert_eq!(data.total_messages, u64::MAX);
+        assert_eq!(data.total_input_tokens, u64::MAX);
+        assert_eq!(data.total_output_tokens, u64::MAX);
+        assert_eq!(data.git_commits, u64::MAX);
+        assert_eq!(data.git_pushes, u64::MAX);
+        assert_eq!(data.total_interruptions, u64::MAX);
+        assert_eq!(data.total_tool_errors, u64::MAX);
+        assert_eq!(data.total_lines_added, u64::MAX);
+        assert_eq!(data.total_lines_removed, u64::MAX);
+        assert_eq!(data.total_files_modified, u64::MAX);
+        assert_eq!(data.tool_counts["Bash"], u64::MAX);
+        assert_eq!(data.languages["Rust"], u64::MAX);
+        assert_eq!(data.tool_error_categories["other"], u64::MAX);
     }
 
     #[test]

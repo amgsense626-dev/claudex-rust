@@ -120,7 +120,7 @@
 //! capability is preserved as reachable-if-wired without any of it being wired.
 
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 // ---------------------------------------------------------------------------
 // Small shared primitives
@@ -673,17 +673,26 @@ impl OtlpTransport for RecordingTransport {
     }
 }
 
-/// Batches a caller may want to hand to a transport at shutdown. The queue is
-/// bounded by `MAX_BATCH_SIZE` in `analytics.rs`; this one is the OTLP side and
-/// simply drains in order.
+/// The OTLP queue keeps the newest batches when a caller outruns the exit
+/// flush. Bound it so a disabled or temporarily unavailable transport cannot
+/// turn a long-lived process into an unbounded buffer.
+pub const MAX_PENDING_TELEMETRY_BATCHES: usize = 256;
+
+/// Batches a caller may want to hand to a transport at shutdown. Drains in
+/// insertion order and evicts the oldest batch at the cap, counting the loss.
 #[derive(Default)]
 pub struct PendingExport {
-    batches: Vec<TelemetryBatch>,
+    batches: VecDeque<TelemetryBatch>,
+    dropped: usize,
 }
 
 impl PendingExport {
     pub fn push(&mut self, batch: TelemetryBatch) {
-        self.batches.push(batch);
+        self.batches.push_back(batch);
+        if self.batches.len() > MAX_PENDING_TELEMETRY_BATCHES {
+            self.batches.pop_front();
+            self.dropped = self.dropped.saturating_add(1);
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -695,7 +704,12 @@ impl PendingExport {
     }
 
     pub fn drain(&mut self) -> Vec<TelemetryBatch> {
-        std::mem::take(&mut self.batches)
+        self.batches.drain(..).collect()
+    }
+
+    /// Batches evicted because [`MAX_PENDING_TELEMETRY_BATCHES`] was reached.
+    pub fn dropped_count(&self) -> usize {
+        self.dropped
     }
 
     /// Flush every batch, returning the first transport error but never
@@ -1051,6 +1065,12 @@ impl InstalledTelemetry {
         self.pending.len()
     }
 
+    /// Batches evicted from the bounded OTLP queue. Distinct from
+    /// [`Self::refused_count`], which counts batches rejected before queuing.
+    pub fn pending_dropped_count(&self) -> usize {
+        self.pending.dropped_count()
+    }
+
     /// Batches refused since install.
     pub fn refused_count(&self) -> usize {
         self.refused
@@ -1232,7 +1252,8 @@ pub fn build_otel_event(
         if value.is_null() {
             continue;
         }
-        attributes.insert(key.clone(), Value::String(value_to_js_string(value)));
+        let sanitized = redact_trace_field(key, value);
+        attributes.insert(key.clone(), Value::String(value_to_js_string(&sanitized)));
     }
     OtelEvent {
         event_name: event_name.to_string(),
@@ -1288,6 +1309,19 @@ fn value_to_js_string(value: &Value) -> String {
         Value::Null => "null".into(),
         other => other.to_string(),
     }
+}
+
+/// Scrub one telemetry field using its key (so private-content keys become a
+/// marker) and the shared textual scrub (so embedded credentials, home paths,
+/// and terminal controls do not survive a frame).
+fn redact_trace_field(key: &str, value: &Value) -> Value {
+    let mut one = Map::new();
+    one.insert(key.to_owned(), value.clone());
+    crate::error_log::redact_json_for_log(&Value::Object(one))
+        .as_object()
+        .and_then(|object| object.get(key))
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 // ---------------------------------------------------------------------------
@@ -1817,8 +1851,14 @@ pub fn hash_system_prompt(system_prompt: &str) -> String {
 #[derive(Default)]
 pub struct BetaTracingState {
     seen_hashes: HashSet<String>,
+    seen_order: VecDeque<String>,
     last_reported_message_hash: HashMap<String, String>,
+    dropped_hashes: usize,
 }
+
+/// The dedup ledger only needs to cover a session's distinct prompts/schemas.
+/// Bound it so a long-lived process cannot accumulate hashes forever.
+pub const MAX_BETA_TRACING_HASHES: usize = 4096;
 
 impl BetaTracingState {
     pub fn new() -> Self {
@@ -1829,7 +1869,18 @@ impl BetaTracingState {
     /// should emit the full-content event. Mirrors
     /// `if (!seenHashes.has(h)) { seenHashes.add(h); ... }` at `:267-269`.
     pub fn claim_hash(&mut self, hash: &str) -> bool {
-        self.seen_hashes.insert(hash.to_string())
+        if self.seen_hashes.contains(hash) {
+            return false;
+        }
+        if self.seen_hashes.len() >= MAX_BETA_TRACING_HASHES
+            && let Some(oldest) = self.seen_order.pop_front()
+        {
+            self.seen_hashes.remove(&oldest);
+            self.dropped_hashes = self.dropped_hashes.saturating_add(1);
+        }
+        self.seen_hashes.insert(hash.to_string());
+        self.seen_order.push_back(hash.to_string());
+        true
     }
 
     pub fn has_seen(&self, hash: &str) -> bool {
@@ -1838,6 +1889,10 @@ impl BetaTracingState {
 
     pub fn seen_count(&self) -> usize {
         self.seen_hashes.len()
+    }
+
+    pub fn dropped_hash_count(&self) -> usize {
+        self.dropped_hashes
     }
 
     pub fn last_reported(&self, query_source: &str) -> Option<&str> {
@@ -1854,7 +1909,9 @@ impl BetaTracingState {
     /// `clearBetaTracingState` (`:65-68`) — both collections, no arguments.
     pub fn clear(&mut self) {
         self.seen_hashes.clear();
+        self.seen_order.clear();
         self.last_reported_message_hash.clear();
+        self.dropped_hashes = 0;
     }
 }
 
@@ -3947,7 +4004,8 @@ impl Args {
             }
             out.push_str(&json_string(key));
             out.push(':');
-            write_scalar(out, value);
+            let sanitized = redact_trace_field(key, value);
+            write_scalar(out, &sanitized);
         }
         out.push('}');
     }
@@ -4451,6 +4509,20 @@ mod tests {
         assert_eq!(redact_if_disabled("secret", &env_fn(&off)), "<REDACTED>");
         let on = Env::new().with("OTEL_LOG_USER_PROMPTS", "1");
         assert_eq!(redact_if_disabled("secret", &env_fn(&on)), "secret");
+    }
+
+    #[test]
+    fn otel_event_metadata_is_scrubbed_even_when_prompt_logging_is_off() {
+        let mut metadata = Map::new();
+        metadata.insert("api_key".into(), json!("sk-ant-abcdefghijklmnop"));
+        metadata.insert("user_prompt".into(), json!("private prompt"));
+        metadata.insert("path".into(), json!(r"C:\Users\alice\repo"));
+        metadata.insert("model".into(), json!("claude-opus-4-1"));
+        let event = build_otel_event("user_prompt", &metadata, &env_fn(&Env::new()));
+        assert_eq!(event.attributes["api_key"], "[REDACTED]");
+        assert_eq!(event.attributes["user_prompt"], "[REDACTED]");
+        assert_eq!(event.attributes["path"], "[REDACTED_PATH]");
+        assert_eq!(event.attributes["model"], "claude-opus-4-1");
     }
 
     #[test]
@@ -5431,6 +5503,18 @@ mod tests {
         assert_eq!(state.seen_count(), 0);
         assert_eq!(state.last_reported("repl_main_thread"), None);
         assert!(state.claim_hash("sp_abc"), "after compaction it logs again");
+    }
+
+    #[test]
+    fn beta_tracing_hash_ledger_is_bounded_and_counts_evictions() {
+        let mut state = BetaTracingState::new();
+        for index in 0..(MAX_BETA_TRACING_HASHES + 2) {
+            assert!(state.claim_hash(&format!("h{index}")));
+        }
+        assert_eq!(state.seen_count(), MAX_BETA_TRACING_HASHES);
+        assert_eq!(state.dropped_hash_count(), 2);
+        assert!(!state.has_seen("h0"), "oldest hashes are evicted");
+        assert!(state.has_seen(&format!("h{}", MAX_BETA_TRACING_HASHES + 1)));
     }
 
     #[test]
@@ -6848,6 +6932,36 @@ mod tests {
     }
 
     #[test]
+    fn trace_serialization_redacts_credentials_prompts_and_home_paths() {
+        let args = trace_args(vec![
+            (
+                "api_key",
+                Some(serde_json::json!("sk-ant-abcdefghijklmnop")),
+            ),
+            ("user_prompt", Some(serde_json::json!("private prompt"))),
+            (
+                "file_path",
+                Some(serde_json::json!(r"C:\Users\alice\repo\a.rs")),
+            ),
+            ("model", Some(serde_json::json!("claude-opus-4-1"))),
+        ]);
+        let doc = TraceDocument {
+            trace_events: vec![
+                TraceEvent::new("Tool: Read", "tool", TraceEventPhase::Instant, 1, 1, 1)
+                    .with_args(args),
+            ],
+            metadata: Args::new(),
+        };
+        let rendered = doc.render();
+        assert!(!rendered.contains("sk-ant-"), "{rendered}");
+        assert!(!rendered.contains("private prompt"), "{rendered}");
+        assert!(!rendered.contains("alice"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(rendered.contains("[REDACTED_PATH]"), "{rendered}");
+        assert!(rendered.contains("claude-opus-4-1"), "{rendered}");
+    }
+
+    #[test]
     fn ordered_args_replace_in_place_like_object_spread() {
         let mut args = trace_args(vec![
             ("a", Some(serde_json::json!(1))),
@@ -7162,6 +7276,21 @@ mod tests {
         assert_eq!(telemetry.pending_len(), 0, "the queue drained in order");
         assert_eq!(transport.batches()[0].signal, TelemetrySignal::Logs);
         assert_eq!(telemetry.refused_count(), 0);
+    }
+
+    #[test]
+    fn pending_batches_are_bounded_and_evictions_are_counted() {
+        let mut pending = PendingExport::default();
+        for _ in 0..(MAX_PENDING_TELEMETRY_BATCHES + 2) {
+            pending.push(batch());
+        }
+        assert_eq!(pending.len(), MAX_PENDING_TELEMETRY_BATCHES);
+        assert_eq!(pending.dropped_count(), 2);
+        assert_eq!(
+            pending.drain().len(),
+            MAX_PENDING_TELEMETRY_BATCHES,
+            "the surviving batches drain in order"
+        );
     }
 
     #[test]

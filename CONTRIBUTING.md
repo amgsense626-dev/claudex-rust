@@ -8,7 +8,8 @@ This guide covers development setup, coding standards, and the contribution work
 
 - **Rust**: 1.98 or later (see `Cargo.toml` for minimum version)
 - **Platform**: Windows only (enforced at compile time)
-- **Optional**: Bun (for legacy TypeScript runtime)
+- **Test fixtures**: Python 3.8+ with a `python` executable on `PATH`, plus Node 24+ for the native launcher tests. The `py` launcher alone does not satisfy fixtures that declare `"command": "python"`.
+- **Optional historical**: Bun/Node for the retained TypeScript reference sources and `bin/claudex.cjs`; there is no runnable legacy TUI entry point in this checkout.
 
 ### Installation
 
@@ -21,16 +22,16 @@ git clone https://github.com/claudex/claudex.git
 cd claudex
 
 # Build the project
-cargo build
+cargo build --locked
 
 # Run tests
-cargo test
+cargo test --locked
 
 # Check formatting
-cargo fmt --check
+cargo fmt -- --check
 
 # Run linter
-cargo clippy --all-targets --all-features
+cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
 ### Development Build
@@ -65,9 +66,9 @@ claudex/
 │   ├── session.rs          # Session state and the session index
 │   ├── error_log.rs        # Error ring, queue, and JSONL sink
 │   ├── tools/              # Built-in tool implementations
-│   ├── tty.rs              # Interactive terminal UI
-│   ├── tty_modules/        # TUI modularization (in progress)
-│   ├── mcp.rs              # MCP server integration
+│   ├── tty.rs              # Interactive terminal UI root and shared state
+│   ├── tty/                # TUI surfaces, renderer, dialogs and themes
+│   ├── mcp/                # MCP integration (`mod.rs`, `legacy.rs`)
 │   └── ...                 # Other modules
 ├── src/                    # Legacy TypeScript (retained for reference)
 ├── tests/                  # Integration tests
@@ -96,7 +97,7 @@ Follow the official [Rust API Guidelines](https://rust-lang.github.io/api-guidel
 - **Module Size**: Keep modules under 2000 lines where practical
 - **Separation of Concerns**: One module per logical domain
 - **Flat Structure**: Modules live directly in `rust/`, not nested deeply
-- **Subdirectories**: Only for closely related submodules (e.g., `tools/`, `tty_modules/`)
+- **Subdirectories**: Only for closely related submodules (e.g., `tools/`, `tty/`, `mcp/`)
 
 ### Documentation
 
@@ -169,10 +170,10 @@ mod tests {
 Place integration tests in `tests/`:
 
 ```rust
-// tests/session_lifecycle.rs
+// tests/session_restore_fixture.rs
 
 #[test]
-fn test_create_and_resume_session() {
+fn test_restore_session() {
     // End-to-end test
 }
 ```
@@ -187,6 +188,8 @@ fn test_create_and_resume_session() {
 
 From PowerShell or Command Prompt on Windows, the helper runs Cargo from the checkout and returns its exit code. For a TUI change, use `scripts\test.bat unit tty` for the binary's TUI unit tests and `scripts\test.bat integration tui_pty_acceptance` for the Windows terminal acceptance suite. Without a filter, `unit` runs all binary unit tests and `integration` runs all integration targets.
 
+`python` must be on `PATH` for the PTY acceptance suite (prompt/transcript editor handoff and terminal copy/clipboard cases), permission-prompt tests, and many MCP fixtures. Node 24+ must be on `PATH` because `cargo test --locked` runs `tests\package_launcher_fixture.rs`; run the launcher-only suite with `node --test tests\package_launcher.test.cjs`. If Cargo uses a custom target directory or target triple, set `CLAUDEX_BINARY` before invoking `bin\claudex.cjs`, or pass the binary explicitly to `scripts\tui_snapshots.bat`.
+
 ```bash
 # All tests
 cargo test --locked
@@ -194,11 +197,14 @@ cargo test --locked
 # Specific test
 cargo test test_config_resolution
 
-# Integration tests only (double quotes work in cmd, PowerShell and Bash)
-cargo test --locked --test "*"
+# Integration tests only
+cargo test --locked --tests
 
 # With output
 cargo test -- --nocapture
+
+# Node launcher only (Node 24+)
+node --test tests/package_launcher.test.cjs
 
 # Ignored tests (long-running, flaky)
 cargo test -- --ignored
@@ -587,14 +593,14 @@ cargo build --release --profile release-with-debug
 
 1. Add subcommand to `cli_args.rs`
 2. Implement handler in `commands.rs` (or new module)
-3. Add tests in `tests/commands/`
+3. Add an integration target under `tests/` (for example `tests/<name>.rs`) and unit tests beside the handler
 4. Update `--help` documentation
 5. Add to CHANGELOG
 
 ### Adding a New Tool
 
-1. Define schema in `tools/mod.rs`
-2. Implement in `tools/<name>.rs`
+1. Define schema in `rust/tools/mod.rs`
+2. Implement in `rust/tools/<name>.rs`
 3. Add permission classification
 4. Register in tool list
 5. Add integration test
@@ -603,7 +609,7 @@ cargo build --release --profile release-with-debug
 ### Adding a New Provider
 
 1. Add variant to `ProviderKind` enum (`api.rs`)
-2. Implement request format in `api/providers.rs`
+2. Implement request format in `rust/providers.rs`
 3. Add auth method in `auth.rs`
 4. Add known model descriptors and capability gates in `model_catalog.rs`
 5. Update CLI args in `cli_args.rs`

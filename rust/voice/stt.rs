@@ -27,13 +27,16 @@
 //! agent and is not the same header.
 
 use std::io;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
+use tungstenite::client::IntoClientRequest;
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{ClientRequestBuilder, Message};
 
 use crate::voice::protocol::{
-    self, CLOSE_STREAM_MSG, KEEPALIVE_MSG, ServerMessage, TranscriptAccumulator, TranscriptEvent,
+    self, CLOSE_STREAM_MSG, KEEPALIVE_MSG, MAX_TRANSCRIPT_BYTES, ServerMessage,
+    TranscriptAccumulator, TranscriptEvent,
 };
 
 /// `READ_TIMEOUT` for the polling read. Short enough that `poll` returns
@@ -48,6 +51,31 @@ pub const NO_DATA_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// `FINALIZE_TIMEOUTS_MS.safety` (`voiceStreamSTT.ts:35`).
 pub const SAFETY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bound DNS, TCP, TLS, and the HTTP upgrade as one deadline. TLS itself may
+/// need a few round trips on a slow link, so this is deliberately larger than
+/// the read timeout while still finite.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// After the caller's deadline expires, give the background connector enough
+/// time to observe the socket timeout and release its resources.
+const CONNECT_CLEANUP_GRACE: Duration = Duration::from_secs(1);
+
+/// Bound one audio frame's allocation/copy. A capture frame is 3.2 KiB and a
+/// replay frame is 32 KiB; anything larger is split rather than copied whole.
+pub const MAX_AUDIO_FRAME_BYTES: usize = 1024 * 1024;
+
+/// A server text/binary frame larger than this is treated as a protocol error
+/// instead of being parsed into an unbounded transcript/event allocation.
+pub const MAX_SERVER_MESSAGE_BYTES: usize = 256 * 1024;
+
+/// Bound one `poll` call so a server that streams frames continuously cannot
+/// monopolize the capture worker or grow the event queue without limit.
+pub const MAX_FRAMES_PER_POLL: usize = 256;
+
+/// Header values are ASCII tokens; reject anything that could split the
+/// Authorization header before tungstenite sees it.
+const MAX_TOKEN_BYTES: usize = 16 * 1024;
 
 pub type WsSocket = tungstenite::WebSocket<MaybeTlsStream<std::net::TcpStream>>;
 
@@ -142,6 +170,18 @@ impl VoiceStream {
         if self.closed {
             return false;
         }
+        if audio.is_empty() {
+            return self.send_frame(audio);
+        }
+        for chunk in audio.chunks(MAX_AUDIO_FRAME_BYTES) {
+            if !self.send_frame(chunk) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn send_frame(&mut self, audio: &[u8]) -> bool {
         match self.socket.send(Message::Binary(audio.to_vec().into())) {
             Ok(()) => true,
             Err(error) => {
@@ -223,10 +263,20 @@ impl VoiceStream {
         if self.closed {
             return events;
         }
-        loop {
+        for _ in 0..MAX_FRAMES_PER_POLL {
             match self.socket.read() {
-                Ok(Message::Text(text)) => self.handle_text(text.as_str(), &mut events),
+                Ok(Message::Text(text)) if text.len() <= MAX_SERVER_MESSAGE_BYTES => {
+                    self.handle_text(text.as_str(), &mut events);
+                }
+                Ok(Message::Text(text)) => {
+                    self.close_oversized_message(text.len(), &mut events);
+                    break;
+                }
                 Ok(Message::Binary(bytes)) => {
+                    if bytes.len() > MAX_SERVER_MESSAGE_BYTES {
+                        self.close_oversized_message(bytes.len(), &mut events);
+                        break;
+                    }
                     if let Ok(text) = std::str::from_utf8(&bytes) {
                         self.handle_text(text, &mut events);
                     }
@@ -265,8 +315,21 @@ impl VoiceStream {
                     break;
                 }
             }
+            if self.closed {
+                break;
+            }
         }
         events
+    }
+
+    fn close_oversized_message(&mut self, length: usize, events: &mut Vec<VoiceEvent>) {
+        self.closed = true;
+        self.promote_pending(events);
+        events.push(VoiceEvent::ReadError(format!(
+            "voice server message is {length} bytes, exceeding the \
+             {MAX_SERVER_MESSAGE_BYTES}-byte limit"
+        )));
+        events.push(VoiceEvent::Closed(Some(1009)));
     }
 
     fn handle_text(&mut self, text: &str, events: &mut Vec<VoiceEvent>) {
@@ -281,6 +344,7 @@ impl VoiceStream {
                 for event in self.accumulator.push_text(&data) {
                     events.push(transcript_event(event));
                 }
+                self.note_transcript_truncation(events);
             }
             ServerMessage::TranscriptEndpoint => {
                 if self.finalized {
@@ -289,6 +353,7 @@ impl VoiceStream {
                 if let Some(event) = self.accumulator.endpoint() {
                     events.push(transcript_event(event));
                 }
+                self.note_transcript_truncation(events);
             }
             ServerMessage::TranscriptError(description) => {
                 // Legacy suppresses errors once finalizing: `onError` would
@@ -309,6 +374,16 @@ impl VoiceStream {
         if let Some(event) = self.accumulator.promote_pending() {
             events.push(transcript_event(event));
         }
+        self.note_transcript_truncation(events);
+    }
+
+    fn note_transcript_truncation(&mut self, events: &mut Vec<VoiceEvent>) {
+        if self.accumulator.take_truncated() {
+            events.push(VoiceEvent::TranscriptError(format!(
+                "voice transcript exceeded the {MAX_TRANSCRIPT_BYTES}-byte limit; \
+                 additional or partial text was truncated"
+            )));
+        }
     }
 }
 
@@ -321,14 +396,99 @@ fn transcript_event(event: TranscriptEvent) -> VoiceEvent {
 
 /// `connectVoiceStream`'s socket setup (`voiceStreamSTT.ts:132-190`).
 pub fn connect(url: &str, token: &str) -> Result<VoiceStream, ConnectError> {
+    connect_with_timeout(url, token, CONNECT_TIMEOUT)
+}
+
+/// [`connect`] with an explicit whole-handshake deadline. The deadline covers
+/// DNS resolution, TCP connect, TLS, and the WebSocket upgrade; a local mock
+/// server completes well inside it.
+pub fn connect_with_timeout(
+    url: &str,
+    token: &str,
+    timeout: Duration,
+) -> Result<VoiceStream, ConnectError> {
+    if timeout.is_zero() {
+        return Err(ConnectError::Transport(
+            "voice stream connect timeout must be greater than zero".to_owned(),
+        ));
+    }
+    if token.len() > MAX_TOKEN_BYTES || token.bytes().any(|byte| byte <= 0x1f || byte == 0x7f) {
+        return Err(ConnectError::Transport(
+            "voice bearer token contains invalid header characters".to_owned(),
+        ));
+    }
     let uri: tungstenite::http::Uri = url.parse().map_err(|error| {
         ConnectError::Transport(format!("invalid voice stream URL {url}: {error}"))
     })?;
+    if !matches!(uri.scheme_str(), Some("ws" | "wss")) || uri.host().is_none() {
+        return Err(ConnectError::Transport(format!(
+            "voice stream URL must be a ws(s) URL with a host: {url}"
+        )));
+    }
     let request = ClientRequestBuilder::new(uri)
         .with_header("Authorization", format!("Bearer {token}"))
         .with_header("x-app", "cli")
-        .with_header("User-Agent", user_agent());
-    let (mut socket, _response) = tungstenite::connect(request).map_err(map_connect_error)?;
+        .with_header("User-Agent", user_agent())
+        .into_client_request()
+        .map_err(|error| {
+            ConnectError::Transport(format!("could not build voice stream request: {error}"))
+        })?;
+
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("voice-connect".into())
+        .spawn(move || {
+            let _ = sender.send(connect_with_request(request, timeout));
+        })
+        .map_err(|error| {
+            ConnectError::Transport(format!("could not start voice stream connector: {error}"))
+        })?;
+
+    match receiver.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(ConnectError::Transport(format!(
+            "voice stream connection timed out after {}ms",
+            timeout.as_millis()
+        ))),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(ConnectError::Transport(
+            "voice stream connector ended without a result".to_owned(),
+        )),
+    }
+}
+
+fn connect_with_request(
+    request: tungstenite::handshake::client::Request,
+    timeout: Duration,
+) -> Result<VoiceStream, ConnectError> {
+    let uri = request.uri();
+    let host = uri
+        .host()
+        .ok_or_else(|| ConnectError::Transport("voice stream URL has no host".to_owned()))?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    let port = uri.port_u16().unwrap_or(match uri.scheme_str() {
+        Some("wss") => 443,
+        _ => 80,
+    });
+    let cleanup_timeout = timeout.saturating_add(CONNECT_CLEANUP_GRACE);
+    let stream = connect_tcp(host, port, timeout)?;
+    stream
+        .set_nodelay(true)
+        .and_then(|()| stream.set_read_timeout(Some(cleanup_timeout)))
+        .and_then(|()| stream.set_write_timeout(Some(cleanup_timeout)))
+        .map_err(|error| {
+            ConnectError::Transport(format!("could not configure voice stream socket: {error}"))
+        })?;
+
+    let (mut socket, _response) =
+        tungstenite::client_tls(request, stream).map_err(|error| match error {
+            tungstenite::HandshakeError::Failure(error) => map_connect_error(error),
+            tungstenite::HandshakeError::Interrupted(_) => ConnectError::Transport(
+                "voice stream handshake was interrupted before the deadline".to_owned(),
+            ),
+        })?;
     set_read_timeout(&mut socket, Some(READ_TIMEOUT)).map_err(|error| {
         ConnectError::Transport(format!(
             "could not set the voice stream read timeout: {error}"
@@ -337,6 +497,11 @@ pub fn connect(url: &str, token: &str) -> Result<VoiceStream, ConnectError> {
     socket
         .send(Message::Text(KEEPALIVE_MSG.into()))
         .map_err(map_connect_error)?;
+    set_write_timeout(&mut socket, None).map_err(|error| {
+        ConnectError::Transport(format!(
+            "could not reset the voice stream write timeout: {error}"
+        ))
+    })?;
     Ok(VoiceStream {
         socket,
         accumulator: TranscriptAccumulator::default(),
@@ -348,6 +513,39 @@ pub fn connect(url: &str, token: &str) -> Result<VoiceStream, ConnectError> {
         next_keepalive: Instant::now() + KEEPALIVE_INTERVAL,
         keepalive_interval: KEEPALIVE_INTERVAL,
     })
+}
+
+fn connect_tcp(host: &str, port: u16, timeout: Duration) -> Result<TcpStream, ConnectError> {
+    let started = Instant::now();
+    let addresses = (host, port).to_socket_addrs().map_err(|error| {
+        ConnectError::Transport(format!(
+            "could not resolve voice stream host {host}: {error}"
+        ))
+    })?;
+    let mut last_error = None;
+    for address in addresses {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(format!("{address}: {error}")),
+        }
+    }
+    Err(ConnectError::Transport(format!(
+        "could not connect to voice stream host {host}:{port} within {}ms{}",
+        timeout.as_millis(),
+        last_error
+            .map(|error| format!(" ({error})"))
+            .unwrap_or_default()
+    )))
+}
+
+impl Drop for VoiceStream {
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 fn map_connect_error(error: tungstenite::Error) -> ConnectError {
@@ -367,6 +565,14 @@ fn set_read_timeout(socket: &mut WsSocket, timeout: Option<Duration>) -> io::Res
         MaybeTlsStream::Rustls(stream) => stream.sock.set_read_timeout(timeout),
         // `MaybeTlsStream` is `#[non_exhaustive]`; native-tls is not enabled by
         // this crate's feature set, so no other variant can be constructed.
+        _ => Ok(()),
+    }
+}
+
+fn set_write_timeout(socket: &mut WsSocket, timeout: Option<Duration>) -> io::Result<()> {
+    match socket.get_mut() {
+        MaybeTlsStream::Plain(stream) => stream.set_write_timeout(timeout),
+        MaybeTlsStream::Rustls(stream) => stream.sock.set_write_timeout(timeout),
         _ => Ok(()),
     }
 }

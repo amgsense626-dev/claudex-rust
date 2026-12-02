@@ -23,11 +23,12 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -44,6 +45,18 @@ use std::{
 /// (`@modelcontextprotocol/sdk/dist/esm/types.js`), measured as `2025-11-25`
 /// on the wire (PROTO-018).
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+/// Protocol versions accepted from an MCP server during `initialize`.
+///
+/// The MCP SDK's `SUPPORTED_PROTOCOL_VERSIONS` is the source of truth. A
+/// server may negotiate an older supported revision, but an unknown or
+/// malformed version must not be accepted silently.
+pub const MCP_SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+    "2024-10-07",
+];
 /// Deadline for ONE MCP request (auth, tool call, list), matching legacy's
 /// `MCP_REQUEST_TIMEOUT_MS = 60000` (`src/services/mcp/client.ts:459`).
 ///
@@ -69,7 +82,16 @@ pub const MCP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 pub const MCP_REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const MCP_HTTP_TIMEOUT_SLACK: Duration = Duration::from_secs(5);
 const MCP_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
+/// A stdio server that stops reading its stdin must not wedge the client's
+/// request path forever. The writer thread owns the pipe; callers wait at most
+/// this long for the frame to reach it and for the flush to complete.
+const MCP_STDIO_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MCP_MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
+/// Reader-side backpressure for transports that queue frames between the
+/// background reader and the request loop. Without a bound a misbehaving
+/// server can keep the reader pumping small notifications into an unbounded
+/// channel while no request is in flight.
+const MCP_MAX_PENDING_FRAMES: usize = 16;
 const MCP_HTTP_ERROR_BODY_BYTES: usize = 64 * 1024;
 
 /// Default deadline for one MCP *tool* call, matching
@@ -710,6 +732,31 @@ fn error(kind: McpErrorKind, message: impl Into<String>) -> anyhow::Error {
         data: None,
     }
     .into()
+}
+
+/// Extract and validate the server's selected protocol version.
+///
+/// The SDK accepts a fixed set of revisions and renegotiates unsupported
+/// versions rather than using them. This client does not retry the handshake
+/// with a different version, so it fails closed with the server's value and
+/// the accepted set in the error.
+fn negotiated_protocol_version(response: &Value) -> Result<String> {
+    let Some(version) = response.get("protocolVersion").and_then(Value::as_str) else {
+        return Err(error(
+            McpErrorKind::Protocol,
+            "MCP initialize response requires protocolVersion",
+        ));
+    };
+    if !MCP_SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
+        return Err(error(
+            McpErrorKind::Protocol,
+            format!(
+                "MCP server selected unsupported protocol version {version:?}; supported versions: {}",
+                MCP_SUPPORTED_PROTOCOL_VERSIONS.join(", ")
+            ),
+        ));
+    }
+    Ok(version.to_owned())
 }
 
 /// Build a server-error reply as a structured [`McpError`] that keeps the
@@ -1726,9 +1773,100 @@ pub fn should_persist_tool_result(content_chars: usize, threshold: PersistenceTh
 /// `getToolResultsDir()` (`toolResultStorage.ts:104-106`):
 /// `projectDir/sessionId/tool-results`. The caller resolves `projectDir`
 /// through [`crate::session::legacy_project_dir`], which is legacy `getProjectDir`
-/// (`getProjectsDir()/sanitizePath(cwd)`).
+/// (`getProjectsDir()/sanitizePath(cwd)`). `session_id` is untrusted input too,
+/// so it is reduced to one safe component before joining: an empty, absolute,
+/// or traversal-shaped id must never turn the result directory into a path
+/// outside `projectDir`.
 pub fn tool_results_dir(project_dir: &Path, session_id: &str) -> PathBuf {
-    project_dir.join(session_id).join(TOOL_RESULTS_SUBDIR)
+    project_dir
+        .join(safe_path_component(session_id, "session"))
+        .join(TOOL_RESULTS_SUBDIR)
+}
+
+const MAX_TOOL_RESULT_PATH_COMPONENT_BYTES: usize = 96;
+
+/// Reduce an untrusted path component to one portable filename component.
+///
+/// Tool-use ids and session ids arrive from outside the process. Keep the
+/// common alphabet (`[A-Za-z0-9._-]`) stable, collapse every other run to `_`,
+/// strip trailing dots Windows normalizes away, avoid reserved device names,
+/// and bound the component with a stable hash so two long ids cannot collide
+/// merely because both were truncated at the same byte.
+fn safe_path_component(raw: &str, fallback: &str) -> String {
+    let mut component = String::with_capacity(raw.len().min(MAX_TOOL_RESULT_PATH_COMPONENT_BYTES));
+    let mut pending_separator = false;
+    for character in raw.chars() {
+        let safe = character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.');
+        if safe {
+            component.push(character);
+            pending_separator = false;
+        } else if !pending_separator {
+            component.push('_');
+            pending_separator = true;
+        }
+    }
+    while component.ends_with('.') {
+        component.pop();
+    }
+    if component.is_empty() || component == "." || component == ".." {
+        component = fallback.to_owned();
+    }
+    if component.len() > MAX_TOOL_RESULT_PATH_COMPONENT_BYTES {
+        let digest = Sha256::digest(raw.as_bytes());
+        let hash = digest[..8]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        component.truncate(MAX_TOOL_RESULT_PATH_COMPONENT_BYTES - hash.len() - 1);
+        while component.ends_with('.') {
+            component.pop();
+        }
+        component.push('-');
+        component.push_str(&hash);
+    }
+    let base = component
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let reserved = matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if reserved {
+        component.insert(0, '_');
+    }
+    component
+}
+
+/// Reduce an untrusted `tool_use_id` to a single, portable filename stem.
+///
+/// Legacy used the id verbatim, but joining an id containing `..\` or an
+/// absolute path would let a compromised or buggy provider write outside the
+/// session's `tool-results/` directory.
+fn tool_result_file_stem(id: &str) -> String {
+    safe_path_component(id, "tool-result")
 }
 
 /// `getToolResultPath(id, isJson)` (`toolResultStorage.ts:114-117`): the
@@ -1736,7 +1874,11 @@ pub fn tool_results_dir(project_dir: &Path, session_id: &str) -> PathBuf {
 /// string. A persisted MCP result uses the synthetic id from
 /// [`mcp_persist_id`] instead.
 pub fn tool_result_path(directory: &Path, id: &str, is_json: bool) -> PathBuf {
-    directory.join(format!("{id}.{}", if is_json { "json" } else { "txt" }))
+    directory.join(format!(
+        "{}.{}",
+        tool_result_file_stem(id),
+        if is_json { "json" } else { "txt" }
+    ))
 }
 
 /// `generatePreview(content, maxBytes)` (`toolResultStorage.ts:339-356`): cut at
@@ -1818,6 +1960,59 @@ fn has_non_text_content(content: &Value) -> bool {
     }
 }
 
+/// Resolve a tool-results directory only after proving no pre-created parent
+/// component is a symlink or junction.
+///
+/// `create_dir_all` follows existing links, so a directory planted at
+/// `session/tool-results` (or any ancestor) could redirect the write outside
+/// the project. Rust reports Windows junctions as symlinks through
+/// `symlink_metadata`, which lets this fail closed before opening the result
+/// file. The final canonical parent/child check is defense in depth against a
+/// component changing between the walk and the write.
+fn resolved_tool_result_directory(directory: &Path) -> Result<PathBuf, String> {
+    let absolute = if directory.is_absolute() {
+        directory.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|cause| file_system_error_message(&cause, directory))?
+            .join(directory)
+    };
+
+    let mut current = PathBuf::new();
+    for component in absolute.components() {
+        current.push(component.as_os_str());
+        if matches!(
+            component,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        let metadata = std::fs::symlink_metadata(&current)
+            .map_err(|cause| file_system_error_message(&cause, &current))?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "Refusing to persist tool result: {} is a symbolic link or junction",
+                current.display()
+            ));
+        }
+    }
+
+    let resolved = std::fs::canonicalize(&absolute)
+        .map_err(|cause| file_system_error_message(&cause, &absolute))?;
+    let parent = absolute
+        .parent()
+        .ok_or_else(|| format!("Invalid tool result directory: {}", absolute.display()))?;
+    let resolved_parent =
+        std::fs::canonicalize(parent).map_err(|cause| file_system_error_message(&cause, parent))?;
+    if resolved.parent() != Some(resolved_parent.as_path()) {
+        return Err(format!(
+            "Refusing to persist tool result: {} resolves outside its parent directory",
+            absolute.display()
+        ));
+    }
+    Ok(resolved)
+}
+
 /// `persistToolResult(content, toolUseId)` (`toolResultStorage.ts:137-184`).
 ///
 /// Mirrors the legacy write exactly: ensure the directory, serialize, then
@@ -1840,14 +2035,16 @@ pub fn persist_tool_result(
 
     std::fs::create_dir_all(directory)
         .map_err(|cause| file_system_error_message(&cause, directory))?;
+    let resolved_directory = resolved_tool_result_directory(directory)?;
 
     let path = tool_result_path(directory, tool_use_id, is_json);
+    let write_path = tool_result_path(&resolved_directory, tool_use_id, is_json);
     let text = serialized_content(content);
 
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&path)
+        .open(&write_path)
     {
         Ok(mut handle) => {
             use std::io::Write;
@@ -4466,6 +4663,11 @@ pub fn mcp_server_key(
 /// with legacy's `mcpOAuth` / `mcpOAuthClientConfig` subtrees.
 pub const MCP_OAUTH_STORE_FILENAME: &str = "mcp-oauth.json";
 
+/// The MCP OAuth document is small: per-server tokens, client config, and two
+/// discovery URLs. The bound is applied before parsing and again to the
+/// decrypted payload by the shared private-credential reader.
+const MAX_MCP_OAUTH_STORE_BYTES: u64 = 1024 * 1024;
+
 /// `OAuthDiscoveryState` as persisted by `saveDiscoveryState`
 /// (`auth.ts:1997-2035`). Only the URLs are stored, never the metadata blobs:
 /// `auth.ts:2007-2015` documents the macOS keychain 4096-byte line limit that
@@ -4689,31 +4891,66 @@ impl McpOAuthStore {
         Value::Object(object)
     }
 
-    /// `getSecureStorage().read()` for a known path: a missing or unparsable
-    /// file is `exists: false` with empty subtrees.
-    pub fn load(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => match serde_json::from_str::<Value>(&text) {
-                Ok(value) => Self::from_value(&value),
-                Err(_) => Self::default(),
-            },
-            Err(_) => Self::default(),
+    /// `getSecureStorage().read()` for a known path. A missing file is the
+    /// legacy `null` document; a plaintext legacy file is accepted so the next
+    /// save migrates it. A corrupt, oversized, or wrong-envelope file is a hard
+    /// error so callers fail closed instead of replacing credentials with an
+    /// empty document.
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::metadata(path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not read MCP OAuth store {}", path.display()));
+            }
         }
+        let bytes = crate::auth::read_private_credential_file(
+            path,
+            MAX_MCP_OAUTH_STORE_BYTES,
+            "MCP OAuth store",
+            "remove or restore the file before authenticating again",
+        )?;
+        let value: Value = serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "invalid MCP OAuth store {}; remove or restore the file before \
+                 authenticating again",
+                path.display()
+            )
+        })?;
+        Ok(Self::from_value(&value))
     }
 
-    /// `storage.update()`: create the parent directory and write the document.
-    /// Legacy's `chmod 0600` (`plainTextStorage.ts:44-69`) has no Windows
-    /// analogue, so that step was deleted with the non-Windows targets (round
-    /// 120). Legacy reports failure as `{success:false}` and the callers ignore
-    /// it, so write errors are returned but never fatal at the call sites.
+    /// `storage.update()`: create the parent directory and write the document
+    /// through the shared DPAPI-backed private credential writer. Legacy's
+    /// `chmod 0600` (`plainTextStorage.ts:44-69`) has no Windows analogue; the
+    /// writer replaces it with a current-user DACL and an atomic replacement.
+    /// Legacy reports failure as `{success:false}` and the callers ignore it,
+    /// so write errors are returned but never fatal at the call sites.
     pub fn save(&self, path: &Path) -> Result<()> {
+        // A direct save must not turn an unreadable protected document into a
+        // freshly written one. Production callers load first, but this keeps
+        // the writer fail-closed on its own.
+        match std::fs::metadata(path) {
+            Ok(_) => {
+                Self::load(path)?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("could not read MCP OAuth store {}", path.display()));
+            }
+        }
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
         }
         let text = crate::json::stringify_js(&self.to_value());
-        std::fs::write(path, text)
-            .with_context(|| format!("could not write {}", path.display()))?;
+        if let Some(warning) = crate::auth::write_private_credential_file(path, text.as_bytes())? {
+            eprintln!("{warning}");
+        }
         Ok(())
     }
 
@@ -8722,10 +8959,18 @@ fn read_bounded_utf8_line<R: BufRead + ?Sized>(
 // stdio transport
 // ---------------------------------------------------------------------------
 
+enum StdioWriteCommand {
+    Frame {
+        bytes: Vec<u8>,
+        acknowledgement: mpsc::Sender<io::Result<()>>,
+    },
+}
+
 pub struct StdioMcpClient {
     name: String,
     child: Child,
-    stdin: ChildStdin,
+    write_sender: Option<mpsc::SyncSender<StdioWriteCommand>>,
+    writer: Option<thread::JoinHandle<()>>,
     responses: mpsc::Receiver<io::Result<String>>,
     reader: Option<thread::JoinHandle<()>>,
     next_id: AtomicU64,
@@ -8769,11 +9014,31 @@ impl StdioMcpClient {
             .stdin
             .take()
             .context("MCP server stdin was not captured")?;
+        let (write_sender, write_receiver) = mpsc::sync_channel(MCP_MAX_PENDING_FRAMES);
+        let writer = thread::spawn(move || {
+            let mut stdin = stdin;
+            while let Ok(StdioWriteCommand::Frame {
+                bytes,
+                acknowledgement,
+            }) = write_receiver.recv()
+            {
+                // One thread owns the pipe, so a frame is never interleaved
+                // with another frame. The newline is part of `bytes`; a
+                // partial `write_all` only happens on error, and the caller
+                // closes this transport in that case.
+                let result = stdin.write_all(&bytes).and_then(|()| stdin.flush());
+                let failed = result.is_err();
+                let _ = acknowledgement.send(result);
+                if failed {
+                    break;
+                }
+            }
+        });
         let stdout = child
             .stdout
             .take()
             .context("MCP server stdout was not captured")?;
-        let (sender, responses) = mpsc::channel();
+        let (sender, responses) = mpsc::sync_channel(MCP_MAX_PENDING_FRAMES);
         let list_changed = ListChangedSink::default();
         let reader_sink = list_changed.clone();
         let reader = thread::spawn(move || {
@@ -8795,7 +9060,8 @@ impl StdioMcpClient {
         Ok(Self {
             name: config.name.clone(),
             child,
-            stdin,
+            write_sender: Some(write_sender),
+            writer: Some(writer),
             responses,
             reader: Some(reader),
             next_id: AtomicU64::new(0),
@@ -8814,21 +9080,30 @@ impl StdioMcpClient {
 
     fn notify(&mut self, method: &str, params: Value) -> Result<()> {
         let notification = mcp_notification_frame(method, params);
-        serde_json::to_writer(&mut self.stdin, &notification)
-            .context("MCP notification encoding failed")?;
-        self.stdin
-            .write_all(b"\n")
-            .context("MCP notification write failed")?;
-        self.stdin
-            .flush()
-            .context("MCP notification flush failed")?;
-        Ok(())
+        self.write_message_with_timeout(&notification, MCP_STDIO_WRITE_TIMEOUT, "notification")
     }
 
     /// Stop the owned server without waiting for protocol shutdown. Descendants
     /// can inherit stdout, so only join the reader after it has finished.
     fn terminate(&mut self) {
+        if self.closed {
+            return;
+        }
         self.closed = true;
+        // Closing the queue wakes an idle writer. Killing the process below
+        // unblocks one that is already stuck inside a pipe write.
+        self.write_sender.take();
+        #[cfg(windows)]
+        {
+            // MCP stdio servers often launch a shell or interpreter which then
+            // spawns helpers. Kill the tree so inherited stdout/stderr handles
+            // do not keep the reader thread (and the user's tool call) alive.
+            let _ = Command::new("taskkill")
+                .args(["/PID", &self.child.id().to_string(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(reader) = self.reader.take() {
@@ -8838,6 +9113,15 @@ impl StdioMcpClient {
             }
             if reader.is_finished() {
                 let _ = reader.join();
+            }
+        }
+        if let Some(writer) = self.writer.take() {
+            let deadline = Instant::now() + MCP_SHUTDOWN_TIMEOUT;
+            while !writer.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if writer.is_finished() {
+                let _ = writer.join();
             }
         }
     }
@@ -8885,7 +9169,7 @@ impl StdioMcpClient {
         let params = self.progress.stamp(id, params);
         let request = mcp_request_frame(id, method, params);
         if let Err(write_error) = self.write_message(&request) {
-            return (Err(write_error), false);
+            return (Err(write_error), true);
         }
         let deadline = Instant::now() + timeout;
         loop {
@@ -8921,7 +9205,7 @@ impl StdioMcpClient {
                             McpErrorKind::Transport,
                             "MCP server closed stdout before replying",
                         )),
-                        false,
+                        true,
                     );
                 }
                 Ok(Err(read_error)) => {
@@ -8930,14 +9214,14 @@ impl StdioMcpClient {
                             McpErrorKind::Transport,
                             format!("MCP response read failed: {read_error}"),
                         )),
-                        false,
+                        true,
                     );
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
             };
             let frame = match decode_frame(&line) {
                 Ok(frame) => frame,
-                Err(frame_error) => return (Err(frame_error), false),
+                Err(frame_error) => return (Err(frame_error), true),
             };
             let mut pending_replies: Vec<Value> = Vec::new();
             let routed = route_frame_with_roots_and_notifications(
@@ -8957,25 +9241,113 @@ impl StdioMcpClient {
                 if let Err(write_error) = self.write_message(&reply) {
                     return (
                         Err(error(McpErrorKind::Transport, write_error.to_string())),
-                        false,
+                        true,
                     );
                 }
             }
             match routed {
                 Ok(Some(result)) => return (Ok(result), false),
                 Ok(None) => continue,
-                Err(frame_error) => return (Err(frame_error), false),
+                // A JSON-RPC `error` response is a valid server reply, not a
+                // broken transport. In particular `-32042` URL elicitation
+                // must leave the stdio session open so the caller can retry.
+                Err(frame_error) => {
+                    let terminal = error_kind(&frame_error) != Some(McpErrorKind::Server);
+                    return (Err(frame_error), terminal);
+                }
             }
         }
     }
 
     fn write_message(&mut self, message: &Value) -> Result<()> {
-        serde_json::to_writer(&mut self.stdin, message).context("MCP request encoding failed")?;
-        self.stdin
-            .write_all(b"\n")
-            .context("MCP request write failed")?;
-        self.stdin.flush().context("MCP request flush failed")?;
-        Ok(())
+        self.write_message_with_timeout(message, MCP_STDIO_WRITE_TIMEOUT, "request")
+    }
+
+    fn write_message_with_timeout(
+        &mut self,
+        message: &Value,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<()> {
+        let mut bytes =
+            serde_json::to_vec(message).with_context(|| format!("MCP {label} encoding failed"))?;
+        bytes.push(b'\n');
+        self.write_frame(bytes, label, timeout)
+    }
+
+    fn write_frame(&mut self, bytes: Vec<u8>, label: &str, timeout: Duration) -> Result<()> {
+        if self.closed {
+            return Err(error(McpErrorKind::Transport, "MCP server is closed"));
+        }
+        let Some(sender) = self.write_sender.clone() else {
+            return Err(error(
+                McpErrorKind::Transport,
+                "MCP server stdin writer is unavailable",
+            ));
+        };
+        let deadline = Instant::now() + timeout;
+        let (acknowledgement, acknowledged) = mpsc::channel();
+        let mut command = Some(StdioWriteCommand::Frame {
+            bytes,
+            acknowledgement,
+        });
+        loop {
+            let pending = command.take().expect("the write command is pending");
+            match sender.try_send(pending) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    self.terminate();
+                    return Err(error(
+                        McpErrorKind::Transport,
+                        format!("MCP {label} write failed: writer stopped"),
+                    ));
+                }
+                Err(mpsc::TrySendError::Full(pending)) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        self.terminate();
+                        return Err(error(
+                            McpErrorKind::Transport,
+                            format!("MCP {label} write timed out after {timeout:?}"),
+                        ));
+                    }
+                    command = Some(pending);
+                    thread::sleep(remaining.min(Duration::from_millis(1)));
+                }
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.terminate();
+            return Err(error(
+                McpErrorKind::Transport,
+                format!("MCP {label} write timed out after {timeout:?}"),
+            ));
+        }
+        match acknowledged.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(cause)) => {
+                self.terminate();
+                Err(error(
+                    McpErrorKind::Transport,
+                    format!("MCP {label} write failed: {cause}"),
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.terminate();
+                Err(error(
+                    McpErrorKind::Transport,
+                    format!("MCP {label} write timed out after {timeout:?}"),
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                self.terminate();
+                Err(error(
+                    McpErrorKind::Transport,
+                    format!("MCP {label} write failed: writer stopped"),
+                ))
+            }
+        }
     }
 
     pub fn call_tool_cancelable(
@@ -9222,17 +9594,7 @@ impl McpClient for StdioMcpClient {
                 mcp_connection_timeout(),
                 Some(cancelled),
             )?;
-            if !response.is_object()
-                || response
-                    .get("protocolVersion")
-                    .and_then(Value::as_str)
-                    .is_none()
-            {
-                return Err(error(
-                    McpErrorKind::Protocol,
-                    "MCP initialize response requires protocolVersion",
-                ));
-            }
+            negotiated_protocol_version(&response)?;
             self.capabilities = McpCapabilities::from_initialize(&response);
             self.instructions = response
                 .get("instructions")
@@ -9773,11 +10135,7 @@ impl McpClient for HttpMcpClient {
             mcp_connection_timeout(),
             Some(cancelled),
         )?;
-        let protocol_version = response
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .context("MCP initialize response requires protocolVersion")?;
-        self.protocol_version = protocol_version.to_owned();
+        self.protocol_version = negotiated_protocol_version(&response)?;
         self.capabilities = McpCapabilities::from_initialize(&response);
         self.instructions = response
             .get("instructions")
@@ -10000,7 +10358,7 @@ impl SseMcpClient {
         }
         let parsed = validate_remote_url(&url, "SSE")?;
         let client = build_http_client()?;
-        let (sender, frames) = mpsc::channel();
+        let (sender, frames) = mpsc::sync_channel(MCP_MAX_PENDING_FRAMES);
         let stop = Arc::new(AtomicBool::new(false));
         let reader_stop = Arc::clone(&stop);
         let remote_closed = Arc::new(AtomicBool::new(false));
@@ -10088,6 +10446,14 @@ impl SseMcpClient {
                 }
                 if line.starts_with(':') {
                     continue;
+                }
+                if block.len().saturating_add(line.len()).saturating_add(1) > MCP_MAX_FRAME_BYTES {
+                    reader_closed.store(true, Ordering::Release);
+                    let _ = sender.send(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "MCP SSE event block exceeded the maximum frame size",
+                    )));
+                    return;
                 }
                 block.push_str(&line);
                 block.push('\n');
@@ -10481,16 +10847,7 @@ impl McpClient for SseMcpClient {
             mcp_connection_timeout(),
             Some(cancelled),
         )?;
-        if response
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .is_none()
-        {
-            return Err(error(
-                McpErrorKind::Protocol,
-                "MCP initialize response requires protocolVersion",
-            ));
-        }
+        negotiated_protocol_version(&response)?;
         self.capabilities = McpCapabilities::from_initialize(&response);
         self.instructions = response
             .get("instructions")
@@ -10722,7 +11079,15 @@ impl WsMcpClient {
             }
             builder = builder.with_header(name.as_str(), value.as_str());
         }
-        let (socket, _) = tungstenite::connect(builder)
+        // Tungstenite's defaults allow a 64 MiB message / 16 MiB frame, both
+        // larger than the 8 MiB MCP frame contract enforced on every other
+        // transport. Set the socket limits to the same ceiling so a server
+        // cannot make the allocator hold an oversized frame before decode_frame
+        // rejects it.
+        let config = tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(MCP_MAX_FRAME_BYTES))
+            .max_frame_size(Some(MCP_MAX_FRAME_BYTES));
+        let (socket, _) = tungstenite::client::connect_with_config(builder, Some(config), 3)
             .with_context(|| format!("could not connect MCP WebSocket {}", name))?;
         Ok(Self {
             name,
@@ -11052,16 +11417,7 @@ impl McpClient for WsMcpClient {
             mcp_connection_timeout(),
             Some(cancelled),
         )?;
-        if response
-            .get("protocolVersion")
-            .and_then(Value::as_str)
-            .is_none()
-        {
-            return Err(error(
-                McpErrorKind::Protocol,
-                "MCP initialize response requires protocolVersion",
-            ));
-        }
+        negotiated_protocol_version(&response)?;
         self.capabilities = McpCapabilities::from_initialize(&response);
         self.instructions = response
             .get("instructions")
@@ -12509,7 +12865,7 @@ impl McpRegistry {
                             .or_else(mcp_auth_cache_path)
                             .as_deref(),
                         || {
-                            let store = McpOAuthStore::load(&store_path);
+                            let store = McpOAuthStore::load(&store_path)?;
                             connect_with_stored_oauth(&entry, &store)
                         },
                     )
@@ -14357,7 +14713,7 @@ impl McpRegistry {
         let store_path = self
             .oauth_store_path()
             .context("no MCP OAuth store path is available (config home could not be resolved)")?;
-        let store = McpOAuthStore::load(&store_path);
+        let store = McpOAuthStore::load(&store_path)?;
         let server_key = entry
             .server_key()
             .context("MCP server has no OAuth credential slot")?;
@@ -19729,7 +20085,9 @@ pub fn client_secret_is_configured(name: &str, server: &ScopedMcpServer) -> bool
     let Some(path) = McpOAuthStore::default_path() else {
         return false;
     };
-    let store = McpOAuthStore::load(&path);
+    let Ok(store) = McpOAuthStore::load(&path) else {
+        return false;
+    };
     let url = server
         .config
         .get("url")
@@ -20002,13 +20360,7 @@ pub fn current_platform() -> &'static str {
 /// The versions this server will agree to — `SUPPORTED_PROTOCOL_VERSIONS`
 /// (`@modelcontextprotocol/sdk/dist/cjs/types.js:33-35`). Distinct from
 /// [`MCP_PROTOCOL_VERSION`], which is what this CLI sends as a CLIENT.
-pub const MCP_SERVE_SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = [
-    "2025-11-25",
-    "2025-06-18",
-    "2025-03-26",
-    "2024-11-05",
-    "2024-10-07",
-];
+pub const MCP_SERVE_SUPPORTED_PROTOCOL_VERSIONS: [&str; 5] = MCP_SUPPORTED_PROTOCOL_VERSIONS;
 
 /// `LATEST_PROTOCOL_VERSION` — what an unsupported request is answered with.
 pub const MCP_SERVE_LATEST_PROTOCOL_VERSION: &str = "2025-11-25";
@@ -21863,7 +22215,7 @@ fn save_client_secret_for(name: &str, transport: &str, url: &str, secret: &str) 
     let Some(path) = McpOAuthStore::default_path() else {
         return Ok(());
     };
-    let mut store = McpOAuthStore::load(&path);
+    let mut store = McpOAuthStore::load(&path)?;
     let key = mcp_server_key(name, transport, url, &BTreeMap::new());
     store.save_mcp_client_secret(&key, secret);
     store.save(&path)
@@ -22080,7 +22432,9 @@ fn clear_secure_storage(name: &str, server: Option<&ScopedMcpServer>) {
     let Some(path) = McpOAuthStore::default_path() else {
         return;
     };
-    let mut store = McpOAuthStore::load(&path);
+    let Ok(mut store) = McpOAuthStore::load(&path) else {
+        return;
+    };
     let url = server
         .config
         .get("url")
@@ -25506,6 +25860,30 @@ mod tests {
         assert!(error.to_string().contains("maximum frame size"));
     }
 
+    #[test]
+    fn negotiated_protocol_versions_are_allowlisted() {
+        for version in MCP_SUPPORTED_PROTOCOL_VERSIONS {
+            assert_eq!(
+                negotiated_protocol_version(&json!({"protocolVersion": version})).unwrap(),
+                version
+            );
+        }
+        let error = negotiated_protocol_version(&json!({"protocolVersion": "9999-99-99"}))
+            .expect_err("an unknown version must not be accepted");
+        let mcp_error = error
+            .downcast_ref::<McpError>()
+            .expect("protocol failures carry McpError");
+        assert_eq!(mcp_error.kind, McpErrorKind::Protocol);
+        assert!(mcp_error.message.contains("unsupported protocol version"));
+        assert!(mcp_error.message.contains("9999-99-99"));
+        assert_eq!(
+            negotiated_protocol_version(&json!({}))
+                .unwrap_err()
+                .to_string(),
+            "MCP initialize response requires protocolVersion"
+        );
+    }
+
     struct Fixture {
         name: String,
     }
@@ -26703,6 +27081,61 @@ mod tests {
         assert_eq!(definitions[0].name, "mcp__fixture__fixture_echo");
         assert_eq!(definitions[0].native_name, "fixture_echo");
         registry.close().unwrap();
+    }
+
+    /// Child process for [`stdio_write_deadline_closes_an_unresponsive_child`].
+    /// It never reads stdin, so a sufficiently large frame fills the pipe and
+    /// blocks the writer until the parent's deadline tears the child down.
+    #[test]
+    #[ignore]
+    fn stdio_unresponsive_child_fixture() {
+        if std::env::var_os("CLAUDEX_MCP_UNRESPONSIVE_CHILD").is_none() {
+            return;
+        }
+        thread::sleep(Duration::from_secs(120));
+    }
+
+    #[test]
+    fn stdio_write_deadline_closes_an_unresponsive_child() {
+        let executable = std::env::current_exe().expect("the test binary path");
+        let config = McpServerConfig {
+            name: "unresponsive".into(),
+            transport: StdioConfig {
+                command: executable.to_string_lossy().into_owned(),
+                args: vec![
+                    "--exact".into(),
+                    "mcp::legacy::tests::stdio_unresponsive_child_fixture".into(),
+                    "--ignored".into(),
+                    "--nocapture".into(),
+                ],
+                env: HashMap::from([("CLAUDEX_MCP_UNRESPONSIVE_CHILD".to_owned(), "1".to_owned())]),
+            },
+        };
+        let mut client = StdioMcpClient::connect(&config).expect("child starts");
+        let started = Instant::now();
+        let error = client
+            .write_message_with_timeout(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "blocked", "arguments": {"payload": "x".repeat(2 * 1024 * 1024)}}
+                }),
+                Duration::from_millis(200),
+                "request",
+            )
+            .expect_err("an unread frame must time out");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "write deadline should be bounded: {:?}",
+            started.elapsed()
+        );
+        assert!(client.closed, "a timed-out writer must close the transport");
+        assert!(
+            client.child.try_wait().unwrap().is_some(),
+            "the unresponsive child must be terminated"
+        );
     }
 
     // -- per-tool MCPTool call/resource wire contract -----------------------
@@ -33581,8 +34014,7 @@ for line in sys.stdin:
         store.save_idp_client_secret("https://idp.example/tenant/", "idp-secret");
         store.save(&path).unwrap();
 
-        let written: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let written = McpOAuthStore::load(&path).unwrap().to_value();
         assert_eq!(
             written["mcpXaaIdp"]["https://idp.example/tenant"]["idToken"],
             "fresh"
@@ -33604,7 +34036,7 @@ for line in sys.stdin:
         );
 
         // Reload reaches the same slots through the normalized issuer.
-        let reloaded = McpOAuthStore::load(&path);
+        let reloaded = McpOAuthStore::load(&path).unwrap();
         assert_eq!(
             reloaded.cached_idp_id_token("https://idp.example/tenant", 0),
             Some("fresh")
@@ -33673,19 +34105,101 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn unparsable_store_reads_as_missing_not_corrupt() {
-        // plainTextStorage.read() catches and returns null.
+    fn store_reads_legacy_plaintext_then_saves_a_dpapi_envelope() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mcp-oauth.json");
+        let legacy = json!({
+            "mcpOAuth": {
+                "linear|abc": {
+                    "serverName": "linear",
+                    "serverUrl": "https://mcp.example/mcp",
+                    "accessToken": "legacy-access",
+                    "refreshToken": "legacy-refresh",
+                    "expiresAt": 42
+                }
+            }
+        });
+        std::fs::write(&path, legacy.to_string()).unwrap();
+
+        let store = McpOAuthStore::load(&path).unwrap();
+        assert!(store.exists);
+        assert_eq!(
+            store.entry("linear|abc").unwrap().access_token,
+            "legacy-access"
+        );
+        store.save(&path).unwrap();
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("legacy-access"), "{on_disk}");
+        assert!(!on_disk.contains("legacy-refresh"), "{on_disk}");
+        let envelope: Value = serde_json::from_str(&on_disk).unwrap();
+        assert_eq!(envelope["claudexCredential"]["version"], 1);
+        assert_eq!(
+            envelope["claudexCredential"]["protection"],
+            "dpapi-current-user"
+        );
+        assert_eq!(
+            McpOAuthStore::load(&path).unwrap().to_value(),
+            store.to_value()
+        );
+    }
+
+    #[test]
+    fn corrupt_oversized_and_wrong_envelope_store_reads_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-oauth.json");
+
         std::fs::write(&path, "not json").unwrap();
-        let store = McpOAuthStore::load(&path);
-        assert!(!store.exists);
-        assert!(store.entries.is_empty());
-        // A JSON scalar is likewise no document at all.
+        let error = McpOAuthStore::load(&path)
+            .err()
+            .expect("corrupt store must fail")
+            .to_string();
+        assert!(error.contains("invalid MCP OAuth store"), "{error}");
+        assert!(
+            McpOAuthStore::default().save(&path).is_err(),
+            "a direct save must not replace a corrupt store"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "not json");
+
+        let oversized = vec![b'x'; MAX_MCP_OAUTH_STORE_BYTES as usize + 1];
+        std::fs::write(&path, &oversized).unwrap();
+        let error = McpOAuthStore::load(&path)
+            .err()
+            .expect("oversized store must fail")
+            .to_string();
+        assert!(error.contains("exceeded the"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), oversized);
+
+        let wrong_envelope = json!({
+            "claudexCredential": {
+                "version": 1,
+                "protection": "plaintext",
+                "payload": "AAAA"
+            }
+        });
+        std::fs::write(&path, wrong_envelope.to_string()).unwrap();
+        let error = McpOAuthStore::load(&path)
+            .err()
+            .expect("wrong envelope must fail")
+            .to_string();
+        assert!(
+            error.contains("unsupported credential protection"),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            wrong_envelope.to_string()
+        );
+
+        // A valid non-object remains the legacy "no document" shape; a missing
+        // file is absent rather than corrupt.
         std::fs::write(&path, "[]").unwrap();
-        assert!(!McpOAuthStore::load(&path).exists);
-        // A missing file is the same shape.
-        assert!(!McpOAuthStore::load(&dir.path().join("nope.json")).exists);
+        assert!(!McpOAuthStore::load(&path).unwrap().exists);
+        assert!(
+            !McpOAuthStore::load(&dir.path().join("nope.json"))
+                .unwrap()
+                .exists
+        );
     }
 
     #[test]
@@ -33923,7 +34437,7 @@ for line in sys.stdin:
         let mut store = McpOAuthStore::default();
         store.entries.insert("k".to_owned(), entry_with("", None));
         store.save(&path).unwrap();
-        let read_back = McpOAuthStore::load(&path);
+        let read_back = McpOAuthStore::load(&path).unwrap();
         // `exists` only becomes true through the read path, so compare the
         // documents rather than the struct.
         assert_eq!(read_back.to_value(), store.to_value());
@@ -33933,7 +34447,7 @@ for line in sys.stdin:
             .extras
             .insert("oauthAccount".to_owned(), json!({"email":"u"}));
         store.save(&path).unwrap();
-        let text: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let text = McpOAuthStore::load(&path).unwrap().to_value();
         assert_eq!(text["oauthAccount"]["email"], "u");
         assert!(text.get("mcpOAuth").is_some());
     }
@@ -37996,7 +38510,7 @@ for line in sys.stdin:
 
         let mut registry = McpRegistry::new();
         registry.load_auth_cache(&cache_path);
-        let reloaded = McpOAuthStore::load(&store_path);
+        let reloaded = McpOAuthStore::load(&store_path).unwrap();
         assert_eq!(
             registry.should_skip_connect(&entry, Some(&reloaded), false, now),
             Some(McpSkipReason::DiscoveryNoToken),
@@ -38128,6 +38642,112 @@ for line in sys.stdin:
         assert_eq!(
             tool_result_path(&directory, "toolu_abc", true),
             directory.join("toolu_abc.json")
+        );
+    }
+
+    #[test]
+    fn tool_result_filenames_cannot_escape_the_session_directory() {
+        let directory = Path::new("/cfg/projects/E--repo/sess-1/tool-results");
+        for id in [
+            r"..\..\evil",
+            "../../evil",
+            r"C:\Windows\Temp\evil",
+            "name:alternate-stream",
+            "",
+            ".",
+            "..",
+        ] {
+            let path = tool_result_path(directory, id, false);
+            assert_eq!(
+                path.parent(),
+                Some(directory),
+                "{id:?} must stay in the tool-results directory: {path:?}"
+            );
+            assert!(
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".txt")),
+                "{id:?} must produce a plain .txt filename: {path:?}"
+            );
+        }
+        assert_eq!(
+            tool_result_path(directory, "CON", false),
+            directory.join("_CON.txt")
+        );
+        assert_eq!(
+            tool_result_path(directory, "", false),
+            directory.join("tool-result.txt")
+        );
+    }
+
+    #[test]
+    fn session_ids_are_single_safe_components_under_the_project_directory() {
+        let project = Path::new("/cfg/projects/E--repo");
+        assert_eq!(
+            tool_results_dir(project, "sess-1"),
+            project.join("sess-1").join(TOOL_RESULTS_SUBDIR)
+        );
+        for id in [
+            "",
+            ".",
+            "..",
+            r"..\..\evil",
+            "../../evil",
+            r"C:\Windows\Temp\evil",
+            "name:alternate-stream",
+            "CON",
+            "COM1.tool",
+        ] {
+            let directory = tool_results_dir(project, id);
+            assert_eq!(
+                directory.parent().and_then(Path::parent),
+                Some(project),
+                "{id:?} must stay under the project directory: {directory:?}"
+            );
+            let component = directory
+                .parent()
+                .and_then(Path::file_name)
+                .and_then(|name| name.to_str())
+                .expect("the session component is valid UTF-8");
+            assert!(!component.is_empty(), "{id:?} produced an empty component");
+            assert_ne!(component, ".", "{id:?} produced a traversal component");
+            assert_ne!(component, "..", "{id:?} produced a traversal component");
+            assert!(
+                !component.contains(['/', '\\', ':']),
+                "{id:?} produced a path separator or stream separator: {component:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_result_filenames_strip_windows_trailing_dots_and_bound_long_ids() {
+        let directory = Path::new("/cfg/projects/E--repo/sess-1/tool-results");
+        assert_eq!(
+            tool_result_path(directory, "name.", false),
+            directory.join("name.txt")
+        );
+        assert_eq!(
+            tool_result_path(directory, "CON.", false),
+            directory.join("_CON.txt")
+        );
+        assert_eq!(
+            tool_result_path(directory, "...", false),
+            directory.join("tool-result.txt")
+        );
+
+        let long_a = "a".repeat(MAX_TOOL_RESULT_PATH_COMPONENT_BYTES * 4);
+        let long_b = "b".repeat(MAX_TOOL_RESULT_PATH_COMPONENT_BYTES * 4);
+        let first = tool_result_path(directory, &long_a, false);
+        let second = tool_result_path(directory, &long_b, false);
+        assert_eq!(first.parent(), Some(directory));
+        assert_eq!(second.parent(), Some(directory));
+        assert_ne!(first, second, "long ids must not collide after truncation");
+        assert!(
+            first
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.len() <= MAX_TOOL_RESULT_PATH_COMPONENT_BYTES + 4),
+            "{first:?}"
         );
     }
 
@@ -38281,6 +38901,60 @@ for line in sys.stdin:
         assert_eq!(again.original_size, 23);
         assert!(!again.has_more);
         assert_eq!(std::fs::read_to_string(&again.filepath).unwrap().len(), 30);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn persist_refuses_junctioned_tool_result_parents() {
+        fn make_junction(link: &Path, target: &Path) {
+            let status = Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .expect("mklink runs");
+            assert!(status.success(), "could not create junction {link:?}");
+        }
+
+        // A junction at `tool-results` itself must not redirect the write.
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let session = project.path().join("S");
+        std::fs::create_dir_all(&session).unwrap();
+        let directory = session.join(TOOL_RESULTS_SUBDIR);
+        make_junction(&directory, outside.path());
+        let error = persist_tool_result(&json!("secret"), "toolu_junction", &directory)
+            .expect_err("a junctioned result directory must fail closed");
+        assert!(
+            error.contains("symbolic link or junction"),
+            "unexpected error: {error}"
+        );
+        assert!(!outside.path().join("toolu_junction.txt").exists());
+        let _ = std::fs::remove_dir(&directory);
+
+        // A junction higher in the path (the session directory) must be caught
+        // before the result file is created under its target.
+        let project = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let session = project.path().join("S2");
+        make_junction(&session, outside.path());
+        let directory = tool_results_dir(project.path(), "S2");
+        let error = persist_tool_result(&json!("secret"), "toolu_parent", &directory)
+            .expect_err("a junctioned session parent must fail closed");
+        assert!(
+            error.contains("symbolic link or junction"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            !outside
+                .path()
+                .join(TOOL_RESULTS_SUBDIR)
+                .join("toolu_parent.txt")
+                .exists()
+        );
+        let _ = std::fs::remove_dir(&session);
     }
 
     #[test]
@@ -42208,7 +42882,7 @@ for line in sys.stdin:
             .join()
             .expect("the callback stand-in answered the loopback request");
         assert_eq!(access.unwrap(), "access-1");
-        let store = McpOAuthStore::load(&store_path);
+        let store = McpOAuthStore::load(&store_path).unwrap();
         assert_eq!(store.entry(&key).unwrap().access_token, "access-1");
         assert_eq!(
             store.entry(&key).unwrap().refresh_token.as_deref(),
@@ -43363,6 +44037,7 @@ for line in sys.stdin:
         assert_eq!(registry.oauth_store_path(), Some(store_path));
         assert!(
             McpOAuthStore::load(registry.oauth_store_path().as_ref().unwrap())
+                .unwrap()
                 .entries
                 .values()
                 .any(|stored| stored.access_token == "access-1")
@@ -45507,7 +46182,15 @@ where
     let (startup_tx, startup_rx) = mpsc::sync_channel::<std::result::Result<String, String>>(1);
     let wants_xaa = entry.oauth().is_some_and(McpOAuthConfig::wants_xaa);
     thread::spawn(move || {
-        let mut store = McpOAuthStore::load(&store_path);
+        let mut store = match McpOAuthStore::load(&store_path) {
+            Ok(store) => store,
+            Err(error) => {
+                let message = format!("could not load MCP OAuth store: {error:#}");
+                let _ = startup_tx.send(Err(message));
+                on_complete(Err(error));
+                return;
+            }
+        };
         let config = McpOAuthFlowConfig {
             entry: &entry,
             client_secret: client_secret.as_deref(),

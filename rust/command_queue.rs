@@ -44,6 +44,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
 
+/// A generous interactive bound: high enough never to affect normal bulk
+/// paste/submit flows, low enough that a runaway producer cannot grow the
+/// shared queue without limit. Callers that need a different policy can pass an
+/// explicit limit to [`TurnQueue::try_enqueue_user_prompt_with_limit`].
+pub const MAX_PENDING_TURN_COMMANDS: usize = 512;
+
+/// Hard bound on the queue's in-memory audit buffer. A consumer drains the
+/// buffer on every turn boundary, but an idle or wedged session can produce
+/// events without one. Once this cap is reached the oldest events are dropped
+/// (never the newest, so the live tail survives) and the drop count is exposed
+/// through [`TurnQueue::audit_stats`].
+pub const MAX_QUEUED_AUDIT_OPS: usize = 512;
+
 /// `PRIORITY_ORDER` (`messageQueueManager.ts:151-155`): `now` 0, `next` 1,
 /// `later` 2. Lower number == drained first.
 const PRIORITY_NOW: u8 = 0;
@@ -286,6 +299,54 @@ impl QueueOperationKind {
     }
 }
 
+/// Snapshot of the queue's audit buffer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueAuditStats {
+    pub pending: usize,
+    /// Events evicted because the bounded buffer was full.
+    pub dropped: u64,
+}
+
+/// Counters reported by an installed audit sink. The sink runs on its own
+/// worker, so these are the only way its failures become visible to the queue
+/// caller without letting persistence errors propagate into queue operations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueAuditSinkMetrics {
+    pub persisted: u64,
+    /// Batches or events rejected because the sink's own buffer was full.
+    pub dropped: u64,
+    /// Events whose write failed.
+    pub failed: u64,
+}
+
+/// Non-blocking drain destination for [`QueueOperation`] events.
+///
+/// Implementations must not perform unbounded blocking work in [`record`]:
+/// queue producers and the turn loop call it while holding the queue lock.
+/// [`flush`](QueueAuditSink::flush) is the explicit durability checkpoint and
+/// may wait for already-queued work.
+pub trait QueueAuditSink: Send + Sync + std::fmt::Debug {
+    fn record(&self, ops: Vec<QueueOperation>);
+
+    /// Wait for the events accepted so far to be persisted. The default is a
+    /// no-op for recording-only tests.
+    fn flush(&self) -> QueueAuditSinkMetrics {
+        self.metrics()
+    }
+
+    fn metrics(&self) -> QueueAuditSinkMetrics {
+        QueueAuditSinkMetrics::default()
+    }
+}
+
+/// Outcome of moving the queue's current audit events into the installed sink.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueAuditFlush {
+    pub sent: usize,
+    /// Previously evicted events included in this flush's accounting.
+    pub dropped: u64,
+}
+
 /// Owns the queue. The free functions below take `&mut Vec<QueuedCommand>`
 /// directly so a caller that keeps the storage elsewhere (a React-equivalent
 /// state cell, a test) can use them too; this is just the ergonomic shell.
@@ -293,6 +354,8 @@ impl QueueOperationKind {
 pub struct CommandQueue {
     commands: Vec<QueuedCommand>,
     ops: Vec<QueueOperation>,
+    audit_dropped: u64,
+    audit_sink: Option<Arc<dyn QueueAuditSink>>,
 }
 
 impl CommandQueue {
@@ -308,25 +371,80 @@ impl CommandQueue {
         &mut self.commands
     }
 
+    fn append_ops(&mut self, mut ops: Vec<QueueOperation>) {
+        if ops.is_empty() {
+            return;
+        }
+        let total = self.ops.len().saturating_add(ops.len());
+        if total > MAX_QUEUED_AUDIT_OPS {
+            let excess = total - MAX_QUEUED_AUDIT_OPS;
+            let from_existing = excess.min(self.ops.len());
+            self.ops.drain(0..from_existing);
+            let from_new = excess - from_existing;
+            ops.drain(0..from_new);
+            let first_drop = self.audit_dropped == 0;
+            self.audit_dropped += excess as u64;
+            if first_drop {
+                eprintln!(
+                    "claudex: queue audit buffer full (cap {MAX_QUEUED_AUDIT_OPS}); dropping oldest events"
+                );
+            }
+        }
+        self.ops.extend(ops);
+    }
+
     fn push_op(&mut self, op: QueueOperation) {
-        self.ops.push(op);
+        self.append_ops(vec![op]);
     }
 
     /// Take the audit events accumulated since the last call. This is the seam
-    /// a later wiring commit drains into `session_jsonl` — see the module docs.
+    /// a wiring commit drains into its durable sink — see the module docs.
     pub fn drain_ops(&mut self) -> Vec<QueueOperation> {
         std::mem::take(&mut self.ops)
+    }
+
+    pub fn audit_stats(&self) -> QueueAuditStats {
+        QueueAuditStats {
+            pending: self.ops.len(),
+            dropped: self.audit_dropped,
+        }
+    }
+
+    pub fn replace_audit_sink(&mut self, sink: Option<Arc<dyn QueueAuditSink>>) {
+        if let Some(previous) = self.audit_sink.take() {
+            let ops = self.drain_ops();
+            if !ops.is_empty() {
+                previous.record(ops);
+            }
+        }
+        self.audit_sink = sink;
+    }
+
+    /// Hand the current events to the installed sink without blocking on I/O.
+    /// Returns `None` when no sink is installed, leaving the events queued so a
+    /// later [installation](Self::replace_audit_sink) cannot lose them.
+    pub fn flush_audit(&mut self) -> Option<QueueAuditFlush> {
+        let sink = self.audit_sink.clone()?;
+        let ops = self.drain_ops();
+        let sent = ops.len();
+        if sent > 0 {
+            sink.record(ops);
+        }
+        Some(QueueAuditFlush {
+            sent,
+            dropped: self.audit_dropped,
+        })
     }
 
     pub fn enqueue(&mut self, command: QueuedCommand) {
         // The free function already pushed; only the audit event is collected.
         let (_, op) = enqueue(&mut self.commands, command);
-        self.ops.push(op);
+        self.push_op(op);
     }
 
     pub fn enqueue_pending_notification(&mut self, command: QueuedCommand) {
         let (_, op) = enqueue_pending_notification(&mut self.commands, command);
-        self.ops.push(op);
+        self.push_op(op);
     }
 
     pub fn dequeue(
@@ -335,7 +453,7 @@ impl CommandQueue {
     ) -> Option<QueuedCommand> {
         let (cmd, op) = dequeue(&mut self.commands, filter);
         if let Some(op) = op {
-            self.ops.push(op);
+            self.push_op(op);
         }
         cmd
     }
@@ -376,7 +494,7 @@ impl CommandQueue {
                 )
                 && cmd.effective_priority().rank() <= threshold
         });
-        self.ops.extend(ops);
+        self.append_ops(ops);
         matched
     }
 
@@ -399,7 +517,7 @@ impl CommandQueue {
                     PromptInputMode::Prompt | PromptInputMode::TaskNotification
                 )
         });
-        self.ops.extend(ops);
+        self.append_ops(ops);
         if ready.is_empty() {
             return Vec::new();
         }
@@ -434,7 +552,7 @@ impl CommandQueue {
             current_cursor_offset,
             image_id_base,
         )?;
-        self.ops.extend(ops);
+        self.append_ops(ops);
         Some(result)
     }
 }
@@ -565,6 +683,51 @@ impl TurnQueue {
         self.with(|queue| queue.drain_ops())
     }
 
+    pub fn audit_stats(&self) -> QueueAuditStats {
+        self.with(|queue| queue.audit_stats())
+    }
+
+    /// Install (or clear) the durable audit destination. Replacing a live sink
+    /// first hands it any events already accumulated, so a session switch does
+    /// not lose the old session's tail.
+    pub fn replace_audit_sink(&self, sink: Option<Arc<dyn QueueAuditSink>>) {
+        self.with(|queue| queue.replace_audit_sink(sink));
+    }
+
+    /// Drain the in-memory audit buffer into the installed sink. This is the
+    /// cadence call: it takes the queue lock only for the move and the sink's
+    /// non-blocking enqueue, never for file I/O.
+    pub fn flush_audit(&self) -> Option<QueueAuditFlush> {
+        self.with(|queue| queue.flush_audit())
+    }
+
+    /// Wait for the sink's accepted events to reach disk (or its own bounded
+    /// buffer to drain), then report its counters.
+    pub fn flush_audit_sink(&self) -> Option<QueueAuditSinkMetrics> {
+        let sink = self.with(|queue| queue.audit_sink.clone())?;
+        Some(sink.flush())
+    }
+
+    /// Session-end/reset half of the wiring: flush the events that belong to
+    /// the session being abandoned, then drop both the commands and any
+    /// remaining buffer. Unlike [`Self::reset_for_session`], this never returns
+    /// events to a caller that could forget to persist them.
+    pub fn flush_and_reset_for_session(&self) -> QueueAuditFlush {
+        self.with(|queue| {
+            let flushed = queue.flush_audit().unwrap_or_default();
+            // A queue with no sink cannot persist its tail. Drop it with the
+            // commands rather than leaking events into the next session, and
+            // count the loss in the same visible counter as a full buffer.
+            queue.audit_dropped += queue.ops.len() as u64;
+            queue.ops.clear();
+            queue.commands.clear();
+            QueueAuditFlush {
+                sent: flushed.sent,
+                dropped: queue.audit_dropped,
+            }
+        })
+    }
+
     /// The between-tool-round drain (`src/query.ts:1570-1645`).
     pub fn take_between_rounds(&self, max_priority: QueuePriority) -> Vec<QueuedCommand> {
         self.with(|queue| queue.take_mid_turn(max_priority))
@@ -578,6 +741,79 @@ impl TurnQueue {
     /// `clearCommandQueue`: ESC cancellation discards queued work.
     pub fn clear(&self) {
         self.with(CommandQueue::clear);
+    }
+
+    /// Remove queued commands matching `predicate`, preserving the order of
+    /// both the queue and the returned commands. Audit events are collected for
+    /// the next [`Self::drain_ops`].
+    pub fn cancel_matching(
+        &self,
+        predicate: &dyn Fn(&QueuedCommand) -> bool,
+    ) -> Vec<QueuedCommand> {
+        self.with(|queue| {
+            let (removed, ops) = remove_by_filter(queue.commands_mut(), predicate);
+            queue.append_ops(ops);
+            removed
+        })
+    }
+
+    /// Cancel every queued command with `uuid`. Returns the removed commands in
+    /// queue order; an unknown/stale uuid is a no-op.
+    pub fn cancel_uuid(&self, uuid: &str) -> Vec<QueuedCommand> {
+        self.cancel_matching(&|command| command.uuid.as_deref() == Some(uuid))
+    }
+
+    /// Drop all queued work and all queued audit events when switching
+    /// sessions. The events are returned so the caller can flush them to the
+    /// session that produced them before discarding the queue.
+    pub fn reset_for_session(&self) -> Vec<QueueOperation> {
+        self.with(|queue| {
+            queue.commands.clear();
+            std::mem::take(&mut queue.ops)
+        })
+    }
+
+    /// Queue a user prompt only when it is non-empty, not already pending, and
+    /// the queue is below `limit`. This is the admission-controlled companion to
+    /// [`Self::enqueue_user_prompt_with_pasted_contents`], whose legacy
+    /// behaviour intentionally has no cap or deduplication.
+    pub fn try_enqueue_user_prompt_with_limit(
+        &self,
+        value: &str,
+        pasted_contents: Vec<Value>,
+        limit: usize,
+    ) -> PromptEnqueueOutcome {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return PromptEnqueueOutcome::Empty;
+        }
+        self.with(|queue| {
+            if queue.len() >= limit {
+                return PromptEnqueueOutcome::Full;
+            }
+            let duplicate = queue.commands().iter().any(|command| {
+                command.is_main_thread()
+                    && command.mode == PromptInputMode::Prompt
+                    && command.origin.is_none()
+                    && command.pasted_contents == pasted_contents
+                    && matches!(&command.value, PromptValue::Text(text) if text == trimmed)
+            });
+            if duplicate {
+                return PromptEnqueueOutcome::Duplicate;
+            }
+            let (stored, op) = enqueue(
+                queue.commands_mut(),
+                QueuedCommand::prompt(trimmed).with_pasted_contents(pasted_contents),
+            );
+            queue.push_op(op);
+            PromptEnqueueOutcome::Enqueued(stored)
+        })
+    }
+
+    /// [`Self::try_enqueue_user_prompt_with_limit`] with
+    /// [`MAX_PENDING_TURN_COMMANDS`].
+    pub fn try_enqueue_user_prompt(&self, value: &str) -> PromptEnqueueOutcome {
+        self.try_enqueue_user_prompt_with_limit(value, Vec::new(), MAX_PENDING_TURN_COMMANDS)
     }
 
     /// `popAllEditable` (`messageQueueManager.ts:428-484`) through the shared
@@ -595,6 +831,15 @@ impl TurnQueue {
             queue.pop_all_editable(current_input, current_cursor_offset, image_id_base)
         })
     }
+}
+
+/// Admission result for [`TurnQueue::try_enqueue_user_prompt_with_limit`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum PromptEnqueueOutcome {
+    Enqueued(QueuedCommand),
+    Empty,
+    Duplicate,
+    Full,
 }
 
 /// `enqueue` (`messageQueueManager.ts:128-135`).
@@ -2324,6 +2569,194 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert!(q.has_commands());
         assert_eq!(get_command_queue_length(q.commands(),), 1);
+    }
+
+    #[test]
+    fn turn_queue_cancels_by_uuid_and_filter_in_queue_order() {
+        let queue = TurnQueue::new();
+        for (text, uuid) in [
+            ("first", Some("u1")),
+            ("second", Some("u2")),
+            ("third", Some("u3")),
+            ("fourth", None),
+        ] {
+            queue.enqueue_command(QueuedCommand {
+                uuid: uuid.map(str::to_string),
+                ..cmd(text, PromptInputMode::Prompt, None)
+            });
+        }
+        assert_eq!(
+            queue
+                .cancel_uuid("u2")
+                .iter()
+                .map(|command| command.value.extract_text())
+                .collect::<Vec<_>>(),
+            vec!["second"]
+        );
+        assert!(
+            queue.cancel_uuid("stale").is_empty(),
+            "unknown ids are a no-op"
+        );
+        assert_eq!(
+            queue
+                .cancel_matching(&|command| command.uuid.is_some())
+                .iter()
+                .map(|command| command.value.extract_text())
+                .collect::<Vec<_>>(),
+            vec!["first", "third"],
+            "filter cancellation preserves queue order"
+        );
+        assert_eq!(
+            queue
+                .snapshot()
+                .iter()
+                .map(|command| command.value.extract_text())
+                .collect::<Vec<_>>(),
+            vec!["fourth"]
+        );
+        assert_eq!(
+            queue
+                .drain_ops()
+                .iter()
+                .filter(|op| op.operation == QueueOperationKind::Remove)
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn try_enqueue_user_prompt_rejects_empty_duplicate_and_full() {
+        let queue = TurnQueue::new();
+        assert_eq!(
+            queue.try_enqueue_user_prompt("  \n"),
+            PromptEnqueueOutcome::Empty
+        );
+        assert!(matches!(
+            queue.try_enqueue_user_prompt("same"),
+            PromptEnqueueOutcome::Enqueued(_)
+        ));
+        assert_eq!(
+            queue.try_enqueue_user_prompt(" same "),
+            PromptEnqueueOutcome::Duplicate
+        );
+        assert_eq!(
+            queue.try_enqueue_user_prompt_with_limit("other", Vec::new(), 1),
+            PromptEnqueueOutcome::Full
+        );
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn reset_for_session_discards_commands_and_old_audit_events() {
+        let queue = TurnQueue::new();
+        queue.enqueue_user_prompt("old session").unwrap();
+        let stale_ops = queue.reset_for_session();
+        assert_eq!(stale_ops.len(), 1);
+        assert!(queue.is_empty());
+        assert!(queue.drain_ops().is_empty());
+        queue.enqueue_user_prompt("new session").unwrap();
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingAuditSink {
+        batches: Mutex<Vec<Vec<QueueOperation>>>,
+        flushes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl QueueAuditSink for RecordingAuditSink {
+        fn record(&self, ops: Vec<QueueOperation>) {
+            self.batches.lock().unwrap().push(ops);
+        }
+
+        fn flush(&self) -> QueueAuditSinkMetrics {
+            self.flushes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.metrics()
+        }
+    }
+
+    impl RecordingAuditSink {
+        fn operations(&self) -> Vec<QueueOperation> {
+            self.batches
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .cloned()
+                .collect()
+        }
+    }
+
+    #[test]
+    fn audit_buffer_is_bounded_and_keeps_the_newest_events_in_order() {
+        let mut queue = CommandQueue::new();
+        for index in 0..MAX_QUEUED_AUDIT_OPS + 17 {
+            let value = format!("prompt-{index}");
+            queue.enqueue(cmd(&value, PromptInputMode::Prompt, None));
+        }
+        let stats = queue.audit_stats();
+        assert_eq!(stats.pending, MAX_QUEUED_AUDIT_OPS);
+        assert_eq!(stats.dropped, 17);
+        let ops = queue.drain_ops();
+        assert_eq!(ops.len(), MAX_QUEUED_AUDIT_OPS);
+        assert_eq!(ops[0].content.as_deref(), Some("prompt-17"));
+        assert_eq!(
+            ops[MAX_QUEUED_AUDIT_OPS - 1].content.as_deref(),
+            Some(format!("prompt-{}", MAX_QUEUED_AUDIT_OPS + 16).as_str())
+        );
+        assert!(queue.audit_stats().dropped == 17);
+    }
+
+    #[test]
+    fn audit_flush_preserves_operation_order() {
+        let queue = TurnQueue::new();
+        let sink = Arc::new(RecordingAuditSink::default());
+        queue.replace_audit_sink(Some(sink.clone()));
+        queue.enqueue_user_prompt("a").unwrap();
+        queue.enqueue_user_prompt("b").unwrap();
+        let _ = queue.take_turn_end();
+        queue.flush_audit().unwrap();
+
+        let seen = sink
+            .operations()
+            .iter()
+            .map(|op| (op.operation, op.content.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            seen,
+            vec![
+                (QueueOperationKind::Enqueue, Some("a".to_owned())),
+                (QueueOperationKind::Enqueue, Some("b".to_owned())),
+                (QueueOperationKind::Dequeue, None),
+                (QueueOperationKind::Dequeue, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn reset_and_end_flush_to_the_installed_sink() {
+        let queue = TurnQueue::new();
+        let sink = Arc::new(RecordingAuditSink::default());
+        queue.replace_audit_sink(Some(sink.clone()));
+        queue.enqueue_user_prompt("reset me").unwrap();
+        let flushed = queue.flush_and_reset_for_session();
+        assert_eq!(flushed.sent, 1);
+        assert!(queue.is_empty());
+        assert!(queue.drain_ops().is_empty());
+        assert_eq!(
+            sink.operations(),
+            vec![QueueOperation {
+                operation: QueueOperationKind::Enqueue,
+                content: Some("reset me".to_owned()),
+            }]
+        );
+
+        queue.enqueue_user_prompt("end me").unwrap();
+        queue.flush_audit().unwrap();
+        queue.flush_audit_sink().unwrap();
+        assert_eq!(sink.flushes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(sink.operations().len(), 2);
     }
 
     /// `serde` round-trip keeps the `undefined` vs `false` distinction alive

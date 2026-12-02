@@ -1713,15 +1713,24 @@ pub struct SkillRoot {
 pub fn discover_tagged(roots: &[SkillRoot]) -> Vec<SkillDocument> {
     let mut found = BTreeMap::new();
     for root in roots {
+        let Ok(canonical_root) = root.path.canonicalize() else {
+            continue;
+        };
         let Ok(entries) = fs::read_dir(&root.path) else {
             continue;
         };
-        for entry in entries.flatten() {
+        for entry in entries.flatten().take(10_000) {
             let path = entry.path().join("SKILL.md");
-            if !path.is_file() {
+            let Ok(canonical) = path.canonicalize() else {
+                continue;
+            };
+            if !canonical.starts_with(&canonical_root)
+                || !canonical.is_file()
+                || canonical.file_name().and_then(|name| name.to_str()) != Some("SKILL.md")
+            {
                 continue;
             }
-            if let Ok(document) = load_document_with_provenance(&path, root.provenance) {
+            if let Ok(document) = load_document_with_provenance(&canonical, root.provenance) {
                 found
                     .entry(document.metadata.name.clone())
                     .or_insert(document);
@@ -3266,7 +3275,25 @@ pub fn get_bundled_skills_root() -> PathBuf {
 
 /// Directory a bundled skill's reference files are extracted into.
 pub fn bundled_skill_extract_dir(skill_name: &str) -> PathBuf {
-    get_bundled_skills_root().join(skill_name)
+    get_bundled_skills_root().join(sanitize_skill_dir_name(skill_name))
+}
+
+/// A bundled skill name becomes one directory component, never a path.
+fn sanitize_skill_dir_name(name: &str) -> String {
+    let mut sanitized: String = name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() || matches!(sanitized.as_str(), "." | "..") {
+        sanitized = "_skill".to_owned();
+    }
+    sanitized
 }
 
 /// Write a bundled skill's reference files to disk. Returns the directory, or
@@ -3292,9 +3319,17 @@ pub fn extract_bundled_skill_files(skill: &BundledSkill) -> Result<Option<PathBu
 /// Normalize and validate a skill-relative path; rejects traversal and
 /// absolute paths.
 pub fn resolve_skill_file_path(base_dir: &Path, relative: &str) -> Result<PathBuf> {
+    let bytes = relative.as_bytes();
+    let windows_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if relative.is_empty()
         || Path::new(relative).is_absolute()
-        || relative.split(['/', '\\']).any(|part| part == "..")
+        || windows_drive
+        || relative
+            .chars()
+            .any(|character| character.is_control() || character == ':')
+        || relative
+            .split(['/', '\\'])
+            .any(|part| part == ".." || part.is_empty())
     {
         bail!("bundled skill file path escapes skill dir: {relative}");
     }
@@ -6211,10 +6246,39 @@ pub(crate) mod tests {
         assert!(resolve_skill_file_path(&base, "../escape.md").is_err());
         assert!(resolve_skill_file_path(&base, "a/../../b.md").is_err());
         assert!(resolve_skill_file_path(&base, "").is_err());
+        assert!(resolve_skill_file_path(&base, r"C:\escape.md").is_err());
+        assert!(resolve_skill_file_path(&base, "C:escape.md").is_err());
+        assert!(resolve_skill_file_path(&base, "a//b.md").is_err());
         assert_eq!(
             resolve_skill_file_path(&base, "examples/cli.md").unwrap(),
             base.join("examples/cli.md")
         );
+    }
+
+    #[test]
+    fn discovery_does_not_follow_a_skill_directory_outside_its_root() {
+        let root = tempfile::tempdir().unwrap();
+        let skills = root.path().join("skills");
+        fs::create_dir_all(skills.join("good")).unwrap();
+        fs::write(
+            skills.join("good/SKILL.md"),
+            "---\ndescription: good\n---\nIn root\n",
+        )
+        .unwrap();
+        let outside = root.path().join("outside/bad");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(
+            outside.join("SKILL.md"),
+            "---\ndescription: escaped\n---\nOutside\n",
+        )
+        .unwrap();
+        if std::os::windows::fs::symlink_dir(&outside, skills.join("bad")).is_err() {
+            return;
+        }
+
+        let found = discover(std::slice::from_ref(&skills));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].metadata.description, "good");
     }
 
     #[test]
@@ -8902,16 +8966,15 @@ pub(crate) mod tests {
 
     /// The loader half of the contract: a block-scalar command must arrive at
     /// [`crate::hooks::ProcessHooks`] as a runnable command line, and actually
-    /// run. The folded form is chosen so a literal `>-` cannot pass: `sh`
-    /// would run `printf '%s' 'folded scalar'` to stdout and then truncate the
-    /// sentinel, leaving it empty.
+    /// run. PowerShell is used because this CLI only ships on Windows; the
+    /// folded form is chosen so a literal `>-` cannot pass.
     #[test]
     fn a_block_scalar_hook_command_executes_through_the_hook_loader() {
         let root = tempfile::tempdir().unwrap();
         let sentinel = root.path().join("sentinel.txt");
         let target = sentinel.to_string_lossy().replace('\\', "/");
         let text = format!(
-            "---\nname: runner\ndescription: d\nhooks:\n  PreToolUse:\n    - hooks:\n        - type: command\n          shell: bash\n          command: >-\n            printf '%s' 'folded scalar'\n            > '{target}'\n---\nbody\n"
+            "---\nname: runner\ndescription: d\nhooks:\n  PreToolUse:\n    - hooks:\n        - type: command\n          shell: powershell\n          command: >-\n            Set-Content -LiteralPath '{target}' -Value 'folded scalar' -NoNewline\n---\nbody\n"
         );
         let hooks = frontmatter_hooks_value(&text).expect("hooks must parse");
         let metadata = SkillMetadata {
@@ -8923,7 +8986,7 @@ pub(crate) mod tests {
         assert_eq!(commands.len(), 1);
         assert_eq!(
             commands[0].command_text(),
-            format!("printf '%s' 'folded scalar' > '{target}'"),
+            format!("Set-Content -LiteralPath '{target}' -Value 'folded scalar' -NoNewline"),
             "the executor sees the folded command, not the header"
         );
         let cancelled = std::sync::atomic::AtomicBool::new(false);

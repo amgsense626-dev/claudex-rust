@@ -7711,7 +7711,10 @@ fn server_command(args: &GenericArgs) -> Result<()> {
         bail!("server working directory does not exist: {}", cwd.display());
     }
     let cwd = cwd.canonicalize()?;
-    let auth_token = auth_token.or_else(rust_bearer_token);
+    let auth_token = match auth_token {
+        Some(token) => Some(token),
+        None => rust_bearer_token()?,
+    };
     let session = create_direct_connect_session(CreateSessionRequest {
         server_url: &server_url,
         auth_token: auth_token.as_deref(),
@@ -7777,7 +7780,10 @@ fn server_connect(args: &GenericArgs) -> Result<()> {
         }
         index += 1;
     }
-    let auth_token = auth_token.or_else(rust_bearer_token);
+    let auth_token = match auth_token {
+        Some(token) => Some(token),
+        None => rust_bearer_token()?,
+    };
     let target =
         url.context("server connect requires a ws://, wss://, cc+unix:// URL, or SESSION_ID")?;
     if prompt.is_empty() {
@@ -7823,20 +7829,58 @@ fn server_connect(args: &GenericArgs) -> Result<()> {
     Ok(())
 }
 
-fn rust_bearer_token() -> Option<String> {
-    std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
+const MAX_STORED_OAUTH_BYTES: u64 = 256 * 1024;
+
+fn read_oauth_credential_record(config_home: &Path) -> Result<serde_json::Value> {
+    let path = config_home.join("oauth.json");
+    let contents = crate::auth::read_private_credential_file(
+        &path,
+        MAX_STORED_OAUTH_BYTES,
+        "OAuth credentials",
+        "run `claudex auth login` to replace the file",
+    )?;
+    serde_json::from_slice(&contents).with_context(|| {
+        format!(
+            "invalid OAuth credentials {}; run `claudex auth login` to replace the file",
+            path.display()
+        )
+    })
+}
+
+fn optional_oauth_credential_record(config_home: &Path) -> Result<Option<serde_json::Value>> {
+    let path = config_home.join("oauth.json");
+    match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {
+            read_oauth_credential_record(config_home).map(Some)
+        }
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "could not inspect OAuth credentials {}; run `claudex auth login` to replace the file",
+                path.display()
+            )
+        }),
+    }
+}
+
+fn rust_bearer_token() -> Result<Option<String>> {
+    let environment = std::env::var("CLAUDE_CODE_OAUTH_TOKEN")
         .ok()
-        .or_else(|| std::env::var("ANTHROPIC_AUTH_TOKEN").ok())
-        .or_else(|| {
-            let root = std::env::var_os("CLAUDEX_CONFIG_DIR")
-                .map(std::path::PathBuf::from)
-                .or_else(|| crate::config::home_dir().map(|path| path.join(".claudex")))?;
-            let value: serde_json::Value =
-                serde_json::from_str(&std::fs::read_to_string(root.join("oauth.json")).ok()?)
-                    .ok()?;
-            usable_oauth_access_token(&value)
-        })
-        .filter(|value| !value.trim().is_empty())
+        .or_else(|| std::env::var("ANTHROPIC_AUTH_TOKEN").ok());
+    if let Some(token) = environment {
+        return Ok((!token.trim().is_empty()).then_some(token));
+    }
+    let Some(root) = std::env::var_os("CLAUDEX_CONFIG_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| crate::config::home_dir().map(|path| path.join(".claudex")))
+    else {
+        return Ok(None);
+    };
+    let Some(value) = optional_oauth_credential_record(&root)? else {
+        return Ok(None);
+    };
+    Ok(usable_oauth_access_token(&value))
 }
 
 fn usable_oauth_access_token(value: &serde_json::Value) -> Option<String> {
@@ -17015,8 +17059,9 @@ impl SlashState {
     }
 
     fn oauth_account_record(&self) -> Option<serde_json::Value> {
-        let contents = std::fs::read_to_string(self.config_home.join("oauth.json")).ok()?;
-        serde_json::from_str(&contents).ok()
+        optional_oauth_credential_record(&self.config_home)
+            .ok()
+            .flatten()
     }
 
     fn stored_oauth_token(&self) -> Option<String> {
@@ -19890,16 +19935,12 @@ pub fn install_github_app_text(state: &SlashState, argument: &str) -> Result<Str
             .unwrap_or(0)
     );
 
-    // Run OAuth device flow if --oauth was specified
+    // `--oauth` means the Claude Code OAuth token consumed by the action, not
+    // a GitHub token. Reusing the GitHub device-flow token here would place a
+    // credential for one provider in a secret read by another.
     if use_oauth && token.is_none() {
-        let runtime = tokio::runtime::Runtime::new()?;
-        let access_token =
-            runtime.block_on(async { crate::github_oauth::DeviceFlow::authorize().await })?;
-
-        // Store the token for future use
-        crate::github_oauth::store_token(&access_token)?;
-
-        token = Some(access_token.access_token);
+        let config_dir = crate::auth::config_dir()?;
+        token = Some(crate::auth::claude_oauth_token_for_ci(&config_dir)?);
     }
 
     if dry_run {
@@ -24413,16 +24454,16 @@ mod wave_tests {
             "Advisor already unset."
         );
         assert_eq!(
-            advisor_text(&allowed, "opus").unwrap(),
-            "Advisor set to opus."
+            advisor_text(&allowed, "claude-opus-4-6").unwrap(),
+            "Advisor set to claude-opus-4-6."
         );
         assert_eq!(
             advisor_text(&allowed, "").unwrap(),
-            "Advisor: opus\nUse \"/advisor unset\" to disable or \"/advisor <model>\" to change."
+            "Advisor: claude-opus-4-6\nUse \"/advisor unset\" to disable or \"/advisor <model>\" to change."
         );
         assert_eq!(
             advisor_text(&allowed, "off").unwrap(),
-            "Advisor disabled (was opus)."
+            "Advisor disabled (was claude-opus-4-6)."
         );
         // A model that cannot serve as an advisor is refused with legacy's
         // exact wording, showing both the raw and resolved names.
@@ -24433,12 +24474,12 @@ mod wave_tests {
         // A context suffix is stripped for storage, like
         // `normalizeModelStringForAPI`.
         assert_eq!(
-            advisor_text(&allowed, "opus[1m]").unwrap(),
-            "Advisor set to opus."
+            advisor_text(&allowed, "claude-opus-4-6[1m]").unwrap(),
+            "Advisor set to claude-opus-4-6."
         );
         assert_eq!(
             allowed.advisor_model().as_deref(),
-            Some("opus"),
+            Some("claude-opus-4-6"),
             "stored value must be the normalized alias"
         );
         // A base model without advisor support is still recorded, with the note.
@@ -24446,12 +24487,12 @@ mod wave_tests {
         unsupported.gates.advisor_configurable = true;
         unsupported.model_override = Some("claude-sonnet-4-5".to_owned());
         assert_eq!(
-            advisor_text(&unsupported, "opus").unwrap(),
-            "Advisor set to opus.\nNote: Your current model (claude-sonnet-4-5) does not support advisors. Switch to a supported model to use the advisor."
+            advisor_text(&unsupported, "claude-opus-4-6").unwrap(),
+            "Advisor set to claude-opus-4-6.\nNote: Your current model (claude-sonnet-4-5) does not support advisors. Switch to a supported model to use the advisor."
         );
         assert_eq!(
             advisor_text(&unsupported, "").unwrap(),
-            "Advisor: opus (inactive)\nThe current model (claude-sonnet-4-5) does not support advisors."
+            "Advisor: claude-opus-4-6 (inactive)\nThe current model (claude-sonnet-4-5) does not support advisors."
         );
         // An allowlist restricts candidates before the advisor-role check.
         let mut gated = allowed.clone();
@@ -24471,8 +24512,8 @@ mod wave_tests {
         internal.gates.internal_user = true;
         assert!(is_valid_advisor_model(&internal, "anything"));
         assert_eq!(
-            advisor_text(&internal, "opus").unwrap(),
-            "Advisor set to opus."
+            advisor_text(&internal, "claude-opus-4-6").unwrap(),
+            "Advisor set to claude-opus-4-6."
         );
         assert!(can_user_configure_advisor(&allowed));
         assert!(!can_user_configure_advisor(&state));
@@ -24511,7 +24552,7 @@ mod wave_tests {
         );
         // A supported base (alias resolved to the concrete id) reaches the
         // candidate check, which quotes the RAW option.
-        allowed.model_override = Some("opus".to_owned());
+        allowed.model_override = Some("claude-opus-4-6".to_owned());
         assert_eq!(
             apply_advisor_flag(&allowed, Some("claude-haiku-4-5"))
                 .unwrap_err()
@@ -24527,22 +24568,25 @@ mod wave_tests {
         // `advisorModel = advisorOption`; the resolved id is only used for the
         // validation above.
         assert_eq!(
-            apply_advisor_flag(&allowed, Some("opus")).unwrap(),
-            Some("opus".to_owned())
+            apply_advisor_flag(&allowed, Some("claude-opus-4-6")).unwrap(),
+            Some("claude-opus-4-6".to_owned())
         );
-        assert_eq!(allowed.advisor_model().as_deref(), Some("opus"));
+        assert_eq!(allowed.advisor_model().as_deref(), Some("claude-opus-4-6"));
         // An absent flag falls back to the persisted setting
         // (`advisorOption ?? getInitialAdvisorSetting()`).
         assert_eq!(
             apply_advisor_flag(&allowed, None).unwrap(),
-            Some("opus".to_owned())
+            Some("claude-opus-4-6".to_owned())
         );
         // A context suffix survives in the stored value, unlike `/advisor`.
         assert_eq!(
-            apply_advisor_flag(&allowed, Some("opus[1m]")).unwrap(),
-            Some("opus[1m]".to_owned())
+            apply_advisor_flag(&allowed, Some("claude-opus-4-6[1m]")).unwrap(),
+            Some("claude-opus-4-6[1m]".to_owned())
         );
-        assert_eq!(allowed.advisor_model().as_deref(), Some("opus[1m]"));
+        assert_eq!(
+            allowed.advisor_model().as_deref(),
+            Some("claude-opus-4-6[1m]")
+        );
     }
 
     /// The flag's own names and spellings come from the parser; this pins the
@@ -24552,14 +24596,14 @@ mod wave_tests {
     fn advisor_flag_reads_the_parser_field() {
         use clap::Parser as _;
 
-        let argv = ["claudex", "--advisor", "opus", "-p", "hi"];
+        let argv = ["claudex", "--advisor", "claude-opus-4-6", "-p", "hi"];
         let options = crate::cli_args::Options::try_parse_from(argv).unwrap();
         let (_root, mut state) = sandbox();
         state.gates.advisor_configurable = true;
         state.model_override = Some("claude-opus-4-6".to_owned());
         assert_eq!(
             apply_advisor_flag(&state, options.advisor.as_deref()).unwrap(),
-            Some("opus".to_owned())
+            Some("claude-opus-4-6".to_owned())
         );
     }
 
@@ -25231,13 +25275,16 @@ mod wave_tests {
                 .contains("DISABLE_INSTALL_GITHUB_APP_COMMAND"),
             "{error}"
         );
-        // `--oauth` is a valid option, so the probe decides the outcome: with
-        // `gh` installed the device flow runs, and a host without it reports
-        // the CLI warning instead. Both are deterministic diagnostics.
+        // `--oauth` is a valid option. Depending on the host it stops at the
+        // `gh` probe, repository resolution, or the Claude OAuth credential
+        // lookup; each is a deterministic diagnostic and none reaches the
+        // network or stores a credential here.
         let error = install_github_app_text(&state, "--oauth").unwrap_err();
         assert!(
             error.to_string().contains("OAuth device flow")
-                || error.to_string().contains("GitHub CLI"),
+                || error.to_string().contains("GitHub CLI")
+                || error.to_string().contains("Claude OAuth token")
+                || error.to_string().contains("GitHub repository"),
             "{error}"
         );
         let error = install_github_app_text(&state, "--nope").unwrap_err();
@@ -25903,11 +25950,11 @@ mod wave_tests {
     #[test]
     fn model_and_timestamp_helpers_match_legacy_rules() {
         assert_eq!(render_model_setting("opusplan"), "Plan");
-        assert_eq!(render_model_setting("opus"), "Quality");
-        assert_eq!(render_model_setting("fable"), "Quality");
-        assert_eq!(render_model_setting("sonnet"), "Balance");
-        assert_eq!(render_model_setting("haiku"), "Fast");
-        assert_eq!(render_model_setting("claude-opus-4-6"), "Quality");
+        assert_eq!(render_model_setting("opus"), "opus");
+        assert_eq!(render_model_setting("fable"), "fable");
+        assert_eq!(render_model_setting("sonnet"), "sonnet");
+        assert_eq!(render_model_setting("haiku"), "haiku");
+        assert_eq!(render_model_setting("claude-opus-4-6"), "claude-opus-4-6");
         assert_eq!(render_model_setting("Org/opus-custom"), "Org/opus-custom");
         assert_eq!(strip_model_context_suffix("sonnet[1m]"), "sonnet");
         assert_eq!(strip_model_context_suffix("sonnet"), "sonnet");
@@ -28205,6 +28252,77 @@ mod tests {
                 .to_string()
                 .contains("embedded credentials")
         );
+    }
+
+    #[test]
+    fn oauth_credential_reader_accepts_legacy_plaintext_and_migrates_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth.json");
+        let legacy = serde_json::json!({
+            "access_token": "legacy-access",
+            "refresh_token": "legacy-refresh",
+            "subscriptionType": "pro",
+        });
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(
+            read_oauth_credential_record(dir.path()).unwrap(),
+            legacy,
+            "legacy plaintext must remain readable"
+        );
+
+        crate::auth::write_private_credential_file(
+            &path,
+            serde_json::to_string(&legacy).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.contains("claudexCredential"), "{on_disk}");
+        assert!(!on_disk.contains("legacy-access"), "{on_disk}");
+        assert_eq!(
+            read_oauth_credential_record(dir.path()).unwrap(),
+            legacy,
+            "the encrypted rewrite must still resolve to the same record"
+        );
+    }
+
+    #[test]
+    fn oauth_credential_reader_fails_closed_on_corrupt_oversized_and_wrong_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oauth.json");
+
+        std::fs::write(&path, "{not-json").unwrap();
+        let error = read_oauth_credential_record(dir.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("invalid OAuth credentials"),
+            "{error:#}"
+        );
+        assert!(
+            format!("{error:#}").contains("claudex auth login"),
+            "{error:#}"
+        );
+
+        std::fs::write(&path, vec![b'x'; MAX_STORED_OAUTH_BYTES as usize + 1]).unwrap();
+        let error = read_oauth_credential_record(dir.path()).unwrap_err();
+        assert!(
+            error.to_string().contains("exceeded the 262144-byte limit"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("claudex auth login"), "{error}");
+
+        crate::auth::write_private_credential_file(&path, br#"{"access_token":"secret"}"#).unwrap();
+        let mut envelope: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        envelope["claudexCredential"]["protection"] =
+            serde_json::Value::String("plaintext".to_owned());
+        std::fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        let error = read_oauth_credential_record(dir.path()).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported credential protection scheme"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("claudex auth login"), "{error}");
     }
 
     #[test]

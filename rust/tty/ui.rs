@@ -616,7 +616,18 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     let window = window_start(layout.rows.len(), layout.caret_row, input_rows);
     let remaining = limit - input_rows;
     let progress_rows = progress.len().min(remaining.saturating_sub(minimum_footer));
-    let footer_budget = remaining - progress_rows;
+    let available_footer = remaining - progress_rows;
+    // Reserve the model/effort rail before the footer is laid out, not after.
+    // The help menu needs its budget to keep its top *and* bottom border; if it
+    // rendered a taller block and was clipped later, the last row taken away
+    // would be the closing border. `suggestions` already owns its own menu and
+    // fills the footer, so leave that path alone.
+    let reserve_status_bar = state.chrome
+        && !state.show_welcome
+        && limit >= 3
+        && !suggestions
+        && (!state.help_open || available_footer >= 4);
+    let footer_budget = available_footer.saturating_sub(usize::from(reserve_status_bar));
     let input = state.input.text();
     let (footer, wrapped_status_rows) = if state.help_open {
         (shortcut_menu_lines(state, width, footer_budget), 0)
@@ -639,12 +650,11 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     }
     let panel_rows = panel.len().min(spare);
     spare -= panel_rows;
-    let status_bar = if state.chrome && !state.show_welcome && limit >= 4 {
+    let status_bar = if reserve_status_bar {
         vec![design::session_status_bar(state, width)]
     } else {
         Vec::new()
     };
-    spare = spare.saturating_sub(status_bar.len());
     let preview_budget = if state.chrome
         && !state.show_welcome
         && !state.transcript.is_empty()
@@ -819,7 +829,7 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
             dim_style(state).add_modifier(Modifier::ITALIC),
         )));
     }
-    lines.extend(footer);
+    lines.extend(footer.into_iter().take(sections.footer));
     PromptLayout {
         lines,
         caret,
@@ -984,7 +994,7 @@ fn status_rows(
     } else {
         0
     };
-    let mut status = status_line(state, input, status_room, 0);
+    let mut status = status_line_with_hint(state, input, status_room, 0, true);
     let chip_room = room.saturating_sub(prefixed);
     let mut chosen: Option<String> = None;
     if let Some((wide, compact, badge)) = &effort {
@@ -996,11 +1006,27 @@ fn status_rows(
             }
         }
     }
+    let mut show_status_hint = true;
+    if let Some((_, compact, badge)) = &effort
+        && chosen.as_deref() == Some(badge.as_str())
+    {
+        // A bare `●` is not an unambiguous effort level. Before accepting it,
+        // try the compact chip with the shortcut hint yielded; the status row
+        // is the effort's home, and the hint is rediscoverable from the next
+        // frame where it fits.
+        let quiet = status_line_with_hint(state, input, status_room, 0, false);
+        let reserve = Span::raw(compact.as_str()).width() + 3;
+        if quiet.width() + reserve <= chip_room {
+            status = quiet;
+            chosen = Some(compact.clone());
+            show_status_hint = false;
+        }
+    }
     let right = chosen.as_deref().map_or(0, |s| Span::raw(s).width() + 3);
     if right > 0 {
         // Re-render only when a chip was chosen: the Ready/Draft labels may
         // now need to yield some of their width to it.
-        status = status_line(state, input, status_room, right);
+        status = status_line_with_hint(state, input, status_room, right, show_status_hint);
     }
     if padding > 0 {
         status.spans.insert(0, Span::raw(" ".repeat(padding)));
@@ -2704,7 +2730,11 @@ fn chrome_header(state: &InteractiveState, width: u16, budget: usize) -> Vec<Lin
         || state.search.is_some()
         || !state.suggestions.is_empty()
         || (state.vim.enabled && state.vim.mode == super::vim::VimMode::Normal);
-    let budget = if editing_overlay {
+    // Four rows is exactly the title, model, project and optional action row.
+    // At that exact fit the action row would leave no breathing room in a
+    // seven-row terminal, so keep the core identity and withhold the hint until
+    // a fifth row is genuinely available.
+    let budget = if editing_overlay || budget == 4 {
         budget.min(3)
     } else {
         budget
@@ -2838,6 +2868,16 @@ fn status_style(state: &InteractiveState, status: &str) -> Style {
 }
 
 fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize) -> Line<'static> {
+    status_line_with_hint(state, input, room, right, true)
+}
+
+fn status_line_with_hint(
+    state: &InteractiveState,
+    input: &str,
+    room: usize,
+    right: usize,
+    show_shortcut_hint: bool,
+) -> Line<'static> {
     if let Some(search) = &state.search {
         // `HistorySearchInput.tsx`: the label swaps to `no matching prompt:`
         // on `historyFailedMatch` — the only feedback a miss ever gave.
@@ -2944,7 +2984,7 @@ fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize)
     let toggle = empty.then(|| toggle_hint(state)).flatten();
     let full_labels = design::show_full_status_labels(u16::try_from(room).unwrap_or(u16::MAX));
     let mut base = permission_mode_segment(state).unwrap_or_else(|| {
-        if !state.show_shortcut_hint {
+        if !show_shortcut_hint || !state.show_shortcut_hint {
             return Line::default();
         }
         let key = if empty { "?" } else { "F1" };
@@ -3070,18 +3110,13 @@ pub(super) fn mode_segment(
 /// twelve literal strings (`! for bash mode`, `/ for commands`,
 /// `ctrl + o for verbose output`, …) resolved through
 /// `useShortcutDisplay` so each key reflects the user's own bindings.
-/// That menu never reads the binding table as a set — it names ten actions
-/// and prints nothing for the other contexts. This port keeps legacy's
-/// SHAPE (a dim, key-first shortcut list that replaces the footer row) but
-/// takes its CONTENT from the resolved table itself, grouped by context in
-/// first-appearance order — `Global` and `Chat` lead, which is exactly the
-/// order `default_bindings()` builds, and they are the two contexts live at
-/// the prompt (`15851` resolves prompt keystrokes against
-/// `["Chat", "Global"]`). The dialog contexts follow it because the brief
-/// for this menu is "what can I press", and while the dialogs are not
-/// mounted at the prompt, their bindings are in the same table the user
-/// edits via `/keybindings`. Per-action labels are the binding's own action
-/// id, so a user override changes what the menu prints.
+/// This port keeps that fixed cheat sheet and its key-first wording, but
+/// renders it through `keybindings_help`'s width-aware block layout. The box
+/// chooses three, two or one column from the room inside its borders, reserves
+/// the closing border whenever the budget can hold two rows, and keeps the
+/// dismiss affordance in the title. That is the same fitting code path used by
+/// the full keybindings help surface, so narrow widths cannot leave a
+/// half-painted border behind.
 ///
 /// `formatShortcut` (`PromptInputHelpMenu.tsx:13-15`) is the reason a
 /// printed chord reads `ctrl + o` rather than `ctrl+o`; it is applied here
@@ -3095,9 +3130,8 @@ pub(super) fn mode_segment(
 /// They cannot diverge here — [`render`] and [`viewport_height`] BOTH call
 /// this one function and take its `len()`, with the SAME `rows_above`. The
 /// vector is truncated to the budget before returning, so the menu can
-/// never be taller than the space it is given. (A row too wide for the
-/// frame is cut by ratatui's non-wrapping `Paragraph`, never reflowed, so
-/// wrapping done here cannot change the buffer's height either.)
+/// never be taller than the space it is given. Every row is width-exact, so
+/// ratatui's non-wrapping `Paragraph` cannot reflow one into extra rows.
 ///
 /// The row count is deliberately a pure function of `state` — the fill
 /// width comes from `state.size.0`, NOT the `width` argument a caller may
@@ -3114,66 +3148,26 @@ pub fn help_menu_lines(state: &InteractiveState, rows_above: usize) -> Vec<Line<
 }
 
 fn shortcut_menu_lines(state: &InteractiveState, width: u16, budget: usize) -> Vec<Line<'static>> {
-    if budget == 0 {
-        return Vec::new();
-    }
     let dim = dim_style(state);
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let dismiss = shortcut(state, "help:dismiss", "Help", "escape");
-    let room = usize::from(width);
-    let title = if width >= 36 {
-        let key = if state.input.is_empty() { "?" } else { "F1" };
-        format!("Shortcuts · {dismiss} or {key} to close")
-    } else {
-        format!("{dismiss} to close")
-    };
-    let mut lines: Vec<Line<'static>> = vec![Line::from(Span::styled(
-        truncate_to_width(&title, room),
-        bold,
-    ))];
-
+    let key = if state.input.is_empty() { "?" } else { "F1" };
+    let inner = usize::from(width.saturating_sub(2).max(2));
+    let title = [
+        format!("Shortcuts · {dismiss} or {key} to close"),
+        format!("{dismiss} to close"),
+        dismiss.clone(),
+    ]
+    .into_iter()
+    .find(|candidate| Span::raw(format!("─ {candidate} ")).width() <= inner)
+    .unwrap_or(dismiss);
     let multiline_hint = super::multiline::shortcut_label(&state.bindings);
     let shortcuts = super::help_shortcut_grid(&multiline_hint);
-    let grid = shortcuts.map(|[first, second, third]| format!("  {first:<24}{second:<35}{third}"));
-    let entries: Vec<String> = if grid
-        .iter()
-        .all(|line| Span::raw(line.as_str()).width() <= room)
-    {
-        grid.into_iter().collect()
-    } else if width >= 64 {
-        shortcuts
-            .into_iter()
-            .map(|[first, second, third]| [format!("  {first:<24}{second}"), format!("  {third}")])
-            .flatten()
-            .filter(|line| !line.trim().is_empty())
-            .collect()
-    } else {
-        shortcuts
-            .into_iter()
-            .flatten()
-            .filter(|entry| !entry.is_empty())
-            .map(|entry| format!("  {entry}"))
-            .collect()
-    };
-    let available = budget - 1;
-    if available == 0 {
-        return lines;
-    }
-    let omitted = available < entries.len();
-    let take = available.saturating_sub(usize::from(omitted && available >= 2));
-    lines.extend(
-        entries
-            .into_iter()
-            .take(take)
-            .map(|entry| Line::from(Span::styled(truncate_to_width(&entry, room), dim))),
-    );
-    if omitted && lines.len() < budget {
-        lines.push(Line::from(Span::styled(
-            truncate_to_width("  /help for more", room),
-            dim,
-        )));
-    }
-    lines
+    super::keybindings_help::render_shortcut_menu_at(width, budget, &title, &shortcuts)
+        .into_iter()
+        .enumerate()
+        .map(|(index, line)| Line::from(Span::styled(line, if index == 0 { bold } else { dim })))
+        .collect()
 }
 
 fn first_line(text: &str) -> String {
@@ -3858,7 +3852,10 @@ mod composer_frame_tests {
             )
             .to_string();
             if row.contains("requested") {
-                assert!(row.contains("● high"), "width {width}: prose without level: {row:?}");
+                assert!(
+                    row.contains("● high"),
+                    "width {width}: prose without level: {row:?}"
+                );
             }
             if row.contains("●") && !levels.contains(&row.trim().to_owned()) {
                 levels.push(row.trim().to_owned());
@@ -3908,9 +3905,10 @@ mod composer_frame_tests {
                     assert_eq!(header.len(), 4);
                 }
                 7 => {
-                    assert_eq!(header.len(), 3);
+                    assert_eq!(header.len(), 3, "rows={rows:?} header={header:?}");
                     assert_eq!(header[1], "Sonnet 4.6 · Team API");
                     assert_eq!(header[2], state.project);
+                    assert!(!header.iter().any(|row| row.contains("Start ·")));
                 }
                 5 => assert_eq!(header, ["Sonnet 4.6 · Team API", state.project.as_str()]),
                 4 => assert_eq!(header, ["Sonnet 4.6 · 小站"]),
@@ -3968,10 +3966,14 @@ mod composer_frame_tests {
             frame.buffer[(0, y)].fg,
             state.theme.color("suggestion").unwrap()
         );
+        let effort = state.identity.effort_compact();
+        let status = rows
+            .iter()
+            .find(|s| s.contains("Ready · ? for shortcuts"))
+            .unwrap_or_else(|| panic!("the status row is missing: {rows:?}"));
         assert!(
-            rows.iter().any(|s| s.contains("Ready · ? for shortcuts")
-                && s.contains("● ")),
-            "the status row must carry the effort chip: {rows:?}"
+            status.ends_with(&effort),
+            "the status row must carry the effort chip {effort:?}: {status:?}"
         );
         state.input.set_text("界e\u{301}");
         let (frame, rows) = draw(&state);

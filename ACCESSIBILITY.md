@@ -34,9 +34,22 @@ is dropped, so the active thinking strength stays visible on a narrow status
 row. Dialogs shrink their inset before they lose content.
 
 **Themes.** `/theme` selects a palette from `rust/tty/theme.rs`; the theme
-editor shows the semantic tokens. Themes are colour palettes, not contrast
+picker previews the focused palette on a syntax-highlighted demo patch and shows
+the syntax-highlighting toggle. Themes are colour palettes, not contrast
 ceilings — if a palette is hard to read on your terminal, that is a bug in the
 palette, not a missing feature.
+
+**Localized text.** Embedded translations fall back to English key-by-key, and
+an optional `CLAUDEX_LOCALES_DIR` can supply validated `<locale>.json` packs.
+Packs are size/nesting bounded, NFC-normalized, and stripped of terminal control
+and explicit bidi-override characters before rendering. Translation helpers
+offer width-aware truncation so a long or wide localized label cannot overflow
+its pane.
+
+**Focused contrast checks.** Theme tests verify that selection surfaces remain
+distinct from the page and that text painted on a selection has a WCAG-AA
+fallback. The theme picker also keeps text markers (`❯` for focus, `✔` for the
+committed setting) so state is not carried by colour alone.
 
 ## What does not exist
 
@@ -44,7 +57,8 @@ palette, not a missing feature.
   it does not expose an accessibility tree.
 - Text scaling / zoom. The terminal font size is the scaling control.
 - Colour-blind simulation modes and WCAG contrast validation at runtime.
-- An automated accessibility test suite.
+- A full automated accessibility audit; only the focused checks named above
+  run in the test suite.
 
 Do not re-add a document that claims otherwise without a compiled module and a
 test behind each claim.

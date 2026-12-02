@@ -1699,6 +1699,10 @@ pub const CHROME_NATIVE_HOST_VERSION: &str = "1.0.0";
 /// zero as well (it is `length === 0 || length > MAX`, not `>=`).
 pub const CHROME_MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 
+/// Per-client outbound frames queued before the bridge starts dropping them.
+/// A stalled MCP client must not let the host buffer unbounded Chrome traffic.
+const CHROME_MCP_CLIENT_QUEUE: usize = 32;
+
 /// `sendChromeMessage` (chromeNativeHost.ts:50-57): a little-endian u32 byte
 /// count of the UTF-8 body, then the body. Two writes, no delimiter, no flush.
 ///
@@ -2405,7 +2409,7 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{Sender, channel};
 
 /// The ambient inputs a listener needs, resolved by the caller so the naming
 /// stays the pure [`secure_socket_path`] rather than reading `os.userInfo()`
@@ -2477,7 +2481,7 @@ fn resolve_username_from_env(
 /// across an `.await`), which is why no tokio mutex is needed.
 struct HostCore {
     clients: ChromeMcpClients,
-    writers: std::collections::HashMap<u32, UnboundedSender<Vec<u8>>>,
+    writers: std::collections::HashMap<u32, Sender<Vec<u8>>>,
     /// Each connection's reader task, so it can be ABORTED.
     ///
     /// This exists because a named pipe has no graceful shutdown:
@@ -2506,7 +2510,7 @@ struct HostCore {
 /// own task behind a channel; that is a larger change than a port and is left
 /// here as a flagged seam, not silently papered over.
 struct CoreSink<'a> {
-    writers: &'a mut std::collections::HashMap<u32, UnboundedSender<Vec<u8>>>,
+    writers: &'a mut std::collections::HashMap<u32, Sender<Vec<u8>>>,
     chrome_out: &'a mut (dyn std::io::Write + Send),
 }
 
@@ -2524,9 +2528,9 @@ impl ChromeHostSink for CoreSink<'_> {
     fn to_mcp_client(&mut self, client: u32, frame: &[u8]) {
         if let Some(tx) = self.writers.get(&client) {
             // `socket.write(buf)` on a live client; if the client already
-            // disconnected its receiver is gone and the frame is dropped, as
-            // legacy's `catch` around the write (`:308-311`) does.
-            let _ = tx.send(frame.to_vec());
+            // disconnected its receiver is gone, or it is not draining, the
+            // frame is dropped rather than queued without bound.
+            let _ = tx.try_send(frame.to_vec());
         }
     }
     fn log(&mut self, line: &str) {
@@ -3092,7 +3096,7 @@ where
             chrome_out: &mut guard.chrome_out,
         };
         let id = guard.clients.connect(&mut sink);
-        let (tx, rx) = unbounded_channel::<Vec<u8>>();
+        let (tx, rx) = channel::<Vec<u8>>(CHROME_MCP_CLIENT_QUEUE);
         guard.writers.insert(id, tx);
         (id, rx)
     };
@@ -3172,6 +3176,7 @@ fn finalize_client(core: &mut HostCore, id: u32) {
         core.clients.disconnect(id, &mut sink);
     }
     core.writers.remove(&id);
+    core.readers.remove(&id);
 }
 
 /// Drop abort handles whose reader task has finished.
@@ -3631,6 +3636,11 @@ pub struct JsParseError {
     pub msg: &'static str,
 }
 
+/// Keep a hostile local client from recursing without bound through the
+/// hand-written parser. Tool requests are shallow; 128 levels leaves ample
+/// room for ordinary MCP payloads.
+const JS_MAX_NESTING_DEPTH: usize = 128;
+
 /// `JSON.parse` (strict RFC 8259 grammar: whitespace is exactly space/tab/LF/CR,
 /// no trailing commas, no leading `+`, no `.5`, no `01`, no control characters
 /// inside a string). Every rejected shape below is a golden case, so the error
@@ -3639,7 +3649,11 @@ pub struct JsParseError {
 /// strings are data, not a contract.
 pub fn js_parse(input: &str) -> Result<JsValue, JsParseError> {
     let chars: Vec<char> = input.chars().collect();
-    let mut p = JsParser { chars, pos: 0 };
+    let mut p = JsParser {
+        chars,
+        pos: 0,
+        depth: 0,
+    };
     p.skip_ws();
     let v = p.parse_value()?;
     p.skip_ws();
@@ -3652,6 +3666,7 @@ pub fn js_parse(input: &str) -> Result<JsValue, JsParseError> {
 struct JsParser {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 
 impl JsParser {
@@ -3670,9 +3685,22 @@ impl JsParser {
     }
 
     fn parse_value(&mut self) -> Result<JsValue, JsParseError> {
+        if self.depth >= JS_MAX_NESTING_DEPTH {
+            return Err(self.err("JSON nesting exceeds the maximum depth"));
+        }
         match self.peek() {
-            Some('{') => self.parse_object(),
-            Some('[') => self.parse_array(),
+            Some('{') => {
+                self.depth += 1;
+                let value = self.parse_object();
+                self.depth -= 1;
+                value
+            }
+            Some('[') => {
+                self.depth += 1;
+                let value = self.parse_array();
+                self.depth -= 1;
+                value
+            }
             Some('"') => Ok(JsValue::Str(self.parse_string()?)),
             Some('t') => self.parse_lit("true", JsValue::Bool(true)),
             Some('f') => self.parse_lit("false", JsValue::Bool(false)),
@@ -4958,6 +4986,20 @@ mod tests {
         let err = js_parse("{\"a\":}").unwrap_err();
         assert!(err.pos > 0);
         assert!(!err.msg.is_empty());
+    }
+
+    #[test]
+    fn json_parser_rejects_hostile_nesting() {
+        let shallow = format!("{}0{}", "[".repeat(32), "]".repeat(32));
+        assert!(js_parse(&shallow).is_ok());
+
+        let hostile = format!(
+            "{}0{}",
+            "[".repeat(JS_MAX_NESTING_DEPTH + 1),
+            "]".repeat(JS_MAX_NESTING_DEPTH + 1)
+        );
+        let err = js_parse(&hostile).unwrap_err();
+        assert_eq!(err.msg, "JSON nesting exceeds the maximum depth");
     }
 
     // -----------------------------------------------------------------------

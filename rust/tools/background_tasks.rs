@@ -38,6 +38,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -61,6 +62,10 @@ const MAX_TASK_OUTPUT_BYTES_DISPLAY: &str = "5GB";
 pub const DEFAULT_MAX_READ_BYTES: u64 = 8 * 1024 * 1024;
 /// `SIZE_WATCHDOG_INTERVAL_MS` (`src/utils/ShellCommand.ts:69`).
 const SIZE_WATCHDOG_INTERVAL: Duration = Duration::from_secs(5);
+/// A generated id has 36^8 values, so a collision is almost always a stale
+/// output file left by an earlier process. Retry a bounded number of times
+/// rather than ever reusing that file or hanging on a broken random source.
+const MAX_TASK_ID_ATTEMPTS: usize = 64;
 
 /// `TASK_ID_PREFIXES` in `src/Task.ts`.
 const TASK_ID_PREFIXES: [(&str, &str); 7] = [
@@ -134,6 +139,20 @@ pub fn is_terminal(status: &str) -> bool {
 /// A task the registry knows about. `local_bash` is spawnable here; the other
 /// task types belong to subagent/team paths, which register a record with
 /// [`BackgroundTasks::attach`] so `TaskOutput`/`TaskStop` still see them.
+///
+/// `job` is the Windows kill-on-close job that owns the spawned process tree.
+/// Raw Win32 handles are kernel objects, not thread-affine, and every use here
+/// is serialized by the registry mutex; the wrapper only exists because
+/// `windows_process::JobHandle` does not declare `Send` itself.
+#[cfg(windows)]
+struct TaskJob(crate::lifecycle::windows_process::JobHandle);
+
+#[cfg(windows)]
+// SAFETY: the wrapped value is one owned kernel handle. `JobHandle` closes it
+// at most once from whichever thread drops the record, and `assign` runs before
+// the record is shared. Win32 job handles are not thread-affine.
+unsafe impl Send for TaskJob {}
+
 pub struct RunningTask {
     pub id: String,
     pub task_type: String,
@@ -155,6 +174,8 @@ pub struct RunningTask {
     pub output_file: Option<PathBuf>,
     /// The child this process owns. Only an owned task can be stopped.
     child: Option<Child>,
+    #[cfg(windows)]
+    job: Option<TaskJob>,
     agent_cancellation: Option<Arc<AtomicBool>>,
     /// The stdout/stderr pumps copying the child's pipes into `output_file`.
     /// Joined (bounded) by [`refresh_task`] once the child exits: the exit code
@@ -215,6 +236,8 @@ impl Clone for RunningTask {
             result: self.result.clone(),
             output_file: self.output_file.clone(),
             child: None,
+            #[cfg(windows)]
+            job: None,
             agent_cancellation: None,
             pumps: Vec::new(),
             started: self.started,
@@ -242,6 +265,8 @@ impl RunningTask {
             result: None,
             output_file: None,
             child: None,
+            #[cfg(windows)]
+            job: None,
             agent_cancellation: None,
             pumps: Vec::new(),
             started: Instant::now(),
@@ -703,6 +728,39 @@ impl BackgroundTasks {
             .join(format!("{}.output", sanitize_path_component(task_id)))
     }
 
+    /// Allocate an id absent from the registry and create its output file with
+    /// `create_new`, so a leftover file from an earlier process cannot be
+    /// appended to under the same id. The caller holds the registry lock, which
+    /// makes the id check and registration one critical section.
+    fn allocate_task_output(
+        &self,
+        tasks: &[RunningTask],
+        task_type: &str,
+        mut next_id: impl FnMut(&str) -> String,
+    ) -> Result<(String, PathBuf)> {
+        fs::create_dir_all(&self.tasks_dir)
+            .with_context(|| format!("could not create {}", self.tasks_dir.display()))?;
+        for _ in 0..MAX_TASK_ID_ATTEMPTS {
+            let id = next_id(task_type);
+            if tasks.iter().any(|existing| existing.id == id) {
+                continue;
+            }
+            let path = self.output_path(&id);
+            match OpenOptions::new().create_new(true).append(true).open(&path) {
+                Ok(_) => return Ok((id, path)),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("could not create task output file {}", path.display())
+                    });
+                }
+            }
+        }
+        bail!(
+            "could not allocate a unique background task id after {MAX_TASK_ID_ATTEMPTS} attempts"
+        )
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Vec<RunningTask>>> {
         self.inner
             .lock()
@@ -750,30 +808,13 @@ impl BackgroundTasks {
     /// with the query's cancellation flag so `TaskStop` can interrupt the
     /// background session.
     pub fn register_main_session_task(&self, description: &str) -> Result<RunningTask> {
-        let id = generate_main_session_task_id();
-        let output_path = self.output_path(&id);
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "could not create task output directory {}",
-                    parent.display()
-                )
-            })?;
-        }
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&output_path)
-            .with_context(|| {
-                format!(
-                    "could not create task output file {}",
-                    output_path.display()
-                )
-            })?;
+        let mut tasks = self.lock()?;
+        let (id, output_path) =
+            self.allocate_task_output(&tasks, "local_agent", |_| generate_main_session_task_id())?;
         let mut task = RunningTask::new(id, "local_agent", description, description);
         task.prompt = Some(description.to_owned());
         task.output_file = Some(output_path);
-        self.attach(task.clone())?;
+        tasks.push(task.clone());
         Ok(task)
     }
 
@@ -881,44 +922,36 @@ impl BackgroundTasks {
         if command.is_empty() || command.contains('\0') {
             bail!("command must be nonempty and contain no NUL");
         }
-        let id = generate_task_id("local_bash");
-        let output_path = self.output_path(&id);
-        if let Some(parent) = output_path.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                format!(
-                    "could not create task output directory {}",
-                    parent.display()
-                )
-            })?;
-        }
-        // Create the output file eagerly (the model may `Read` it before the
-        // child first writes), but do NOT hand it to the child as its
-        // stdout/stderr. On Windows the `Bash` child is a POSIX shell (MSYS2
-        // git-bash, `shell_tools::preferred_posix_shell`), and an MSYS2
-        // process given a plain Windows file handle as a stdio stream dies
-        // silently with exit 1 and empty output, while the same command
-        // writing to a pipe works and the foreground `Bash` path (which
-        // captures pipes) is unaffected. So the child writes to pipes and two
-        // pump threads append them to the output file — the registry keeps
-        // owning the child itself, so `refresh_task`/`stop` still reap and
-        // kill the right process.
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&output_path)
-            .with_context(|| {
-                format!(
-                    "could not create task output file {}",
-                    output_path.display()
-                )
-            })?;
+        // Keep allocation + registration under one lock. The output file is
+        // created eagerly (the model may `Read` it before the child first
+        // writes), but it is NOT handed to the child as stdout/stderr. On
+        // Windows the `Bash` child is a POSIX shell (MSYS2 git-bash,
+        // `shell_tools::preferred_posix_shell`), and an MSYS2 process given a
+        // plain Windows file handle as a stdio stream dies silently with exit 1
+        // and empty output. Pipes plus the pump threads avoid that while the
+        // registry keeps owning the child itself.
+        let mut tasks = self.lock()?;
+        let (id, output_path) =
+            self.allocate_task_output(&tasks, "local_bash", generate_task_id)?;
         builder
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut child = builder
-            .spawn()
-            .with_context(|| format!("could not start background task {id}"))?;
+        let mut child = match builder.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let _ = fs::remove_file(&output_path);
+                return Err(error).with_context(|| format!("could not start background task {id}"));
+            }
+        };
+        #[cfg(windows)]
+        let job = {
+            use std::os::windows::io::AsRawHandle;
+            match crate::lifecycle::windows_process::JobHandle::kill_on_close() {
+                Ok(job) if job.assign(child.as_raw_handle().cast()).is_ok() => Some(TaskJob(job)),
+                _ => None,
+            }
+        };
         let cap = Arc::new(OutputCap::new(self.output_limit));
         let mut pumps = Vec::new();
         if let Some(stdout) = child.stdout.take() {
@@ -929,6 +962,8 @@ impl BackgroundTasks {
         }
         let record = RunningTask {
             child: Some(child),
+            #[cfg(windows)]
+            job,
             pumps,
             output_file: Some(output_path.clone()),
             ..RunningTask::new(id.clone(), "local_bash", description, command)
@@ -936,7 +971,8 @@ impl BackgroundTasks {
         // The registry owns the child: `refresh_task` reaps it and `stop`
         // signals it. Handing the owned task out would leave a childless copy
         // behind and the task would never settle.
-        self.lock()?.push(record);
+        tasks.push(record);
+        drop(tasks);
         // The watchdog needs the registered record, so it starts after the
         // push. It is the `ShellCommand.#startSizeWatchdog` half of the legacy
         // background contract: the pump stops appending at the cap, and this
@@ -960,6 +996,12 @@ impl BackgroundTasks {
         let interval = self.watchdog_interval;
         thread::spawn(move || {
             loop {
+                if let Some(error) = cap.io_error() {
+                    let message =
+                        format!("Background command failed: could not write output: {error}");
+                    let _ = tasks.kill_for_output_failure(&task_id, &message, "failed", None);
+                    return;
+                }
                 if cap.exceeded.load(Ordering::Acquire) {
                     let message = output_cap_message(cap.limit);
                     let _ = tasks.kill_for_output_cap(&task_id, &message);
@@ -981,6 +1023,22 @@ impl BackgroundTasks {
     /// and a task that finished between the watchdog's check and this lock is
     /// left in its terminal state.
     fn kill_for_output_cap(&self, task_id: &str, message: &str) -> Result<()> {
+        self.kill_for_output_failure(task_id, message, "killed", Some(137))
+    }
+
+    /// Stop a task whose output sink failed (for example, the disk filled).
+    /// Status and exit code are arguments because an I/O failure is not the
+    /// same event as crossing the byte cap.
+    fn kill_for_output_failure(
+        &self,
+        task_id: &str,
+        message: &str,
+        status: &'static str,
+        exit_code: Option<i32>,
+    ) -> Result<()> {
+        if !is_terminal(status) {
+            bail!("not a terminal task status: {status}");
+        }
         let mut tasks = self.lock()?;
         let Some(task) = tasks.iter_mut().find(|task| task.id == task_id) else {
             return Ok(());
@@ -989,14 +1047,12 @@ impl BackgroundTasks {
         if !matches!(task.status.as_str(), "running" | "pending") {
             return Ok(());
         }
-        let Some(child) = task.child.as_mut() else {
+        if task.child.is_none() {
             return Ok(());
-        };
-        terminate_child(child);
-        task.status = "killed".to_owned();
-        // SIGKILL's shell spelling, which is what legacy reports for the
-        // watchdog arm (`interrupted: true`, code 137).
-        task.exit_code = Some(137);
+        }
+        terminate_owned_task(task);
+        task.status = status.to_owned();
+        task.exit_code = exit_code;
         task.error = Some(message.to_owned());
         join_pumps(task);
         task.ended = Some(Instant::now());
@@ -1088,13 +1144,13 @@ impl BackgroundTasks {
             task.ended = Some(Instant::now());
             return Ok(task.clone());
         }
-        let Some(child) = task.child.as_mut() else {
+        if task.child.is_none() {
             bail!(
                 "Unsupported task type: {} (this process does not own the task)",
                 task.task_type
             );
-        };
-        terminate_child(child);
+        }
+        terminate_owned_task(task);
         task.status = "killed".to_owned();
         // The pipes close when the tree is dead; join the pumps before the
         // caller sees `killed` so "stopped" also means "the output file is no
@@ -1417,12 +1473,24 @@ fn refresh_task(task: &mut RunningTask) {
     if !matches!(task.status.as_str(), "running" | "pending") {
         return;
     }
-    let Some(status) = task
-        .child
-        .as_mut()
-        .and_then(|child| child.try_wait().ok().flatten())
-    else {
-        return;
+    let status = {
+        let Some(child) = task.child.as_mut() else {
+            return;
+        };
+        match child.try_wait() {
+            Ok(Some(status)) => status,
+            Ok(None) => return,
+            Err(error) => {
+                // A child whose state can no longer be observed is not
+                // "running forever": settle it as failed so TaskOutput cannot
+                // block to its timeout on an unrecoverable record.
+                task.status = "failed".to_owned();
+                task.error = Some(format!("could not query background task status: {error}"));
+                join_pumps(task);
+                task.ended = Some(Instant::now());
+                return;
+            }
+        }
     };
     task.exit_code = status.code();
     task.status = if status.success() {
@@ -1466,6 +1534,7 @@ struct OutputCap {
     limit: u64,
     written: AtomicU64,
     exceeded: AtomicBool,
+    io_error: Mutex<Option<String>>,
 }
 
 impl OutputCap {
@@ -1474,6 +1543,7 @@ impl OutputCap {
             limit,
             written: AtomicU64::new(0),
             exceeded: AtomicBool::new(false),
+            io_error: Mutex::new(None),
         }
     }
 
@@ -1491,6 +1561,25 @@ impl OutputCap {
             self.exceeded.store(true, Ordering::Release);
         }
         allowed
+    }
+
+    /// Record the first reason the pump could not persist output. Later errors
+    /// do not replace it: the first failure is the one worth reporting.
+    fn record_io_error(&self, context: &str, error: impl std::fmt::Display) {
+        let mut slot = self
+            .io_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if slot.is_none() {
+            *slot = Some(format!("{context}: {error}"));
+        }
+    }
+
+    fn io_error(&self) -> Option<String> {
+        self.io_error
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
@@ -1527,7 +1616,10 @@ fn pump_stdout_to_file<R: std::io::Read + Send + 'static>(
     thread::spawn(move || {
         let mut file = match OpenOptions::new().create(true).append(true).open(&path) {
             Ok(file) => file,
-            Err(_) => return,
+            Err(error) => {
+                cap.record_io_error(&format!("could not open {}", path.display()), error);
+                return;
+            }
         };
         let mut buffer = [0_u8; 8192];
         loop {
@@ -1535,7 +1627,10 @@ fn pump_stdout_to_file<R: std::io::Read + Send + 'static>(
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
                     let allowed = cap.reserve(read);
-                    if allowed > 0 && file.write_all(&buffer[..allowed]).is_err() {
+                    if allowed > 0
+                        && let Err(error) = file.write_all(&buffer[..allowed])
+                    {
+                        cap.record_io_error(&format!("could not write {}", path.display()), error);
                         break;
                     }
                     // Past the cap the read still happens and the excess is
@@ -1544,12 +1639,34 @@ fn pump_stdout_to_file<R: std::io::Read + Send + 'static>(
                 }
             }
         }
-        let _ = file.flush();
+        if let Err(error) = file.flush() {
+            cap.record_io_error(&format!("could not flush {}", path.display()), error);
+        }
     })
 }
 
 /// Same teardown `shell_tools` uses: on Windows `taskkill /T /F` takes the whole
 /// tree, then the direct child is reaped.
+fn terminate_owned_task(task: &mut RunningTask) {
+    #[cfg(windows)]
+    {
+        if task
+            .job
+            .as_ref()
+            .is_some_and(|job| job.0.terminate(1).is_ok())
+        {
+            if let Some(child) = task.child.as_mut() {
+                let _ = child.wait();
+            }
+            return;
+        }
+    }
+    if let Some(child) = task.child.as_mut() {
+        terminate_child(child);
+    }
+}
+
+/// The portable fallback used when no kill-on-close job could be assigned.
 fn terminate_child(child: &mut Child) {
     #[cfg(windows)]
     {
@@ -1952,6 +2069,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn task_allocation_skips_registered_ids_and_stale_output_files() {
+        let (_dir, tasks) = registry();
+        let registered = RunningTask::new("b-taken".into(), "local_bash", "existing", "cmd");
+        fs::write(tasks.output_path("b-stale"), b"old output").unwrap();
+        let mut candidates = ["b-taken", "b-stale", "b-fresh"].into_iter();
+
+        let (id, path) = tasks
+            .allocate_task_output(std::slice::from_ref(&registered), "local_bash", |_| {
+                candidates.next().unwrap().to_owned()
+            })
+            .unwrap();
+        assert_eq!(id, "b-fresh");
+        assert_eq!(path, tasks.output_path("b-fresh"));
+        assert_eq!(fs::read(&path).unwrap(), b"");
+        assert_eq!(
+            fs::read(tasks.output_path("b-stale")).unwrap(),
+            b"old output"
+        );
+    }
+
     /// The pump's half of `ShellCommand`'s size guard: bytes past the shared
     /// budget are dropped, the overrun is latched for the watchdog, and the
     /// pipe is still drained (a blocking read would deadlock the child).
@@ -1964,6 +2102,43 @@ mod tests {
         pump.join().unwrap();
         assert_eq!(fs::metadata(&path).unwrap().len(), 1024);
         assert!(cap.exceeded.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_pump_that_cannot_open_the_output_records_the_io_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("output-is-a-directory");
+        fs::create_dir(&path).unwrap();
+        let cap = Arc::new(OutputCap::new(1024));
+        let pump = pump_stdout_to_file(std::io::Cursor::new(vec![b'x'; 16]), &path, cap.clone());
+        pump.join().unwrap();
+        let error = cap.io_error().expect("the open failure must be reported");
+        assert!(error.contains("could not open"), "{error}");
+        assert!(error.contains("output-is-a-directory"), "{error}");
+    }
+
+    #[test]
+    fn an_output_write_failure_settles_the_task_as_failed() {
+        let (_dir, tasks) = registry();
+        let task = tasks
+            .spawn_shell(slow_command(), "linger", &cwd(), false)
+            .unwrap()
+            .0;
+        tasks
+            .kill_for_output_failure(
+                &task.id,
+                "could not write output: disk full",
+                "failed",
+                None,
+            )
+            .unwrap();
+        let settled = tasks.get(&task.id).unwrap();
+        assert_eq!(settled.status, "failed");
+        assert_eq!(settled.exit_code, None);
+        assert_eq!(
+            settled.error.as_deref(),
+            Some("could not write output: disk full")
+        );
     }
 
     /// `ShellCommand.#startSizeWatchdog` (`src/utils/ShellCommand.ts:277-300`):

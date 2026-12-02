@@ -60,7 +60,13 @@ fn decode_one(entity: &str) -> Option<String> {
             None => (10u32, digits),
         };
         let code = u32::from_str_radix(digits, radix).ok()?;
-        return char::from_u32(code).map(String::from);
+        let ch = char::from_u32(code)?;
+        // Do not let numeric references smuggle C0/C1 controls (including
+        // NUL) into the Markdown handed to the model.
+        if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r') {
+            return Some("\u{fffd}".to_owned());
+        }
+        return Some(ch.to_string());
     }
     let decoded = match entity {
         "amp" => "&",
@@ -194,14 +200,20 @@ pub fn html_to_markdown(html: &str) -> String {
     let bytes = stripped.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] != b'<' {
-            let next = stripped[index..]
-                .find('<')
-                .map(|offset| index + offset)
-                .unwrap_or(stripped.len());
+        if bytes[index] != b'<' || !tag_starts_at(&stripped, index) {
+            let next = find_next_tag(&stripped, index).unwrap_or(stripped.len());
             writer.text(&decode_entities(&stripped[index..next]));
             index = next;
             continue;
+        }
+        if stripped[index..].starts_with("<!--") {
+            match stripped[index + 4..].find("-->") {
+                Some(offset) => {
+                    index += 4 + offset + 3;
+                    continue;
+                }
+                None => break,
+            }
         }
         let Some(close) = stripped[index..].find('>').map(|offset| index + offset) else {
             writer.text(&decode_entities(&stripped[index..]));
@@ -236,11 +248,10 @@ fn pre_body(body: &str) -> (Option<String>, String) {
     let mut text = String::with_capacity(body.len());
     let mut cursor = 0;
     while cursor < body.len() {
-        let Some(open_rel) = body[cursor..].find('<') else {
+        let Some(open) = find_next_tag(body, cursor) else {
             text.push_str(&body[cursor..]);
             break;
         };
-        let open = cursor + open_rel;
         text.push_str(&decode_entities(&body[cursor..open]));
         let Some(close_rel) = body[open..].find('>') else {
             break;
@@ -272,12 +283,20 @@ fn strip_dropped(html: &str) -> String {
     let lower = html.to_ascii_lowercase();
     let mut cursor = 0;
     'outer: while cursor < html.len() {
-        let Some(open_rel) = html[cursor..].find('<') else {
+        let Some(open) = find_next_tag(html, cursor) else {
             out.push_str(&html[cursor..]);
             break;
         };
-        let open = cursor + open_rel;
         out.push_str(&html[cursor..open]);
+        if html[open..].starts_with("<!--") {
+            match html[open + 4..].find("-->") {
+                Some(offset) => {
+                    cursor = open + 4 + offset + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
         let Some(close_rel) = html[open..].find('>') else {
             out.push_str(&html[open..]);
             break;
@@ -331,6 +350,21 @@ fn tag_name(raw: &str) -> String {
         .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
         .collect::<String>()
         .to_ascii_lowercase()
+}
+
+/// A `<` only introduces markup when it is followed by a name, a closing
+/// slash, a declaration (`!`) or a processing instruction (`?`). Treating
+/// every `<` as a tag start swallows legitimate text such as `1 < 2`.
+fn tag_starts_at(input: &str, index: usize) -> bool {
+    input
+        .as_bytes()
+        .get(index + 1)
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'/' | b'!' | b'?'))
+}
+
+fn find_next_tag(input: &str, from: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    (from..bytes.len()).find(|&index| bytes[index] == b'<' && tag_starts_at(input, index))
 }
 
 fn attr(raw: &str, name: &str) -> Option<String> {
@@ -396,6 +430,9 @@ impl Writer {
 
     fn text(&mut self, text: &str) {
         for ch in text.chars() {
+            if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r') {
+                continue;
+            }
             if ch.is_whitespace() {
                 self.pending_space = true;
                 continue;
@@ -504,16 +541,21 @@ impl Writer {
             }
             "img" => {
                 let alt = attr(raw, "alt").unwrap_or_default();
-                let src = attr(raw, "src").unwrap_or_default();
+                let alt = escape_markdown_label(&alt);
                 self.flush_space();
-                self.literal(&format!("![{alt}]({src})"));
+                match attr(raw, "src").and_then(|src| sanitize_url(&src)) {
+                    Some(src) => self.literal(&format!("![{alt}]({src})")),
+                    // A blocked or missing source degrades to its alt text
+                    // rather than emitting a dangerous destination.
+                    None => self.literal(&alt),
+                }
                 return;
             }
             "a" => {
                 if closing {
                     self.pop_until(Inline::Link(None));
                 } else if !self_closing {
-                    let href = attr(raw, "href").map(|value| value.trim().to_owned());
+                    let href = attr(raw, "href").and_then(|value| sanitize_url(&value));
                     self.open_inline(Inline::Link(href));
                 }
                 return;
@@ -629,14 +671,69 @@ fn collapse_blank_lines(input: &str) -> String {
         }
         out.push(ch);
     }
-    let mut lines: Vec<&str> = out.lines().map(str::trim_end).collect();
-    while lines.first().is_some_and(|line| line.is_empty()) {
-        lines.remove(0);
+    let lines: Vec<&str> = out.lines().map(str::trim_end).collect();
+    let start = lines
+        .iter()
+        .position(|line| !line.is_empty())
+        .unwrap_or(lines.len());
+    let end = lines
+        .iter()
+        .rposition(|line| !line.is_empty())
+        .map_or(start, |index| index + 1);
+    lines[start..end].join("\n")
+}
+
+/// Reject active-content URL schemes in Markdown destinations while letting
+/// ordinary absolute/relative links through, and escape the characters that
+/// would otherwise terminate a `(...)` destination early.
+fn sanitize_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    while lines.last().is_some_and(|line| line.is_empty()) {
-        lines.pop();
+    let scheme_end = trimmed.find(':');
+    let path_start = trimmed
+        .find(|ch| matches!(ch, '/' | '?' | '#'))
+        .unwrap_or(trimmed.len());
+    if let Some(colon) = scheme_end {
+        if colon < path_start {
+            let scheme: String = trimmed[..colon]
+                .chars()
+                .filter(|ch| !ch.is_ascii_whitespace() && !ch.is_control())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if !matches!(scheme.as_str(), "http" | "https" | "mailto" | "ftp") {
+                return None;
+            }
+        }
     }
-    lines.join("\n")
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            ch if ch.is_whitespace() => out.push_str("%20"),
+            ch if ch.is_control() => {}
+            ch => out.push(ch),
+        }
+    }
+    Some(out)
+}
+
+fn escape_markdown_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '[' | ']' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            ch if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r') => {}
+            ch => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -694,5 +791,46 @@ mod tests {
         assert!(markdown.contains("![A](a.png)"), "{markdown}");
         assert!(markdown.contains("---"), "{markdown}");
         assert!(markdown.contains("after"), "{markdown}");
+    }
+
+    #[test]
+    fn literal_less_than_is_text_not_a_tag() {
+        let markdown = html_to_markdown("<p>1 < 2 and 3 > 0</p>");
+        assert!(markdown.contains("1 < 2 and 3 > 0"), "{markdown}");
+    }
+
+    #[test]
+    fn comments_are_dropped_without_leaking_their_body() {
+        let markdown = html_to_markdown("<p>a</p><!-- secret <script>x</script> --><p>b</p>");
+        assert!(markdown.contains('a'), "{markdown}");
+        assert!(markdown.contains('b'), "{markdown}");
+        assert!(!markdown.contains("secret"), "{markdown}");
+    }
+
+    #[test]
+    fn active_url_schemes_are_not_emitted_as_links() {
+        let markdown = html_to_markdown(
+            "<a href=\"javascript:alert(1)\">click</a> <a href=\"data:text/html,x\">data</a>",
+        );
+        assert!(markdown.contains("click"), "{markdown}");
+        assert!(!markdown.contains("javascript:"), "{markdown}");
+        assert!(!markdown.contains("data:"), "{markdown}");
+
+        let image = html_to_markdown("<img src=\"javascript:alert(1)\" alt=\"pic\">");
+        assert!(image.contains("pic"), "{image}");
+        assert!(!image.contains("javascript:"), "{image}");
+    }
+
+    #[test]
+    fn markdown_destination_parentheses_are_escaped() {
+        let markdown = html_to_markdown("<a href=\"https://example.com/a_(b)\">link</a>");
+        assert!(markdown.contains("a_\\(b\\)"), "{markdown}");
+    }
+
+    #[test]
+    fn numeric_control_entities_do_not_reach_the_output() {
+        assert!(!decode_entities("&#0;").contains('\u{0}'));
+        assert_eq!(decode_entities("&#0;"), "\u{fffd}");
+        assert_eq!(decode_entities("&#9;"), "\t");
     }
 }

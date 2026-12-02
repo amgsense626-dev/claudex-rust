@@ -40,7 +40,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -62,6 +62,10 @@ const MIN_SCREENSHOT_BYTES: usize = 1024;
 const INTER_GRAPHEME_SLEEP_MS: u64 = 8;
 /// `toolCalls.ts:3325` — a synthetic event needs a tick before the next step.
 const BATCH_INTER_STEP_MS: u64 = 10;
+/// A single `type` call should not turn into an unbounded input macro.
+const MAX_TYPE_CHARS: usize = 16_384;
+/// Bound one batch so a malformed request cannot hold the turn indefinitely.
+const MAX_BATCH_ACTIONS: usize = 100;
 /// `toolCalls.ts:340-343` — appended to every tier_insufficient error. The
 /// model may try to route around the gate (osascript, System Events, cliclick
 /// via Bash); this closes that door explicitly. Leading space so it
@@ -213,12 +217,40 @@ const BATCHABLE_ACTIONS: [&str; 16] = [
 ];
 
 /// `toolCalls.ts:708-711` — legacy's module-level `mouseButtonHeld`.
-static MOUSE_BUTTON_HELD: AtomicBool = AtomicBool::new(false);
+#[cfg(not(test))]
+static MOUSE_BUTTON_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+std::thread_local! {
+    static MOUSE_BUTTON_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn mouse_button_held() -> bool {
+    #[cfg(not(test))]
+    {
+        MOUSE_BUTTON_HELD.load(Ordering::SeqCst)
+    }
+    #[cfg(test)]
+    {
+        MOUSE_BUTTON_HELD.with(std::cell::Cell::get)
+    }
+}
+
+fn set_mouse_button_held(held: bool) {
+    #[cfg(not(test))]
+    {
+        MOUSE_BUTTON_HELD.store(held, Ordering::SeqCst);
+    }
+    #[cfg(test)]
+    {
+        MOUSE_BUTTON_HELD.with(|slot| slot.set(held));
+    }
+}
 
 /// `resetMouseButtonHeld` (`toolCalls.ts:728-731`) — the wrapper calls this on
 /// a fresh lock acquire so a prior session's mid-drag state cannot leak.
 pub fn reset_mouse_button_held() {
-    MOUSE_BUTTON_HELD.store(false, Ordering::SeqCst);
+    set_mouse_button_held(false);
 }
 
 /// Dispatch one tool call by its MCP name.
@@ -373,6 +405,93 @@ fn scale_coord(
     }
 }
 
+/// Validate a model-supplied point against the coordinate space it names,
+/// then against the selected display after scaling. Negative points were
+/// already rejected by [`extract_coordinate`]; this also stops finite-but-huge
+/// values that would overflow the scale and points that miss the monitor.
+fn scale_coord_checked(
+    raw_x: f64,
+    raw_y: f64,
+    mode: CoordinateMode,
+    display: DisplayGeometry,
+    last_screenshot: Option<&ScreenshotResult>,
+) -> Result<(f64, f64), String> {
+    if !(display.width.is_finite()
+        && display.height.is_finite()
+        && display.width > 0.0
+        && display.height > 0.0
+        && display.scale_factor.is_finite()
+        && display.scale_factor > 0.0
+        && display.origin_x.is_finite()
+        && display.origin_y.is_finite())
+    {
+        return Err("Display geometry is invalid; take a fresh screenshot.".to_owned());
+    }
+
+    match mode {
+        CoordinateMode::Normalized0100 => {
+            if raw_x > 100.0 || raw_y > 100.0 {
+                return Err("Normalized coordinates must be between 0 and 100.".to_owned());
+            }
+        }
+        CoordinateMode::Pixels => match last_screenshot {
+            Some(shot)
+                if shot.width.is_finite()
+                    && shot.height.is_finite()
+                    && shot.width > 0.0
+                    && shot.height > 0.0
+                    && shot.display_width.is_finite()
+                    && shot.display_height.is_finite()
+                    && shot.display_width > 0.0
+                    && shot.display_height > 0.0 =>
+            {
+                if raw_x > shot.width || raw_y > shot.height {
+                    return Err(format!(
+                        "Coordinate exceeds screenshot bounds ({}×{}).",
+                        js_number(shot.width),
+                        js_number(shot.height)
+                    ));
+                }
+            }
+            Some(_) => {
+                return Err(
+                    "The last screenshot has invalid bounds; take a fresh screenshot.".to_owned(),
+                );
+            }
+            None => {
+                let max_x = display.width * display.scale_factor;
+                let max_y = display.height * display.scale_factor;
+                if raw_x > max_x || raw_y > max_y {
+                    return Err(format!(
+                        "Coordinate exceeds display bounds ({}×{}).",
+                        js_number(max_x),
+                        js_number(max_y)
+                    ));
+                }
+            }
+        },
+    }
+
+    let (x, y) = scale_coord(raw_x, raw_y, mode, display, last_screenshot);
+    if !x.is_finite() || !y.is_finite() {
+        return Err("Coordinate scaling produced a non-finite point.".to_owned());
+    }
+    let left = display.origin_x;
+    let top = display.origin_y;
+    let right = left + display.width;
+    let bottom = top + display.height;
+    if x < left || x > right || y < top || y > bottom {
+        return Err(format!(
+            "Coordinate lies outside the selected display ({}×{} at {}, {}).",
+            js_number(display.width),
+            js_number(display.height),
+            js_number(left),
+            js_number(top)
+        ));
+    }
+    Ok((x, y))
+}
+
 fn display_geometry(executor: &Arc<ComputerExecutor>) -> Result<DisplayGeometry, String> {
     executor.get_display_size(None)
 }
@@ -446,10 +565,21 @@ fn modifier_rank(modifier: &str) -> usize {
     }
 }
 
-/// `BLOCKED_WIN32` (`keyBlocklist.ts:65-71`). This crate is Windows-only
+/// `BLOCKED_WIN32` (`keyBlocklist.ts:65-71`) plus Windows shell escapes that
+/// can launch privileged UI or lock the session. This crate is Windows-only
 /// (`rust/main.rs` rejects every other target), so the darwin table has no
 /// reachable behaviour.
-const BLOCKED_WIN32: [&str; 5] = ["ctrl+alt+delete", "alt+f4", "alt+tab", "meta+l", "meta+d"];
+const BLOCKED_WIN32: [&str; 9] = [
+    "ctrl+alt+delete",
+    "ctrl+shift+esc",
+    "alt+f4",
+    "alt+tab",
+    "alt+space",
+    "ctrl+esc",
+    "meta+l",
+    "meta+d",
+    "meta+r",
+];
 
 /// `isSystemKeyCombo` (`keyBlocklist.ts:124-146`) for the Windows table.
 ///
@@ -525,6 +655,18 @@ fn take_screenshot_with_retry(
     if decoded_byte_length(&shot.base64) < MIN_SCREENSHOT_BYTES {
         shot = executor.screenshot(allowed_bundle_ids, display_id)?;
     }
+    if shot.base64.is_empty()
+        || !shot.width.is_finite()
+        || !shot.height.is_finite()
+        || shot.width <= 0.0
+        || shot.height <= 0.0
+        || !shot.display_width.is_finite()
+        || !shot.display_height.is_finite()
+        || shot.display_width <= 0.0
+        || shot.display_height <= 0.0
+    {
+        return Err("Screenshot capture returned an empty or invalid image.".to_owned());
+    }
     Ok(shot)
 }
 
@@ -577,6 +719,20 @@ fn handle_zoom(
             "state_conflict",
         );
     };
+    if !(last.width.is_finite()
+        && last.height.is_finite()
+        && last.width > 0.0
+        && last.height > 0.0
+        && last.display_width.is_finite()
+        && last.display_height.is_finite()
+        && last.display_width > 0.0
+        && last.display_height > 0.0)
+    {
+        return CuCallResult::error(
+            "the last screenshot has invalid bounds; take a fresh screenshot",
+            "state_conflict",
+        );
+    }
     if x1 > last.width || y1 > last.height {
         return CuCallResult::error(
             format!(
@@ -607,11 +763,11 @@ fn handle_zoom(
 // ---------------------------------------------------------------------------
 
 fn release_held_mouse(executor: &Arc<ComputerExecutor>) -> Result<(), String> {
-    if !MOUSE_BUTTON_HELD.load(Ordering::SeqCst) {
+    if !mouse_button_held() {
         return Ok(());
     }
     executor.mouse_up()?;
-    MOUSE_BUTTON_HELD.store(false, Ordering::SeqCst);
+    set_mouse_button_held(false);
     Ok(())
 }
 
@@ -664,13 +820,16 @@ fn handle_click_variant(
         Ok(display) => display,
         Err(err) => return executor_failed(name, err),
     };
-    let (x, y) = scale_coord(
+    let (x, y) = match scale_coord_checked(
         raw_x,
         raw_y,
         mode,
         display,
         overrides.last_screenshot.as_deref(),
-    );
+    ) {
+        Ok(point) => point,
+        Err(err) => return CuCallResult::error(err, "bad_args"),
+    };
     match executor.click(x, y, button, count, modifiers.as_deref()) {
         Ok(()) => CuCallResult::text("Clicked."),
         Err(err) => executor_failed(name, err),
@@ -725,13 +884,16 @@ fn handle_scroll(
         Ok(display) => display,
         Err(err) => return executor_failed("scroll", err),
     };
-    let (x, y) = scale_coord(
+    let (x, y) = match scale_coord_checked(
         raw_x,
         raw_y,
         mode,
         display,
         overrides.last_screenshot.as_deref(),
-    );
+    ) {
+        Ok(point) => point,
+        Err(err) => return CuCallResult::error(err, "bad_args"),
+    };
     match executor.scroll(x, y, dx, dy) {
         Ok(()) => CuCallResult::text("Scrolled."),
         Err(err) => executor_failed("scroll", err),
@@ -769,8 +931,17 @@ fn handle_drag(
         Err(err) => return executor_failed("left_click_drag", err),
     };
     let last = overrides.last_screenshot.as_deref();
-    let from = raw_from.map(|(x, y)| scale_coord(x, y, mode, display, last));
-    let to = scale_coord(raw_to_x, raw_to_y, mode, display, last);
+    let from = match raw_from {
+        Some((x, y)) => match scale_coord_checked(x, y, mode, display, last) {
+            Ok(point) => Some(point),
+            Err(err) => return CuCallResult::error(err, "bad_args"),
+        },
+        None => None,
+    };
+    let to = match scale_coord_checked(raw_to_x, raw_to_y, mode, display, last) {
+        Ok(point) => point,
+        Err(err) => return CuCallResult::error(err, "bad_args"),
+    };
     match executor.drag(from, to) {
         Ok(()) => CuCallResult::text("Dragged."),
         Err(err) => executor_failed("left_click_drag", err),
@@ -789,7 +960,7 @@ fn handle_move(
     };
     // `toolCalls.ts:2726-2736` — with the button held, a move is a drag ("mouse");
     // otherwise it is pure positioning and passes at any tier.
-    let action_kind = if MOUSE_BUTTON_HELD.load(Ordering::SeqCst) {
+    let action_kind = if mouse_button_held() {
         CuActionKind::Mouse
     } else {
         CuActionKind::MousePosition
@@ -801,13 +972,16 @@ fn handle_move(
         Ok(display) => display,
         Err(err) => return executor_failed("mouse_move", err),
     };
-    let (x, y) = scale_coord(
+    let (x, y) = match scale_coord_checked(
         raw_x,
         raw_y,
         mode,
         display,
         overrides.last_screenshot.as_deref(),
-    );
+    ) {
+        Ok(point) => point,
+        Err(err) => return CuCallResult::error(err, "bad_args"),
+    };
     match executor.move_mouse(x, y) {
         Ok(()) => CuCallResult::text("Moved."),
         Err(err) => executor_failed("mouse_move", err),
@@ -818,7 +992,7 @@ fn handle_left_mouse_down(
     executor: &Arc<ComputerExecutor>,
     overrides: &CuDispatchOverrides,
 ) -> CuCallResult {
-    if MOUSE_BUTTON_HELD.load(Ordering::SeqCst) {
+    if mouse_button_held() {
         return CuCallResult::error(
             "mouse button already held, call left_mouse_up first",
             "state_conflict",
@@ -830,7 +1004,7 @@ fn handle_left_mouse_down(
     }
     match executor.mouse_down() {
         Ok(()) => {
-            MOUSE_BUTTON_HELD.store(true, Ordering::SeqCst);
+            set_mouse_button_held(true);
             CuCallResult::text("Mouse button pressed.")
         }
         Err(err) => executor_failed("left_mouse_down", err),
@@ -847,7 +1021,7 @@ fn handle_left_mouse_up(
     }
     match executor.mouse_up() {
         Ok(()) => {
-            MOUSE_BUTTON_HELD.store(false, Ordering::SeqCst);
+            set_mouse_button_held(false);
             CuCallResult::text("Mouse button released.")
         }
         Err(err) => executor_failed("left_mouse_up", err),
@@ -867,6 +1041,12 @@ fn handle_type(
         Ok(text) => text,
         Err(err) => return CuCallResult::error(err, "bad_args"),
     };
+    if text.chars().count() > MAX_TYPE_CHARS {
+        return CuCallResult::error(
+            format!("text exceeds maximum of {MAX_TYPE_CHARS} characters"),
+            "bad_args",
+        );
+    }
     // `toolCalls.ts:2450-2456` — typing requires tier "full" on the target app.
     if let Some(blocked) = tier_gate(executor, overrides, "type", CuActionKind::Keyboard) {
         return blocked;
@@ -1006,6 +1186,20 @@ fn handle_cursor_position(
     // `toolCalls.ts:3021-3058` — inverse of `scaleCoord` when the model has a
     // screenshot; a cursor outside the captured display keeps logical points.
     if let Some(shot) = overrides.last_screenshot.as_ref() {
+        if !(shot.width.is_finite()
+            && shot.height.is_finite()
+            && shot.width > 0.0
+            && shot.height > 0.0
+            && shot.display_width.is_finite()
+            && shot.display_height.is_finite()
+            && shot.display_width > 0.0
+            && shot.display_height > 0.0)
+        {
+            return CuCallResult::error(
+                "the last screenshot has invalid bounds; take a fresh screenshot",
+                "state_conflict",
+            );
+        }
         let local_x = x - shot.origin_x;
         let local_y = y - shot.origin_y;
         if local_x < 0.0
@@ -1500,6 +1694,12 @@ fn handle_computer_batch(
     else {
         return CuCallResult::error("actions must be a non-empty array", "bad_args");
     };
+    if actions.len() > MAX_BATCH_ACTIONS {
+        return CuCallResult::error(
+            format!("actions exceeds maximum of {MAX_BATCH_ACTIONS}"),
+            "bad_args",
+        );
+    }
     for (index, action) in actions.iter().enumerate() {
         let Some(object) = action.as_object() else {
             return CuCallResult::error(format!("actions[{index}] must be an object"), "bad_args");
@@ -2008,6 +2208,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pointer_coordinates_are_bounded_by_the_active_coordinate_space() {
+        let f = Fixture::new();
+        let out = f.call("left_click", json!({"coordinate": [1001, 10]}));
+        assert_eq!(out.error_kind, Some("bad_args"));
+        assert_eq!(
+            text_of(&out),
+            "Coordinate exceeds display bounds (1000×800)."
+        );
+        assert!(f.trace().iter().all(|line| !line.starts_with("moveMouse")));
+
+        let normalized = dispatch_with_mode(
+            &f.executor,
+            &f.overrides,
+            "left_click",
+            &json!({"coordinate": [101, 50]}),
+            CoordinateMode::Normalized0100,
+        );
+        assert_eq!(normalized.error_kind, Some("bad_args"));
+        assert_eq!(
+            text_of(&normalized),
+            "Normalized coordinates must be between 0 and 100."
+        );
+
+        let mut with_shot = f.overrides.clone();
+        with_shot.last_screenshot = Some(Arc::new(ScreenshotResult {
+            base64: "AA".to_owned(),
+            width: 500.0,
+            height: 400.0,
+            display_width: 1000.0,
+            display_height: 800.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            display_id: Some(0),
+        }));
+        let out = f.call_with(&with_shot, "left_click", json!({"coordinate": [501, 10]}));
+        assert_eq!(out.error_kind, Some("bad_args"));
+        assert_eq!(
+            text_of(&out),
+            "Coordinate exceeds screenshot bounds (500×400)."
+        );
+    }
+
+    #[test]
+    fn malformed_last_screenshot_is_rejected_before_movement() {
+        let f = Fixture::new();
+        let mut overrides = f.overrides.clone();
+        overrides.last_screenshot = Some(Arc::new(ScreenshotResult {
+            base64: "AA".to_owned(),
+            width: 500.0,
+            height: 400.0,
+            display_id: Some(0),
+            ..Default::default()
+        }));
+        let out = f.call_with(&overrides, "left_click", json!({"coordinate": [10, 10]}));
+        assert_eq!(out.error_kind, Some("bad_args"));
+        assert_eq!(
+            text_of(&out),
+            "The last screenshot has invalid bounds; take a fresh screenshot."
+        );
+        assert!(f.trace().iter().all(|line| !line.starts_with("moveMouse")));
+    }
+
     // ── keyboard ──────────────────────────────────────────────────────────
 
     #[test]
@@ -2037,6 +2300,18 @@ mod tests {
         assert!(result.is_error);
         assert_eq!(result.error_kind, Some("bad_args"));
         assert_eq!(text_of(&result), "\"text\" must be a string.");
+    }
+
+    #[test]
+    fn type_rejects_an_unbounded_input_macro() {
+        let f = Fixture::new();
+        let result = f.call("type", json!({"text": "a".repeat(MAX_TYPE_CHARS + 1)}));
+        assert_eq!(result.error_kind, Some("bad_args"));
+        assert_eq!(
+            text_of(&result),
+            format!("text exceeds maximum of {MAX_TYPE_CHARS} characters")
+        );
+        assert!(f.trace().is_empty(), "no keystroke reached the executor");
     }
 
     #[test]
@@ -2395,6 +2670,10 @@ mod tests {
             "win+l",
             "windows+l",
             "control+alt+delete",
+            "ctrl+shift+esc",
+            "win+r",
+            "alt+space",
+            "ctrl+esc",
             "alt+tab",
             "ctrl+alt+delete+a",
             "ALT+F4",
@@ -2827,6 +3106,24 @@ mod tests {
                 "validation runs before any executor call"
             );
         }
+    }
+
+    #[test]
+    fn computer_batch_is_bounded_before_any_action_runs() {
+        let f = Fixture::new();
+        let actions: Vec<Value> = (0..=MAX_BATCH_ACTIONS)
+            .map(|_| json!({"action": "wait", "duration": 0}))
+            .collect();
+        let result = f.call("computer_batch", json!({"actions": actions}));
+        assert_eq!(result.error_kind, Some("bad_args"));
+        assert_eq!(
+            text_of(&result),
+            format!("actions exceeds maximum of {MAX_BATCH_ACTIONS}")
+        );
+        assert!(
+            f.trace().is_empty(),
+            "validation runs before any executor call"
+        );
     }
 
     // ── named edges ───────────────────────────────────────────────────────

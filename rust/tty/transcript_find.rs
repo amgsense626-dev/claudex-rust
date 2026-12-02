@@ -10,6 +10,8 @@ pub(super) mod matcher;
 mod tests;
 use matcher::{Hit, Matches};
 
+const MAX_TRANSCRIPT_FIND_QUERY_CHARS: usize = 4096;
+
 pub(super) fn has_bar((width, height): (u16, u16)) -> bool {
     width >= 8 && super::transcript_has_chrome(super::transcript_frame_height(height))
 }
@@ -134,8 +136,8 @@ impl FindState {
             return false;
         };
         match event {
-            InputEvent::Char(c) if !c.is_control() => draft.push(*c),
-            InputEvent::Paste(text) => draft.push_str(&super::search_query_paste(text)),
+            InputEvent::Char(c) if !c.is_control() => append_query(draft, &c.to_string()),
+            InputEvent::Paste(text) => append_query(draft, &super::search_query_paste(text)),
             InputEvent::Backspace | InputEvent::BackspaceToken => {
                 let bytes = Span::raw(draft.as_str())
                     .styled_graphemes(Style::default())
@@ -218,6 +220,29 @@ impl FindState {
             None
         }
     }
+}
+
+fn append_query(draft: &mut String, text: &str) {
+    let remaining = MAX_TRANSCRIPT_FIND_QUERY_CHARS.saturating_sub(draft.chars().count());
+    if remaining == 0 {
+        return;
+    }
+    draft.extend(
+        text.chars()
+            .filter(|ch| !is_bidi_control(*ch))
+            .take(remaining),
+    );
+}
+
+fn is_bidi_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{206f}'
+    )
 }
 
 impl InteractiveState {

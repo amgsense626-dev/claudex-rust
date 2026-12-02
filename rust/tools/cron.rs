@@ -113,6 +113,7 @@
 use super::ToolDefinition;
 use super::json_ordered::Json;
 use super::workspace::Workspace;
+use crate::fs_atomic::{WriteOptions, write_atomic};
 use anyhow::{Context, Result, bail};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use serde_json::{Map, Value, json};
@@ -136,6 +137,10 @@ pub const CRON_LIST_TOOL_NAME: &str = "CronList";
 
 /// `MAX_JOBS` (`CronCreateTool.ts:25`).
 pub const MAX_JOBS: usize = 50;
+/// Ids are only 32 bits, so a collision is possible with a corrupted store or
+/// a failed entropy source. Retry a bounded number of times rather than ever
+/// registering two jobs under one id.
+const MAX_ID_ALLOCATION_ATTEMPTS: usize = 64;
 
 /// `DEFAULT_MAX_AGE_DAYS` (`prompt.ts:8`), i.e.
 /// `DEFAULT_CRON_JITTER_CONFIG.recurringMaxAgeMs / 86_400_000` where that config
@@ -1022,7 +1027,7 @@ impl CronStore {
         )]);
         let mut text = body.to_string_indent(2);
         text.push('\n');
-        fs::write(&self.path, text)
+        write_atomic(&self.path, text.as_bytes(), &WriteOptions::default())
             .with_context(|| format!("could not write {}", self.path.display()))
     }
 
@@ -1066,11 +1071,8 @@ impl CronStore {
         agent_id: Option<String>,
         now_ms: i64,
     ) -> Result<String> {
-        // Short ID: 8 hex chars is plenty for MAX_JOBS=50, and it lets the tool
-        // layer and the disk share one spelling (`randomUUID().slice(0, 8)`).
-        let id = short_id();
-        let task = CronTask {
-            id: id.clone(),
+        let task = |id: String| CronTask {
+            id,
             cron: cron.to_owned(),
             prompt: prompt.to_owned(),
             created_at: now_ms,
@@ -1078,19 +1080,41 @@ impl CronStore {
             recurring,
             permanent: false,
             durable: durable.then_some(true),
-            agent_id,
+            agent_id: agent_id.clone(),
         };
         if !durable {
-            // addSessionCronTask({...task, ...(agentId ? {agentId} : {})})
-            let mut session_task = task;
-            if !durable {
-                session_task.durable = Some(false);
-            }
-            self.session().push(session_task);
+            let file_ids = self
+                .file_tasks()?
+                .into_iter()
+                .map(|task| task.id)
+                .collect::<std::collections::BTreeSet<_>>();
+            let mut session = self.session();
+            // Short ID: 8 hex chars is plenty for MAX_JOBS=50, and it lets the
+            // tool layer and the disk share one spelling
+            // (`randomUUID().slice(0, 8)`).
+            let id = allocate_id(
+                |candidate| {
+                    session.iter().any(|task| task.id == candidate) || file_ids.contains(candidate)
+                },
+                short_id,
+            )?;
+            let mut session_task = task(id.clone());
+            session_task.durable = Some(false);
+            session.push(session_task);
             return Ok(id);
         }
         let mut tasks = self.file_tasks()?;
-        tasks.push(task);
+        let session_ids = self.session_task_ids();
+        let id = allocate_id(
+            |candidate| {
+                tasks.iter().any(|task| task.id == candidate)
+                    || session_ids
+                        .iter()
+                        .any(|existing| existing.as_str() == candidate)
+            },
+            short_id,
+        )?;
+        tasks.push(task(id.clone()));
         self.write(&tasks)?;
         Ok(id)
     }
@@ -1233,6 +1257,24 @@ fn task_json(task: &CronTask) -> Json {
         fields.push(("permanent".to_owned(), Json::Bool(true)));
     }
     Json::Object(fields)
+}
+
+/// Allocate a job id that the caller's `taken` predicate rejects no candidate
+/// from. Bounded so a broken entropy source or a store full of colliding
+/// hand-edited ids fails cleanly instead of spinning forever.
+fn allocate_id(
+    mut taken: impl FnMut(&str) -> bool,
+    mut next: impl FnMut() -> String,
+) -> Result<String> {
+    for _ in 0..MAX_ID_ALLOCATION_ATTEMPTS {
+        let candidate = next();
+        if !taken(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    bail!(
+        "could not allocate a unique scheduled-task id after {MAX_ID_ALLOCATION_ATTEMPTS} attempts"
+    )
 }
 
 /// `randomUUID().slice(0, 8)`. The generator is a local copy of
@@ -2155,9 +2197,14 @@ impl CronScheduler {
 
         // `load(true)`'s missed-task pass, once per scheduler. The two `filter`
         // clauses legacy applies are here: one-shots only, and not already asked.
+        let mut missed_seen = std::collections::HashSet::new();
         let missed: Vec<CronTask> = find_missed_tasks(&self.file_tasks, now_ms, self.zone)
             .into_iter()
-            .filter(|task| !task.recurring && !self.missed_asked.contains(&task.id))
+            .filter(|task| {
+                !task.recurring
+                    && !self.missed_asked.contains(&task.id)
+                    && missed_seen.insert(task.id.clone())
+            })
             .collect();
         if !missed.is_empty() {
             for task in &missed {
@@ -2238,7 +2285,13 @@ impl CronScheduler {
         fired_file_recurring: &mut Vec<String>,
         outcome: &mut CronTick,
     ) -> Result<()> {
-        seen.insert(task.id.clone());
+        // A hand-edited file (or an old store written before id allocation was
+        // collision-safe) can contain the same id twice. Process it once per
+        // tick: the second copy would otherwise re-anchor from `created_at`
+        // after the first arm removed or rescheduled it.
+        if !seen.insert(task.id.clone()) {
+            return Ok(());
+        }
         if self.in_flight.contains(&task.id) {
             return Ok(());
         }
@@ -2701,6 +2754,29 @@ mod tests {
         assert_eq!(tasks[0].agent_id, None);
         assert_eq!(tasks[1].last_fired_at, Some(1_700_000_000_002));
         assert_eq!(tasks[1].permanent, true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_atomic_rewrite_preserves_the_previous_store() {
+        let (_root, store) = dir();
+        store
+            .write(&[task("deadbeef", "0 9 * * *", 1_700_000_000_000, false)])
+            .unwrap();
+        let original = fs::read(store.path()).unwrap();
+        let permissions = fs::metadata(store.path()).unwrap().permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(store.path(), read_only).unwrap();
+
+        let error = store.write(&[]).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("could not commit"),
+            "the error must identify the failed atomic commit: {error:#}"
+        );
+        assert_eq!(fs::read(store.path()).unwrap(), original);
+
+        fs::set_permissions(store.path(), permissions).unwrap();
     }
 
     #[test]
@@ -3204,6 +3280,21 @@ mod tests {
             assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()), "{id}");
             assert!(seen.insert(id));
         }
+    }
+
+    #[test]
+    fn id_allocation_retries_on_a_collision_and_fails_bounded() {
+        let existing = vec![task("deadbeef", "0 9 * * *", 1, false)];
+        let mut candidates = ["deadbeef", "cafebabe"].into_iter();
+        let id = allocate_id(
+            |candidate| existing.iter().any(|task| task.id == candidate),
+            || candidates.next().unwrap().to_owned(),
+        )
+        .unwrap();
+        assert_eq!(id, "cafebabe");
+
+        let error = allocate_id(|_| true, || "deadbeef".to_owned()).unwrap_err();
+        assert!(error.to_string().contains("unique scheduled-task id"));
     }
 
     #[test]
@@ -4290,6 +4381,25 @@ mod tests {
         assert_eq!(tick.fired.len(), 1);
         assert_eq!(tick.fired[0].task.id, id);
         assert_eq!(tick.fired[0].task.agent_id.as_deref(), Some("agent-2"));
+    }
+
+    #[test]
+    fn a_duplicate_id_in_the_store_fires_once_per_tick() {
+        let (_root, mut store) = dir();
+        let created = millis(2026, 3, 5, 8, 0);
+        let duplicate = task("duplicate", "0 9 * * *", created, false);
+        store
+            .write(&[duplicate.clone(), duplicate.clone()])
+            .unwrap();
+        let mut scheduler = CronScheduler::new(store)
+            .with_zone(UTC)
+            .with_jitter(no_jitter());
+        scheduler.set_owner(true);
+
+        let tick = scheduler.tick(millis(2026, 3, 5, 9, 0)).unwrap();
+        assert_eq!(tick.fired.len(), 1, "{tick:?}");
+        assert_eq!(tick.removed, vec![duplicate.id]);
+        assert!(scheduler.store().list_all().unwrap().is_empty());
     }
 
     #[test]

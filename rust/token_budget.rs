@@ -89,8 +89,15 @@ fn multiplier(suffix: &str) -> f64 {
 }
 
 /// `parseBudgetMatch` (`tokenBudget.ts:19-21`): `parseFloat(value) * MULTIPLIERS[suffix]`.
-fn parse_budget_match(value: &str, suffix: &str) -> f64 {
-    value.parse::<f64>().expect("the regex captures a number") * multiplier(suffix)
+///
+/// A syntactically valid but astronomically large literal overflows to
+/// infinity in JavaScript. There is no useful budget above `f64::MAX`, and
+/// letting infinity reach comparisons/multiplications only creates more
+/// non-finite state, so this hardened wrapper reports "no usable budget".
+fn parse_budget_match(value: &str, suffix: &str) -> Option<f64> {
+    let parsed = value.parse::<f64>().ok()?;
+    let budget = parsed * multiplier(suffix);
+    (budget.is_finite() && budget >= 0.0).then_some(budget)
 }
 
 /// `parseTokenBudget` (`tokenBudget.ts:23-30`).
@@ -98,18 +105,18 @@ fn parse_budget_match(value: &str, suffix: &str) -> f64 {
 /// Precedence is legacy's: start shorthand, then end shorthand, then verbose.
 pub fn parse_token_budget(text: &str) -> Option<f64> {
     if let Some(captures) = shorthand_start_re().captures(text) {
-        return Some(parse_budget_match(
+        return parse_budget_match(
             captures.get(1).expect("group 1").as_str(),
             captures.get(2).expect("group 2").as_str(),
-        ));
+        );
     }
     if let Some(captures) = shorthand_end_re().captures(text) {
-        return Some(parse_budget_match(
+        return parse_budget_match(
             captures.get(1).expect("group 1").as_str(),
             captures.get(2).expect("group 2").as_str(),
-        ));
+        );
     }
-    verbose_re().captures(text).map(|captures| {
+    verbose_re().captures(text).and_then(|captures| {
         parse_budget_match(
             captures.get(1).expect("group 1").as_str(),
             captures.get(2).expect("group 2").as_str(),
@@ -163,11 +170,20 @@ pub fn find_token_budget_positions(text: &str) -> Vec<TokenBudgetPosition> {
         }
     }
 
+    // Regex reports byte offsets; convert them with one forward UTF-16 cursor
+    // instead of re-counting the whole prefix for every match. A long prompt
+    // with many `use … tokens` phrases would otherwise be quadratic.
+    let mut consumed_bytes = 0usize;
+    let mut consumed_utf16 = 0usize;
     for verbose_match in verbose_re().find_iter(text) {
+        consumed_utf16 += utf16_len(&text[consumed_bytes..verbose_match.start()]);
+        let start = consumed_utf16;
+        consumed_utf16 += utf16_len(verbose_match.as_str());
         positions.push(TokenBudgetPosition {
-            start: utf16_offset(text, verbose_match.start()),
-            end: utf16_offset(text, verbose_match.end()),
+            start,
+            end: consumed_utf16,
         });
+        consumed_bytes = verbose_match.end();
     }
 
     positions
@@ -373,5 +389,27 @@ mod tests {
         assert_eq!(format_en_us(2.25), "2.25");
         assert_eq!(format_en_us(1.23456), "1.235");
         assert_eq!(format_en_us(-1_000.0), "-1,000");
+    }
+
+    #[test]
+    fn non_finite_budget_literals_are_rejected() {
+        let huge = format!("+{}k", "9".repeat(400));
+        assert_eq!(parse_token_budget(&huge), None);
+        assert_eq!(
+            parse_token_budget(&format!("use {}M tokens", "9".repeat(400))),
+            None
+        );
+        assert_eq!(parse_token_budget("+1.5k"), Some(1_500.0));
+    }
+
+    #[test]
+    fn verbose_positions_remain_utf16_offsets_after_the_linear_cursor() {
+        assert_eq!(
+            find_token_budget_positions("😀 use 1k tokens then use 2m tokens"),
+            vec![
+                TokenBudgetPosition { start: 3, end: 16 },
+                TokenBudgetPosition { start: 22, end: 35 },
+            ]
+        );
     }
 }

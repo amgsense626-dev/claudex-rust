@@ -23,10 +23,11 @@
 //! checks for `/voice`, and the tests drive the same worker through capture's
 //! `SyntheticCapture` (wrapped so the test can see `stop`).
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::voice::capture::{self, CaptureSource};
 use crate::voice::gates;
@@ -93,6 +94,14 @@ pub const REPLAY_BACKOFF: Duration = Duration::from_millis(250);
 /// already far past the point where a stuck pod would answer.
 pub const REPLAY_BUFFER_LIMIT: usize = 2 * 1024 * 1024;
 
+/// A release flushes capture buffers before `CloseStream`, but a misbehaving
+/// source must not keep that loop alive forever. The byte cap matches the
+/// replay bound; the chunk cap also covers a source that keeps returning empty
+/// chunks.
+const STOP_DRAIN_MAX_BYTES: usize = REPLAY_BUFFER_LIMIT;
+const STOP_DRAIN_MAX_CHUNKS: usize = 128;
+const STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
 /// One take's audio, kept so a silent drop can be replayed
 /// (`fullAudioRef`, `useVoice.ts:241-246`, `:700-703`).
 ///
@@ -102,7 +111,7 @@ pub const REPLAY_BUFFER_LIMIT: usize = 2 * 1024 * 1024;
 /// take buffers.
 #[derive(Debug, Default)]
 pub struct ReplayBuffer {
-    chunks: Vec<Vec<u8>>,
+    chunks: VecDeque<Vec<u8>>,
     bytes: usize,
     overflowed: bool,
 }
@@ -125,17 +134,16 @@ impl ReplayBuffer {
             self.overflowed = true;
             return;
         }
-        let mut dropped = 0;
         while self.bytes + chunk.len() > REPLAY_BUFFER_LIMIT {
-            self.bytes -= self.chunks[dropped].len();
-            dropped += 1;
-        }
-        if dropped > 0 {
-            self.chunks.drain(..dropped);
+            let Some(front) = self.chunks.pop_front() else {
+                self.bytes = 0;
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(front.len());
             self.overflowed = true;
         }
         self.bytes += chunk.len();
-        self.chunks.push(chunk.to_vec());
+        self.chunks.push_back(chunk.to_vec());
     }
 
     pub fn is_empty(&self) -> bool {
@@ -166,13 +174,19 @@ impl ReplayBuffer {
         let mut frames = Vec::new();
         let mut slice: Vec<u8> = Vec::with_capacity(REPLAY_SLICE);
         for chunk in &self.chunks {
-            if !slice.is_empty() && slice.len() + chunk.len() > REPLAY_SLICE {
-                frames.push(std::mem::replace(
-                    &mut slice,
-                    Vec::with_capacity(REPLAY_SLICE),
-                ));
+            let mut offset = 0usize;
+            while offset < chunk.len() {
+                let room = REPLAY_SLICE - slice.len();
+                let take = room.min(chunk.len() - offset);
+                slice.extend_from_slice(&chunk[offset..offset + take]);
+                offset += take;
+                if slice.len() == REPLAY_SLICE {
+                    frames.push(std::mem::replace(
+                        &mut slice,
+                        Vec::with_capacity(REPLAY_SLICE),
+                    ));
+                }
             }
-            slice.extend_from_slice(chunk);
         }
         if !slice.is_empty() {
             frames.push(slice);
@@ -232,14 +246,13 @@ impl SessionConfig {
         let normalized =
             language::normalize_language(setting.as_ref().and_then(serde_json::Value::as_str));
         let keyterms = keyterms::collect(None);
-        let url = protocol::stream_url(
-            &base,
-            &StreamOptions {
-                language: &normalized.code,
-                keyterms: &keyterms,
-                nova3: false,
-            },
-        );
+        let options = StreamOptions {
+            language: &normalized.code,
+            keyterms: &keyterms,
+            nova3: false,
+        };
+        options.validate()?;
+        let url = protocol::stream_url(&base, &options);
         Ok(Self { url, token })
     }
 
@@ -458,7 +471,16 @@ fn record_once(
                 // A release that lands before the capture loop's first pass
                 // must not drop the audio already queued: flush what the
                 // recorder has before CloseStream goes out.
-                while let Some(chunk) = source.poll_chunk(Duration::ZERO) {
+                let deadline = Instant::now() + STOP_DRAIN_TIMEOUT;
+                let mut drained_bytes = 0usize;
+                for _ in 0..STOP_DRAIN_MAX_CHUNKS {
+                    if drained_bytes >= STOP_DRAIN_MAX_BYTES || Instant::now() >= deadline {
+                        break;
+                    }
+                    let Some(chunk) = source.poll_chunk(Duration::ZERO) else {
+                        break;
+                    };
+                    drained_bytes = drained_bytes.saturating_add(chunk.len());
                     if !chunk.is_empty() {
                         observe_audio(&chunk, &mut replay, &mut had_audio_signal);
                         let _ = stream.send_audio(&chunk);

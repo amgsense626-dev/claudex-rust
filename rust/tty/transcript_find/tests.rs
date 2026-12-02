@@ -90,6 +90,32 @@ fn editing_handles_literal_keys_unicode_and_cancel_without_changing_the_prompt()
 }
 
 #[test]
+fn pasted_queries_are_bounded_before_the_matcher_sees_them() {
+    let mut s = state(56, 9);
+    s.push_transcript(TranscriptEntry::assistant("find me"));
+    apply(&mut s, InputEvent::ToggleTranscript);
+    key(&mut s, KeyCode::Char('/'));
+    apply(&mut s, InputEvent::Paste("needle ".repeat(10_000)));
+    let draft = s.transcript_find.editing().expect("draft");
+    assert_eq!(draft.chars().count(), MAX_TRANSCRIPT_FIND_QUERY_CHARS);
+    assert!(key(&mut s, KeyCode::Enter) == InteractiveOutcome::Redraw);
+    assert_eq!(s.transcript_find.result().map(|result| result.1), Some(0));
+}
+
+#[test]
+fn bidi_controls_are_stripped_from_the_find_draft() {
+    let mut s = state(56, 9);
+    s.push_transcript(TranscriptEntry::assistant("find me"));
+    apply(&mut s, InputEvent::ToggleTranscript);
+    key(&mut s, KeyCode::Char('/'));
+    apply(
+        &mut s,
+        InputEvent::Paste("safe \u{202e}override\u{202c} \u{2066}isolate\u{2069}".into()),
+    );
+    assert_eq!(s.transcript_find.editing(), Some("safe override isolate"));
+}
+
+#[test]
 fn resize_and_append_relocate_a_hit_without_stealing_manual_scroll() {
     let mut s = state(32, 6);
     for i in 0..24 {

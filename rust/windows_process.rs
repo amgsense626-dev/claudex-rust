@@ -9,6 +9,8 @@ const WAIT_OBJECT_0: u32 = 0;
 const WAIT_TIMEOUT: u32 = 258;
 const WAIT_FAILED: u32 = u32::MAX;
 const ERROR_INVALID_PARAMETER: i32 = 87;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
 
 #[repr(C)]
 #[derive(Default)]
@@ -34,6 +36,15 @@ unsafe extern "system" {
         user: *mut FileTime,
     ) -> i32;
     fn WaitForSingleObject(handle: *mut c_void, timeout: u32) -> u32;
+    fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> *mut c_void;
+    fn SetInformationJobObject(
+        job: *mut c_void,
+        class: i32,
+        information: *const c_void,
+        length: u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
 }
 
 struct ProcessHandle(*mut c_void);
@@ -62,6 +73,154 @@ fn open(pid: u32, access: u32) -> io::Result<Option<ProcessHandle>> {
     } else {
         Ok(Some(ProcessHandle(raw)))
     }
+}
+
+/// `JOBOBJECT_BASIC_LIMIT_INFORMATION` (`winnt.h`). Only `LimitFlags` is set;
+/// the remaining fields keep their zeroed defaults.
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+/// A kill-on-close job object. Children a process starts after assignment join
+/// the job by default, so closing or terminating it reclaims the whole tree.
+pub(crate) struct JobHandle(*mut c_void);
+
+impl JobHandle {
+    pub(crate) fn kill_on_close() -> io::Result<Self> {
+        // SAFETY: null attributes/name ask for an unnamed job with default
+        // security. A non-null return is one owned handle.
+        let raw = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = Self(raw);
+        let information = JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation {
+                limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                ..JobObjectBasicLimitInformation::default()
+            },
+            ..JobObjectExtendedLimitInformation::default()
+        };
+        // SAFETY: `job.0` is live; the information pointer/length describe the
+        // initialized repr(C) structure for the requested information class.
+        let configured = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&raw const information).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        } != 0;
+        if !configured {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(job)
+    }
+
+    pub(crate) fn assign(&self, process: *mut c_void) -> io::Result<()> {
+        if process.is_null() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot assign a null process handle to a job",
+            ));
+        }
+        // SAFETY: both handles remain live for the duration of the call; the
+        // caller retains ownership of `process`.
+        if unsafe { AssignProcessToJobObject(self.0, process) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn terminate(&self, exit_code: u32) -> io::Result<()> {
+        // SAFETY: `self.0` is an owned live job handle.
+        if unsafe { TerminateJobObject(self.0, exit_code) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for JobHandle {
+    fn drop(&mut self) {
+        // SAFETY: owns exactly one job handle. KILL_ON_JOB_CLOSE is what makes
+        // this drop reclaim any remaining members.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+/// Quote one argument with the MSVCRT / `CommandLineToArgvW` rules, so a
+/// `CreateProcessW` command line round-trips through normal `argv` parsing.
+pub(crate) fn quote_argument(argument: &str) -> String {
+    if argument.is_empty() {
+        return "\"\"".to_owned();
+    }
+    if !argument.contains([' ', '\t', '"']) {
+        return argument.to_owned();
+    }
+    let mut quoted = String::with_capacity(argument.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in argument.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                quoted.push_str(&"\\".repeat(backslashes * 2 + 1));
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                quoted.push_str(&"\\".repeat(backslashes));
+                quoted.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    quoted.push_str(&"\\".repeat(backslashes * 2));
+    quoted.push('"');
+    quoted
+}
+
+pub(crate) fn build_command_line(arguments: &[&str]) -> String {
+    arguments
+        .iter()
+        .map(|argument| quote_argument(argument))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 fn signaled(handle: &ProcessHandle) -> io::Result<bool> {
     // SAFETY: live owned process handle with SYNCHRONIZE; zero timeout.
@@ -111,7 +270,24 @@ pub fn presence(pid: u32) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::io::AsRawHandle;
     use std::process::{Command, Stdio};
+
+    #[test]
+    fn quotes_arguments_with_the_visual_c_runtime_rules() {
+        assert_eq!(quote_argument(""), "\"\"");
+        assert_eq!(quote_argument("plain"), "plain");
+        assert_eq!(quote_argument("two words"), "\"two words\"");
+        assert_eq!(quote_argument(r#"a"b"#), r#""a\"b""#);
+        assert_eq!(
+            quote_argument(r"C:\path with space\"),
+            r#""C:\path with space\\""#
+        );
+        assert_eq!(
+            build_command_line(&["cmd.exe", "/C", "echo", "two words"]),
+            "cmd.exe /C echo \"two words\""
+        );
+    }
     #[test]
     fn filetime_is_unsigned_64_bit_not_dotnet_epoch() {
         assert_eq!(
@@ -155,5 +331,21 @@ mod tests {
             assert_eq!(presence(pid).unwrap(), false);
             assert_eq!(identity(pid).unwrap(), None);
         }
+    }
+
+    #[test]
+    fn kill_on_close_job_accepts_and_terminates_a_child() {
+        let mut child = Command::new("cmd.exe")
+            .args(["/D", "/C", "ping -n 30 127.0.0.1 >nul"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let job = JobHandle::kill_on_close().unwrap();
+        job.assign(child.as_raw_handle().cast()).unwrap();
+        job.terminate(1).unwrap();
+        let status = child.wait().unwrap();
+        assert!(!status.success());
     }
 }

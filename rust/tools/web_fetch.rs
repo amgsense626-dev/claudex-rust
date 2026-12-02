@@ -19,6 +19,7 @@ use std::{
     collections::HashMap,
     fs,
     io::Read,
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -33,7 +34,17 @@ const DOMAIN_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REDIRECTS: usize = 10;
 const CACHE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_CACHE_BYTES: usize = 50 * 1024 * 1024;
+/// Byte accounting alone lets many tiny responses retain full URLs and
+/// per-entry overhead; cap the entry count too.
+const MAX_CACHE_ENTRIES: usize = 512;
 pub const MAX_MARKDOWN_LENGTH: usize = 100_000;
+
+/// HTML larger than this is truncated before parsing so a hostile or
+/// pathological page cannot force unbounded allocation in the converter.
+const MAX_HTML_CONVERSION_BYTES: usize = 8 * 1024 * 1024;
+/// The domain preflight reply is a tiny JSON document; cap it so a broken
+/// endpoint cannot stream an unbounded body into memory.
+const MAX_DOMAIN_CHECK_BYTES: usize = 64 * 1024;
 
 /// Legacy `DOMAIN_CHECK_CACHE` (`utils.ts:75`): hostname-keyed, 5-minute TTL
 /// (shorter than the URL cache) and 128 entries.
@@ -166,18 +177,31 @@ pub fn is_preapproved_url(url: &str) -> bool {
 
 /// `validateURL` from `utils.ts`.
 pub fn validate_url(url: &str) -> bool {
+    validate_url_with(url, false)
+}
+
+fn validate_url_with(url: &str, allow_private_networks: bool) -> bool {
     if url.len() > MAX_URL_LENGTH {
         return false;
     }
     let Ok(parsed) = Url::parse(url) else {
         return false;
     };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
-    parsed
-        .host_str()
-        .is_some_and(|host| host.split('.').count() >= 2)
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    if host.trim_end_matches('.').split('.').count() < 2 {
+        return false;
+    }
+    // Literal private/loopback/link-local addresses are refused up front.
+    // Hostnames are re-checked after DNS resolution before any connection.
+    validate_public_host(host, allow_private_networks).is_ok()
 }
 
 /// `isPermittedRedirect` from `utils.ts`: same scheme, same port, no
@@ -186,10 +210,16 @@ pub fn is_permitted_redirect(original: &str, redirect: &str) -> bool {
     let (Ok(original), Ok(redirect)) = (Url::parse(original), Url::parse(redirect)) else {
         return false;
     };
+    if !matches!(original.scheme(), "http" | "https") || original.scheme() != redirect.scheme() {
+        return false;
+    }
     if redirect.scheme() != original.scheme() || redirect.port() != original.port() {
         return false;
     }
     if !redirect.username().is_empty() || redirect.password().is_some() {
+        return false;
+    }
+    if redirect.host_str().is_none() {
         return false;
     }
     let strip = |host: Option<&str>| {
@@ -198,6 +228,129 @@ pub fn is_permitted_redirect(original: &str, redirect: &str) -> bool {
             .to_owned()
     };
     strip(original.host_str()) == strip(redirect.host_str())
+}
+
+/// Reject loopback, RFC1918, link-local, CGNAT and other non-public addresses.
+///
+/// `allow_private_networks` is the explicit test-server escape hatch; callers
+/// in production keep it `false`.
+pub(crate) fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || octets[0] == 0
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                || (octets[0] == 198 && (18..=19).contains(&octets[1]))
+        }
+        IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segments[0] & 0xfe00) == 0xfc00
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xffc0) == 0xfec0
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_forbidden_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Validate a hostname before connecting. Literal addresses are fully checked;
+/// DNS names are checked by [`resolve_public_host`] after resolution.
+pub(crate) fn validate_public_host(host: &str, allow_private_networks: bool) -> Result<()> {
+    if allow_private_networks {
+        return Ok(());
+    }
+    let host = normalize_host(host);
+    if host.is_empty() {
+        bail!("Invalid URL host");
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        bail!("Refusing to fetch the local host");
+    }
+    for suffix in [".local", ".internal", ".home.arpa"] {
+        if host.ends_with(suffix) {
+            bail!("Refusing to fetch a private host");
+        }
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            bail!("Refusing to fetch a private address");
+        }
+    }
+    Ok(())
+}
+
+/// Resolve `host` and refuse the request when *any* answer is a non-public
+/// address. Callers pin the returned addresses on the client so that a later
+/// DNS answer cannot redirect the connection (DNS rebinding).
+pub(crate) fn resolve_public_host(
+    host: &str,
+    port: u16,
+    allow_private_networks: bool,
+) -> Result<Vec<SocketAddr>> {
+    validate_public_host(host, allow_private_networks)?;
+    let addresses: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .with_context(|| "could not resolve the host")?
+        .collect();
+    if addresses.is_empty() {
+        bail!("could not resolve the host");
+    }
+    if !allow_private_networks
+        && addresses
+            .iter()
+            .any(|address| is_forbidden_ip(address.ip()))
+    {
+        bail!("Refusing to fetch a host that resolves to a private address");
+    }
+    Ok(addresses)
+}
+
+/// Build a one-shot client whose DNS answers are pinned to the addresses that
+/// passed [`resolve_public_host`]. System proxies are disabled because a proxy
+/// resolves the name itself and would bypass the pin/guard.
+pub(crate) fn build_pinned_client(
+    timeout: Duration,
+    redirect: reqwest::redirect::Policy,
+    host: &str,
+    addresses: &[SocketAddr],
+) -> Result<Client> {
+    let connect_timeout = timeout.min(Duration::from_secs(10));
+    let mut builder = Client::builder()
+        .timeout(timeout)
+        .connect_timeout(connect_timeout)
+        .redirect(redirect)
+        .no_proxy();
+    if host.parse::<IpAddr>().is_err() && !addresses.is_empty() {
+        builder = builder.resolve_to_addrs(host, addresses);
+    }
+    builder.build().context("could not build the HTTP client")
+}
+
+/// Match the HTML media types the converter expects, ignoring parameters.
+pub(crate) fn is_html_content_type(content_type: &str) -> bool {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    matches!(mime.as_str(), "text/html" | "application/xhtml+xml")
 }
 
 /// `isBinaryContentType` from `utils/mcpOutputStorage.ts`.
@@ -357,7 +510,26 @@ impl DomainGate for AnthropicDomainGate {
         if response.status().as_u16() != 200 {
             bail!("Unable to verify if domain {host} is safe to fetch. {DOMAIN_CHECK_FAILED}");
         }
-        let body: Value = response.json().unwrap_or(Value::Null);
+        if let Some(length) = response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+        {
+            if length > MAX_DOMAIN_CHECK_BYTES as u64 {
+                bail!("Unable to verify if domain {host} is safe to fetch. {DOMAIN_CHECK_FAILED}");
+            }
+        }
+        let mut body = Vec::new();
+        if response
+            .take(MAX_DOMAIN_CHECK_BYTES as u64 + 1)
+            .read_to_end(&mut body)
+            .is_err()
+            || body.len() > MAX_DOMAIN_CHECK_BYTES
+        {
+            bail!("Unable to verify if domain {host} is safe to fetch. {DOMAIN_CHECK_FAILED}");
+        }
+        let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
         if body["can_fetch"] == Value::Bool(true) {
             return Ok(());
         }
@@ -594,6 +766,29 @@ fn floor_utf16_boundary(value: &str, max: usize) -> usize {
     value.len()
 }
 
+fn floor_char_boundary(value: &str, mut index: usize) -> usize {
+    if index >= value.len() {
+        return value.len();
+    }
+    while index > 0 && !value.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+/// Never echo embedded credentials back to the model in a redirect report.
+fn redact_url_credentials(url: &str) -> String {
+    let Ok(mut parsed) = Url::parse(url) else {
+        return url.to_owned();
+    };
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return url.to_owned();
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.to_string()
+}
+
 /// Settings the tool layer receives from the session, as opposed to the
 /// hard-coded network limits in [`WebConfig`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -662,6 +857,10 @@ pub struct WebConfig {
     pub max_url_length: usize,
     pub max_markdown_length: usize,
     pub max_redirects: usize,
+    /// Test-only escape hatch for plaintext loopback fixtures. Production
+    /// keeps this `false`, which makes WebFetch refuse loopback, RFC1918,
+    /// link-local and other non-public destinations.
+    pub allow_private_networks: bool,
     /// Legacy upgrades `http:` URLs to `https:` before fetching. Disable this
     /// only for local test servers that speak plaintext HTTP.
     pub upgrade_http_to_https: bool,
@@ -680,6 +879,7 @@ impl Default for WebConfig {
             max_url_length: MAX_URL_LENGTH,
             max_markdown_length: MAX_MARKDOWN_LENGTH,
             max_redirects: MAX_REDIRECTS,
+            allow_private_networks: false,
             upgrade_http_to_https: true,
             tool_results_dir: std::env::temp_dir().join("claudex-tool-results"),
         }
@@ -770,7 +970,9 @@ impl UrlCache {
         self.entries
             .insert(url.to_owned(), (Instant::now(), size, entry));
         self.total_bytes += size;
-        while self.total_bytes > MAX_CACHE_BYTES && !self.entries.is_empty() {
+        while (self.total_bytes > MAX_CACHE_BYTES || self.entries.len() > MAX_CACHE_ENTRIES)
+            && !self.entries.is_empty()
+        {
             let Some(oldest) = self
                 .entries
                 .iter()
@@ -793,7 +995,6 @@ impl UrlCache {
 #[derive(Clone)]
 pub struct WebFetcher {
     config: WebConfig,
-    client: Client,
     gate: Arc<dyn DomainGate>,
     processor: Option<Arc<dyn PromptProcessor>>,
     cache: Arc<Mutex<UrlCache>>,
@@ -801,14 +1002,8 @@ pub struct WebFetcher {
 
 impl WebFetcher {
     pub fn new(config: WebConfig, gate: Arc<dyn DomainGate>) -> Result<Self> {
-        let client = Client::builder()
-            .timeout(config.fetch_timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .context("could not build the WebFetch client")?;
         Ok(Self {
             config,
-            client,
             gate,
             processor: None,
             cache: Arc::new(Mutex::new(UrlCache::default())),
@@ -855,7 +1050,7 @@ impl WebFetcher {
 
     /// `getURLMarkdownContent` from `utils.ts`.
     pub fn fetch(&self, url: &str) -> Result<FetchOutcome> {
-        if !validate_url(url) {
+        if !validate_url_with(url, self.config.allow_private_networks) {
             bail!("Invalid URL");
         }
         if let Ok(mut cache) = self.cache.lock() {
@@ -878,8 +1073,6 @@ impl WebFetcher {
                 let _ = https.set_scheme("https");
                 upgraded = https.to_string();
             }
-            // Domain-gate failures are user-facing and must not be swallowed.
-            self.gate.check(parsed.host_str().unwrap_or_default())?;
         }
         let response = match self.get_with_permitted_redirects(&upgraded, 0)? {
             RawFetch::Redirect(info) => return Ok(FetchOutcome::Redirect(info)),
@@ -887,18 +1080,34 @@ impl WebFetcher {
         };
         let bytes = response.body.len();
         let content_type = response.content_type.clone();
-        let persisted = if is_binary_content_type(&content_type) {
+        let binary = is_binary_content_type(&content_type);
+        let persisted = if binary {
             self.persist_binary(&response.body, &content_type).ok()
         } else {
             None
         };
-        let decoded = String::from_utf8_lossy(&response.body).into_owned();
-        let (markdown, content_bytes) = if content_type.contains("text/html") {
-            let converted = html_to_markdown(&decoded);
-            let length = converted.len();
-            (converted, length)
+        let (markdown, content_bytes) = if binary {
+            // Never hand raw binary bytes to the model as text; `execute`
+            // reports the persisted file instead.
+            (String::new(), bytes)
         } else {
-            (decoded, bytes)
+            let decoded = String::from_utf8_lossy(&response.body).into_owned();
+            if is_html_content_type(&content_type) {
+                let input = if decoded.len() > MAX_HTML_CONVERSION_BYTES {
+                    let end = floor_char_boundary(&decoded, MAX_HTML_CONVERSION_BYTES);
+                    format!(
+                        "{}\n\n[Content truncated due to length...]",
+                        &decoded[..end]
+                    )
+                } else {
+                    decoded
+                };
+                let converted = html_to_markdown(&input);
+                let length = converted.len();
+                (converted, length)
+            } else {
+                (decoded, bytes)
+            }
         };
         let entry = CacheEntry {
             bytes,
@@ -931,13 +1140,32 @@ impl WebFetcher {
                 self.config.max_redirects
             );
         }
-        let response = self
-            .client
+        let parsed = Url::parse(url).context("invalid URL")?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            bail!("Refusing to fetch a non-HTTP URL");
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            bail!("Refusing to fetch a URL with embedded credentials");
+        }
+        let host = parsed.host_str().unwrap_or_default();
+        let port = parsed.port_or_known_default().context("invalid URL port")?;
+        validate_public_host(host, self.config.allow_private_networks)?;
+        // Domain-gate failures are user-facing and must not be swallowed.
+        self.gate.check(host)?;
+        let addresses = resolve_public_host(host, port, self.config.allow_private_networks)?;
+        let client = build_pinned_client(
+            self.config.fetch_timeout,
+            reqwest::redirect::Policy::none(),
+            host,
+            &addresses,
+        )?;
+        let response = client
             .get(url)
             .header(reqwest::header::ACCEPT, "text/markdown, text/html, */*")
+            .header(reqwest::header::ACCEPT_ENCODING, "identity")
             .header(reqwest::header::USER_AGENT, &self.config.user_agent)
             .send()
-            .with_context(|| format!("could not fetch {url}"))?;
+            .with_context(|| "could not fetch the URL")?;
         let status = response.status();
         if matches!(status.as_u16(), 301 | 302 | 307 | 308) {
             let location = response
@@ -958,7 +1186,7 @@ impl WebFetcher {
             }
             return Ok(RawFetch::Redirect(RedirectInfo {
                 original_url: url.to_owned(),
-                redirect_url,
+                redirect_url: redact_url_credentials(&redirect_url),
                 status_code: status.as_u16(),
             }));
         }
@@ -990,12 +1218,34 @@ impl WebFetcher {
             bail!("Request failed with status code {}", status.as_u16());
         }
         let code_text = status.canonical_reason().unwrap_or_default().to_owned();
+        // This build has no gzip/brotli/deflate features; a compressed body
+        // would be handed to the converter as binary noise. Ask for identity
+        // and refuse anything else rather than silently corrupting content.
+        if let Some(encoding) = response.headers().get(reqwest::header::CONTENT_ENCODING) {
+            let encoding = encoding.to_str().unwrap_or("").trim();
+            if !encoding.is_empty() && !encoding.eq_ignore_ascii_case("identity") {
+                bail!("Unsupported content encoding");
+            }
+        }
         let content_type = response
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default()
             .to_owned();
+        if let Some(length) = response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok())
+        {
+            if length > self.config.max_content_bytes as u64 {
+                bail!(
+                    "maxContentLength size of {} exceeded",
+                    self.config.max_content_bytes
+                );
+            }
+        }
         let mut body = Vec::new();
         response
             .take(self.config.max_content_bytes as u64 + 1)
@@ -1250,6 +1500,52 @@ mod tests {
         (format!("http://127.0.0.1:{port}/page"), handle)
     }
 
+    /// Serve one response with a raw byte body (for invalid-UTF-8 and binary
+    /// fixtures).
+    fn serve_raw_once(
+        status_line: &'static str,
+        headers: &'static str,
+        body: Vec<u8>,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer);
+            let mut response = format!(
+                "HTTP/1.1 {status_line}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            response.extend_from_slice(&body);
+            let _ = stream.write_all(&response);
+            let _ = stream.flush();
+        });
+        (format!("http://127.0.0.1:{port}/page"), handle)
+    }
+
+    /// Always redirect back to `/page` on the same origin, `times` requests.
+    fn serve_redirect_loop(times: usize) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for _ in 0..times {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let response = "HTTP/1.1 302 Found\r\nLocation: /page\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://127.0.0.1:{port}/page"), handle)
+    }
+
     /// Domain gate that counts how often it is consulted.
     struct CountingGate {
         calls: Mutex<usize>,
@@ -1301,6 +1597,7 @@ mod tests {
     fn config() -> WebConfig {
         WebConfig {
             upgrade_http_to_https: false,
+            allow_private_networks: true,
             tool_results_dir: std::env::temp_dir()
                 .join(format!("claudex-webfetch-test-{}", unique_token())),
             ..WebConfig::default()
@@ -1659,6 +1956,19 @@ mod tests {
     }
 
     #[test]
+    fn url_cache_bounds_the_number_of_entries() {
+        let mut cache = UrlCache::default();
+        for index in 0..MAX_CACHE_ENTRIES + 10 {
+            cache.set(
+                &format!("https://example.com/{index}"),
+                CacheEntry::default(),
+                1,
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHE_ENTRIES);
+    }
+
+    #[test]
     fn model_reply_text_matches_the_legacy_tail() {
         assert_eq!(
             model_reply_text(&json!([{"type": "text", "text": "answer"}])),
@@ -1770,5 +2080,172 @@ mod tests {
         assert_eq!(definition.input_schema["required"][0], "url");
         assert_eq!(definition.input_schema["required"][1], "prompt");
         assert_eq!(definition.input_schema["additionalProperties"], false);
+    }
+
+    #[test]
+    fn private_and_non_http_targets_are_rejected() {
+        for bad in [
+            "http://127.0.0.1/",
+            "http://10.0.0.1/",
+            "http://192.168.1.1/",
+            "http://172.16.0.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]/",
+            "http://localhost/",
+            "file:///etc/passwd",
+            "ftp://example.com/x",
+            "gopher://example.com/x",
+            "data:text/plain,hello",
+        ] {
+            assert!(!validate_url(bad), "{bad} should be rejected");
+        }
+        assert!(validate_url("https://example.com/a"));
+
+        for host in [
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "metadata.google.internal",
+        ] {
+            assert!(
+                validate_public_host(host, false).is_err(),
+                "{host} should be rejected"
+            );
+        }
+        assert!(validate_public_host("example.com", false).is_ok());
+        let error = resolve_public_host("127.0.0.1", 80, false).unwrap_err();
+        assert!(error.to_string().contains("private address"), "{error}");
+        assert!(
+            !resolve_public_host("127.0.0.1", 80, true)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn ip_classifier_covers_metadata_and_ipv6_forms() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.5.4",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(
+                is_forbidden_ip(ip.parse().unwrap()),
+                "{ip} should be forbidden"
+            );
+        }
+        for ip in ["8.8.8.8", "2606:4700:4700::1111"] {
+            assert!(
+                !is_forbidden_ip(ip.parse().unwrap()),
+                "{ip} should be allowed"
+            );
+        }
+    }
+
+    #[test]
+    fn gzip_encoded_responses_are_rejected() {
+        let (url, handle) = serve_once(
+            "200 OK",
+            "Content-Type: text/html\r\nContent-Encoding: gzip\r\n",
+            "<p>not really gzip</p>",
+        );
+        let error = fetcher(Arc::new(AllowAll)).fetch(&url).unwrap_err();
+        assert!(
+            error.to_string().contains("Unsupported content encoding"),
+            "{error}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_content_length_is_rejected_before_reading() {
+        let mut config = config();
+        config.max_content_bytes = 8;
+        let fetcher = WebFetcher::new(config, Arc::new(AllowAll)).unwrap();
+        let (url, handle) = serve_once("200 OK", "Content-Type: text/plain\r\n", "0123456789");
+        let error = fetcher.fetch(&url).unwrap_err();
+        assert!(
+            error.to_string().contains("maxContentLength size of 8"),
+            "{error}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn redirect_loops_are_bounded() {
+        let (url, handle) = serve_redirect_loop(MAX_REDIRECTS + 1);
+        let error = fetcher(Arc::new(AllowAll)).fetch(&url).unwrap_err();
+        assert!(error.to_string().contains("Too many redirects"), "{error}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_utf8_is_replaced_not_fatal() {
+        let (url, handle) = serve_raw_once(
+            "200 OK",
+            "Content-Type: text/plain\r\n",
+            vec![0xff, 0xfe, b'a', b'b'],
+        );
+        let outcome = fetcher(Arc::new(AllowAll)).fetch(&url).unwrap();
+        let FetchOutcome::Content(content) = outcome else {
+            panic!("expected content");
+        };
+        assert!(
+            content.content.contains('\u{fffd}'),
+            "{:?}",
+            content.content
+        );
+        assert!(content.content.contains("ab"), "{:?}", content.content);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn binary_bodies_are_persisted_not_returned_as_text() {
+        let config = config();
+        let results_dir = config.tool_results_dir.clone();
+        let fetcher = WebFetcher::new(config, Arc::new(AllowAll)).unwrap();
+        let body = b"%PDF-1.4 binary\x00data".to_vec();
+        let (url, handle) =
+            serve_raw_once("200 OK", "Content-Type: application/pdf\r\n", body.clone());
+        let outcome = fetcher.fetch(&url).unwrap();
+        let FetchOutcome::Content(content) = outcome else {
+            panic!("expected content");
+        };
+        assert!(content.content.is_empty(), "{:?}", content.content);
+        let path = content.persisted_path.expect("binary body is persisted");
+        assert!(path.starts_with(&results_dir));
+        assert_eq!(fs::read(path).unwrap(), body);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn redirect_reports_do_not_leak_embedded_credentials() {
+        let (url, handle) = serve_once(
+            "301 Moved Permanently",
+            "Location: https://user:secret@elsewhere.example.com/x\r\n",
+            "",
+        );
+        let result = fetcher(Arc::new(AllowAll))
+            .execute(&json!({"url": url, "prompt": "p"}))
+            .unwrap();
+        assert!(result.starts_with("REDIRECT DETECTED"), "{result}");
+        assert!(!result.contains("secret"), "{result}");
+        assert!(!result.contains("user@"), "{result}");
+        assert!(
+            result.contains("https://elsewhere.example.com/x"),
+            "{result}"
+        );
+        handle.join().unwrap();
     }
 }

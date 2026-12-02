@@ -2246,10 +2246,7 @@ fn catalog_with_commands_for(
         if skill.is_enabled.is_some_and(|enabled| !enabled()) {
             continue;
         }
-        if !claimed.insert(skill.name.to_owned()) {
-            continue;
-        }
-        commands.push(DiscoveredCommand {
+        let mut command = DiscoveredCommand {
             name: skill.name.to_owned(),
             aliases: skill
                 .aliases
@@ -2261,7 +2258,11 @@ fn catalog_with_commands_for(
             kind: CommandType::Prompt,
             availability: Availability::Ready,
             argument_hint: skill.argument_hint,
-        });
+        };
+        if !claim_command(&mut claimed, &mut command) {
+            continue;
+        }
+        commands.push(command);
     }
     // Discovery follows invocation precedence. Only advertise a name once, so
     // a suggestion always resolves to the source displayed in the catalog.
@@ -2271,7 +2272,8 @@ fn catalog_with_commands_for(
         .chain(discover_skills_from_roots(skill_roots))
         .chain(discover_plugin_skills_with_dirs(project, plugin_dirs))
     {
-        if claimed.insert(command.name.clone()) {
+        let mut command = command;
+        if claim_command(&mut claimed, &mut command) {
             commands.push(command);
         }
     }
@@ -2281,12 +2283,32 @@ fn catalog_with_commands_for(
     // `src/main.tsx:3079`). With no prompt source installed the list is empty,
     // so nothing is advertised.
     for command in mcp_prompt_commands(mcp_prompt_source().as_deref()) {
-        if claimed.insert(command.name.clone()) {
+        let mut command = command;
+        if claim_command(&mut claimed, &mut command) {
             commands.push(command);
         }
     }
     commands.sort_by(|left, right| left.name.cmp(&right.name));
     commands
+}
+
+/// Reserve a discovered command's invocation names without allowing a later
+/// entry to shadow an earlier name or alias.
+///
+/// The primary name is all-or-nothing: finding it already claimed drops the
+/// whole entry. Aliases are filtered instead, so a useful unique command is
+/// still advertised when one of its alternate spellings collides. This keeps
+/// typeahead output and dispatch in agreement: every displayed alias resolves
+/// to the same command that showed it.
+fn claim_command(claimed: &mut HashSet<String>, command: &mut DiscoveredCommand) -> bool {
+    if !claimed.insert(command.name.clone()) {
+        return false;
+    }
+    let name = command.name.clone();
+    command
+        .aliases
+        .retain(|alias| !alias.is_empty() && alias != &name && claimed.insert(alias.clone()));
+    true
 }
 
 /// Return the prompt-backed components that can be invoked as skills.
@@ -5390,6 +5412,56 @@ mod tests {
             CommandType::Prompt
         );
         assert_eq!(lookup_in(root.path(), "quit").unwrap().name, "exit");
+    }
+
+    #[test]
+    fn catalog_claims_aliases_so_a_displayed_spelling_cannot_resolve_elsewhere() {
+        let root = tempfile::tempdir().unwrap();
+        let command = |name: &str, aliases: &[&str]| DiscoveredCommand {
+            name: name.to_string(),
+            aliases: aliases.iter().map(|alias| (*alias).to_string()).collect(),
+            description: format!("{name} description"),
+            source: "project".to_string(),
+            kind: CommandType::Prompt,
+            availability: Availability::Ready,
+            argument_hint: None,
+        };
+        let catalog = catalog_with_commands_for(
+            &CommandContext::external_console(),
+            root.path(),
+            &[],
+            &[],
+            vec![
+                command("alias-owner", &["shared", "shadowed"]),
+                command("shadowed", &[]),
+                command("alias-peer", &["shared", "peer-only"]),
+            ],
+        );
+
+        let names: Vec<&str> = catalog.iter().map(|item| item.name.as_str()).collect();
+        assert!(names.contains(&"alias-owner"));
+        assert!(
+            !names.contains(&"shadowed"),
+            "a later primary name cannot steal an earlier alias"
+        );
+        let peer = catalog
+            .iter()
+            .find(|item| item.name == "alias-peer")
+            .expect("the command with one colliding alias stays available");
+        assert_eq!(
+            peer.aliases,
+            vec!["peer-only".to_string()],
+            "only the unambiguous alias is advertised"
+        );
+        let owner = catalog
+            .iter()
+            .find(|item| item.name == "alias-owner")
+            .unwrap();
+        assert_eq!(
+            owner.aliases,
+            vec!["shared".to_string(), "shadowed".to_string()],
+            "the first claimant keeps every distinct alias"
+        );
     }
 
     #[test]

@@ -96,6 +96,11 @@ pub const STATS_CACHE_FILENAME: &str = "stats-cache.json";
 /// `MAX_JSONL_READ_BYTES` (`src/utils/json.ts:192`). Above this legacy reads
 /// the last 100 MiB and drops the first partial line.
 const MAX_JSONL_READ_BYTES: u64 = 100 * 1024 * 1024;
+
+/// One corrupt record must not force the stats pass to allocate and JSON-parse
+/// an arbitrarily large line. Records above this bound are skipped while the
+/// rest of the session still contributes.
+const MAX_JSONL_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// `SYNTHETIC_MODEL` (`src/utils/messages.ts:300`).
 pub const SYNTHETIC_MODEL: &str = "<synthetic>";
 
@@ -403,6 +408,8 @@ fn read_jsonl_entries(path: &Path) -> std::io::Result<Vec<Value>> {
             let line = line.trim();
             if line.is_empty() {
                 None
+            } else if line.len() > MAX_JSONL_LINE_BYTES {
+                None
             } else {
                 serde_json::from_str(line).ok()
             }
@@ -416,6 +423,8 @@ pub fn process_session_files(
     options: &ProcessOptions,
     clock: &dyn StatsClock,
 ) -> ProcessedStats {
+    let mut session_files = session_files.to_vec();
+    session_files.sort();
     let mut daily_activity: BTreeMap<String, DailyActivity> = BTreeMap::new();
     let mut daily_model_tokens: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     let mut session_stats = Vec::new();
@@ -424,7 +433,7 @@ pub fn process_session_files(
     let mut total_speculation_time_saved_ms = 0u64;
     let mut model_usage: BTreeMap<String, ModelUsage> = BTreeMap::new();
 
-    for session_file in session_files {
+    for session_file in &session_files {
         // `stats.ts:143-160`: with a lower bound, skip files whose mtime date
         // is already before it. A failed stat falls through to the full read,
         // and the canonical date filter below still applies.
@@ -451,7 +460,8 @@ pub fn process_session_files(
             if is_transcript_entry(entry) {
                 messages.push(entry);
             } else if entry.get("type").and_then(Value::as_str) == Some("speculation-accept") {
-                total_speculation_time_saved_ms += json_u64(entry.get("timeSavedMs"));
+                total_speculation_time_saved_ms = total_speculation_time_saved_ms
+                    .saturating_add(json_u64(entry.get("timeSavedMs")));
             }
         }
 
@@ -539,12 +549,15 @@ pub fn process_session_files(
                 message_count: main_messages.len() as u64,
                 timestamp: first_timestamp_text,
             });
-            total_messages += main_messages.len() as u64;
-            activity.session_count += 1;
-            activity.message_count += main_messages.len() as u64;
-            *hour_counts
+            total_messages = total_messages.saturating_add(main_messages.len() as u64);
+            activity.session_count = activity.session_count.saturating_add(1);
+            activity.message_count = activity
+                .message_count
+                .saturating_add(main_messages.len() as u64);
+            let hour = hour_counts
                 .entry(clock.local_hour(&first_timestamp))
-                .or_default() += 1;
+                .or_default();
+            *hour = hour.saturating_add(1);
         }
 
         if !is_subagent_file || daily_activity.contains_key(&date_key) {
@@ -564,7 +577,7 @@ pub fn process_session_files(
                     if block.get("type").and_then(Value::as_str) == Some("tool_use")
                         && let Some(activity) = daily_activity.get_mut(&date_key)
                     {
-                        activity.tool_call_count += 1;
+                        activity.tool_call_count = activity.tool_call_count.saturating_add(1);
                     }
                 }
             }
@@ -593,7 +606,7 @@ pub fn process_session_files(
                 .cache_creation_input_tokens
                 .saturating_add(json_u64(usage.get("cache_creation_input_tokens")));
 
-            let total_tokens = input_tokens + output_tokens;
+            let total_tokens = input_tokens.saturating_add(output_tokens);
             if total_tokens > 0 {
                 let day_tokens = daily_model_tokens.entry(date_key.clone()).or_default();
                 let entry = day_tokens.entry(model.to_owned()).or_default();
@@ -824,9 +837,9 @@ pub fn merge_cache_with_new_stats(
     for day in &new_stats.daily_activity {
         match daily_activity.get_mut(&day.date) {
             Some(entry) => {
-                entry.message_count += day.message_count;
-                entry.session_count += day.session_count;
-                entry.tool_call_count += day.tool_call_count;
+                entry.message_count = entry.message_count.saturating_add(day.message_count);
+                entry.session_count = entry.session_count.saturating_add(day.session_count);
+                entry.tool_call_count = entry.tool_call_count.saturating_add(day.tool_call_count);
             }
             None => {
                 daily_activity.insert(day.date.clone(), day.clone());
@@ -856,13 +869,13 @@ pub fn merge_cache_with_new_stats(
     let model_usage = merge_model_usage(&existing_cache.model_usage, &new_stats.model_usage);
     let hour_counts = merge_hour_counts(&existing_cache.hour_counts, &new_stats.hour_counts);
 
-    let total_sessions = existing_cache.total_sessions + new_stats.session_stats.len() as u64;
-    let total_messages = existing_cache.total_messages
-        + new_stats
-            .session_stats
-            .iter()
-            .map(|session| session.message_count)
-            .sum::<u64>();
+    let total_sessions = existing_cache
+        .total_sessions
+        .saturating_add(new_stats.session_stats.len() as u64);
+    let new_messages = new_stats.session_stats.iter().fold(0u64, |total, session| {
+        total.saturating_add(session.message_count)
+    });
+    let total_messages = existing_cache.total_messages.saturating_add(new_messages);
 
     let longest_session = pick_longest_session(
         existing_cache.longest_session.as_ref(),
@@ -906,8 +919,9 @@ pub fn merge_cache_with_new_stats(
         longest_session,
         first_session_date,
         hour_counts,
-        total_speculation_time_saved_ms: existing_cache.total_speculation_time_saved_ms
-            + new_stats.total_speculation_time_saved_ms,
+        total_speculation_time_saved_ms: existing_cache
+            .total_speculation_time_saved_ms
+            .saturating_add(new_stats.total_speculation_time_saved_ms),
         shot_distribution,
     }
 }
@@ -920,11 +934,17 @@ fn merge_model_usage(
     for (model, usage) in incoming {
         match merged.get_mut(model) {
             Some(current) => {
-                current.input_tokens += usage.input_tokens;
-                current.output_tokens += usage.output_tokens;
-                current.cache_read_input_tokens += usage.cache_read_input_tokens;
-                current.cache_creation_input_tokens += usage.cache_creation_input_tokens;
-                current.web_search_requests += usage.web_search_requests;
+                current.input_tokens = current.input_tokens.saturating_add(usage.input_tokens);
+                current.output_tokens = current.output_tokens.saturating_add(usage.output_tokens);
+                current.cache_read_input_tokens = current
+                    .cache_read_input_tokens
+                    .saturating_add(usage.cache_read_input_tokens);
+                current.cache_creation_input_tokens = current
+                    .cache_creation_input_tokens
+                    .saturating_add(usage.cache_creation_input_tokens);
+                current.web_search_requests = current
+                    .web_search_requests
+                    .saturating_add(usage.web_search_requests);
                 current.cost_usd += usage.cost_usd;
                 current.context_window = current.context_window.max(usage.context_window);
                 current.max_output_tokens = current.max_output_tokens.max(usage.max_output_tokens);
@@ -944,7 +964,7 @@ fn merge_hour_counts(
     let mut merged = existing.clone();
     for (hour, count) in incoming {
         let total = merged.entry(*hour).or_default();
-        *total += count;
+        *total = total.saturating_add(*count);
     }
     merged
 }
@@ -959,7 +979,7 @@ fn merge_shot_distribution(
     let mut merged = existing.cloned().unwrap_or_default();
     for (count, sessions) in incoming.into_iter().flatten() {
         let total = merged.entry(*count).or_default();
-        *total += sessions;
+        *total = total.saturating_add(*sessions);
     }
     Some(merged)
 }
@@ -1009,9 +1029,10 @@ fn cache_to_stats(
         for day in &today_stats.daily_activity {
             match daily_activity.get_mut(&day.date) {
                 Some(entry) => {
-                    entry.message_count += day.message_count;
-                    entry.session_count += day.session_count;
-                    entry.tool_call_count += day.tool_call_count;
+                    entry.message_count = entry.message_count.saturating_add(day.message_count);
+                    entry.session_count = entry.session_count.saturating_add(day.session_count);
+                    entry.tool_call_count =
+                        entry.tool_call_count.saturating_add(day.tool_call_count);
                 }
                 None => {
                     daily_activity.insert(day.date.clone(), day.clone());
@@ -1033,11 +1054,12 @@ fn cache_to_stats(
         }
         model_usage = merge_model_usage(&model_usage, &today_stats.model_usage);
         hour_counts = merge_hour_counts(&hour_counts, &today_stats.hour_counts);
-        total_sessions += today_stats.session_stats.len() as u64;
-        total_messages += today_stats.total_messages;
+        total_sessions = total_sessions.saturating_add(today_stats.session_stats.len() as u64);
+        total_messages = total_messages.saturating_add(today_stats.total_messages);
         longest_session =
             pick_longest_session(longest_session.as_ref(), &today_stats.session_stats);
-        total_speculation_time_saved_ms += today_stats.total_speculation_time_saved_ms;
+        total_speculation_time_saved_ms = total_speculation_time_saved_ms
+            .saturating_add(today_stats.total_speculation_time_saved_ms);
 
         for session in &today_stats.session_stats {
             if first_session_date
@@ -1174,7 +1196,9 @@ pub fn processed_stats_to_claude_code_stats(
     };
 
     if let Some(distribution) = &stats.shot_distribution {
-        let total_with_shots: u64 = distribution.values().sum();
+        let total_with_shots = distribution
+            .values()
+            .fold(0u64, |total, count| total.saturating_add(*count));
         result.shot_distribution = Some(distribution.clone());
         result.one_shot_rate = Some(if total_with_shots > 0 {
             ((distribution.get(&1).copied().unwrap_or(0) as f64 / total_with_shots as f64) * 100.0)
@@ -1687,6 +1711,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn missing_files_and_oversized_records_do_not_abort_the_stats_pass() {
+        let root = tempfile::tempdir().unwrap();
+        let projects = root.path().join("projects");
+        let valid = write_session(
+            &projects,
+            "project-a",
+            "valid",
+            &[
+                user("2026-08-05T10:00:00.000Z"),
+                assistant("2026-08-05T10:05:00.000Z", "model-a", 10, 5),
+            ],
+        );
+        let mixed = projects.join("project-a").join("mixed.jsonl");
+        let huge = "x".repeat(MAX_JSONL_LINE_BYTES + 64);
+        let body = format!(
+            "{}\n{huge}\n{}\n",
+            user("2026-08-05T11:00:00.000Z"),
+            assistant("2026-08-05T11:05:00.000Z", "model-a", 7, 3)
+        );
+        fs::write(&mixed, body).unwrap();
+        let missing = projects.join("project-a").join("missing.jsonl");
+
+        let clock = FixedClock::utc();
+        let processed = process_session_files(
+            &[missing, mixed.clone(), valid],
+            &ProcessOptions::default(),
+            &clock,
+        );
+        assert_eq!(processed.total_messages, 4);
+        assert_eq!(processed.session_stats.len(), 2);
+        assert_eq!(
+            processed
+                .model_usage
+                .get("model-a")
+                .map(|usage| (usage.input_tokens, usage.output_tokens)),
+            Some((17, 8))
+        );
+    }
+
+    #[test]
+    fn session_processing_order_is_deterministic_for_equal_timestamps() {
+        let root = tempfile::tempdir().unwrap();
+        let projects = root.path().join("projects");
+        let b = write_session(
+            &projects,
+            "project-a",
+            "session-b",
+            &[user("2026-08-05T10:00:00.000Z")],
+        );
+        let a = write_session(
+            &projects,
+            "project-a",
+            "session-a",
+            &[user("2026-08-05T10:00:00.000Z")],
+        );
+        let clock = FixedClock::utc();
+
+        let forward =
+            process_session_files(&[a.clone(), b.clone()], &ProcessOptions::default(), &clock);
+        let reverse = process_session_files(&[b, a], &ProcessOptions::default(), &clock);
+        let ids = |stats: &ProcessedStats| {
+            stats
+                .session_stats
+                .iter()
+                .map(|session| session.session_id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&forward), ids(&reverse));
+        assert_eq!(ids(&forward), ["session-a", "session-b"]);
+    }
+
     /// `calculateStreaks` (`stats.ts:853-931`): the current run is counted
     /// backwards from the anchor; the longest run keeps the first maximum on a
     /// tie because the legacy reducer only replaces on strict `>`.
@@ -2108,6 +2204,117 @@ mod tests {
             "first hour wins a count tie (numeric key order)"
         );
         assert_eq!(stats.total_speculation_time_saved_ms, 1234);
+    }
+
+    #[test]
+    fn cache_merges_saturate_instead_of_overflowing() {
+        let mut cache = empty_stats_cache();
+        cache.total_sessions = u64::MAX;
+        cache.total_messages = u64::MAX;
+        cache.total_speculation_time_saved_ms = u64::MAX;
+        cache.hour_counts.insert(9, u64::MAX);
+        cache.daily_activity.push(DailyActivity {
+            date: "2026-08-05".into(),
+            message_count: u64::MAX,
+            session_count: u64::MAX,
+            tool_call_count: u64::MAX,
+        });
+        cache.daily_model_tokens.push(DailyModelTokens {
+            date: "2026-08-05".into(),
+            tokens_by_model: BTreeMap::from([("model-a".into(), u64::MAX)]),
+        });
+        cache.model_usage.insert(
+            "model-a".into(),
+            ModelUsage {
+                input_tokens: u64::MAX,
+                output_tokens: u64::MAX,
+                cache_read_input_tokens: u64::MAX,
+                cache_creation_input_tokens: u64::MAX,
+                web_search_requests: u64::MAX,
+                ..ModelUsage::default()
+            },
+        );
+
+        let mut incoming = ProcessedStats::default();
+        incoming.total_messages = 5;
+        incoming.total_speculation_time_saved_ms = 5;
+        incoming.hour_counts.insert(9, 5);
+        incoming.session_stats.push(SessionStats {
+            session_id: "new".into(),
+            duration: 1,
+            message_count: 5,
+            timestamp: "2026-08-05T10:00:00.000Z".into(),
+        });
+        incoming.daily_activity.push(DailyActivity {
+            date: "2026-08-05".into(),
+            message_count: 5,
+            session_count: 5,
+            tool_call_count: 5,
+        });
+        incoming.daily_model_tokens.push(DailyModelTokens {
+            date: "2026-08-05".into(),
+            tokens_by_model: BTreeMap::from([("model-a".into(), 5)]),
+        });
+        incoming.model_usage.insert(
+            "model-a".into(),
+            ModelUsage {
+                input_tokens: 5,
+                output_tokens: 5,
+                cache_read_input_tokens: 5,
+                cache_creation_input_tokens: 5,
+                web_search_requests: 5,
+                ..ModelUsage::default()
+            },
+        );
+
+        let merged = merge_cache_with_new_stats(&cache, &incoming, "2026-08-05");
+        assert_eq!(merged.total_sessions, u64::MAX);
+        assert_eq!(merged.total_messages, u64::MAX);
+        assert_eq!(merged.total_speculation_time_saved_ms, u64::MAX);
+        assert_eq!(merged.hour_counts[&9], u64::MAX);
+        assert_eq!(merged.daily_activity[0].message_count, u64::MAX);
+        assert_eq!(merged.daily_activity[0].session_count, u64::MAX);
+        assert_eq!(merged.daily_activity[0].tool_call_count, u64::MAX);
+        assert_eq!(
+            merged.daily_model_tokens[0].tokens_by_model["model-a"],
+            u64::MAX
+        );
+        let usage = &merged.model_usage["model-a"];
+        assert_eq!(usage.input_tokens, u64::MAX);
+        assert_eq!(usage.output_tokens, u64::MAX);
+        assert_eq!(usage.cache_read_input_tokens, u64::MAX);
+        assert_eq!(usage.cache_creation_input_tokens, u64::MAX);
+        assert_eq!(usage.web_search_requests, u64::MAX);
+    }
+
+    #[test]
+    fn token_totals_saturate_with_extreme_usage_numbers() {
+        let root = tempfile::tempdir().unwrap();
+        let projects = root.path().join("projects");
+        write_session(
+            &projects,
+            "project-a",
+            "extreme",
+            &[
+                user("2026-08-05T10:00:00.000Z"),
+                assistant("2026-08-05T10:01:00.000Z", "model-a", u64::MAX, u64::MAX),
+            ],
+        );
+        let processed = process_session_files(
+            &[projects.join("project-a").join("extreme.jsonl")],
+            &ProcessOptions {
+                from_date: Some("2026-08-05".into()),
+                to_date: Some("2026-08-05".into()),
+            },
+            &FixedClock::utc(),
+        );
+        assert_eq!(
+            processed.daily_model_tokens[0].tokens_by_model["model-a"],
+            u64::MAX
+        );
+        let usage = &processed.model_usage["model-a"];
+        assert_eq!(usage.input_tokens, u64::MAX);
+        assert_eq!(usage.output_tokens, u64::MAX);
     }
 
     /// A cache whose `lastComputedDate` is already yesterday is current: the
