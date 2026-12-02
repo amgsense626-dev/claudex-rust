@@ -4305,6 +4305,7 @@ fn install_child_runner(
             ..RichOptions::default()
         },
     );
+    refresh_busy_effort(client, registry);
     Ok(())
 }
 

@@ -4423,9 +4423,21 @@ impl ApiClient {
             ProviderKind::Gemini => {
                 let thinking = wire.pointer("/generationConfig/thinkingConfig");
                 let Some(thinking) = thinking else {
-                    return E::Off;
+                    if explicitly_off || requested_level == Some("none") {
+                        return E::Off;
+                    }
+                    if requested_level.is_some() || requested_budget {
+                        return E::Unavailable;
+                    }
+                    return E::Auto;
                 };
                 let budget = thinking.get("thinkingBudget").and_then(Value::as_u64);
+                if requested_budget && budget.is_none() {
+                    // Gemini maps named effort to a thinking budget. A bare
+                    // caller-supplied budget has no Gemini encoding, so an
+                    // `includeThoughts`-only config did not honor it.
+                    return E::Unavailable;
+                }
                 plan(None, budget)
             }
             ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => {
@@ -4440,7 +4452,16 @@ impl ApiClient {
                     if explicitly_off || requested_level == Some("none") {
                         return E::Off;
                     }
+                    if requested_level.is_some() || requested_budget {
+                        return E::Unavailable;
+                    }
                     return E::Auto;
+                }
+                if level.is_none() && requested_level.is_some_and(|level| level != "none") {
+                    // Thinking can still be enabled for a model that does not
+                    // support `output_config.effort`; the numeric budget does
+                    // not mean the requested level reached the wire.
+                    return E::Unavailable;
                 }
                 if level.as_deref() == Some("none") {
                     return E::Off;

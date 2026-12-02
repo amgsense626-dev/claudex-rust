@@ -1480,9 +1480,12 @@ impl ChatThinking {
         } else {
             None
         };
-        let level = match effort.filter(|level| {
-            *level == "max" || supports_effort(model, ProviderKind::OpenAiChat, gates)
-        }) {
+        // Every named level, including `max`, goes through the same capability
+        // gate as the standard Chat/Responses encoder. A special `max` bypass
+        // used to put a level on gateway wires whose report already knew the
+        // model could not use it.
+        let level = match effort.filter(|_| supports_effort(model, ProviderKind::OpenAiChat, gates))
+        {
             Some("low") => Some("low"),
             Some("medium") => Some("medium"),
             Some("high") => Some("high"),

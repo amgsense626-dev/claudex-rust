@@ -86,7 +86,7 @@ impl EffortReport {
             Self::RequestedWithBudget { level, tokens } => {
                 format!("Request effort: {level}. Requested thinking budget: {tokens} tokens. The provider decides how to apply them.")
             }
-            Self::Budget(n) => format!("Requested thinking budget: {n} tokens."),
+            Self::Budget(n) => format!("Thinking budget on the wire: {n} tokens."),
             Self::SwitchOnly => {
                 "Thinking switch only; the provider controls effort. No level is sent.".into()
             }
@@ -401,9 +401,7 @@ pub(super) fn rebuild_request_budget(
     if let Some(budget) =
         super::providers::effective_thinking_budget(kind, model, max_tokens, options)?
     {
-        *wire
-            .pointer_mut(field)
-            .expect("budget pointer just read") = json!(budget);
+        *wire.pointer_mut(field).expect("budget pointer just read") = json!(budget);
     }
     Ok(())
 }
@@ -644,7 +642,6 @@ mod tests {
         };
         for (format, base, model) in [
             (ApiFormat::Openai, "https://api.openai.com/v1", "gpt-5.4"),
-            (ApiFormat::Openai, "https://api.openai.com/v1", "gpt-4o"),
             (
                 ApiFormat::Openai,
                 "https://api.openai.com/v1",
@@ -676,6 +673,590 @@ mod tests {
             } else {
                 assert_eq!(wire["reasoning"]["effort"], "max", "{model}: {wire}");
             }
+        }
+
+        let mut settings =
+            local_client(ApiFormat::Openai, "https://api.openai.com/v1".into()).settings_snapshot();
+        settings.model = "gpt-4o".into();
+        let client = ApiClient::new(settings).unwrap();
+        let body = client
+            .rich_request_body(&messages, &options, false)
+            .unwrap();
+        let wire = built_request_body(
+            client
+                .request(&body, false, true, Some(&options), None)
+                .unwrap(),
+        );
+        assert!(wire.get("reasoning_effort").is_none(), "{wire}");
+        assert_eq!(client.effort_report(&options), EffortReport::Unavailable);
+    }
+
+    #[test]
+    fn effort_wire_matrix_covers_every_provider_level_and_report() {
+        use super::super::tests::{built_request_body, local_client};
+        use crate::api::{ApiClient, ProviderKind, RichMessage, StaticTokenSigner};
+        use crate::config::ApiFormat;
+        use std::sync::Arc;
+
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ("MAX_THINKING_TOKENS", ""),
+        ]);
+        let messages = [RichMessage::user("effort matrix")];
+
+        fn client(kind: ProviderKind, model: &str, base: &str) -> ApiClient {
+            let format = match kind {
+                ProviderKind::OpenAiResponses => ApiFormat::OpenaiResponses,
+                ProviderKind::Anthropic
+                | ProviderKind::Bedrock
+                | ProviderKind::Vertex
+                | ProviderKind::Gemini => ApiFormat::Anthropic,
+                ProviderKind::OpenAiChat => ApiFormat::Openai,
+            };
+            let mut settings = local_client(format, base.into()).settings_snapshot();
+            settings.model = model.into();
+            settings.max_tokens = Some(32_000);
+            let mut client = ApiClient::new_for_provider(settings, kind).unwrap();
+            if matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex) {
+                client
+                    .set_request_signer(Arc::new(StaticTokenSigner::new("matrix-token").unwrap()));
+            }
+            client
+        }
+
+        fn wire_for(client: &ApiClient, messages: &[RichMessage], options: &RichOptions) -> Value {
+            let body = client.rich_request_body(messages, options, false).unwrap();
+            built_request_body(
+                client
+                    .request(&body, false, true, Some(options), None)
+                    .unwrap(),
+            )
+        }
+
+        fn wire_level(kind: ProviderKind, wire: &Value) -> Option<String> {
+            let raw = match kind {
+                ProviderKind::OpenAiChat => wire.get("reasoning_effort"),
+                ProviderKind::OpenAiResponses => wire.pointer("/reasoning/effort"),
+                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => {
+                    wire.pointer("/output_config/effort")
+                }
+                ProviderKind::Gemini => None,
+            };
+            raw.and_then(Value::as_str).map(str::to_owned)
+        }
+
+        fn wire_budget(kind: ProviderKind, wire: &Value) -> Option<u64> {
+            match kind {
+                ProviderKind::OpenAiChat => wire.get("thinking_budget"),
+                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => {
+                    wire.pointer("/thinking/budget_tokens")
+                }
+                ProviderKind::Gemini => {
+                    wire.pointer("/generationConfig/thinkingConfig/thinkingBudget")
+                }
+                ProviderKind::OpenAiResponses => None,
+            }
+            .and_then(Value::as_u64)
+        }
+
+        fn wire_enabled(kind: ProviderKind, wire: &Value) -> Option<bool> {
+            (kind == ProviderKind::OpenAiChat)
+                .then(|| wire.get("enable_thinking").and_then(Value::as_bool))
+                .flatten()
+        }
+
+        let options = |level: Option<&str>| RichOptions {
+            reasoning_effort: level.map(str::to_owned),
+            thinking_mode: Some("adaptive".into()),
+            ..Default::default()
+        };
+        let budgeted = |level: &str, tokens: u64| RichOptions {
+            reasoning_effort: Some(level.into()),
+            thinking_mode: Some("enabled".into()),
+            thinking_budget_tokens: Some(tokens),
+            ..Default::default()
+        };
+        // Standard Chat: the exact `reasoning_effort` field, its absence on
+        // unsupported models, and the report that describes each request.
+        for (model, supported) in [("gpt-5.4", true), ("gpt-4o", false)] {
+            let client = client(ProviderKind::OpenAiChat, model, "https://api.openai.com/v1");
+            for level in ["low", "medium", "high", "max"] {
+                let config = options(Some(level));
+                let wire = wire_for(&client, &messages, &config);
+                if supported {
+                    assert_eq!(
+                        wire_level(ProviderKind::OpenAiChat, &wire).as_deref(),
+                        Some(level)
+                    );
+                    assert_eq!(
+                        client.effort_report(&config),
+                        EffortReport::Requested(level.into()),
+                        "{model}/{level}: {wire}"
+                    );
+                } else {
+                    assert!(
+                        wire_level(ProviderKind::OpenAiChat, &wire).is_none(),
+                        "{wire}"
+                    );
+                    assert_eq!(
+                        client.effort_report(&config),
+                        EffortReport::Unavailable,
+                        "{model}/{level}: {wire}"
+                    );
+                }
+            }
+            for (label, config, wanted) in [
+                ("none", options(Some("none")), EffortReport::Off),
+                ("auto", options(None), EffortReport::Auto),
+            ] {
+                let wire = wire_for(&client, &messages, &config);
+                if label == "none" && supported {
+                    assert_eq!(
+                        wire_level(ProviderKind::OpenAiChat, &wire).as_deref(),
+                        Some("none"),
+                        "{wire}"
+                    );
+                } else {
+                    assert!(
+                        wire_level(ProviderKind::OpenAiChat, &wire).is_none(),
+                        "{wire}"
+                    );
+                }
+                assert_eq!(
+                    client.effort_report(&config),
+                    wanted,
+                    "{model}/{label}: {wire}"
+                );
+            }
+        }
+
+        // Gateway Chat: levels are visible and `max` now follows the same
+        // capability gate as every other level.
+        for (model, supported) in [("gateway-model", true), ("gpt-4o", false)] {
+            let client = client(ProviderKind::OpenAiChat, model, "http://127.0.0.1:9");
+            for level in ["low", "medium", "high", "max"] {
+                let config = options(Some(level));
+                let wire = wire_for(&client, &messages, &config);
+                assert_eq!(wire_enabled(ProviderKind::OpenAiChat, &wire), Some(true));
+                if supported {
+                    assert_eq!(
+                        wire_level(ProviderKind::OpenAiChat, &wire).as_deref(),
+                        Some(level)
+                    );
+                    assert_eq!(
+                        client.effort_report(&config),
+                        EffortReport::Requested(level.into())
+                    );
+                } else {
+                    assert!(
+                        wire_level(ProviderKind::OpenAiChat, &wire).is_none(),
+                        "{wire}"
+                    );
+                    assert_eq!(client.effort_report(&config), EffortReport::Unavailable);
+                }
+            }
+            let none = options(Some("none"));
+            let wire = wire_for(&client, &messages, &none);
+            assert_eq!(wire_enabled(ProviderKind::OpenAiChat, &wire), Some(false));
+            assert_eq!(client.effort_report(&none), EffortReport::Off);
+            let auto = options(None);
+            let wire = wire_for(&client, &messages, &auto);
+            assert_eq!(wire_enabled(ProviderKind::OpenAiChat, &wire), Some(true));
+            assert!(
+                wire_level(ProviderKind::OpenAiChat, &wire).is_none(),
+                "{wire}"
+            );
+            assert_eq!(client.effort_report(&auto), EffortReport::Auto);
+        }
+
+        let gateway = client(
+            ProviderKind::OpenAiChat,
+            "gateway-model",
+            "http://127.0.0.1:9",
+        );
+        let wire_value = wire_for(&gateway, &messages, &budgeted("high", 2048));
+        assert_eq!(
+            wire_level(ProviderKind::OpenAiChat, &wire_value).as_deref(),
+            Some("high")
+        );
+        assert_eq!(
+            wire_budget(ProviderKind::OpenAiChat, &wire_value),
+            Some(2048)
+        );
+        assert_eq!(
+            gateway.effort_report(&budgeted("high", 2048)),
+            EffortReport::RequestedWithBudget {
+                level: "high".into(),
+                tokens: 2048
+            }
+        );
+        let unsupported_gateway = client(ProviderKind::OpenAiChat, "gpt-4o", "http://127.0.0.1:9");
+        let wire_value = wire_for(&unsupported_gateway, &messages, &budgeted("high", 2048));
+        assert!(
+            wire_level(ProviderKind::OpenAiChat, &wire_value).is_none(),
+            "{wire_value}"
+        );
+        assert_eq!(
+            wire_budget(ProviderKind::OpenAiChat, &wire_value),
+            Some(2048),
+            "{wire_value}"
+        );
+        assert_eq!(
+            unsupported_gateway.effort_report(&budgeted("high", 2048)),
+            EffortReport::Budget(2048)
+        );
+
+        // Responses: standard Chat/Responses now agree on levels and
+        // unsupported-model behaviour.
+        for (model, supported) in [("gpt-5.4", true), ("gpt-4o", false)] {
+            let client = client(
+                ProviderKind::OpenAiResponses,
+                model,
+                "https://api.openai.com/v1",
+            );
+            for level in ["low", "medium", "high", "max"] {
+                let config = options(Some(level));
+                let wire = wire_for(&client, &messages, &config);
+                if supported {
+                    assert_eq!(
+                        wire_level(ProviderKind::OpenAiResponses, &wire).as_deref(),
+                        Some(level)
+                    );
+                    assert_eq!(
+                        wire.pointer("/reasoning/summary"),
+                        Some(&json!("auto")),
+                        "{wire}"
+                    );
+                    assert_eq!(
+                        client.effort_report(&config),
+                        EffortReport::Requested(level.into())
+                    );
+                } else {
+                    assert!(
+                        wire_level(ProviderKind::OpenAiResponses, &wire).is_none(),
+                        "{wire}"
+                    );
+                    assert_eq!(client.effort_report(&config), EffortReport::Unavailable);
+                }
+            }
+            for (label, config, wanted) in [
+                ("none", options(Some("none")), EffortReport::Off),
+                ("auto", options(None), EffortReport::Auto),
+            ] {
+                let wire = wire_for(&client, &messages, &config);
+                if label == "none" && supported {
+                    assert_eq!(
+                        wire_level(ProviderKind::OpenAiResponses, &wire).as_deref(),
+                        Some("none"),
+                        "{wire}"
+                    );
+                } else {
+                    assert!(
+                        wire_level(ProviderKind::OpenAiResponses, &wire).is_none(),
+                        "{wire}"
+                    );
+                }
+                assert_eq!(
+                    client.effort_report(&config),
+                    wanted,
+                    "{model}/{label}: {wire}"
+                );
+            }
+        }
+
+        // Anthropic-family wires: a directly supported level, an
+        // effort-unsupported model that still enables thinking, and a model
+        // with neither capability.
+        for (kind, model, base) in [
+            (
+                ProviderKind::Anthropic,
+                "claude-opus-4-6",
+                "https://api.anthropic.com",
+            ),
+            (
+                ProviderKind::Bedrock,
+                "claude-sonnet-4-6",
+                "https://bedrock-runtime.us-east-1.amazonaws.com",
+            ),
+            (
+                ProviderKind::Vertex,
+                "claude-sonnet-4-6",
+                "https://us-central1-aiplatform.googleapis.com",
+            ),
+        ] {
+            let client = client(kind, model, base);
+            for level in ["low", "medium", "high", "max"] {
+                let config = options(Some(level));
+                let wire = wire_for(&client, &messages, &config);
+                assert_eq!(wire_level(kind, &wire).as_deref(), Some(level), "{wire}");
+                assert_eq!(wire_budget(kind, &wire), None, "{wire}");
+                assert_eq!(
+                    client.effort_report(&config),
+                    EffortReport::Requested(level.into())
+                );
+            }
+            let none = options(Some("none"));
+            let wire = wire_for(&client, &messages, &none);
+            assert!(wire_level(kind, &wire).is_none() && wire_budget(kind, &wire).is_none());
+            assert_eq!(client.effort_report(&none), EffortReport::Off);
+            let auto = options(None);
+            let wire = wire_for(&client, &messages, &auto);
+            assert!(wire_level(kind, &wire).is_none(), "{wire}");
+            assert_eq!(client.effort_report(&auto), EffortReport::Auto);
+        }
+
+        for (model, generated_budget) in [
+            ("claude-sonnet-4-5", Some(31_999)),
+            ("claude-haiku-4-5", Some(31_999)),
+            ("claude-3-haiku", None),
+        ] {
+            let client = client(ProviderKind::Anthropic, model, "https://api.anthropic.com");
+            for level in ["low", "medium", "high", "max"] {
+                let config = options(Some(level));
+                let wire = wire_for(&client, &messages, &config);
+                assert!(
+                    wire_level(ProviderKind::Anthropic, &wire).is_none(),
+                    "{model}/{level}: {wire}"
+                );
+                assert_eq!(
+                    wire_budget(ProviderKind::Anthropic, &wire),
+                    generated_budget
+                );
+                assert_eq!(
+                    client.effort_report(&config),
+                    EffortReport::Unavailable,
+                    "{model}/{level}: {wire}"
+                );
+            }
+            let none = options(Some("none"));
+            let wire = wire_for(&client, &messages, &none);
+            assert!(wire_level(ProviderKind::Anthropic, &wire).is_none());
+            assert!(wire_budget(ProviderKind::Anthropic, &wire).is_none());
+            assert_eq!(client.effort_report(&none), EffortReport::Off);
+            let auto = options(None);
+            let wire = wire_for(&client, &messages, &auto);
+            assert!(
+                wire_level(ProviderKind::Anthropic, &wire).is_none(),
+                "{wire}"
+            );
+            assert_eq!(
+                client.effort_report(&auto),
+                generated_budget.map_or(EffortReport::Auto, EffortReport::Budget),
+                "{model}: {wire}"
+            );
+        }
+
+        let opus = client(
+            ProviderKind::Anthropic,
+            "claude-opus-4-6",
+            "https://api.anthropic.com",
+        );
+        let wire_value = wire_for(&opus, &messages, &budgeted("high", 2048));
+        assert_eq!(
+            wire_level(ProviderKind::Anthropic, &wire_value).as_deref(),
+            Some("high")
+        );
+        assert_eq!(wire_budget(ProviderKind::Anthropic, &wire_value), None);
+        assert_eq!(
+            opus.effort_report(&budgeted("high", 2048)),
+            EffortReport::Requested("high".into())
+        );
+        let sonnet = client(
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-5",
+            "https://api.anthropic.com",
+        );
+        let wire_value = wire_for(&sonnet, &messages, &budgeted("high", 2048));
+        assert!(wire_level(ProviderKind::Anthropic, &wire_value).is_none());
+        assert_eq!(
+            wire_budget(ProviderKind::Anthropic, &wire_value),
+            Some(2048)
+        );
+        assert_eq!(
+            sonnet.effort_report(&budgeted("high", 2048)),
+            EffortReport::Unavailable
+        );
+
+        // Gemini: every named level maps onto its fixed budget ladder. A
+        // model with no thinking support must report Unavailable rather than
+        // pretending the user explicitly disabled thinking.
+        let gemini = client(
+            ProviderKind::Gemini,
+            "gemini-2.5-pro",
+            "https://generativelanguage.googleapis.com",
+        );
+        for (level, tokens) in [
+            ("low", 1024u64),
+            ("medium", 4096),
+            ("high", 8192),
+            ("max", 8192),
+        ] {
+            let config = options(Some(level));
+            let wire = wire_for(&gemini, &messages, &config);
+            assert_eq!(
+                wire_budget(ProviderKind::Gemini, &wire),
+                Some(tokens),
+                "{level}: {wire}"
+            );
+            assert_eq!(gemini.effort_report(&config), EffortReport::Budget(tokens));
+        }
+        for (label, config, wanted) in [
+            ("none", options(Some("none")), EffortReport::Off),
+            ("auto", options(None), EffortReport::Auto),
+        ] {
+            let wire = wire_for(&gemini, &messages, &config);
+            assert!(wire_budget(ProviderKind::Gemini, &wire).is_none(), "{wire}");
+            assert_eq!(gemini.effort_report(&config), wanted, "{label}: {wire}");
+        }
+        let no_thinking = client(
+            ProviderKind::Gemini,
+            "claude-3-haiku",
+            "https://generativelanguage.googleapis.com",
+        );
+        for level in ["low", "medium", "high", "max"] {
+            let config = options(Some(level));
+            let wire = wire_for(&no_thinking, &messages, &config);
+            assert!(wire_budget(ProviderKind::Gemini, &wire).is_none(), "{wire}");
+            assert_eq!(
+                no_thinking.effort_report(&config),
+                EffortReport::Unavailable
+            );
+        }
+        let wire_value = wire_for(&no_thinking, &messages, &options(None));
+        assert!(
+            wire_budget(ProviderKind::Gemini, &wire_value).is_none(),
+            "{wire_value}"
+        );
+        assert_eq!(
+            no_thinking.effort_report(&options(None)),
+            EffortReport::Auto
+        );
+
+        let wire_value = wire_for(&gemini, &messages, &budgeted("high", 2048));
+        assert_eq!(wire_budget(ProviderKind::Gemini, &wire_value), Some(8192));
+        assert_eq!(
+            gemini.effort_report(&budgeted("high", 2048)),
+            EffortReport::Budget(8192)
+        );
+        let budget_only = RichOptions {
+            thinking_mode: Some("enabled".into()),
+            thinking_budget_tokens: Some(2048),
+            ..Default::default()
+        };
+        let wire_value = wire_for(&gemini, &messages, &budget_only);
+        assert!(
+            wire_budget(ProviderKind::Gemini, &wire_value).is_none(),
+            "{wire_value}"
+        );
+        assert_eq!(
+            gemini.effort_report(&budget_only),
+            EffortReport::Unavailable
+        );
+    }
+
+    #[test]
+    fn disabled_thinking_suppresses_effort_and_budget_on_every_wire() {
+        use super::super::tests::{built_request_body, local_client};
+        use crate::api::{ApiClient, ProviderKind, RichMessage, StaticTokenSigner};
+        use crate::config::ApiFormat;
+        use std::sync::Arc;
+
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_DISABLE_ADAPTIVE_THINKING", "0"),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ("MAX_THINKING_TOKENS", ""),
+        ]);
+        let options = RichOptions {
+            reasoning_effort: Some("high".into()),
+            thinking_mode: Some("disabled".into()),
+            thinking_budget_tokens: Some(2048),
+            ..Default::default()
+        };
+        for (kind, model, base) in [
+            (
+                ProviderKind::Anthropic,
+                "claude-opus-4-6",
+                "https://api.anthropic.com",
+            ),
+            (
+                ProviderKind::Bedrock,
+                "claude-sonnet-4-6",
+                "https://bedrock-runtime.us-east-1.amazonaws.com",
+            ),
+            (
+                ProviderKind::Vertex,
+                "claude-sonnet-4-6",
+                "https://us-central1-aiplatform.googleapis.com",
+            ),
+            (
+                ProviderKind::OpenAiChat,
+                "gpt-5.4",
+                "https://api.openai.com/v1",
+            ),
+            (ProviderKind::OpenAiChat, "gpt-5.4", "http://127.0.0.1:9"),
+            (
+                ProviderKind::OpenAiResponses,
+                "gpt-5.4",
+                "https://api.openai.com/v1",
+            ),
+            (
+                ProviderKind::Gemini,
+                "gemini-2.5-pro",
+                "https://generativelanguage.googleapis.com",
+            ),
+        ] {
+            let format = match kind {
+                ProviderKind::OpenAiResponses => ApiFormat::OpenaiResponses,
+                ProviderKind::OpenAiChat => ApiFormat::Openai,
+                _ => ApiFormat::Anthropic,
+            };
+            let mut settings = local_client(format, base.into()).settings_snapshot();
+            settings.model = model.into();
+            settings.max_tokens = Some(32_000);
+            let mut client = ApiClient::new_for_provider(settings, kind).unwrap();
+            if matches!(kind, ProviderKind::Bedrock | ProviderKind::Vertex) {
+                client
+                    .set_request_signer(Arc::new(StaticTokenSigner::new("matrix-token").unwrap()));
+            }
+            let body = client
+                .rich_request_body(&[RichMessage::user("disabled effort")], &options, false)
+                .unwrap();
+            let wire = built_request_body(
+                client
+                    .request(&body, false, true, Some(&options), None)
+                    .unwrap(),
+            );
+            let level = match kind {
+                ProviderKind::OpenAiChat => wire.get("reasoning_effort"),
+                ProviderKind::OpenAiResponses => wire.pointer("/reasoning/effort"),
+                ProviderKind::Anthropic | ProviderKind::Bedrock | ProviderKind::Vertex => {
+                    wire.pointer("/output_config/effort")
+                }
+                ProviderKind::Gemini => None,
+            }
+            .and_then(Value::as_str);
+            assert!(
+                level.is_none() || level == Some("none"),
+                "{kind:?} kept a disabled level: {wire}"
+            );
+            assert!(wire.get("thinking").is_none(), "{kind:?}: {wire}");
+            assert!(
+                wire.pointer("/generationConfig/thinkingConfig").is_none(),
+                "{kind:?}: {wire}"
+            );
+            assert!(wire.get("thinking_budget").is_none(), "{kind:?}: {wire}");
+            assert_eq!(
+                client.effort_report(&options),
+                EffortReport::Off,
+                "{kind:?}: {wire}"
+            );
         }
     }
 
