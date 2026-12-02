@@ -536,10 +536,17 @@ pub fn is_fast_mode_not_enabled_error(error: &ApiFailure) -> bool {
 }
 
 /// Legacy `isOAuthTokenRevokedError` (`:623-629`).
+///
+/// The revoked/denied split is classified once, in
+/// [`crate::api::classify_status_kind`], and carried on
+/// [`crate::api::ProviderErrorKind::Permission`]. This function only reads the
+/// typed flag; it never matches the provider's message text.
 pub fn is_oauth_token_revoked_error(error: &ApiFailure) -> bool {
     error.is_api_error
-        && error.status == Some(403)
-        && error.message.contains("OAuth token has been revoked")
+        && matches!(
+            error.kind(),
+            crate::api::ProviderErrorKind::Permission(crate::api::PermissionErrorKind::Revoked)
+        )
 }
 
 /// Legacy `isGoogleAuthLibraryCredentialError` (`:660-668`): plain `Error`s
@@ -823,7 +830,12 @@ pub fn format_assistant_api_error(
             error_details: None,
         });
     }
-    if error.is_api_error && error.status == Some(403) && matches("OAuth token has been revoked") {
+    if error.is_api_error
+        && matches!(
+            error.kind(),
+            crate::api::ProviderErrorKind::Permission(crate::api::PermissionErrorKind::Revoked)
+        )
+    {
         return Some(AssistantApiError {
             content: if non_interactive {
                 "Your account does not have access to Claude. Please login again or contact your administrator."
@@ -1014,7 +1026,10 @@ pub fn classify_api_error_env(error: &ApiFailure, env: &RetryEnv) -> &'static st
     if message.to_lowercase().contains("x-api-key") {
         return "invalid_api_key";
     }
-    if error.status == Some(403) && message.contains("OAuth token has been revoked") {
+    if matches!(
+        error.kind(),
+        crate::api::ProviderErrorKind::Permission(crate::api::PermissionErrorKind::Revoked)
+    ) {
         return "token_revoked";
     }
     if matches!(error.status, Some(401 | 403))
@@ -1165,10 +1180,11 @@ pub fn should_retry(error: &ApiFailure, env: &RetryEnv) -> bool {
         }
         // Legacy allowlist: 401 refreshes the API key and retries; a revoked
         // 403 retries after the OAuth refresh. Other permission denials are
-        // terminal. This is the one permission nuance the kind alone cannot
-        // express (both are `Permission`).
-        crate::api::ProviderErrorKind::Permission => {
-            error.status == Some(401) || is_oauth_token_revoked_error(error)
+        // terminal. The revoked flag travels on the typed kind, so this arm
+        // never reads the message text.
+        crate::api::ProviderErrorKind::Permission(permission) => {
+            error.status == Some(401)
+                || (error.is_api_error && permission == crate::api::PermissionErrorKind::Revoked)
         }
         // Overloaded was handled above, but keep the match exhaustive.
         crate::api::ProviderErrorKind::Retryable(_) => true,
@@ -1709,6 +1725,17 @@ pub fn clear_credentials_for_auth_failure(
 }
 
 /// Port of legacy's `withRetry` loop (`src/services/api/withRetry.ts:170-517`).
+///
+/// # ORACLE ONLY — this function is not on the request path
+///
+/// Nothing in production calls this loop. The binary runs
+/// `api.rs::ApiClient::retry_attempts`, the second, independent port of the
+/// same legacy function. This body is retained as the executable oracle that
+/// `api.rs`'s live loop and this module's policy helpers are compared against
+/// (the split is pinned by
+/// `run_retry_loop_is_unwired_and_api_rs_runs_the_live_loop`). Do not add a
+/// production caller without first retiring the `api.rs` loop; two state
+/// machines on the request path would multiply retries.
 ///
 /// The caller's `attempt_op` stands in for `operation(client, attempt,
 /// retryContext)`: it receives the 1-based attempt number and the mutable
@@ -2415,14 +2442,20 @@ mod tests {
     fn retry_decisions_are_derived_from_the_provider_error_kind() {
         use crate::api::{ProtocolErrorKind, ProviderErrorKind, RetryableErrorKind};
 
+        use crate::api::PermissionErrorKind;
+
         let env = RetryEnv::default();
         assert_eq!(
             ApiFailure::api(401, "no key").kind(),
-            ProviderErrorKind::Permission
+            ProviderErrorKind::Permission(PermissionErrorKind::Denied)
         );
         assert_eq!(
             ApiFailure::api(403, "no access").kind(),
-            ProviderErrorKind::Permission
+            ProviderErrorKind::Permission(PermissionErrorKind::Denied)
+        );
+        assert_eq!(
+            ApiFailure::api(403, "OAuth token has been revoked").kind(),
+            ProviderErrorKind::Permission(PermissionErrorKind::Revoked)
         );
         assert_eq!(
             ApiFailure::api(429, "slow down").kind(),
@@ -2458,6 +2491,36 @@ mod tests {
             &env
         ));
         assert!(!should_retry(&ApiFailure::api(400, "bad request"), &env));
+    }
+
+    /// Both spellings a caller abort can reach the retry layer as classify as
+    /// `Cancelled`, and a cancelled turn is never retried even though the
+    /// message carries no HTTP status. The typed kind is the decision; the
+    /// message is only what the classification point reads once.
+    #[test]
+    fn cancellation_is_classified_and_never_retried() {
+        use crate::api::ProviderErrorKind;
+
+        let env = RetryEnv::default();
+        for message in ["Request was aborted.", "provider request cancelled"] {
+            let failure = ApiFailure::plain(message);
+            assert_eq!(failure.kind(), ProviderErrorKind::Cancelled, "{message}");
+            assert!(!failure.kind().retryable(), "{message}");
+            assert!(!failure.kind().needs_reauth(), "{message}");
+            assert!(!is_transient_capacity_error(&failure), "{message}");
+            assert!(!should_retry(&failure, &env), "{message}");
+        }
+        // An HTTP status cannot turn a cancellation into a retryable class.
+        let with_status = ApiFailure {
+            status: Some(500),
+            ..ApiFailure::plain("Request was aborted.")
+        };
+        assert_eq!(
+            with_status.kind(),
+            ProviderErrorKind::Cancelled,
+            "the abort spelling wins over the status table"
+        );
+        assert!(!should_retry(&with_status, &env));
     }
 
     #[test]

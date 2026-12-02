@@ -2110,7 +2110,9 @@ pub enum ErrorClass {
 ///   retry. The inner [`RetryableErrorKind`] keeps the stateful 529/429 and
 ///   transport branches distinguishable without a second classification.
 /// * [`Self::Permission`] — 401/403. Re-authentication (`/login`, a credential
-///   refresh) is the recovery, not blind retries.
+///   refresh) is the recovery, not blind retries. The inner
+///   [`PermissionErrorKind`] carries the revoked-token distinction, so the
+///   retry engines never inspect the provider's message text.
 /// * [`Self::Quota`] — billing/credit exhaustion.
 /// * [`Self::Protocol`] — a deterministic request/protocol rejection. The
 ///   inner [`ProtocolErrorKind`] names the actionable ones.
@@ -2118,10 +2120,26 @@ pub enum ErrorClass {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ProviderErrorKind {
     Retryable(RetryableErrorKind),
-    Permission,
+    Permission(PermissionErrorKind),
     Quota,
     Protocol(ProtocolErrorKind),
     Cancelled,
+}
+
+/// The two permission outcomes the retry engines distinguish.
+///
+/// Classic `isOAuthTokenRevokedError` (`withRetry.ts:623-629`) treats a 403
+/// whose body says the OAuth token was revoked as refresh-and-retry, while
+/// every other 401/403 is terminal except for the 401 API-key refresh. The
+/// classification happens once, in [`classify_status_kind`]; the flag travels
+/// on the kind so `retry.rs` no longer matches message text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PermissionErrorKind {
+    /// A 403 whose body carries `OAuth token has been revoked`: refresh the
+    /// credential and re-issue the request.
+    Revoked,
+    /// Any other 401/403: re-authenticate, but do not blind-retry.
+    Denied,
 }
 
 /// The transient classes. `Overloaded` is the 529/text-overload family the
@@ -2156,7 +2174,7 @@ impl ProviderErrorKind {
 
     /// Whether the recovery is a new credential rather than another request.
     pub fn needs_reauth(self) -> bool {
-        matches!(self, Self::Permission)
+        matches!(self, Self::Permission(_))
     }
 
     /// The 529 family (`Overloaded`) with both legacy spellings already
@@ -2179,7 +2197,7 @@ impl ProviderErrorKind {
     pub fn class(self) -> ErrorClass {
         match self {
             Self::Retryable(_) => ErrorClass::Retryable,
-            Self::Permission => ErrorClass::AuthFailure,
+            Self::Permission(_) => ErrorClass::AuthFailure,
             Self::Quota | Self::Protocol(_) | Self::Cancelled => ErrorClass::NonRetryable,
         }
     }
@@ -2201,7 +2219,7 @@ impl ProviderErrorKind {
             Self::Retryable(RetryableErrorKind::Server) => {
                 "The provider returned a server error. Please retry."
             }
-            Self::Permission => "Authentication failed. Please run /login.",
+            Self::Permission(_) => "Authentication failed. Please run /login.",
             Self::Quota => crate::retry::CREDIT_BALANCE_TOO_LOW_ERROR_MESSAGE,
             Self::Protocol(ProtocolErrorKind::PromptTooLong) => PROMPT_TOO_LONG_ERROR_MESSAGE,
             Self::Protocol(ProtocolErrorKind::ContextOverflow) => {
@@ -2246,7 +2264,12 @@ pub fn classify_status_kind(status: u16, message: &str) -> ProviderErrorKind {
         return ProviderErrorKind::Quota;
     }
     match status {
-        401 | 403 => ProviderErrorKind::Permission,
+        // Legacy's revoked arm is 403-only (`withRetry.ts:623-629`); a 401
+        // carrying the same body is a generic auth failure.
+        403 if message.contains("OAuth token has been revoked") => {
+            ProviderErrorKind::Permission(PermissionErrorKind::Revoked)
+        }
+        401 | 403 => ProviderErrorKind::Permission(PermissionErrorKind::Denied),
         402 => ProviderErrorKind::Quota,
         429 => ProviderErrorKind::Retryable(RetryableErrorKind::RateLimited),
         529 => ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded),
@@ -2627,7 +2650,7 @@ fn extract_inner_message(text: &str) -> Option<&str> {
 /// `is_error: true` and `src/cli/print.ts:936-941` writes it to stdout (exit
 /// 1). The interactive TUI builds its own copy from the same source.
 fn legacy_auth_failure_message(error: &ProviderError) -> String {
-    if error.status == 403 && error.message.contains("OAuth token has been revoked") {
+    if error.kind() == ProviderErrorKind::Permission(PermissionErrorKind::Revoked) {
         return "Your account does not have access to Claude. Please login again or contact your administrator.".to_owned();
     }
     if error
@@ -4004,6 +4027,12 @@ pub fn extra_body_params(beta_headers: &[String]) -> serde_json::Map<String, Val
 /// `messages`, `system`, `tools`, `tool_choice`, `metadata`, `max_tokens`,
 /// `thinking`, `temperature` and `context_management` all precede the spread in
 /// legacy's object literal.
+///
+/// The retry loop's context-overflow `max_tokens` override is the one exception:
+/// it is applied AFTER this merge (see [`apply_max_tokens_override`]), because
+/// legacy carries it in the retry context and rebuilds every later attempt from
+/// it. Letting the operator spread run last would re-send the ceiling the API
+/// just rejected.
 fn apply_extra_body_params(wire_body: &mut Value, beta_headers: &[String]) {
     merge_extra_body_params(wire_body, &extra_body_params(beta_headers));
 }
@@ -4060,6 +4089,72 @@ fn merge_extra_body_params(wire_body: &mut Value, extra: &serde_json::Map<String
     }
     if let Some(speed) = built_speed {
         body.insert("speed".to_owned(), speed);
+    }
+}
+
+/// Write the retry loop's `max_tokens` context-overflow ceiling onto a body
+/// that has already been merged with the operator's `CLAUDE_CODE_EXTRA_BODY`.
+///
+/// The override must be the LAST write: legacy's overflow adjustment mutates
+/// the retry context (`withRetry.ts:416`) and every later attempt is rebuilt
+/// from it, so an operator `max_tokens` must not win on a retry. Every other
+/// spelling of the same output ceiling is removed first, so a body carrying
+/// both (for example an operator `max_tokens` next to the adapter's
+/// `max_output_tokens`) cannot leave the rejected limit on the wire.
+fn apply_max_tokens_override(wire_body: &mut Value, client: &ApiClient, max_tokens: Option<u32>) {
+    let Some(max_tokens) = max_tokens else {
+        return;
+    };
+    let Some(body) = wire_body.as_object_mut() else {
+        return;
+    };
+    match client.kind {
+        ProviderKind::OpenAiResponses => {
+            body.remove("max_tokens");
+            body.remove("max_completion_tokens");
+            body.insert(
+                "max_output_tokens".to_owned(),
+                json!(providers::compat_max_tokens(max_tokens)),
+            );
+        }
+        ProviderKind::OpenAiChat if client.chat_effort.is_standard() => {
+            body.remove("max_tokens");
+            body.remove("max_output_tokens");
+            body.insert(
+                "max_completion_tokens".to_owned(),
+                json!(providers::compat_max_tokens(max_tokens)),
+            );
+        }
+        ProviderKind::OpenAiChat => {
+            body.remove("max_output_tokens");
+            body.remove("max_completion_tokens");
+            body.insert(
+                "max_tokens".to_owned(),
+                json!(providers::compat_max_tokens(max_tokens)),
+            );
+        }
+        ProviderKind::Gemini => {
+            body.remove("max_tokens");
+            body.remove("max_output_tokens");
+            body.remove("max_completion_tokens");
+            let ceiling = json!(providers::compat_max_tokens(max_tokens));
+            match body.get_mut("generationConfig") {
+                Some(Value::Object(generation)) => {
+                    generation.insert("maxOutputTokens".to_owned(), ceiling);
+                }
+                _ => {
+                    body.insert(
+                        "generationConfig".to_owned(),
+                        json!({"maxOutputTokens": ceiling}),
+                    );
+                }
+            }
+        }
+        _ => {
+            body.remove("max_output_tokens");
+            body.remove("max_completion_tokens");
+            body.insert("max_tokens".to_owned(), json!(max_tokens));
+        }
     }
 }
 
@@ -6033,7 +6128,7 @@ impl ApiClient {
         if !error.needs_reauth() {
             return Ok(false);
         }
-        let revoked = error.message.contains("OAuth token has been revoked");
+        let revoked = error.kind() == ProviderErrorKind::Permission(PermissionErrorKind::Revoked);
         let auth_failure =
             error.status == 401 || (error.status == 403 && (revoked || self.bedrock_auth_error()));
         if !auth_failure {
@@ -6244,25 +6339,6 @@ impl ApiClient {
         // owns the provider-neutral shape; this layer adds the request-wide
         // context-management strategy after the final beta list is known.
         let mut wire_body = body.clone();
-        // Legacy `retryContext.maxTokensOverride` (`withRetry.ts:416`): after a
-        // `max_tokens` context-overflow 400 the retry loop lowers the ceiling
-        // for the following attempt only. `None` leaves the caller's
-        // `effective_max_tokens()` untouched.
-        if let Some(max_tokens) = max_tokens_override {
-            match self.kind {
-                ProviderKind::OpenAiResponses => {
-                    wire_body["max_output_tokens"] = json!(providers::compat_max_tokens(max_tokens))
-                }
-                ProviderKind::OpenAiChat if self.chat_effort.is_standard() => {
-                    wire_body["max_completion_tokens"] =
-                        json!(providers::compat_max_tokens(max_tokens))
-                }
-                ProviderKind::OpenAiChat => {
-                    wire_body["max_tokens"] = json!(providers::compat_max_tokens(max_tokens))
-                }
-                _ => wire_body["max_tokens"] = json!(max_tokens),
-            }
-        }
         // Legacy runs these inside `toolToAPISchema` while it builds the
         // request's tool array (`src/utils/api.ts:199-260`); the adapter has
         // already serialized that array, so the same gates run on it here —
@@ -6453,6 +6529,19 @@ impl ApiClient {
         };
         let extra = extra_body_params(&extra_beta_headers);
         merge_extra_body_params(&mut wire_body, &extra);
+        // Legacy `retryContext.maxTokensOverride` (`withRetry.ts:416`): after a
+        // `max_tokens` context-overflow 400 the retry loop lowers the ceiling
+        // for the following attempt only. `None` leaves the caller's
+        // `effective_max_tokens()` untouched.
+        //
+        // This runs AFTER the operator's `CLAUDE_CODE_EXTRA_BODY` merge, not
+        // before: legacy's spread means an operator `max_tokens` overrides the
+        // adapter-built body, but the retry-loop override is written by the
+        // loop itself and must win on every later attempt. Applying it first
+        // let an operator `max_tokens` resurrect the ceiling the 400 had just
+        // rejected. All provider spellings of the same ceiling are removed
+        // first, so a stale field from either source cannot survive.
+        apply_max_tokens_override(&mut wire_body, self, max_tokens_override);
         chat_effort::limit_generated_budget(
             self.kind,
             &mut wire_body,
@@ -8912,11 +9001,23 @@ impl SseDecoder {
     fn push(&mut self, bytes: &[u8]) -> Result<Vec<SseFrame>> {
         self.pending.extend_from_slice(bytes);
         let mut frames = Vec::new();
-        while let Some(pos) = self.pending.iter().position(|&byte| byte == b'\n') {
-            let line = self.pending.drain(..=pos).collect::<Vec<_>>();
-            let line = std::str::from_utf8(&line[..line.len() - 1])
+        // A forward cursor, drained once after the scan. The previous version
+        // drained every completed line out of the front of `pending`, which
+        // shifted the whole remainder per line: one `push` carrying N lines
+        // was O(N * bytes) and allocated a temporary Vec per line. Scanning to
+        // a cursor and draining the consumed prefix once makes the same work
+        // linear in the input, with no per-line allocation beyond the owned
+        // `event` / `data` values the frame needs anyway.
+        let mut cursor = 0usize;
+        while let Some(offset) = self.pending[cursor..]
+            .iter()
+            .position(|&byte| byte == b'\n')
+        {
+            let end = cursor + offset;
+            let line = std::str::from_utf8(&self.pending[cursor..end])
                 .context("provider SSE is not UTF-8")?
                 .trim_end_matches('\r');
+            cursor = end + 1;
             if line.is_empty() {
                 // The SDK flushes when either a name or data was collected
                 // (`:245-257`), and resets the name after every dispatch — so a
@@ -8936,6 +9037,9 @@ impl SseDecoder {
                 self.data
                     .push(value.strip_prefix(' ').unwrap_or(value).to_owned());
             }
+        }
+        if cursor > 0 {
+            self.pending.drain(..cursor);
         }
         if self.pending.len()
             + self.event.as_ref().map_or(0, String::len)
@@ -11002,6 +11106,46 @@ mod tests {
         assert!(decoder.is_clean());
     }
 
+    /// Regression for the decoder's old per-line `drain`: it moved the whole
+    /// remaining buffer for every completed line, so one `push` carrying N
+    /// lines was quadratic (and allocated a temporary `Vec` per line). A
+    /// forward cursor drained once makes the same work linear. The bound
+    /// compares 50k and 100k lines: linear doubles (plus slack), quadratic
+    /// quadruples.
+    #[test]
+    fn sse_decoder_is_near_linear_on_a_hundred_thousand_lines() {
+        fn payload(lines: usize) -> Vec<u8> {
+            assert_eq!(lines % 2, 0, "line count must be whole frames");
+            let mut wire = Vec::with_capacity(lines * 16);
+            for frame in 0..lines / 2 {
+                wire.extend_from_slice(format!("data: {{\"i\":{frame}}}\n\n").as_bytes());
+            }
+            wire
+        }
+        fn decode(lines: usize) -> Duration {
+            let wire = payload(lines);
+            let mut decoder = SseDecoder::default();
+            let started = Instant::now();
+            let frames = decoder.push(&wire).expect("valid SSE");
+            let elapsed = started.elapsed();
+            assert_eq!(frames.len(), lines / 2, "frame semantics changed");
+            assert!(
+                decoder.is_clean(),
+                "the decoder must consume the whole input"
+            );
+            elapsed
+        }
+
+        // Warm the allocator so the first measured run is not the slow one.
+        let _ = decode(2_000);
+        let small = decode(50_000);
+        let large = decode(100_000);
+        assert!(
+            large <= small * 3 + Duration::from_millis(100),
+            "100k lines took {large:?} while 50k took {small:?}: decoding is not near-linear"
+        );
+    }
+
     #[test]
     fn streaming_rejects_tool_and_reasoning_only() {
         let mut state = StreamState::new(ProviderKind::Anthropic);
@@ -11483,14 +11627,26 @@ mod tests {
             fallback: None,
         };
 
+        use PermissionErrorKind::{Denied, Revoked};
+
         let permission = error(401, "invalid x-api-key");
-        assert_eq!(permission.kind(), ProviderErrorKind::Permission);
+        assert_eq!(permission.kind(), ProviderErrorKind::Permission(Denied));
         assert!(permission.needs_reauth());
         assert!(!permission.retryable());
         assert!(permission.user_message().contains("/login"));
         assert_eq!(
             error(403, "forbidden").kind(),
-            ProviderErrorKind::Permission
+            ProviderErrorKind::Permission(Denied)
+        );
+        // The revoked/denied split is typed and 403-only, so neither retry
+        // engine has to match this message text.
+        assert_eq!(
+            error(403, "OAuth token has been revoked").kind(),
+            ProviderErrorKind::Permission(Revoked)
+        );
+        assert_eq!(
+            error(401, "OAuth token has been revoked").kind(),
+            ProviderErrorKind::Permission(Denied)
         );
 
         let rate_limited = error(429, "slow down");
@@ -16942,6 +17098,54 @@ mod tests {
         // Legacy: max(0, 200000 - 100000 - 1000) = 99000, above the 3000 floor.
         assert_eq!(captured_body(&requests[0])["max_tokens"], json!(42));
         assert_eq!(captured_body(&requests[1])["max_tokens"], json!(99000));
+    }
+
+    /// The operator's `CLAUDE_CODE_EXTRA_BODY` is spread onto every attempt,
+    /// so it must be merged BEFORE the overflow override, not after it. If the
+    /// spread runs last its `max_tokens` resurrects the ceiling the 400 just
+    /// rejected and the retry re-sends the same failing limit.
+    #[test]
+    fn extra_body_max_tokens_cannot_resurrect_the_overflow_ceiling() {
+        // Include a competing spelling too: on the retry the downgrade must
+        // remove it rather than leave two ceilings on the wire.
+        let _env = crate::env_guard::EnvGuard::set_optional(
+            "CLAUDE_CODE_EXTRA_BODY",
+            Some(r#"{"max_tokens":120000,"max_output_tokens":130000}"#),
+        );
+        let overflow = r#"{"error":{"type":"invalid_request_error","message":"input length and `max_tokens` exceed context limit: 100000 + 20000 > 200000"}}"#;
+        let (base_url, server) = recorded_loopback_server(vec![
+            (400, Vec::new(), overflow.to_owned()),
+            (
+                200,
+                Vec::new(),
+                r#"{"content":[{"type":"text","text":"ok"}]}"#.to_owned(),
+            ),
+        ]);
+        let mut client = local_client(ApiFormat::Anthropic, base_url);
+        client.set_retry_policy(RetryPolicy {
+            max_retries: 2,
+            base_delay: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(2),
+            ..RetryPolicy::default()
+        });
+        assert_eq!(client.send(&[Message::user("hi")]).unwrap(), "ok");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "the overflow 400 must be retried once");
+        // The operator's value wins on the first attempt (legacy spread), but
+        // the loop's downgrade wins on every later attempt.
+        assert_eq!(captured_body(&requests[0])["max_tokens"], json!(120000));
+        assert_eq!(
+            captured_body(&requests[1])["max_tokens"],
+            json!(99000),
+            "the retry must send the downscaled ceiling, not the operator's"
+        );
+        assert!(
+            captured_body(&requests[1])
+                .get("max_output_tokens")
+                .is_none(),
+            "the competing spelling must be cleared on the retry: {}",
+            captured_body(&requests[1])
+        );
     }
 
     /// The floor arm (`withRetry.ts:398-405`): when the remaining window is

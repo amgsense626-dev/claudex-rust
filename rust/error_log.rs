@@ -11,11 +11,13 @@
 //! `utils/bufferedWriter.ts` write sink the debug/error log paths share.
 
 use std::collections::VecDeque;
+use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -36,6 +38,98 @@ pub const MAX_ERROR_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
 /// The single older generation kept by [`FileErrorLogSink`].
 const ERROR_LOG_BACKUP_SUFFIX: &str = ".1";
+
+/// Advisory lock held across rotation + append so two processes writing the
+/// same `error.log` cannot each rotate (or append into a file the other is
+/// renaming). Kept beside the log, separate from it: Windows cannot rename a
+/// file that has an open handle, so locking the log itself would defeat the
+/// rotation.
+const ERROR_LOG_LOCK_SUFFIX: &str = ".lock";
+/// A healthy holder only does a metadata check, a rename and an append; a
+/// second of grace is ample. Timing out degrades to the previous best-effort
+/// behaviour rather than stalling the error path.
+const ROTATION_LOCK_WAIT: Duration = Duration::from_secs(1);
+const ROTATION_LOCK_POLL: Duration = Duration::from_millis(10);
+/// Windows can refuse the rename while an external handle (indexer, AV) has
+/// the file open. Retry briefly before the truncate fallback.
+const ROTATION_RENAME_ATTEMPTS: usize = 4;
+const ROTATION_RENAME_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+// ---------------------------------------------------------------------------
+// credential redaction for on-disk error/MCP logs
+// ---------------------------------------------------------------------------
+
+/// Identifier fragment matching a credential-bearing key, optionally prefixed
+/// (`CLAUDE_CODE_OAUTH_TOKEN`, `x-api-key`, ...). Kept textual so the same
+/// scrubber works for JSON, `key=value` env dumps and header lines.
+const SENSITIVE_KEY_FRAGMENT: &str = r"(?:[a-z0-9]+[_-])*(?:access[_-]?token|refresh[_-]?token|id[_-]?token|oauth[_-]?token|auth[_-]?token|api[_-]?token|bearer[_-]?token|token|api[_-]?key|apikey|client[_-]?secret|secret|password|cookie|authorization|set-cookie)";
+
+/// `Authorization: Bearer …` / `Basic …`. Without this the assignment rule
+/// below would redact only the scheme word and leave the credential after it.
+static AUTH_SCHEME_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+").expect("auth scheme regex")
+});
+
+/// Provider/VCS token shapes that are self-identifying even without a key.
+static TOKEN_SHAPE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:sk-ant-[a-z0-9_-]{8,}|sk-[a-z0-9_-]{16,}|gh[pousr]_[a-z0-9]{16,}|github_pat_[a-z0-9_]{16,}|xox[abprs]-[a-z0-9-]{8,})\b",
+    )
+    .expect("token shape regex")
+});
+
+/// A sensitive key whose value is quoted (`"access_token": "…"`).
+static SENSITIVE_QUOTED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?i)(["']?\b{}\b["']?\s*[:=]\s*["'])[^"']*(["'])"#,
+        SENSITIVE_KEY_FRAGMENT
+    ))
+    .expect("quoted credential regex")
+});
+
+/// A sensitive key whose value is unquoted (`password=hunter2`, `?token=…`).
+static SENSITIVE_UNQUOTED_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r#"(?i)(["']?\b{}\b["']?\s*[:=]\s*)([^"'\s,;&}}\)]+)"#,
+        SENSITIVE_KEY_FRAGMENT
+    ))
+    .expect("unquoted credential regex")
+});
+
+/// Replace credentials with `[REDACTED]` before a line reaches disk.
+///
+/// The sink receives free-form strings (`error` text, MCP server stderr, debug
+/// dumps) that may accidentally carry a bearer header, an OAuth token or a
+/// serialized request body. This is deliberately a best-effort textual scrub:
+/// false positives cost a little diagnostic detail, while a missed credential
+/// is written to a log the user may share. In-memory errors stay unredacted so
+/// the TUI keeps the exact provider message.
+pub(crate) fn redact_credentials(text: &str) -> String {
+    let bearer = AUTH_SCHEME_VALUE.replace_all(text, |captures: &regex::Captures| {
+        let matched = captures.get(0).expect("whole match").as_str();
+        let scheme = matched.split_whitespace().next().unwrap_or("Bearer");
+        format!("{scheme} [REDACTED]")
+    });
+    let shaped = TOKEN_SHAPE.replace_all(bearer.as_ref(), "[REDACTED]");
+    let quoted =
+        SENSITIVE_QUOTED_VALUE.replace_all(shaped.as_ref(), |captures: &regex::Captures| {
+            format!(
+                "{}[REDACTED]{}",
+                captures.get(1).expect("prefix").as_str(),
+                captures.get(2).expect("closing quote").as_str()
+            )
+        });
+    SENSITIVE_UNQUOTED_VALUE
+        .replace_all(quoted.as_ref(), |captures: &regex::Captures| {
+            let value = captures.get(2).expect("value").as_str();
+            if value == "[REDACTED]" {
+                captures.get(0).expect("whole match").as_str().to_owned()
+            } else {
+                format!("{}[REDACTED]", captures.get(1).expect("prefix").as_str())
+            }
+        })
+        .into_owned()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorLogEntry {
@@ -212,6 +306,18 @@ struct FileErrorLogSink {
     write_lock: Mutex<()>,
 }
 
+/// RAII holder for the cross-process rotation lock. The OS releases the lock
+/// when the handle closes, so a crashed writer cannot leave a stale lock.
+struct RotationLock {
+    file: fs::File,
+}
+
+impl Drop for RotationLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
 impl FileErrorLogSink {
     fn new(path: PathBuf) -> Self {
         Self {
@@ -239,14 +345,20 @@ impl FileErrorLogSink {
         };
         line.push('\n');
         if let Some(parent) = self.path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            let _ = fs::create_dir_all(parent);
         }
         let _guard = self
             .write_lock
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // The in-process mutex serializes threads; the file lock serializes
+        // processes sharing this log. Both are needed: a second process has its
+        // own mutex, and the size check → rename → append sequence is not atomic
+        // on the filesystem. Acquisition failure degrades to the old
+        // best-effort behaviour rather than dropping the log line.
+        let _cross_process = Self::acquire_rotation_lock(&self.path, ROTATION_LOCK_WAIT);
         self.rotate_if_needed(line.len() as u64);
-        if let Ok(mut file) = std::fs::OpenOptions::new()
+        if let Ok(mut file) = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
@@ -255,17 +367,51 @@ impl FileErrorLogSink {
         }
     }
 
+    /// `<path>.lock`, held by [`RotationLock`] over rotation + append.
+    fn rotation_lock_path(path: &Path) -> PathBuf {
+        let mut lock = path.to_path_buf().into_os_string();
+        lock.push(ERROR_LOG_LOCK_SUFFIX);
+        PathBuf::from(lock)
+    }
+
+    /// Take the cross-process rotation lock, waiting up to `wait`. `None` means
+    /// advisory locking is unavailable or the wait expired; callers proceed
+    /// unsynchronized, exactly as before the lock existed.
+    fn acquire_rotation_lock(path: &Path, wait: Duration) -> Option<RotationLock> {
+        let lock_path = Self::rotation_lock_path(path);
+        if let Some(parent) = lock_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .ok()?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Some(RotationLock { file }),
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(ROTATION_LOCK_POLL);
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     /// Move the live file to `<path>.1` when appending `incoming` bytes would
     /// exceed [`Self::max_bytes`]. Only one older generation is kept: a
     /// previous `.1` is replaced. Rename is O(1), so this does not turn the
     /// write lock into a blocking copy of the log.
     ///
-    /// If the rename itself fails (for example another process holds the file
-    /// open on Windows), truncating preserves the size bound instead of letting
-    /// the log grow without limit. A crash between the two steps leaves at most
-    /// one generation missing, which is the same loss the size cap implies.
+    /// If the rename still fails after a short retry (for example an external
+    /// handle keeps the file open on Windows), truncating preserves the size
+    /// bound instead of letting the log grow without limit. A crash between
+    /// the two steps leaves at most one generation missing, which is the same
+    /// loss the size cap implies.
     fn rotate_if_needed(&self, incoming: u64) {
-        let Ok(metadata) = std::fs::metadata(&self.path) else {
+        let Ok(metadata) = fs::metadata(&self.path) else {
             return;
         };
         if metadata.len() == 0 || metadata.len().saturating_add(incoming) <= self.max_bytes {
@@ -274,9 +420,26 @@ impl FileErrorLogSink {
         let mut backup = self.path.clone().into_os_string();
         backup.push(ERROR_LOG_BACKUP_SUFFIX);
         let backup = PathBuf::from(backup);
-        let _ = std::fs::remove_file(&backup);
-        if std::fs::rename(&self.path, &backup).is_err() {
-            let _ = std::fs::OpenOptions::new()
+        // Replacing the previous generation can itself fail while another
+        // process holds it open; retry both the removal and the rename so a
+        // transient sharing violation does not fall straight to truncation.
+        let mut renamed = false;
+        for attempt in 0..ROTATION_RENAME_ATTEMPTS {
+            if attempt > 0 {
+                std::thread::sleep(ROTATION_RENAME_RETRY_DELAY);
+            }
+            let _ = fs::remove_file(&backup);
+            if fs::rename(&self.path, &backup).is_ok() {
+                renamed = true;
+                break;
+            }
+        }
+        if !renamed {
+            // Still bounded even when the rename cannot happen: truncating
+            // trades the older generation for the size cap. The caller holds
+            // the cross-process lock (when available), so no peer appends in
+            // the middle of this fallback.
+            let _ = fs::OpenOptions::new()
                 .write(true)
                 .truncate(true)
                 .open(&self.path);
@@ -296,7 +459,7 @@ impl ErrorLogSink for FileErrorLogSink {
         self.append(json!({
             "timestamp": Self::now_seconds(),
             "type": "error",
-            "message": error,
+            "message": redact_credentials(error),
         }));
     }
 
@@ -305,7 +468,7 @@ impl ErrorLogSink for FileErrorLogSink {
             "timestamp": Self::now_seconds(),
             "type": "mcp_error",
             "server": server_name,
-            "message": error,
+            "message": redact_credentials(error),
         }));
     }
 
@@ -314,7 +477,7 @@ impl ErrorLogSink for FileErrorLogSink {
             "timestamp": Self::now_seconds(),
             "type": "mcp_debug",
             "server": server_name,
-            "message": message,
+            "message": redact_credentials(message),
         }));
     }
 
@@ -359,12 +522,17 @@ pub fn in_memory_errors() -> Vec<ErrorLogEntry> {
 
 /// `captureAPIRequest` (`log.ts:147-152`): keep the last request body for the
 /// debug dump. Returns the previous value, like a small store.
+///
+/// The body is stored redacted: it may carry an authorization header, a
+/// refresh token or a provider key, and a later debug dump is a place those
+/// must not reappear verbatim. Non-credential content (model, messages) is
+/// preserved for diagnosis.
 pub fn capture_api_request(request: &str) -> Option<String> {
     state()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .last_api_request
-        .replace(request.to_owned())
+        .replace(redact_credentials(request))
 }
 
 pub fn last_api_request() -> Option<String> {
@@ -788,6 +956,136 @@ mod tests {
         assert!(!older.contains(&first), "{older}");
         assert!(older.contains(&second), "{older}");
         assert!(std::fs::read_to_string(&path).unwrap().contains(&third));
+    }
+
+    /// The rotation lock is advisory and file-backed, so two independent
+    /// handles (the in-process stand-in for two processes) cannot both hold it.
+    #[test]
+    fn the_rotation_lock_is_exclusive_across_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("error.log");
+        let first = FileErrorLogSink::acquire_rotation_lock(&path, Duration::ZERO)
+            .expect("the first handle takes the lock");
+        assert!(
+            FileErrorLogSink::acquire_rotation_lock(&path, Duration::ZERO).is_none(),
+            "a second handle must not acquire the held lock"
+        );
+        drop(first);
+        let third = FileErrorLogSink::acquire_rotation_lock(&path, Duration::ZERO)
+            .expect("dropping the holder releases the lock");
+        drop(third);
+    }
+
+    /// Two sinks over the same path race rotation and append from separate
+    /// threads. The cross-process file lock (plus the sink's own mutex) must
+    /// keep every JSONL record whole: interleaved or half-rotated lines would
+    /// fail to parse. The live generation also stays under the cap and only one
+    /// older generation exists.
+    #[test]
+    fn concurrent_file_sinks_serialize_rotation_and_write_whole_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("error.log");
+        let cap = 512u64;
+        let handles: Vec<_> = (0..2)
+            .map(|sink_index| {
+                let sink = FileErrorLogSink::with_max_bytes(path.clone(), cap);
+                std::thread::spawn(move || {
+                    for line in 0..80 {
+                        sink.log_error(&format!("sink{sink_index}-line{line}-{}", "x".repeat(20)));
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("writer thread");
+        }
+
+        let mut records = 0;
+        for file in [path.clone(), backup_path(&path)] {
+            let Ok(text) = std::fs::read_to_string(&file) else {
+                continue;
+            };
+            for line in text.lines() {
+                let value: Value =
+                    serde_json::from_str(line).expect("every line must be a whole JSON record");
+                assert_eq!(value["type"], "error");
+                assert!(
+                    value["message"]
+                        .as_str()
+                        .is_some_and(|message| message.starts_with("sink")),
+                    "{value}"
+                );
+                records += 1;
+            }
+        }
+        assert!(records > 0, "the writers produced records");
+        assert!(
+            backup_path(&path).is_file(),
+            "the volume of writes crossed the cap and rotated"
+        );
+        assert!(
+            std::fs::metadata(&path).unwrap().len() <= cap,
+            "the live generation stays under the cap"
+        );
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|name| name.ends_with(".2")),
+            "rotation keeps a single older generation: {names:?}"
+        );
+    }
+
+    /// A credential can arrive in prose, a header, an env-style assignment or a
+    /// serialized body. Each form is scrubbed while non-secret content stays.
+    #[test]
+    fn credential_redaction_scrubs_headers_keys_and_token_shapes() {
+        let input = r#"{"authorization":"Bearer sk-ant-abcdefghijklmnop","access_token":"opaque-secret","password":"hunter2","refresh_token":"r3fr3sh","safe":"keep"} authorization: Basic dXNlcjpwYXNz CLAUDE_CODE_OAUTH_TOKEN=env-secret"#;
+        let redacted = redact_credentials(input);
+        for secret in [
+            "abcdefghijklmnop",
+            "opaque-secret",
+            "hunter2",
+            "r3fr3sh",
+            "dXNlcjpwYXNz",
+            "env-secret",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked in {redacted}");
+        }
+        assert!(redacted.contains("[REDACTED]"), "{redacted}");
+        assert!(redacted.contains("keep"), "{redacted}");
+    }
+
+    /// The on-disk sink redacts before serializing; the in-memory ring is left
+    /// untouched so the UI keeps the provider's exact message.
+    #[test]
+    fn the_file_sink_redacts_credentials_before_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("error.log");
+        let sink = FileErrorLogSink::with_max_bytes(path.clone(), 4096);
+        sink.log_error("request failed with Authorization: Bearer super-secret-token");
+        sink.log_mcp_debug("server", "CLAUDE_CODE_OAUTH_TOKEN=another-secret; retrying");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(!written.contains("super-secret-token"), "{written}");
+        assert!(!written.contains("another-secret"), "{written}");
+        assert!(written.contains("[REDACTED]"), "{written}");
+        assert!(written.contains("retrying"), "{written}");
+    }
+
+    #[test]
+    fn api_request_capture_redacts_credentials_but_keeps_the_body_shape() {
+        let _guard = fresh_state();
+        let _ = capture_api_request(
+            r#"{"access_token":"token-value","messages":[{"role":"user","content":"hello"}],"model":"m"}"#,
+        );
+        let captured = capture_api_request("{}").expect("the previous capture");
+        assert!(!captured.contains("token-value"), "{captured}");
+        assert!(captured.contains("[REDACTED]"), "{captured}");
+        assert!(captured.contains("\"messages\""), "{captured}");
+        assert!(captured.contains("hello"), "{captured}");
+        assert!(captured.contains("\"model\":\"m\""), "{captured}");
     }
 
     #[test]

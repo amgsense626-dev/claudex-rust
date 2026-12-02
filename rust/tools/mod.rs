@@ -3530,6 +3530,29 @@ impl LocalTools {
         tool_result_offload::tool_results_dir_for(self.workspace.root(), &session_id)
     }
 
+    /// The per-message tool-result budget a fresh child run inherits from this
+    /// executor.
+    ///
+    /// Legacy's child runs the same `query()` the parent does, so it reads the
+    /// same `getToolResultsDir()` and the same per-message limit. The runner
+    /// cannot resolve either on its own (it owns no workspace or session id),
+    /// so [`crate::api::subagent_runner::LocalToolsHost`] forwards this answer
+    /// to [`crate::api::subagent_runner::SubagentToolHost::tool_result_budget`].
+    ///
+    /// `None` when no tool-results directory resolves (an unbound unit-test
+    /// executor): without a persist destination the budget could only freeze
+    /// ids, so the child stays unbudgeted rather than half-enabled.
+    pub(crate) fn subagent_tool_result_budget(
+        &self,
+    ) -> Option<crate::api::subagent_runner::ResumeBudget> {
+        let tool_results_dir = self.tool_results_directory()?;
+        Some(crate::api::subagent_runner::ResumeBudget {
+            limit: tool_result_budget::get_per_message_budget_limit(None),
+            skip_tool_names: tool_result_budget::skip_tool_names(&["Read"]),
+            tool_results_dir: Some(tool_results_dir),
+        })
+    }
+
     /// The teammate identity (`CLAUDE_CODE_AGENT_NAME`/`_TEAM_NAME`/`_AGENT_ID`
     /// /`_AGENT_COLOR`) this process was spawned with.
     pub fn set_team_identity(&mut self, identity: TeamIdentity) {

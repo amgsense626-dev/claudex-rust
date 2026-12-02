@@ -3646,7 +3646,15 @@ fn ensure_bundle_extracted(
     entries: &[BundleEntry],
     extract_dir: &Path,
 ) -> Result<()> {
-    if extract_dir.join("manifest.json").is_file() {
+    // A real directory (not a symlink to one) holding the manifest marker is a
+    // completed extraction. Checking the link itself keeps a planted symlink
+    // from being adopted as the published tree.
+    let complete_extraction = || {
+        fs::symlink_metadata(extract_dir)
+            .map(|metadata| metadata.is_dir() && extract_dir.join("manifest.json").is_file())
+            .unwrap_or(false)
+    };
+    if complete_extraction() {
         return Ok(());
     }
     let cache_dir = extract_dir
@@ -3658,18 +3666,56 @@ fn ensure_bundle_extracted(
         .tempdir_in(cache_dir)
         .context("could not stage MCPB extraction")?;
     extract_bundle_entries(archive, entries, staging.path())?;
-    if extract_dir.exists() {
-        // An interrupted earlier extraction left an incomplete hash directory;
-        // the validated staging tree replaces it.
-        let _ = fs::remove_dir_all(extract_dir);
+    // Publish. A concurrent extractor of the same content hash may win the
+    // rename; its tree is byte-identical, so adopting it is correct. An
+    // incomplete directory (an interrupted earlier extraction) is removed and
+    // the rename retried; a symlink at the hash path is unlinked, never
+    // followed, so its target cannot be emptied.
+    // Bounded so a genuinely un-renamable destination (permissions, an open
+    // handle) still fails promptly instead of spinning.
+    let deadline = std::time::Instant::now() + Duration::from_millis(250);
+    let mut last_error = None;
+    loop {
+        if complete_extraction() {
+            return Ok(());
+        }
+        // `symlink_metadata` inspects the link itself (and also catches a
+        // dangling link, which `exists` reports as absent). A link is unlinked
+        // rather than recursed into, so its target is never emptied.
+        match fs::symlink_metadata(extract_dir) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                // Windows needs RemoveDirectory for a directory reparse point;
+                // Unix needs unlink. Try both without following the link.
+                let _ = fs::remove_dir(extract_dir).or_else(|_| fs::remove_file(extract_dir));
+            }
+            Ok(metadata) if metadata.is_dir() => {
+                let _ = fs::remove_dir_all(extract_dir);
+            }
+            Ok(_) => {
+                let _ = fs::remove_file(extract_dir);
+            }
+            Err(_) => {}
+        }
+        match fs::rename(staging.path(), extract_dir) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                if complete_extraction() {
+                    return Ok(());
+                }
+                last_error = Some(error);
+                if std::time::Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
     }
-    fs::rename(staging.path(), extract_dir).with_context(|| {
+    Err(last_error.expect("at least one publish attempt ran")).with_context(|| {
         format!(
             "could not publish MCPB extraction {}",
             extract_dir.display()
         )
-    })?;
-    Ok(())
+    })
 }
 
 /// Port of `extractMcpbContents` (`mcpbHandler.ts:550-617`): directory entries
@@ -12571,7 +12617,11 @@ impl ProcessHostIo<'static> {
     pub fn production() -> Self {
         Self {
             log_debug: Box::new(|message, level| {
-                crate::diagnostics::log_for_debugging(message, level.to_diagnostics());
+                // Marketplace source URLs and git errors can echo embedded
+                // credentials; the debug log is a durable, shareable file, so
+                // scrub the same shapes the error sink scrubs.
+                let message = crate::error_log::redact_credentials(message);
+                crate::diagnostics::log_for_debugging(&message, level.to_diagnostics());
             }),
             log_error: Box::new(|message| crate::error_log::log_error(message)),
             // No analytics exporter exists in this build. The record is dropped
@@ -13798,7 +13848,8 @@ impl ProcessOfficialMarketplaceStartupHost<'static> {
                     install_location,
                     cache_dir,
                     &mut |message, level| {
-                        crate::diagnostics::log_for_debugging(message, level.to_diagnostics());
+                        let message = crate::error_log::redact_credentials(message);
+                        crate::diagnostics::log_for_debugging(&message, level.to_diagnostics());
                     },
                 )
             },
@@ -13827,7 +13878,8 @@ impl ProcessMarketplaceRefreshHost<'static> {
                     install_location,
                     cache_dir,
                     &mut |message, level| {
-                        crate::diagnostics::log_for_debugging(message, level.to_diagnostics());
+                        let message = crate::error_log::redact_credentials(message);
+                        crate::diagnostics::log_for_debugging(&message, level.to_diagnostics());
                     },
                 )
             },
@@ -13838,7 +13890,8 @@ impl ProcessMarketplaceRefreshHost<'static> {
                     disable_credential_helper,
                     None,
                     &mut |message, level| {
-                        crate::diagnostics::log_for_debugging(message, level.to_diagnostics());
+                        let message = crate::error_log::redact_credentials(message);
+                        crate::diagnostics::log_for_debugging(&message, level.to_diagnostics());
                     },
                 )
             },
@@ -15220,6 +15273,95 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("Suspicious compression ratio"), "{error}");
+    }
+
+    /// Several first-time extractors of the same content hash stage in unique
+    /// sibling directories and then race the publish rename. Every caller must
+    /// succeed (the loser adopts the byte-identical winner instead of erroring
+    /// on an existing destination), and exactly one complete tree remains with
+    /// no staging directories left behind.
+    #[test]
+    fn concurrent_mcpb_extractions_publish_one_complete_tree() {
+        use std::sync::{Arc, Barrier};
+
+        let archive = Arc::new(zip_bundle(&[
+            ("manifest.json", b"{\"name\":\"race\"}".to_vec(), false),
+            ("server.js", b"console.log('race');".to_vec(), false),
+        ]));
+        let entries = Arc::new(parse_zip_entries(archive.as_slice()).unwrap());
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let extract_dir = cache.join("content-hash");
+
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let archive = Arc::clone(&archive);
+                let entries = Arc::clone(&entries);
+                let extract_dir = extract_dir.clone();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    ensure_bundle_extracted(archive.as_slice(), entries.as_slice(), &extract_dir)
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle
+                .join()
+                .expect("extractor thread")
+                .expect("every first extraction succeeds");
+        }
+
+        assert!(extract_dir.join("manifest.json").is_file());
+        assert!(extract_dir.join("server.js").is_file());
+        let leftovers: Vec<String> = fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".mcpb-extract-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "published trees leave no staging directories: {leftovers:?}"
+        );
+    }
+
+    /// A symlink planted at the content-hash path must be replaced, never
+    /// followed: `remove_dir_all` removes the link itself, so publishing cannot
+    /// empty the link target.
+    #[test]
+    fn mcpb_extraction_replaces_a_symlinked_destination_without_following_it() {
+        let archive = zip_bundle(&[("manifest.json", b"{}".to_vec(), false)]);
+        let entries = parse_zip_entries(&archive).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cache = root.path().join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        let target = root.path().join("outside");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep.txt"), "keep").unwrap();
+        let extract_dir = cache.join("content-hash");
+        if !create_dir_symlink_for_test(&target, &extract_dir) {
+            // Symlink privilege/filesystem unavailable: unreachable on this host.
+            return;
+        }
+
+        ensure_bundle_extracted(&archive, &entries, &extract_dir).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(target.join("keep.txt")).unwrap(),
+            "keep",
+            "the link target is never emptied"
+        );
+        assert!(
+            !fs::symlink_metadata(&extract_dir)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the published hash path is a real directory"
+        );
+        assert!(extract_dir.join("manifest.json").is_file());
     }
 
     #[test]
@@ -22525,6 +22667,121 @@ mod tests {
             decoy.is_file(),
             "a prefixed file is not a staging directory"
         );
+    }
+
+    #[cfg(windows)]
+    fn create_dir_symlink_for_test(target: &Path, link: &Path) -> bool {
+        std::os::windows::fs::symlink_dir(target, link).is_ok()
+    }
+
+    #[cfg(unix)]
+    fn create_dir_symlink_for_test(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn create_dir_symlink_for_test(_target: &Path, _link: &Path) -> bool {
+        false
+    }
+
+    /// A link named like a staging tree must never be followed. `file_type`
+    /// (unlike `metadata`) reports the link itself, so it is skipped; following
+    /// it would let cleanup walk out of the cache directory. `older_than` is
+    /// zero so age cannot be what saves the link.
+    #[test]
+    fn stale_gcs_staging_cleanup_never_follows_a_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path();
+        let target = parent.join("live-target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep.txt"), "keep").unwrap();
+        let link = parent.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}link"));
+        if !create_dir_symlink_for_test(&target, &link) {
+            // Windows without the symlink privilege (or a filesystem without
+            // links): the behaviour is unreachable on this host.
+            return;
+        }
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "fixture must be a link"
+        );
+
+        let removed = cleanup_stale_gcs_staging_dirs(parent, Duration::ZERO);
+        assert_eq!(removed, 0, "a symlink is not a staging directory");
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link itself survives"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("keep.txt")).unwrap(),
+            "keep",
+            "the link target is never walked or removed"
+        );
+    }
+
+    /// Several cleaners race over the same directory. Aged trees are reaped,
+    /// fresh ones (a concurrent fetch's staging tree) survive the age gate, and
+    /// no cleaner errors out. The return value may over-count because
+    /// [`remove_tree`] treats a tree another cleaner just removed as success;
+    /// the filesystem outcome is what matters.
+    #[test]
+    fn concurrent_stale_gcs_staging_cleanups_reap_only_aged_trees() {
+        use std::sync::{Arc, Barrier};
+
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path();
+        let stale_age = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+        let mut aged = Vec::new();
+        let mut fresh = Vec::new();
+        for index in 0..8 {
+            let old = parent.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}old{index}"));
+            let new = parent.join(format!("{GCS_MARKETPLACE_STAGING_PREFIX}fresh{index}"));
+            for path in [&old, &new] {
+                fs::create_dir_all(path).unwrap();
+                fs::write(path.join("partial"), "x").unwrap();
+            }
+            filetime::set_file_mtime(&old, filetime::FileTime::from_system_time(stale_age))
+                .unwrap();
+            aged.push(old);
+            fresh.push(new);
+        }
+
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let parent = parent.to_path_buf();
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    cleanup_stale_gcs_staging_dirs(&parent, GCS_MARKETPLACE_STAGING_MAX_AGE)
+                })
+            })
+            .collect();
+        let removed: usize = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("cleaner thread"))
+            .sum();
+
+        assert!(
+            removed >= aged.len(),
+            "every aged tree is reported at least once, got {removed}"
+        );
+        for path in aged {
+            assert!(!path.exists(), "an aged tree is gone: {}", path.display());
+        }
+        for path in fresh {
+            assert!(
+                path.is_dir(),
+                "a concurrent fetch's fresh tree survives: {}",
+                path.display()
+            );
+        }
     }
 
     #[test]

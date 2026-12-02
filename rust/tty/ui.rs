@@ -1012,6 +1012,48 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
     for area in marks {
         buffer.set_style(area, highlight);
     }
+    // Accessibility: stamp the selected cells with the marker the Ink encoder
+    // turns into SGR 7 at level 0. The themed selection background is applied
+    // later by the paint path and cannot be painted on a monochrome terminal;
+    // ratatui's `Cell::set_style` also discards `Style::sub_modifier`, so the
+    // marker has to live in `add_modifier` to survive into the Ink frame. It is
+    // inert above level 0, which leaves those frames byte-for-byte unchanged.
+    //
+    // The geometry mirrors `selection::apply_selection_overlay`: clamp to the
+    // buffer, and skip each row's unselectable gutter so the marker never
+    // spills onto a message marker that copy excludes.
+    if let Some((start, end)) = selection::selection_bounds(&state.selection) {
+        let marker = Style::default().add_modifier(crate::tty::ink::MONOCHROME_SELECTION_MARKER);
+        for row in start.row.max(0)..=end.row.min(i32::from(height) - 1) {
+            let col_start = if row == start.row { start.col } else { 0 };
+            let col_end = if row == end.row {
+                end.col.min(i32::from(width) - 1)
+            } else {
+                i32::from(width) - 1
+            };
+            let skip: i32 = layouts
+                .get(row as usize)
+                .map(|layout| layout.prefix)
+                .unwrap_or(0)
+                .try_into()
+                .unwrap_or(i32::MAX);
+            let lo = col_start.max(skip).max(0);
+            if col_end < lo {
+                continue;
+            }
+            let cells: Vec<u16> = row_cells(&buffer, row as u16)
+                .filter_map(|(column, _, cell_width)| {
+                    let cell_end = i32::from(column) + cell_width as i32;
+                    (i32::from(column) <= col_end && cell_end > lo).then_some(column)
+                })
+                .collect();
+            for column in cells {
+                if let Some(cell) = buffer.cell_mut((column, row as u16)) {
+                    cell.set_style(marker);
+                }
+            }
+        }
+    }
     if chrome {
         // Paragraph clips the header and footer without the body's ellipsis.
         for y in [0, height - 1] {
@@ -3829,6 +3871,39 @@ mod composer_frame_tests {
         assert!(draw(&state).1[0].contains('/'));
         state.resize(9, 2);
         assert_eq!(draw(&state).1.len(), 1);
+    }
+
+    /// The selection is only a background colour, which a monochrome terminal
+    /// cannot paint. `Cell::set_style` drops `Style::sub_modifier`, so the Ink
+    /// path needs the marker carried in the cell's modifiers instead.
+    #[test]
+    fn transcript_selection_carries_the_monochrome_marker_without_touching_copy() {
+        let mut state = editor();
+        state.resize(70, 8);
+        state.set_transcript(vec![TranscriptEntry::assistant("alpha beta gamma")]);
+        state.set_screen(Screen::Transcript);
+        state.scroll_offset = 0;
+        let (before, _) = draw(&state);
+        selection::start_selection(&mut state.selection, 0, 1);
+        selection::update_selection(&mut state.selection, 5, 1);
+        let (after, rows) = draw(&state);
+        let marked = row_cells(&after.buffer, 1)
+            .filter(|(_, cell, _)| {
+                cell.modifier
+                    .contains(crate::tty::ink::MONOCHROME_SELECTION_MARKER)
+            })
+            .count();
+        assert!(
+            marked > 0,
+            "the selected row carries no monochrome marker: {rows:?}"
+        );
+        // The marker is invisible to text and to the line encoder, so the body
+        // copy is unchanged. (The header alone grows the "Selected" badge.)
+        assert_eq!(
+            plain_rows(&after.buffer)[1..],
+            plain_rows(&before.buffer)[1..]
+        );
+        assert!(rows[1].contains("alpha"), "{rows:?}");
     }
 
     #[test]

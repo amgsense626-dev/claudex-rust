@@ -221,16 +221,39 @@ impl StylePool {
     }
 }
 
+/// The two attributes a terminal with no colour can still paint. Mirrors
+/// `colour::MONOCHROME_VISIBILITY`, which is private to that module.
+const MONOCHROME_VISIBILITY: Modifier = Modifier::UNDERLINED.union(Modifier::REVERSED);
+
+/// The marker `ui` stamps on transcript selection cells so the Ink path can
+/// still show the selection on a terminal that receives no colour.
+///
+/// Ratatui's `Cell` has no `sub_modifier`: `Cell::set_style` turns a style's
+/// `sub_modifier` into "clear these bits" and `Cell::style()` always reports an
+/// empty `sub_modifier`. The themed selection overlay records its inverse in
+/// `sub_modifier` (`selection::SelectionStyle::Background`), so that marker can
+/// never reach [`style_codes`] through the buffer. `HIDDEN` is emitted by no
+/// encoder in this tree, which makes it free to carry the one bit: at level 0
+/// [`style_codes`] turns it into SGR 7, and at colour levels it is ignored, so
+/// those frames keep their exact bytes.
+pub(crate) const MONOCHROME_SELECTION_MARKER: Modifier = Modifier::HIDDEN;
+
 /// Build the SGR code list for a ratatui style at a chalk colour level.
 ///
 /// Chalk emits one escape per attribute (`\x1b[1m\x1b[31m`), not the joined
 /// `\x1b[1;31m` the old viewport encoder produced. That difference is invisible
 /// in the old single-attribute oracle but changes every styled frame here.
+///
+/// At level 0 every colour is dropped, but the two attributes that still read
+/// without it — underline and reverse — survive, matching
+/// [`colour::encode`](crate::tty::colour::encode). This is what keeps a find
+/// hit, a focused dialog row and a transcript selection visible on a
+/// monochrome terminal. Bold/dim/italic/strike stay silent there, exactly as
+/// the captured chalk bytes require.
 pub(crate) fn style_codes(level: i8, style: Style) -> Vec<AnsiCode> {
-    if level <= 0 {
-        return Vec::new();
-    }
+    let monochrome = level <= 0;
     let mut codes = Vec::new();
+    let mut reversed = false;
     for (flag, open, close) in [
         (Modifier::BOLD, "1", "22"),
         (Modifier::DIM, "2", "22"),
@@ -240,8 +263,25 @@ pub(crate) fn style_codes(level: i8, style: Style) -> Vec<AnsiCode> {
         (Modifier::CROSSED_OUT, "9", "29"),
     ] {
         if style.add_modifier.contains(flag) {
+            if monochrome && !MONOCHROME_VISIBILITY.contains(flag) {
+                continue;
+            }
+            reversed |= flag == Modifier::REVERSED;
             codes.push(AnsiCode::new(open, close));
         }
+    }
+    if monochrome {
+        // The themed selection cannot paint its background here. Restore the
+        // inverse signal from either carrier: the encoder-level `sub_modifier`
+        // marker, or the buffer-level marker `ui` adds because `Cell` drops
+        // `sub_modifier`.
+        if !reversed
+            && (style.sub_modifier.contains(Modifier::REVERSED)
+                || style.add_modifier.contains(MONOCHROME_SELECTION_MARKER))
+        {
+            codes.push(AnsiCode::new("7", "27"));
+        }
+        return codes;
     }
     if let Some(code) = colour_code(level, style.fg, false) {
         codes.push(AnsiCode::new(&code, "39"));
@@ -1705,6 +1745,147 @@ mod tests {
             ansi_codes_to_string(&pool_styles),
             "\u{1b}[1m\u{1b}[31m",
             "chalk separates attribute and colour codes"
+        );
+    }
+
+    /// Level 0 keeps the two attributes a monochrome terminal can still paint,
+    /// and drops everything else exactly as the chalk bytes oracle records.
+    #[test]
+    fn level_zero_keeps_only_the_visibility_overlays() {
+        use super::super::colour::{LEVEL_BASIC, LEVEL_NONE, LEVEL_TRUECOLOR};
+
+        // A find hit is BOLD|UNDERLINED; bold is dropped, underline survives.
+        assert_eq!(
+            style_codes(
+                LEVEL_NONE,
+                Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            ),
+            codes(&[("4", "24")])
+        );
+        // A focused dialog row is REVERSED.
+        assert_eq!(
+            style_codes(
+                LEVEL_NONE,
+                Style::default().add_modifier(Modifier::REVERSED)
+            ),
+            codes(&[("7", "27")])
+        );
+        // Negative levels are monochrome too, as `colour::encode` treats them.
+        assert_eq!(
+            style_codes(-1, Style::default().add_modifier(Modifier::UNDERLINED)),
+            codes(&[("4", "24")])
+        );
+        // Everything else is silent at level 0.
+        for modifier in [
+            Modifier::BOLD,
+            Modifier::DIM,
+            Modifier::ITALIC,
+            Modifier::CROSSED_OUT,
+            Modifier::BOLD | Modifier::DIM,
+        ] {
+            assert!(
+                style_codes(LEVEL_NONE, Style::default().add_modifier(modifier)).is_empty(),
+                "{modifier:?} leaked at level 0"
+            );
+        }
+        assert!(
+            style_codes(LEVEL_NONE, Style::default().fg(Color::Red).bg(Color::Blue)).is_empty(),
+            "colour leaked at level 0"
+        );
+
+        // The themed selection carries inverse in `sub_modifier`, which the
+        // encoder-only path can still see.
+        let mut selected = Style::default().bg(Color::Rgb(38, 79, 120));
+        selected.sub_modifier |= Modifier::REVERSED;
+        assert_eq!(style_codes(LEVEL_NONE, selected), codes(&[("7", "27")]));
+
+        // The buffer-level carrier `ui` uses, because `Cell::set_style` drops
+        // `sub_modifier`. At level 0 it becomes inverse; at colour levels it is
+        // ignored and the solid background is what paints.
+        let mut marked = Style::default().bg(Color::Cyan);
+        marked.add_modifier.insert(MONOCHROME_SELECTION_MARKER);
+        assert_eq!(style_codes(LEVEL_NONE, marked), codes(&[("7", "27")]));
+        assert_eq!(style_codes(LEVEL_BASIC, marked), codes(&[("46", "49")]));
+        assert_eq!(
+            style_codes(LEVEL_TRUECOLOR, marked),
+            codes(&[("46", "49")]),
+            "the marker must not add SGR at colour levels"
+        );
+
+        // The colour ladder above zero is untouched: underline and colour both
+        // still lead the sequence.
+        assert_eq!(
+            style_codes(
+                LEVEL_TRUECOLOR,
+                Style::default()
+                    .fg(Color::Red)
+                    .add_modifier(Modifier::UNDERLINED)
+            ),
+            codes(&[("4", "24"), ("31", "39")])
+        );
+    }
+
+    /// The overlay reaches the renderer's real write sink, not just the
+    /// `style_codes` helper: `InlineRenderer::draw_at` hands the level to
+    /// `frame_from`, which interns `style_codes` per cell.
+    #[test]
+    fn level_zero_overlays_reach_the_inline_renderer() {
+        use super::super::colour::{LEVEL_BASIC, LEVEL_NONE};
+        use crate::tty::{InlineRenderer, ui};
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::{Position, Rect};
+
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buffer = Buffer::empty(area);
+        if let Some(cell) = buffer.cell_mut(Position::new(0, 0)) {
+            cell.set_symbol("h");
+            cell.set_style(Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
+        }
+        if let Some(cell) = buffer.cell_mut(Position::new(1, 0)) {
+            cell.set_symbol("s");
+            let mut selected = Style::default().bg(Color::Cyan);
+            selected.add_modifier.insert(MONOCHROME_SELECTION_MARKER);
+            cell.set_style(selected);
+        }
+        let rendered = ui::Rendered::new(buffer, None);
+
+        let paint = |level: i8| {
+            let mut sink: Vec<u8> = Vec::new();
+            {
+                let mut renderer = InlineRenderer::new(&mut sink);
+                renderer
+                    .draw_at(&rendered, level)
+                    .expect("the inline renderer writes to a Vec");
+            }
+            String::from_utf8(sink).unwrap()
+        };
+
+        let monochrome = paint(LEVEL_NONE);
+        assert!(
+            monochrome.contains("\u{1b}[4m"),
+            "find-hit underline missing at level 0: {monochrome:?}"
+        );
+        assert!(
+            monochrome.contains("\u{1b}[7m"),
+            "selection marker missing at level 0: {monochrome:?}"
+        );
+        assert!(
+            !monochrome.contains("\u{1b}[1m") && !monochrome.contains("\u{1b}[46m"),
+            "bold or colour leaked at level 0: {monochrome:?}"
+        );
+
+        let basic = paint(LEVEL_BASIC);
+        assert!(
+            basic.contains("\u{1b}[4m"),
+            "underline should survive at 16 colours: {basic:?}"
+        );
+        assert!(
+            !basic.contains("\u{1b}[7m"),
+            "the monochrome marker must be inert above level 0: {basic:?}"
+        );
+        assert!(
+            basic.contains("\u{1b}[46m"),
+            "the selection background is missing at 16 colours: {basic:?}"
         );
     }
 

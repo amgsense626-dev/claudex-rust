@@ -105,14 +105,17 @@ jobs:
       #
       # The three background-shell tests below share process-wide shell/cwd
       # state and their child-process timing is unreliable under full
-      # parallelism. They are excluded here and run one at a time in the
-      # serial_tests and nextest lanes; this is a serialisation, not a retry.
+      # parallelism. The status test resolves the same cwd/data root twice and
+      # must not race a concurrent chdir either. All four are excluded here and
+      # run one at a time in the serial_tests and nextest lanes; this is a
+      # serialisation, not a retry.
       - name: Run tests
         run: >-
           cargo test --verbose --all-features --
           --skip background_command_survives_the_call_and_its_output_file_grows
           --skip task_stop_kills_a_background_shell_and_the_output_stops_growing
           --skip run_in_background_spawns_a_registered_task
+          --skip status_text_delegates_to_its_own_cwd_lookup
         timeout-minutes: 20
 
       - name: Build release
@@ -143,14 +146,16 @@ jobs:
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked
 
-      # Same three background-shell exclusions as the test job: they are timing
-      # sensitive under parallelism and are covered by the serial/nextest lanes.
+      # Same four serial-only exclusions as the test job: the background-shell
+      # timing group and the status cwd lookup are covered by the serial and
+      # nextest lanes instead of the parallel run.
       - name: Generate coverage
         run: >-
           cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info --
           --skip background_command_survives_the_call_and_its_output_file_grows
           --skip task_stop_kills_a_background_shell_and_the_output_stops_growing
           --skip run_in_background_spawns_a_registered_task
+          --skip status_text_delegates_to_its_own_cwd_lookup
 
       - name: Check line coverage threshold
         run: cargo llvm-cov report --fail-under-lines 70
@@ -302,6 +307,7 @@ jobs:
             "tty::permissions_dialog"
             "tools::ask_user"
             "tools::shell_tools"
+            "commands::tests::status_text_delegates_to_its_own_cwd_lookup"
             "voice::"
             "upstream_proxy::"
             "error_log::"

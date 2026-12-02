@@ -39318,7 +39318,7 @@ mod theme_wiring_tests {
 
     #[test]
     fn every_setting_the_picker_offers_reaches_the_renderer() {
-        // `THEME_OPTIONS` is the seven-row list `/theme` advertises. Each must produce a
+        // `THEME_OPTIONS` is the list `/theme` advertises. Each must produce a
         // frame whose shortcut label carries the token the read path resolved — including
         // `'dark'`, which reaches its palette through `getTheme`'s `default:` arm, and
         // `'auto'`, which is not a row of the table at all. A setting that silently

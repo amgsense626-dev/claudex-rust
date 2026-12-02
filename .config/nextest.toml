@@ -49,6 +49,12 @@ mcp-loopback = { max-threads = 1 }
 # output file to advance.  They share the process-wide shell/cwd resolution and
 # are the parallel-flaky group: pin them to one thread and give each a 90s
 # budget (internal waits are 10s; the extra covers slow Windows process spawn).
+#
+# `commands::tests::status_text_delegates_to_its_own_cwd_lookup` resolves the
+# same process cwd/data root twice (once itself, once inside `status_text()`),
+# so it joins this group rather than racing the shell tests that own the cwd and
+# environment guard.  It keeps the default timeout; only the shell tests need
+# the extended budget.
 [[profile.default.overrides]]
 filter = 'test(=tools::shell_tools::tests::background_command_survives_the_call_and_its_output_file_grows)'
 test-group = 'shell-background'
@@ -66,6 +72,14 @@ filter = 'test(=tools::shell_tools::tests::run_in_background_spawns_a_registered
 test-group = 'shell-background'
 threads-required = 1
 slow-timeout = { period = "15s", terminate-after = 6 }
+
+# Reads the process cwd and data root, then lets `status_text()` read them
+# again.  A parallel chdir between the two lookups makes the comparison fail,
+# so it shares the one-thread shell-background group.
+[[profile.default.overrides]]
+filter = 'test(=commands::tests::status_text_delegates_to_its_own_cwd_lookup)'
+test-group = 'shell-background'
+threads-required = 1
 
 # Plan-mode tests read/write the shared plans directory.
 [[profile.default.overrides]]

@@ -3208,6 +3208,18 @@ pub fn refresh_stored_oauth(
     config_dir: &Path,
     failed_access_token: &str,
 ) -> Result<Option<RefreshedCredential>> {
+    refresh_stored_oauth_with_wait(config_dir, failed_access_token, REFRESH_LOCK_WAIT)
+}
+
+/// [`refresh_stored_oauth`] with an explicit cross-process lock wait. The
+/// production entry point always uses [`REFRESH_LOCK_WAIT`]; the parameter
+/// exists so tests can exercise the timeout degradation without stalling for
+/// the 20 s production budget.
+fn refresh_stored_oauth_with_wait(
+    config_dir: &Path,
+    failed_access_token: &str,
+    lock_wait: std::time::Duration,
+) -> Result<Option<RefreshedCredential>> {
     // Process-wide table of per-config-dir refresh mutexes. `Weak` entries let a
     // directory fall out once no refresh is in flight, so a long-lived process
     // does not pin one mutex per config dir it has ever seen.
@@ -3285,7 +3297,7 @@ pub fn refresh_stored_oauth(
     // token and the local gates are re-read *inside* the file lock. Only the
     // re-read, the exchange and the persist run under it; the early returns
     // above and the failure recovery below do not.
-    let process_lock = acquire_refresh_file_lock(config_dir, REFRESH_LOCK_WAIT);
+    let process_lock = acquire_refresh_file_lock(config_dir, lock_wait);
     let stored = match read_stored_oauth(config_dir) {
         Ok(stored) => stored,
         Err(_) => return Ok(None),
@@ -3387,7 +3399,7 @@ pub fn refresh_stored_oauth(
                 // appeared). This keeps the compare-and-set and the write
                 // atomic for other refreshers without holding the lock across
                 // the network calls above.
-                let _enrich_lock = acquire_refresh_file_lock(config_dir, REFRESH_LOCK_WAIT);
+                let _enrich_lock = acquire_refresh_file_lock(config_dir, lock_wait);
                 let current = read_stored_oauth(config_dir).ok();
                 if let Some(current) = current.as_ref()
                     && !current.access_token.is_empty()
@@ -3423,7 +3435,13 @@ pub fn refresh_stored_oauth(
                 // failure (legacy logs this and returns false), so it is
                 // reported by the caller rather than thrown from here.
                 _ => {
-                    eprintln!("claudex: OAuth token refresh failed: {error:#}");
+                    // The provider's `error_description` is attacker-adjacent
+                    // text that can land in a captured stderr/log; scrub
+                    // credential shapes before printing it.
+                    eprintln!(
+                        "claudex: OAuth token refresh failed: {}",
+                        crate::error_log::redact_credentials(&format!("{error:#}"))
+                    );
                     Ok(None)
                 }
             }
@@ -6956,6 +6974,213 @@ mod tests {
         let third = acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO)
             .expect("dropping the holder releases the lock for the next process");
         drop(third);
+    }
+
+    /// A loopback token/profile endpoint that counts token exchanges. It lets
+    /// the lock tests prove "no second refresh happened" by assertion rather
+    /// than by timing.
+    struct CountingOauthServer {
+        base_url: String,
+        posts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl CountingOauthServer {
+        fn start() -> Self {
+            use std::io::{Read as _, Write as _};
+            use std::net::TcpListener;
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+            listener
+                .set_nonblocking(true)
+                .expect("nonblocking listener");
+            let address = listener.local_addr().expect("local address");
+            let posts = std::sync::Arc::new(AtomicUsize::new(0));
+            let stop = std::sync::Arc::new(AtomicBool::new(false));
+            let handle = {
+                let posts = std::sync::Arc::clone(&posts);
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        match listener.accept() {
+                            Ok((mut stream, _)) => {
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream
+                                    .set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                                let mut request = Vec::new();
+                                let mut chunk = [0u8; 1024];
+                                while request.len() < 16 * 1024 {
+                                    match stream.read(&mut chunk) {
+                                        Ok(0) => break,
+                                        Ok(size) => {
+                                            request.extend_from_slice(&chunk[..size]);
+                                            if request.windows(2).any(|window| window == b"\r\n") {
+                                                break;
+                                            }
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                let request = String::from_utf8_lossy(&request);
+                                let body = if request.starts_with("POST ")
+                                    && request.contains("/v1/oauth/token")
+                                {
+                                    posts.fetch_add(1, Ordering::SeqCst);
+                                    r#"{"access_token":"minted-token","refresh_token":"minted-refresh","expires_in":3600,"scope":"user:inference"}"#
+                                } else {
+                                    // Profile and roles endpoints.
+                                    "{}"
+                                };
+                                let _ = write!(
+                                    stream,
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                            }
+                            Err(ref error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(std::time::Duration::from_millis(2));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })
+            };
+            Self {
+                base_url: format!("http://{address}"),
+                posts,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn posts(&self) -> usize {
+            self.posts.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for CountingOauthServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn write_oauth_for_lock_test(dir: &Path, access_token: &str) {
+        // Atomic replacement, like the production persist: a reader either sees
+        // the old record or the new one, never a truncated JSON file.
+        crate::fs_atomic::write_atomic(
+            &dir.join("oauth.json"),
+            serde_json::json!({
+                "access_token": access_token,
+                "refresh_token": "old-refresh",
+                "expires_at": 1,
+                "scopes": ["user:inference"],
+            })
+            .to_string()
+            .as_bytes(),
+            &crate::fs_atomic::WriteOptions::default(),
+        )
+        .unwrap();
+    }
+
+    /// A second handle holding the cross-process lock stands in for another
+    /// process that refreshed while this one waited. When the holder persists
+    /// the new token and releases the lock, the waiter must adopt it under the
+    /// lock instead of posting the old refresh token a second time (the CAS
+    /// re-read is what refuses to overwrite the newer token).
+    #[test]
+    fn a_lock_waiter_adopts_the_token_the_holder_persisted() {
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let server = CountingOauthServer::start();
+        unsafe {
+            env::set_var(
+                "CLAUDE_CODE_OAUTH_TOKEN_URL",
+                format!("{}/v1/oauth/token", server.base_url),
+            );
+            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &server.base_url);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        write_oauth_for_lock_test(dir.path(), "old-token");
+
+        // The peer process's critical section.
+        let held = acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO)
+            .expect("the peer acquires the lock");
+        let path = dir.path().to_path_buf();
+        let waiter = std::thread::spawn(move || refresh_stored_oauth(&path, "old-token"));
+
+        // Give the waiter time to pass its pre-lock reads and block on the
+        // file lock, then complete the peer's refresh and release it.
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        write_oauth_for_lock_test(dir.path(), "new-token");
+        drop(held);
+
+        let credential = waiter
+            .join()
+            .expect("waiter thread")
+            .expect("refresh succeeds")
+            .expect("the waiter receives a credential");
+        assert_eq!(credential.access_token, "new-token");
+        assert_eq!(
+            server.posts(),
+            0,
+            "the waiter must adopt the stored token, not exchange the refresh token again"
+        );
+    }
+
+    /// When the lock wait expires, refresh continues unsynchronized exactly as
+    /// before the file lock existed. The CAS re-read after the timeout is the
+    /// remaining correctness backstop: a token another process wrote while the
+    /// lock was held is adopted instead of being overwritten, and no second
+    /// exchange is posted.
+    #[test]
+    fn lock_timeout_degrades_to_the_cas_re_read() {
+        let _guard = env_guard();
+        let _scrub = scrub_env();
+        let server = CountingOauthServer::start();
+        unsafe {
+            env::set_var(
+                "CLAUDE_CODE_OAUTH_TOKEN_URL",
+                format!("{}/v1/oauth/token", server.base_url),
+            );
+            env::set_var("CLAUDE_CODE_OAUTH_API_BASE_URL", &server.base_url);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        write_oauth_for_lock_test(dir.path(), "old-token");
+
+        let held = acquire_refresh_file_lock(dir.path(), std::time::Duration::ZERO)
+            .expect("the peer acquires the lock");
+        let path = dir.path().to_path_buf();
+        // Short wait: this caller times out while the peer still holds the
+        // lock, which is the degradation arm.
+        let waiter = std::thread::spawn(move || {
+            refresh_stored_oauth_with_wait(
+                &path,
+                "old-token",
+                std::time::Duration::from_millis(400),
+            )
+        });
+        // The peer persists its token before the waiter's timeout expires.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        write_oauth_for_lock_test(dir.path(), "new-token");
+
+        let credential = waiter
+            .join()
+            .expect("waiter thread")
+            .expect("refresh succeeds")
+            .expect("the CAS re-read yields the peer's credential");
+        assert_eq!(credential.access_token, "new-token");
+        drop(held);
+        assert_eq!(
+            server.posts(),
+            0,
+            "an expired lock must not turn into a duplicate exchange"
+        );
     }
 
     /// 16 concurrent refreshers of the same expired credential must produce

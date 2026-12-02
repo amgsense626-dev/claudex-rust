@@ -1355,13 +1355,30 @@ mod tests {
 
     #[test]
     fn picker_vocabulary_matches_the_theme_command() {
-        // commands::THEME_OPTIONS carries the picker spelling for /theme;
-        // the two lists must not drift apart.
-        for (index, (name, label)) in crate::commands::THEME_OPTIONS.iter().enumerate() {
-            let option = &theme_options(true)[index];
+        // commands::THEME_OPTIONS starts with the picker's legacy vocabulary,
+        // in the same order and with the same labels, then appends the extended
+        // palettes `/theme` can select but this picker does not render.
+        let picker = theme_options(true);
+        for (index, (name, label)) in crate::commands::THEME_OPTIONS
+            .iter()
+            .take(picker.len())
+            .enumerate()
+        {
+            let option = &picker[index];
             assert_eq!(*name, option.value);
             assert_eq!(*label, option.label);
         }
+        let extended = &crate::commands::THEME_OPTIONS[picker.len()..];
+        let expected: Vec<&str> = crate::tty::theme_extended::EXTENDED_THEME_NAMES
+            .iter()
+            .copied()
+            .filter(|name| !crate::tty::theme::THEME_SETTINGS.contains(name))
+            .collect();
+        assert_eq!(
+            extended.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            expected,
+            "/theme's extended rows drifted from the extended palette table"
+        );
     }
 
     // -- Colour-module availability -------------------------------------

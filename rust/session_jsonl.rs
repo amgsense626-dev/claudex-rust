@@ -14,8 +14,9 @@
 //!   blocks, and every session-scoped metadata entry it understands. Anything
 //!   it cannot represent is reported in `metadata.migration_warnings`; the
 //!   source file is left byte-identical.
-//! * [`convert`] is the older text-only importer, retained unchanged for
-//!   `--migrate-session` and its fail-closed contract.
+//! * [`convert`] is the older text-only importer, retained for
+//!   `--migrate-session` with its fail-closed contract. It now streams the
+//!   source line by line instead of buffering the whole file.
 
 use std::{
     borrow::Cow,
@@ -4240,26 +4241,103 @@ struct Entry {
     content: Value,
 }
 
-pub fn convert(path: &Path, requested_id: Option<&str>) -> Result<Session> {
-    // This older importer reads the whole file, so it needs the same 50 MiB
-    // pre-allocation gate as the resume reader.
-    let size = fs::metadata(path)
-        .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?
-        .len();
-    if size > MAX_TRANSCRIPT_READ_BYTES {
-        bail!(
-            "legacy JSONL transcript {} is {size} bytes, above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; it was not read",
-            path.display()
-        );
+/// Line-oriented, strictly UTF-8 reader for [`convert`].
+///
+/// The older importer used `fs::read_to_string`, which held the whole
+/// transcript (up to the 50 MiB cap) in memory before parsing. This keeps the
+/// same strict UTF-8 contract and the same cap, but streams one physical line
+/// at a time; the FNV-1a digest is folded over the raw bytes as they are read,
+/// so `convert` computes exactly the same source identity as before (BOM
+/// included).
+///
+/// `read_until` bounds a file that is one huge line: the `take` wrapper stops
+/// the reader one byte above the cap so the growth check below can fire
+/// instead of allocating without limit.
+struct StrictTranscriptLines {
+    path: PathBuf,
+    reader: std::io::BufReader<std::io::Take<fs::File>>,
+    digest: u64,
+    consumed: u64,
+}
+
+impl StrictTranscriptLines {
+    fn open(path: &Path) -> Result<Self> {
+        // Same 50 MiB gate as the resume reader, checked on the stat size
+        // before any bytes are buffered.
+        let size = fs::metadata(path)
+            .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?
+            .len();
+        if size > MAX_TRANSCRIPT_READ_BYTES {
+            bail!(
+                "legacy JSONL transcript {} is {size} bytes, above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; it was not read",
+                path.display()
+            );
+        }
+        let file = fs::File::open(path).with_context(|| {
+            format!("could not read legacy JSONL transcript {}", path.display())
+        })?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            reader: std::io::BufReader::new(file.take(MAX_TRANSCRIPT_READ_BYTES.saturating_add(1))),
+            digest: 0xcbf2_9ce4_8422_2325u64,
+            consumed: 0,
+        })
     }
-    let contents = fs::read_to_string(path)
-        .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
-    // Digest the raw bytes (BOM included) so `convert` and `import` agree on
-    // source identity for the same file.
-    let source_digest = migration_source_digest(contents.as_bytes());
-    // A BOM-prefixed transcript would otherwise abort the whole migration on
-    // line 1 ("not valid JSON"); legacy strips the document BOM first.
-    let contents = strip_document_bom(&contents);
+
+    /// Next physical line without its `\n`/`\r\n` ending, decoded strictly.
+    ///
+    /// Line splitting matches `str::lines`: a `\r` is removed only when it
+    /// directly precedes the `\n`, and a final line without a newline is
+    /// returned as content. Invalid UTF-8 is an error, exactly like
+    /// `fs::read_to_string` (the strict contract `convert` documents).
+    fn next_line(&mut self) -> Result<Option<String>> {
+        let mut buffer = Vec::new();
+        let read = self
+            .reader
+            .read_until(b'\n', &mut buffer)
+            .with_context(|| {
+                format!(
+                    "could not read legacy JSONL transcript {}",
+                    self.path.display()
+                )
+            })?;
+        if read == 0 {
+            return Ok(None);
+        }
+        self.consumed = self.consumed.saturating_add(read as u64);
+        if self.consumed > MAX_TRANSCRIPT_READ_BYTES {
+            bail!(
+                "legacy JSONL transcript {} grew past the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; reading stopped",
+                self.path.display()
+            );
+        }
+        for byte in &buffer {
+            self.digest ^= u64::from(*byte);
+            self.digest = self.digest.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let mut line = buffer.as_slice();
+        if let Some(rest) = line.strip_suffix(b"\n") {
+            line = rest;
+            if let Some(rest) = line.strip_suffix(b"\r") {
+                line = rest;
+            }
+        }
+        let decoded = std::str::from_utf8(line).with_context(|| {
+            format!(
+                "could not read legacy JSONL transcript {}: stream did not contain valid UTF-8",
+                self.path.display()
+            )
+        })?;
+        Ok(Some(decoded.to_owned()))
+    }
+
+    fn source_digest(&self) -> String {
+        format!("{:016x}", self.digest)
+    }
+}
+
+pub fn convert(path: &Path, requested_id: Option<&str>) -> Result<Session> {
+    let mut lines = StrictTranscriptLines::open(path)?;
     let mut entries = Vec::new();
     let mut by_uuid = HashMap::new();
     let mut session_id: Option<String> = None;
@@ -4271,11 +4349,20 @@ pub fn convert(path: &Path, requested_id: Option<&str>) -> Result<Session> {
     let mut saw_unlinked = false;
     let mut skipped_chain_parent = HashSet::new();
 
-    for (index, line) in contents.lines().enumerate() {
+    let mut line_number = 0usize;
+    while let Some(line) = lines.next_line()? {
+        line_number += 1;
+        // A BOM-prefixed transcript would otherwise abort the whole migration
+        // on line 1 ("not valid JSON"); legacy strips the document BOM first,
+        // and only from the document's first character.
+        let line = if line_number == 1 {
+            strip_document_bom(&line)
+        } else {
+            line.as_str()
+        };
         if line.trim().is_empty() {
             continue;
         }
-        let line_number = index + 1;
         let value: Value = serde_json::from_str(line).with_context(|| {
             format!("legacy JSONL line {line_number} is not valid JSON; migration aborted")
         })?;
@@ -4356,6 +4443,9 @@ pub fn convert(path: &Path, requested_id: Option<&str>) -> Result<Session> {
             }
         }
     }
+    // Folded over every raw byte as it was streamed (BOM included), so
+    // `convert` and `import` agree on source identity for the same file.
+    let source_digest = lines.source_digest();
     if entries.is_empty() {
         bail!("legacy JSONL transcript contains no importable user/assistant messages");
     }
@@ -5788,6 +5878,104 @@ mod tests {
         let path = dir.path().join("legacy.jsonl");
         fs::write(&path, r#"{"type":"user","message":{"content":"hello"}}"#).unwrap();
         assert_eq!(convert(&path, Some("imported")).unwrap().id, "imported");
+    }
+
+    /// `convert` no longer buffers the whole file: the reader consumes one
+    /// physical line at a time from a `BufReader`, so a transcript spread over
+    /// many chunks still parses and the digest covers every raw byte, exactly
+    /// like the old whole-file read.
+    #[test]
+    fn convert_streams_a_transcript_larger_than_a_single_read_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.jsonl");
+        let mut source = String::from(
+            "{\"type\":\"user\",\"sessionId\":\"streamed\",\"message\":{\"content\":\"hello\"}}\n\
+             {\"type\":\"assistant\",\"sessionId\":\"streamed\",\"message\":{\"content\":\"world\"}}\n",
+        );
+        // Blank lines are read (and digested) before being skipped. Far more
+        // than one BufReader fill forces many `read_until` iterations.
+        source.push_str(&"\n".repeat(200_000));
+        fs::write(&path, &source).unwrap();
+
+        let session = convert(&path, None).unwrap();
+        assert_eq!(session.id, "streamed");
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(
+            session.metadata.migration_source_digest.as_deref(),
+            Some(migration_source_digest(source.as_bytes()).as_str()),
+            "the streaming reader must digest every raw byte"
+        );
+        // `import` streams the same file; both importers must agree on identity.
+        let imported = import(&path, None).unwrap();
+        assert_eq!(
+            imported.metadata.migration_source_digest,
+            session.metadata.migration_source_digest
+        );
+    }
+
+    #[test]
+    fn convert_refuses_an_oversized_transcript_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.jsonl");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_TRANSCRIPT_READ_BYTES + 1).unwrap();
+        drop(file);
+        let before = fs::metadata(&path).unwrap().len();
+
+        let error = convert(&path, None).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!(
+                "above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit"
+            )),
+            "{error}"
+        );
+        assert!(error.contains("was not read"), "{error}");
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            before,
+            "a refused read must leave the source untouched"
+        );
+    }
+
+    /// The streaming reader keeps `fs::read_to_string`'s strict UTF-8
+    /// contract: a transcript that is not valid UTF-8 is refused, not lossily
+    /// decoded, and the source stays byte-identical.
+    #[test]
+    fn convert_still_rejects_invalid_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("invalid.jsonl");
+        let mut bytes =
+            b"{\"type\":\"user\",\"sessionId\":\"strict\",\"message\":{\"content\":\"hi\"}}\n"
+                .to_vec();
+        bytes.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        fs::write(&path, &bytes).unwrap();
+
+        let error = convert(&path, None).unwrap_err().to_string();
+        assert!(error.contains("valid UTF-8"), "{error}");
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn convert_streams_bom_and_crlf_with_the_same_rules_as_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bom-crlf.jsonl");
+        let source = concat!(
+            "\u{FEFF}{\"type\":\"user\",\"sessionId\":\"bom\",\"message\":{\"content\":\"first\"}}\r\n",
+            "{\"type\":\"assistant\",\"sessionId\":\"bom\",\"message\":{\"content\":\"second\"}}\r\n",
+            "   \r\n",
+            "{\"type\":\"user\",\"sessionId\":\"bom\",\"message\":{\"content\":\"third\"}}"
+        );
+        fs::write(&path, source).unwrap();
+
+        let session = convert(&path, None).unwrap();
+        assert_eq!(session.messages.len(), 3);
+        assert_eq!(session.messages[0].content, "first");
+        assert_eq!(session.messages[2].content, "third");
+        assert_eq!(
+            session.metadata.migration_source_digest.as_deref(),
+            Some(migration_source_digest(source.as_bytes()).as_str()),
+            "the BOM is part of the digested source bytes"
+        );
     }
 
     // --- full entry model --------------------------------------------------

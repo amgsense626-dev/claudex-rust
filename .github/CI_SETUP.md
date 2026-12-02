@@ -84,7 +84,7 @@ Add these badges to README.md after setting up the repository:
 - **Platform**: Windows
 - **Install**: `taiki-e/install-action@nextest`
 - **Command**: `cargo nextest run --locked --all-features -E 'binary(claudex)'`
-- **Config**: `.config/nextest.toml` defines slow-timeouts, `retries = 0`, and one-thread groups for shell-background, plan, worktree, voice, and MCP-loopback tests. The job uploads `target/nextest/default/junit.xml` as `nextest-results`.
+- **Config**: `.config/nextest.toml` defines slow-timeouts, `retries = 0`, and one-thread groups for shell-background, plan, worktree, voice, and MCP-loopback tests. The `shell-background` group also contains `commands::tests::status_text_delegates_to_its_own_cwd_lookup`, which reads the process cwd twice. The job uploads `target/nextest/default/junit.xml` as `nextest-results`.
 - **Local**: `cargo install cargo-nextest --locked`, then `scripts\nextest.bat unit`. The wrapper clears host-injected provider variables and stale ConPTY scratch first.
 
 ### TUI golden frames (local, not a CI gate)

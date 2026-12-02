@@ -4187,6 +4187,30 @@ const SESSION_INDEX_FILE_NAME: &str = ".sessions-index.json";
 const SESSION_INDEX_TEMP_PREFIX: &str = ".sessions-index-";
 const SESSION_INDEX_TEMP_SUFFIX: &str = ".tmp";
 
+/// Cross-process counterpart of [`INDEX_WRITE_LOCK`].
+///
+/// The in-process mutex makes two threads in one process take turns, but the
+/// index update is a read-modify-write: process A loads the map, process B
+/// loads the same map and commits its entry, then A commits its own map and
+/// silently drops B. That lost update is a cache miss in principle, but each
+/// `list`/`save` cycle then has to rebuild the overwritten projection, and two
+/// CLI instances can keep knocking each other's entries out indefinitely. The
+/// lock file makes the load → merge → rename cycle atomic across processes.
+/// The lock is sidecar state (`.sessions-index.json.lock`), excluded from
+/// session discovery because it is not a `.json` file.
+const SESSION_INDEX_LOCK_FILE_NAME: &str = ".sessions-index.json.lock";
+
+/// Holds both the in-process mutex and the cross-process index lock file.
+///
+/// Fields are acquired local-mutex-first (see [`SessionStore::lock_index`]),
+/// and field order is the drop order: the cross-process lock is released
+/// before the local mutex, so a waiting local thread cannot win the local mutex
+/// while a peer still sees the lock file.
+struct IndexWriteGuard {
+    _cross: SessionFileLock,
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
 /// One session's cached, list-relevant projection.
 ///
 /// The index is only ever a cache: each lookup validates the entry against the
@@ -4963,7 +4987,15 @@ impl SessionStore {
     /// version-mismatched index starts empty and is rebuilt in the same pass.
     /// Deleted files are pruned. The repaired map is written back when
     /// anything changed.
+    ///
+    /// The lock is held across the load, validation and write so a concurrent
+    /// `save` in another process cannot slip its entry in between our load and
+    /// our rename. If the lock cannot be taken, the files are still validated
+    /// and returned; only the repair write is skipped, which is safe because
+    /// the index is a cache and the next refresh retries.
     fn refresh_index(&self) -> Result<(HashMap<String, SessionIndexEntry>, Vec<SessionReadError>)> {
+        let index_lock = self.lock_index();
+        let can_write = index_lock.is_ok();
         let (mut index, valid_file) = self.load_index();
         let mut changed = !valid_file;
         if !valid_file {
@@ -5016,9 +5048,13 @@ impl SessionStore {
         if map.len() != before {
             changed = true;
         }
-        if changed && let Err(error) = self.write_index(&map) {
+        if changed
+            && can_write
+            && let Err(error) = self.write_index_locked(&map)
+        {
             eprintln!("claudex: could not write the session index: {error:#}");
         }
+        drop(index_lock);
         Ok((map, errors))
     }
 
@@ -5093,10 +5129,32 @@ impl SessionStore {
         }
     }
 
-    fn write_index(&self, map: &HashMap<String, SessionIndexEntry>) -> Result<()> {
-        let _serial = INDEX_WRITE_LOCK
+    /// Take both index locks, in one fixed order: the local mutex first, then
+    /// the cross-process sidecar. Every index mutation goes through this, so
+    /// the load → merge → rename sequence is atomic with respect to other
+    /// processes.
+    fn lock_index(&self) -> Result<IndexWriteGuard> {
+        let serial = INDEX_WRITE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cross = SessionFileLock::acquire_lock_file(
+            self.root.join(SESSION_INDEX_LOCK_FILE_NAME),
+            &self.index_path(),
+        )?;
+        Ok(IndexWriteGuard {
+            _cross: cross,
+            _serial: serial,
+        })
+    }
+
+    /// Write an already-complete map. Acquires the locks; use
+    /// [`Self::write_index_locked`] when the caller already holds them.
+    fn write_index(&self, map: &HashMap<String, SessionIndexEntry>) -> Result<()> {
+        let _guard = self.lock_index()?;
+        self.write_index_locked(map)
+    }
+
+    fn write_index_locked(&self, map: &HashMap<String, SessionIndexEntry>) -> Result<()> {
         let mut entries: Vec<SessionIndexEntry> = map.values().cloned().collect();
         entries.sort_by(|left, right| left.id.cmp(&right.id));
         let index = SessionIndex {
@@ -5123,10 +5181,14 @@ impl SessionStore {
         loop {
             match temporary.persist(&target) {
                 Ok(_) => break,
-                Err(error) if attempt < 4 && is_transient_index_commit(&error.error) => {
+                Err(error) if attempt < 8 && is_transient_index_commit(&error.error) => {
                     // Another reader or writer briefly holds the destination
-                    // open (notably on Windows). Retry the rename; the temp
-                    // file has a unique name, so no other writer can collide.
+                    // open (notably on Windows). Retry the rename with a
+                    // growing backoff; the temp file has a unique name, so no
+                    // other writer can collide. The cross-process lock removes
+                    // our own writers from this race, but an external reader
+                    // (or a process that predates the lock) can still share
+                    // the destination for a moment.
                     attempt += 1;
                     std::thread::sleep(Duration::from_millis(5 * u64::from(attempt)));
                     temporary = error.file;
@@ -5180,6 +5242,10 @@ impl SessionStore {
     }
 
     fn store_index_entry(&self, entry: &SessionIndexEntry) -> Result<()> {
+        // The read and the write must be one critical section: another
+        // process saving a different session between them would otherwise be
+        // erased by this map.
+        let _guard = self.lock_index()?;
         let (index, valid) = self.load_index();
         let mut map: HashMap<String, SessionIndexEntry> = if valid {
             index
@@ -5191,7 +5257,7 @@ impl SessionStore {
             HashMap::new()
         };
         map.insert(entry.id.clone(), entry.clone());
-        self.write_index(&map)
+        self.write_index_locked(&map)
     }
 
     /// Mirror bookkeeping from an existing session JSON. The caller may not
@@ -5707,7 +5773,12 @@ struct SessionFileLock(PathBuf);
 
 impl SessionFileLock {
     fn acquire(path: &Path) -> Result<Self> {
-        let lock = path.with_extension("json.lock");
+        Self::acquire_lock_file(path.with_extension("json.lock"), path)
+    }
+
+    /// Acquire `lock`, using `target` only for the error text. The index uses
+    /// this form: its lock is a sibling file of the index, not a session JSON.
+    fn acquire_lock_file(lock: PathBuf, target: &Path) -> Result<Self> {
         let payload = FileLockPayload::current();
         let bytes = payload.encode();
         let start = Instant::now();
@@ -5742,8 +5813,8 @@ impl SessionFileLock {
                             reclaims += 1;
                             if reclaims > MAX_LOCK_RECLAIM_ATTEMPTS {
                                 bail!(
-                                    "session {} lock kept being replaced faster than it could be taken",
-                                    path.display()
+                                    "{} lock kept being replaced faster than it could be taken",
+                                    target.display()
                                 );
                             }
                             // `lifecycle.rs:1034`: yield a moment before
@@ -5752,7 +5823,7 @@ impl SessionFileLock {
                         }
                         LockContention::Held => {
                             if start.elapsed() >= SESSION_LOCK_BUDGET {
-                                bail!("session {} is locked by another writer", path.display());
+                                bail!("{} is locked by another writer", target.display());
                             }
                             thread::sleep(Duration::from_millis(20));
                         }
@@ -5763,7 +5834,7 @@ impl SessionFileLock {
                         return Err(legacy);
                     }
                     return Err(error)
-                        .with_context(|| format!("could not lock {}", path.display()));
+                        .with_context(|| format!("could not lock {}", target.display()));
                 }
             }
         }
@@ -6962,6 +7033,219 @@ mod tests {
         let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
         assert_eq!(index["version"], json!(SESSION_INDEX_VERSION));
         assert_eq!(index["entries"][0]["id"], json!("indexed"));
+    }
+
+    /// The index may disagree with the directory in both directions at once:
+    /// it can name a file that was deleted, and omit a file that exists. Both
+    /// `list` and `latest` must repair that state from the files themselves
+    /// rather than trusting the cache, and the repaired index must reflect the
+    /// reconciliation.
+    #[test]
+    fn index_file_disagreement_is_repaired_by_list_and_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let cwd = Some(project.to_string_lossy().into_owned());
+
+        for (id, updated_at) in [("kept", 10u64), ("deleted", 5)] {
+            let mut session = store.create(Some(id.into()));
+            session.id = id.into();
+            session.updated_at = updated_at;
+            session.metadata.cwd = cwd.clone();
+            session.messages = vec![Message::user(id)];
+            store.save(&session).unwrap();
+        }
+        // The index now has both entries. Remove one file behind the store's
+        // back, and add a newer file it has never seen.
+        fs::remove_file(store.path_for("deleted")).unwrap();
+        let mut added = Session::default();
+        added.id = "added".into();
+        added.updated_at = 20;
+        added.metadata.cwd = cwd.clone();
+        added.messages = vec![Message::user("added")];
+        fs::write(
+            store.path_for("added"),
+            serde_json::to_vec_pretty(&added).unwrap(),
+        )
+        .unwrap();
+
+        let rows = store.list().unwrap();
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, vec!["added", "kept"], "{ids:?}");
+        assert_eq!(store.latest().unwrap().unwrap().id, "added");
+
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        let mut indexed: Vec<&str> = index["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .collect();
+        indexed.sort_unstable();
+        assert_eq!(indexed, vec!["added", "kept"]);
+    }
+
+    /// Equal logical timestamps are not ordered by HashMap iteration: the
+    /// normalized cwd and then the id break the tie, and repeated calls keep
+    /// the same winner and the same list order.
+    #[test]
+    fn equal_timestamps_keep_a_stable_latest_and_list_tie_break() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        let cwd = Some(project.to_string_lossy().into_owned());
+        for id in ["tie-a", "tie-b", "tie-c"] {
+            let mut session = store.create(None);
+            session.id = id.into();
+            session.updated_at = 42;
+            session.metadata.cwd = cwd.clone();
+            session.messages = vec![Message::user(id)];
+            store.save(&session).unwrap();
+        }
+
+        for _ in 0..4 {
+            assert_eq!(
+                store.latest().unwrap().unwrap().id,
+                "tie-c",
+                "the id breaks an equal-timestamp tie, descending"
+            );
+            let ids: Vec<String> = store
+                .list()
+                .unwrap()
+                .into_iter()
+                .map(|row| row.id)
+                .collect();
+            assert_eq!(ids, vec!["tie-c", "tie-b", "tie-a"]);
+        }
+    }
+
+    /// A corrupt (truncated) index is discarded; the entries are rebuilt from
+    /// the session files on the very next listing.
+    #[test]
+    fn a_truncated_index_is_rebuilt_from_the_session_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        for id in ["one", "two"] {
+            let mut session = store.create(Some(id.into()));
+            session.id = id.into();
+            session.messages = vec![Message::user(id)];
+            store.save(&session).unwrap();
+        }
+        let bytes = fs::read(store.index_path()).unwrap();
+        fs::write(store.index_path(), &bytes[..bytes.len() / 2]).unwrap();
+
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 2);
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(index["version"], json!(SESSION_INDEX_VERSION));
+        assert_eq!(index["entries"].as_array().unwrap().len(), 2);
+    }
+
+    /// The index read-modify-write is guarded by a cross-process lock file.
+    /// While an unrelated holder owns that file, an update must wait instead
+    /// of committing a map it loaded behind the holder's back.
+    #[test]
+    fn an_index_update_waits_for_a_foreign_cross_process_lock() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let lock_path = store.root().join(SESSION_INDEX_LOCK_FILE_NAME);
+        fs::write(&lock_path, FileLockPayload::current().encode()).unwrap();
+
+        let mut session = Session::default();
+        session.id = "behind-the-lock".into();
+        session.messages = vec![Message::user("payload")];
+        let entry = SessionIndexEntry::from_session(&session.id, &session, 0, 0, 0);
+
+        let root = dir.path().to_path_buf();
+        let (done_tx, done_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let store = SessionStore::new(&root).unwrap();
+            let result = store.store_index_entry(&entry);
+            let _ = done_tx.send(());
+            result
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(300)).is_err(),
+            "the update must not pass a live foreign index lock"
+        );
+        fs::remove_file(&lock_path).unwrap();
+        done_rx
+            .recv_timeout(SESSION_LOCK_BUDGET + Duration::from_secs(2))
+            .expect("the update proceeds once the foreign lock is released");
+        writer.join().unwrap().unwrap();
+
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert!(
+            index["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["id"] == json!("behind-the-lock"))
+        );
+        assert!(
+            !lock_path.exists(),
+            "the lock file is released after the write"
+        );
+    }
+
+    /// Multiple stores (the shape two CLI processes have) updating different
+    /// sessions must not lose each other's index entries: the merge happens
+    /// under the cross-process lock.
+    #[test]
+    fn concurrent_index_updates_keep_every_entry() {
+        use std::sync::{Arc, Barrier};
+
+        const WRITERS: usize = 8;
+        let dir = tempfile::tempdir().unwrap();
+        let index_path = SessionStore::new(dir.path()).unwrap().index_path();
+        let lock_path = index_path.with_file_name(SESSION_INDEX_LOCK_FILE_NAME);
+        let root = dir.path().to_path_buf();
+        let barrier = Arc::new(Barrier::new(WRITERS));
+        let mut threads = Vec::new();
+        for writer in 0..WRITERS {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                let store = SessionStore::new(&root).unwrap();
+                let mut session = Session::default();
+                session.id = format!("parallel-{writer}");
+                session.messages = vec![Message::user("payload")];
+                let entry = SessionIndexEntry::from_session(
+                    &session.id,
+                    &session,
+                    1,
+                    1,
+                    content_fingerprint(session.id.as_bytes()),
+                );
+                barrier.wait();
+                store.store_index_entry(&entry).unwrap();
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let index: Value = serde_json::from_slice(&fs::read(&index_path).unwrap()).unwrap();
+        let mut ids: Vec<&str> = index["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|entry| entry["id"].as_str())
+            .collect();
+        ids.sort_unstable();
+        for writer in 0..WRITERS {
+            let expected = format!("parallel-{writer}");
+            assert!(
+                ids.contains(&expected.as_str()),
+                "writer {writer} lost its index entry: {ids:?}"
+            );
+        }
+        assert!(!lock_path.exists(), "no index lock may survive the writers");
     }
 
     #[test]

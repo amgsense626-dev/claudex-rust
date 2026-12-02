@@ -258,6 +258,7 @@ Some suites use process-global state (current directory, environment, background
 | `tools::shell_tools::tests::background_command_survives_the_call_and_its_output_file_grows` | Background shell must outlive the call; serial with the two below |
 | `tools::shell_tools::tests::task_stop_kills_a_background_shell_and_the_output_stops_growing` | Background shell kill/join timing |
 | `tools::shell_tools::tests::run_in_background_spawns_a_registered_task` | Background task registry and env |
+| `commands::tests::status_text_delegates_to_its_own_cwd_lookup` | Resolves process cwd and data root twice; a concurrent chdir makes the two lookups disagree |
 | `tools::plan_mode`, `plan_file`, `plans` | Shared plans directory and mode state |
 | `voice::` | Loopback sockets and Winsock resets |
 | `upstream_proxy::` | Loopback WebSocket tunnel |
@@ -266,7 +267,7 @@ Some suites use process-global state (current directory, environment, background
 | `auth::tests::concurrent_refreshes_share_one_token_post` | Concurrent OAuth refresh and env mutation |
 | `session::tests::a_warm_index_lists_a_thousand_sessions_without_body_reads` | Wall-clock listing bound |
 
-The three `tools::shell_tools` rows are the parallel-flaky background tests. They already hold the binary-wide cwd/env guard, but their child process and output-file timing still interleave badly with the rest of the suite, so the default parallel CI job excludes them with `--skip` and they run one at a time in the serial and nextest lanes. Raise their internal waits or keep them in a serial group instead of adding retries: a retry would hide a real regression in the background task registry.
+The three `tools::shell_tools` rows are the parallel-flaky background tests. They already hold the binary-wide cwd/env guard, but their child process and output-file timing still interleave badly with the rest of the suite, so the default parallel CI job excludes them with `--skip` and they run one at a time in the serial and nextest lanes. The `commands::tests::status_text_delegates_to_its_own_cwd_lookup` row is excluded for the same reason: it reads the process cwd before and inside `status_text()`, so another test's `set_current_dir` between those reads changes the answer. Raise internal waits or keep these tests in a serial group instead of adding retries: a retry would hide a real regression in the background task registry or the status lookup.
 
 The timing-sensitive tests called out in the changelog are the session-index warm-list check, the MCP `headersHelper` deadline check, and the MCP loopback OAuth flow/reconnect check. They pass in this serial lane; a red default-parallel run should be reproduced here before product code is changed.
 
@@ -274,7 +275,7 @@ The timing-sensitive tests called out in the changelog are the session-index war
 
 #### Nextest groups and timeouts
 
-`.config/nextest.toml` is the canonical group definition for local nextest runs. It sets `retries = 0`, a 60-second slow-test warning with a four-period hard cap, and one-thread test groups named `shell-background`, `plan`, `worktree`, `voice`, and `mcp-loopback`. The three shell-background tests get a dedicated 90-second cap.
+`.config/nextest.toml` is the canonical group definition for local nextest runs. It sets `retries = 0`, a 60-second slow-test warning with a four-period hard cap, and one-thread test groups named `shell-background`, `plan`, `worktree`, `voice`, and `mcp-loopback`. The three shell tests get a dedicated 90-second cap; `commands::tests::status_text_delegates_to_its_own_cwd_lookup` joins the same one-thread `shell-background` group with the default timeout.
 
 ```powershell
 cargo install cargo-nextest --locked
@@ -283,19 +284,55 @@ cargo nextest run --locked --all-features -E 'binary(claudex)'
 scripts\nextest.bat unit
 ```
 
+Nextest matches the full Rust test path, so a typo in an override silently leaves the test ungrouped. Verify each `filter` against the real test list before trusting it:
+
+```powershell
+# Each command should list the named test (and no other test). No test output
+# means the filter does not match the compiled test path.
+cargo nextest list --locked --all-features -E "binary(claudex) and test(=commands::tests::status_text_delegates_to_its_own_cwd_lookup)"
+cargo nextest list --locked --all-features -E "binary(claudex) and test(=tools::shell_tools::tests::background_command_survives_the_call_and_its_output_file_grows)"
+cargo nextest list --locked --all-features -E "binary(claudex) and test(=tools::shell_tools::tests::task_stop_kills_a_background_shell_and_the_output_stops_growing)"
+cargo nextest list --locked --all-features -E "binary(claudex) and test(=tools::shell_tools::tests::run_in_background_spawns_a_registered_task)"
+
+# Run just one grouped test under nextest.
+cargo nextest run --locked --all-features -E "binary(claudex) and test(=commands::tests::status_text_delegates_to_its_own_cwd_lookup)"
+
+# Same test through libtest, one thread, exact path.
+cargo test --locked --bin claudex -- --exact --test-threads=1 commands::tests::status_text_delegates_to_its_own_cwd_lookup
+```
+
 `scripts\nextest.bat` clears the same host-injected variables as CI and removes stale ConPTY scratch before running. `scripts\nextest.bat clean` only removes scratch. Do not add `retries` to make a red group green; reproduce the failure with one thread first.
+
+Nextest groups only serialise the tests assigned to that group. The status test still relies on no other test changing the process cwd without the binary-wide `CwdGuard`; keep cwd-mutating tests behind that guard in source, and rerun `scripts\nextest.bat unit` after changing any group.
 
 #### TUI golden frames
 
-The `tests\golden\fast100\tui_*.txt` frames are captured from a real Windows pseudo-console. The driver runs one child at a time, so never parallelise it with itself:
+The checked-in frames are `tests\golden\fast100\tui_<screen>_<cols>x<rows>.txt` for the `main`, `model`, and `config` screens at 80x24 and 120x30, plus the `tui_snapshots.json` manifest. They are captured from a real Windows pseudo-console by `tests\fast100_tui_snapshots.py`, which runs one child at a time; never parallelise captures.
+
+Prerequisites: Windows with ConPTY, Python 3.8+, and a built `claudex.exe`. The `scripts\tui_snapshots.bat` wrapper clears host-injected provider variables and picks `target\release\claudex.exe`, then `target\debug\claudex.exe`, unless you pass a binary path explicitly.
 
 ```powershell
 cargo build --locked --release --bin claudex
-scripts\tui_snapshots.bat check                                  # capture and compare
-scripts\tui_snapshots.bat generate target\release\claudex.exe    # recapture after an intended change
+
+# Verify only. Captures every screen/size, compares the visible grid, and
+# leaves the goldens untouched. Exit 0 = all match, 1 = mismatch/missing
+# golden, 2 = binary or arguments invalid.
+scripts\tui_snapshots.bat check
+
+# Regenerate after an intended rendering change. This OVERWRITES the .txt
+# frames and tui_snapshots.json; inspect the diff and commit only reviewed
+# captures.
+scripts\tui_snapshots.bat generate target\release\claudex.exe
+
+# Iterate on one screen/size before touching all six frames.
+scripts\tui_snapshots.bat check target\release\claudex.exe --screen model --cols 80
 ```
 
-`check` compares only the visible grid (after the `---` header separator); the header holds the host binary path, exit status and byte counts and is intentionally ignored. A mismatch prints a unified diff and writes the fresh capture to `target\fast100-tui\actual\`. The harness needs a Windows ConPTY and an interactive-capable binary, so it stays a local check rather than a blocking CI gate. The Python driver accepts `--check`, `--screen`, `--cols`, `--rows`, `--settle`, `--raw-dir`, and `--out-dir`.
+`check` runs the driver with `--check` and compares only the grid after the `---` header separator. The header records the host binary path, exit status, and byte counts and is intentionally ignored. A mismatch prints a unified diff to stdout and writes the fresh capture, header included, to `target\fast100-tui\actual\tui_<screen>_<cols>x<rows>.txt`. Raw console bytes go to `target\fast100-tui\`. A missing golden is reported as `golden missing` and fails the check; it is never created by `check`.
+
+An exit code of 124 in a capture header is the expected deadline kill for an interactive screen, not a failure. `generate` writes each frame as it is captured and writes the manifest at the end; it does not compare against the old frames, so the diff review is the review step. Do not hand-edit a frame and do not commit a capture you did not generate from a built binary: the frame is evidence, not a placeholder. The harness needs a Windows ConPTY and an interactive-capable binary, so it stays a local check rather than a blocking CI gate.
+
+The Python driver accepts `--bin`, `--check`, `--screen` (`main`, `model`, `config`, or `all`), `--cols` (`80`, `120`, or `0` for both), `--rows` (`0` uses 24 for 80 columns and 30 for 120), `--settle` (seconds before the snapshot deadline, default 4), `--raw-dir`, and `--out-dir`. The wrapper forwards extra arguments after the optional binary path. `--check` reports the binary as missing with exit 2 rather than capturing a partial run.
 
 ## Contribution Workflow
 
