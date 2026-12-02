@@ -194,7 +194,7 @@ fn state() -> &'static Mutex<ErrorLogState> {
 fn now_iso() -> String {
     OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
-        .unwrap()
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 
 /// Append to the pre-sink queue, dropping the oldest event once the cap is
@@ -1307,6 +1307,16 @@ mod tests {
         assert_eq!(
             value.as_object().unwrap().keys().collect::<Vec<_>>(),
             ["error", "timestamp"]
+        );
+    }
+
+    #[test]
+    fn in_memory_error_timestamps_are_rfc3339() {
+        let timestamp = now_iso();
+        assert!(
+            OffsetDateTime::parse(&timestamp, &time::format_description::well_known::Rfc3339)
+                .is_ok(),
+            "{timestamp}"
         );
     }
 

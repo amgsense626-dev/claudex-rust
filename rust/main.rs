@@ -1520,7 +1520,6 @@ fn run() -> Result<()> {
 }
 
 fn run_with_argv(argv: Vec<String>) -> Result<()> {
-    let shutdown = lifecycle::ShutdownController::install()?;
     let mut argv = argv;
     // Legacy answers a top-level help request before its parser or any action
     // runs, and the flag's position relative to a subcommand decides which
@@ -1547,6 +1546,7 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // client surface) sees this value, so it must exist before any dispatch.
     initialize_entrypoint(&argv);
     if let Some((root, id, args)) = bootstrap::background_worker_args(&argv)? {
+        let shutdown = lifecycle::ShutdownController::install()?;
         let registry = lifecycle::BackgroundSessionRegistry::new(root)?;
         let status = lifecycle::run_background_worker(
             &registry,
@@ -1556,9 +1556,6 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
             &shutdown,
         )?;
         std::process::exit(status);
-    }
-    if shutdown.requested() {
-        bail!("shutdown requested before startup completed");
     }
     // `src/entrypoints/cli.tsx:277-279`: legacy rewrites a standalone
     // `--update`/`--upgrade` into the `update` subcommand before the CLI loads,
@@ -1594,6 +1591,10 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     }
     if target == DispatchTarget::DumpSystemPrompt {
         return dump_system_prompt(&argv);
+    }
+    let shutdown = lifecycle::ShutdownController::install()?;
+    if shutdown.requested() {
+        bail!("shutdown requested before startup completed");
     }
     if target == DispatchTarget::DaemonWorker {
         let spec = bootstrap::DaemonWorkerSpec::parse(&argv)?;

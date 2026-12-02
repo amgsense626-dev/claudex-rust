@@ -192,7 +192,7 @@ pub fn log_for_diagnostics_no_pii(level: &str, event: &str, data: Value) {
         return;
     };
     let entry = json!({
-        "timestamp": OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).unwrap(),
+        "timestamp": utc_now_rfc3339(),
         "level": level,
         "event": event,
         "data": data,
@@ -229,6 +229,12 @@ fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
+}
+
+fn utc_now_rfc3339() -> String {
+    OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_owned())
 }
 
 pub const DEBUG_LOG_LEVEL_ENV: &str = "CLAUDE_CODE_DEBUG_LOG_LEVEL";

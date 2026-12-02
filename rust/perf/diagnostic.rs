@@ -75,7 +75,7 @@ impl DiagnosticEngine {
             });
         }
 
-        hotspots.sort_by(|a, b| b.intensity.partial_cmp(&a.intensity).unwrap());
+        hotspots.sort_by(|a, b| b.intensity.total_cmp(&a.intensity));
         hotspots
     }
 
@@ -378,5 +378,20 @@ mod tests {
         let no_elapsed =
             DiagnosticEngine::analyze_memory(&memory_store(&[(0, 10_000_000), (0, 20_000_000)]));
         assert_eq!(no_elapsed.growth_rate_mb_per_hour, 0.0);
+    }
+
+    #[test]
+    fn hotspot_sorting_is_panic_safe_for_non_finite_metrics() {
+        let start = PerformanceSnapshot::now(PerformanceMetrics::default()).timestamp;
+        let store = MetricsStore::new(StorageConfig::default());
+        store.add(PerformanceSnapshot {
+            timestamp: start,
+            metrics: PerformanceMetrics {
+                cpu_usage: f64::NAN,
+                ..Default::default()
+            },
+        });
+        let hotspots = DiagnosticEngine::identify_hotspots(&store, 0.7);
+        assert!(hotspots.iter().all(|hotspot| hotspot.intensity.is_finite()));
     }
 }

@@ -58,6 +58,9 @@ heaptrack.*
 
 # Build outputs and packaged binaries are never source.
 /bin/
+!/bin/
+/bin/*
+!/bin/claudex.cjs
 *.exe
 *.dll
 *.lib

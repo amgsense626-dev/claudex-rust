@@ -14,8 +14,9 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as IoWrite};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -218,7 +219,7 @@ impl LoggingSystem {
 
     /// Initialize log file output.
     pub fn init_file_logging(&self, log_dir: &Path) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
 
         // Create log directory if it doesn't exist
         fs::create_dir_all(log_dir)?;
@@ -241,23 +242,27 @@ impl LoggingSystem {
             .create(true)
             .append(true)
             .open(&log_file_path)?;
+        let current_file_size = log_file
+            .metadata()
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
 
         state.log_file_path = Some(log_file_path);
         state.log_file = Some(log_file);
-        state.current_file_size = 0;
+        state.current_file_size = current_file_size;
 
         Ok(())
     }
 
     /// Set minimum log level.
     pub fn set_min_level(&self, level: LogLevel) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         state.min_level = level;
     }
 
     /// Get current minimum log level.
     pub fn get_min_level(&self) -> LogLevel {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         state.min_level
     }
 
@@ -269,7 +274,7 @@ impl LoggingSystem {
         module: Option<String>,
         metadata: Option<Value>,
     ) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
 
         // Check if level is enabled
         if level < state.min_level {
@@ -315,9 +320,15 @@ impl LoggingSystem {
             }
         }
 
-        // Notify subscribers
-        for subscriber in &state.subscribers {
-            subscriber.on_log_entry(&entry);
+        // Snapshot the subscribers and release the state lock before invoking
+        // user code. A subscriber that logs (or queries the ring) must not
+        // deadlock, and a panicking subscriber must not poison logging state.
+        let subscribers = state.subscribers.clone();
+        drop(state);
+        for subscriber in subscribers {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                subscriber.on_log_entry(&entry);
+            }));
         }
     }
 
@@ -354,7 +365,7 @@ impl LoggingSystem {
 
     /// Query logs with filter.
     pub fn query_logs(&self, filter: &LogFilter, limit: Option<usize>) -> Vec<LogEntry> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
 
         let mut results: Vec<LogEntry> = state
             .entries
@@ -372,13 +383,13 @@ impl LoggingSystem {
 
     /// Get all logs in memory.
     pub fn get_all_logs(&self) -> Vec<LogEntry> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         state.entries.iter().cloned().collect()
     }
 
     /// Get recent logs (last N entries).
     pub fn get_recent_logs(&self, count: usize) -> Vec<LogEntry> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
         state
             .entries
             .iter()
@@ -393,13 +404,13 @@ impl LoggingSystem {
 
     /// Subscribe to real-time log stream.
     pub fn subscribe(&self, subscriber: Arc<dyn LogSubscriber>) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         state.subscribers.push(subscriber);
     }
 
     /// Export logs to file.
     pub fn export_logs(&self, path: &Path, filter: Option<&LogFilter>) -> io::Result<()> {
-        let state = self.state.lock().unwrap();
+        let state = self.state.lock();
 
         let mut file = File::create(path)?;
 
@@ -420,13 +431,13 @@ impl LoggingSystem {
 
     /// Clear all in-memory logs.
     pub fn clear(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         state.entries.clear();
     }
 
     /// Rotate log file manually.
     pub fn rotate_log_file(&self) -> io::Result<()> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
 
         if let Some(log_path) = state.log_file_path.clone() {
             state.log_file = None;
@@ -647,5 +658,32 @@ mod tests {
         logger.info("Test 2".to_string());
 
         assert_eq!(count.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_subscriber_may_query_the_same_logger_without_deadlocking() {
+        struct ReentrantSubscriber {
+            logger: std::sync::Weak<LoggingSystem>,
+            count: Arc<AtomicUsize>,
+        }
+
+        impl LogSubscriber for ReentrantSubscriber {
+            fn on_log_entry(&self, _entry: &LogEntry) {
+                if let Some(logger) = self.logger.upgrade() {
+                    assert_eq!(logger.get_recent_logs(1).len(), 1);
+                }
+                self.count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let logger = Arc::new(LoggingSystem::new(LogLevel::Info));
+        let count = Arc::new(AtomicUsize::new(0));
+        logger.subscribe(Arc::new(ReentrantSubscriber {
+            logger: Arc::downgrade(&logger),
+            count: Arc::clone(&count),
+        }));
+
+        logger.info("reentrant".to_string());
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 }

@@ -54,25 +54,25 @@ jobs:
         run: cargo install cargo-bloat --locked
 
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Run Criterion benchmarks
         run: |
-          cargo bench --bench api_calls -- --save-baseline pr
-          cargo bench --bench commands -- --save-baseline pr
-          cargo bench --bench mcp_tools -- --save-baseline pr
-          cargo bench --bench session_ops -- --save-baseline pr
+          cargo bench --locked --bench api_calls -- --save-baseline pr
+          cargo bench --locked --bench commands -- --save-baseline pr
+          cargo bench --locked --bench mcp_tools -- --save-baseline pr
+          cargo bench --locked --bench session_ops -- --save-baseline pr
 
       - name: Run compilation benchmarks
         run: |
           mkdir -p results
           hyperfine --warmup 1 --runs 3 --export-json results/compilation-clean.json `
-            'cargo clean && cargo build --release'
+            'cargo clean && cargo build --locked --release'
           hyperfine --warmup 1 --runs 10 --export-json results/compilation-incremental.json `
-            'cargo build --release'
+            'cargo build --locked --release'
 
       - name: Analyze binary size
-        run: cargo bloat --release --crates > results/binary-size.txt
+        run: cargo bloat --locked --release --crates > results/binary-size.txt
 
       - name: Run command benchmarks
         run: |
@@ -93,7 +93,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: |
           git checkout origin/main
-          cargo bench --bench api_calls -- --save-baseline main
+          cargo bench --locked --bench api_calls -- --save-baseline main
           git checkout -
           echo "## Benchmark Comparison" >> $GITHUB_STEP_SUMMARY
           echo "Results saved to artifacts" >> $GITHUB_STEP_SUMMARY

@@ -59,12 +59,13 @@ collector.decrement_active_ops();
 // Collect system metrics
 system.collect();
 
-// Store snapshot
-let snapshot = PerformanceSnapshot::now(collector.collect());
-store.add(snapshot);
+// Collect once; `events_per_sec` is a delta over the interval between calls.
+let metrics = collector.collect();
+store.add(PerformanceSnapshot::now(metrics.clone()));
 
-// Check alerts
-let triggered = alerts.check(&collector.collect());
+// Check alerts. Only severity transitions are returned, so a caller polling
+// once per second does not re-log the same active alert.
+let triggered = alerts.check(&metrics);
 for alert in triggered {
     println!("ALERT [{}]: {}", alert.level, alert.message);
 }
@@ -132,6 +133,9 @@ let config = AlertingConfig {
 let alerts = AlertingSystem::new(config);
 ```
 
+Alert history is capped at `MAX_ALERT_HISTORY` (1000 transitions). Resolving an
+alert clears its suppression state, so it can fire again on a later regression.
+
 ## Benchmark Integration
 
 The monitoring system integrates with existing criterion benchmarks:
@@ -192,8 +196,12 @@ if report.memory_analysis.potential_leak {
 
 - **Overhead**: < 1μs per metric operation
 - **Memory**: ~8KB per 1000 samples stored
-- **Thread-safe**: Lock-free atomic operations for hot path
-- **Windows native**: Uses GetProcessTimes, K32GetProcessMemoryInfo APIs
+- **Thread-safe**: Atomic counters for the hot path; bounded locks for the
+  response-time ring and collection interval
+- **Bounded history**: 10k response samples, 1k alert transitions, 10k stored
+  snapshots by default
+- **Windows native**: Uses GetProcessTimes, GetSystemTimes,
+  K32GetProcessMemoryInfo, GlobalMemoryStatusEx and a Toolhelp thread snapshot
 
 ## Integration Points
 

@@ -2,7 +2,6 @@
 
 use crate::perf::MetricsCollector;
 use std::sync::Arc;
-use std::time::Instant;
 
 #[cfg(target_os = "windows")]
 pub(crate) mod windows {
@@ -42,6 +41,17 @@ pub(crate) mod windows {
         high: u32,
     }
 
+    #[repr(C)]
+    struct ThreadEntry32 {
+        size: u32,
+        usage: u32,
+        thread_id: u32,
+        owner_process_id: u32,
+        base_priority: i32,
+        delta_priority: i32,
+        flags: u32,
+    }
+
     impl FileTime {
         fn as_u64(&self) -> u64 {
             (u64::from(self.high) << 32) | u64::from(self.low)
@@ -60,6 +70,10 @@ pub(crate) mod windows {
         ) -> i32;
         fn GetSystemTimes(idle: *mut FileTime, kernel: *mut FileTime, user: *mut FileTime) -> i32;
         fn GlobalMemoryStatusEx(buffer: *mut MemoryStatusEx) -> i32;
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> isize;
+        fn Thread32First(snapshot: *mut c_void, entry: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(snapshot: *mut c_void, entry: *mut ThreadEntry32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
     }
 
     #[link(name = "psapi")]
@@ -115,7 +129,10 @@ pub(crate) mod windows {
             };
 
             if GlobalMemoryStatusEx(&mut status) != 0 {
-                Some((status.total_phys, status.total_phys - status.avail_phys))
+                Some((
+                    status.total_phys,
+                    status.total_phys.saturating_sub(status.avail_phys),
+                ))
             } else {
                 None
             }
@@ -150,6 +167,41 @@ pub(crate) mod windows {
             }
         }
     }
+
+    /// Count the threads owned by this process. Toolhelp snapshots are the
+    /// documented public way to enumerate threads without opening every thread
+    /// handle; failure is reported as `None` rather than a fabricated CPU count.
+    pub(crate) fn get_thread_count() -> Option<u32> {
+        const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+        if snapshot == 0 || snapshot == -1 {
+            return None;
+        }
+        let snapshot = snapshot as *mut c_void;
+
+        let process_id = std::process::id();
+        let mut entry = ThreadEntry32 {
+            size: mem::size_of::<ThreadEntry32>() as u32,
+            usage: 0,
+            thread_id: 0,
+            owner_process_id: 0,
+            base_priority: 0,
+            delta_priority: 0,
+            flags: 0,
+        };
+        let mut count = 0u32;
+        let mut has_entry = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+        while has_entry {
+            if entry.owner_process_id == process_id {
+                count = count.saturating_add(1);
+            }
+            has_entry = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+        }
+        unsafe {
+            CloseHandle(snapshot);
+        }
+        (count > 0).then_some(count)
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -163,12 +215,33 @@ mod windows {
     pub fn get_cpu_times() -> Option<(u64, u64, u64, u64)> {
         None
     }
+    pub fn get_thread_count() -> Option<u32> {
+        None
+    }
+}
+
+/// Total physical memory, used to turn process working-set bytes into a real
+/// percentage instead of assuming every host has exactly 16 GiB.
+pub(crate) fn system_total_memory_bytes() -> Option<u64> {
+    windows::get_system_memory_info().map(|(total, _used)| total)
+}
+
+/// Current thread count for the running process.
+pub(crate) fn current_thread_count() -> Option<u32> {
+    windows::get_thread_count()
+}
+
+fn process_cpu_percent(process_delta: u64, system_delta: u64) -> f64 {
+    if system_delta == 0 {
+        return 0.0;
+    }
+    (process_delta as f64 / system_delta as f64 * 100.0).clamp(0.0, 100.0)
 }
 
 /// System metrics collector that periodically updates metrics
 pub struct SystemCollector {
     collector: MetricsCollector,
-    last_cpu_times: Arc<parking_lot::Mutex<Option<(Instant, u64, u64)>>>,
+    last_cpu_times: Arc<parking_lot::Mutex<Option<(u64, u64)>>>,
 }
 
 impl SystemCollector {
@@ -186,27 +259,29 @@ impl SystemCollector {
         if let Some(memory_bytes) = windows::get_process_memory() {
             self.collector.set_memory_bytes(memory_bytes);
         }
+        if let Some(thread_count) = windows::get_thread_count() {
+            self.collector.set_thread_count(thread_count);
+        }
 
         // CPU collection
         if let Some((process_cpu, system_cpu, _idle, _kernel)) = windows::get_cpu_times() {
-            let now = Instant::now();
             let mut last = self.last_cpu_times.lock();
 
-            if let Some((last_time, last_process, last_system)) = *last {
-                let elapsed = now.duration_since(last_time).as_secs_f64();
-                if elapsed > 0.0 {
-                    let process_delta = process_cpu.saturating_sub(last_process);
-                    let system_delta = system_cpu.saturating_sub(last_system);
+            if let Some((last_process, last_system)) = *last {
+                let process_delta = process_cpu.saturating_sub(last_process);
+                // GetSystemTimes reports kernel time inclusive of idle time, so
+                // this total covers every logical processor whether idle or
+                // busy. The ratio is therefore this process's share of total
+                // machine CPU, not its share of only the busy time.
+                let system_delta = system_cpu.saturating_sub(last_system);
 
-                    if system_delta > 0 {
-                        // Convert from 100ns units to percentage
-                        let cpu_percent = (process_delta as f64 / system_delta as f64) * 100.0;
-                        self.collector.set_cpu_usage(cpu_percent);
-                    }
+                if system_delta > 0 {
+                    self.collector
+                        .set_cpu_usage(process_cpu_percent(process_delta, system_delta));
                 }
             }
 
-            *last = Some((now, process_cpu, system_cpu));
+            *last = Some((process_cpu, system_cpu));
         }
     }
 
@@ -239,5 +314,27 @@ mod tests {
     fn test_windows_cpu_collection() {
         let times = windows::get_cpu_times();
         assert!(times.is_some());
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn windows_thread_count_is_live_and_nonzero() {
+        let count = windows::get_thread_count();
+        assert!(count.is_some_and(|count| count > 0));
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn physical_memory_is_available_for_memory_percentages() {
+        assert!(system_total_memory_bytes().is_some_and(|bytes| bytes > 0));
+    }
+
+    #[test]
+    fn cpu_percentage_is_total_machine_share_not_busy_share() {
+        // One fully busy logical processor out of eight is 12.5% of the
+        // machine, not 100% of the time that happened to be busy.
+        assert!((process_cpu_percent(10, 80) - 12.5).abs() < f64::EPSILON);
+        assert_eq!(process_cpu_percent(0, 0), 0.0);
+        assert_eq!(process_cpu_percent(100, 50), 100.0);
     }
 }

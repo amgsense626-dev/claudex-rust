@@ -105,7 +105,7 @@ jobs:
           # hard gate here would be permanently red and train reviewers to
           # ignore it. Keep the report visible; dependency advisories and the
           # banned-API scan below remain blocking.
-          cargo clippy --all-features --all-targets -- \
+          cargo clippy --locked --all-features --all-targets -- \
             -D clippy::unwrap_used \
             -D clippy::expect_used \
             -W clippy::suspicious \
@@ -147,7 +147,7 @@ jobs:
       - name: Check dependency sources
         run: |
           echo "Checking for suspicious dependency patterns..."
-          cargo tree --all-features --depth 1
+          cargo tree --locked --all-features --depth 1
 
   security-summary:
     name: Security Summary

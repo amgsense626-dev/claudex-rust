@@ -188,7 +188,11 @@ impl Dashboard {
 
     /// Generate a horizontal bar chart
     fn bar_chart(&self, value: f64, max: f64, width: usize) -> String {
-        let filled = ((value / max) * width as f64) as usize;
+        let filled = if value.is_finite() && max.is_finite() && max > 0.0 {
+            ((value / max) * width as f64) as usize
+        } else {
+            0
+        };
         let filled = filled.min(width);
         let empty = width.saturating_sub(filled);
 
@@ -215,8 +219,10 @@ impl Dashboard {
             result.push(chars[idx]);
         }
 
-        // Pad to width
-        while result.len() < 76 {
+        // `String::len` counts UTF-8 bytes, while each block glyph is three
+        // bytes. Pad by display characters or the dashboard's box border shifts
+        // after only ~26 samples.
+        while result.chars().count() < 76 {
             result.push(' ');
         }
 
@@ -297,5 +303,33 @@ mod tests {
         let bar = dashboard.bar_chart(50.0, 100.0, 10);
         assert!(bar.contains("█"));
         assert!(bar.contains("░"));
+    }
+
+    #[test]
+    fn sparkline_pads_by_characters_not_utf8_bytes() {
+        let dashboard = Dashboard::new();
+        let store = MetricsStore::new(StorageConfig::default());
+        for index in 0..3 {
+            let mut metrics = PerformanceMetrics::default();
+            metrics.cpu_usage = 10.0 + index as f64;
+            store.add(crate::perf::PerformanceSnapshot {
+                timestamp: performance_timestamp(index),
+                metrics,
+            });
+        }
+        let sparkline = dashboard.sparkline(&store.all(), |sample| sample.metrics.cpu_usage, 100.0);
+        assert_eq!(sparkline.chars().count(), 76);
+    }
+
+    #[test]
+    fn non_finite_values_do_not_panic_or_overfill_the_bar() {
+        let dashboard = Dashboard::new();
+        assert_eq!(dashboard.bar_chart(f64::NAN, 100.0, 10), "[░░░░░░░░░░]");
+        assert_eq!(dashboard.bar_chart(10.0, f64::NAN, 10), "[░░░░░░░░░░]");
+    }
+
+    fn performance_timestamp(index: usize) -> u64 {
+        crate::perf::PerformanceSnapshot::now(PerformanceMetrics::default()).timestamp
+            + index as u64
     }
 }

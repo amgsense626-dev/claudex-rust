@@ -68,7 +68,7 @@ jobs:
       - name: Run clippy with pedantic lints
         continue-on-error: true
         run: |
-          cargo clippy --all-features --all-targets -- \
+          cargo clippy --locked --all-features --all-targets -- \
             -D warnings \
             -W clippy::pedantic \
             -W clippy::nursery \
@@ -135,7 +135,7 @@ jobs:
 
       - name: Analyze binary bloat
         run: |
-          cargo bloat --release --bin claudex --crates > bloat-report.txt
+          cargo bloat --locked --release --bin claudex --crates > bloat-report.txt
           cat bloat-report.txt
 
       - name: Check for excessive complexity
@@ -178,7 +178,7 @@ jobs:
         run: cargo install cargo-llvm-cov --locked
 
       - name: Generate HTML coverage report
-        run: cargo llvm-cov --all-features --workspace --html --output-dir coverage-report
+        run: cargo llvm-cov --locked --all-features --workspace --html --output-dir coverage-report
 
       - name: Generate JSON coverage from the same test run
         run: cargo llvm-cov report --json --summary-only --output-path coverage.json

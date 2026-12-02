@@ -4,12 +4,13 @@ use std::time::{Duration, Instant};
 // Mock the perf module types for the benchmark
 // In real usage, these would be from the claudex crate
 mod perf_mock {
+    use std::collections::VecDeque;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     pub struct MetricsCollector {
         events: Arc<AtomicU64>,
-        response_times: Arc<parking_lot::Mutex<Vec<u64>>>,
+        response_times: Arc<parking_lot::Mutex<VecDeque<u64>>>,
         active_ops: Arc<AtomicU64>,
     }
 
@@ -17,7 +18,7 @@ mod perf_mock {
         pub fn new() -> Self {
             Self {
                 events: Arc::new(AtomicU64::new(0)),
-                response_times: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                response_times: Arc::new(parking_lot::Mutex::new(VecDeque::with_capacity(10_000))),
                 active_ops: Arc::new(AtomicU64::new(0)),
             }
         }
@@ -27,7 +28,11 @@ mod perf_mock {
         }
 
         pub fn record_response_time(&self, duration_us: u64) {
-            self.response_times.lock().push(duration_us);
+            let mut samples = self.response_times.lock();
+            if samples.len() == 10_000 {
+                samples.pop_front();
+            }
+            samples.push_back(duration_us);
         }
 
         pub fn increment_active_ops(&self) {

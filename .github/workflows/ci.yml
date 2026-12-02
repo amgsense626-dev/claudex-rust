@@ -95,10 +95,18 @@ jobs:
 
       - name: Run clippy
         continue-on-error: true
-        run: cargo clippy --all-features --all-targets -- -D warnings
+        run: cargo clippy --locked --all-features --all-targets -- -D warnings
 
       - name: Build debug
-        run: cargo build --verbose
+        run: cargo build --locked --verbose
+
+      - name: Set up Node for launcher tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run package launcher tests
+        run: node --test tests/package_launcher.test.cjs
 
       # The current binary has no library doctests. Cargo includes eligible doctests by default.
       #
@@ -110,7 +118,7 @@ jobs:
       # serialisation, not a retry.
       - name: Run tests
         run: >-
-          cargo test --verbose --all-features --
+          cargo test --locked --verbose --all-features --
           --skip background_command_survives_the_call_and_its_output_file_grows
           --skip task_stop_kills_a_background_shell_and_the_output_stops_growing
           --skip run_in_background_spawns_a_registered_task
@@ -118,7 +126,7 @@ jobs:
         timeout-minutes: 20
 
       - name: Build release
-        run: cargo build --release --verbose
+        run: cargo build --locked --release --verbose
 
       - name: Upload release binary
         uses: actions/upload-artifact@v4
@@ -150,7 +158,7 @@ jobs:
       # nextest lanes instead of the parallel run.
       - name: Generate coverage
         run: >-
-          cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info --
+          cargo llvm-cov --locked --all-features --workspace --lcov --output-path lcov.info --
           --skip background_command_survives_the_call_and_its_output_file_grows
           --skip task_stop_kills_a_background_shell_and_the_output_stops_growing
           --skip run_in_background_spawns_a_registered_task
@@ -182,7 +190,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Check documentation
-        run: cargo doc --all-features --no-deps --document-private-items
+        run: cargo doc --locked --all-features --no-deps --document-private-items
         env:
           # Deny broken intra-doc links (real documentation rot) without
           # turning the pre-existing missing/private-item lint debt into a
@@ -232,7 +240,7 @@ jobs:
 
       - name: Run integration tests
         shell: bash
-        run: cargo test --test '*' --all-features 2>&1 | tee integration-test-results.log
+        run: cargo test --locked --test '*' --all-features 2>&1 | tee integration-test-results.log
         timeout-minutes: 15
 
       - name: Upload test results

@@ -5,17 +5,18 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 /// Performance metrics snapshot
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct PerformanceMetrics {
-    /// CPU usage percentage (0-100)
+    /// This process's CPU usage as a percentage of total machine capacity (0-100).
     pub cpu_usage: f64,
     /// Memory usage in bytes
     pub memory_bytes: u64,
-    /// Memory usage percentage (0-100)
+    /// Process working set as a percentage of total physical memory (0-100).
     pub memory_percent: f64,
     /// Average response time in milliseconds
     pub response_time_ms: f64,
@@ -29,7 +30,7 @@ pub struct PerformanceMetrics {
     pub events_per_sec: f64,
     /// Number of active operations
     pub active_operations: u64,
-    /// Thread count
+    /// Number of threads owned by this process when last sampled.
     pub thread_count: u32,
     /// GC pause time in milliseconds (if applicable)
     pub gc_pause_ms: f64,
@@ -68,6 +69,36 @@ impl RingBuffer {
         samples.sort_unstable();
         samples
     }
+
+    fn summary(&self) -> Option<(f64, f64, f64)> {
+        if self.samples.is_empty() {
+            return None;
+        }
+
+        let mut samples: Vec<_> = self.samples.iter().copied().collect();
+        let len = samples.len();
+        let total: u128 = samples.iter().map(|sample| u128::from(*sample)).sum();
+        let avg_ms = total as f64 / len as f64 / 1000.0;
+
+        let p99_idx = ((len as f64 * 0.99) as usize).min(len - 1);
+        let (_, p99, _) = samples.select_nth_unstable(p99_idx);
+        let p99_ms = *p99 as f64 / 1000.0;
+
+        let p95_idx = ((len as f64 * 0.95) as usize).min(len - 1);
+        let p95_ms = if p95_idx == p99_idx {
+            p99_ms
+        } else {
+            let (_, p95, _) = samples[..p99_idx].select_nth_unstable(p95_idx);
+            *p95 as f64 / 1000.0
+        };
+
+        Some((avg_ms, p95_ms, p99_ms))
+    }
+}
+
+struct RateState {
+    last_collection: Instant,
+    last_event_count: u64,
 }
 
 /// Thread-safe metrics collector
@@ -76,8 +107,9 @@ pub struct MetricsCollector {
     memory_bytes: Arc<AtomicU64>,
     total_events: Arc<AtomicU64>,
     active_operations: Arc<AtomicU64>,
+    thread_count: Arc<AtomicU32>,
     response_times: Arc<parking_lot::Mutex<RingBuffer>>,
-    last_collection: Arc<parking_lot::Mutex<Instant>>,
+    rate_state: Arc<parking_lot::Mutex<RateState>>,
 }
 
 impl MetricsCollector {
@@ -88,8 +120,15 @@ impl MetricsCollector {
             memory_bytes: Arc::new(AtomicU64::new(0)),
             total_events: Arc::new(AtomicU64::new(0)),
             active_operations: Arc::new(AtomicU64::new(0)),
+            thread_count: Arc::new(AtomicU32::new(
+                crate::perf::system_collector::current_thread_count()
+                    .unwrap_or_else(|| u32::try_from(num_cpus::get()).unwrap_or(u32::MAX)),
+            )),
             response_times: Arc::new(parking_lot::Mutex::new(RingBuffer::new(10000))),
-            last_collection: Arc::new(parking_lot::Mutex::new(Instant::now())),
+            rate_state: Arc::new(parking_lot::Mutex::new(RateState {
+                last_collection: Instant::now(),
+                last_event_count: 0,
+            })),
         }
     }
 
@@ -112,11 +151,27 @@ impl MetricsCollector {
 
     /// Decrement active operations
     pub fn decrement_active_ops(&self) {
-        self.active_operations.fetch_sub(1, Ordering::Relaxed);
+        let mut current = self.active_operations.load(Ordering::Relaxed);
+        while current > 0 {
+            match self.active_operations.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return,
+                Err(observed) => current = observed,
+            }
+        }
     }
 
     /// Update CPU usage percentage
     pub fn set_cpu_usage(&self, percent: f64) {
+        let percent = if percent.is_finite() {
+            percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
         let bits = percent.to_bits();
         self.cpu_usage.store(bits, Ordering::Relaxed);
     }
@@ -126,6 +181,11 @@ impl MetricsCollector {
         self.memory_bytes.store(bytes, Ordering::Relaxed);
     }
 
+    /// Update the number of threads owned by this process.
+    pub fn set_thread_count(&self, count: u32) {
+        self.thread_count.store(count, Ordering::Relaxed);
+    }
+
     /// Collect current metrics snapshot
     pub fn collect(&self) -> PerformanceMetrics {
         let cpu_usage = f64::from_bits(self.cpu_usage.load(Ordering::Relaxed));
@@ -133,25 +193,28 @@ impl MetricsCollector {
         let total_events = self.total_events.load(Ordering::Relaxed);
         let active_operations = self.active_operations.load(Ordering::Relaxed);
 
-        let sorted_times = self.response_times.lock().to_sorted_vec();
-        let (response_time_ms, response_time_p95_ms, response_time_p99_ms) =
-            Self::calculate_percentiles(&sorted_times);
+        let (response_time_ms, response_time_p95_ms, response_time_p99_ms) = self
+            .response_times
+            .lock()
+            .summary()
+            .unwrap_or((0.0, 0.0, 0.0));
 
-        let mut last_collection = self.last_collection.lock();
-        let elapsed = last_collection.elapsed();
-        *last_collection = Instant::now();
-
-        // Estimate memory percentage (assuming 16GB system)
-        let memory_percent = (memory_bytes as f64 / (16_u64 * 1024 * 1024 * 1024) as f64) * 100.0;
-        let memory_percent = memory_percent.min(100.0);
-
-        // Calculate events per second
-        let elapsed_secs = elapsed.as_secs_f64();
+        let mut rate = self.rate_state.lock();
+        let elapsed_secs = rate.last_collection.elapsed().as_secs_f64();
+        let event_delta = total_events.saturating_sub(rate.last_event_count);
+        rate.last_event_count = total_events;
+        rate.last_collection = Instant::now();
         let events_per_sec = if elapsed_secs > 0.0 {
-            total_events as f64 / elapsed_secs
+            event_delta as f64 / elapsed_secs
         } else {
             0.0
         };
+
+        let memory_percent = system_total_memory_bytes()
+            .filter(|total| *total > 0)
+            .map_or(0.0, |total| {
+                (memory_bytes as f64 / total as f64 * 100.0).clamp(0.0, 100.0)
+            });
 
         PerformanceMetrics {
             cpu_usage,
@@ -163,25 +226,9 @@ impl MetricsCollector {
             total_events,
             events_per_sec,
             active_operations,
-            thread_count: num_cpus::get() as u32,
+            thread_count: self.thread_count.load(Ordering::Relaxed),
             gc_pause_ms: 0.0,
         }
-    }
-
-    /// Calculate percentiles from sorted response times
-    fn calculate_percentiles(sorted: &[u64]) -> (f64, f64, f64) {
-        if sorted.is_empty() {
-            return (0.0, 0.0, 0.0);
-        }
-
-        let avg = sorted.iter().sum::<u64>() as f64 / sorted.len() as f64 / 1000.0; // Convert to ms
-        let p95_idx = ((sorted.len() as f64 * 0.95) as usize).min(sorted.len() - 1);
-        let p99_idx = ((sorted.len() as f64 * 0.99) as usize).min(sorted.len() - 1);
-
-        let p95 = sorted[p95_idx] as f64 / 1000.0;
-        let p99 = sorted[p99_idx] as f64 / 1000.0;
-
-        (avg, p95, p99)
     }
 }
 
@@ -198,10 +245,16 @@ impl Clone for MetricsCollector {
             memory_bytes: Arc::clone(&self.memory_bytes),
             total_events: Arc::clone(&self.total_events),
             active_operations: Arc::clone(&self.active_operations),
+            thread_count: Arc::clone(&self.thread_count),
             response_times: Arc::clone(&self.response_times),
-            last_collection: Arc::clone(&self.last_collection),
+            rate_state: Arc::clone(&self.rate_state),
         }
     }
+}
+
+fn system_total_memory_bytes() -> Option<u64> {
+    static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL.get_or_init(crate::perf::system_collector::system_total_memory_bytes)
 }
 
 #[cfg(test)]
@@ -236,6 +289,23 @@ mod tests {
         collector.decrement_active_ops();
         let metrics = collector.collect();
         assert_eq!(metrics.active_operations, 1);
+    }
+
+    #[test]
+    fn test_active_operations_do_not_underflow() {
+        let collector = MetricsCollector::new();
+        collector.decrement_active_ops();
+        collector.decrement_active_ops();
+        assert_eq!(collector.collect().active_operations, 0);
+    }
+
+    #[test]
+    fn non_finite_cpu_samples_are_sanitized() {
+        let collector = MetricsCollector::new();
+        collector.set_cpu_usage(f64::NAN);
+        assert_eq!(collector.collect().cpu_usage, 0.0);
+        collector.set_cpu_usage(250.0);
+        assert_eq!(collector.collect().cpu_usage, 100.0);
     }
 
     #[test]
@@ -350,5 +420,62 @@ mod tests {
 
         let metrics = collector.collect();
         assert!(metrics.response_time_ms > 0.0);
+    }
+
+    #[test]
+    fn percentiles_are_exact_and_ignore_extreme_ring_overflow() {
+        let collector = MetricsCollector::new();
+        for i in 0..1000 {
+            collector.record_response_time(i * 1000);
+        }
+        let metrics = collector.collect();
+        assert!((metrics.response_time_p95_ms - 950.0).abs() < f64::EPSILON);
+        assert!((metrics.response_time_p99_ms - 990.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn thread_count_is_the_live_process_count_not_the_cpu_count() {
+        let collector = MetricsCollector::new();
+        let initial = collector.collect().thread_count;
+        assert!(initial > 0);
+        collector.set_thread_count(initial.saturating_add(3));
+        assert_eq!(collector.collect().thread_count, initial + 3);
+    }
+
+    #[test]
+    fn events_per_second_uses_the_interval_delta_not_the_lifetime_total() {
+        let collector = MetricsCollector::new();
+        collector.record_event();
+        collector.record_event();
+        {
+            let mut rate = collector.rate_state.lock();
+            rate.last_collection = Instant::now()
+                .checked_sub(std::time::Duration::from_secs(2))
+                .expect("two seconds in the past");
+        }
+        let first = collector.collect();
+        assert!((first.events_per_sec - 1.0).abs() < 0.1, "{first:?}");
+
+        collector.record_event();
+        collector.record_event();
+        {
+            let mut rate = collector.rate_state.lock();
+            rate.last_event_count = 2;
+            rate.last_collection = Instant::now()
+                .checked_sub(std::time::Duration::from_secs(1))
+                .expect("one second in the past");
+        }
+        let second = collector.collect();
+        assert!((second.events_per_sec - 2.0).abs() < 0.1, "{second:?}");
+    }
+
+    #[test]
+    #[cfg(target_os = "windows")]
+    fn memory_percentage_uses_physical_memory() {
+        let total = system_total_memory_bytes().expect("physical memory");
+        let collector = MetricsCollector::new();
+        collector.set_memory_bytes(total / 4);
+        let percent = collector.collect().memory_percent;
+        assert!((percent - 25.0).abs() < 0.01, "{percent}");
     }
 }

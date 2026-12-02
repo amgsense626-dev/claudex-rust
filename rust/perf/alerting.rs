@@ -4,6 +4,11 @@ use crate::perf::PerformanceMetrics;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Hard cap on retained alert transitions. The old `Vec` had a 1000-element
+/// capacity hint but no limit, so a long-lived process could grow without
+/// bound as alerts resolved and re-fired.
+pub const MAX_ALERT_HISTORY: usize = 1000;
+
 /// Alert severity levels
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, PartialOrd, Ord)]
 pub enum AlertLevel {
@@ -63,12 +68,15 @@ impl AlertingSystem {
     pub fn new(config: AlertingConfig) -> Self {
         Self {
             config,
-            alerts: parking_lot::Mutex::new(Vec::with_capacity(1000)),
+            alerts: parking_lot::Mutex::new(Vec::with_capacity(MAX_ALERT_HISTORY)),
             last_alerts: parking_lot::Mutex::new(HashMap::new()),
         }
     }
 
-    /// Check metrics against thresholds and generate alerts
+    /// Check metrics against thresholds and return only alerts whose severity
+    /// changed since the previous check. An unchanged active alert is still
+    /// visible through [`Self::alerts`], but does not get re-emitted to polling
+    /// callers (and therefore does not flood their log or notification sink).
     pub fn check(&self, metrics: &PerformanceMetrics) -> Vec<Alert> {
         if !self.config.enabled {
             return Vec::new();
@@ -164,18 +172,25 @@ impl AlertingSystem {
 
         // Store alerts and deduplicate by metric name
         let mut last_alerts = self.last_alerts.lock();
+        let mut emitted = Vec::with_capacity(new_alerts.len());
         for alert in &new_alerts {
             let key = alert.metric.clone();
             if last_alerts.get(&key) != Some(&alert.level) {
-                self.alerts.lock().push(alert.clone());
+                let mut alerts = self.alerts.lock();
+                if alerts.len() >= MAX_ALERT_HISTORY {
+                    alerts.remove(0);
+                }
+                alerts.push(alert.clone());
+                drop(alerts);
                 last_alerts.insert(key, alert.level);
+                emitted.push(alert.clone());
             }
         }
 
         // Clear resolved alerts
         last_alerts.retain(|key, _| new_alerts.iter().any(|alert| alert.metric == *key));
 
-        new_alerts
+        emitted
     }
 
     /// Get all alerts
@@ -195,7 +210,10 @@ impl AlertingSystem {
 
     /// Clear alert history
     pub fn clear(&self) {
-        self.alerts.lock().clear();
+        let mut last_alerts = self.last_alerts.lock();
+        let mut alerts = self.alerts.lock();
+        alerts.clear();
+        last_alerts.clear();
     }
 
     /// Get latest alert count
@@ -206,10 +224,12 @@ impl AlertingSystem {
 
 impl Clone for AlertingSystem {
     fn clone(&self) -> Self {
+        let alerts = self.alerts.lock().clone();
+        let last_alerts = self.last_alerts.lock().clone();
         Self {
             config: self.config.clone(),
-            alerts: parking_lot::Mutex::new(self.alerts.lock().clone()),
-            last_alerts: parking_lot::Mutex::new(self.last_alerts.lock().clone()),
+            alerts: parking_lot::Mutex::new(alerts),
+            last_alerts: parking_lot::Mutex::new(last_alerts),
         }
     }
 }
@@ -263,5 +283,55 @@ mod tests {
 
         let alerts = system.check(&metrics);
         assert_eq!(alerts.len(), 0);
+    }
+
+    #[test]
+    fn an_unchanged_alert_is_not_reemitted() {
+        let system = AlertingSystem::new(AlertingConfig::default());
+        let metrics = PerformanceMetrics {
+            cpu_usage: 95.0,
+            ..Default::default()
+        };
+
+        assert_eq!(system.check(&metrics).len(), 1);
+        assert!(system.check(&metrics).is_empty());
+        assert_eq!(system.count(), 1);
+    }
+
+    #[test]
+    fn resolved_alerts_can_fire_again_and_clear_resets_suppression() {
+        let system = AlertingSystem::new(AlertingConfig::default());
+        let critical = PerformanceMetrics {
+            cpu_usage: 95.0,
+            ..Default::default()
+        };
+        let resolved = PerformanceMetrics::default();
+
+        assert_eq!(system.check(&critical).len(), 1);
+        assert!(system.check(&resolved).is_empty());
+        assert_eq!(system.check(&critical).len(), 1);
+        assert_eq!(system.count(), 2);
+
+        system.clear();
+        assert_eq!(system.check(&critical).len(), 1);
+        assert_eq!(system.count(), 1);
+    }
+
+    #[test]
+    fn alert_history_stays_bounded() {
+        let system = AlertingSystem::new(AlertingConfig::default());
+        let critical = PerformanceMetrics {
+            cpu_usage: 95.0,
+            ..Default::default()
+        };
+        let resolved = PerformanceMetrics::default();
+
+        for _ in 0..(MAX_ALERT_HISTORY + 7) {
+            system.check(&critical);
+            system.check(&resolved);
+        }
+        system.check(&critical);
+
+        assert_eq!(system.count(), MAX_ALERT_HISTORY);
     }
 }
