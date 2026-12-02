@@ -163,6 +163,142 @@ pub trait SubagentToolHost: Send + Sync {
             .cloned()
             .collect()
     }
+
+    /// The parent session's per-message tool-result budget, when this host owns
+    /// the state needed to enforce one.
+    ///
+    /// `None` (the default) leaves a fresh child unbudgeted, which is what a
+    /// test double or a host with no workspace should do. [`LocalToolsHost`]
+    /// answers from the executor it wraps, so a production child inherits the
+    /// same limit, `Read`-skip set and tool-results directory its parent loop
+    /// uses. A resumed child ignores this: its budget, including whether it is
+    /// enabled at all, travels on the resume seed.
+    fn tool_result_budget(&self) -> Option<ResumeBudget> {
+        None
+    }
+}
+
+/// Why a subagent run stopped before producing a report.
+///
+/// Both cases used to surface only as `anyhow` strings, so a caller had to
+/// sniff text to tell a user cancellation from the runner's own deadline.
+/// [`classify_subagent_abort`] reads these typed causes (and the provider-layer
+/// ones a cancelled request already carries) in one place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubagentAbortKind {
+    /// The parent's cancellation token / session probe fired.
+    Cancelled,
+    /// The run's agent-execution deadline (or a single tool call's timeout)
+    /// expired.
+    TimedOut,
+}
+
+/// The typed abort carried in a subagent run's error chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubagentAbort {
+    kind: SubagentAbortKind,
+}
+
+impl SubagentAbort {
+    pub fn cancelled() -> Self {
+        Self {
+            kind: SubagentAbortKind::Cancelled,
+        }
+    }
+
+    pub fn timed_out() -> Self {
+        Self {
+            kind: SubagentAbortKind::TimedOut,
+        }
+    }
+
+    pub fn kind(self) -> SubagentAbortKind {
+        self.kind
+    }
+
+    /// The crate-wide classification a caller retries/displays by. A timeout is
+    /// the transport class, the same bucket [`crate::api::StreamIdleTimeout`]
+    /// lands in; cancellation is non-retryable.
+    pub fn provider_kind(self) -> crate::api::ProviderErrorKind {
+        match self.kind {
+            SubagentAbortKind::Cancelled => crate::api::ProviderErrorKind::Cancelled,
+            SubagentAbortKind::TimedOut => {
+                crate::api::ProviderErrorKind::Retryable(crate::api::RetryableErrorKind::Transport)
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for SubagentAbort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.kind {
+            SubagentAbortKind::Cancelled => "subagent run cancelled",
+            SubagentAbortKind::TimedOut => "subagent run timed out",
+        })
+    }
+}
+
+impl std::error::Error for SubagentAbort {}
+
+/// A cancelled subagent run, typed for [`classify_subagent_abort`].
+pub fn cancelled_run() -> anyhow::Error {
+    anyhow::Error::new(SubagentAbort::cancelled())
+}
+
+/// A timed-out subagent run, typed for [`classify_subagent_abort`].
+pub fn timed_out_run() -> anyhow::Error {
+    anyhow::Error::new(SubagentAbort::timed_out())
+}
+
+/// Classify a subagent failure through the typed causes in its error chain.
+///
+/// Typed errors win over text: a cancelled request already carries
+/// [`crate::api::ProviderCancelled`], a stream deadline carries
+/// [`crate::api::StreamIdleTimeout`], and this runner's own aborts carry
+/// [`SubagentAbort`]. The legacy string spellings are matched only as a last
+/// resort.
+pub fn classify_subagent_abort(error: &anyhow::Error) -> crate::api::ProviderErrorKind {
+    use crate::api::{ProviderCancelled, ProviderErrorKind, RetryableErrorKind, StreamIdleTimeout};
+
+    if let Some(abort) = chain_find::<SubagentAbort>(error) {
+        return abort.provider_kind();
+    }
+    if chain_find::<ProviderCancelled>(error).is_some() {
+        return ProviderErrorKind::Cancelled;
+    }
+    if chain_find::<StreamIdleTimeout>(error).is_some() {
+        return ProviderErrorKind::Retryable(RetryableErrorKind::Transport);
+    }
+    let text = format!("{error:#}");
+    if text.contains("subagent run cancelled") || text.contains("Request was aborted.") {
+        ProviderErrorKind::Cancelled
+    } else if text.contains("timed out") || text.contains("deadline exceeded") {
+        ProviderErrorKind::Retryable(RetryableErrorKind::Transport)
+    } else {
+        ProviderErrorKind::Protocol(crate::api::ProtocolErrorKind::Other)
+    }
+}
+
+fn chain_find<'a, T>(error: &'a anyhow::Error) -> Option<&'a T>
+where
+    T: std::error::Error + Send + Sync + 'static,
+{
+    error
+        .downcast_ref::<T>()
+        .or_else(|| error.chain().find_map(|cause| cause.downcast_ref::<T>()))
+}
+
+/// Whether this outcome stopped at `max_turns` instead of the model finishing.
+///
+/// The marker lives in `content` because [`SubagentOutcome`] carries no
+/// truncation flag; a parent that wants a structured answer can use this
+/// helper rather than matching text itself.
+pub fn outcome_is_truncated(outcome: &SubagentOutcome) -> bool {
+    outcome.content.iter().any(|block| {
+        block
+            .text
+            .contains(crate::agents::SUBAGENT_TRUNCATED_MARKER)
+    })
 }
 
 /// Host over a shared [`crate::tools::LocalTools`] plus the session's
@@ -521,6 +657,13 @@ impl SubagentToolHost for LocalToolsHost {
             Some(permissions) => permissions.decide_call(call, &self.permission_context),
             None => PermissionDecision::Allow,
         }
+    }
+
+    fn tool_result_budget(&self) -> Option<ResumeBudget> {
+        self.tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .subagent_tool_result_budget()
     }
 }
 
@@ -1062,7 +1205,7 @@ impl SubagentRunnerImpl {
         let cancelled =
             || self.cancelled() || foreground_cancel.is_some_and(CancellationToken::is_cancelled);
         if cancelled() {
-            bail!("subagent run cancelled");
+            return Err(cancelled_run());
         }
         let max_turns = resolve_max_turns(request.max_turns, self.default_max_turns)?;
         let monitor =
@@ -1087,21 +1230,36 @@ impl SubagentRunnerImpl {
                 Ok(outcome)
             }
             Err(error) => {
+                // The deadline forces a failed termination even though the
+                // cancellation probe also fires while it is exceeded; keep the
+                // two classifications separate so a caller can tell them apart.
+                let timed_out = monitor.is_timed_out();
                 let externally_cancelled = cancelled();
                 if externally_cancelled {
                     monitor.cancel();
                 }
                 monitor.record_error("agent_execution", &format!("{error:#}"));
-                let outcome = if externally_cancelled {
+                let outcome = if externally_cancelled && !timed_out {
                     crate::agent_diagnostics::AgentTerminalOutcome::Cancelled
                 } else {
                     crate::agent_diagnostics::AgentTerminalOutcome::Failed
                 };
                 let report = monitor.finish(outcome, Some(format!("{error:#}")));
                 if let Err(settlement_error) = report {
-                    return Err(error.context(format!(
-                        "agent lifecycle settlement also failed: {settlement_error:#}"
-                    )));
+                    let message = format!(
+                        "agent lifecycle settlement also failed: {settlement_error:#}; {error:#}"
+                    );
+                    return Err(if timed_out {
+                        timed_out_run().context(message)
+                    } else {
+                        error.context(message)
+                    });
+                }
+                if timed_out {
+                    // Surface the deadline as the typed timeout even when the
+                    // inner error came from the cancellation token, which would
+                    // otherwise classify as a user cancellation.
+                    return Err(timed_out_run().context(format!("{error:#}")));
                 }
                 Err(error)
             }
@@ -1119,7 +1277,8 @@ impl SubagentRunnerImpl {
     ) -> Result<SubagentOutcome> {
         let cancelled =
             || self.cancelled() || foreground_cancel.is_some_and(CancellationToken::is_cancelled);
-        let (resumed_messages, mut budget_state, budget, hook_contexts) = match seed {
+        let is_resumed = seed.is_some();
+        let (resumed_messages, mut budget_state, mut budget, hook_contexts) = match seed {
             Some(seed) => (seed.messages, seed.state, seed.budget, seed.hook_contexts),
             None => (Vec::new(), None, ResumeBudget::default(), Vec::new()),
         };
@@ -1131,6 +1290,19 @@ impl SubagentRunnerImpl {
             .host
             .for_run(request, &client.model())?
             .unwrap_or_else(|| self.host.clone());
+        // A fresh child runs legacy's `query()` too, so it starts with a
+        // provisioned replacement state and the parent's budget inputs. A
+        // resumed child keeps the seed's values verbatim: `None` there means the
+        // parent's budget feature was off and legacy enforces nothing.
+        if !is_resumed
+            && let Some(inherited) = self
+                .host
+                .tool_result_budget()
+                .or_else(|| host.tool_result_budget())
+        {
+            budget = inherited;
+            budget_state = Some(ContentReplacementState::default());
+        }
         // Re-check the request's tool names against the parent's advertised pool.
         //
         // The names in `request.tools` are normally already inside that pool,
@@ -1168,7 +1340,7 @@ impl SubagentRunnerImpl {
         let mut options =
             parent.child_options(request.effort.as_deref(), host.definitions_for(&tool_names));
         if cancelled() {
-            bail!("subagent run cancelled");
+            return Err(cancelled_run());
         }
         let cancel = CancellationToken::new();
         let session_cancel = self.cancel.clone();
@@ -1282,6 +1454,10 @@ impl SubagentRunnerImpl {
         let mut total_tool_use_count: u64 = 0;
         let mut usage = SubagentUsage::default();
         let mut assistant_texts: Vec<Vec<SubagentTextBlock>> = Vec::new();
+        let mut truncated = false;
+        // `hasAttemptedReactiveCompact` (`query.ts:209`): one prompt-too-long
+        // compaction per run, exactly like the parent turn loop.
+        let mut reactive_compact = crate::compact::ReactiveCompactState::new();
 
         loop {
             if cancelled() {
@@ -1300,17 +1476,19 @@ impl SubagentRunnerImpl {
             );
             let mut request_messages =
                 crate::tool_discovery::request_history(&messages, search_enabled);
-            // `query.ts:381-392` for the resumed child: re-apply the sidechain's
-            // prior decisions to the request copy. Never to `messages`, because
-            // the transcript keeps the original bytes and only the replacement
-            // record stores the preview — the exact split that makes resume
-            // byte-identical.
+            // `query.ts:381-392` for the child: apply the per-message budget to
+            // the REQUEST copy. Never to `messages` (and therefore never to the
+            // transcript), because legacy keeps the original bytes on disk and
+            // stores only the preview in the replacement record — the exact
+            // split that makes a resume byte-identical. A fresh run starts with
+            // an empty state and the parent host's budget inputs; a resumed run
+            // re-applies the sidechain's reconstructed state.
             if let Some(state) = budget_state.as_mut() {
                 let records = apply_resumed_budget(&mut request_messages, state, &budget);
                 if !records.is_empty() {
                     transcript
                         .append_content_replacements(&records)
-                        .context("could not persist the resumed subagent's replacements")?;
+                        .context("could not persist the subagent's replacements")?;
                 }
             }
             if search_enabled {
@@ -1329,7 +1507,39 @@ impl SubagentRunnerImpl {
                 );
             }
             let turn_started = Instant::now();
-            let mut turn = client.send_rich(&request_messages, &options, &cancel)?;
+            let mut turn = match client.send_rich(&request_messages, &options, &cancel) {
+                Ok(turn) => turn,
+                Err(error) => {
+                    // `query.ts:1074-1171`: a prompt-too-long rejection is
+                    // recovered by compacting ONCE and re-sending, never by
+                    // compacting again on a second rejection. The child's
+                    // compaction mutates only the in-memory conversation; the
+                    // transcript's original turns stay untouched.
+                    let verdict = error
+                        .downcast_ref::<crate::api::ProviderError>()
+                        .and_then(crate::api::ProviderError::prompt_too_long);
+                    if let Some(verdict) = verdict {
+                        let action = crate::compact::prompt_too_long_action(
+                            Some(&verdict),
+                            reactive_compact.is_attempted(),
+                            cancel.is_cancelled(),
+                            crate::compact::is_auto_compact_enabled_for_process(),
+                            Some("agent:custom"),
+                        );
+                        if action == crate::compact::PromptTooLongAction::CompactAndRetry
+                            && reactive_compact.try_begin()
+                            && compact_subagent_messages(&client, &mut messages, &cancel)?
+                        {
+                            // The recovery carries the turn index over
+                            // (`query.ts:1231-1244`), so it must not consume
+                            // one of the child's `max_turns`.
+                            turns = turns.saturating_sub(1);
+                            continue;
+                        }
+                    }
+                    return Err(error);
+                }
+            };
             let turn_duration = turn_started.elapsed();
             let turn_usage = turn
                 .usage
@@ -1394,7 +1604,7 @@ impl SubagentRunnerImpl {
                         false,
                     );
                     monitor.record_error("provider_cancelled", "subagent run cancelled");
-                    bail!("subagent run cancelled");
+                    return Err(cancelled_run());
                 }
                 TurnStatus::Failed(reason) | TurnStatus::Incomplete(reason) => {
                     let _ = monitor.complete_turn(
@@ -1470,7 +1680,13 @@ impl SubagentRunnerImpl {
                         &cancellation.flag,
                     );
                     if cancelled() || cancellation.flag.load(Ordering::Acquire) {
-                        bail!("subagent run cancelled");
+                        // A flag with no external cancellation is the tool
+                        // timeout firing, not the user aborting.
+                        return if cancelled() {
+                            Err(cancelled_run())
+                        } else {
+                            Err(timed_out_run())
+                        };
                     }
                     match hook_result {
                         Ok((outcome, permission)) => {
@@ -1689,10 +1905,10 @@ impl SubagentRunnerImpl {
                     )?;
                     drop(timeout);
                     if cancellation.flag.load(Ordering::Acquire) && !cancelled() {
-                        bail!(
+                        return Err(timed_out_run().context(format!(
                             "tool execution timed out after {:?}",
                             monitor.tool_timeout()
-                        );
+                        )));
                     }
                     // `PostToolUse` / `PostToolUseFailure` (`toolExecution.ts`):
                     // the same event pair the parent's executor fires for its own
@@ -1825,6 +2041,10 @@ impl SubagentRunnerImpl {
             if let Some(max) = max_turns
                 && turns >= max
             {
+                // `max_turns` is an abnormal stop: the model did not finish, so
+                // the parent must be able to tell this report from a completed
+                // one. The marker below is that signal.
+                truncated = true;
                 break;
             }
         }
@@ -1832,12 +2052,17 @@ impl SubagentRunnerImpl {
         // `finalizeAgentTool`: the last assistant message's text blocks; if the
         // final turn was a pure tool_use turn (a max-turns exit), fall back to
         // the most recent assistant turn that carried text.
-        let content = assistant_texts
+        let mut content = assistant_texts
             .iter()
             .rev()
             .find(|blocks| !blocks.is_empty())
             .cloned()
             .unwrap_or_default();
+        if truncated {
+            content.push(SubagentTextBlock {
+                text: crate::agents::SUBAGENT_TRUNCATED_MARKER.to_owned(),
+            });
+        }
         let last_assistant_message = assistant_texts
             .iter()
             .rev()
@@ -2236,7 +2461,7 @@ impl SubagentRunnerImpl {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let mut outcome = if let Some((mut seed, parent_hooks)) = resume {
                         if runner.cancelled() {
-                            bail!("subagent run cancelled");
+                            return Err(cancelled_run());
                         }
                         // Resume starts after cancellation ownership exists.
                         // Use the parent snapshot, not the merged run hooks.
@@ -2254,7 +2479,7 @@ impl SubagentRunnerImpl {
                         runner.run(&request)?
                     };
                     if runner.cancelled() {
-                        bail!("subagent run cancelled");
+                        return Err(cancelled_run());
                     }
                     // `runAgent.ts:816-822`: only a run that produced an
                     // outcome fires SubagentStop, using its own hook set.
@@ -2267,7 +2492,7 @@ impl SubagentRunnerImpl {
                             runner.cancel.clone(),
                         )?;
                         if runner.cancelled() {
-                            bail!("subagent run cancelled");
+                            return Err(cancelled_run());
                         }
                         outcome
                             .content
@@ -2959,14 +3184,18 @@ fn content_block_json(block: &ContentBlock) -> Value {
 // Subagent resume (`src/tools/AgentTool/resumeAgent.ts`)
 // ---------------------------------------------------------------------------
 
-/// The per-message budget inputs a resumed run needs, resolved by the caller
-/// that owns the session (`tools::agent_tool::LocalTools::try_resume_in_process_agent`).
+/// The per-message budget inputs a child run needs.
 ///
-/// Legacy's resumed child runs through `query()`, whose
-/// `applyToolResultBudget` call reads the parent's GrowthBook window, the
-/// `Read`-only skip set and `getToolResultsDir()`. This port threads the same
-/// three facts explicitly because `subagent_runner` owns no settings or
-/// session state.
+/// A fresh child receives them from the host it runs on
+/// ([`SubagentToolHost::tool_result_budget`]); a resumed child receives them
+/// from the caller that owns the session
+/// (`tools::agent_tool::LocalTools::try_resume_in_process_agent`), because the
+/// parent's live replacement state is part of that plan.
+///
+/// Legacy's child runs through `query()`, whose `applyToolResultBudget` call
+/// reads the parent's GrowthBook window, the `Read`-only skip set and
+/// `getToolResultsDir()`. This port threads the same three facts explicitly
+/// because `subagent_runner` owns no settings or session state.
 #[derive(Clone, Debug)]
 pub struct ResumeBudget {
     pub limit: usize,
@@ -3316,11 +3545,11 @@ pub fn reconstruct_resumed_state(
 /// Apply the per-message budget to a request copy and return the records that
 /// must be persisted to the sidechain transcript.
 ///
-/// This is `query.ts:381-392`'s `applyToolResultBudget` for the resumed child.
-/// It runs on the request copy, never on the canonical `messages`, because
-/// legacy stores the original content in the transcript and only the preview
-/// string in the replacement record — which is exactly what makes the resume
-/// re-application necessary and byte-identical.
+/// This is `query.ts:381-392`'s `applyToolResultBudget` for a child run. It
+/// runs on the request copy, never on the canonical `messages`, because legacy
+/// stores the original content in the transcript and only the preview string in
+/// the replacement record — which is what makes a fresh run's first decisions
+/// and a resumed run's re-application byte-identical.
 fn apply_resumed_budget(
     messages: &mut [RichMessage],
     state: &mut ContentReplacementState,
@@ -3334,6 +3563,159 @@ fn apply_resumed_budget(
         budget.tool_results_dir.as_deref(),
     );
     report.newly_replaced
+}
+
+/// The summary-request transcript cap, matching `main.rs`'s compaction path.
+const MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS: usize = 120_000;
+
+/// Reactive compaction for one child run (`query.ts:1119-1160`).
+///
+/// The child has no `Session` to compact and no boundary records to write, so
+/// this mirrors the parent's in-memory fallback: summarize every API round
+/// except the most recent one and replace that prefix with the standard
+/// continuation message. The leading system prompt is preserved.
+///
+/// Only the in-memory conversation changes. The sidechain transcript keeps the
+/// original turns byte-for-byte; a later resume therefore replays the real
+/// history and re-applies its own replacement records.
+fn compact_subagent_messages(
+    client: &ApiClient,
+    messages: &mut Vec<RichMessage>,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let system_count = messages
+        .iter()
+        .take_while(|message| message.role == "system")
+        .count();
+    let conversation = &messages[system_count..];
+    if conversation.len() < 3 {
+        return Ok(false);
+    }
+    let groups = subagent_api_rounds(conversation);
+    if groups.len() < 2 {
+        return Ok(false);
+    }
+    let prefix_end = groups[groups.len() - 2]
+        .1
+        .max(2)
+        .min(conversation.len() - 1);
+    if prefix_end == 0 || prefix_end >= conversation.len() {
+        return Ok(false);
+    }
+    let transcript = subagent_conversation_transcript(&conversation[..prefix_end]);
+    let summary = request_subagent_compact_summary(client, &transcript, cancel)?;
+    let summary_message = RichMessage::user(crate::session::compact_user_summary_message(
+        &summary, true, None, false,
+    ));
+    messages.splice(
+        system_count..system_count + prefix_end,
+        std::iter::once(summary_message),
+    );
+    Ok(true)
+}
+
+/// API rounds for the child conversation, as half-open index ranges.
+///
+/// `compact::group_messages_by_api_round` splits on a *distinct assistant
+/// message id*. The child's `RichMessage` history carries no ids, and passing
+/// `None` for every turn would collapse the whole conversation into one group.
+/// Each assistant turn is its own provider round here, which is the same
+/// partition legacy gets when every response has a distinct id.
+fn subagent_api_rounds(conversation: &[RichMessage]) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for (index, message) in conversation.iter().enumerate() {
+        if message.role == "assistant" && index > start {
+            groups.push((start, index));
+            start = index;
+        }
+    }
+    if start < conversation.len() {
+        groups.push((start, conversation.len()));
+    }
+    groups
+}
+
+/// `request_compact_summary`'s child-side equivalent (`main.rs` owns the
+/// parent's copy): the byte-pinned compact prompt, the aux provider call with
+/// thinking disabled, prompt-too-long head-drop retry, and the same guards.
+fn request_subagent_compact_summary(
+    client: &ApiClient,
+    transcript: &str,
+    cancel: &CancellationToken,
+) -> Result<String> {
+    let prompt = format!(
+        "{}\n\nConversation to summarize:\n{transcript}",
+        crate::compact::get_compact_prompt(None),
+    );
+    let request = vec![
+        crate::api::Message::system(
+            "You produce loss-aware conversation handoff summaries for context compaction."
+                .to_owned(),
+        ),
+        crate::api::Message::user(&prompt),
+    ];
+    let summary = crate::api::compact_prompt_too_long_retry(&request, |messages| {
+        client.send_cancelable_aux(messages, cancel, crate::api::AuxThinking::Disabled)
+    })
+    .map_err(
+        |error| match crate::compact::compact_summary_failure_text(&error) {
+            Some(text) => anyhow::anyhow!("{text}"),
+            None => error,
+        },
+    )?;
+    if summary.trim().is_empty() {
+        bail!("{}", crate::compact::ERROR_MESSAGE_NO_SUMMARY);
+    }
+    if crate::api::starts_with_api_error_prefix(&summary) {
+        bail!("{summary}");
+    }
+    Ok(summary)
+}
+
+/// Flatten messages into the transcript shape the compact prompt expects.
+/// Matches `main.rs::rich_conversation_transcript`, including the head
+/// truncation so an unusually dense child conversation cannot overflow the
+/// summarizer request.
+fn subagent_conversation_transcript(messages: &[RichMessage]) -> String {
+    let mut transcript = String::new();
+    for message in messages {
+        transcript.push_str(match message.role.as_str() {
+            "user" => "User",
+            "assistant" => "Assistant",
+            other => other,
+        });
+        transcript.push_str(":\n");
+        for block in &message.content {
+            match block {
+                ContentBlock::Text(text) => {
+                    transcript.push_str(text.trim());
+                    transcript.push('\n');
+                }
+                ContentBlock::ToolUse(call) => {
+                    transcript.push_str(&format!(
+                        "[tool_use {} {}]\n",
+                        call.name,
+                        crate::compact::compact_json_stringify(&call.input)
+                    ));
+                }
+                ContentBlock::ToolResult(result) => {
+                    transcript.push_str(&format!("[tool_result {}]\n", result.content.trim()));
+                }
+                _ => {}
+            }
+        }
+        transcript.push('\n');
+    }
+    if transcript.chars().count() > MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS {
+        let truncated: String = transcript
+            .chars()
+            .skip(transcript.chars().count() - MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS)
+            .collect();
+        format!("[earlier transcript truncated]\n\n{truncated}")
+    } else {
+        transcript
+    }
 }
 
 /// The run-loop seed for one resumed child: prior turns (never re-appended to
@@ -3434,6 +3816,7 @@ mod tests {
         pub(super) calls: StdMutex<Vec<ToolCall>>,
         reply: String,
         permission: PermissionDecision,
+        budget: Option<ResumeBudget>,
     }
 
     impl RecordingHost {
@@ -3442,7 +3825,14 @@ mod tests {
                 calls: StdMutex::new(Vec::new()),
                 reply: reply.to_owned(),
                 permission: PermissionDecision::Allow,
+                budget: None,
             }
+        }
+
+        /// Opt this double into the parent's per-message tool-result budget.
+        pub(super) fn with_tool_result_budget(mut self, budget: ResumeBudget) -> Self {
+            self.budget = Some(budget);
+            self
         }
     }
 
@@ -3457,6 +3847,10 @@ mod tests {
 
         fn permission_decision(&self, _call: &ToolCall) -> PermissionDecision {
             self.permission
+        }
+
+        fn tool_result_budget(&self) -> Option<ResumeBudget> {
+            self.budget.clone()
         }
     }
 
@@ -4851,12 +5245,17 @@ mod tests {
 
         assert_eq!(outcome.total_tool_use_count, 1);
         // The final requested turn was pure tool_use, so the report falls back
-        // to the most recent assistant text (`finalizeAgentTool`).
+        // to the most recent assistant text (`finalizeAgentTool`) and then adds
+        // the truncation marker so the parent can tell this from a finished run.
+        assert_eq!(outcome.content.len(), 2, "{:?}", outcome.content);
+        assert_eq!(outcome.content[0].text, "working");
         assert_eq!(
-            outcome.content,
-            vec![SubagentTextBlock {
-                text: "working".into()
-            }]
+            outcome.content[1].text,
+            crate::agents::SUBAGENT_TRUNCATED_MARKER
+        );
+        assert!(
+            outcome_is_truncated(&outcome),
+            "the structured helper must agree with the marker block"
         );
         assert_eq!(outcome.last_assistant_message.as_deref(), Some("working"));
         let calls = host.calls.lock().unwrap();
@@ -4869,6 +5268,132 @@ mod tests {
             1,
             "max_turns=1 allows exactly one model call"
         );
+    }
+
+    /// A fresh child runs legacy's `query()` too, so an oversized tool result
+    /// must be replaced with the persisted preview on the wire while the
+    /// transcript keeps the original bytes. Before the budget was wired into
+    /// the child loop, the full result was replayed on every turn.
+    #[test]
+    fn a_fresh_child_budgets_oversized_tool_outputs_on_the_wire_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = "x".repeat(50_000);
+        let tool_turn = json!({
+            "content": [
+                {"type": "text", "text": "working"},
+                {"type": "tool_use", "id": "toolu_big", "name": "Bash",
+                 "input": {"command": "big"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        // Give the persist + rebuild between the two requests a wider window
+        // than the 2 s default: it writes a 50 KB file before reconnecting.
+        let (base_url, server) = scripted_server_with_status_and_window(
+            vec![
+                (200, tool_turn),
+                (
+                    200,
+                    json!({
+                        "content": [{"type": "text", "text": "done"}],
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 1, "output_tokens": 1}
+                    }),
+                ),
+            ],
+            Duration::from_secs(5),
+        );
+
+        let budget = ResumeBudget {
+            limit: 1024,
+            skip_tool_names: BTreeSet::new(),
+            tool_results_dir: Some(dir.path().join("tool-results")),
+        };
+        let host = Arc::new(RecordingHost::new(&big).with_tool_result_budget(budget));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host,
+            dir.path().to_path_buf(),
+        );
+        let mut req = request("run it");
+        req.tools = vec!["Bash".to_owned()];
+        let outcome = runner.run(&req).unwrap();
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "one tool turn plus the final answer");
+        assert!(
+            requests[1].contains(crate::mcp::PERSISTED_OUTPUT_TAG),
+            "the replayed result must be the persisted preview"
+        );
+        assert!(
+            !requests[1].contains(big.as_str()),
+            "the full oversized result must not be resent on the wire"
+        );
+        assert_eq!(outcome.total_tool_use_count, 1);
+
+        let transcript = std::fs::read_to_string(outcome.transcript_path.unwrap()).unwrap();
+        assert!(
+            transcript.contains(big.as_str()),
+            "the transcript must keep the original tool result bytes"
+        );
+    }
+
+    /// Cancellation and timeout are one typed classification now. Typed causes
+    /// win over the legacy strings, and both the runner's own abort type and
+    /// the provider-layer types a cancelled request carries resolve correctly.
+    #[test]
+    fn subagent_aborts_classify_through_typed_errors() {
+        use crate::api::{
+            ProviderCancelled, ProviderErrorKind, RetryableErrorKind, StreamIdleTimeout,
+        };
+
+        assert_eq!(
+            classify_subagent_abort(&anyhow::Error::new(ProviderCancelled)),
+            ProviderErrorKind::Cancelled
+        );
+        assert_eq!(
+            classify_subagent_abort(&anyhow::Error::new(SubagentAbort::cancelled())),
+            ProviderErrorKind::Cancelled
+        );
+        assert_eq!(
+            classify_subagent_abort(&anyhow::Error::new(SubagentAbort::timed_out())),
+            ProviderErrorKind::Retryable(RetryableErrorKind::Transport)
+        );
+        assert_eq!(
+            classify_subagent_abort(&anyhow::Error::new(StreamIdleTimeout)),
+            ProviderErrorKind::Retryable(RetryableErrorKind::Transport)
+        );
+        // Legacy spellings still classify for errors built outside this lane.
+        assert_eq!(
+            classify_subagent_abort(&anyhow::anyhow!("subagent run cancelled")),
+            ProviderErrorKind::Cancelled
+        );
+        assert_eq!(
+            classify_subagent_abort(&anyhow::anyhow!("tool execution timed out after 5s")),
+            ProviderErrorKind::Retryable(RetryableErrorKind::Transport)
+        );
+    }
+
+    #[test]
+    fn a_pre_cancelled_child_fails_with_a_typed_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = SubagentRunnerImpl::new(
+            settings_for("http://127.0.0.1:9".to_owned(), dir.path().to_path_buf()),
+            Arc::new(RecordingHost::new("unused")),
+            dir.path().to_path_buf(),
+        );
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+
+        let error = runner
+            .run_with_cancel(&request("must not run"), &cancel)
+            .expect_err("a pre-cancelled child must not reach the provider");
+
+        assert_eq!(
+            classify_subagent_abort(&error),
+            crate::api::ProviderErrorKind::Cancelled
+        );
+        assert!(error.to_string().contains("cancelled"), "{error:#}");
     }
 
     #[test]

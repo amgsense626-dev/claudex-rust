@@ -11,15 +11,25 @@ scripts\nextest.bat clean      # remove target\fast100-tui and %TEMP%\fast100-tu
 
 `nextest.bat` clears the same host-injected `CLAUDE_*`/`ANTHROPIC_*`/`CLAUDEX_*`/`OPENAI_*`/`DOGE_*` variables as CI, removes ConPTY capture scratch, and then runs `cargo nextest run --locked --all-features`. Groups, slow-timeouts, and the no-retry policy live in `.config/nextest.toml`; the wrapper never retries a failed test.
 
+Nextest overrides match the full Rust test path, so verify a filter after editing the config. Each command below should list the named test and no other test; no test output means the filter does not match:
+
+```powershell
+cargo nextest list --locked --all-features -E "binary(claudex) and test(=commands::tests::status_text_delegates_to_its_own_cwd_lookup)"
+cargo nextest list --locked --all-features -E "binary(claudex) and test(=tools::shell_tools::tests::background_command_survives_the_call_and_its_output_file_grows)"
+```
+
 ## Windows: fast100 TUI golden frames
+
+Requires Windows (ConPTY), Python 3.8+, and a built `claudex.exe`. The wrapper clears host-injected provider variables, then resolves the binary from the explicit argument, `target\release\claudex.exe`, or `target\debug\claudex.exe`, in that order.
 
 ```powershell
 cargo build --locked --release --bin claudex
-scripts\tui_snapshots.bat check                                  # capture and compare
-scripts\tui_snapshots.bat generate target\release\claudex.exe    # overwrite the goldens
+scripts\tui_snapshots.bat check                                  # capture and compare, goldens untouched
+scripts\tui_snapshots.bat generate target\release\claudex.exe    # recapture and overwrite the goldens
+scripts\tui_snapshots.bat check target\release\claudex.exe --screen model --cols 80
 ```
 
-`check` runs `tests\fast100_tui_snapshots.py` with `--check` and compares only the visible screen grid against `tests\golden\fast100`; host-specific header fields are ignored. Captures use a real Windows ConPTY and run serially. Mismatches print a unified diff and leave the fresh frame in `target\fast100-tui\actual\`.
+The goldens are `tests\golden\fast100\tui_<screen>_<cols>x<rows>.txt` for `main`, `model`, and `config` at 80x24 and 120x30, plus `tui_snapshots.json`. `check` runs `tests\fast100_tui_snapshots.py --check` and compares only the visible grid after the `---` header separator; the header's binary path, exit status (`124` is the expected deadline kill), and byte counts are ignored. A mismatch or missing golden prints a unified diff and exits 1, leaving the fresh capture in `target\fast100-tui\actual\`. Exit 2 means the binary or arguments are invalid. `generate` overwrites the frames and manifest without comparing them, so review the diff before committing; never hand-edit a frame. Captures use a real Windows ConPTY and run serially, so do not run two capture jobs at once.
 
 ## Windows: run Cargo tests with a temporary home
 

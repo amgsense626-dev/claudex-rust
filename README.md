@@ -168,7 +168,7 @@ The [CI](.github/workflows/ci.yml), [security](.github/workflows/security.yml), 
 **Workflow**: `.github/workflows/ci.yml`
 
 - The Windows runner builds the release executable and runs unit and integration tests.
-- A serial lane reruns the process-global, loopback-socket, and timing-sensitive groups with `--test-threads=1`; these are listed in [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment). The default parallel job skips the three background-shell tests by name so the serial lanes own them.
+- A serial lane reruns the process-global, loopback-socket, and timing-sensitive groups with `--test-threads=1`; these are listed in [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment). The default parallel job skips the three background-shell tests and the status cwd lookup by name so the serial lanes own them.
 - A nextest lane runs the binary unit tests under `.config/nextest.toml`, which supplies slow-timeouts and the serial shell/plan/worktree/voice/MCP-loopback groups. It uploads `junit.xml` and has no retries.
 - Jobs clear host-injected `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, and `DOGE_*` variables before running tests, so a developer shell or runner image cannot change model/effort/credential resolution.
 - The documentation job runs `cargo doc` with `-D warnings` on Windows. The package has no library doctests; `cargo test --all-features` includes eligible doctests automatically if a library is added.

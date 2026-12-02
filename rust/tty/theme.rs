@@ -1499,20 +1499,20 @@ mod tests {
         // theme.ts:103 — `['auto', ...THEME_NAMES]`, same order.
         assert_eq!(THEME_SETTINGS[0], "auto");
         assert_eq!(&THEME_SETTINGS[1..], THEME_NAMES.as_slice());
-        // The other vocabulary list in the binary, /theme's picker
-        // (commands::THEME_OPTIONS), must spell the same seven settings so the
+        // The other vocabulary list in the binary, /theme's command surface
+        // (commands::THEME_OPTIONS), must spell every renderable setting so the
         // setter can never write a value resolve_setting cannot read. The
-        // picker's ORDER is its own (display order), so this is a set check.
+        // command's ORDER is its own (display order), so this is a set check.
         let mut picker: Vec<&str> = crate::commands::THEME_OPTIONS
             .iter()
             .map(|(name, _)| *name)
             .collect();
         picker.sort_unstable();
-        let mut settings = THEME_SETTINGS.to_vec();
+        let mut settings = selectable_theme_settings();
         settings.sort_unstable();
         assert_eq!(
             picker, settings,
-            "/theme's vocabulary drifted from THEME_SETTINGS"
+            "/theme's vocabulary drifted from the renderable palettes"
         );
     }
 

@@ -96,6 +96,13 @@ echo   check      Capture and compare against tests\golden\fast100 (default)
 echo   generate   Capture and overwrite the goldens
 echo   help       Show this text
 echo.
+echo Requirements: Windows ConPTY, Python 3.8+, and a built claudex.exe.
+echo Goldens: tests\golden\fast100\tui_^<screen^>_^<cols^>x^<rows^>.txt + tui_snapshots.json
+echo check exits 0 on a match, 1 on mismatch or missing golden, 2 on a bad
+echo binary/argument. It writes fresh captures to target\fast100-tui\actual\.
+echo generate overwrites the goldens without comparing them; review the diff
+echo before committing and never hand-edit a frame.
+echo.
 echo Examples:
 echo   scripts\tui_snapshots.bat check
 echo   scripts\tui_snapshots.bat generate target\release\claudex.exe

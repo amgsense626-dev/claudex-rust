@@ -12985,7 +12985,11 @@ fn configured_environment_credentials() -> Vec<String> {
     sources
 }
 
-/// Theme settings supported by the legacy theme picker, in picker order.
+/// Theme settings supported by `/theme`: the legacy picker's seven rows first
+/// (same order and labels), then the extended palettes the renderer already
+/// resolves. The first seven are also the interactive picker's vocabulary
+/// (`theme_picker::THEME_OPTIONS_WITH_AUTO`); the tail is command-only, so
+/// `/theme <name>` can select a palette the picker does not list.
 pub const THEME_OPTIONS: &[(&str, &str)] = &[
     ("auto", "Auto (match terminal)"),
     ("dark", "Dark mode"),
@@ -12994,13 +12998,30 @@ pub const THEME_OPTIONS: &[(&str, &str)] = &[
     ("light-daltonized", "Light mode (colorblind-friendly)"),
     ("dark-ansi", "Dark mode (ANSI colors only)"),
     ("light-ansi", "Light mode (ANSI colors only)"),
+    ("solarized-dark", "Solarized Dark"),
+    ("solarized-light", "Solarized Light"),
+    ("nord", "Nord"),
+    ("eye-care", "Eye Care"),
+    ("high-contrast-dark", "High Contrast Dark"),
+    ("high-contrast-light", "High Contrast Light"),
 ];
 
+/// Normalise a `/theme` argument to a persisted setting name.
+///
+/// The extended palettes come in dark/light pairs, so the family spelling
+/// (`solarized`, `high-contrast`) selects the dark variant, matching the
+/// renderer's `dark` fallback for unknown names. Exact palette names win
+/// unchanged.
 pub fn normalize_theme(value: &str) -> Result<String> {
     let value = value.trim().to_ascii_lowercase();
+    let canonical = match value.as_str() {
+        "solarized" => "solarized-dark",
+        "high-contrast" => "high-contrast-dark",
+        other => other,
+    };
     THEME_OPTIONS
         .iter()
-        .find(|(name, _)| *name == value.as_str())
+        .find(|(name, _)| *name == canonical)
         .map(|(name, _)| (*name).to_owned())
         .with_context(|| {
             format!(
@@ -29546,14 +29567,102 @@ mod tests {
             assert_eq!(normalize_theme(name).unwrap(), *name);
         }
         assert_eq!(normalize_theme("Dark").unwrap(), "dark");
-        let error = normalize_theme("solarized").unwrap_err().to_string();
-        assert!(error.contains("unknown theme 'solarized'"), "{error}");
+        // The extended palettes are reachable by their exact names, and the
+        // family spellings select the dark variant.
+        for (argument, expected) in [
+            ("solarized", "solarized-dark"),
+            ("solarized-dark", "solarized-dark"),
+            ("solarized-light", "solarized-light"),
+            ("nord", "nord"),
+            ("eye-care", "eye-care"),
+            ("high-contrast", "high-contrast-dark"),
+            ("high-contrast-dark", "high-contrast-dark"),
+            ("high-contrast-light", "high-contrast-light"),
+        ] {
+            assert_eq!(normalize_theme(argument).unwrap(), expected, "{argument}");
+        }
+        // The error still names the palette vocabulary.
+        let error = normalize_theme("sepia").unwrap_err().to_string();
+        assert!(error.contains("unknown theme 'sepia'"), "{error}");
         assert!(error.contains("dark-daltonized"), "{error}");
+        assert!(error.contains("nord"), "{error}");
 
         assert_eq!(normalize_editor_mode("vim").unwrap(), "vim");
         assert_eq!(normalize_editor_mode("emacs").unwrap(), "normal");
         assert_eq!(normalize_editor_mode("").unwrap(), "normal");
         assert!(normalize_editor_mode("helix").is_err());
+    }
+
+    /// `/theme` must advertise every palette the renderer can resolve, with the
+    /// same labels the theme module gives them, so a name the resolver knows can
+    /// never be unreachable from the command.
+    #[test]
+    fn theme_command_vocabulary_matches_the_renderable_palettes() {
+        for (name, label) in THEME_OPTIONS {
+            assert_eq!(
+                *label,
+                crate::tty::theme::selectable_theme_label(name),
+                "label for {name}"
+            );
+        }
+        for name in crate::tty::theme::selectable_theme_settings() {
+            assert!(
+                THEME_OPTIONS.iter().any(|(option, _)| *option == name),
+                "{name} is renderable but /theme cannot select it"
+            );
+        }
+    }
+
+    #[test]
+    fn extended_theme_names_are_selectable_and_persisted() {
+        struct EnvRestore(Option<std::ffi::OsString>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(value) => std::env::set_var("CLAUDEX_CONFIG_DIR", value),
+                        None => std::env::remove_var("CLAUDEX_CONFIG_DIR"),
+                    }
+                }
+            }
+        }
+
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = EnvRestore(std::env::var_os("CLAUDEX_CONFIG_DIR"));
+        let dir = tempfile::tempdir().unwrap();
+        unsafe {
+            std::env::set_var("CLAUDEX_CONFIG_DIR", dir.path());
+        }
+
+        for (argument, expected) in [
+            ("solarized", "solarized-dark"),
+            ("solarized-light", "solarized-light"),
+            ("nord", "nord"),
+            ("eye-care", "eye-care"),
+            ("high-contrast", "high-contrast-dark"),
+            ("High-Contrast-Light", "high-contrast-light"),
+        ] {
+            let message = theme_text(argument).unwrap();
+            assert!(message.contains(expected), "{argument}: {message}");
+            let saved: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.path().join("config.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(saved["theme"], expected, "{argument}");
+        }
+
+        // The bare command lists the extended rows too.
+        let listing = theme_text("").unwrap();
+        for name in [
+            "solarized-dark",
+            "solarized-light",
+            "nord",
+            "eye-care",
+            "high-contrast-dark",
+            "high-contrast-light",
+        ] {
+            assert!(listing.contains(name), "{name} missing from {listing}");
+        }
     }
 
     #[test]

@@ -3091,6 +3091,17 @@ pub struct SubagentRequest {
     pub critical_system_reminder: Option<String>,
 }
 
+/// The text block a subagent runner appends to its report when the loop stopped
+/// because it reached its `max_turns` cap rather than because the model
+/// finished.
+///
+/// The outcome type itself carries no truncation flag (adding one would change
+/// every hand-built `SubagentOutcome`), so the marker is the parent-visible
+/// signal: it lands in the Agent tool's result content, which is exactly what
+/// the parent relays. Keeping the spelling in one constant lets the runner and
+/// the parent-side consumers agree without matching free-form text.
+pub const SUBAGENT_TRUNCATED_MARKER: &str = "[subagent truncated: max_turns reached]";
+
 /// What a subagent run produced. `content` is the report the parent relays.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SubagentOutcome {
