@@ -448,14 +448,15 @@ impl DiffDialogState {
                 if hunks.is_empty() {
                     lines.push(Line::from(Span::styled("No diff content", subtle)));
                 } else {
-                    let rows = super::diff::render_hunks(
+                    // Styled at the ratatui layer: added/removed rows carry the theme's
+                    // `diffAdded`/`diffRemoved` background, context rows `subtle`, and the
+                    // `...` separator a dim `subtle`. No ANSI is embedded in the row text, so
+                    // level 0 still prints plain bytes and copy/selection stays clean.
+                    lines.extend(super::diff::render_hunks_styled(
                         hunks,
-                        &super::diff::DiffRenderOptions {
-                            width: content_width.max(1),
-                            ..Default::default()
-                        },
-                    );
-                    lines.extend(rows.into_iter().map(Line::from));
+                        content_width.max(1),
+                        theme,
+                    ));
                 }
                 if file.truncated {
                     lines.push(Line::from(Span::styled(
@@ -487,6 +488,29 @@ impl DiffDialogState {
 
 #[cfg(test)]
 mod tests {
+    /// Level 0 now keeps the reverse/underline overlays (focus, selection,
+    /// find hits) for accessibility, so a row that carries a focus prefix
+    /// starts with an SGR sequence. Text assertions strip it; the reverse
+    /// itself is asserted separately below.
+    fn without_sgr(text: &str) -> String {
+        let mut out = String::new();
+        let mut chars = text.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\u{1b}' {
+                if chars.next() == Some('[') {
+                    for ch in chars.by_ref() {
+                        if ch == 'm' {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
     use super::*;
 
     fn data() -> DiffData {
@@ -593,15 +617,11 @@ mod tests {
         let lines = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE);
         let row = lines
             .iter()
-            .position(|line| line.starts_with("  ❯ a.txt"))
+            .position(|line| without_sgr(line).starts_with("  ❯ a.txt"))
             .unwrap();
-        assert_eq!(
-            Span::raw(lines[row].clone()).width(),
-            78,
-            "{:?}",
-            lines[row]
-        );
-        assert!(lines[row].ends_with("+1 -1"), "{:?}", lines[row]);
+        let row_text = without_sgr(&lines[row]);
+        assert_eq!(Span::raw(row_text.clone()).width(), 78, "{:?}", lines[row]);
+        assert!(row_text.ends_with("+1 -1"), "{:?}", lines[row]);
         let style = rendered
             .buffer
             .cell(ratatui::layout::Position::new(2, row as u16))
@@ -620,7 +640,7 @@ mod tests {
         let rendered = state.render(80, &crate::tty::theme::Theme::from_name("dark"));
         let lines = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE);
         let row = lines.iter().find(|line| line.contains('❯')).unwrap();
-        assert!(row.starts_with("  ❯ …"), "{row:?}");
+        assert!(without_sgr(row).starts_with("  ❯ …"), "{row:?}");
         assert!(!row.contains("start/"), "{row:?}");
     }
 

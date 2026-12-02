@@ -1203,7 +1203,7 @@ fn configured_worktree_hooks(session_cwd: &Path) -> ProcessHooks {
 /// `CLAUDE_PROJECT_DIR`, and legacy's `getCwd()` never hands a hook a `\\?\`
 /// path.
 fn configured_worktree_hooks_for(session_id: &str, session_cwd: &Path) -> ProcessHooks {
-    let (mut runner, managed_only) = settings_worktree_hooks();
+    let (mut runner, managed_only) = settings_worktree_hooks(session_cwd);
     // The runner's own id feeds `CLAUDE_ENV_FILE` paths inside a command hook
     // (`execCommandHook`'s `getSessionId()`), so the same id the base input
     // carries is installed here rather than at each call site.
@@ -1232,11 +1232,14 @@ fn configured_worktree_hooks_for(session_id: &str, session_cwd: &Path) -> Proces
 /// under non-managed `disableAllHooks` is unchanged from before this lane: the
 /// runner there is empty, which is a pre-existing divergence recorded in the
 /// lane report, not a new one.
-fn settings_worktree_hooks() -> (ProcessHooks, bool) {
+fn settings_worktree_hooks(session_cwd: &Path) -> (ProcessHooks, bool) {
     let mut runner = ProcessHooks::new();
-    let Ok(paths) = crate::config::SettingsPaths::resolve() else {
+    let Ok(mut paths) = crate::config::SettingsPaths::resolve() else {
         return (runner, false);
     };
+    // The hook's project/local settings belong to the session directory, not
+    // to whatever `process.cwd()` happens to be on another thread.
+    paths.cwd = session_cwd.to_path_buf();
     let enabled = crate::config::enabled_setting_sources();
     let policy = crate::config::local_policy_sources(&paths);
     let merged = crate::config::load_settings_with_errors(
@@ -1855,6 +1858,9 @@ mod tests {
 
     #[test]
     fn exit_without_a_session_is_a_refused_no_op() {
+        // `ExitWorktree` chdirs on its success paths; hold the process cwd for
+        // this test even when this arm refuses before the chdir.
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let mut workspace = Workspace::new(&repo, &[]).unwrap();
         let mut session = None;
@@ -1870,6 +1876,7 @@ mod tests {
 
     #[test]
     fn exit_keep_leaves_the_worktree_and_restores_the_root() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let mut workspace = Workspace::new(&repo, &[]).unwrap();
         let mut session = None;
@@ -1893,6 +1900,7 @@ mod tests {
 
     #[test]
     fn exit_remove_of_a_clean_worktree_deletes_it() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let mut workspace = Workspace::new(&repo, &[]).unwrap();
         let mut session = None;
@@ -1925,6 +1933,7 @@ mod tests {
 
     #[test]
     fn exit_remove_refuses_dirty_work_without_discard() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let mut workspace = Workspace::new(&repo, &[]).unwrap();
         let mut session = None;
@@ -1959,6 +1968,7 @@ mod tests {
 
     #[test]
     fn unmerged_commits_are_counted_and_pluralised() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let mut workspace = Workspace::new(&repo, &[]).unwrap();
         let mut session = None;
@@ -2007,6 +2017,7 @@ mod tests {
 
     #[test]
     fn unknown_state_fails_closed_but_keep_still_works() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let mut workspace = Workspace::new(&repo, &[]).unwrap();
         let mut session = None;
@@ -2034,6 +2045,7 @@ mod tests {
 
     #[test]
     fn input_validation_is_strict() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let mut workspace = Workspace::new(&repo, &[]).unwrap();
         let mut session = None;
@@ -2210,6 +2222,7 @@ mod tests {
 
     #[test]
     fn exit_worktree_queues_the_exit_with_the_original_cwd() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let home = tempfile::tempdir().unwrap();
         let mut tools = executor(&repo, home.path());
@@ -2246,6 +2259,8 @@ mod tests {
 
     #[test]
     fn a_failed_worktree_call_queues_nothing() {
+        // The successful exit arm chdirs to `original_cwd`.
+        let _process = crate::test_support::CwdGuard::hold();
         let home = tempfile::tempdir().unwrap();
 
         // Outside every repository `enter` bails, so nothing may be queued.
@@ -2506,6 +2521,7 @@ mod tests {
 
     #[test]
     fn a_fresh_worktree_seed_makes_exit_worktree_keep_work() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let home = tempfile::tempdir().unwrap();
         let (worktree, record) = fresh_worktree_record(&repo, "seedkeep", true);
@@ -2637,6 +2653,7 @@ mod tests {
     /// `rev-parse HEAD` succeeds either way.
     #[test]
     fn a_detached_launch_head_records_no_branch_but_keeps_the_commit() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let detached = Command::new("git")
             .args(["checkout", "--detach"])
@@ -2777,6 +2794,7 @@ mod tests {
 
     #[test]
     fn a_fresh_worktree_seed_makes_exit_worktree_remove_work() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let home = tempfile::tempdir().unwrap();
         let (worktree, record) = fresh_worktree_record(&repo, "seeddrop", true);
@@ -2809,6 +2827,7 @@ mod tests {
 
     #[test]
     fn a_seed_without_a_baseline_refuses_remove_and_still_keeps() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let home = tempfile::tempdir().unwrap();
         let (worktree, record) = fresh_worktree_record(&repo, "seednobase", false);
@@ -2864,6 +2883,7 @@ mod tests {
 
     #[test]
     fn the_seeded_record_agrees_with_the_session_metadata() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let home = tempfile::tempdir().unwrap();
         let (worktree, record) = fresh_worktree_record(&repo, "agreed", true);
@@ -2920,6 +2940,7 @@ mod tests {
 
     #[test]
     fn clearing_the_seed_restores_the_no_op_refusal() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let home = tempfile::tempdir().unwrap();
         let (worktree, record) = fresh_worktree_record(&repo, "seedclear", true);
@@ -3291,6 +3312,7 @@ mod tests {
     /// refuses (`ExitWorktreeTool.ts:94-98`).
     #[test]
     fn a_hook_created_worktree_exits_through_the_remove_hook() {
+        let _process = crate::test_support::CwdGuard::hold();
         let outside = crate::test_support::tempdir();
         let launch = outside.path().join("launch");
         let trees = outside.path().join("trees");
@@ -3373,6 +3395,7 @@ mod tests {
     /// fails on the refusal rather than passing for the wrong reason.
     #[test]
     fn a_hook_based_record_removes_through_the_worktree_remove_hook() {
+        let _process = crate::test_support::CwdGuard::hold();
         let outside = crate::test_support::tempdir();
         let launch = outside.path().join("launch");
         let worktree = outside.path().join("hooked");
@@ -3445,6 +3468,7 @@ mod tests {
     /// filesystem one.
     #[test]
     fn a_hook_based_record_without_a_hook_leaves_the_worktree_in_place() {
+        let _process = crate::test_support::CwdGuard::hold();
         let outside = crate::test_support::tempdir();
         let launch = outside.path().join("launch");
         let worktree = outside.path().join("unhooked");
@@ -3509,6 +3533,7 @@ mod tests {
     /// a git worktree — the hook only ever runs for the hook-based arm.
     #[test]
     fn a_git_based_record_takes_the_git_arm_even_with_a_hook_configured() {
+        let _process = crate::test_support::CwdGuard::hold();
         let (_dir, repo) = repository();
         let (_worktree, record) = fresh_worktree_record(&repo, "gitarm", true);
         assert!(!record.hook_based, "the fixture is a git-based record");
@@ -3639,28 +3664,33 @@ mod tests {
     /// every legacy read also sees (`rust/config.rs:3061-3081`).
     struct PinnedHomes {
         previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
-        _lock: std::sync::MutexGuard<'static, ()>,
+        /// The one binary-wide lock, plus cwd restore-on-drop. Declared last so
+        /// it outlives `Drop`'s environment restore and only then releases the
+        /// lock. The worktree exit paths `process.chdir` internally; without
+        /// this, a hook-order test would leave the process in another test's
+        /// fixture and a parallel relative-path read would follow it.
+        _cwd: crate::test_support::CwdGuard,
     }
 
     impl PinnedHomes {
         fn new(config_home: &Path, legacy_home: &Path) -> Self {
-            let lock = crate::test_support::process_env_guard();
+            let cwd = crate::test_support::CwdGuard::hold();
             let mut previous = Vec::new();
             for (key, value) in [
                 ("CLAUDEX_CONFIG_DIR", config_home),
                 ("CLAUDE_CONFIG_DIR", legacy_home),
             ] {
                 previous.push((key, std::env::var_os(key)));
-                // SAFETY: `process_env_guard` is the one binary-wide lock for
-                // process-environment mutation, and the guard restores the
-                // exact prior value (or unsets) on drop.
+                // SAFETY: `CwdGuard::hold` took the same binary-wide lock as
+                // `process_env_guard`, and `Drop` restores the exact prior
+                // value (or unsets) before that lock is released.
                 unsafe {
                     std::env::set_var(key, value);
                 }
             }
             Self {
                 previous,
-                _lock: lock,
+                _cwd: cwd,
             }
         }
     }
@@ -4456,6 +4486,7 @@ mod tests {
     /// succeed.
     #[test]
     fn a_registered_remove_callback_removes_a_hook_based_worktree() {
+        let _process = crate::test_support::CwdGuard::hold();
         let outside = crate::test_support::tempdir();
         let launch = outside.path().join("launch");
         let worktree = outside.path().join("callback-tree");

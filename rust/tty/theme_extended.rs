@@ -118,6 +118,21 @@ pub const PALETTE_SOLARIZED_LIGHT: Palette = &[
     ("yellow_FOR_SUBAGENTS_ONLY", "rgb(181, 137, 0)"),    // yellow
 ];
 
+/// Whether `name` is one of the palettes that exist only here. The legacy six are
+/// deliberately excluded: their corpus `background` is a syntax accent, and
+/// `Theme::surface_style` relies on that distinction.
+pub fn is_extended_theme(name: &str) -> bool {
+    matches!(
+        name,
+        "solarized-dark"
+            | "solarized-light"
+            | "nord"
+            | "eye-care"
+            | "high-contrast-dark"
+            | "high-contrast-light"
+    )
+}
+
 /// Get palette for extended theme name
 pub fn extended_palette(name: &str) -> Option<Palette> {
     EXTENDED_PALETTES

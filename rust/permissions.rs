@@ -13,7 +13,7 @@
 use crate::tools::{ResolvedPathCheckResult, ToolCall};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -614,6 +614,126 @@ pub fn parse_permission_rule(rule: &str) -> ShellPermissionRule<'_> {
     ShellPermissionRule::Exact(rule)
 }
 
+/// How many compiled rule regexes to keep. Permission rules are evaluated on
+/// every tool call; without a cache each evaluation paid a fresh
+/// `regex::Regex::new`, which is the expensive part of both the wildcard and
+/// the gitignore-path matchers. The bound keeps a hostile or generated settings
+/// file from growing the cache without limit.
+const REGEX_CACHE_CAPACITY: usize = 1024;
+
+/// One cached compile, keyed by the exact pattern source (flags included).
+/// `None` is a cached compile failure: a malformed rule must keep matching
+/// nothing and should not be recompiled on every tool call either.
+///
+/// The hit path is a single `HashMap` lookup plus an age-stamp update: the old
+/// `VecDeque` LRU used `iter().position(..)` on every hit, which made a cache
+/// hit O(capacity) (up to 1024 string comparisons per rule evaluation).
+/// `ages` maps the monotonic stamp to its key so eviction pops the true LRU
+/// entry in O(log n).
+struct CompiledRegexCache {
+    entries: HashMap<String, (Option<std::sync::Arc<regex::Regex>>, u64)>,
+    ages: BTreeMap<u64, String>,
+    clock: u64,
+}
+
+impl CompiledRegexCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            ages: BTreeMap::new(),
+            clock: 0,
+        }
+    }
+
+    /// `Some(value)` means the key was present (with `value == None` for a
+    /// cached failure); `None` means it must be compiled.
+    fn get(&mut self, key: &str) -> Option<Option<std::sync::Arc<regex::Regex>>> {
+        self.clock += 1;
+        let stamp = self.clock;
+        let (value, previous) = {
+            let entry = self.entries.get_mut(key)?;
+            let previous = entry.1;
+            entry.1 = stamp;
+            (entry.0.clone(), previous)
+        };
+        self.ages.remove(&previous);
+        self.ages.insert(stamp, key.to_owned());
+        Some(value)
+    }
+
+    fn put(&mut self, key: String, value: Option<std::sync::Arc<regex::Regex>>) {
+        self.clock += 1;
+        let stamp = self.clock;
+        if let Some((_, previous)) = self.entries.insert(key.clone(), (value, stamp)) {
+            self.ages.remove(&previous);
+        }
+        self.ages.insert(stamp, key);
+        while self.entries.len() > REGEX_CACHE_CAPACITY {
+            let Some((&oldest_stamp, _)) = self.ages.iter().next() else {
+                break;
+            };
+            if let Some(oldest_key) = self.ages.remove(&oldest_stamp) {
+                self.entries.remove(&oldest_key);
+            }
+        }
+    }
+}
+
+static REGEX_CACHE: std::sync::OnceLock<std::sync::Mutex<CompiledRegexCache>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+std::thread_local! {
+    /// Per-thread so one test's compiles cannot perturb another test running in
+    /// parallel; the cache itself stays process-wide like production.
+    static REGEX_COMPILATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_regex_compilation() {
+    REGEX_COMPILATIONS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+fn regex_compilation_count() -> usize {
+    REGEX_COMPILATIONS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_regex_compilation_count() {
+    REGEX_COMPILATIONS.with(|count| count.set(0));
+}
+
+fn compile_regex(source: &str) -> Option<std::sync::Arc<regex::Regex>> {
+    #[cfg(test)]
+    note_regex_compilation();
+    regex::Regex::new(source).ok().map(std::sync::Arc::new)
+}
+
+/// Return the compiled form of `source`, compiling at most once per source (and
+/// caching failures as non-matches). A poisoned lock is recovered rather than
+/// propagated: a panic elsewhere must not turn every later rule into a
+/// non-match.
+fn cached_regex(source: &str) -> Option<std::sync::Arc<regex::Regex>> {
+    let cache = REGEX_CACHE.get_or_init(|| std::sync::Mutex::new(CompiledRegexCache::new()));
+    let mut guard = match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(cached) = guard.get(source) {
+        return cached;
+    }
+    drop(guard);
+
+    let compiled = compile_regex(source);
+    let mut guard = match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    guard.put(source.to_owned(), compiled.clone());
+    compiled
+}
+
 /// `matchWildcardPattern` (`shellRuleMatching.ts:90-154`), reproduced with the
 /// same transformation order so the accepted language is identical:
 ///
@@ -670,12 +790,11 @@ pub fn match_wildcard_pattern(pattern: &str, command: &str, case_insensitive: bo
     }
 
     let flags = if case_insensitive { "(?si)" } else { "(?s)" };
-    match regex::Regex::new(&format!("{flags}^{regex_pattern}$")) {
-        Ok(regex) => regex.is_match(command),
-        // The pattern is fully escaped, so a compile error is unreachable; a
-        // rule that cannot compile must not match rather than grant.
-        Err(_) => false,
-    }
+    let source = format!("{flags}^{regex_pattern}$");
+    // The pattern is fully escaped, so a compile error is unreachable; a rule
+    // that cannot compile must not match rather than grant. The cache makes the
+    // normal path compile once per rule rather than once per tool call.
+    cached_regex(&source).is_some_and(|regex| regex.is_match(command))
 }
 
 /// `SkillTool.checkPermissions` rule matching (`SkillTool.ts:451-467`).
@@ -2237,6 +2356,90 @@ fn expand_path_for_segments(
     normalize_posix_path(&joined)
 }
 
+/// Key for the per-decision path-resolution memo. Only the inputs
+/// [`permission_check_paths`] actually depends on are included: `settings_root`
+/// is used by the *pattern* root, never by this resolution walk.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PathResolutionKey {
+    subject: String,
+    cwd: String,
+    home: String,
+}
+
+std::thread_local! {
+    /// Active only inside a [`PathResolutionScope`]. A single permission
+    /// decision tests the same subject against every content rule and against
+    /// the safety block; without this, each of those ran the symlink walk and
+    /// `fs::canonicalize` again.
+    static PATH_RESOLUTION_MEMO: std::cell::RefCell<Option<HashMap<PathResolutionKey, Vec<String>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Counts uncached walks so a regression test can prove one decision
+    /// resolves a repeated subject once. Thread-local so parallel tests do not
+    /// perturb each other's counts.
+    static PATH_RESOLUTION_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn path_resolution_computation_count() -> usize {
+    PATH_RESOLUTION_COMPUTATIONS.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn reset_path_resolution_computation_count() {
+    PATH_RESOLUTION_COMPUTATIONS.with(|count| count.set(0));
+}
+
+/// Installs an empty memo for the duration of one decision and restores the
+/// previous state on drop, so nested calls cannot see another decision's
+/// results and an early return still clears it.
+struct PathResolutionScope {
+    previous: Option<HashMap<PathResolutionKey, Vec<String>>>,
+}
+
+impl PathResolutionScope {
+    fn enter() -> Self {
+        let previous = PATH_RESOLUTION_MEMO.with(|memo| memo.borrow_mut().replace(HashMap::new()));
+        Self { previous }
+    }
+}
+
+impl Drop for PathResolutionScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        PATH_RESOLUTION_MEMO.with(|memo| *memo.borrow_mut() = previous);
+    }
+}
+
+/// [`permission_check_paths_uncached`] with a per-decision memo. The cache is
+/// inert outside [`PathResolutionScope`], so direct callers and tests keep the
+/// live filesystem answer.
+fn permission_check_paths(subject: &str, roots: &FilePathRoots) -> Vec<String> {
+    let key = PathResolutionKey {
+        subject: subject.to_owned(),
+        cwd: roots.cwd.clone(),
+        home: roots.home.clone(),
+    };
+    if let Some(cached) = PATH_RESOLUTION_MEMO.with(|memo| {
+        memo.borrow()
+            .as_ref()
+            .and_then(|entries| entries.get(&key))
+            .cloned()
+    }) {
+        return cached;
+    }
+    let resolved = permission_check_paths_uncached(subject, roots);
+    PATH_RESOLUTION_MEMO.with(|memo| {
+        if let Some(entries) = memo.borrow_mut().as_mut() {
+            entries.insert(key, resolved.clone());
+        }
+    });
+    resolved
+}
+
 /// Every path legacy's permission pipeline actually tests: the original subject,
 /// each intermediate symlink target, the final canonical path, and — for a
 /// missing path — the deepest existing ancestor's realpath with the new tail
@@ -2249,7 +2452,10 @@ fn expand_path_for_segments(
 /// (`SYMLOOP_MAX`), UNC shapes return before any filesystem access (legacy
 /// blocks DNS/SMB during validation), and every failure degrades to the paths
 /// collected so far rather than aborting the decision.
-fn permission_check_paths(subject: &str, roots: &FilePathRoots) -> Vec<String> {
+fn permission_check_paths_uncached(subject: &str, roots: &FilePathRoots) -> Vec<String> {
+    #[cfg(test)]
+    PATH_RESOLUTION_COMPUTATIONS.with(|count| count.set(count.get() + 1));
+
     let mut paths = Vec::new();
     push_unique_path(&mut paths, subject.to_owned());
 
@@ -3045,7 +3251,7 @@ pub fn file_rule_matches(
     } else {
         body
     };
-    let Ok(regex) = regex::Regex::new(&source) else {
+    let Some(regex) = cached_regex(&source) else {
         // An uncompilable rule grants nothing, same as the wildcard matcher.
         return false;
     };
@@ -4127,6 +4333,7 @@ impl Permissions {
         input: Option<&serde_json::Value>,
         roots: Option<&FilePathRoots>,
     ) -> bool {
+        let _paths = PathResolutionScope::enter();
         let effective_roots = roots.or(self.file_roots.as_ref());
         self.denied_tools
             .iter()
@@ -4283,6 +4490,9 @@ impl Permissions {
         context: &PermissionContext,
         details: &mut Option<PermissionAskDetails>,
     ) -> PermissionDecision {
+        // One decision tests one subject against several rule buckets and the
+        // safety block; share the symlink/canonicalize walk between them.
+        let _paths = PathResolutionScope::enter();
         if !self.known_tools.contains(name) && builtin_kind(name).is_none() {
             return PermissionDecision::Unknown;
         }
@@ -10721,5 +10931,180 @@ mod tests {
         assert_eq!(composed.decision, expected);
         assert!(composed.consult_can_use_tool);
         assert_eq!(composed.input, call.input);
+    }
+}
+
+#[cfg(test)]
+mod regex_cache_tests {
+    use super::*;
+
+    /// DISCRIMINATES: the same wildcard rule evaluated repeatedly compiles its
+    /// regex once. Before the cache each call ran `Regex::new`, which is the
+    /// allocation/parse cost this fixes.
+    #[test]
+    fn wildcard_pattern_compiles_once_per_rule() {
+        reset_regex_compilation_count();
+        // A source no other test uses, so a cache hit cannot be inherited.
+        let pattern = "cache-unique-wildcard-9f3a7c*";
+        let command = "cache-unique-wildcard-9f3a7c value";
+        for _ in 0..8 {
+            assert!(match_wildcard_pattern(pattern, command, false));
+        }
+        assert_eq!(
+            regex_compilation_count(),
+            1,
+            "eight evaluations must compile the rule once"
+        );
+    }
+
+    /// The gitignore path matcher (`file_rule_matches`) has its own compile call;
+    /// it must share the same one-compile-per-rule property.
+    #[test]
+    fn file_rule_pattern_compiles_once_per_rule() {
+        reset_regex_compilation_count();
+        let roots = FilePathRoots {
+            cwd: "C:/cache-probe-9f3a".into(),
+            home: "C:/Users/probe".into(),
+            settings_root: "C:/cache-probe-9f3a".into(),
+        };
+        let pattern = "cache-probe-dir-9f3a/**";
+        let subject = "C:/cache-probe-9f3a/cache-probe-dir-9f3a/nested/file.txt";
+        for _ in 0..6 {
+            assert!(file_rule_matches(pattern, subject, &roots, true));
+        }
+        assert_eq!(
+            regex_compilation_count(),
+            1,
+            "six evaluations must compile the path rule once"
+        );
+    }
+
+    /// DISCRIMINATES: an uncompilable source caches `None`, so it stays a
+    /// non-match without being recompiled on every call.
+    #[test]
+    fn compile_failure_is_cached_and_matches_nothing() {
+        reset_regex_compilation_count();
+        let source = "(?i)[unclosed-cache-probe-9f3a";
+        assert!(cached_regex(source).is_none());
+        assert!(cached_regex(source).is_none());
+        assert_eq!(
+            regex_compilation_count(),
+            1,
+            "a failed compile is cached, not retried"
+        );
+    }
+}
+
+#[cfg(test)]
+mod path_resolution_cache_tests {
+    use super::*;
+
+    /// DISCRIMINATES: the LRU hit path must move the key's age without a linear
+    /// scan, and eviction must remove the least-recently-used key. The old
+    /// `VecDeque` implementation produced the same contents but paid O(capacity)
+    /// on every hit.
+    #[test]
+    fn regex_cache_evicts_the_least_recently_used_key() {
+        let mut cache = CompiledRegexCache::new();
+        for index in 0..REGEX_CACHE_CAPACITY {
+            cache.put(format!("k{index}"), None);
+        }
+        assert_eq!(cache.entries.len(), REGEX_CACHE_CAPACITY);
+
+        // Touch the oldest entry, then overflow the cache by one.
+        assert!(cache.get("k0").is_some());
+        cache.put("overflow".to_owned(), None);
+
+        assert!(cache.entries.contains_key("k0"), "touched key survives");
+        assert!(!cache.entries.contains_key("k1"), "next-oldest is evicted");
+        assert!(cache.entries.contains_key("overflow"));
+        assert_eq!(cache.entries.len(), REGEX_CACHE_CAPACITY);
+        assert_eq!(cache.ages.len(), REGEX_CACHE_CAPACITY);
+    }
+
+    /// DISCRIMINATES: one `decide_call` used to re-walk the symlink chain and
+    /// re-run `fs::canonicalize` once per content rule plus once for the safety
+    /// block. With the per-decision memo, the same subject resolves once.
+    #[test]
+    fn one_decision_resolves_a_repeated_subject_once() {
+        let dir = tempfile::Builder::new()
+            .prefix("r-perm-memo-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("tempdir");
+        let roots = FilePathRoots::new(Some(dir.path()), Some(dir.path()), Some(dir.path()))
+            .expect("roots");
+        let subject = dir.path().join("secrets").join("aws.key");
+        let policy = Permissions::for_mode(PermissionMode::Default)
+            .with_file_roots(roots)
+            .with_permission_rules([
+                PermissionRule {
+                    source: PermissionRuleSource::LocalSettings,
+                    behavior: PermissionRuleBehavior::Deny,
+                    rule: "Read(secrets/**)".to_owned(),
+                },
+                PermissionRule {
+                    source: PermissionRuleSource::LocalSettings,
+                    behavior: PermissionRuleBehavior::Deny,
+                    rule: "Read(other/**)".to_owned(),
+                },
+                PermissionRule {
+                    source: PermissionRuleSource::LocalSettings,
+                    behavior: PermissionRuleBehavior::Ask,
+                    rule: "Read(ask-here/**)".to_owned(),
+                },
+                PermissionRule {
+                    source: PermissionRuleSource::LocalSettings,
+                    behavior: PermissionRuleBehavior::Allow,
+                    rule: "Read(grant-here/**)".to_owned(),
+                },
+            ]);
+        let call = ToolCall {
+            id: "id".into(),
+            name: "Read".into(),
+            input: serde_json::json!({ "file_path": subject.to_string_lossy() }),
+        };
+
+        reset_path_resolution_computation_count();
+        let decision = policy.decide_call(&call, &PermissionContext::default());
+        assert_eq!(decision.outcome(), PermissionOutcome::Deny);
+        assert_eq!(
+            path_resolution_computation_count(),
+            1,
+            "safety block and every content rule must share one path resolution"
+        );
+    }
+
+    /// The memo is scoped to one decision: after it returns (including through
+    /// an early return) the thread-local slot is restored, so a later call can
+    /// never reuse a resolution made against an older filesystem state.
+    #[test]
+    fn path_resolution_memo_does_not_outlive_the_decision() {
+        PATH_RESOLUTION_MEMO.with(|memo| assert!(memo.borrow().is_none()));
+        let dir = tempfile::Builder::new()
+            .prefix("r-perm-memo-scope-")
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("tempdir");
+        let roots = FilePathRoots::new(Some(dir.path()), Some(dir.path()), Some(dir.path()))
+            .expect("roots");
+        let subject = dir.path().join("file.txt").to_string_lossy().into_owned();
+        let policy = Permissions::for_mode(PermissionMode::Default)
+            .with_file_roots(roots)
+            .with_permission_rules([PermissionRule {
+                source: PermissionRuleSource::LocalSettings,
+                behavior: PermissionRuleBehavior::Deny,
+                rule: "Read(never/**)".to_owned(),
+            }]);
+        let call = ToolCall {
+            id: "id".into(),
+            name: "Read".into(),
+            input: serde_json::json!({ "file_path": subject }),
+        };
+        let _ = policy.decide_call(&call, &PermissionContext::default());
+        PATH_RESOLUTION_MEMO.with(|memo| {
+            assert!(
+                memo.borrow().is_none(),
+                "the per-decision memo must be cleared on exit"
+            )
+        });
     }
 }

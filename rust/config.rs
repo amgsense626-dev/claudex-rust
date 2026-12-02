@@ -6403,15 +6403,10 @@ pub fn get_managed_settings_keys_for_logging(settings: &serde_json::Value) -> Ve
 ///   read-only flag is carried onto the temp best-effort, as `auth.rs:766-774`
 ///   does. There is no mode arm to reproduce here.
 ///
-/// TODO(wiring): this is the same shape as `doge_config.rs:247-274`
-/// (`write_bytes_atomic`), `auth.rs:739-797`, `model_runtime.rs:1066-1079`,
-/// `task_store.rs:307-327` and `plugins.rs:3480-3487`; six variants now. Sharing
-/// one needs a home outside this lane's single file and a signature all six can
-/// live with (byte payload + symlink passthrough), because
-/// `doge_config::write_json_atomic` takes a `&Value` and forces `0o600` while
-/// legacy preserves an existing destination's permissions (`file.ts:429-431`),
-/// so calling it here would change the file's attributes. Consolidate into one
-/// `utils`-level writer in a follow-up.
+/// The commit itself is now [`crate::fs_atomic::write_atomic`], shared with
+/// `plugins.rs` and `tools/task_store.rs`. Only the symlink resolution stays
+/// here: it is specific to `settings.json`'s "write through the link, keep the
+/// link" contract, and the shared writer deliberately does not dereference.
 pub(crate) fn write_text_atomically(path: &Path, contents: &[u8]) -> Result<()> {
     // (1) Legacy resolves one symlink level to an absolute target and writes
     // there; a dangling link still counts, so the target is created.
@@ -6429,50 +6424,16 @@ pub(crate) fn write_text_atomically(path: &Path, contents: &[u8]) -> Result<()> 
         Err(_) => path.to_path_buf(),
     };
 
-    // (2) One stat, reused for both the mode decision and the temp location.
-    let existing = fs::metadata(&target).ok();
-
-    let parent = target
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    // (4) `new_in` is an exclusive create: no predictable `.tmp` name another
-    // process could open, and `NamedTempFile` unlinks on any early return, so a
-    // failed commit leaves no residue. No `mkdir` here — legacy's writer never
-    // creates a directory either; `saveConfig`'s `mkdirSync` (`config.ts:1162`)
-    // is mirrored by the `create_dir_all` at each call site below.
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("could not create a temporary file in {}", parent.display()))?;
-
-    // Windows has no POSIX mode: `std::fs::Permissions` there is the single
-    // read-only flag, which is not an access control (see
-    // `auth.rs:727-738` for why this crate refuses to call it one). Legacy
-    // still applies it — `file.ts:430` chmods the temp to the target's mode
-    // unconditionally — so we do too, best-effort. The one thing worth
-    // having measured here is that carrying a read-only destination's flag
-    // onto the temp does NOT strand the temp: the rollback unlink still
-    // succeeds, which `a_failed_settings_commit_leaves_the_original_file_-
-    // intact` asserts by demanding an otherwise-empty directory afterwards.
-    // The unix `0o600`/mode-preservation arm was deleted with the non-Windows
-    // targets (round 120).
-    if let Some(metadata) = &existing {
-        let _ = temporary.as_file().set_permissions(metadata.permissions());
-    }
-
-    use std::io::Write;
-    temporary
-        .write_all(contents)
-        .with_context(|| format!("could not write {}", target.display()))?;
-    // (3) Durability before the commit.
-    temporary
-        .as_file()
-        .sync_all()
-        .with_context(|| format!("could not flush {}", target.display()))?;
-    temporary
-        .persist(&target)
-        .map_err(|error| error.error)
-        .with_context(|| format!("could not commit {}", target.display()))?;
-    Ok(())
+    // (2) The shared writer creates the temp in the target's own directory,
+    // copies the existing read-only bit onto it, fsyncs, then commits with
+    // `tempfile::persist`. No `mkdir` here — legacy's writer never creates a
+    // directory either; `saveConfig`'s `mkdirSync` (`config.ts:1162`) is
+    // mirrored by the `create_dir_all` at each call site below.
+    crate::fs_atomic::write_atomic(
+        &target,
+        contents,
+        &crate::fs_atomic::WriteOptions::default(),
+    )
 }
 
 /// `updateSettingsForSource`. Writes go to the Rust-native home only; the

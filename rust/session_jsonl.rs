@@ -21,7 +21,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    io::{BufRead, Read, Write},
+    io::{BufRead, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
@@ -1293,9 +1293,52 @@ pub const LITE_READ_BUF_SIZE: u64 = 64 * 1024;
 /// Read and parse a legacy transcript without modifying it.
 ///
 /// Unreadable file → error. Malformed *lines* → quarantined.
+///
+/// The file is parsed one line at a time from a `BufReader`: the raw JSONL is
+/// never held as one whole-file `String` on top of the parsed entries. The
+/// 50 MiB cap is checked against the stat size before the file is opened, and
+/// again against the bytes actually consumed so a file that grows under the
+/// reader cannot turn into an unbounded allocation. The resulting transcript
+/// is identical to [`parse_transcript`] over the same (lossily decoded) bytes,
+/// including the leading-BOM strip, CRLF handling, duplicate-uuid quarantine
+/// and line numbering.
 pub fn read_transcript(path: &Path) -> Result<LegacyTranscript> {
-    let contents = read_transcript_bounded(path, MAX_TRANSCRIPT_READ_BYTES)?;
-    Ok(parse_transcript(path, &contents))
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
+    if metadata.len() > MAX_TRANSCRIPT_READ_BYTES {
+        bail!(
+            "legacy JSONL transcript {} is {} bytes, above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; it was not read",
+            path.display(),
+            metadata.len()
+        );
+    }
+    let file = fs::File::open(path)
+        .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
+    // `take` also bounds a file that is one huge line with no newline:
+    // `read_until` cannot grow the reusable buffer past the cap plus one byte.
+    let mut reader =
+        std::io::BufReader::new(file).take(MAX_TRANSCRIPT_READ_BYTES.saturating_add(1));
+    let mut parser = TranscriptParser::new(path);
+    let mut line = Vec::new();
+    let mut consumed = 0u64;
+    loop {
+        line.clear();
+        let read = reader.read_until(b'\n', &mut line).with_context(|| {
+            format!("could not read legacy JSONL transcript {}", path.display())
+        })?;
+        if read == 0 {
+            break;
+        }
+        consumed = consumed.saturating_add(read as u64);
+        if consumed > MAX_TRANSCRIPT_READ_BYTES {
+            bail!(
+                "legacy JSONL transcript {} grew past the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; reading stopped",
+                path.display()
+            );
+        }
+        parser.push_encoded_line(&line);
+    }
+    Ok(parser.finish())
 }
 
 /// Read a transcript only when the file is at or below `max_bytes`.
@@ -1339,15 +1382,20 @@ pub fn read_transcript_for_resume(path: &Path) -> Result<LegacyTranscript> {
     let Some(scan) = read_transcript_for_load_if_large(path)? else {
         return read_transcript(path);
     };
-    let mut contents = String::new();
+    // Parse the compact-boundary window directly instead of rebuilding the
+    // synthetic `String` the first implementation used: the post-boundary
+    // buffer is already owned, and a second full-size copy would defeat the
+    // streaming reader. The window semantics are unchanged — metadata lines
+    // recovered from `[0, boundary_start_offset)` are parsed first, then
+    // everything from the last real boundary onward.
+    let mut parser = TranscriptParser::new(path);
     if scan.boundary_start_offset > 0 {
         for line in scan_pre_boundary_metadata(path, scan.boundary_start_offset)? {
-            contents.push_str(&line);
-            contents.push('\n');
+            parser.push_line(&line);
         }
     }
-    contents.push_str(&String::from_utf8_lossy(&scan.post_boundary_buf));
-    Ok(parse_transcript(path, &contents))
+    parser.push_bytes(&scan.post_boundary_buf);
+    Ok(parser.finish())
 }
 
 /// The session-scoped entry types legacy still loads from before a compact
@@ -1499,6 +1547,16 @@ struct TranscriptLoadState {
 /// empty session. The returned buffer is bytes, not text, because the caller
 /// parses JSONL and a torn tail must be allowed to fail line-by-line.
 pub fn read_transcript_for_load(path: &Path, file_size: u64) -> Result<TranscriptLoadScan> {
+    // The chunked reader streams from the fd, so without this gate a multi-GB
+    // transcript would pass the 5 MiB "large" check and be read to EOF. The
+    // stat size is checked before any chunk is buffered; the compact-boundary
+    // post-window is still preserved for every file at or below the cap.
+    if file_size > MAX_TRANSCRIPT_READ_BYTES {
+        bail!(
+            "legacy JSONL transcript {} is {file_size} bytes, above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; it was not read",
+            path.display()
+        );
+    }
     let mut file = fs::File::open(path)
         .with_context(|| format!("could not open legacy JSONL transcript {}", path.display()))?;
     let mut state = TranscriptLoadState {
@@ -1819,49 +1877,116 @@ fn strip_document_bom(contents: &str) -> &str {
     contents.strip_prefix('\u{FEFF}').unwrap_or(contents)
 }
 
-/// Parse transcript text already in memory. Kept separate from I/O so the
-/// quarantine rules are testable without touching the filesystem.
-pub fn parse_transcript(path: &Path, contents: &str) -> LegacyTranscript {
-    let contents = strip_document_bom(contents);
-    let mut entries = Vec::new();
-    let mut quarantine = Vec::new();
-    let mut metadata = LegacyMetadata::default();
-    let mut seen_uuids: HashSet<String> = HashSet::new();
+/// Incremental JSONL parser shared by the whole-file and streaming readers.
+///
+/// Keeping the state in one place is what makes the two read paths agree: the
+/// document BOM is stripped from the first physical line only, blank lines are
+/// skipped, duplicate uuids are quarantined rather than replacing the first
+/// entry, and `absorb_metadata` sees entries in file order.
+struct TranscriptParser<'a> {
+    path: &'a Path,
+    entries: Vec<TranscriptEntry>,
+    quarantine: Vec<QuarantinedEntry>,
+    metadata: LegacyMetadata,
+    seen_uuids: HashSet<String>,
+    /// Number of physical lines fed so far, 1-based for the next call.
+    lines_read: usize,
+}
 
-    for (index, line) in contents.lines().enumerate() {
-        let line_number = index + 1;
-        if line.trim().is_empty() {
-            continue;
+impl<'a> TranscriptParser<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            entries: Vec::new(),
+            quarantine: Vec::new(),
+            metadata: LegacyMetadata::default(),
+            seen_uuids: HashSet::new(),
+            lines_read: 0,
         }
-        match parse_entry(line, line_number) {
+    }
+
+    /// Feed one decoded line with no trailing line ending.
+    fn push_line(&mut self, line: &str) {
+        self.lines_read += 1;
+        let line = if self.lines_read == 1 {
+            strip_document_bom(line)
+        } else {
+            line
+        };
+        if line.trim().is_empty() {
+            return;
+        }
+        match parse_entry(line, self.lines_read) {
             Ok(entry) => {
                 if let Some(uuid) = &entry.uuid {
-                    if !seen_uuids.insert(uuid.clone()) {
-                        quarantine.push(QuarantinedEntry {
-                            line: line_number,
+                    if !self.seen_uuids.insert(uuid.clone()) {
+                        self.quarantine.push(QuarantinedEntry {
+                            line: self.lines_read,
                             reason: format!("duplicate uuid {uuid}"),
                             raw: line.to_owned(),
                         });
-                        continue;
+                        return;
                     }
                 }
-                absorb_metadata(&mut metadata, &entry);
-                entries.push(entry);
+                absorb_metadata(&mut self.metadata, &entry);
+                self.entries.push(entry);
             }
-            Err(reason) => quarantine.push(QuarantinedEntry {
-                line: line_number,
+            Err(reason) => self.quarantine.push(QuarantinedEntry {
+                line: self.lines_read,
                 reason,
                 raw: line.to_owned(),
             }),
         }
     }
 
-    LegacyTranscript {
-        path: path.to_path_buf(),
-        metadata,
-        entries,
-        quarantine,
+    /// Feed one physical line including its `\n`/`\r\n` ending, if any.
+    ///
+    /// Only a `\r` immediately before `\n` is removed, exactly like
+    /// `str::lines`; a lone trailing `\r` at EOF stays content.
+    fn push_encoded_line(&mut self, bytes: &[u8]) {
+        let mut line = bytes;
+        if let Some(rest) = line.strip_suffix(b"\n") {
+            line = rest;
+            if let Some(rest) = line.strip_suffix(b"\r") {
+                line = rest;
+            }
+        }
+        let decoded = String::from_utf8_lossy(line);
+        self.push_line(&decoded);
     }
+
+    /// Feed a byte buffer, splitting it the way `str::lines` does.
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        let mut start = 0usize;
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                self.push_encoded_line(&bytes[start..=index]);
+                start = index + 1;
+            }
+        }
+        if start < bytes.len() {
+            self.push_encoded_line(&bytes[start..]);
+        }
+    }
+
+    fn finish(self) -> LegacyTranscript {
+        LegacyTranscript {
+            path: self.path.to_path_buf(),
+            metadata: self.metadata,
+            entries: self.entries,
+            quarantine: self.quarantine,
+        }
+    }
+}
+
+/// Parse transcript text already in memory. Kept separate from I/O so the
+/// quarantine rules are testable without touching the filesystem.
+pub fn parse_transcript(path: &Path, contents: &str) -> LegacyTranscript {
+    let mut parser = TranscriptParser::new(path);
+    for line in contents.lines() {
+        parser.push_line(line);
+    }
+    parser.finish()
 }
 
 fn absorb_metadata(metadata: &mut LegacyMetadata, entry: &TranscriptEntry) {
@@ -3340,13 +3465,25 @@ fn non_empty(value: &String) -> bool {
 }
 
 /// Legacy `deduplicateLogsBySessionId`: keep one candidate per session id, the
-/// one with the newest modification time, preserving discovery order otherwise.
+/// one with the newest modification time.
+///
+/// An equal modification time is broken by the lexicographically greater path,
+/// not by discovery order: `read_dir` order is filesystem-dependent, so
+/// "newest" alone made a copied session id resolve to a different project
+/// directory across runs. The path tie-break gives the same winner regardless
+/// of input order and matches the descending-path tie-break the SDK listing
+/// uses.
 pub fn deduplicate_by_session_id(files: Vec<LegacySessionFile>) -> Vec<LegacySessionFile> {
     let mut by_id: HashMap<String, LegacySessionFile> = HashMap::new();
     for file in files {
         match by_id.get_mut(&file.session_id) {
             Some(existing) => {
-                if file.modified_ms > existing.modified_ms {
+                let replace = match file.modified_ms.cmp(&existing.modified_ms) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => file.path > existing.path,
+                    std::cmp::Ordering::Less => false,
+                };
+                if replace {
                     *existing = file;
                 }
             }
@@ -3365,15 +3502,24 @@ pub fn deduplicate_by_session_id(files: Vec<LegacySessionFile>) -> Vec<LegacySes
 /// then created newest first. `created` is the file's birth time
 /// (`getSessionFilesWithMtime`, `src/utils/sessionStorage.ts:4605`); a
 /// filesystem that reports no birth time compares as epoch zero, which is the
-/// legacy `birthtime` 0 case, leaving equal entries in stable order.
+/// legacy `birthtime` 0 case.
+///
+/// A fully equal timestamp pair is broken by the descending path so the order
+/// does not depend on `read_dir` iteration order. Legacy's stable sort left
+/// such entries in discovery order; making the tie explicit keeps repeated
+/// scans and the dedup above reproducible.
 pub fn sort_session_files(files: &mut [LegacySessionFile]) {
     files.sort_by(|left, right| {
-        right.modified_ms.cmp(&left.modified_ms).then_with(|| {
-            right
-                .created_ms
-                .unwrap_or(0)
-                .cmp(&left.created_ms.unwrap_or(0))
-        })
+        right
+            .modified_ms
+            .cmp(&left.modified_ms)
+            .then_with(|| {
+                right
+                    .created_ms
+                    .unwrap_or(0)
+                    .cmp(&left.created_ms.unwrap_or(0))
+            })
+            .then_with(|| right.path.cmp(&left.path))
     });
 }
 
@@ -3840,6 +3986,65 @@ pub fn resolve_session_file_path(
 // Import
 // ---------------------------------------------------------------------------
 
+/// Schema version of the migration metadata written by [`import`] and
+/// [`convert`]. Bump this when an importer change makes a previously imported
+/// session semantically stale: a same-digest re-import then refuses instead of
+/// no-oping.
+pub const MIGRATION_VERSION: u32 = 1;
+
+/// Stable digest of the source bytes an import consumed. FNV-1a keeps this
+/// dependency-free and stable across runs; it is an identity token, not a
+/// cryptographic hash, so a collision only means a same-source import no-ops.
+fn migration_source_digest(bytes: &[u8]) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// The same digest as [`migration_source_digest`], computed in fixed-size
+/// chunks from the source file. Keeps `import` from buffering the whole
+/// transcript a second time after [`read_transcript_for_resume`] has already
+/// streamed it.
+fn migration_source_digest_from_path(path: &Path) -> Result<String> {
+    let metadata = fs::metadata(path)
+        .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
+    if metadata.len() > MAX_TRANSCRIPT_READ_BYTES {
+        bail!(
+            "legacy JSONL transcript {} is {} bytes, above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; it was not read",
+            path.display(),
+            metadata.len()
+        );
+    }
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    let mut buffer = [0u8; 64 * 1024];
+    let mut consumed = 0u64;
+    loop {
+        let read = file.read(&mut buffer).with_context(|| {
+            format!("could not read legacy JSONL transcript {}", path.display())
+        })?;
+        if read == 0 {
+            break;
+        }
+        consumed = consumed.saturating_add(read as u64);
+        if consumed > MAX_TRANSCRIPT_READ_BYTES {
+            bail!(
+                "legacy JSONL transcript {} grew past the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; reading stopped",
+                path.display()
+            );
+        }
+        for byte in &buffer[..read] {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Ok(format!("{hash:016x}"))
+}
+
 /// Import a legacy transcript into a Rust-native [`Session`].
 ///
 /// Read-only with respect to the source. The conversation chain, tool and
@@ -3848,6 +4053,10 @@ pub fn resolve_session_file_path(
 /// silently dropped.
 pub fn import(path: &Path, requested_id: Option<&str>) -> Result<Session> {
     let transcript = read_transcript_for_resume(path)?;
+    // Hash the source bytes incrementally as well: the resume reader did not
+    // retain the pre-boundary bytes, and a second whole-file buffer just for
+    // the identity token would defeat the streaming path on a large transcript.
+    let source_digest = migration_source_digest_from_path(path)?;
     if transcript.is_empty() {
         bail!(
             "legacy JSONL transcript {} contains no readable entries",
@@ -4013,6 +4222,8 @@ pub fn import(path: &Path, requested_id: Option<&str>) -> Result<Session> {
     session.metadata.context_collapse_snapshot =
         transcript.metadata.context_collapse_snapshot.clone();
     session.metadata.migration_source = Some(path.to_string_lossy().into_owned());
+    session.metadata.migration_version = Some(MIGRATION_VERSION);
+    session.metadata.migration_source_digest = Some(source_digest);
     session.metadata.migration_warnings = warnings;
     Ok(session)
 }
@@ -4030,8 +4241,22 @@ struct Entry {
 }
 
 pub fn convert(path: &Path, requested_id: Option<&str>) -> Result<Session> {
+    // This older importer reads the whole file, so it needs the same 50 MiB
+    // pre-allocation gate as the resume reader.
+    let size = fs::metadata(path)
+        .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?
+        .len();
+    if size > MAX_TRANSCRIPT_READ_BYTES {
+        bail!(
+            "legacy JSONL transcript {} is {size} bytes, above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit; it was not read",
+            path.display()
+        );
+    }
     let contents = fs::read_to_string(path)
         .with_context(|| format!("could not read legacy JSONL transcript {}", path.display()))?;
+    // Digest the raw bytes (BOM included) so `convert` and `import` agree on
+    // source identity for the same file.
+    let source_digest = migration_source_digest(contents.as_bytes());
     // A BOM-prefixed transcript would otherwise abort the whole migration on
     // line 1 ("not valid JSON"); legacy strips the document BOM first.
     let contents = strip_document_bom(&contents);
@@ -4211,6 +4436,8 @@ pub fn convert(path: &Path, requested_id: Option<&str>) -> Result<Session> {
     session.metadata.cwd = cwd;
     session.metadata.tag = tag;
     session.metadata.migration_source = Some(path.to_string_lossy().into_owned());
+    session.metadata.migration_version = Some(MIGRATION_VERSION);
+    session.metadata.migration_source_digest = Some(source_digest);
     session.metadata.migration_warnings = warnings;
     Ok(session)
 }
@@ -4444,7 +4671,17 @@ fn legacy_queue_operation_line(
 /// metadata (no `parentUuid`/`uuid`), so they do not join the chain. Legacy
 /// appends them as the prompt enters and leaves `messageQueueManager`, which is
 /// why the pair sits immediately before the user record it produced.
-pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
+struct LegacyTranscriptContext {
+    cwd: String,
+    version: String,
+    user_type: String,
+    entrypoint: Option<String>,
+    git_branch: Option<String>,
+    slug: Option<String>,
+    model: String,
+}
+
+fn legacy_transcript_context(session: &Session) -> LegacyTranscriptContext {
     let cwd = session
         .metadata
         .cwd
@@ -4455,20 +4692,49 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
                 .map(|path| path.to_string_lossy().into_owned())
         })
         .unwrap_or_default();
-    let version = env!("CARGO_PKG_VERSION").to_owned();
-    let user_type = std::env::var("USER_TYPE").unwrap_or_else(|_| "external".to_owned());
-    let entrypoint = std::env::var("CLAUDE_CODE_ENTRYPOINT").ok();
-    let git_branch = session.metadata.git_branch.clone();
-    let slug = session.metadata.plan_slug.clone();
-    let model = legacy_model_name();
-    let turns = transcript_turns(session);
+    LegacyTranscriptContext {
+        cwd,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        user_type: std::env::var("USER_TYPE").unwrap_or_else(|_| "external".to_owned()),
+        entrypoint: std::env::var("CLAUDE_CODE_ENTRYPOINT").ok(),
+        git_branch: session.metadata.git_branch.clone(),
+        slug: session.metadata.plan_slug.clone(),
+        model: legacy_model_name(),
+    }
+}
+
+/// Build the turn lines for `turns`, starting from an optional parent chain.
+/// Returns `(lines, last_chain_uuid, first_user_text)`.
+fn legacy_turn_lines(
+    session: &Session,
+    turns: &[RichMessage],
+    context: &LegacyTranscriptContext,
+    start_parent: Option<String>,
+    start_last_assistant: Option<String>,
+) -> Result<(Vec<String>, Option<String>, Option<String>)> {
+    let cwd = &context.cwd;
+    let version = &context.version;
+    let user_type = &context.user_type;
+    let entrypoint = context.entrypoint.as_deref();
+    let git_branch = context.git_branch.as_deref();
+    let slug = context.slug.as_deref();
+    let model = &context.model;
 
     let mut lines: Vec<String> = Vec::with_capacity(turns.len() + 1);
-    let mut parent: Option<String> = None;
-    let mut last_assistant_uuid: Option<String> = None;
+    // A full rewrite emits several turns at once. Timestamps must stay
+    // strictly increasing so the resume chain's leaf is the LAST message;
+    // equal stamps make `latest_non_sidechain_message_in` pick the first one
+    // and silently truncate the imported conversation.
+    let mut stamp_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let mut next_stamp = || {
+        stamp_ms += 1;
+        crate::timestamps::iso_millis(stamp_ms as i64)
+    };
+    let mut parent: Option<String> = start_parent;
+    let mut last_assistant_uuid: Option<String> = start_last_assistant;
     let mut first_user_text: Option<String> = None;
 
-    for turn in &turns {
+    for turn in turns {
         let has_tool_result = turn
             .content
             .iter()
@@ -4495,18 +4761,18 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
             lines.push(legacy_queue_operation_line(
                 "enqueue",
                 &session.id,
-                &crate::timestamps::now_iso(),
+                &next_stamp(),
                 queued,
             )?);
             lines.push(legacy_queue_operation_line(
                 "dequeue",
                 &session.id,
-                &crate::timestamps::now_iso(),
+                &next_stamp(),
                 None,
             )?);
         }
         let uuid = crate::api::new_uuid();
-        let timestamp = crate::timestamps::now_iso();
+        let timestamp = next_stamp();
         let kind = if turn.role == "assistant" {
             EntryKind::Assistant
         } else {
@@ -4517,23 +4783,21 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
 
         // Session-stamp fields, in legacy's `insertMessageChain` vocabulary.
         entry.fields.push(("isSidechain".to_owned(), json!(false)));
-        entry
-            .fields
-            .push(("userType".to_owned(), json!(&user_type)));
-        if let Some(entrypoint) = &entrypoint {
+        entry.fields.push(("userType".to_owned(), json!(user_type)));
+        if let Some(entrypoint) = entrypoint {
             entry
                 .fields
                 .push(("entrypoint".to_owned(), json!(entrypoint)));
         }
-        entry.fields.push(("cwd".to_owned(), json!(&cwd)));
+        entry.fields.push(("cwd".to_owned(), json!(cwd)));
         entry
             .fields
             .push(("sessionId".to_owned(), json!(&session.id)));
-        entry.fields.push(("version".to_owned(), json!(&version)));
-        if let Some(branch) = &git_branch {
+        entry.fields.push(("version".to_owned(), json!(version)));
+        if let Some(branch) = git_branch {
             entry.fields.push(("gitBranch".to_owned(), json!(branch)));
         }
-        if let Some(slug) = &slug {
+        if let Some(slug) = slug {
             entry.fields.push(("slug".to_owned(), json!(slug)));
         }
         if let Some(is_meta) = turn.is_meta {
@@ -4552,7 +4816,7 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
                     "id": format!("msg_{uuid}"),
                     "type": "message",
                     "role": "assistant",
-                    "model": &model,
+                    "model": model,
                     "content": legacy_message_content(turn),
                     "stop_reason": Value::Null,
                     "stop_sequence": Value::Null,
@@ -4597,23 +4861,68 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
     // `reAppendSessionMetadata` writes the last prompt as a metadata line
     // (`src/utils/sessionStorage.ts:764-820`). It deliberately has no
     // `parentUuid`, so a reader classifies it as metadata, not chain content.
-    let prompt = first_user_text.unwrap_or_else(|| "No prompt".to_owned());
+    let prompt = first_user_text.as_deref().unwrap_or("No prompt").to_owned();
     lines.push(format!(
         "{{\"type\":\"last-prompt\",\"sessionId\":{},\"prompt\":{}}}",
         crate::json::to_string_js(&session.id)?,
         crate::json::to_string_js(&prompt)?
     ));
+    Ok((lines, parent, first_user_text))
+}
+
+/// The trailing `last-prompt` metadata line legacy appends.
+fn last_prompt_line(session: &Session, first_user_text: Option<String>) -> Result<String> {
+    let prompt = first_user_text.unwrap_or_else(|| "No prompt".to_owned());
+    Ok(format!(
+        "{{\"type\":\"last-prompt\",\"sessionId\":{},\"prompt\":{}}}",
+        crate::json::to_string_js(&session.id)?,
+        crate::json::to_string_js(&prompt)?
+    ))
+}
+
+/// Build the full legacy JSONL projection, including the trailing prompt line.
+pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
+    let turns = transcript_turns(session);
+    let context = legacy_transcript_context(session);
+    let (lines, _last_uuid, _first_user_text) =
+        legacy_turn_lines(session, &turns, &context, None, None)?;
     Ok(lines)
+}
+
+/// Result of a mirror write. `SessionStore::save` copies these values into
+/// [`crate::session::SessionMetadata`] so the next save can append.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyMirrorWrite {
+    pub path: PathBuf,
+    /// Total line count in the mirror after this write.
+    pub line_count: usize,
+    /// Last conversation chain uuid (the parent for a future append).
+    pub last_uuid: Option<String>,
+    /// Number of source turns represented by the mirror.
+    pub source_messages: usize,
+    /// True when this write appended to an existing matching tail.
+    pub appended: bool,
 }
 
 /// Write the user-visible legacy transcript for `session`.
 ///
-/// Atomic replacement (temp file in the destination directory, then `persist`)
-/// rather than legacy's append: Rust re-saves the whole session on every turn,
-/// so appending would duplicate every line. The committed bytes are exactly the
-/// lines [`legacy_transcript_lines`] produces, which is the same final container
-/// legacy leaves behind for a completed session.
+/// When the existing file still matches the bookkeeping persisted with the
+/// session, only the new turns are appended; the trailing `last-prompt` line is
+/// truncated first so the chain stays contiguous. Any mismatch (rewind,
+/// compaction, external edit, failed append) falls back to an atomic full
+/// replacement (temp file in the destination directory, then `persist`), whose
+/// committed bytes are exactly the lines [`legacy_transcript_lines`] produces.
 pub fn write_legacy_transcript(config_home: &Path, session: &Session) -> Result<PathBuf> {
+    Ok(write_legacy_transcript_with_outcome(config_home, session)?.path)
+}
+
+/// Write the mirror, appending only when the existing tail matches the
+/// bookkeeping in `session.metadata`. Rewinds, compactions, external edits and
+/// missing bookkeeping fall back to a full atomic rewrite.
+pub fn write_legacy_transcript_with_outcome(
+    config_home: &Path,
+    session: &Session,
+) -> Result<LegacyMirrorWrite> {
     validate_session_id(&session.id)?;
     let cwd = session
         .metadata
@@ -4635,9 +4944,52 @@ pub fn write_legacy_transcript(config_home: &Path, session: &Session) -> Result<
             parent.display()
         )
     })?;
+    let turns = transcript_turns(session);
+    let context = legacy_transcript_context(session);
+    let previous_source = session.metadata.legacy_mirror_source_messages;
+    let previous_lines = session.metadata.legacy_mirror_lines;
+    let previous_uuid = session.metadata.legacy_mirror_last_uuid.clone();
+    // The mirror always ends with legacy's `last-prompt` metadata line. A
+    // correct incremental append therefore has to remove that line first
+    // (`reAppendSessionMetadata`), then append the new records and a fresh
+    // prompt line. The append is only attempted when the persisted bookkeeping
+    // still matches the file; any failure falls back to a full atomic rewrite.
+    let appendable = previous_source.is_some()
+        && previous_lines.is_some_and(|count| count > 0)
+        && previous_uuid.is_some()
+        && previous_source.is_some_and(|count| count < turns.len())
+        && !session_has_compact_marker(session, &turns)
+        && path.is_file()
+        && mirror_tail_matches(
+            &path,
+            previous_uuid.as_deref().unwrap_or_default(),
+            previous_lines.unwrap_or(0),
+        )
+        .unwrap_or(false);
+    if appendable {
+        match append_legacy_transcript(
+            &path,
+            session,
+            &turns,
+            &context,
+            previous_source.unwrap_or(0),
+            previous_lines.unwrap_or(0),
+            previous_uuid.as_deref().unwrap_or_default(),
+        ) {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) => eprintln!(
+                "claudex: could not append to the legacy session transcript {} ({error:#}); rewriting it fully",
+                path.display()
+            ),
+        }
+    }
+    let (lines, last_uuid, _first_user_text) =
+        legacy_turn_lines(session, &turns, &context, None, None)?;
+    let line_count = lines.len();
+    let appended = false;
     let mut body = String::new();
-    for line in legacy_transcript_lines(session)? {
-        body.push_str(&line);
+    for line in &lines {
+        body.push_str(line);
         body.push('\n');
     }
     let mut temporary = tempfile::NamedTempFile::new_in(parent)
@@ -4653,7 +5005,227 @@ pub fn write_legacy_transcript(config_home: &Path, session: &Session) -> Result<
         .persist(&path)
         .map_err(|error| error.error)
         .with_context(|| format!("could not commit legacy transcript {}", path.display()))?;
-    Ok(path)
+    Ok(LegacyMirrorWrite {
+        path,
+        line_count,
+        last_uuid,
+        source_messages: turns.len(),
+        appended,
+    })
+}
+
+/// Append the turns after `previous_source` to an existing mirror.
+///
+/// The file still ends with the previous `last-prompt` line, so the first step
+/// truncates that line. The caller has already verified the tail against the
+/// persisted bookkeeping; any error here makes
+/// [`write_legacy_transcript_with_outcome`] fall back to a full rewrite.
+#[allow(clippy::too_many_arguments)]
+fn append_legacy_transcript(
+    path: &Path,
+    session: &Session,
+    turns: &[RichMessage],
+    context: &LegacyTranscriptContext,
+    previous_source: usize,
+    previous_lines: usize,
+    parent: &str,
+) -> Result<LegacyMirrorWrite> {
+    let previous = previous_source.min(turns.len());
+    let (mut new_lines, last_uuid, _first_user_text) = legacy_turn_lines(
+        session,
+        &turns[previous..],
+        context,
+        Some(parent.to_owned()),
+        Some(parent.to_owned()),
+    )?;
+    // The suffix's own prompt line is not the conversation's first prompt.
+    new_lines.pop();
+    new_lines.push(last_prompt_line(
+        session,
+        first_user_text_over_turns(turns),
+    )?);
+    let mut body = String::new();
+    for line in &new_lines {
+        body.push_str(line);
+        body.push('\n');
+    }
+    // Remove the trailing prompt line so the next record chains after the last
+    // conversation line instead of leaving metadata in the middle of the file.
+    truncate_trailing_last_prompt(path)?;
+    append_mirror_line(path, body.as_bytes())?;
+    // `previous_lines` counted the prompt line just removed.
+    let line_count = previous_lines.saturating_sub(1) + new_lines.len();
+    Ok(LegacyMirrorWrite {
+        path: path.to_path_buf(),
+        line_count,
+        last_uuid,
+        source_messages: turns.len(),
+        appended: true,
+    })
+}
+
+/// Truncate the final `last-prompt` metadata line from `path` and return the
+/// new length. Fails (so the caller rewrites fully) when the file is empty,
+/// cannot be opened for writing, or no longer ends with that line.
+fn truncate_trailing_last_prompt(path: &Path) -> Result<u64> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("could not open transcript {} for append", path.display()))?;
+    let len = file
+        .metadata()
+        .with_context(|| format!("could not stat transcript {}", path.display()))?
+        .len();
+    if len == 0 {
+        bail!("legacy transcript {} is empty", path.display());
+    }
+    // End of the last non-empty line, skipping a trailing CR/LF.
+    let mut end = len;
+    let mut byte = [0u8; 1];
+    while end > 0 {
+        file.seek(SeekFrom::Start(end - 1))?;
+        file.read_exact(&mut byte)?;
+        if byte[0] == b'\n' || byte[0] == b'\r' {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    if end == 0 {
+        bail!(
+            "legacy transcript {} has no conversation line",
+            path.display()
+        );
+    }
+    let line_start = find_last_newline_before(&mut file, end)?.map_or(0, |position| position + 1);
+    let prefix_len = (end - line_start).min(32) as usize;
+    let mut prefix = vec![0u8; prefix_len];
+    file.seek(SeekFrom::Start(line_start))?;
+    file.read_exact(&mut prefix)?;
+    if !prefix.starts_with(b"{\"type\":\"last-prompt\"") {
+        bail!(
+            "legacy transcript {} does not end with a last-prompt line",
+            path.display()
+        );
+    }
+    file.set_len(line_start)
+        .with_context(|| format!("could not truncate transcript {}", path.display()))?;
+    Ok(line_start)
+}
+
+/// Last occurrence of `\n` before `before`, scanning backwards in chunks so a
+/// very long final line (a large prompt) is handled without a whole-file read.
+fn find_last_newline_before(file: &mut fs::File, before: u64) -> Result<Option<u64>> {
+    const CHUNK: usize = 64 * 1024;
+    let mut buffer = vec![0u8; CHUNK];
+    let mut end = before;
+    while end > 0 {
+        let start = end.saturating_sub(CHUNK as u64);
+        let read_len = (end - start) as usize;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buffer[..read_len])?;
+        if let Some(index) = buffer[..read_len].iter().rposition(|&byte| byte == b'\n') {
+            return Ok(Some(start + index as u64));
+        }
+        end = start;
+    }
+    Ok(None)
+}
+
+fn first_user_text_over_turns(turns: &[RichMessage]) -> Option<String> {
+    let mut first = None;
+    for turn in turns {
+        let has_tool_result = turn
+            .content
+            .iter()
+            .any(|block| matches!(block, ContentBlock::ToolResult(_)));
+        if turn.role == "user"
+            && !has_tool_result
+            && !is_local_command_turn(turn)
+            && let Some(text) = human_prompt_text(turn)
+        {
+            first.get_or_insert_with(|| text.to_owned());
+        }
+    }
+    first
+}
+
+fn session_has_compact_marker(session: &Session, turns: &[RichMessage]) -> bool {
+    session
+        .transcript
+        .iter()
+        .any(|entry| entry.is_compact_boundary())
+        || turns.iter().any(is_compact_continuation)
+}
+
+/// Check that `path` still ends with the prompt line and with the chain uuid
+/// recorded in session metadata. A mismatch means an external edit, a torn
+/// append, or a save whose JSON commit failed: the caller must rewrite fully.
+fn mirror_tail_matches(path: &Path, expected_uuid: &str, expected_lines: usize) -> Result<bool> {
+    let metadata = fs::metadata(path)?;
+    if metadata.len() == 0 {
+        return Ok(false);
+    }
+    if metadata.len() <= 1024 * 1024 {
+        let body = fs::read_to_string(path)?;
+        if body.lines().count() != expected_lines {
+            return Ok(false);
+        }
+    }
+    let window = metadata.len().min(64 * 1024) as usize;
+    let mut file = fs::File::open(path)?;
+    file.seek(SeekFrom::End(-(window as i64)))?;
+    let mut buffer = vec![0u8; window];
+    file.read_exact(&mut buffer)?;
+    let text = String::from_utf8_lossy(&buffer);
+    let Some(last) = text.lines().rev().find(|line| !line.trim().is_empty()) else {
+        return Ok(false);
+    };
+    if !last.starts_with("{\"type\":\"last-prompt\"") {
+        return Ok(false);
+    }
+    let found = text.lines().rev().find_map(|line| {
+        if line.starts_with("{\"parentUuid\":") {
+            extract_last_json_string_field(line, "uuid")
+        } else {
+            None
+        }
+    });
+    Ok(found.as_deref() == Some(expected_uuid))
+}
+
+/// Append bytes to the legacy mirror. The public [`append_line`] deliberately
+/// refuses paths under the legacy config home, but the mirror lives there, so
+/// this shares its write/repair semantics without that guard.
+fn append_mirror_line(path: &Path, line: &[u8]) -> Result<()> {
+    if !line.ends_with(b"\n") {
+        bail!("transcript line must end with a newline");
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!("could not create transcript directory {}", parent.display())
+        })?;
+    }
+    let mut options = fs::OpenOptions::new();
+    options.append(true).write(true).create(true);
+    if path.is_file() && !tail_ends_with_newline(path)? {
+        let mut repair = options.open(path).with_context(|| {
+            format!(
+                "could not open transcript {} for newline repair",
+                path.display()
+            )
+        })?;
+        repair
+            .write_all(b"\n")
+            .with_context(|| format!("could not repair transcript line in {}", path.display()))?;
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("could not append to transcript {}", path.display()))?;
+    file.write_all(line)
+        .with_context(|| format!("could not append to transcript {}", path.display()))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5821,6 +6393,121 @@ mod tests {
         assert_eq!(MAX_TRANSCRIPT_READ_BYTES, 50 * 1024 * 1024);
     }
 
+    /// The chunked resume reader is the other unbounded path: it streams from
+    /// the fd, so the same 50 MiB cap is checked on the stat size before any
+    /// chunk is buffered. A refused file is left untouched.
+    #[test]
+    fn an_oversized_transcript_is_refused_by_the_chunked_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("oversized.jsonl");
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(MAX_TRANSCRIPT_READ_BYTES + 1).unwrap();
+        drop(file);
+
+        let error = read_transcript_for_load_if_large(&path)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!(
+                "above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit"
+            )),
+            "{error}"
+        );
+        assert!(error.contains("was not read"), "{error}");
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            MAX_TRANSCRIPT_READ_BYTES + 1,
+            "the refused read must not modify the source"
+        );
+    }
+
+    /// The streaming whole-file reader must reject a 100 MiB file from its
+    /// stat size alone. `set_len` makes the test file sparse on filesystems
+    /// that support sparse files, so the test itself never writes 100 MiB.
+    /// Both readers are checked: a huge sparse file must not be opened for a
+    /// full buffer by `read_transcript`, nor chunked by the resume path.
+    #[test]
+    fn a_hundred_megabyte_sparse_transcript_is_refused_before_it_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.jsonl");
+        let size = 100 * 1024 * 1024u64;
+        let file = fs::File::create(&path).unwrap();
+        file.set_len(size).unwrap();
+        drop(file);
+
+        for error in [
+            read_transcript(&path).unwrap_err().to_string(),
+            read_transcript_for_resume(&path).unwrap_err().to_string(),
+            read_transcript_for_load_if_large(&path)
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(
+                error.contains(&format!(
+                    "above the {MAX_TRANSCRIPT_READ_BYTES}-byte read limit"
+                )),
+                "{error}"
+            );
+            assert!(error.contains("was not read"), "{error}");
+        }
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            size,
+            "a refused read must leave the sparse file untouched"
+        );
+    }
+
+    /// The streaming reader and the in-memory parser must agree on every
+    /// line-level rule: the leading BOM, CRLF stripping, a final line without
+    /// a newline, invalid UTF-8 (lossy decode), blank lines, and duplicate
+    /// uuid quarantine with its physical line number.
+    #[test]
+    fn streaming_and_in_memory_parsing_agree_on_bom_crlf_and_quarantine() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.jsonl");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice("\u{FEFF}".as_bytes());
+        bytes.extend_from_slice(
+            b"{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"s\",\"message\":{\"content\":\"one\"}}\r\n",
+        );
+        bytes.extend_from_slice(b"{broken\r\n");
+        bytes.extend_from_slice(b"\n");
+        bytes.extend_from_slice(
+            b"{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"message\":{\"content\":\"two\"}}\n",
+        );
+        bytes.extend_from_slice(b"\xff not utf8\n");
+        bytes.extend_from_slice(
+            b"{\"type\":\"user\",\"uuid\":\"u1\",\"message\":{\"content\":\"duplicate\"}}\n",
+        );
+        bytes.extend_from_slice(b"{\"type\":\"tag\",\"tag\":\"last\"}");
+        fs::write(&path, &bytes).unwrap();
+
+        let streamed = read_transcript(&path).unwrap();
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let in_memory = parse_transcript(&path, &text);
+
+        let summarize = |transcript: &LegacyTranscript| {
+            (
+                transcript
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.kind.clone(), entry.uuid.clone()))
+                    .collect::<Vec<_>>(),
+                transcript
+                    .quarantine
+                    .iter()
+                    .map(|entry| (entry.line, entry.reason.clone(), entry.raw.clone()))
+                    .collect::<Vec<_>>(),
+                transcript.metadata.tag.clone(),
+            )
+        };
+        assert_eq!(summarize(&streamed), summarize(&in_memory));
+        assert_eq!(streamed.entries.len(), 3, "{streamed:?}");
+        assert_eq!(streamed.quarantine.len(), 3, "{streamed:?}");
+        assert_eq!(streamed.quarantine[1].line, 5, "{streamed:?}");
+        assert_eq!(streamed.metadata.tag.as_deref(), Some("last"));
+    }
+
     // --- chunked compact-boundary load reader -------------------------------
 
     /// A real boundary line: `type: "system"` / `subtype: "compact_boundary"`,
@@ -5892,6 +6579,50 @@ mod tests {
         assert_eq!(scan.post_boundary_buf, expected);
         assert_eq!(scan.post_boundary_buf.len(), expected.len());
         assert_eq!(fs::read(&path).unwrap(), source, "the read is read-only");
+    }
+
+    /// `read_transcript_for_resume` is the end-to-end compact-boundary window:
+    /// the pre-boundary conversation is never parsed, session-scoped metadata
+    /// recovered from the pre-boundary prefix survives, and the post-boundary
+    /// conversation is parsed. This pins the window semantics on top of the
+    /// streaming parser refactor.
+    #[test]
+    fn resume_keeps_the_last_boundary_window_and_pre_boundary_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("window.jsonl");
+        let filler = "x".repeat(SKIP_PRECOMPACT_THRESHOLD as usize + 1024);
+        let source = format!(
+            concat!(
+                "{{\"type\":\"user\",\"uuid\":\"old\",\"parentUuid\":null,\"sessionId\":\"s\",\"message\":{{\"content\":\"{filler}\"}}}}\n",
+                "{{\"type\":\"custom-title\",\"sessionId\":\"s\",\"customTitle\":\"kept\"}}\n",
+                "{{\"type\":\"system\",\"uuid\":\"b\",\"parentUuid\":\"old\",\"sessionId\":\"s\",\"subtype\":\"compact_boundary\",\"compactMetadata\":{{\"trigger\":\"auto\"}}}}\n",
+                "{{\"type\":\"user\",\"uuid\":\"new\",\"parentUuid\":\"b\",\"sessionId\":\"s\",\"message\":{{\"content\":\"after\"}}}}\n"
+            ),
+            filler = filler
+        );
+        fs::write(&path, &source).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() > SKIP_PRECOMPACT_THRESHOLD);
+
+        let transcript = read_transcript_for_resume(&path).unwrap();
+        assert_eq!(transcript.metadata.custom_title.as_deref(), Some("kept"));
+        assert_eq!(transcript.metadata.session_id.as_deref(), Some("s"));
+        assert!(
+            transcript
+                .entries
+                .iter()
+                .any(|entry| entry.uuid.as_deref() == Some("new")),
+            "{:?}",
+            transcript.entries
+        );
+        assert!(
+            !transcript
+                .entries
+                .iter()
+                .any(|entry| entry.uuid.as_deref() == Some("old")),
+            "the pre-boundary conversation must not be parsed: {:?}",
+            transcript.entries
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
     }
 
     /// The truncating semantics: a non-preserved boundary drops everything
@@ -7150,6 +7881,46 @@ mod tests {
         let deduped = deduplicate_by_session_id(vec![unknown, newer.clone()]);
         assert_eq!(deduped.len(), 1);
         assert_eq!(deduped[0], newer);
+    }
+
+    /// Two copies of one session id with the same mtime used to depend on
+    /// `read_dir` order, because dedup kept the first candidate. The
+    /// descending-path tie-break must pick the same copy for either input
+    /// order, and that copy must sort first.
+    #[test]
+    fn equal_mtime_duplicates_choose_the_same_copy_in_every_order() {
+        let uuid = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
+        let alpha = LegacySessionFile {
+            path: PathBuf::from("/a").join(format!("{uuid}.jsonl")),
+            session_id: uuid.to_owned(),
+            project_dir: PathBuf::from("/a"),
+            modified_ms: Some(100),
+            created_ms: None,
+            size: 10,
+        };
+        let beta = LegacySessionFile {
+            path: PathBuf::from("/b").join(format!("{uuid}.jsonl")),
+            project_dir: PathBuf::from("/b"),
+            ..alpha.clone()
+        };
+        let expected = beta.path.clone();
+
+        let forward = deduplicate_by_session_id(vec![alpha.clone(), beta.clone()]);
+        let reverse = deduplicate_by_session_id(vec![beta, alpha]);
+        assert_eq!(forward.len(), 1);
+        assert_eq!(forward[0].path, expected, "the greater path wins the tie");
+        assert_eq!(reverse.len(), 1);
+        assert_eq!(reverse[0].path, expected, "input order must not decide");
+
+        let mut sorted = vec![
+            LegacySessionFile {
+                path: PathBuf::from("/a").join(format!("{uuid}.jsonl")),
+                ..forward[0].clone()
+            },
+            forward[0].clone(),
+        ];
+        sort_session_files(&mut sorted);
+        assert_eq!(sorted[0].path, expected);
     }
 
     #[test]

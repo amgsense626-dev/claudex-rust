@@ -2,7 +2,7 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -21,6 +21,24 @@ use crate::session_jsonl::{self, EntryKind, LegacySessionFile, LegacyTranscript,
 use crate::tools::tool_result_budget::ToolResultReplacementRecord;
 
 const SESSION_VERSION: u32 = 2;
+
+#[cfg(test)]
+thread_local! {
+    /// Number of full session-body parses performed on this test thread. The
+    /// index tests reset it to prove a warm index serves `list` without
+    /// touching a single transcript.
+    static SESSION_FULL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_session_full_reads() {
+    SESSION_FULL_READS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn session_full_reads() -> usize {
+    SESSION_FULL_READS.with(std::cell::Cell::get)
+}
 
 /// Legacy config-home override. `src/utils/envUtils.ts` reads the same variable
 /// and falls back to `~/.doge`.
@@ -544,6 +562,16 @@ pub struct SessionMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_collapse_snapshot: Option<Value>,
     pub migration_source: Option<String>,
+    /// Schema version of the importer that produced this session. Together
+    /// with [`SessionMetadata::migration_source_digest`] it makes a repeated
+    /// import of the same source a success no-op instead of an overwrite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_version: Option<u32>,
+    /// Stable digest of the source bytes at import time (FNV-1a, hex). A
+    /// changed source produces a different digest, so re-importing it still
+    /// refuses to overwrite the native session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_source_digest: Option<String>,
     pub migration_warnings: Vec<String>,
     /// Wire format that produced rich_history. None denotes an older session
     /// whose rich transcript may contain unverified provider-specific blocks.
@@ -570,6 +598,19 @@ pub struct SessionMetadata {
     /// after a resume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_usage: Option<Value>,
+    /// Bookkeeping for the user-visible legacy JSONL mirror: number of lines
+    /// the mirror held when it was last written (the trailing `last-prompt`
+    /// metadata line included). `None` on sessions that were never mirrored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_mirror_lines: Option<usize>,
+    /// UUID of the last conversation entry written to the mirror, i.e. the
+    /// `parentUuid` the next incremental append must chain from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_mirror_last_uuid: Option<String>,
+    /// Number of source turns represented by the mirror. A smaller current
+    /// turn count means a rewind happened and the mirror must be rewritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_mirror_source_messages: Option<usize>,
 }
 
 /// One turn-boundary permission mode. `message_count` is
@@ -1356,7 +1397,7 @@ impl Session {
 
     pub fn checkpoint(&mut self) {
         let checkpoint = SessionCheckpoint {
-            id: format!("{}-{}", self.id, self.checkpoints.len()),
+            id: format!("{}-{}", self.id, new_session_id()),
             message_count: self.messages.len(),
             created_at: timestamp(),
         };
@@ -1611,6 +1652,8 @@ impl Session {
         // lines. The fork gets a fresh transcript below the same config home,
         // so carrying `migration_source` would suppress its JSONL mirror.
         fork.metadata.migration_source = None;
+        fork.metadata.migration_version = None;
+        fork.metadata.migration_source_digest = None;
         fork.metadata.migration_warnings.clear();
         Ok(fork)
     }
@@ -1691,6 +1734,8 @@ impl Session {
         // so the persisted tag and import bookkeeping are not inherited either.
         fork.metadata.tag = None;
         fork.metadata.migration_source = None;
+        fork.metadata.migration_version = None;
+        fork.metadata.migration_source_digest = None;
         fork.metadata.migration_warnings = Vec::new();
         // `/branch`'s `forkLog` carries no `worktreeSession` (`REPL.tsx:1905`),
         // so a branch must not make a later resume re-enter the source's
@@ -2207,9 +2252,10 @@ pub struct TranscriptStats {
 ///   `boundary-with-preserved-segment-slices-the-same-way` confirms the preserved
 ///   shape against live legacy (both answer 1).
 ///
-/// The 50 MiB cap is the one honest divergence from the fused reader, which
-/// streams any size. Over the cap, [`session_jsonl::read_transcript_bounded`]
-/// errors and — matching `:279-281`'s `catch` — this returns the zero pair.
+/// Both readers now enforce the same 50 MiB cap (the fused
+/// `read_transcript_for_load` rejects an oversized stat before streaming).
+/// Over the cap, [`session_jsonl::read_transcript_bounded`] errors and —
+/// matching `:279-281`'s `catch` — this returns the zero pair.
 ///
 /// # Failure is zero, not an error
 ///
@@ -4089,6 +4135,101 @@ fn parse_todo_list(value: Option<&Value>) -> Vec<crate::tools::TodoItem> {
     todos
 }
 
+/// One visibility-preserving record of a session that could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionReadError {
+    pub id: String,
+    pub path: PathBuf,
+    pub detail: String,
+}
+
+impl std::fmt::Display for SessionReadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "could not read Rust session {} ({}): {}",
+            self.id,
+            self.path.display(),
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for SessionReadError {}
+
+impl SessionReadError {
+    fn new(id: &str, path: &Path, error: &anyhow::Error) -> Self {
+        Self {
+            id: id.to_owned(),
+            path: path.to_path_buf(),
+            detail: format!("{error:#}"),
+        }
+    }
+}
+
+/// Schema version of [`SessionIndexEntry`] and of the index file.
+pub const SESSION_INDEX_VERSION: u32 = 1;
+
+/// Serialises in-process index commits. Unique temp names avoid collisions,
+/// but two Windows threads renaming onto the same destination still race with
+/// `ERROR_ACCESS_DENIED`; one writer at a time is the reliable fix.
+static INDEX_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Sidecar index file. Hidden and explicitly skipped by session scans.
+const SESSION_INDEX_FILE_NAME: &str = ".sessions-index.json";
+
+/// Prefix and suffix for the uniquely named temporary index file.
+///
+/// `tempfile` appends its own random suffix, so two processes (or threads)
+/// rebuilding the index at the same time write to different paths and only the
+/// final atomic rename races. A shared fixed temp name would let one writer
+/// truncate another's half-written JSON.
+const SESSION_INDEX_TEMP_PREFIX: &str = ".sessions-index-";
+const SESSION_INDEX_TEMP_SUFFIX: &str = ".tmp";
+
+/// One session's cached, list-relevant projection.
+///
+/// The index is only ever a cache: each lookup validates the entry against the
+/// session file's size and mtime (and its content hash when those moved) and
+/// rebuilds the entry from a full read when they disagree.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SessionIndexEntry {
+    /// Schema version of this entry. A mismatching entry is rebuilt.
+    pub version: u32,
+    pub id: String,
+    pub file_size: u64,
+    pub file_mtime_ms: u64,
+    /// FNV-1a hash of the serialized session. Used to recognize unchanged
+    /// content whose mtime alone moved.
+    pub content_hash: u64,
+    pub name: Option<String>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub tag: Option<String>,
+    pub first_prompt: Option<String>,
+    pub git_branch: Option<String>,
+    pub cwd: Option<String>,
+    /// Normalized cwd used for the deterministic same-timestamp tie-break.
+    pub normalized_cwd: Option<String>,
+    pub worktree: Option<String>,
+    pub message_count: usize,
+    pub rich_message_count: usize,
+    pub checkpoint_count: usize,
+    pub migration_warning_count: usize,
+    pub transcript_entry_count: usize,
+    pub has_compact_boundary: bool,
+}
+
+/// On-disk envelope for the index. `version` covers the whole file; individual
+/// entries carry their own version so a partial upgrade also rebuilds cleanly.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SessionIndex {
+    version: u32,
+    entries: Vec<SessionIndexEntry>,
+}
+
 pub struct SessionStore {
     root: PathBuf,
     /// Legacy config home whose `projects/<slug>/<id>.jsonl` receives the
@@ -4098,6 +4239,10 @@ pub struct SessionStore {
     /// Fingerprints for sessions read/written by this store instance. A second
     /// process changing the same file is detected before an update is committed.
     known: RefCell<std::collections::HashMap<String, Vec<u8>>>,
+    /// Read failures observed by the most recent discovery operation
+    /// (`latest_matching`, `list`, `search`). Kept so callers can surface
+    /// corruption without changing those methods' long-standing return types.
+    read_errors: RefCell<Vec<SessionReadError>>,
 }
 
 pub struct SessionLocator {
@@ -4253,6 +4398,9 @@ impl SessionLocator {
     pub fn migrate_jsonl(&self, source: &Path, requested_id: Option<&str>) -> Result<Session> {
         let session = session_jsonl::convert(source, requested_id)?;
         if self.current.path_for(&session.id).exists() {
+            if let Some(existing) = self.current.identical_migration(&session)? {
+                return Ok(existing);
+            }
             bail!(
                 "Rust session already exists; migration did not overwrite {}",
                 session.id
@@ -4272,6 +4420,9 @@ impl SessionLocator {
     pub fn import_legacy(&self, source: &Path, requested_id: Option<&str>) -> Result<Session> {
         let session = session_jsonl::import(source, requested_id)?;
         if self.current.path_for(&session.id).exists() {
+            if let Some(existing) = self.current.identical_migration(&session)? {
+                return Ok(existing);
+            }
             bail!(
                 "Rust session already exists; import did not overwrite {}",
                 session.id
@@ -4369,6 +4520,7 @@ impl SessionStore {
             root,
             legacy_home,
             known: RefCell::new(std::collections::HashMap::new()),
+            read_errors: RefCell::new(Vec::new()),
         })
     }
 
@@ -4389,6 +4541,8 @@ impl SessionStore {
     }
 
     fn read_session(&self, id: &str) -> Result<(Session, Vec<u8>)> {
+        #[cfg(test)]
+        SESSION_FULL_READS.with(|count| count.set(count.get() + 1));
         let path = self.resolve_path(id)?;
         self.ensure_regular_session_file(&path)?;
         let contents = fs::read_to_string(&path)
@@ -4411,6 +4565,35 @@ impl SessionStore {
             bail!("session file {} contains a different id", path.display());
         }
         Ok((session, contents.into_bytes()))
+    }
+
+    /// The already-saved session when `incoming` is a repeat import of the same
+    /// source (same importer version and source digest). Imports are otherwise
+    /// refused when the destination id exists, so this is the narrow no-op
+    /// case: same bytes, same importer. A modified source digest still refuses
+    /// to overwrite the native session.
+    fn identical_migration(&self, incoming: &Session) -> Result<Option<Session>> {
+        let (Some(version), Some(digest)) = (
+            incoming.metadata.migration_version,
+            incoming.metadata.migration_source_digest.as_deref(),
+        ) else {
+            return Ok(None);
+        };
+        if !self.path_for(&incoming.id).exists() {
+            return Ok(None);
+        }
+        let (mut existing, contents) = self.read_session(&incoming.id)?;
+        let same_source = existing.metadata.migration_version == Some(version)
+            && existing.metadata.migration_source_digest.as_deref() == Some(digest);
+        if !same_source {
+            return Ok(None);
+        }
+        // Mirror `load`: the returned session is usable for a later save.
+        Self::reconcile_loaded_history(&mut existing);
+        self.known
+            .borrow_mut()
+            .insert(existing.id.clone(), contents);
+        Ok(Some(existing))
     }
 
     fn reconcile_loaded_history(session: &mut Session) {
@@ -4444,51 +4627,62 @@ impl SessionStore {
         // Atomic replacement and coarse filesystem clocks can otherwise make an
         // older conversation win --continue even though its Session::updated_at
         // is newer. Keep the path/id as a deterministic tie breaker.
-        let mut latest: Option<(Session, Vec<u8>)> = None;
-        let entries = match fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("could not list session directory {}", self.root.display())
-                });
-            }
-        };
-        let mut last_error = None;
-        for entry in entries {
-            let path = entry?.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            match self.read_session(id) {
-                Ok((session, contents)) => {
-                    let owned_by_cwd = cwd.is_none_or(|directory| {
-                        session.metadata.cwd.as_deref().is_some_and(|stored| {
-                            same_working_directory(Path::new(stored), directory)
-                        })
-                    });
-                    let newest = latest.as_ref().is_none_or(|(previous, _)| {
-                        (session.updated_at, &session.id) > (previous.updated_at, &previous.id)
-                    });
-                    if owned_by_cwd && newest {
-                        latest = Some((session, contents));
-                    }
+        let (entries, mut errors) = self.refresh_index()?;
+        let mut candidates: Vec<SessionIndexEntry> = entries
+            .into_values()
+            .filter(|entry| {
+                cwd.is_none_or(|directory| {
+                    entry
+                        .cwd
+                        .as_deref()
+                        .is_some_and(|stored| same_working_directory(Path::new(stored), directory))
+                })
+            })
+            .collect();
+        candidates.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.normalized_cwd.cmp(&left.normalized_cwd))
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        for candidate in candidates {
+            // `refresh_index` already validated every file, but a concurrent
+            // writer can replace this one between the scan and the selection.
+            // Re-stat and repair just this entry rather than trusting a stamp
+            // that may now name a different body.
+            let candidate_id = candidate.id.clone();
+            let candidate = match self.refresh_candidate(&candidate) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    errors.push(SessionReadError::new(
+                        &candidate_id,
+                        &self.path_for(&candidate_id),
+                        &error,
+                    ));
+                    continue;
                 }
-                Err(error) => last_error = Some(error),
+            };
+            match self.read_session(&candidate.id) {
+                Ok((mut session, contents)) => {
+                    Self::reconcile_loaded_history(&mut session);
+                    self.known.borrow_mut().insert(session.id.clone(), contents);
+                    self.record_read_errors(errors.clone());
+                    return Ok(Some(session));
+                }
+                Err(error) => errors.push(SessionReadError::new(
+                    &candidate.id,
+                    &self.path_for(&candidate.id),
+                    &error,
+                )),
             }
         }
-        if let Some((mut session, contents)) = latest {
-            Self::reconcile_loaded_history(&mut session);
-            self.known.borrow_mut().insert(session.id.clone(), contents);
-            return Ok(Some(session));
-        }
-        if cwd.is_none() {
-            if let Some(error) = last_error {
-                return Err(error.context("no valid Rust-native session was found"));
-            }
+        self.record_read_errors(errors.clone());
+        if cwd.is_none()
+            && let Some(error) = errors.last()
+        {
+            return Err(anyhow::anyhow!(error.to_string())
+                .context("no valid Rust-native session was found"));
         }
         Ok(None)
     }
@@ -4536,6 +4730,39 @@ impl SessionStore {
             // back to the text track.
             consistent.rich_history =
                 resume_rich_history(&consistent.messages, &consistent.rich_history);
+        }
+        // The caller may be holding a session object that was created before
+        // the first save, so it does not yet carry the mirror bookkeeping that
+        // the previous save persisted. The on-disk file is authoritative for
+        // what the mirror currently contains.
+        if let Some((lines, last_uuid, source_messages)) =
+            existing.as_deref().and_then(Self::persisted_mirror_state)
+        {
+            consistent.metadata.legacy_mirror_lines = lines;
+            consistent.metadata.legacy_mirror_last_uuid = last_uuid;
+            consistent.metadata.legacy_mirror_source_messages = source_messages;
+        }
+        // The mirror is written before the session JSON is committed so the
+        // bookkeeping recorded in the JSON describes bytes that actually exist.
+        // If the JSON commit then fails, the next save sees a tail mismatch and
+        // rewrites the mirror from scratch instead of appending duplicates.
+        if consistent.metadata.migration_source.is_none()
+            && let Some(home) = &self.legacy_home
+        {
+            match session_jsonl::write_legacy_transcript_with_outcome(home, &consistent) {
+                Ok(outcome) => {
+                    consistent.metadata.legacy_mirror_lines = Some(outcome.line_count);
+                    consistent.metadata.legacy_mirror_last_uuid = outcome.last_uuid.clone();
+                    consistent.metadata.legacy_mirror_source_messages =
+                        Some(outcome.source_messages);
+                }
+                Err(error) => {
+                    eprintln!(
+                        "claudex: could not write the legacy session transcript for {}: {error:#}",
+                        consistent.id
+                    );
+                }
+            }
         }
         // Temp file in the destination's own directory, fsync, then `persist` as
         // the single commit step — the shape `doge_config.rs:247-274` already
@@ -4594,37 +4821,20 @@ impl SessionStore {
             .persist(&path)
             .map_err(|error| error.error)
             .with_context(|| format!("could not commit session {}", path.display()))?;
-        self.known.borrow_mut().insert(session.id.clone(), bytes);
-        // PROTO-015: the user-visible session file is legacy's JSONL container,
-        // not the Rust JSON. The JSON above stays the source of truth (the
-        // resume path, permission modes, rich history); this mirror is rewritten
-        // atomically from it on every save, so the file at
-        // `<config home>/projects/<slug>/<id>.jsonl` always describes the same
-        // conversation legacy would have written. A mirror failure must not
-        // lose the session, so it is reported and the save still succeeds.
-        // An imported legacy session already HAS the user-visible file at that
-        // path; rewriting it from the Rust projection would drop the entries
-        // the import does not model (queue operations, titles, summaries). The
-        // source is the authoritative legacy transcript, so leave it alone.
-        if consistent.metadata.migration_source.is_none()
-            && let Some(home) = &self.legacy_home
-            && let Err(error) = session_jsonl::write_legacy_transcript(home, &consistent)
-        {
+        if let Err(error) = self.update_index_after_save(&consistent, &bytes, &path) {
+            // The index is a cache; a failed update must never fail a save.
             eprintln!(
-                "claudex: could not write the legacy session transcript for {}: {error:#}",
+                "claudex: could not update the session index after saving {}: {error:#}",
                 consistent.id
             );
         }
+        self.known.borrow_mut().insert(session.id.clone(), bytes);
         Ok(())
     }
 
     pub(crate) fn visit_for_stats(&self, mut visit: impl FnMut(Session)) -> Result<()> {
-        for entry in fs::read_dir(&self.root)? {
-            let path = entry?.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("json")
-                && let Some(id) = path.file_stem().and_then(|id| id.to_str())
-                && let Ok((session, _)) = self.read_session(id)
-            {
+        for (id, _path) in self.session_files()? {
+            if let Ok((session, _)) = self.read_session(&id) {
                 visit(session);
             }
         }
@@ -4632,48 +4842,17 @@ impl SessionStore {
     }
 
     pub fn list(&self) -> Result<Vec<SessionSummary>> {
-        let mut sessions = Vec::new();
-        let entries = match fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(sessions),
-            Err(error) => return Err(error.into()),
-        };
-        for entry in entries {
-            let path = entry?.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let id = path
-                .file_stem()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default();
-            if let Ok((mut session, _)) = self.read_session(id) {
-                Self::reconcile_loaded_history(&mut session);
-                let first_prompt = first_meaningful_user_prompt(&session.messages);
-                sessions.push(SessionSummary {
-                    id: session.id,
-                    name: session.name,
-                    created_at: session.created_at,
-                    updated_at: session.updated_at,
-                    tag: session.metadata.tag,
-                    first_prompt,
-                    git_branch: session.metadata.git_branch,
-                    message_count: session.messages.len(),
-                    rich_message_count: session.rich_history.len(),
-                    working_directory: session.metadata.cwd,
-                    worktree: session.metadata.worktree,
-                    checkpoint_count: session.checkpoints.len(),
-                    migration_warning_count: session.metadata.migration_warnings.len(),
-                    transcript_entry_count: session.transcript.len(),
-                    has_compact_boundary: session
-                        .transcript
-                        .iter()
-                        .any(|entry| entry.is_compact_boundary()),
-                });
-            }
-        }
-        sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
-        Ok(sessions)
+        let (entries, errors) = self.refresh_index()?;
+        self.record_read_errors(errors);
+        let mut entries: Vec<SessionIndexEntry> = entries.into_values().collect();
+        entries.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.normalized_cwd.cmp(&left.normalized_cwd))
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        Ok(entries.into_iter().map(SessionSummary::from).collect())
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<Session>> {
@@ -4681,46 +4860,361 @@ impl SessionStore {
         if query.is_empty() {
             return Ok(Vec::new());
         }
-        let entries = match fs::read_dir(&self.root) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error.into()),
-        };
+        let (entries, mut errors) = self.refresh_index()?;
+        let mut candidates: Vec<SessionIndexEntry> = entries
+            .into_values()
+            .filter(|entry| index_entry_matches(entry, &query))
+            .collect();
+        candidates.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| right.normalized_cwd.cmp(&left.normalized_cwd))
+                .then_with(|| right.id.cmp(&left.id))
+        });
         let mut sessions = Vec::new();
-        for entry in entries {
-            let path = entry?.path();
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
-                continue;
-            };
-            let Ok((mut session, contents)) = self.read_session(id) else {
-                continue;
-            };
-            let fields = [
-                Some(session.id.as_str()),
-                session.name.as_deref(),
-                session.metadata.tag.as_deref(),
-                session.metadata.cwd.as_deref(),
-            ];
-            if fields
-                .into_iter()
-                .flatten()
-                .any(|field| field.to_ascii_lowercase().contains(&query))
-            {
-                Self::reconcile_loaded_history(&mut session);
-                self.known.borrow_mut().insert(session.id.clone(), contents);
-                sessions.push(session);
+        for candidate in candidates {
+            match self.read_session(&candidate.id) {
+                Ok((mut session, contents)) => {
+                    let fields = [
+                        Some(session.id.as_str()),
+                        session.name.as_deref(),
+                        session.metadata.tag.as_deref(),
+                        session.metadata.cwd.as_deref(),
+                    ];
+                    if !fields
+                        .into_iter()
+                        .flatten()
+                        .any(|field| field.to_ascii_lowercase().contains(&query))
+                    {
+                        continue;
+                    }
+                    Self::reconcile_loaded_history(&mut session);
+                    self.known.borrow_mut().insert(session.id.clone(), contents);
+                    sessions.push(session);
+                }
+                Err(error) => errors.push(SessionReadError::new(
+                    &candidate.id,
+                    &self.path_for(&candidate.id),
+                    &error,
+                )),
             }
         }
+        self.record_read_errors(errors);
         sessions.sort_by(|left, right| {
             right
                 .updated_at
                 .cmp(&left.updated_at)
+                .then_with(|| normalized_session_cwd(right).cmp(&normalized_session_cwd(left)))
                 .then_with(|| right.id.cmp(&left.id))
         });
         Ok(sessions)
+    }
+
+    /// Read failures from the most recent `latest`/`list`/`search` call.
+    pub fn last_read_errors(&self) -> Vec<SessionReadError> {
+        self.read_errors.borrow().clone()
+    }
+
+    fn record_read_errors(&self, errors: Vec<SessionReadError>) {
+        *self.read_errors.borrow_mut() = errors;
+    }
+
+    pub(crate) fn index_path(&self) -> PathBuf {
+        self.root.join(SESSION_INDEX_FILE_NAME)
+    }
+
+    /// Session JSON files, excluding the index sidecar. A missing root is an
+    /// empty set, matching the old directory walk's behaviour.
+    fn session_files(&self) -> Result<Vec<(String, PathBuf)>> {
+        let entries = match fs::read_dir(&self.root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("could not list session directory {}", self.root.display())
+                });
+            }
+        };
+        let mut files = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if name == SESSION_INDEX_FILE_NAME {
+                continue;
+            }
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                continue;
+            }
+            if let Some(id) = path.file_stem().and_then(|value| value.to_str()) {
+                files.push((id.to_owned(), path));
+            }
+        }
+        Ok(files)
+    }
+
+    /// Load the index, then validate every session file it claims to describe.
+    ///
+    /// An entry whose size+mtime differs from the file is rebuilt from that
+    /// *one* session's bytes; its content hash decides whether the projection
+    /// can be kept with a new stamp or must be re-derived. A corrupt or
+    /// version-mismatched index starts empty and is rebuilt in the same pass.
+    /// Deleted files are pruned. The repaired map is written back when
+    /// anything changed.
+    fn refresh_index(&self) -> Result<(HashMap<String, SessionIndexEntry>, Vec<SessionReadError>)> {
+        let (mut index, valid_file) = self.load_index();
+        let mut changed = !valid_file;
+        if !valid_file {
+            index = SessionIndex {
+                version: SESSION_INDEX_VERSION,
+                entries: Vec::new(),
+            };
+        }
+        let mut map: HashMap<String, SessionIndexEntry> = index
+            .entries
+            .into_iter()
+            .map(|entry| (entry.id.clone(), entry))
+            .collect();
+        let mut errors = Vec::new();
+        let mut seen = HashSet::new();
+        for (id, path) in self.session_files()? {
+            seen.insert(id.clone());
+            let (size, mtime) = match file_stamp(&path) {
+                Ok(stamp) => stamp,
+                Err(error) => {
+                    map.remove(&id);
+                    changed = true;
+                    errors.push(SessionReadError {
+                        id,
+                        path,
+                        detail: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            match map.remove(&id) {
+                Some(entry) if entry.stamp_matches(size, mtime) => {
+                    // Warm hit: no body read at all.
+                    map.insert(id, entry);
+                }
+                previous => match self.rebuild_index_entry(&id, size, mtime, previous) {
+                    Ok(entry) => {
+                        map.insert(id, entry);
+                        changed = true;
+                    }
+                    Err(error) => {
+                        changed = true;
+                        errors.push(SessionReadError::new(&id, &path, &error));
+                    }
+                },
+            }
+        }
+        let before = map.len();
+        map.retain(|id, _| seen.contains(id));
+        if map.len() != before {
+            changed = true;
+        }
+        if changed && let Err(error) = self.write_index(&map) {
+            eprintln!("claudex: could not write the session index: {error:#}");
+        }
+        Ok((map, errors))
+    }
+
+    /// Rebuild one entry from a single full read.
+    ///
+    /// A prior entry with the same content hash only needs its stamp refreshed;
+    /// that path is what keeps an atomic rewrite that preserved the bytes from
+    /// dropping a warm projection. Everything else is re-derived.
+    fn rebuild_index_entry(
+        &self,
+        id: &str,
+        file_size: u64,
+        file_mtime_ms: u64,
+        previous: Option<SessionIndexEntry>,
+    ) -> Result<SessionIndexEntry> {
+        let (mut session, contents) = self.read_session(id)?;
+        Self::reconcile_loaded_history(&mut session);
+        let hash = content_fingerprint(&contents);
+        if let Some(mut entry) = previous {
+            if entry.version == SESSION_INDEX_VERSION && entry.content_hash == hash {
+                entry.file_size = file_size;
+                entry.file_mtime_ms = file_mtime_ms;
+                return Ok(entry);
+            }
+        }
+        Ok(SessionIndexEntry::from_session(
+            id,
+            &session,
+            file_size,
+            file_mtime_ms,
+            hash,
+        ))
+    }
+
+    /// Re-validate one already-selected candidate immediately before use.
+    ///
+    /// `refresh_index` normally makes this a cheap stat, but a concurrent
+    /// process can commit the file between the scan and the selection. On that
+    /// mismatch only this session is read and its index entry repaired; a
+    /// repair failure is returned so the caller can skip it and record the
+    /// error rather than returning a stale projection.
+    fn refresh_candidate(&self, entry: &SessionIndexEntry) -> Result<SessionIndexEntry> {
+        // Resolve through the id validator: a hand-edited index must not get a
+        // stat of a path outside the session root.
+        let path = self.resolve_path(&entry.id)?;
+        let (size, mtime) = file_stamp(&path)
+            .with_context(|| format!("could not stat Rust session {}", path.display()))?;
+        if entry.stamp_matches(size, mtime) {
+            return Ok(entry.clone());
+        }
+        let repaired = self.rebuild_index_entry(&entry.id, size, mtime, Some(entry.clone()))?;
+        if let Err(error) = self.store_index_entry(&repaired) {
+            eprintln!(
+                "claudex: could not repair the session index entry for {}: {error:#}",
+                entry.id
+            );
+        }
+        Ok(repaired)
+    }
+
+    fn load_index(&self) -> (SessionIndex, bool) {
+        let empty = || SessionIndex {
+            version: SESSION_INDEX_VERSION,
+            entries: Vec::new(),
+        };
+        let Ok(bytes) = fs::read(self.index_path()) else {
+            return (empty(), false);
+        };
+        match serde_json::from_slice::<SessionIndex>(&bytes) {
+            Ok(index) if index.version == SESSION_INDEX_VERSION => (index, true),
+            _ => (empty(), false),
+        }
+    }
+
+    fn write_index(&self, map: &HashMap<String, SessionIndexEntry>) -> Result<()> {
+        let _serial = INDEX_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut entries: Vec<SessionIndexEntry> = map.values().cloned().collect();
+        entries.sort_by(|left, right| left.id.cmp(&right.id));
+        let index = SessionIndex {
+            version: SESSION_INDEX_VERSION,
+            entries,
+        };
+        let bytes = serde_json::to_vec_pretty(&index)?;
+        let mut temporary = tempfile::Builder::new()
+            .prefix(SESSION_INDEX_TEMP_PREFIX)
+            .suffix(SESSION_INDEX_TEMP_SUFFIX)
+            .tempfile_in(&self.root)
+            .with_context(|| {
+                format!(
+                    "could not create a temporary index file in {}",
+                    self.root.display()
+                )
+            })?;
+        temporary
+            .write_all(&bytes)
+            .with_context(|| format!("could not write {}", temporary.path().display()))?;
+        temporary.as_file().sync_all().ok();
+        let target = self.index_path();
+        let mut attempt = 0u32;
+        loop {
+            match temporary.persist(&target) {
+                Ok(_) => break,
+                Err(error) if attempt < 4 && is_transient_index_commit(&error.error) => {
+                    // Another reader or writer briefly holds the destination
+                    // open (notably on Windows). Retry the rename; the temp
+                    // file has a unique name, so no other writer can collide.
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(5 * u64::from(attempt)));
+                    temporary = error.file;
+                }
+                Err(error) => {
+                    return Err(error.error).with_context(|| {
+                        format!("could not commit the session index at {}", target.display())
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the committed session file, then persist this session's index
+    /// projection.
+    ///
+    /// The JSON commit (`persist`) has already succeeded when this runs. This
+    /// check closes the remaining gap: the index must not name a path that is
+    /// missing, no longer a regular file, or shorter than the bytes just
+    /// written. A size mismatch means the commit did not fully land; the index
+    /// is left untouched and the next `list` rebuilds from disk.
+    fn update_index_after_save(&self, session: &Session, bytes: &[u8], path: &Path) -> Result<()> {
+        let (size, mtime) = self.committed_session_stamp(path, bytes)?;
+        let entry = SessionIndexEntry::from_session(
+            &session.id,
+            session,
+            size,
+            mtime,
+            content_fingerprint(bytes),
+        );
+        self.store_index_entry(&entry)
+    }
+
+    fn committed_session_stamp(&self, path: &Path, bytes: &[u8]) -> Result<(u64, u64)> {
+        self.ensure_regular_session_file(path)?;
+        let metadata =
+            fs::metadata(path).with_context(|| format!("could not stat {}", path.display()))?;
+        if metadata.len() != bytes.len() as u64 {
+            bail!(
+                "session {} was not committed completely: {} bytes on disk, {} bytes written",
+                path.display(),
+                metadata.len(),
+                bytes.len()
+            );
+        }
+        Ok((
+            metadata.len(),
+            session_jsonl::stat_millis(metadata.modified()).unwrap_or(0),
+        ))
+    }
+
+    fn store_index_entry(&self, entry: &SessionIndexEntry) -> Result<()> {
+        let (index, valid) = self.load_index();
+        let mut map: HashMap<String, SessionIndexEntry> = if valid {
+            index
+                .entries
+                .into_iter()
+                .map(|entry| (entry.id.clone(), entry))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+        map.insert(entry.id.clone(), entry.clone());
+        self.write_index(&map)
+    }
+
+    /// Mirror bookkeeping from an existing session JSON. The caller may not
+    /// have reloaded since the previous save, so the file is authoritative.
+    fn persisted_mirror_state(
+        bytes: &[u8],
+    ) -> Option<(Option<usize>, Option<String>, Option<usize>)> {
+        let value: Value = serde_json::from_slice(bytes).ok()?;
+        let metadata = value.get("metadata")?;
+        Some((
+            metadata
+                .get("legacy_mirror_lines")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize),
+            metadata
+                .get("legacy_mirror_last_uuid")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            metadata
+                .get("legacy_mirror_source_messages")
+                .and_then(Value::as_u64)
+                .map(|value| value as usize),
+        ))
     }
 
     pub(crate) fn path_for(&self, id: &str) -> PathBuf {
@@ -6004,6 +6498,138 @@ pub struct SessionSummary {
     pub has_compact_boundary: bool,
 }
 
+impl From<SessionIndexEntry> for SessionSummary {
+    fn from(entry: SessionIndexEntry) -> Self {
+        Self {
+            id: entry.id,
+            name: entry.name,
+            created_at: entry.created_at,
+            updated_at: entry.updated_at,
+            tag: entry.tag,
+            first_prompt: entry.first_prompt,
+            git_branch: entry.git_branch,
+            message_count: entry.message_count,
+            rich_message_count: entry.rich_message_count,
+            working_directory: entry.cwd,
+            worktree: entry.worktree,
+            checkpoint_count: entry.checkpoint_count,
+            migration_warning_count: entry.migration_warning_count,
+            transcript_entry_count: entry.transcript_entry_count,
+            has_compact_boundary: entry.has_compact_boundary,
+        }
+    }
+}
+
+impl SessionIndexEntry {
+    /// Whether this cached projection still describes the session file. A
+    /// mismatching entry (or one from another index schema) is rebuilt from a
+    /// single full read of that file.
+    fn stamp_matches(&self, file_size: u64, file_mtime_ms: u64) -> bool {
+        self.version == SESSION_INDEX_VERSION
+            && self.file_size == file_size
+            && self.file_mtime_ms == file_mtime_ms
+    }
+
+    fn from_session(
+        id: &str,
+        session: &Session,
+        file_size: u64,
+        file_mtime_ms: u64,
+        content_hash: u64,
+    ) -> Self {
+        Self {
+            version: SESSION_INDEX_VERSION,
+            id: id.to_owned(),
+            file_size,
+            file_mtime_ms,
+            content_hash,
+            name: session.name.clone(),
+            created_at: session.created_at,
+            updated_at: session.updated_at,
+            tag: session.metadata.tag.clone(),
+            first_prompt: first_meaningful_user_prompt(&session.messages),
+            git_branch: session.metadata.git_branch.clone(),
+            cwd: session.metadata.cwd.clone(),
+            normalized_cwd: session.metadata.cwd.as_deref().map(normalized_cwd_key),
+            worktree: session.metadata.worktree.clone(),
+            message_count: session.messages.len(),
+            rich_message_count: session.rich_history.len(),
+            checkpoint_count: session.checkpoints.len(),
+            migration_warning_count: session.metadata.migration_warnings.len(),
+            transcript_entry_count: session.transcript.len(),
+            has_compact_boundary: session
+                .transcript
+                .iter()
+                .any(|entry| entry.is_compact_boundary()),
+        }
+    }
+}
+
+fn content_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn file_stamp(path: &Path) -> std::io::Result<(u64, u64)> {
+    let metadata = fs::metadata(path)?;
+    Ok((
+        metadata.len(),
+        session_jsonl::stat_millis(metadata.modified()).unwrap_or(0),
+    ))
+}
+
+/// Whether an index rename can reasonably be retried.
+///
+/// On Windows a concurrent reader holding the destination open can make
+/// `MoveFileExW` fail with `PermissionDenied` (sharing violation); a writer
+/// that names a *unique* temp file can simply try the rename again. Unix
+/// rename over an existing file does not fail this way, but the same retry is
+/// harmless for a transient `EINTR`/`EWOULDBLOCK`.
+fn is_transient_index_commit(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::WouldBlock
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::AlreadyExists
+    )
+}
+
+fn normalized_cwd_key(value: &str) -> String {
+    let normalized = normalize_working_directory(Path::new(value));
+    let text = normalized.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
+    }
+}
+
+fn normalized_session_cwd(session: &Session) -> String {
+    session
+        .metadata
+        .cwd
+        .as_deref()
+        .map(normalized_cwd_key)
+        .unwrap_or_default()
+}
+
+fn index_entry_matches(entry: &SessionIndexEntry, query: &str) -> bool {
+    [
+        Some(entry.id.as_str()),
+        entry.name.as_deref(),
+        entry.tag.as_deref(),
+        entry.cwd.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|field| field.to_ascii_lowercase().contains(query))
+}
+
 /// The `gitBranch` a legacy `LogOption` records for this session: the
 /// checked-out branch of `cwd`, or `None` when git is unavailable, the
 /// directory is not a repository, or HEAD is detached.
@@ -6282,6 +6908,485 @@ mod tests {
         assert_eq!(latest.id, "older");
         assert!(dir.path().join("sessions/newer.json").exists());
         assert!(!dir.path().join("sessions/newer.corrupt").exists());
+        // The corrupt candidate is skipped, but the caller can still surface
+        // that it was unreadable instead of silently losing it.
+        let errors = store.last_read_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].id, "newer");
+        assert_eq!(errors[0].path, dir.path().join("sessions/newer.json"));
+
+        // `list` skips the damaged file too, and leaves the same diagnostic
+        // available instead of swallowing it.
+        assert_eq!(store.list().unwrap().len(), 1);
+        let errors = store.last_read_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].id, "newer");
+    }
+
+    #[test]
+    fn session_index_rebuilds_when_missing_or_version_mismatched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("indexed".into()));
+        session.id = "indexed".into();
+        session.messages = vec![Message::user("hello")];
+        store.save(&session).unwrap();
+        assert!(store.index_path().is_file());
+
+        fs::remove_file(store.index_path()).unwrap();
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name.as_deref(), Some("indexed"));
+        assert!(store.index_path().is_file());
+
+        fs::write(store.index_path(), "{\"version\":999,\"entries\":[]}").unwrap();
+        assert_eq!(store.list().unwrap().len(), 1);
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(index["version"], json!(SESSION_INDEX_VERSION));
+    }
+
+    #[test]
+    fn a_corrupt_index_file_is_rebuilt_from_the_session_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("indexed".into()));
+        session.id = "indexed".into();
+        session.messages = vec![Message::user("hello")];
+        store.save(&session).unwrap();
+
+        fs::write(store.index_path(), "{ this is not an index").unwrap();
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "indexed");
+
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(index["version"], json!(SESSION_INDEX_VERSION));
+        assert_eq!(index["entries"][0]["id"], json!("indexed"));
+    }
+
+    #[test]
+    fn list_and_search_keep_updated_at_order_across_index_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        for (id, updated_at) in [("z-oldest", 10u64), ("a-newest", 30), ("m-middle", 20)] {
+            let mut session = store.create(Some("match".into()));
+            session.id = id.into();
+            session.updated_at = updated_at;
+            session.messages = vec![Message::user("hello")];
+            store.save(&session).unwrap();
+        }
+
+        // The first list rebuilds from a cold index; the second is served by
+        // the cached projection. Both must use the same sort key.
+        fs::remove_file(store.index_path()).unwrap();
+        let cold: Vec<String> = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        let warm: Vec<String> = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(cold, vec!["a-newest", "m-middle", "z-oldest"], "{cold:?}");
+        assert_eq!(warm, cold, "an index hit must not change ordering");
+
+        let searched: Vec<String> = store
+            .search("match")
+            .unwrap()
+            .into_iter()
+            .map(|session| session.id)
+            .collect();
+        assert_eq!(searched, cold, "search must use the same order");
+    }
+
+    #[test]
+    fn a_stale_index_entry_is_rebuilt_from_the_session_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("old".into()));
+        session.id = "stale".into();
+        session.messages = vec![Message::user("hello")];
+        store.save(&session).unwrap();
+
+        let mut changed = store.load("stale").unwrap();
+        changed.name = Some("a much longer new name".into());
+        let bytes = serde_json::to_vec_pretty(&changed).unwrap();
+        fs::write(store.path_for("stale"), bytes).unwrap();
+
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name.as_deref(), Some("a much longer new name"));
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(index["entries"][0]["name"], json!("a much longer new name"));
+    }
+
+    /// A list pass rebuilds only the sessions whose stamp moved. The warm
+    /// sibling is served from the index without a body read, which is the
+    /// "single-session fallback" contract that keeps a large store cheap.
+    #[test]
+    fn list_rebuilds_only_the_mismatched_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        for id in ["changed", "warm"] {
+            let mut session = store.create(Some(id.into()));
+            session.id = id.into();
+            session.messages = vec![Message::user(id)];
+            store.save(&session).unwrap();
+        }
+
+        let mut changed = store.load("changed").unwrap();
+        changed.name = Some("an externally changed title".into());
+        fs::write(
+            store.path_for("changed"),
+            serde_json::to_vec_pretty(&changed).unwrap(),
+        )
+        .unwrap();
+
+        reset_session_full_reads();
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            session_full_reads(),
+            1,
+            "only the mismatched session should be parsed"
+        );
+        let row = rows
+            .iter()
+            .find(|row| row.id == "changed")
+            .expect("the repaired session is listed");
+        assert_eq!(row.name.as_deref(), Some("an externally changed title"));
+    }
+
+    /// `latest_matching` must re-validate the winning candidate against its
+    /// file stamp and repair that single index entry. This simulates a writer
+    /// outside the store changing both the logical timestamp and the body
+    /// after the previous index write.
+    #[test]
+    fn latest_matching_repairs_a_stale_candidate_before_returning_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut older = store.create(Some("older".into()));
+        older.id = "older".into();
+        older.updated_at = 10;
+        older.messages = vec![Message::user("one")];
+        store.save(&older).unwrap();
+
+        let mut newer = store.create(Some("newer".into()));
+        newer.id = "newer".into();
+        newer.updated_at = 20;
+        newer.messages = vec![Message::user("two")];
+        store.save(&newer).unwrap();
+
+        let mut changed = newer.clone();
+        changed.updated_at = 30;
+        changed.name = Some("renamed outside the store".into());
+        let bytes = serde_json::to_vec_pretty(&changed).unwrap();
+        fs::write(store.path_for("newer"), &bytes).unwrap();
+
+        let latest = store.latest().unwrap().unwrap();
+        assert_eq!(latest.id, "newer");
+        assert_eq!(
+            latest.name.as_deref(),
+            Some("renamed outside the store"),
+            "the selected body must be the committed file, not the stale index"
+        );
+
+        let (size, mtime) = file_stamp(&store.path_for("newer")).unwrap();
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        let entry = index["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == json!("newer"))
+            .expect("the repaired entry is present");
+        assert_eq!(entry["name"], json!("renamed outside the store"));
+        assert_eq!(entry["file_size"], json!(size));
+        assert_eq!(entry["file_mtime_ms"], json!(mtime));
+    }
+
+    /// A per-entry schema bump is repaired even when the envelope version is
+    /// still current: the entry is rebuilt from the session file.
+    #[test]
+    fn an_index_entry_with_a_stale_entry_version_is_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("indexed".into()));
+        session.id = "indexed".into();
+        session.messages = vec![Message::user("hello")];
+        store.save(&session).unwrap();
+
+        let mut index: Value =
+            serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        index["entries"][0]["version"] = json!(0);
+        index["entries"][0]["name"] = json!("bogus projection");
+        fs::write(store.index_path(), serde_json::to_vec(&index).unwrap()).unwrap();
+
+        let rows = store.list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name.as_deref(), Some("indexed"));
+
+        let repaired: Value =
+            serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(repaired["version"], json!(SESSION_INDEX_VERSION));
+        assert_eq!(
+            repaired["entries"][0]["version"],
+            json!(SESSION_INDEX_VERSION)
+        );
+        assert_eq!(repaired["entries"][0]["name"], json!("indexed"));
+    }
+
+    /// The index is written only after the session JSON is committed: a
+    /// missing file or a length mismatch leaves the index absent (or
+    /// untouched), and a matching commit produces the entry.
+    #[test]
+    fn the_index_is_written_only_after_the_session_json_commit_is_visible() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("commit".into()));
+        session.id = "commit".into();
+        session.messages = vec![Message::user("hello")];
+        let bytes = serde_json::to_vec_pretty(&session).unwrap();
+        let path = store.path_for("commit");
+
+        let error = store
+            .update_index_after_save(&session, &bytes, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("could not stat Rust session"), "{error}");
+        assert!(!store.index_path().exists(), "no index without a file");
+
+        fs::write(&path, b"{}").unwrap();
+        let error = store
+            .update_index_after_save(&session, &bytes, &path)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("was not committed completely"), "{error}");
+        assert!(
+            !store.index_path().exists(),
+            "an incomplete commit must not produce an index"
+        );
+
+        fs::write(&path, &bytes).unwrap();
+        store
+            .update_index_after_save(&session, &bytes, &path)
+            .unwrap();
+        let index: Value = serde_json::from_slice(&fs::read(store.index_path()).unwrap()).unwrap();
+        assert_eq!(index["entries"][0]["id"], json!("commit"));
+    }
+
+    /// Concurrent writers each use a unique temporary file and atomically
+    /// rename it over the index. Whatever order the renames land in, the final
+    /// file must be complete JSON with the current schema and no temp sidecar
+    /// may survive.
+    #[test]
+    fn concurrent_index_writers_leave_a_complete_index_with_no_temp_files() {
+        use std::sync::{Arc, Barrier};
+
+        const WRITERS: usize = 8;
+        const ROUNDS: usize = 16;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let store = SessionStore::new(&root).unwrap();
+        let mut seed = store.create(Some("seed".into()));
+        seed.id = "seed".into();
+        seed.messages = vec![Message::user("seed")];
+        store.save(&seed).unwrap();
+        let index_path = store.index_path();
+        let session_dir = index_path.parent().unwrap().to_path_buf();
+
+        let barrier = Arc::new(Barrier::new(WRITERS));
+        let mut threads = Vec::new();
+        for writer in 0..WRITERS {
+            let root = root.clone();
+            let barrier = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                let store = SessionStore::new(&root).unwrap();
+                let mut session = Session::default();
+                session.id = format!("writer-{writer}");
+                session.name = Some(format!("writer {writer}"));
+                session.messages = vec![Message::user("payload")];
+                let bytes = serde_json::to_vec_pretty(&session).unwrap();
+                let entry = SessionIndexEntry::from_session(
+                    &session.id,
+                    &session,
+                    bytes.len() as u64,
+                    100 + writer as u64,
+                    content_fingerprint(&bytes),
+                );
+                barrier.wait();
+                for _ in 0..ROUNDS {
+                    let map: HashMap<String, SessionIndexEntry> =
+                        std::iter::once((entry.id.clone(), entry.clone())).collect();
+                    store
+                        .write_index(&map)
+                        .expect("a unique temp file makes every write land");
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let index: Value = serde_json::from_slice(&fs::read(&index_path).unwrap())
+            .expect("the index is never left half-written");
+        assert_eq!(index["version"], json!(SESSION_INDEX_VERSION));
+        let entries = index["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(
+            entries[0]["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("writer-")),
+            "{entries:?}"
+        );
+
+        for entry in fs::read_dir(&session_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(SESSION_INDEX_TEMP_PREFIX),
+                "temporary index file was not cleaned up: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_warm_index_lists_a_thousand_sessions_without_body_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path()).unwrap();
+        for index in 0..1000 {
+            let mut session = Session::default();
+            session.id = format!("perf-{index:04}");
+            session.updated_at = index as u64;
+            session.messages = vec![Message::user("prompt")];
+            let bytes = serde_json::to_vec_pretty(&session).unwrap();
+            fs::write(store.path_for(&session.id), bytes).unwrap();
+        }
+        assert_eq!(store.list().unwrap().len(), 1000);
+
+        reset_session_full_reads();
+        let started = Instant::now();
+        let rows = store.list().unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(rows.len(), 1000);
+        assert_eq!(session_full_reads(), 0, "warm index must not parse bodies");
+        assert!(elapsed < Duration::from_secs(5), "list took {elapsed:?}");
+    }
+
+    #[test]
+    fn mirror_rewrites_fully_and_rewind_rewrites_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let store = SessionStore::new_with_legacy_home(dir.path().join("data"), Some(home.clone()))
+            .unwrap();
+        let mut session = store.create(None);
+        let cwd = dir.path().join("work");
+        session.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+        session.messages = vec![Message::user("first"), Message::assistant("answer".into())];
+        store.save(&session).unwrap();
+        let path = session_jsonl::legacy_transcript_path(&home, &cwd, &session.id);
+        let first = fs::read_to_string(&path).unwrap();
+        assert_eq!(first.lines().count(), 5);
+
+        session.messages.push(Message::user("second"));
+        session.messages.push(Message::assistant("again".into()));
+        store.save(&session).unwrap();
+        let second = fs::read_to_string(&path).unwrap();
+        assert_eq!(second.lines().count(), 9);
+        assert!(second.contains("again"));
+        // Incremental append: the trailing `last-prompt` line is removed and
+        // the new records are appended, so the prior conversation bytes survive
+        // verbatim. A full rewrite would mint fresh uuids/timestamps and fail
+        // this prefix check.
+        let first_without_prompt: String = first
+            .lines()
+            .take(first.lines().count() - 1)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        assert!(
+            second.starts_with(&first_without_prompt),
+            "append must preserve the previous transcript prefix:\n{second}"
+        );
+        assert!(
+            second
+                .lines()
+                .last()
+                .is_some_and(|line| line.starts_with("{\"type\":\"last-prompt\"")),
+            "the prompt metadata line must stay last:\n{second}"
+        );
+        let imported = session_jsonl::import(&path, Some(session.id.as_str())).unwrap();
+        let expected: Vec<&str> = session
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        let actual: Vec<&str> = imported
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(actual, expected, "resume must reproduce the messages");
+        assert_eq!(
+            imported.messages.len(),
+            4,
+            "incremental append kept every turn"
+        );
+        assert_eq!(
+            store
+                .load(&session.id)
+                .unwrap()
+                .metadata
+                .legacy_mirror_lines,
+            Some(9),
+            "the append bookkeeping must record the actual line count"
+        );
+
+        session.rewind_to(2).unwrap();
+        store.save(&session).unwrap();
+        let rewound = fs::read_to_string(&path).unwrap();
+        assert_eq!(rewound.lines().count(), 5);
+        assert!(!rewound.contains("second"));
+        assert_eq!(
+            store
+                .load(&session.id)
+                .unwrap()
+                .metadata
+                .legacy_mirror_source_messages,
+            Some(2)
+        );
+    }
+
+    /// An external edit breaks the persisted tail bookkeeping, so the append
+    /// attempt is skipped and the whole mirror is atomically rewritten.
+    #[test]
+    fn an_externally_edited_mirror_falls_back_to_a_full_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let store = SessionStore::new_with_legacy_home(dir.path().join("data"), Some(home.clone()))
+            .unwrap();
+        let mut session = store.create(None);
+        let cwd = dir.path().join("work");
+        session.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+        session.messages = vec![Message::user("first"), Message::assistant("answer".into())];
+        store.save(&session).unwrap();
+        let path = session_jsonl::legacy_transcript_path(&home, &cwd, &session.id);
+        let mut tampered = fs::read_to_string(&path).unwrap();
+        tampered.push_str("{\"type\":\"garbage\"}\n");
+        fs::write(&path, tampered).unwrap();
+
+        session.messages.push(Message::user("second"));
+        session.messages.push(Message::assistant("again".into()));
+        store.save(&session).unwrap();
+
+        let rewritten = fs::read_to_string(&path).unwrap();
+        assert_eq!(rewritten.lines().count(), 9);
+        assert!(!rewritten.contains("garbage"), "{rewritten}");
+        assert_eq!(rewritten.matches("\"again\"").count(), 1, "{rewritten}");
+        let imported = session_jsonl::import(&path, Some(session.id.as_str())).unwrap();
+        assert_eq!(imported.messages.len(), 4);
     }
 
     #[test]
@@ -6428,8 +7533,53 @@ mod tests {
         assert_eq!(loaded.name.as_deref(), Some("Named"));
         assert_eq!(loaded.metadata.tag.as_deref(), Some("work"));
         assert_eq!(loaded.metadata.migration_source.as_deref(), source.to_str());
+        assert_eq!(
+            loaded.metadata.migration_version,
+            Some(session_jsonl::MIGRATION_VERSION)
+        );
+        assert!(loaded.metadata.migration_source_digest.is_some());
         assert_eq!(fs::read(&source).unwrap(), before);
-        assert!(locator.migrate_jsonl(&source, None).is_err());
+
+        // Re-running the same migration is a success no-op, not an overwrite.
+        let repeated = locator.migrate_jsonl(&source, None).unwrap();
+        assert_eq!(repeated.id, migrated.id);
+        assert_eq!(repeated.name.as_deref(), Some("Named"));
+        assert_eq!(
+            repeated.metadata.migration_source,
+            loaded.metadata.migration_source
+        );
+        assert_eq!(fs::read(&source).unwrap(), before);
+    }
+
+    /// A same-id import whose source bytes changed must still refuse to
+    /// overwrite the native session: only the identical-source case no-ops.
+    #[test]
+    fn import_of_a_changed_source_with_the_same_id_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let locator = SessionLocator::new(dir.path()).unwrap();
+        let source = dir.path().join("legacy.jsonl");
+        fs::write(
+            &source,
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"changed-id\",\"message\":{\"content\":\"first\"}}\n",
+        )
+        .unwrap();
+        locator.import_legacy(&source, None).unwrap();
+
+        fs::write(
+            &source,
+            "{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"changed-id\",\"message\":{\"content\":\"different\"}}\n",
+        )
+        .unwrap();
+        let error = locator
+            .import_legacy(&source, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("did not overwrite"), "{error}");
+        assert_eq!(
+            locator.load("changed-id").unwrap().messages[0].content,
+            "first",
+            "the existing native session must survive the refused overwrite"
+        );
     }
 
     #[test]
@@ -8585,8 +9735,15 @@ mod tests {
         );
         assert_eq!(fs::read(&source).unwrap(), before);
 
-        // A second import must not clobber the native session.
-        assert!(locator.import_legacy(&source, None).is_err());
+        // A second import of the same source is a success no-op and must not
+        // clobber (or even rewrite) the native session.
+        let repeated = locator.import_legacy(&source, None).unwrap();
+        assert_eq!(repeated.id, imported.id);
+        assert_eq!(repeated.messages.len(), 2);
+        assert_eq!(
+            repeated.metadata.migration_source_digest,
+            imported.metadata.migration_source_digest
+        );
         assert_eq!(fs::read(&source).unwrap(), before);
 
         // Reading is also side-effect free.

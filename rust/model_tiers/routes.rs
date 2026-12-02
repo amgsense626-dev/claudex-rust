@@ -191,7 +191,7 @@ impl AgentModelRoutes {
         parent: &str,
         kind: ProviderKind,
     ) -> Result<String> {
-        self.resolve_tier_inner(tier, parent, kind, &mut Vec::new())
+        self.resolve_tier_inner(tier, parent, kind)
     }
 
     fn resolve_tier_inner(
@@ -199,11 +199,7 @@ impl AgentModelRoutes {
         tier: ModelTier,
         parent: &str,
         kind: ProviderKind,
-        visited: &mut Vec<ModelTier>,
     ) -> Result<String> {
-        if visited.contains(&tier) {
-            return Ok(parent.to_owned());
-        }
         let Some(mapped) = self.mapped_model(tier)? else {
             return Ok(parent.to_owned());
         };
@@ -213,10 +209,10 @@ impl AgentModelRoutes {
         if !kind.is_anthropic_messages() {
             return Ok(mapped);
         }
-        visited.push(tier);
-        let resolved = self.resolve_reference(&mapped, parent, kind, visited);
-        visited.pop();
-        resolved
+        // `modelSelection.<tier>` names a deployment, not another alias. A
+        // deployment literally named "fast" must stay "fast" even though
+        // `fast` is also a capability name.
+        Ok(mapped)
     }
 
     fn resolve_reference(
@@ -224,19 +220,23 @@ impl AgentModelRoutes {
         reference: &str,
         parent: &str,
         kind: ProviderKind,
-        visited: &mut Vec<ModelTier>,
     ) -> Result<String> {
         let (base, suffix) = super::split_context_suffix(reference);
-        match super::model_alias(&self.settings, base) {
+        // Only an explicitly configured `modelAliases` entry is interpreted.
+        // Built-in capability names are selectors (`model_tier`), not values
+        // for the opaque `model` field.
+        match super::configured_alias(&self.settings, base) {
             Some(ModelAliasTarget::Tier(tier)) => {
-                let resolved = self.resolve_tier_inner(tier, parent, kind, visited)?;
+                let resolved = self.resolve_tier_inner(tier, parent, kind)?;
                 Ok(super::with_context(&resolved, suffix))
             }
             Some(ModelAliasTarget::Best) => {
-                self.resolve_tier_inner(ModelTier::Quality, parent, kind, visited)
+                let resolved = self.resolve_tier_inner(ModelTier::Quality, parent, kind)?;
+                Ok(super::with_context(&resolved, suffix))
             }
             Some(ModelAliasTarget::Plan) => {
-                self.resolve_tier_inner(ModelTier::Balance, parent, kind, visited)
+                let resolved = self.resolve_tier_inner(ModelTier::Balance, parent, kind)?;
+                Ok(super::with_context(&resolved, suffix))
             }
             Some(ModelAliasTarget::Model { model, .. }) => Ok(super::with_context(&model, suffix)),
             None => Ok(super::with_context(base, suffix)),
@@ -252,7 +252,7 @@ impl AgentModelRoutes {
         let Some(id) = id.filter(|value| !value.eq_ignore_ascii_case("inherit")) else {
             return Ok(parent.to_owned());
         };
-        let model = self.resolve_reference(id, parent, kind, &mut Vec::new())?;
+        let model = self.resolve_reference(id, parent, kind)?;
         Ok(crate::agents::bedrock_inherit_parent_region_prefix(
             &model,
             &model,
@@ -283,7 +283,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_agent_model_names_resolve_through_capability_mappings() {
+    fn agent_model_names_are_opaque_until_an_alias_is_configured() {
         let routes = AgentModelRoutes::from_settings(
             &json!({
                 "modelSelection": {
@@ -294,18 +294,19 @@ mod tests {
             }),
             &settings(),
         );
-        for (reference, expected) in [
-            ("haiku", "Org/Fast"),
-            ("sonnet[1m]", "Org/Balance[1m]"),
-            ("claude-opus-4-1-20250805", "Org/Quality"),
-            ("fable", "Org/Quality"),
+        for reference in [
+            "haiku",
+            "sonnet[1m]",
+            "claude-opus-4-1-20250805",
+            "fable",
+            "fast",
         ] {
             assert_eq!(
                 routes
                     .resolve(Some(reference), "Parent/Model", ProviderKind::Anthropic)
                     .unwrap(),
-                expected,
-                "{reference}"
+                reference,
+                "{reference} must not be rewritten without a configured alias"
             );
         }
     }
@@ -338,6 +339,8 @@ mod tests {
 
     #[test]
     fn custom_model_ids_remain_literal_and_unmapped_tiers_inherit() {
+        // `model` is an opaque deployment reference; only `model_tier` (or a
+        // configured alias) selects a capability.
         let routes = AgentModelRoutes::from_settings(&json!({}), &settings());
         assert_eq!(
             routes
@@ -353,7 +356,7 @@ mod tests {
             routes
                 .resolve(Some("sonnet"), "Parent/Model", ProviderKind::Anthropic)
                 .unwrap(),
-            "Parent/Model"
+            "sonnet"
         );
     }
 }

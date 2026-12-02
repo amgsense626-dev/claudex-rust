@@ -58,10 +58,12 @@ To start the TUI, omit `-p` in the same interactive PowerShell window:
 cargo run --locked -- --api-format $apiFormat --base-url $baseUrl --model $deployment
 ```
 
+**TUI behavior.** The TUI starts only when both stdin and stdout are terminals; set `CLAUDEX_PLAIN_REPL=1` for the line-oriented interface. At the prompt, `Enter` sends and queues a message while a reply is streaming; `F6` opens multiline editing; `Shift+Tab` (or `Alt+M`) cycles the permission mode without interrupting the reply; `?` opens shortcut help; `Ctrl+O` opens the read-only transcript; and `PgUp` holds a snapshot of the answer that is still arriving. The current TUI is the first pass: the second pass, including account catalogs, live cancellation, and some remaining interactive pickers, is still migration work and is not claimed as complete.
+
 - **Write a draft:** Press `F6` before typing or pasting. `Enter` inserts a line; `Tab` inserts four spaces and `Shift+Tab` removes up to four leading spaces. Press `Esc` or `F6` to return to the prompt without sending. Drafts also work while a reply is streaming. If your terminal intercepts `F6`, rebind `chat:toggleMultiline` in the `Chat` context; `?` and `/help` show the active binding.
 - **Keep typing after sending:** On Windows, start your next message as soon as you press `Enter`. During a reply, `Enter` queues the message; unsubmitted text and its cursor stay in the editor when the next reply starts or finishes.
-- **Change permissions while a reply streams:** At the ordinary prompt, `Shift+Tab` cycles through `default`, `acceptEdits` and `plan` without interrupting the reply or sending your draft. `Alt+M` is an alternative. To include bypass in the cycle from startup, run `claudex --allow-dangerously-skip-permissions`. In a local interactive session you can also type `/bypass on` to enter it, `/bypass off` to revoke it, or `/bypass` to check the current mode. Bypass is session-only; it can allow file changes and commands without prompting. Policy restrictions and explicit deny rules still apply.
-- **Change effort while a reply streams:** Type `/effort low`, `/effort medium`, `/effort high` or `/effort auto` at the ordinary prompt. The change is local, not sent as chat text. The next model request uses it, including a follow-up after a tool call. A request already in flight is not restarted.
+- **Change permissions while a reply streams:** At the ordinary prompt, `Shift+Tab` cycles through `default`, `acceptEdits`, `plan` and `bypass` without interrupting the reply or sending your draft. `Alt+M` is an alternative. In a local interactive session, bypass is available from the keyboard so routine prompts do not interrupt the turn; `claudex --allow-dangerously-skip-permissions` starts with the bypass grant already in place, and `/bypass on`, `/bypass off`, or `/bypass` enter, revoke, or report it explicitly. Bypass is session-only; it can allow file changes and commands without prompting. Policy restrictions (`disableBypassPermissionsMode`), remote sessions, and explicit deny rules still apply.
+- **Change effort while a reply streams:** Type `/effort low`, `/effort medium`, `/effort high`, `/effort max`, `/effort none` or `/effort auto` at the ordinary prompt. The change is local, not sent as chat text. The next model request uses it, including a follow-up after a tool call. A request already in flight is not restarted.
 - **Shortcut help:** Press `?` at an empty prompt, or `F1` with a draft. `Esc` closes help without sending. To hide the footer hint, turn off **Show shortcut hint** in `/config`; the keys still work.
 - **Complete a file path:** Type `@` followed by part of a path. Keep typing while `Finding files…` is shown; `Tab` accepts a visible match. `Esc` dismisses candidates without changing the draft. To send an unfinished reference literally, dismiss the list first, then press `Enter`.
 - **Read while a reply is arriving:** At the ordinary busy prompt, `PgUp` holds a snapshot of the recent reply so you can page back without pausing generation. `PgDn` advances through it and returns to live output at the end. The preview keeps up to the latest 8 KiB of the current answer. Fenced code keeps its indentation and literal characters even when the opening fence has scrolled out of that buffer. The complete reply is available in the transcript after the turn. These keys do not edit or send your draft. Finish `F6` multiline editing before paging.
@@ -71,6 +73,8 @@ cargo run --locked -- --api-format $apiFormat --base-url $baseUrl --model $deplo
 - **Copy a reply:** By default your terminal handles mouse selection. For Claudex's drag-to-copy, set `$env:CLAUDE_CODE_NO_FLICKER = "1"` before starting the TUI and leave mouse tracking and clicks enabled. Drag across a wrapped code block to copy its indentation and original line breaks, without the breaks added to fit the screen.
 - **Read usage statistics:** In `/stats`, `Tab` switches between the overview and models, `r` changes the date range, and `s` switches between Rust sessions and legacy logs. `Ctrl+S` copies a plain-text summary for the selected source and date range, including models outside the visible rows. At the normal prompt, `Ctrl+S` still stashes a draft.
 - **Change the colors:** Open `/theme` and move through the options to preview them. `Enter` applies and saves the choice; `Esc` keeps your previous theme. See [custom theme colors](THEME_IMPLEMENTATION.md#interactive-tui) to override individual roles.
+
+**Permission modes and bypass.** In a local interactive session, `Shift+Tab` (or `Alt+M`) advances `default → acceptEdits → plan → bypass → default`; the cycle skips `bypass` when `permissions.disableBypassPermissionsMode` disables it or when the session is remote. Bypass is session-only and can let file changes and commands run without prompting, but explicit deny rules and policy restrictions still apply. `claudex --allow-dangerously-skip-permissions` starts with the grant already in place, and `/bypass on`, `/bypass off`, or `/bypass` enters, revokes, or reports it explicitly.
 
 For a one-off print request, `-p --no-session-persistence` skips the resumable transcript. Setting `"cleanupPeriodDays": 0` in `settings.json` also disables new native and mirrored session transcripts; in the TUI, prompt and local-command history stay in memory. Foreground and background agents can still continue and return task output within the live session. Their transcripts, task output, and automatic copies of oversized MCP results use a private temporary directory. Tools can read those copies during the session; normal exit removes them, but a crash or forced termination can leave temporary files. Neither setting deletes existing history, undoes files explicitly created by tools, or disables a provider's own logging. Structured output still has a session ID so SDK clients can associate frames from the same run.
 
@@ -98,6 +102,29 @@ cargo run --locked --release --bin claudex -- --help
 cargo test --locked
 cargo fmt --check
 ```
+
+**Clean-environment tests.** Tests that resolve model names, effort, fast mode, or credentials read the process environment. A desktop shell that injects `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, or `DOGE_*` values can make unrelated tests fail before product code runs. Remove those variables for a representative run; on Windows PowerShell use `Remove-Item Env:NAME -ErrorAction SilentlyContinue` rather than `env -i`. Use `scripts\test.bat serial` for the process-global, loopback, and timing-sensitive groups. See [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment) for the full cleanup and group list.
+
+**Nextest groups and slow-timeouts.** [cargo-nextest](https://nexte.st/) reads the checked-in `.config/nextest.toml`. It never retries, warns on tests slower than 60 seconds, and pins the background-shell, plan, worktree, voice, and MCP-loopback suites to one thread instead of relying on luck under full parallelism.
+
+```powershell
+cargo install cargo-nextest --locked
+cargo nextest run --locked --all-features                          # all targets
+cargo nextest run --locked --all-features -E 'binary(claudex)'     # binary unit tests
+scripts\nextest.bat unit                                           # clear host env, then the unit groups
+```
+
+`scripts\nextest.bat clean` removes ConPTY capture scratch (`target\fast100-tui` and `%TEMP%\fast100-tui-*`). The wrapper mirrors the CI environment cleanup and prints no credential values.
+
+**TUI golden frames.** The fast100 snapshots in `tests\golden\fast100` are captured through a real Windows ConPTY (one child at a time) and compared by their final screen grid:
+
+```powershell
+cargo build --locked --release --bin claudex
+scripts\tui_snapshots.bat check                                     # capture and compare with the goldens
+scripts\tui_snapshots.bat generate target\release\claudex.exe       # recapture after an intended render change
+```
+
+`check` ignores the per-capture header (binary path, exit code, byte count) and compares everything after the `---` separator, so the goldens are machine-independent. A mismatch prints a unified diff and leaves the fresh capture in `target\fast100-tui\actual\`. The harness is Windows-only, needs an interactive-capable binary, and is not part of the blocking CI gate; run it locally before changing TUI layout. The Python driver is `tests\fast100_tui_snapshots.py` (`--check`, `--screen`, `--cols`).
 
 For the release TUI, run `cargo run --locked --release --bin claudex` from an interactive terminal without `-p`. Set `$env:CLAUDEX_PLAIN_REPL = "1"` to request the line-oriented interface instead.
 
@@ -141,6 +168,9 @@ The [CI](.github/workflows/ci.yml), [security](.github/workflows/security.yml), 
 **Workflow**: `.github/workflows/ci.yml`
 
 - The Windows runner builds the release executable and runs unit and integration tests.
+- A serial lane reruns the process-global, loopback-socket, and timing-sensitive groups with `--test-threads=1`; these are listed in [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment). The default parallel job skips the three background-shell tests by name so the serial lanes own them.
+- A nextest lane runs the binary unit tests under `.config/nextest.toml`, which supplies slow-timeouts and the serial shell/plan/worktree/voice/MCP-loopback groups. It uploads `junit.xml` and has no retries.
+- Jobs clear host-injected `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, and `DOGE_*` variables before running tests, so a developer shell or runner image cannot change model/effort/credential resolution.
 - The documentation job runs `cargo doc` with `-D warnings` on Windows. The package has no library doctests; `cargo test --all-features` includes eligible doctests automatically if a library is added.
 
 ### Running Checks Locally
@@ -154,6 +184,13 @@ cargo fmt -- --check
 
 # Run clippy with warnings as errors
 cargo clippy --all-features --all-targets -- -D warnings
+
+# Run the grouped suite with slow-timeouts (install once)
+cargo install cargo-nextest --locked
+cargo nextest run --locked --all-features -E 'binary(claudex)'
+
+# Compare the TUI goldens (Windows ConPTY; build the binary first)
+scripts\tui_snapshots.bat check
 
 # Install and run cargo-audit
 cargo install cargo-audit
@@ -202,13 +239,26 @@ Get-Content -Raw -Encoding UTF8 .\prompt.txt | claudex --api-format $apiFormat -
 
 For interactive use, run `claudex --api-format $apiFormat --base-url $baseUrl --model $deployment` in the same Windows terminal. Without `-p`, the CLI selects its TUI only when stdin and stdout are terminals. Use `/clear` for a new conversation and `/exit` to quit.
 
-**Thinking effort.** Use `--effort low|medium|high|max|none|auto` at startup or `/effort` during a session. The flag does not change saved settings. `none` requests thinking off; `auto` leaves the level to the provider. `/effort` persists explicit named choices, including `max`, while validation remains the provider's responsibility. `CLAUDE_CODE_EFFORT_LEVEL` takes precedence: values ignore surrounding whitespace, names ignore case, and `auto`/`unset` omit the level even after a session edit. Invalid or empty values fall back to the session preference. A signed decimal integer here selects `high` on the OpenAI protocols; it is not a token budget. Anthropic effort requires a named level. `/effort status` distinguishes the preference from the next request; it does not measure the model's reasoning. On Anthropic Messages, supported models use `output_config.effort`; manual thinking uses `thinking.budget_tokens`, while adaptive thinking sends no numeric budget.
+**Thinking effort and precedence.** Use `--effort low|medium|high|max|none|auto` at startup or `/effort` during a session. The startup flag is per-run and does not change saved settings. `none` requests thinking off; `auto` leaves the level to the provider. `/effort` persists explicit named choices, including `max`, while validation remains the provider's responsibility. For the next request, resolution runs highest to lowest:
+
+1. `CLAUDE_CODE_EFFORT_LEVEL`: values ignore surrounding whitespace, names ignore case, and `auto`/`unset` omit the level even after a session edit (and mask the session preference). Invalid or empty values fall through.
+2. The current in-process choice: an explicit `/effort` (including `auto`) overrides the startup `--effort` (including `none`/`auto`), which overrides the selected agent definition's `effort` and `--thinking enabled` (which implies `high`).
+3. The saved fallback used at startup when nothing above is set: `effortLevel` or the `claudexEffortDisabled` flag. `/effort` writes or clears these keys; `--effort` does not.
+4. The provider/model default.
+
+A signed decimal integer for `CLAUDE_CODE_EFFORT_LEVEL` selects `high` on the OpenAI protocols; it is not a token budget. Anthropic effort requires a named level. `/effort status` distinguishes the preference from the next request; it does not measure the model's reasoning. On Anthropic Messages, supported models use `output_config.effort`; manual thinking uses `thinking.budget_tokens`, while adaptive thinking sends no numeric budget.
 
 **OpenAI and compatible gateways.** Standard Chat uses `reasoning_effort` and Responses uses `reasoning.effort`. Both send `max` unchanged, omit the level for `auto`, and request `none` when thinking is off. Their output limits (`max_completion_tokens` and `max_output_tokens`, respectively) are not numeric thinking budgets. `CLAUDEX_CHAT_EFFORT_MODE` applies only to Chat. Its default `auto` selects standard fields at `api.openai.com`; other Chat hosts get `enable_thinking` and, when enabled and selected, `reasoning_effort`. Set `standard` for a standard-compatible proxy, or `toggle-only` to omit the gateway's level. Gateways can also receive an explicit `thinking_budget` from `--max-thinking-tokens N` or `MAX_THINKING_TOKENS`, capped below the final output limit. In gateway auto mode, an explicit rejection of the level field triggers one retry without it; the switch and budget stay intact, and that client remembers the rejection for that model.
 
-**Agent model and effort.** Agent configuration accepts a provider-neutral capability (`fast`, `balance`, or `quality`), a configured alias, or an opaque deployment ID. Legacy family names in existing files are normalized at load time, while case and punctuation in custom deployment IDs are preserved. `model: inherit` explicitly chooses the parent. When a child call omits both selectors, it uses the run override, then the agent definition, then `CLAUDE_CODE_SUBAGENT_MODEL`, then the parent. A child inherits the parent's effort unless overridden; it cannot re-enable thinking disabled by the parent. A main agent selected with `--agent` uses the same deployment and tier rules; explicit global `--model` and `--effort` take precedence for that run.
+**Agent model and effort.** Agent configuration takes three selectors:
 
-**Migrating an agent that used a family name.** Existing family names are converted to capability tiers: fast-family names map to `fast`, balanced names map to `balance`, and frontier names map to `quality`. Prefer the explicit capability fields in new files, for example `modelTier: fast` (`model_tier` also works), or use `claudex agents edit <agent-name> --model-tier fast`. Configure `/model-selection tier fast Lab/Mini.v2` to bind that capability to a deployment. Use an object-form `modelAliases` entry when a legacy-looking string is intentionally an exact deployment ID. Tool calls use `"model_tier": "fast"`. Never supply both model and tier fields. A missing mapping inherits the parent, and a mapping bound to another or unverified provider is refused. Native global `/model` aliases remain available. On Bedrock, an unregistered foundation model without a region inherits its parent's region; a registered exact deployment keeps its ID.
+- `model`: an opaque deployment ID, `inherit` for the parent, or a key in `modelAliases`.
+- `modelTier` (`model_tier` in tool calls): `fast`, `balance`, or `quality`.
+- `modelAliases`: a name mapped to a capability or an exact deployment. The object form is `{"model": "Org/Deployment", "tier": "fast"}`.
+
+Case and punctuation in deployment IDs are preserved, and legacy family names are never rewritten. Never supply both `model` and the tier field. When a child call omits both selectors, it uses the run override, then the agent definition, then `CLAUDE_CODE_SUBAGENT_MODEL`, then the parent. An unmapped tier inherits the parent; a mapping bound to another or unverified provider is refused. A child inherits the parent's effort unless overridden; it cannot re-enable thinking disabled by the parent. A main agent selected with `--agent` uses the same deployment and tier rules; explicit global `--model` and `--effort` take precedence for that run.
+
+**Migrating an agent that used a family name.** Replace `model: <family>` with an explicit capability, for example `model: haiku` → `modelTier: fast` (`model_tier` also works), or use `claudex agents edit <agent-name> --model-tier fast`. A family-looking string left in `model` is treated as a literal deployment ID; it is not converted automatically. Configure `/model-selection tier fast Lab/Mini.v2` to bind that capability to a deployment. Use an object-form `modelAliases` entry when a legacy-looking string is intentionally an exact deployment ID. Tool calls use `"model_tier": "fast"`. Never supply both model and tier fields. A missing mapping inherits the parent, and a mapping bound to another or unverified provider is refused. Native global `/model` aliases remain available. On Bedrock, an unregistered foundation model without a region inherits its parent's region; a registered exact deployment keeps its ID.
 
 If your provider has a second deployment, pass `--model Lab/Primary --fallback-model Lab/Backup` to opt in to switching on overload. When the retry budget permits, three overloads before a reply trigger one switch on the same provider; no family alias or special environment flag is required. For plain `-p` output, the switch notice goes to stderr so stdout remains the answer.
 

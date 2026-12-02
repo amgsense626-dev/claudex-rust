@@ -51,10 +51,32 @@ impl LiveBand {
         let prose_reserve =
             usize::from(draft_rows < self.budget && !self.text.raw().trim().is_empty());
         let draft = &self.draft[self.draft.len() - draft_rows..];
+        // Locate the editor row the idle frame published in the tail. A live
+        // draft replaces that prompt row, but the chrome *below* it (the bottom
+        // rule and any trailing status) must stay on screen: clearing the whole
+        // tail here used to drop the input box's lower edge as soon as the user
+        // typed during a turn.
+        let tail_prompt_at = self
+            .tail
+            .iter()
+            .rposition(|row| row.starts_with(['❯', '>']))
+            .or_else(|| {
+                self.composer.as_ref()?;
+                let end = self.tail.len().checked_sub(1)?;
+                let at = if self.tail[end].starts_with('─') {
+                    end.checked_sub(1)?
+                } else {
+                    end
+                };
+                self.tail[at].is_empty().then_some(at)
+            });
         let idle: &[String] = if self.draft.is_empty() {
             &self.tail
         } else {
-            &[]
+            // Keep everything after the prompt row: the bottom rule and any
+            // trailing status. The prompt row itself was replaced by `draft`.
+            let below = tail_prompt_at.map_or(self.tail.len(), |at| at + 1);
+            &self.tail[below..]
         };
         let mode_below = self
             .turn_chrome
@@ -79,6 +101,13 @@ impl LiveBand {
                 };
                 idle[at].is_empty().then_some(at)
             });
+        // A live draft owns the editor row; only the tail's bottom chrome is
+        // relevant, so it must never claim a second prompt slot.
+        let prompt_at = if self.draft.is_empty() {
+            prompt_at
+        } else {
+            None
+        };
         let reserve = usize::from(prompt_at.is_some() && chrome_room > 0 && self.budget > 1);
         let footer = &self.footer[..self.footer.len().min(chrome_room - reserve)];
         let tail_room = chrome_room - footer.len();
@@ -413,6 +442,32 @@ mod tests {
     }
 
     #[test]
+    fn a_live_draft_keeps_the_composers_bottom_rule() {
+        let mut band = with_composer(40, 8);
+        band.set_editor(
+            &mut Vec::new(),
+            vec!["draft under the turn".into()],
+            false,
+            Some((2, 0)),
+        )
+        .unwrap();
+        let rows = band.block_rows();
+        let draft_row = rows
+            .iter()
+            .position(|row| row == "draft under the turn")
+            .expect("the live draft is painted");
+        assert!(
+            rows[draft_row + 1..]
+                .iter()
+                .any(|row| row.starts_with('─') && row.chars().all(|c| c == '─')),
+            "a live draft must keep the composer's bottom rule: {rows:?}"
+        );
+        // The erase count has to stay exactly the painted rows, or the next
+        // repaint corrupts scrollback.
+        assert_eq!(band.visible_rows(), rows.len());
+    }
+
+    #[test]
     fn live_review_leaves_room_for_the_draft_and_does_not_repaint_for_incoming_text() {
         let mut band = fixture(72, 6);
         assert!(band.review.is_none());
@@ -440,7 +495,12 @@ mod tests {
         }
         assert!(band.review.is_none());
         assert!(band.block_rows().iter().any(|r| r.contains("newest")));
-        assert_eq!(band.block_rows().last().unwrap(), "> draft");
+        let rows = band.block_rows();
+        assert!(rows.iter().any(|row| row == "> draft"));
+        assert!(
+            rows.last().is_some_and(|row| row.starts_with('─')),
+            "the composer's bottom rule must survive a live draft: {rows:?}"
+        );
     }
 
     #[test]
@@ -491,7 +551,13 @@ mod tests {
             band.set_draft_mode(&mut out, vec!["> 中文".into()], true)
                 .unwrap();
             assert!(band.review.is_none());
-            assert_eq!(band.block_rows().last().unwrap(), "> 中文");
+            let rows = band.block_rows();
+            assert!(rows.iter().any(|row| row == "> 中文"), "{rows:?}");
+            assert!(
+                rows.last()
+                    .is_some_and(|row| { row == "> 中文" || row.starts_with('─') }),
+                "the draft is followed only by the composer's bottom rule: {rows:?}"
+            );
             assert!(!band.page(Direction::Older));
             band.set_draft_mode(&mut out, Vec::new(), false).unwrap();
             assert!(band.page(Direction::Older));

@@ -67,10 +67,11 @@
 //!   `serde_json`'s own serialization as the expectation.
 //! * `Math.random()` jitter becomes a deterministic clock-derived jitter; tests
 //!   disable it (`jitter: false`, `jitter_ms: 0`) where an exact delay matters.
-//! * `SSETransport`'s 45s liveness watchdog (`:20`, `:542-559`) is a seam: a
-//!   blocking read has no independent timer, so the constant and the reset rule
-//!   are exposed ([`LIVENESS_TIMEOUT_MS`], [`SseShared::note_frame`]) but the
-//!   watchdog itself is not armed. A future async adapter can arm it.
+//! * `SSETransport`'s liveness watchdog (`:20`, `:542-559`) is represented by
+//!   the blocking read's per-read idle timeout
+//!   ([`SseTimings::stream_idle_timeout_ms`], default 60s). A silent stream
+//!   surfaces a readable [`std::io::ErrorKind::TimedOut`] error and closes the
+//!   connection instead of silently reconnecting forever.
 //! * `WebSocketTransport`'s 10s ping / 5min keep-alive intervals and the UUID
 //!   replay buffer (`:98-107`, `:574-638`) are seams: no production caller
 //!   exists yet, and Hybrid writes over POST, so nothing here replays buffered
@@ -124,6 +125,12 @@ pub const POST_MAX_RETRIES: u32 = 10;
 pub const POST_BASE_DELAY_MS: u64 = 500;
 /// `SSETransport.ts:32`.
 pub const POST_MAX_DELAY_MS: u64 = 8_000;
+/// Total wall-clock budget for one `write_message` retry run. The legacy retry
+/// schedule tops out around 48s; this caps pathological configurations and
+/// lets `close()` stop one within a bounded time.
+pub const POST_RETRY_BUDGET_MS: u64 = 60_000;
+/// Per-attempt bound on `request.send()`, mirroring the Hybrid POST timeout.
+pub const POST_REQUEST_TIMEOUT_MS: u64 = HYBRID_POST_TIMEOUT_MS;
 
 /// `HybridTransport.ts:12`.
 pub const BATCH_FLUSH_INTERVAL_MS: u64 = 100;
@@ -233,15 +240,64 @@ fn next_sse_boundary(buffer: &str) -> Option<(usize, usize)> {
         .min_by_key(|(index, _)| *index)
 }
 
+/// Undecoded-tail budget used by [`SseTransport`]'s read loop. Keeping this
+/// below the peer-visible maximum means a malicious or wedged endpoint cannot
+/// make the process buffer an unbounded frame.
+pub const SSE_MAX_PENDING_BYTES: usize = 1024 * 1024;
+/// Default budget for [`SseByteDecoder::new`]. It matches the aggregate frame
+/// budget the MCP reader enforces around `push` (8 MiB), so existing callers
+/// keep their previous effective bound while the type itself is no longer
+/// unbounded.
+pub const SSE_DEFAULT_MAX_PENDING_BYTES: usize = 8 * 1024 * 1024;
+
+/// The decoder's undecoded tail exceeded its configured budget. The decoder is
+/// poisoned after this error: it refuses further input until it is dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsePendingOverflow {
+    pub limit: usize,
+    pub pending: usize,
+}
+
+impl std::fmt::Display for SsePendingOverflow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "SSE pending frame buffer exceeded {} bytes ({} bytes buffered without a frame boundary)",
+            self.limit, self.pending
+        )
+    }
+}
+
+impl std::error::Error for SsePendingOverflow {}
+
 /// Streaming UTF-8 decoder feeding [`parse_sse_frames`].
 ///
 /// Legacy uses `TextDecoder` with `{stream: true}` (`SSETransport.ts:35`,
 /// `:341-350`). Bytes are accumulated, the longest valid UTF-8 prefix is
 /// decoded, and only a possibly-truncated tail is retained.
-#[derive(Default)]
+///
+/// The retained tail (and any incomplete UTF-8 bytes) is bounded by
+/// `max_pending_bytes`; [`Self::push_checked`] reports an explicit error when
+/// an unterminated frame would exceed it. [`Self::push`] keeps the legacy
+/// `Vec<SseFrame>` signature for existing callers (the MCP reader); after an
+/// overflow it yields no frames and the retained tail stays visible through
+/// [`Self::pending_text`].
 pub struct SseByteDecoder {
     pending: Vec<u8>,
     text: String,
+    max_pending_bytes: usize,
+    overflowed: bool,
+}
+
+impl Default for SseByteDecoder {
+    fn default() -> Self {
+        Self {
+            pending: Vec::new(),
+            text: String::new(),
+            max_pending_bytes: SSE_DEFAULT_MAX_PENDING_BYTES,
+            overflowed: false,
+        }
+    }
 }
 
 impl SseByteDecoder {
@@ -249,7 +305,47 @@ impl SseByteDecoder {
         Self::default()
     }
 
+    /// A decoder that rejects an undecoded tail larger than
+    /// `max_pending_bytes`.
+    pub fn with_limit(max_pending_bytes: usize) -> Self {
+        Self {
+            max_pending_bytes,
+            ..Self::default()
+        }
+    }
+
+    pub fn max_pending_bytes(&self) -> usize {
+        self.max_pending_bytes
+    }
+
+    /// Legacy entry point. On overflow it returns no frames, the decoder is
+    /// poisoned, and [`Self::pending_text`] still exposes the retained tail so
+    /// an outer size check can still fire.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<SseFrame> {
+        self.push_checked(bytes).unwrap_or_default()
+    }
+
+    /// Bounded decode used by the SSE read loop. An unterminated tail over the
+    /// configured limit poisons the decoder and returns
+    /// [`SsePendingOverflow`]; the caller must stop using the connection.
+    pub fn push_checked(&mut self, bytes: &[u8]) -> Result<Vec<SseFrame>, SsePendingOverflow> {
+        if self.overflowed {
+            return Err(self.overflow());
+        }
+        let mut frames = Vec::new();
+        // Slice the input so one oversized `push` call cannot transiently
+        // allocate far past the budget before the limit is checked.
+        for chunk in bytes.chunks(16 * 1024) {
+            self.decode_chunk(chunk, &mut frames)?;
+        }
+        Ok(frames)
+    }
+
+    fn decode_chunk(
+        &mut self,
+        bytes: &[u8],
+        frames: &mut Vec<SseFrame>,
+    ) -> Result<(), SsePendingOverflow> {
         self.pending.extend_from_slice(bytes);
         loop {
             match std::str::from_utf8(&self.pending) {
@@ -281,9 +377,28 @@ impl SseByteDecoder {
                 }
             }
         }
-        let (frames, remaining) = parse_sse_frames(&self.text);
-        self.text = remaining;
-        frames
+        // A frame boundary always contains a line break, so an input with no
+        // `\n`/`\r` cannot complete one. Skipping the parse there keeps a
+        // deliberately unterminated stream linear instead of quadratic.
+        let may_contain_boundary = bytes.iter().any(|byte| *byte == b'\n' || *byte == b'\r');
+        if may_contain_boundary || self.text.len() > self.max_pending_bytes {
+            let (decoded, remaining) = parse_sse_frames(&self.text);
+            self.text = remaining;
+            frames.extend(decoded);
+        }
+
+        if self.pending.len() > self.max_pending_bytes || self.text.len() > self.max_pending_bytes {
+            self.overflowed = true;
+            return Err(self.overflow());
+        }
+        Ok(())
+    }
+
+    fn overflow(&self) -> SsePendingOverflow {
+        SsePendingOverflow {
+            limit: self.max_pending_bytes,
+            pending: self.pending.len().max(self.text.len()),
+        }
     }
 
     /// The undecoded (incomplete) text tail.
@@ -828,6 +943,10 @@ impl SseState {
     }
 }
 
+/// Default idle budget for a single SSE socket read. Keepalives normally
+/// arrive every 15s, so 60s is four missed keepalive windows (`:21`).
+pub const SSE_STREAM_IDLE_TIMEOUT_MS: u64 = 60_000;
+
 /// Injectable timings for the SSE reconnect loop. Defaults are legacy's; tests
 /// shrink them so a reconnect storm costs milliseconds.
 #[derive(Debug, Clone)]
@@ -837,6 +956,12 @@ pub struct SseTimings {
     pub give_up_ms: u64,
     pub connect_timeout_ms: u64,
     pub jitter: bool,
+    /// Per-read idle timeout for the SSE response body. When no byte (event or
+    /// keepalive) arrives within this window the read loop records a
+    /// [`std::io::ErrorKind::TimedOut`] error and stops.
+    pub stream_idle_timeout_ms: u64,
+    /// Maximum undecoded SSE frame tail before the connection is failed.
+    pub max_pending_frame_bytes: usize,
 }
 
 impl Default for SseTimings {
@@ -847,6 +972,8 @@ impl Default for SseTimings {
             give_up_ms: RECONNECT_GIVE_UP_MS,
             connect_timeout_ms: 10_000,
             jitter: true,
+            stream_idle_timeout_ms: SSE_STREAM_IDLE_TIMEOUT_MS,
+            max_pending_frame_bytes: SSE_MAX_PENDING_BYTES,
         }
     }
 }
@@ -919,8 +1046,11 @@ pub enum PostOutcome {
     NoToken,
     /// 4xx other than 429 - not retried (`:606-619`).
     Permanent(u16),
-    /// Every retry failed or was retryable to the end (`:639-645`).
+    /// Every retry failed or was retryable to the end (`:639-645`), or the
+    /// retry budget expired before an attempt could be made.
     RetriesExhausted,
+    /// `close()`/`Drop` set the stop flag before or during the retry loop.
+    Cancelled,
 }
 
 struct SseShared {
@@ -929,6 +1059,9 @@ struct SseShared {
     close_code: Mutex<Option<i32>>,
     stop: AtomicBool,
     frames_seen: AtomicU64,
+    /// Terminal read/decode error surfaced by the next `read_line`. Stored as
+    /// a kind + message because `io::Error` is not cloneable.
+    last_error: Mutex<Option<(io::ErrorKind, String)>>,
 }
 
 impl SseShared {
@@ -939,7 +1072,25 @@ impl SseShared {
             close_code: Mutex::new(None),
             stop: AtomicBool::new(false),
             frames_seen: AtomicU64::new(0),
+            last_error: Mutex::new(None),
         }
+    }
+
+    /// Record a terminal reader error before flipping the state to `Closed`, so
+    /// `read_line` observes both atomically enough for a caller.
+    fn set_error(&self, kind: io::ErrorKind, message: impl Into<String>) {
+        *self.last_error.lock().unwrap() = Some((kind, message.into()));
+        // A terminal reader error also cancels writes; nothing about this
+        // connection remains usable.
+        self.stop.store(true, Ordering::SeqCst);
+    }
+
+    fn take_error(&self) -> Option<io::Error> {
+        self.last_error
+            .lock()
+            .unwrap()
+            .take()
+            .map(|(kind, message)| io::Error::new(kind, message))
     }
 
     fn state(&self) -> SseState {
@@ -963,8 +1114,8 @@ impl SseShared {
     }
 
     /// Every frame - including a keepalive comment - resets the liveness timer
-    /// (`SSETransport.ts:353-355`). The blocking port records arrivals but does
-    /// not arm a watchdog; see the module seams.
+    /// (`SSETransport.ts:353-355`). The blocking port records arrivals and
+    /// relies on the read operation's own idle timeout to notice silence.
     fn note_frame(&self) {
         self.frames_seen.fetch_add(1, Ordering::SeqCst);
     }
@@ -1029,6 +1180,9 @@ impl SseTransport {
             .unwrap_or_else(claude_code_user_agent);
         let post_client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_millis(config.timings.connect_timeout_ms))
+            // Bound `request.send()` so one stalled POST cannot pin the retry
+            // loop past its stop/deadline checks.
+            .timeout(Duration::from_millis(POST_REQUEST_TIMEOUT_MS))
             .build()
             .unwrap_or_else(|_| reqwest::blocking::Client::new());
         Self {
@@ -1114,6 +1268,12 @@ impl SseTransport {
         self.sender = Some(sender.clone());
         let client = reqwest::blocking::Client::builder()
             .connect_timeout(Duration::from_millis(self.timings.connect_timeout_ms))
+            // reqwest's blocking `timeout` is applied per `Response::read`
+            // operation, which is exactly the idle timeout needed here: an
+            // active stream resets it with every chunk, while a silent peer
+            // makes the blocking read return within the window so stop can be
+            // re-checked.
+            .timeout(Duration::from_millis(self.timings.stream_idle_timeout_ms))
             .build()
             .map_err(io::Error::other)?;
         let runner = SseRunner {
@@ -1137,6 +1297,9 @@ impl SseTransport {
     /// `write` (`SSETransport.ts:572-653`): one POST per message, retrying 429
     /// and 5xx up to `post_max_retries`, never retrying other 4xx.
     pub fn write_message(&self, message: &Value) -> PostOutcome {
+        if self.shared.stopping() {
+            return PostOutcome::Cancelled;
+        }
         let auth = (self.auth)();
         if auth.is_empty() {
             return PostOutcome::NoToken;
@@ -1146,8 +1309,15 @@ impl SseTransport {
         upsert_header(&mut headers, "anthropic-version", "2023-06-01");
         upsert_header(&mut headers, "User-Agent", &self.user_agent);
         let body = serde_json::to_vec(message).unwrap_or_default();
+        let deadline = Instant::now() + Duration::from_millis(POST_RETRY_BUDGET_MS);
 
         for attempt in 1..=self.post_max_retries.max(1) {
+            if self.shared.stopping() {
+                return PostOutcome::Cancelled;
+            }
+            if Instant::now() >= deadline {
+                return PostOutcome::RetriesExhausted;
+            }
             let mut request = self.post_client.post(&self.post_url).body(body.clone());
             for (key, value) in &headers {
                 request = request.header(key.as_str(), value.as_str());
@@ -1167,6 +1337,9 @@ impl SseTransport {
                 }
             }
 
+            if self.shared.stopping() {
+                return PostOutcome::Cancelled;
+            }
             if attempt == self.post_max_retries.max(1) {
                 return PostOutcome::RetriesExhausted;
             }
@@ -1174,7 +1347,15 @@ impl SseTransport {
                 .post_base_delay_ms
                 .saturating_mul(1u64 << attempt.saturating_sub(1).min(31))
                 .min(self.post_max_delay_ms);
-            thread::sleep(Duration::from_millis(delay));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return PostOutcome::RetriesExhausted;
+            }
+            let delay = delay.min(remaining.as_millis() as u64);
+            sleep_unless_stopped(&self.shared, delay);
+            if self.shared.stopping() {
+                return PostOutcome::Cancelled;
+            }
         }
         PostOutcome::RetriesExhausted
     }
@@ -1220,6 +1401,9 @@ impl SseTransport {
 impl Drop for SseTransport {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        // Detach rather than join: the reader may be parked in a blocking
+        // socket read until its idle timeout expires. The timeout reclaims it.
+        let _ = self.thread.take();
     }
 }
 
@@ -1231,11 +1415,19 @@ impl IoTransport for SseTransport {
             if state == SseState::Closed {
                 self.notify_close();
             }
+            // A terminal reader error is surfaced even if `close()` raced it
+            // and changed the state to `Closing`.
+            if let Some(error) = self.shared.take_error() {
+                return Err(error);
+            }
             return Ok(None);
         }
 
         if self.on_data.is_some() {
             self.drain_handlers();
+            if let Some(error) = self.shared.take_error() {
+                return Err(error);
+            }
             // Blocks were delivered through the handler, never here.
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -1261,6 +1453,9 @@ impl IoTransport for SseTransport {
                     let state = self.shared.state();
                     if state == SseState::Closed {
                         self.notify_close();
+                        if let Some(error) = self.shared.take_error() {
+                            return Err(error);
+                        }
                         return Ok(None);
                     }
                     return Err(io::Error::new(
@@ -1271,6 +1466,9 @@ impl IoTransport for SseTransport {
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     if self.shared.state() == SseState::Closed {
                         self.notify_close();
+                        if let Some(error) = self.shared.take_error() {
+                            return Err(error);
+                        }
                     }
                     return Ok(None);
                 }
@@ -1289,6 +1487,9 @@ impl IoTransport for SseTransport {
     fn close(&mut self) -> io::Result<()> {
         self.shared.set_state(SseState::Closing);
         self.shared.stop.store(true, Ordering::SeqCst);
+        // Do not join the reader: it notices the flag after its current
+        // (idle-timeout-bounded) read returns and then exits on its own.
+        let _ = self.thread.take();
         Ok(())
     }
 }
@@ -1426,7 +1627,7 @@ impl SseRunner {
         }
 
         self.shared.set_state(SseState::Connected);
-        let mut decoder = SseByteDecoder::new();
+        let mut decoder = SseByteDecoder::with_limit(self.timings.max_pending_frame_bytes);
         let mut buffer = [0u8; 4096];
         loop {
             if self.shared.stopping() {
@@ -1439,7 +1640,26 @@ impl SseRunner {
             match response.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(read) => {
-                    for frame in decoder.push(&buffer[..read]) {
+                    let frames = match decoder.push_checked(&buffer[..read]) {
+                        Ok(frames) => frames,
+                        Err(error) => {
+                            // A peer that never terminates a frame can no
+                            // longer grow our buffers: report it and stop this
+                            // connection instead of reconnecting into the same
+                            // stream.
+                            self.shared.set_error(
+                                io::ErrorKind::InvalidData,
+                                format!("{error}; closing SSE connection"),
+                            );
+                            self.shared.set_state(SseState::Closed);
+                            return SseAttemptResult {
+                                connected: true,
+                                permanent: None,
+                                stopped: true,
+                            };
+                        }
+                    };
+                    for frame in frames {
                         if !self.dispatch_frame(frame, tracker) {
                             return SseAttemptResult {
                                 connected: true,
@@ -1449,7 +1669,38 @@ impl SseRunner {
                         }
                     }
                 }
-                Err(_) => break,
+                Err(error) => {
+                    // `close()` sets the stop flag while this thread is parked
+                    // in a blocking read; the read timeout wakes us so the
+                    // flag is observed within a bounded window.
+                    if self.shared.stopping() {
+                        return SseAttemptResult {
+                            connected: true,
+                            permanent: None,
+                            stopped: true,
+                        };
+                    }
+                    if is_reqwest_timeout(&error) {
+                        // Keepalives normally arrive every 15s; a silent
+                        // stream past the idle budget is terminal and must be
+                        // visible to `read_line` rather than silently retried.
+                        self.shared.set_error(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "SSE stream idle for {} ms without data or keepalive",
+                                self.timings.stream_idle_timeout_ms
+                            ),
+                        );
+                        self.shared.set_state(SseState::Closed);
+                        return SseAttemptResult {
+                            connected: true,
+                            permanent: None,
+                            stopped: true,
+                        };
+                    }
+                    // Any other read error is treated like EOF: reconnect.
+                    break;
+                }
             }
         }
         // Stream ended (`:410-414`): reconnect unless closing.
@@ -1507,6 +1758,19 @@ fn sleep_unless_stopped(shared: &SseShared, delay_ms: u64) {
             Duration::from_millis(1).min(deadline.saturating_duration_since(Instant::now())),
         );
     }
+}
+
+/// True when a blocking `Response::read` returned because its per-read timeout
+/// elapsed. reqwest wraps the timeout as a `Decode` error whose source chain
+/// contains `TimedOut`, so the io wrapper is inspected rather than the kind.
+fn is_reqwest_timeout(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+    ) || error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+        .is_some_and(reqwest::Error::is_timeout)
 }
 
 // ---------------------------------------------------------------------------
@@ -1569,6 +1833,10 @@ pub struct UploaderConfig {
     pub jitter_ms: u64,
     /// After this many consecutive failures, drop the batch and advance.
     pub max_consecutive_failures: Option<u32>,
+    /// Upper bound for a single `drain_until(None)` call. `None` preserves the
+    /// legacy unbounded retry. The default (60s) keeps `enqueue`/`flush` from
+    /// blocking forever when the send closure always fails.
+    pub max_total_wait_ms: Option<u64>,
 }
 
 impl Default for UploaderConfig {
@@ -1581,6 +1849,7 @@ impl Default for UploaderConfig {
             max_delay_ms: 8_000,
             jitter_ms: 0,
             max_consecutive_failures: None,
+            max_total_wait_ms: Some(60_000),
         }
     }
 }
@@ -1684,6 +1953,13 @@ impl<T: serde::Serialize> SerialBatchEventUploader<T> {
         if self.closed {
             return;
         }
+        // A `None` deadline used to mean "retry forever". Apply the configured
+        // default so a permanently failing send cannot wedge `enqueue`/`flush`.
+        let deadline = deadline.or_else(|| {
+            self.config
+                .max_total_wait_ms
+                .map(|ms| Instant::now() + Duration::from_millis(ms))
+        });
         let mut failures: u32 = 0;
         while !self.pending.is_empty() && !self.closed {
             if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -1720,7 +1996,19 @@ impl<T: serde::Serialize> SerialBatchEventUploader<T> {
                         self.config.max_delay_ms,
                         self.config.jitter_ms,
                     );
-                    thread::sleep(Duration::from_millis(delay));
+                    // Never sleep past the deadline: the loop re-checks it at
+                    // the top and returns with the batch still pending.
+                    let sleep_for = match deadline {
+                        Some(deadline) => {
+                            let remaining = deadline.saturating_duration_since(Instant::now());
+                            if remaining.is_zero() {
+                                return;
+                            }
+                            Duration::from_millis(delay).min(remaining)
+                        }
+                        None => Duration::from_millis(delay),
+                    };
+                    thread::sleep(sleep_for);
                     continue;
                 }
             }
@@ -2560,6 +2848,9 @@ impl HybridTransport {
             max_delay_ms: options.max_delay_ms,
             jitter_ms: options.jitter_ms,
             max_consecutive_failures: options.max_consecutive_failures,
+            // Reconnects are bounded by the WS backoff; a permanently failing
+            // POST must not pin `enqueue` forever either.
+            max_total_wait_ms: Some(60_000),
         };
         let mut uploader = SerialBatchEventUploader::new(uploader_config, send);
         // Attach the batch-dropped hook only when a failure cap is configured.
@@ -2948,6 +3239,35 @@ mod tests {
         let _ = stream.shutdown(Shutdown::Write);
     }
 
+    /// Loopback server that sends SSE headers immediately, writes `body`
+    /// without a `Content-Length` (so the response stays open), then blocks
+    /// until the client closes. The body is used to exercise idle timeouts
+    /// (`body` empty) and unterminated-frame growth (`body` with no blank line).
+    fn start_open_sse_server(body: Vec<u8>) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+            if read_request(&mut stream).is_none() {
+                return;
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            let _ = stream.write_all(&body);
+            let _ = stream.flush();
+            // Block until the client drops the response (read returns 0) or
+            // the failsafe timeout fires. This also proves the reader released
+            // the socket rather than leaking it.
+            let mut probe = [0u8; 1];
+            let _ = stream.read(&mut probe);
+        });
+        (format!("http://{address}"), handle)
+    }
+
     // -- frame helpers ---------------------------------------------------------
 
     fn frame(id: Option<i64>, event: &str, payload: &Value) -> String {
@@ -3007,6 +3327,8 @@ mod tests {
             give_up_ms: 10_000,
             connect_timeout_ms: 2_000,
             jitter: false,
+            stream_idle_timeout_ms: 5_000,
+            max_pending_frame_bytes: SSE_MAX_PENDING_BYTES,
         }
     }
 
@@ -3143,6 +3465,22 @@ mod tests {
         let frames = decoder.push(&bytes[split..]);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].data.as_deref(), Some("caf\u{e9}"));
+    }
+
+    #[test]
+    fn decoder_rejects_pending_tail_over_the_limit() {
+        let mut decoder = SseByteDecoder::with_limit(64);
+        let error = decoder
+            .push_checked(&vec![b'a'; 128])
+            .expect_err("an unterminated tail past the limit must fail");
+        assert_eq!(error.limit, 64);
+        assert!(error.pending > 64);
+        let retained = decoder.pending_text().len();
+        // The decoder stops growing and keeps reporting the error.
+        assert!(decoder.push_checked(b"more").is_err());
+        assert_eq!(decoder.pending_text().len(), retained);
+        // The legacy signature stays panic-free for the MCP caller.
+        assert!(decoder.push(b"more").is_empty());
     }
 
     #[test]
@@ -3534,6 +3872,98 @@ mod tests {
         transport.close().unwrap();
         assert_eq!(transport.read_line().unwrap(), None);
         assert_eq!(transport.state(), SseState::Closing);
+    }
+
+    #[test]
+    fn sse_silent_stream_hits_idle_timeout_with_a_readable_error() {
+        let (base, server) = start_open_sse_server(Vec::new());
+        let mut timings = fast_sse_timings();
+        timings.stream_idle_timeout_ms = 500;
+        let mut transport = sse_transport(&format!("{base}/events/stream"), Some("tok"), timings);
+        transport.connect().unwrap();
+
+        let started = Instant::now();
+        let error = loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "idle timeout did not surface within 5s"
+            );
+            match transport.read_line() {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => break error,
+                Ok(value) => panic!("unexpected read result before idle timeout: {value:?}"),
+            }
+        };
+        assert!(
+            error.to_string().contains("idle"),
+            "expected a readable idle-timeout error, got {error:?}"
+        );
+        assert!(transport.is_closed_status());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "idle timeout took too long"
+        );
+
+        // The reader must have released the socket and exited rather than
+        // leaking a parked thread.
+        let reader = transport.thread.take().expect("reader thread handle");
+        assert!(wait_until(|| reader.is_finished()), "reader thread leaked");
+        reader.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sse_unterminated_frame_over_limit_closes_the_connection() {
+        // No blank-line delimiter anywhere: the decoder must cap the tail
+        // instead of buffering the whole stream.
+        let (base, server) = start_open_sse_server(vec![b'a'; 64 * 1024]);
+        let mut timings = fast_sse_timings();
+        timings.max_pending_frame_bytes = 4 * 1024;
+        let mut transport = sse_transport(&format!("{base}/events/stream"), Some("tok"), timings);
+        transport.connect().unwrap();
+
+        let started = Instant::now();
+        let error = loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "frame-buffer limit did not surface within 5s"
+            );
+            match transport.read_line() {
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => break error,
+                Ok(value) => panic!("unexpected read result before the limit: {value:?}"),
+            }
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            error.to_string().contains("pending frame buffer exceeded"),
+            "expected an explicit overflow error, got {error:?}"
+        );
+        assert!(transport.is_closed_status());
+
+        let reader = transport.thread.take().expect("reader thread handle");
+        assert!(wait_until(|| reader.is_finished()), "reader thread leaked");
+        reader.join().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn sse_write_message_returns_cancelled_once_closed() {
+        let mut transport = sse_transport(
+            "http://127.0.0.1:9/events/stream",
+            Some("tok"),
+            fast_sse_timings(),
+        );
+        // No server is required: the stop check happens before any connect.
+        transport.close().unwrap();
+        assert_eq!(
+            transport.write_message(&json!({"type": "user"})),
+            PostOutcome::Cancelled
+        );
     }
 
     #[test]
@@ -4039,6 +4469,7 @@ mod tests {
             max_delay_ms: 2,
             jitter_ms: 0,
             max_consecutive_failures: None,
+            max_total_wait_ms: Some(60_000),
         }
     }
 
@@ -4174,6 +4605,27 @@ mod tests {
         uploader.flush_until(past);
         assert!(sent.lock().unwrap().is_empty());
         assert_eq!(uploader.pending_count(), 0);
+    }
+
+    #[test]
+    fn uploader_default_deadline_bounds_a_permanently_failing_send() {
+        let mut config = uploader_config();
+        config.base_delay_ms = 1;
+        config.max_delay_ms = 1;
+        // Drop the explicit unconfigured-forever behavior to a short bound.
+        config.max_total_wait_ms = Some(50);
+        let send: Box<dyn FnMut(&[Value]) -> Result<(), UploadError>> =
+            Box::new(|_| Err(UploadError::retryable()));
+        let mut uploader = SerialBatchEventUploader::new(config, send);
+
+        let started = Instant::now();
+        uploader.enqueue(vec![json!("a")]).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "enqueue blocked for {:?}",
+            started.elapsed()
+        );
+        assert_eq!(uploader.pending_count(), 1, "batch stays queued, not lost");
     }
 
     // -- WorkerStateUploader ---------------------------------------------------

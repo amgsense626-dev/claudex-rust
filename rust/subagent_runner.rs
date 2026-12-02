@@ -603,22 +603,39 @@ struct ParentTurn {
 
 impl ParentTurn {
     fn child_options(&self, child_effort: Option<&str>, tools: Vec<ToolDefinition>) -> RichOptions {
-        let off = self.thinking_mode.as_deref() == Some("disabled")
+        let disabled = |tools: Vec<ToolDefinition>| RichOptions {
+            tools,
+            thinking_mode: Some("disabled".into()),
+            ..Default::default()
+        };
+        // The parent's hard close is absolute: env cannot re-enable it.
+        if self.thinking_mode.as_deref() == Some("disabled")
             || self.effort.as_deref() == Some("none")
-            || child_effort == Some("none")
-            || crate::config::env_truthy("CLAUDE_CODE_DISABLE_THINKING");
-        if off {
-            return RichOptions {
-                tools,
-                thinking_mode: Some("disabled".into()),
-                ..Default::default()
-            };
+            || crate::config::env_truthy("CLAUDE_CODE_DISABLE_THINKING")
+        {
+            return disabled(tools);
         }
+        // A child request is resolved like a fresh one, so `EffortEnv` is
+        // reapplied here instead of inheriting the parent's already-resolved
+        // value. `auto` suppresses every level; a concrete env level outranks
+        // the agent's explicit effort; only when the env is unset do the agent
+        // and then the parent get a say.
+        let reasoning_effort = match crate::model_runtime::EffortEnv::from_env() {
+            Some(crate::model_runtime::EffortEnv::Auto) => None,
+            Some(crate::model_runtime::EffortEnv::Level(level)) => Some(level),
+            None => {
+                let chosen = child_effort.or(self.effort.as_deref());
+                if chosen == Some("none") {
+                    return disabled(tools);
+                }
+                chosen.map(str::to_owned)
+            }
+        };
         RichOptions {
             tools,
             thinking_mode: self.thinking_mode.clone(),
             thinking_budget_tokens: self.budget,
-            reasoning_effort: child_effort.or(self.effort.as_deref()).map(str::to_owned),
+            reasoning_effort,
             ..Default::default()
         }
     }
@@ -5075,7 +5092,8 @@ mod tests {
             routes
                 .resolve(Some("fast"), "main", ProviderKind::OpenAiChat)
                 .unwrap(),
-            "Org/Fast:V2"
+            "fast",
+            "a model value is an opaque id; capability selection uses model_tier"
         );
         config["providers"]
             .as_array_mut()
@@ -5107,7 +5125,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_model_values_use_alias_capabilities_but_keep_custom_ids_literal() {
+    fn agent_model_values_are_opaque_and_only_configured_aliases_resolve() {
         let kind = ProviderKind::OpenAiChat;
         let mut active = settings_for("http://127.0.0.1:1".into(), PathBuf::new());
         active.provider = Some(kind);
@@ -5121,11 +5139,23 @@ mod tests {
         let resolve = |id| routes.resolve(Some(id), "current-actual", kind);
         assert_eq!(
             resolve("opus").unwrap(),
-            "Deploy/Opaque:V2",
-            "legacy aliases resolve through the selected capability"
+            "opus",
+            "a model value is an opaque deployment id"
         );
-        assert_eq!(resolve("OpUs").unwrap(), "Deploy/Opaque:V2");
+        assert_eq!(resolve("OpUs").unwrap(), "OpUs");
         assert_eq!(resolve("Lab/Fable-A").unwrap(), "Lab/Fable-A");
+        let aliased = AgentModelRoutes::from_settings(
+            &json!({
+                "modelAliases": {"review": "quality"},
+                "modelSelection": {"quality": "Deploy/Opaque:V2"}
+            }),
+            &active,
+        );
+        assert_eq!(
+            aliased.resolve(Some("review"), "parent", kind).unwrap(),
+            "Deploy/Opaque:V2",
+            "an explicit modelAliases entry still selects a capability"
+        );
         let routes = AgentModelRoutes::default();
         for kind in [
             ProviderKind::Anthropic,
@@ -5136,7 +5166,7 @@ mod tests {
             ProviderKind::Gemini,
         ] {
             for id in ["opus", "sonnet", "haiku", "fable", "best", "opusplan"] {
-                assert_eq!(routes.resolve(Some(id), "real", kind).unwrap(), "real");
+                assert_eq!(routes.resolve(Some(id), "real", kind).unwrap(), id);
             }
             assert_eq!(
                 routes.resolve(Some("inherit"), "real", kind).unwrap(),
@@ -5177,6 +5207,48 @@ mod tests {
         assert_eq!(new.model.as_deref(), Some("new-live-model"));
         assert_eq!(new.thinking_mode.as_deref(), Some("adaptive"));
         assert_eq!(new.effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn child_effort_reapplies_the_environment_and_keeps_the_parent_hard_close() {
+        let _serial = crate::test_support::process_env_guard();
+        let _restore = crate::test_support::EnvGuard::remove(&[
+            "CLAUDE_CODE_EFFORT_LEVEL",
+            "CLAUDE_CODE_DISABLE_THINKING",
+        ]);
+        let parent = ParentTurn {
+            thinking_mode: Some("adaptive".into()),
+            effort: Some("low".into()),
+            ..Default::default()
+        };
+        // No env: the agent's explicit value wins, then the parent's.
+        let options = parent.child_options(Some("high"), Vec::new());
+        assert_eq!(options.reasoning_effort.as_deref(), Some("high"));
+        let options = parent.child_options(None, Vec::new());
+        assert_eq!(options.reasoning_effort.as_deref(), Some("low"));
+        // `auto` suppresses every level, including the agent's.
+        unsafe { std::env::set_var("CLAUDE_CODE_EFFORT_LEVEL", "auto") };
+        let options = parent.child_options(Some("high"), Vec::new());
+        assert!(options.reasoning_effort.is_none());
+        // A concrete env level outranks the agent's explicit effort.
+        unsafe { std::env::set_var("CLAUDE_CODE_EFFORT_LEVEL", "medium") };
+        let options = parent.child_options(Some("low"), Vec::new());
+        assert_eq!(options.reasoning_effort.as_deref(), Some("medium"));
+        // A child `none` is still a hard close when the env is unset, and the
+        // parent's `none` is a hard close regardless of the env.
+        unsafe { std::env::remove_var("CLAUDE_CODE_EFFORT_LEVEL") };
+        let options = parent.child_options(Some("none"), Vec::new());
+        assert_eq!(options.thinking_mode.as_deref(), Some("disabled"));
+        assert!(options.reasoning_effort.is_none());
+        unsafe { std::env::set_var("CLAUDE_CODE_EFFORT_LEVEL", "medium") };
+        let disabled_parent = ParentTurn {
+            thinking_mode: Some("adaptive".into()),
+            effort: Some("none".into()),
+            ..Default::default()
+        };
+        let options = disabled_parent.child_options(Some("high"), Vec::new());
+        assert_eq!(options.thinking_mode.as_deref(), Some("disabled"));
+        assert!(options.reasoning_effort.is_none());
     }
 
     /// The factory installs the parent's credential refresher and signer.

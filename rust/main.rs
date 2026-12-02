@@ -84,6 +84,7 @@ mod extract_memories;
 mod file_history;
 mod files_api;
 mod format;
+mod fs_atomic;
 mod fs_operations;
 // The pure parsers behind `src/utils/gitDiff.ts` (`parseShortstat`,
 // `parseGitNumstat`, `parseGitDiff` and the single-file `ToolUseDiff` builders).
@@ -124,6 +125,7 @@ mod mcp_claudeai;
 mod mcp_registry;
 mod memory_file_detection;
 mod messages;
+mod model_catalog;
 mod model_runtime;
 mod model_tiers;
 mod native_installer;
@@ -340,6 +342,17 @@ fn refusal_line(line: &str, red: bool) -> String {
     }
 }
 
+/// The one translation of the deprecated `--thinking enabled` flag into an
+/// effort value. It applies only when no `--effort` was given; the wire value
+/// still comes from `ModelRuntime::request_effort`, which layers
+/// `CLAUDE_CODE_EFFORT_LEVEL` over the session preference. Seeding
+/// `options.effort` with this before the runtime is built keeps the later
+/// `registry.effort = models.request_effort()` refresh from overwriting it
+/// with a different answer.
+fn thinking_implied_effort(options: &Options) -> Option<&'static str> {
+    (options.effort.is_none() && options.thinking.as_deref() == Some("enabled")).then_some("high")
+}
+
 fn busy_effort_mirror(
     client: &ApiClient,
     registry: &ToolRegistry,
@@ -369,6 +382,7 @@ fn sync_busy_effort(
     let Some(live) = registry.live_controls.clone() else {
         return Ok(());
     };
+    let before = registry.effort.clone();
     let mode = live.effort.commit(|level| -> Result<()> {
         models.set_effort_level(options, level)?;
         registry.effort = models.request_effort();
@@ -377,6 +391,13 @@ fn sync_busy_effort(
     })?;
     if let Some(mode) = mode {
         registry.thinking_mode = Some(mode);
+    }
+    if registry.effort != before {
+        // An explicit `/effort` level change (queued while a turn was busy)
+        // revokes a remembered gateway rejection so the next request asks for
+        // the level again. A bare thinking toggle does not, because the level
+        // is unchanged.
+        client.clear_effort_rejections();
     }
     refresh_busy_effort(client, registry);
     Ok(())
@@ -390,6 +411,12 @@ fn main() {
         std::process::exit(code);
     }
     diagnostics::install_panic_hook();
+    // Attach the default file sink as early as possible so the events queued
+    // before this point are replayed into it. A missing config dir or unwritable
+    // log is non-fatal: the in-memory ring and the bounded queue keep working.
+    if let Ok(config_dir) = auth::config_dir() {
+        error_log::attach_default_file_sink(config_dir.join("error.log"));
+    }
     let result = run();
     // `disposeDebugLogging` (`debug.ts:190-194`): flush the buffered writer on
     // every normal return. Fast paths that call `process::exit` still bypass
@@ -2691,6 +2718,17 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     if options.effort.is_none() {
         options.effort = agent_selection.effort.clone();
     }
+    // `--thinking enabled` is the deprecated explicit opt-in and has always
+    // meant high effort in this port. Seed it here — after the agent's own
+    // preference but before `ModelRuntime` reads `options.effort` — so the
+    // single `request_effort()` resolution carries it to the wire instead of
+    // the later registry refresh overwriting the startup value. An explicit
+    // `--effort` (including `none`/`auto`) or `CLAUDE_CODE_EFFORT_LEVEL` still
+    // outranks this default.
+    if options.effort.is_none() {
+        let implied = thinking_implied_effort(&options).map(str::to_owned);
+        options.effort = implied;
+    }
     let agent_initial_prompt = agent_selection.initial_prompt.clone();
     if agent_selection.agent_type.is_some() {
         session_state.save()?;
@@ -4201,6 +4239,11 @@ fn install_child_runner(
             &model_settings,
             &settings,
         ))
+        // Production children run under bounded resources. The runner used to
+        // construct an unbounded runtime monitor and no turn fallback, so a
+        // runaway child could spawn tools indefinitely.
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits::default())
+        .with_default_max_turns(Some(100))
         .with_mcp_servers(registry.mcp_entries.clone())
         .with_headers_helper_context(registry.headers_helper)
         // The session's hook set. Legacy's child shares
@@ -6979,6 +7022,9 @@ fn handle_action(
                 "auto" | "unset" => {
                     models.set_effort_level(options, None)?;
                     registry.effort = models.request_effort();
+                    // An explicit effort change revokes a cached gateway
+                    // rejection so `status` and the next request agree.
+                    client.clear_effort_rejections();
                     if env.is_some() {
                         println!("Cleared the session effort setting. {}", describe(registry));
                     } else {
@@ -6989,6 +7035,7 @@ fn handle_action(
                     let saved = models.set_effort_level(options, Some(&lower))?;
                     registry.effort = models.request_effort();
                     registry.rich = true;
+                    client.clear_effort_rejections();
                     if env.is_some() {
                         let action = if saved { "Saved" } else { "Session-only" };
                         println!("{action} effort setting: {lower}. {}", describe(registry));
@@ -14334,11 +14381,7 @@ impl ToolRegistry {
                 .map(commands::normalize_effort)
                 .transpose()?
                 .flatten()
-                .or_else(|| match options.thinking.as_deref() {
-                    Some("enabled") => Some("high".into()),
-                    Some("adaptive") | Some("disabled") | None => None,
-                    Some(_) => unreachable!("thinking was validated"),
-                }),
+                .or_else(|| thinking_implied_effort(options).map(str::to_owned)),
             thinking_mode,
             thinking_budget_tokens,
             // Legacy has no default turn ceiling: `--max-turns` is optional and
@@ -23710,6 +23753,7 @@ mod command_queue_turn_tests {
     /// budget from every model — the non-adaptive leg below fails in that world.
     #[test]
     fn max_thinking_tokens_reach_the_anthropic_wire_per_model_capability() {
+        let _env = crate::test_support::process_env_guard();
         // Adaptive-capable model: the budget is dropped, `{type:'adaptive'}` is
         // sent, and `max_tokens` is generous enough that a budget form WOULD have
         // been representable — so this is not passing merely because 2048 does
@@ -25184,16 +25228,16 @@ mod coststatus_lane_r132_tests {
         // the definition's prompt/model (`src/main.tsx:2059-2121`).
         let cli = resolve_main_thread_agent(Some("researcher"), None, Some("reviewer"), &roster);
         assert_eq!(cli.agent_type.as_deref(), Some("researcher"));
-        assert_eq!(cli.model_override, None);
-        assert_eq!(cli.model_tier, Some(model_tiers::ModelTier::Fast));
+        assert_eq!(cli.model_override.as_deref(), Some("haiku"));
+        assert_eq!(cli.model_tier, None);
         assert_eq!(cli.system_prompt.as_deref(), Some("Research deeply"));
 
         // No CLI/settings agent: restore the resumed `agentSetting`
         // (`sessionRestore.ts:200-242`).
         let resumed = resolve_main_thread_agent(None, None, Some("researcher"), &roster);
         assert_eq!(resumed.agent_type.as_deref(), Some("researcher"));
-        assert_eq!(resumed.model_override, None);
-        assert_eq!(resumed.model_tier, Some(model_tiers::ModelTier::Fast));
+        assert_eq!(resumed.model_override.as_deref(), Some("haiku"));
+        assert_eq!(resumed.model_tier, None);
 
         // An explicit user model wins over the agent's model.
         let user_model =

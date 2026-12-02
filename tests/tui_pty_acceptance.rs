@@ -5413,7 +5413,7 @@ fn resized_pinned_live_review_cancels_without_sending_the_busy_draft() {
         |v| {
             pinned(v)
                 && !v.contains(&lines[anchor - 1])
-                && composer_row(v, '>', DRAFT)
+                && composer_row(v, '❯', DRAFT)
                 && v.matches(DRAFT).count() == 1
         },
     );
@@ -5644,7 +5644,7 @@ fn assert_live_review(tag: &str, size: PtySize) {
     capture.wait(
         &mut session,
         "only explicitly typed text entered the busy draft",
-        |v| composer_row(v, '>', DRAFT),
+        |v| composer_row(v, '❯', DRAFT),
     );
     assert_no_prompt_request(&extra, "before SSE completion");
     provider.release_final();
@@ -6500,7 +6500,7 @@ fn assistant_markdown_matches_in_live_output_committed_history_and_ctrl_o() {
     assert_answer(&live, "live band", false, false);
     session.write_input(DRAFT.as_bytes()).unwrap();
     capture.wait(&mut session, "busy editor before final batch", |view| {
-        composer_row(view, '>', DRAFT)
+        composer_row(view, '❯', DRAFT)
     });
 
     provider.release_final();
@@ -6741,7 +6741,7 @@ fn resizing_during_delayed_sse_preserves_the_question_answer_and_editable_draft(
     assert!(request["messages"].to_string().contains(QUESTION));
 
     session.write_input(DRAFT.as_bytes()).unwrap();
-    let before = capture.wait(&mut session, "busy draft", |v| composer_row(v, '>', DRAFT));
+    let before = capture.wait(&mut session, "busy draft", |v| composer_row(v, '❯', DRAFT));
     let visible_once = |v: &str, draft: &str| {
         for text in [QUESTION, FIRST, draft] {
             assert_eq!(v.matches(text).count(), 1, "expected one {text:?}:\n{v}");
@@ -6755,7 +6755,7 @@ fn resizing_during_delayed_sse_preserves_the_question_answer_and_editable_draft(
     session.write_input(PROBE.as_bytes()).unwrap();
     let marked = format!("{DRAFT}{PROBE}");
     let after = capture.wait(&mut session, "busy draft after resize", |v| {
-        composer_row(v, '>', &marked)
+        composer_row(v, '❯', &marked)
     });
     visible_once(&after, &marked);
     assert_eq!(
@@ -6765,7 +6765,7 @@ fn resizing_during_delayed_sse_preserves_the_question_answer_and_editable_draft(
     );
     session.write_input(b"\x7f").unwrap();
     let restored = capture.wait(&mut session, "remove resize probe", |v| {
-        composer_row(v, '>', DRAFT) && !v.contains(PROBE)
+        composer_row(v, '❯', DRAFT) && !v.contains(PROBE)
     });
     visible_once(&restored, DRAFT);
 
@@ -7004,14 +7004,14 @@ fn queued_followup_keeps_the_composer_live_across_both_replies() {
     });
     session.write_input("\r问题二".as_bytes()).unwrap();
     capture.wait(&mut session, "type immediately after sending", |v| {
-        v.contains("第一段") && composer_row(v, '>', "问题二")
+        v.contains("第一段") && composer_row(v, '❯', "问题二")
     });
     let second = DelayedSseProvider::on_listener(listener, "第二段", "已完成");
     session.write_input(b"\r").unwrap();
     capture.wait(
         &mut session,
         "follow-up queued and editor still visible",
-        |v| v.contains("queued for next turn") && composer_row(v, '>', ""),
+        |v| v.contains("queued for next turn") && composer_row(v, '❯', ""),
     );
     first.release_final();
     capture.wait(&mut session, "queued provider turn started", |v| {
@@ -7019,7 +7019,7 @@ fn queued_followup_keeps_the_composer_live_across_both_replies() {
     });
     session.write_input("A中C\x1b[DB".as_bytes()).unwrap();
     let live = capture.wait(&mut session, "edit inside a queued turn", |v| {
-        composer_row(v, '>', "A中BC") && v.contains("第二段")
+        composer_row(v, '❯', "A中BC") && v.contains("第二段")
     });
     assert!(
         live.contains("第一段已完成") && live.contains("问题二"),
@@ -7037,7 +7037,7 @@ fn queued_followup_keeps_the_composer_live_across_both_replies() {
                     && screen
                         .lines()
                         .nth(y)
-                        .is_some_and(|line| composer_row(line, '>', "A中BC"))
+                        .is_some_and(|line| composer_row(line, '❯', "A中BC"))
             }
         ),
         "the cursor must stay between B and C on the editable row"
@@ -7255,7 +7255,7 @@ fn busy_f6_multiline_draft_folds_into_the_idle_editor_without_auto_submitting() 
     let paste = format!("\x1b[200~{FIRST}\r\n{SECOND}\x1b[201~");
     session.write_input(paste.as_bytes()).unwrap();
     capture.wait(&mut session, "pasted draft held while streaming", |v| {
-        v.contains(MULTILINE_HINT) && draft_lines(v, '>', &[FIRST, SECOND])
+        v.contains(MULTILINE_HINT) && draft_lines(v, '❯', &[FIRST, SECOND])
     });
     assert_no_prompt_request(&follow, "after paste while SSE was held");
     session.write_input(b"\rbusy-tail").unwrap();

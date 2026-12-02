@@ -403,12 +403,24 @@ impl FileHistory {
             tracked_file_backups: backups,
             timestamp: now_millis(),
         });
+        let mut evicted_backups = Vec::new();
         if self.snapshots.len() > MAX_SNAPSHOTS {
             let drop_count = self.snapshots.len() - MAX_SNAPSHOTS;
-            self.snapshots.drain(..drop_count);
+            for snapshot in self.snapshots.drain(..drop_count) {
+                evicted_backups.extend(
+                    snapshot
+                        .tracked_file_backups
+                        .into_values()
+                        .filter_map(|backup| backup.backup_file_name),
+                );
+            }
         }
         self.snapshot_sequence = self.snapshot_sequence.saturating_add(1);
-        self.save_manifest()
+        self.save_manifest()?;
+        // Persist first, then delete: a concurrent reader of the manifest never
+        // sees a snapshot whose backup file was removed ahead of it.
+        self.prune_unreferenced_backups(&evicted_backups);
+        Ok(())
     }
 
     /// Capture the current contents of `file_path` before a write.
@@ -774,6 +786,52 @@ impl FileHistory {
                 )
             })?;
         Ok(())
+    }
+
+    /// Delete the backup files of snapshots just evicted from the manifest.
+    ///
+    /// Eviction only drains the oldest snapshots from memory; without this the
+    /// backup directory grows without bound. `evicted` is exactly the set of
+    /// file names owned by the drain, and a name is removed only when no
+    /// retained snapshot still references it. The referenced set is computed
+    /// from [`Self::snapshots`] *after* the drain and after
+    /// [`Self::save_manifest`] has committed, so:
+    ///
+    /// * a file still named by any retained snapshot — including the snapshot
+    ///   a rewind is about to restore — is never removed;
+    /// * files outside the evicted set (including `manifest.json`) are never
+    ///   touched;
+    /// * a removal failure cannot leave the manifest pointing at a missing
+    ///   file, because that file was not referenced by the manifest to begin
+    ///   with.
+    ///
+    /// A failed removal is logged and leaves an orphan file on disk; it must
+    /// not turn a successful snapshot into an error or touch the manifest.
+    fn prune_unreferenced_backups(&self, evicted: &[String]) {
+        let referenced: BTreeSet<&str> = self
+            .snapshots
+            .iter()
+            .flat_map(|snapshot| snapshot.tracked_file_backups.values())
+            .filter_map(|backup| backup.backup_file_name.as_deref())
+            .collect();
+        let mut seen = BTreeSet::new();
+        for name in evicted {
+            if name.as_str() == MANIFEST_FILE
+                || referenced.contains(name.as_str())
+                || !seen.insert(name.as_str())
+            {
+                continue;
+            }
+            let path = self.backup_path(name);
+            if let Err(error) = fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "Warning: could not prune unreferenced file-history backup {}: {error}",
+                        path.display()
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1691,10 +1749,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().join("work");
         fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("notes.txt");
+        fs::write(&file, "before\n").unwrap();
         let mut history = history(root.path(), &cwd);
         history.snapshot("one").unwrap();
+        history.track_edit(&file).unwrap();
         let manifest_path = root
             .path()
+            .join("config")
             .join("file-history")
             .join(history.session_id())
             .join("manifest.json");
@@ -1722,6 +1784,20 @@ mod tests {
 
         permissions.set_readonly(false);
         fs::set_permissions(&manifest_path, permissions).unwrap();
+
+        // Regression: a failed manifest commit must not disturb the backup
+        // still referenced by the committed snapshot. In particular the GC that
+        // runs after a successful snapshot must never delete the v1 file just
+        // because a later snapshot was attempted. Rewinding `one` still
+        // restores the pre-edit bytes.
+        fs::write(&file, "after\n").unwrap();
+        let report = history.rewind("one").unwrap();
+        assert_eq!(report.files_changed, vec![file.clone()]);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "before\n",
+            "rewind after a failed manifest commit must restore the tracked file"
+        );
     }
 
     #[test]
@@ -1934,5 +2010,108 @@ mod tests {
         assert_eq!(history.snapshots().len(), 1);
         assert!(history.snapshots()[0].tracked_file_backups.is_empty());
         assert_eq!(history.tracked_files().count(), 0);
+    }
+
+    /// Eviction drains the oldest in-memory snapshots; the backup files those
+    /// snapshots alone referenced must be deleted too, or the directory grows
+    /// without bound. Every file still named by the retained manifest has to
+    /// survive.
+    #[test]
+    fn eviction_prunes_backup_files_not_referenced_by_the_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("work");
+        fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("tracked.txt");
+        fs::write(&file, "version 0\n").unwrap();
+
+        let mut history = history(root.path(), &cwd);
+        history.snapshot("turn-0").unwrap();
+        history.track_edit(&file).unwrap();
+
+        let total = MAX_SNAPSHOTS + 25;
+        for index in 1..=total {
+            fs::write(&file, format!("version {index}\n")).unwrap();
+            history.snapshot(format!("turn-{index}")).unwrap();
+        }
+
+        let backup_dir = history.backup_dir();
+        let files: BTreeSet<String> = fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_type()
+                    .map(|kind| kind.is_file())
+                    .unwrap_or(false)
+            })
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != MANIFEST_FILE)
+            .collect();
+        let referenced: BTreeSet<String> = history
+            .snapshots()
+            .iter()
+            .flat_map(|snapshot| snapshot.tracked_file_backups.values())
+            .filter_map(|backup| backup.backup_file_name.clone())
+            .collect();
+
+        assert_eq!(history.snapshots().len(), MAX_SNAPSHOTS);
+        assert!(
+            files.len() <= MAX_SNAPSHOTS,
+            "backup files must stay bounded by the retained snapshots: {} files",
+            files.len()
+        );
+        assert_eq!(
+            files, referenced,
+            "the disk must hold exactly the backups the manifest references"
+        );
+        for name in &referenced {
+            assert!(
+                backup_dir.join(name).is_file(),
+                "a referenced backup was pruned: {name}"
+            );
+        }
+        // `turn-0` was the first evicted snapshot; its unique version-1 file
+        // has no remaining reference and must be gone.
+        assert!(!backup_dir.join(backup_file_name(&file, 1)).exists());
+    }
+
+    /// An unchanged tracked file reuses its earlier backup, so an old snapshot
+    /// may be the only explicit owner of a file that a *retained* snapshot also
+    /// names. Dropping the old snapshot must not delete that shared file:
+    /// the retained manifest still references it and rewind needs it.
+    #[test]
+    fn eviction_keeps_a_backup_still_referenced_by_a_retained_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("work");
+        fs::create_dir_all(&cwd).unwrap();
+        let file = cwd.join("tracked.txt");
+        fs::write(&file, "unchanged\n").unwrap();
+
+        let mut history = history(root.path(), &cwd);
+        history.snapshot("turn-0").unwrap();
+        history.track_edit(&file).unwrap();
+        for index in 1..=MAX_SNAPSHOTS {
+            history.snapshot(format!("turn-{index}")).unwrap();
+        }
+
+        let backup_name = history.snapshots()[0].tracked_file_backups["tracked.txt"]
+            .backup_file_name
+            .clone()
+            .expect("first turn backup");
+        let backup_dir = history.backup_dir();
+        let files: Vec<String> = fs::read_dir(&backup_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name != MANIFEST_FILE)
+            .collect();
+        assert_eq!(files, vec![backup_name.clone()]);
+        assert!(backup_dir.join(&backup_name).is_file());
+
+        // The shared v1 backup is still usable for a retained snapshot.
+        fs::write(&file, "edited\n").unwrap();
+        let report = history.rewind("turn-1").unwrap();
+        assert_eq!(report.files_changed, vec![file.clone()]);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "unchanged\n");
     }
 }

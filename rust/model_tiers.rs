@@ -105,6 +105,9 @@ fn alias_value(value: &str, declared_tier: Option<ModelTier>) -> Option<ModelAli
     if let Some(tier) = ModelTier::parse(value) {
         return Some(ModelAliasTarget::Tier(tier));
     }
+    if let Some(role) = role_alias(value) {
+        return Some(role);
+    }
     if let Some(target) = legacy_alias(value) {
         return Some(target);
     }
@@ -114,15 +117,30 @@ fn alias_value(value: &str, declared_tier: Option<ModelTier>) -> Option<ModelAli
     })
 }
 
-/// Resolve an alias in provider-independent order: explicit user aliases,
-/// current capability names, then the isolated legacy-name compatibility table.
+/// Resolve a global CLI/model-runtime alias. This is the single compatibility
+/// boundary for legacy family names; Agent definitions resolve only
+/// [`configured_alias`] so their `model` field stays opaque.
 pub(crate) fn model_alias(settings: &Value, name: &str) -> Option<ModelAliasTarget> {
     configured_alias(settings, name).or_else(|| {
         let name = name.trim();
         ModelTier::parse(name)
             .map(ModelAliasTarget::Tier)
+            .or_else(|| role_alias(name))
             .or_else(|| legacy_alias(name))
     })
+}
+
+/// Role aliases describe intent, not a vendor model family.
+fn role_alias(reference: &str) -> Option<ModelAliasTarget> {
+    match split_context_suffix(reference)
+        .0
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "best" => Some(ModelAliasTarget::Best),
+        "plan" => Some(ModelAliasTarget::Plan),
+        _ => None,
+    }
 }
 
 /// Find the capability declared for a concrete deployment. This keeps command
@@ -245,7 +263,12 @@ fn legacy_capability_for_vendor_id(reference: &str) -> Option<ModelAliasTarget> 
     if !family_prefix && !vendor_id {
         return None;
     }
-    family_from_tokens(&base).map(ModelAliasTarget::Tier)
+    // A versioned vendor ID is a concrete deployment, not an alias for the
+    // tier default. Keep its text and attach the inferred capability.
+    family_from_tokens(&base).map(|tier| ModelAliasTarget::Model {
+        model: split_context_suffix(reference).0.trim().to_owned(),
+        tier: Some(tier),
+    })
 }
 
 /// Older first-party Quality IDs that legacy may remap. The provider adapter
@@ -376,7 +399,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_parsing_stays_canonical_while_legacy_roles_are_explicit() {
+    fn capability_parsing_stays_canonical_and_roles_are_explicit() {
         assert_eq!(ModelTier::parse("BALANCE"), Some(ModelTier::Balance));
         assert_eq!(ModelTier::parse("sonnet"), None);
         assert_eq!(
@@ -384,8 +407,19 @@ mod tests {
             Some(ModelAliasTarget::Best)
         );
         assert_eq!(
+            model_alias(&json!({}), "plan"),
+            Some(ModelAliasTarget::Plan)
+        );
+        // The global alias boundary still understands legacy family names for
+        // CLI/model-runtime compatibility. Agent definitions do not: they use
+        // `configured_alias` and keep `model` opaque.
+        assert_eq!(
             model_alias(&json!({}), "opusplan"),
             Some(ModelAliasTarget::Plan)
+        );
+        assert_eq!(
+            model_alias(&json!({}), "sonnet"),
+            Some(ModelAliasTarget::Tier(ModelTier::Balance))
         );
     }
 }

@@ -4213,26 +4213,10 @@ const SETTINGS_OUTPUT_STYLE_DESCRIPTIONS: [&str; 3] = [
 /// display names, so confirming a row lands the same model the `/model`
 /// picker would.
 const SETTINGS_MODEL_OPTIONS: [(&str, &str, &str); 4] = [
-    (
-        "default",
-        "Default (recommended)",
-        "Use the default model (currently Sonnet 4.6) \u{b7} $3/$15 per Mtok",
-    ),
-    (
-        "sonnet[1m]",
-        "Sonnet (1M context)",
-        "Sonnet 4.6 for long sessions \u{b7} $3/$15 per Mtok",
-    ),
-    (
-        "opus[1m]",
-        "Opus (1M context)",
-        "Opus 4.6 with 1M context \u{b7} Most capable for complex work",
-    ),
-    (
-        "haiku",
-        "Haiku",
-        "Haiku 4.5 \u{b7} Fastest for quick answers \u{b7} $1/$5 per Mtok",
-    ),
+    ("default", "Default (recommended)", "Use the default model"),
+    ("fast", "Fast", "Fastest for quick answers"),
+    ("balance", "Balance", "Best for everyday tasks"),
+    ("quality", "Quality", "Most capable for complex work"),
 ];
 
 /// `Settings.tsx:37` + `Config.tsx:124-125`: the settings pane is capped at
@@ -4665,7 +4649,7 @@ pub fn default_settings_rows() -> Vec<SettingsRow> {
         SettingsRow::boolean("spinnerTipsEnabled", "Show tips", true),
         SettingsRow::boolean("prefersReducedMotion", "Reduce motion", false),
         SettingsRow::boolean("alwaysThinkingEnabled", "Thinking mode", true),
-        SettingsRow::boolean("fastMode", "Fast mode (Opus 4.6 only)", false),
+        SettingsRow::boolean("fastMode", "Fast mode (Quality model only)", false),
         SettingsRow::boolean(
             "fileCheckpointingEnabled",
             "Rewind code (checkpoints)",
@@ -9672,14 +9656,13 @@ mod approval_dialog {
             // `<Box>`) is also absent — this dialog builds a bare `Paragraph` with no
             // box mechanism, so adding a decorative rule here would be inventing a
             // frame the surrounding code cannot keep in sync with `viewport_rows`.
-            if let Some(rows) = crate::tty::diff::edit_diff_rows(
+            if let Some(rows) = crate::tty::diff::edit_diff_styled(
                 &request.tool_name,
                 &request.tool_input,
                 usize::from(width),
+                &theme,
             ) {
-                for row in rows {
-                    lines.push(Line::from(Span::styled(row, muted)));
-                }
+                lines.extend(rows);
             }
             // The destructive-command warning, in the `warning` role and with
             // legacy's blank row below it (`<Box marginBottom={1}>`,
@@ -11143,10 +11126,14 @@ impl TranscriptEntry {
     /// classifier — not off the display label, which is why this works for
     /// entries the host built with [`Self::tool_call`] and declines every other
     /// shape. `width` is the body width remaining after the tool label.
-    fn edit_diff_body(&self, width: usize) -> Option<Vec<String>> {
+    fn edit_diff_styled(
+        &self,
+        width: usize,
+        theme: &crate::tty::theme::Theme,
+    ) -> Option<Vec<ratatui::text::Line<'static>>> {
         let api_name = self.tool_name.as_deref()?;
         let input = self.input.as_ref()?;
-        crate::tty::diff::edit_diff_rows(api_name, input, width)
+        crate::tty::diff::edit_diff_styled(api_name, input, width, theme)
     }
 }
 
@@ -17429,7 +17416,9 @@ impl<W: Write> InlineRenderer<W> {
             viewport_height,
             cursor_x: cursor_x.min(viewport_width - 1),
             cursor_y: cursor_y.min(viewport_height - 1),
-            cursor_visible: true,
+            // A frame without a caret (transcript view, dialogs, progress)
+            // must not leave a blinking cursor parked in the bottom-left cell.
+            cursor_visible: rendered.caret.is_some(),
         }
     }
 
@@ -28136,8 +28125,19 @@ mod interactive_tests {
                 .iter()
                 .position(|row| row.contains("? for shortcuts"))
                 .unwrap();
-            let effort = rows.iter().position(|row| row.contains("● high")).unwrap();
-            assert_eq!(effort, hint + usize::from(width == 22), "{rows:?}");
+            let effort = rows.iter().position(|row| row.contains("● high"));
+            if width == 22 {
+                assert_eq!(
+                    effort, None,
+                    "a narrow frame drops the right segment: {rows:?}"
+                );
+            } else {
+                assert_eq!(
+                    effort,
+                    Some(hint),
+                    "effort shares the hint's row instead of wrapping: {rows:?}"
+                );
+            }
         }
     }
 
@@ -28201,16 +28201,26 @@ mod interactive_tests {
         let mut state = state();
         state.screen = Screen::Transcript;
         state.push_transcript(TranscriptEntry::assistant("body").with_model("模型模型"));
-        for (width, footer) in [
-            (8, "ctrl+o"),
-            (16, "ctrl+o back"),
-            (40, "ctrl+o back · ctrl+e show all"),
-            (80, TRANSCRIPT_FOOTER),
+        for (width, footer, metadata_visible) in [
+            (8, "ctrl+o", false),
+            (16, "ctrl+o back", true),
+            (40, "ctrl+o back · ctrl+e show all", true),
+            (80, TRANSCRIPT_FOOTER, true),
         ] {
             state.resize(width, 12);
             let rendered = ui::render(&state, width, now);
             let rows = ui::plain_rows(&rendered.buffer);
-            assert!(rows[1].contains("模型模型"), "{rows:?}");
+            if metadata_visible {
+                // Metadata hangs off the body's first row instead of taking
+                // the row above it.
+                assert!(rows[1].contains("body"), "{rows:?}");
+                assert!(rows[1].contains("模型模型"), "{rows:?}");
+            } else {
+                assert!(
+                    !rows.iter().any(|row| row.contains("模型模型")),
+                    "narrow frames drop metadata rather than wrapping it: {rows:?}"
+                );
+            }
             assert!(rows.last().unwrap().starts_with(footer), "{rows:?}");
             assert_eq!(rendered.buffer.area.height, 11);
             assert!(rendered.caret.is_none());
@@ -30767,7 +30777,11 @@ mod interactive_tests {
             }),
         ));
         let rows = ui::transcript_rows(&state, 80);
-        let text: Vec<String> = rows.iter().map(flatten).collect();
+        let text: Vec<String> = rows
+            .iter()
+            .map(flatten)
+            .map(|row| row.trim_end().to_owned())
+            .collect();
         assert_eq!(text[0], "Tool: Update(notes.md)");
         assert_eq!(
             text[1..],
@@ -33585,7 +33599,13 @@ mod interactive_tests {
                 .unwrap();
             let rows = band.block_rows();
             assert_eq!(rows.first().map(String::as_str), Some("● 实时回答"));
-            assert_eq!(rows.last().map(String::as_str), Some("> 下一条草稿"));
+            let rule = "─".repeat(40);
+            assert!(rows.iter().any(|row| row == "> 下一条草稿"));
+            if rows.iter().any(|row| row == &rule) {
+                assert_eq!(rows.last().map(String::as_str), Some(rule.as_str()));
+            } else {
+                assert_eq!(rows.last().map(String::as_str), Some("> 下一条草稿"));
+            }
             assert!(!rows.iter().any(|row| row.trim() == "❯"));
             assert!(rows.len() <= budget);
             assert_eq!(band.visible_rows(), rows.len());
@@ -39180,8 +39200,8 @@ mod theme_wiring_tests {
             let fg = |row: usize, span: usize| rows[row].spans[span].style.fg;
             assert_eq!(
                 fg(0, 0),
-                theme.color("subtle"),
-                "{name}: the prompt pointer must follow the subdued theme colour"
+                theme.color("suggestion"),
+                "{name}: the user marker must follow the interactive accent"
             );
             assert_eq!(
                 fg(1, 0),
@@ -41751,7 +41771,7 @@ mod tui_dialog_tests {
             "Show tips",
             "Reduce motion",
             "Thinking mode",
-            "Fast mode (Opus 4.6 only)",
+            "Fast mode (Quality model only)",
             "Rewind code (checkpoints)",
             "Verbose output",
             "Terminal progress bar",

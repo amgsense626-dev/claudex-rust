@@ -3,7 +3,7 @@ use std::{ops::Range, time::Instant};
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
@@ -179,9 +179,9 @@ impl TranscriptRow {
         }
     }
 
-    fn clipped(&self, width: usize) -> Self {
+    fn clipped(&self, width: usize, ellipsis: Style) -> Self {
         Self {
-            line: trim_line(&self.line, width),
+            line: trim_line_with_style(&self.line, width, ellipsis),
             linkable: self.linkable,
             copy: self.copy,
         }
@@ -191,7 +191,9 @@ impl TranscriptRow {
         if self.line.width() <= width {
             self.line.to_string()
         } else {
-            trim_line(&self.line, width).to_string()
+            // Text only: the caller discards the spans, so the ellipsis needs
+            // no palette and this path never touches the process theme.
+            trim_line_with_style(&self.line, width, Style::default()).to_string()
         }
     }
 }
@@ -222,7 +224,7 @@ pub(super) fn render_with_transcript_rows(
         };
         return fit_to_viewport(
             dialog,
-            surface_row_limit(state),
+            LayoutPlan::for_state(state).limit,
             state.overlay_scroll,
             paging_keys,
         );
@@ -246,59 +248,86 @@ pub(super) fn render_with_transcript_rows(
 
 fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
     let width = width.max(1);
-    let limit = surface_row_limit(state);
+    let limit = LayoutPlan::for_state(state).limit;
     let dialog_height = state.size.1.min((limit + 1) as u16);
     let indent = if width >= 12 { 2 } else { 0 };
-    let rule = |rendered| {
-        if limit < 4 {
-            rendered
-        } else {
-            prepend_rule(rendered, width, dim_style(state))
-        }
-    };
-    let pane = |dialog| rule(indent_rendered(dialog, width, indent));
+    // One rule decision for every modal: `limit < 4` cannot afford the blank
+    // row plus rule doge's `Pane` adds above a dialog.
+    let rule = (limit >= 4).then_some(dim_style(state));
+    // Every modal is painted through the shared shell. `inset == 0`/`rule ==
+    // None` leaves dialogs that own their header (pickers, search, the plugin
+    // manager) byte-for-byte unchanged; the pane dialogs get the same rule and
+    // left edge from one place instead of each re-deriving it.
     if let Some(manager) = &state.plugin_manager {
-        return Some(manager.render(width, &state.theme));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            manager.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.feedback_dialog {
-        return Some(dialog.render(width, &state.theme));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.diff_dialog {
-        return Some(rule(dialog.render(width, &state.theme)));
+        return Some(design::modal_shell(width, 0, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.stats_dialog {
-        return Some(rule(dialog.render(width, &state.theme)));
+        return Some(design::modal_shell(width, 0, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.add_dir {
-        return Some(dialog.render(width, &state.theme));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.memory_dialog {
-        return Some(pane(dialog.render(width - indent, &state.theme)));
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.skills_dialog {
-        return Some(pane(dialog.render(width - indent, &state.theme)));
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.doctor_dialog {
-        return Some(pane(dialog.render(width - indent, &state.theme)));
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.export_dialog {
-        return Some(pane(dialog.render(width - indent, &state.theme)));
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.permissions_dialog {
-        return Some(pane(dialog.render(width - indent, &state.theme)));
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.hooks_dialog {
-        return Some(pane(dialog.render(width - indent, &state.theme)));
+        return Some(design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.mcp_dialog {
         if dialog.detail_open() || indent == 0 {
-            return Some(dialog.render(width, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                dialog.render(inner, &state.theme)
+            }));
         }
-        let rendered = indent_rendered(dialog.render(width - indent, &state.theme), width, indent);
-        return Some(rule(unindent_last_row(rendered, width)));
+        let rendered = design::modal_shell(width, indent, rule, |inner| {
+            dialog.render(inner, &state.theme)
+        });
+        return Some(unindent_last_row(rendered, width));
     }
     if let Some(manager) = &state.provider_manager {
-        return Some(manager.render(width, &state.theme));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            manager.render(inner, &state.theme)
+        }));
     }
     if state.help_dialog.is_some() || state.settings_dialog.is_some() {
         let cancel = super::keybindings::get_shortcut_display(
@@ -308,10 +337,14 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
             &state.bindings,
         );
         if let Some(dialog) = &state.help_dialog {
-            return Some(dialog.render(width, &cancel, &state.theme, &state.bindings));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                dialog.render(inner, &cancel, &state.theme, &state.bindings)
+            }));
         }
         if let Some(dialog) = &state.settings_dialog {
-            return Some(dialog.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                dialog.render(inner, &cancel, &state.theme)
+            }));
         }
     }
     if state.config_editor.is_some()
@@ -332,39 +365,54 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
             &state.bindings,
         );
         if let Some(editor) = &state.config_editor {
-            return Some(editor.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                editor.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(editor) = &state.theme_editor {
-            return Some(rule(editor.render(
-                width,
-                &cancel,
-                &state.theme,
-                &state.bindings,
-            )));
+            return Some(design::modal_shell(width, 0, rule, |inner| {
+                editor.render(inner, &cancel, &state.theme, &state.bindings)
+            }));
         }
         if let Some(editor) = &state.permissions_editor {
-            return Some(editor.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                editor.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(editor) = &state.hooks_menu {
-            return Some(editor.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                editor.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(menu) = &state.agents_menu {
-            return Some(menu.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                menu.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(menu) = &state.mcp_menu {
-            return Some(menu.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                menu.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(editor) = &state.teleport_picker {
-            return Some(editor.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                editor.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(picker) = &state.tasks_picker {
-            return Some(picker.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                picker.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(dialog) = &state.setup_dialog {
-            return Some(dialog.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                dialog.render(inner, &cancel, &state.theme)
+            }));
         }
         if let Some(picker) = &state.ide_picker {
-            return Some(picker.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                picker.render(inner, &cancel, &state.theme)
+            }));
         }
     }
     if state.session_picker.is_some() || state.rewind_picker.is_some() {
@@ -375,10 +423,14 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
             &state.bindings,
         );
         if let Some(picker) = &state.session_picker {
-            return Some(picker.render(width, dialog_height, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                picker.render(inner, dialog_height, &cancel, &state.theme)
+            }));
         }
         if let Some(picker) = &state.rewind_picker {
-            return Some(picker.render(width, &cancel, &state.theme));
+            return Some(design::modal_shell(width, 0, None, |inner| {
+                picker.render(inner, &cancel, &state.theme)
+            }));
         }
     }
     if let Some(picker) = &state.model_picker {
@@ -388,21 +440,27 @@ fn render_dialog(state: &InteractiveState, width: u16) -> Option<Rendered> {
             "Esc",
             &state.bindings,
         );
-        return Some(picker.render_with_theme(
-            width,
-            if state.exit.pending {
-                state.status.as_deref().unwrap_or(&shortcut)
-            } else {
-                &shortcut
-            },
-            &state.theme,
-        ));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            picker.render_with_theme(
+                inner,
+                if state.exit.pending {
+                    state.status.as_deref().unwrap_or(&shortcut)
+                } else {
+                    &shortcut
+                },
+                &state.theme,
+            )
+        }));
     }
     if let Some(picker) = &state.model_tier {
-        return Some(picker.render(width, &state.theme));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            picker.render(inner, &state.theme)
+        }));
     }
     if let Some(dialog) = &state.global_search {
-        return Some(dialog.render_with_theme(width, dialog_height, &state.theme));
+        return Some(design::modal_shell(width, 0, None, |inner| {
+            dialog.render_with_theme(inner, dialog_height, &state.theme)
+        }));
     }
     None
 }
@@ -420,6 +478,33 @@ fn surface_row_limit(state: &InteractiveState) -> usize {
         available - history_rows
     } else {
         available
+    }
+}
+
+/// The inline surface's row budget, derived in one place so [`render`] and
+/// [`viewport_height`] cannot disagree about how many rows the frame occupies.
+///
+/// When rows are scarce the order of sacrifice is, highest priority first:
+/// transcript, status, composer, progress, footer, header. The status row and
+/// the composer's frame are therefore the last body chrome dropped.
+///
+/// TODO(layout): move the per-section split currently derived inside
+/// [`prompt_layout`] (`input_budget`, `progress_rows`, `panel_rows`,
+/// `footer_budget`) onto this type. Until then those caps are still computed by
+/// the renderer, but they are fed by the same `limit` this plan hands out.
+struct LayoutPlan {
+    /// Rows the whole inline surface may occupy.
+    limit: usize,
+    /// Rows the composer may grow to before it starts windowing.
+    input_rows: usize,
+}
+
+impl LayoutPlan {
+    fn for_state(state: &InteractiveState) -> Self {
+        Self {
+            limit: surface_row_limit(state),
+            input_rows: input_line_budget(state.size.1),
+        }
     }
 }
 
@@ -499,9 +584,10 @@ fn prompt_layout(
     width: u16,
     now: Instant,
 ) -> (Vec<Line<'static>>, Option<(u16, u16)>, usize) {
-    let limit = surface_row_limit(state);
+    let plan = LayoutPlan::for_state(state);
+    let limit = plan.limit;
     let layout = state.input.visual_layout_for(width, state.chrome);
-    let desired_input_rows = layout.rows.len().min(input_line_budget(state.size.1));
+    let desired_input_rows = layout.rows.len().min(plan.input_rows);
     let progress = progress_lines(state, now, width);
     let panel = panel_lines(state).unwrap_or_default();
     let suggestions = state.chrome && !state.multiline.active() && suggestion_menu_active(state);
@@ -522,10 +608,10 @@ fn prompt_layout(
     let progress_rows = progress.len().min(remaining.saturating_sub(minimum_footer));
     let footer_budget = remaining - progress_rows;
     let input = state.input.text();
-    let footer = if state.help_open {
-        shortcut_menu_lines(state, width, footer_budget)
+    let (footer, wrapped_status_rows) = if state.help_open {
+        (shortcut_menu_lines(state, width, footer_budget), 0)
     } else if suggestions {
-        suggestion_menu_lines(state, width, footer_budget)
+        (suggestion_menu_lines(state, width, footer_budget), 0)
     } else {
         let status_budget = if state.chrome && state.show_welcome && footer_budget > 0 {
             footer_budget.saturating_sub(2).max(1)
@@ -535,6 +621,12 @@ fn prompt_layout(
         status_rows(state, width, status_budget, &input)
     };
     let mut spare = footer_budget - footer.len();
+    // A single-line status row must not hand the row it saved to the welcome
+    // header: keep the header's budget exactly where the wrapped layout left
+    // it.
+    if state.chrome && state.show_welcome {
+        spare = spare.saturating_sub(wrapped_status_rows);
+    }
     let panel_rows = panel.len().min(spare);
     spare -= panel_rows;
     let header = if state.chrome && state.show_welcome && spare > 0 {
@@ -674,124 +766,104 @@ fn prompt_layout(
     (lines, caret, header_rows)
 }
 
-/// Running tools share one visual rail: an animated accent glyph, a readable
-/// tool name and a quiet elapsed time. Compact terminals show fewer calls.
+/// Running tools are part of the shared design system; see
+/// [`design::progress_lines`] for the rail and its budget.
 fn progress_lines(state: &InteractiveState, now: Instant, width: u16) -> Vec<Line<'static>> {
-    let room = usize::from(width.max(1));
-    let indent = design::content_inset(width);
-    let budget = design::progress_row_budget(width).min(super::TOOL_PROGRESS_LINE_BUDGET);
-    let mut active: Vec<_> = state.progress.active().iter().rev().take(budget).collect();
-    active.reverse();
-    let mut lines = Vec::with_capacity(active.len() + 1);
-    for entry in &active {
-        let glyph = if room >= indent + 3 {
-            "◇ ".to_owned()
-        } else {
-            String::new()
-        };
-        let name = entry.tool_name.trim();
-        let name = if name.is_empty() { "Tool" } else { name };
-        let elapsed = format!(" · {:.0}s", entry.elapsed(now));
-        let glyph_width = Span::raw(glyph.as_str()).width();
-        let name_room = room
-            .saturating_sub(indent + glyph_width + Span::raw(elapsed.as_str()).width())
-            .max(1);
-        let visible_name = truncate_to_width(name, name_room);
-        let used = indent + glyph_width + Span::raw(visible_name.as_str()).width();
-        let elapsed = if used + Span::raw(elapsed.as_str()).width() <= room {
-            elapsed
-        } else {
-            String::new()
-        };
-        let line = Line::from(vec![
-            Span::raw(" ".repeat(indent)),
-            Span::styled(
-                glyph,
-                design::message_marker(&state.theme, design::MessageRole::Tool),
-            ),
-            Span::styled(
-                visible_name,
-                design::primary_text(&state.theme).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(elapsed, design::secondary_text(&state.theme)),
-        ]);
-        lines.push(trim_line(&line, room));
-    }
-    let hidden = state.progress.len().saturating_sub(active.len());
-    if hidden > 0 {
-        lines.push(trim_line(
-            &Line::from(Span::styled(
-                format!("{}… {hidden} more running", " ".repeat(indent)),
-                design::secondary_text(&state.theme),
-            )),
-            room,
-        ));
-    }
-    lines
+    design::progress_lines(state, now, width)
 }
 
+/// The status area is one fixed row: leading label, hint, and the optional
+/// right-hand segment (effort, or the multiline position). When the right
+/// segment does not fit it is dropped — never wrapped onto a second row. The
+/// spinner tip remains its own row when the budget can afford it.
+///
+/// The second return value is the number of rows this area *used to* spend
+/// wrapping the right segment. The welcome header subtracts it so its row
+/// budget does not grow when the status row becomes single-line.
 fn status_rows(
     state: &InteractiveState,
     width: u16,
     budget: usize,
     input: &str,
-) -> Vec<Line<'static>> {
+) -> (Vec<Line<'static>>, usize) {
     if budget == 0 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
     let room = usize::from(width);
+    let padding = if state.chrome {
+        design::content_inset(width)
+    } else {
+        0
+    };
+    let status_room = room.saturating_sub(padding);
     if state.multiline.active() {
-        let padding = if state.chrome {
-            design::content_inset(width)
-        } else {
-            0
-        };
-        let hint = super::multiline::hint(room.saturating_sub(padding));
+        let hint = super::multiline::hint(status_room);
         let (row, _) = state.input.cursor();
-        let position = format!("  Ln {}/{}", row + 1, state.input.row_count());
+        let position = format!("Ln {}/{}", row + 1, state.input.row_count());
         let mut line = Line::from(vec![
             Span::raw(" ".repeat(padding)),
             Span::styled(hint, design::interactive_text(&state.theme)),
         ]);
-        if line.width() + position.len() <= room {
-            line.spans.push(Span::styled(position, dim_style(state)));
+        let position_width = Span::raw(position.as_str()).width();
+        // `chrome_row` keeps two cells of right padding and one gap before the
+        // segment, so reserve three columns for the position to land.
+        if line.width() + position_width + 3 <= room {
+            line = chrome_row(width, line, &[(position, dim_style(state))]);
         }
-        return vec![line];
+        return (
+            vec![trim_line_with_style(
+                &line,
+                room,
+                ellipsis_style_for(&state.theme),
+            )],
+            0,
+        );
     }
     let dim = dim_style(state);
-    let padding = if state.chrome {
-        " ".repeat(design::content_inset(width))
-    } else {
-        String::new()
-    };
     let effort = state.chrome.then(|| state.identity.effort_line());
     let right = effort.as_deref().map_or(0, |s| Span::raw(s).width() + 3);
-    let mut status = status_line(state, input, room.saturating_sub(padding.len()), right);
-    let mut effort_row = None;
+    let mut status = status_line(state, input, status_room, right);
+    if padding > 0 {
+        status.spans.insert(0, Span::raw(" ".repeat(padding)));
+    }
+    let mut right_dropped = false;
     if let Some(effort) = effort {
-        status.spans.insert(0, Span::raw(padding.clone()));
         if status.width() + right <= room {
             status = chrome_row(width, status, &[(effort, dim)]);
         } else {
-            effort_row = Some(Line::from(Span::styled(format!("{padding}{effort}"), dim)));
+            // The right segment lost; re-render without reserving its cells so
+            // optional leading labels ("Ready", "Draft") can still appear.
+            right_dropped = true;
+            status = status_line(state, input, status_room, 0);
+            if padding > 0 {
+                status.spans.insert(0, Span::raw(" ".repeat(padding)));
+            }
         }
-    } else if !padding.is_empty() {
-        status.spans.insert(0, Span::raw(padding));
+    }
+    let tip = if state.busy_tip_shown() {
+        state.spinner_tip.tip()
+    } else {
+        None
+    };
+    // Rows the old two-line status area would have occupied with this budget.
+    let mut wrapped_rows = 1 + usize::from(right_dropped && budget > 1);
+    if wrapped_rows < budget && tip.is_some() {
+        wrapped_rows += 1;
     }
     let mut lines = vec![status];
-    if lines.len() < budget {
-        lines.extend(effort_row);
-    }
     if lines.len() < budget
-        && state.busy_tip_shown()
-        && let Some(tip) = state.spinner_tip.tip()
+        && let Some(tip) = tip
     {
         lines.push(super::spinner_tips::tip_line(tip, room));
     }
-    lines
-        .into_iter()
-        .map(|line| trim_line(&line, room))
-        .collect()
+    let phantom = wrapped_rows.saturating_sub(lines.len());
+    (
+        lines
+            .into_iter()
+            .map(|line| trim_line_with_style(&line, room, ellipsis_style_for(&state.theme)))
+            .collect(),
+        phantom,
+    )
 }
 
 /// The transcript screen (`screen === 'transcript'` in `REPL.tsx`): the
@@ -832,7 +904,7 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
         .iter()
         .skip(start)
         .take(visible)
-        .map(|row| row.clipped(room))
+        .map(|row| row.clipped(room, ellipsis_style_for(&state.theme)))
         .collect();
 
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -862,7 +934,7 @@ fn render_transcript(state: &InteractiveState, width: u16, rows: &[TranscriptRow
     }
     // OSC 8 regions, in the frame coordinates the mouse path uses. The
     // header (when present) owns row 0, so a body row lands one lower.
-    // `trim_line` has already run, so a span that survived it is exactly
+    // `trim_line_with_style` has already run, so a span that survived it is exactly
     // what is on screen.
     let body_row = usize::from(chrome);
     let mut links: Vec<Hyperlink> = Vec::new();
@@ -973,12 +1045,10 @@ fn transcript_header(
     } else {
         ""
     };
-    let indent = if state.chrome {
-        design::content_inset(u16::try_from(room).unwrap_or(u16::MAX))
-    } else {
-        0
-    };
-    let pad = " ".repeat(indent);
+    // The transcript body starts at column 0; the header must share that
+    // gutter or "Conversation" appears to float two columns to the left.
+    let indent = 0;
+    let pad = "";
     let dim = dim_style(state);
     if total == 0 {
         let count = format!("{} message(s) shown{suffix}", state.history.len());
@@ -1031,6 +1101,28 @@ fn transcript_header(
     } else {
         Line::styled(truncate_to_width(&narrowest, room), dim)
     }
+}
+
+/// Hang `metadata` off the right edge of the first body row.
+///
+/// The one-column gap is mandatory, so a row that cannot also hold the label
+/// simply shows no metadata. That is the narrow-frame contract: metadata is
+/// optional chrome, never a reason to wrap or to push a second row.
+fn attach_right_metadata(rows: &mut [TranscriptRow], metadata: &str, room: usize, dim: Style) {
+    let Some(first) = rows.first_mut() else {
+        return;
+    };
+    let metadata_width = Span::raw(metadata).width();
+    let body_width = first.line.width();
+    if body_width + 1 + metadata_width > room {
+        return;
+    }
+    let gap = room.saturating_sub(body_width + metadata_width);
+    first.line.spans.push(Span::raw(" ".repeat(gap)));
+    first
+        .line
+        .spans
+        .push(Span::styled(metadata.to_owned(), dim));
 }
 
 fn format_timestamp(epoch_ms: i64) -> Option<String> {
@@ -1227,6 +1319,11 @@ pub(super) fn transcript_rows_tagged(
         })
         .collect();
     let mut previous_visible = None;
+    // Metadata is a label on the assistant block, not a banner above every
+    // reply: emit it only when the timestamp/model actually changes, and hang
+    // it off the body's first row when it fits.
+    let mut last_metadata: Option<String> = None;
+    let mut seen_assistant = false;
     for entry in entries.iter() {
         if entry.kind == TranscriptKind::ToolResult && entry.created_file.is_some() {
             rows.extend(
@@ -1253,49 +1350,31 @@ pub(super) fn transcript_rows_tagged(
             entry.kind,
             TranscriptKind::Assistant | TranscriptKind::Thinking
         );
-        // Show metadata (timestamp and model) for assistant messages in transcript mode.
-        // Legacy's `MessageRow.tsx:269` renders these in a single right-aligned row:
-        // <Box flexDirection="row" justifyContent="flex-end" gap={1}>
-        //   <MessageTimestamp /> <MessageModel />
-        // </Box>
-        if entry.kind == TranscriptKind::Assistant && !entry.text.trim().is_empty() {
-            let mut metadata_parts = Vec::new();
-
-            if let Some(time) = entry.timestamp.and_then(format_timestamp) {
-                metadata_parts.push(time);
-            }
-
-            if let Some(ref model) = entry.model {
-                metadata_parts.push(model.clone());
-            }
-
-            if !metadata_parts.is_empty() {
-                // Right-align metadata by padding to room width
-                let metadata_text = metadata_parts.join(" ");
-                let metadata_width = Span::raw(&metadata_text).width();
-
-                // Only add right-aligned metadata if it fits in the available room
-                if metadata_width <= room {
-                    let padding = " ".repeat(room.saturating_sub(metadata_width));
-                    let spans = vec![
-                        Span::styled(padding, Style::default()),
-                        Span::styled(metadata_text, dim_style(state)),
-                    ];
-                    rows.push(TranscriptRow::hard(
-                        Line::from(spans),
-                        false,
-                        room - metadata_width,
-                    ));
-                } else if state.chrome && room > 2 {
-                    let text = truncate_to_width(&metadata_text, room - 2);
-                    rows.push(TranscriptRow::hard(
-                        Line::from(vec![Span::raw("  "), Span::styled(text, dim_style(state))]),
-                        false,
-                        2,
-                    ));
-                }
-            }
-        }
+        // Legacy's `MessageRow.tsx:269` shows `<MessageTimestamp />` and
+        // `<MessageModel />` as one right-aligned run. Repeat it only when it
+        // changes, and attach that run to the body's first row rather than
+        // spending a row above every reply. If the row cannot hold it the
+        // metadata is dropped, not wrapped.
+        let metadata = if entry.kind == TranscriptKind::Assistant && !entry.text.trim().is_empty() {
+            let parts = [
+                entry.timestamp.and_then(format_timestamp),
+                entry.model.clone(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            let current = if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" "))
+            };
+            let changed = !seen_assistant || current != last_metadata;
+            last_metadata = current.clone();
+            seen_assistant = true;
+            if changed { current } else { None }
+        } else {
+            None
+        };
         // A grouped Agent row is a block, not a paragraph: every line after
         // the header already carries `AgentProgressLine`'s tree gutter and
         // its `Box paddingLeft={3}` indent. Generic wrapping would strip the
@@ -1337,11 +1416,14 @@ pub(super) fn transcript_rows_tagged(
             _ => None,
         };
         if let Some(text) = message {
-            rows.extend(
-                styled_markdown_rows(state, entry, text, width)
-                    .into_iter()
-                    .map(|row| TranscriptRow::message(row, linkable)),
-            );
+            let mut body: Vec<_> = styled_markdown_rows(state, entry, text, width)
+                .into_iter()
+                .map(|row| TranscriptRow::message(row, linkable))
+                .collect();
+            if let Some(metadata) = metadata {
+                attach_right_metadata(&mut body, &metadata, room, dim_style(state));
+            }
+            rows.extend(body);
             continue;
         }
         if entry.kind == TranscriptKind::User {
@@ -1447,13 +1529,12 @@ pub(super) fn transcript_rows_tagged(
             }
         }
         // Wrap the patch inside the call's gutter, not at the full terminal width.
-        if let Some(diff_rows) = entry.edit_diff_body(body_room) {
+        if let Some(diff_rows) = entry.edit_diff_styled(body_room, &state.theme) {
             for diff_row in diff_rows {
+                let mut spans = vec![Span::styled(pad.clone(), marker_style)];
+                spans.extend(diff_row.spans);
                 rows.push(TranscriptRow::hard(
-                    Line::from(vec![
-                        Span::styled(pad.clone(), marker_style),
-                        Span::styled(diff_row, entry.body_style(&state.theme)),
-                    ]),
+                    Line::from(spans).style(diff_row.style),
                     linkable,
                     marker_width,
                 ));
@@ -1469,7 +1550,7 @@ pub(super) fn transcript_rows_tagged(
 /// `wrapText` (`src/ink/wrap-text.ts:54-60`) calls `wrapAnsi` with
 /// `hard: true`, so Ink breaks an unbreakable token — a long path or URL —
 /// at the column boundary. Emitting it whole left the tail to
-/// [`trim_line`], which replaces the rest of the row with `…`; that is a
+/// [`trim_line_with_style`], which replaces the rest of the row with `…`; that is a
 /// truncation, not the wrap legacy draws.
 ///
 /// Whitespace *runs* between words are preserved (`1\tconst` keeps its
@@ -1523,10 +1604,18 @@ fn wrap_words(mut text: &str, room: usize) -> Vec<(String, RowBreak)> {
     lines
 }
 
-/// Cut a line to `room` display columns, adding an ellipsis when it had to
-/// drop anything. Handles wide characters correctly by measuring actual
-/// display width rather than character count.
-fn trim_line(line: &Line<'_>, room: usize) -> Line<'static> {
+/// The truncation ellipsis is secondary text, so it paints the theme's `subtle`
+/// token instead of a hardcoded colour. Callers with no theme (the text-only
+/// width probe) pass [`Style::default`] directly rather than reaching for the
+/// process theme.
+fn ellipsis_style_for(theme: &crate::tty::theme::Theme) -> Style {
+    theme.style("subtle").unwrap_or_default()
+}
+
+/// Cut a line to `room` display columns, adding an ellipsis in `ellipsis` style
+/// when it had to drop anything. Handles wide characters correctly by measuring
+/// actual display width rather than character count.
+fn trim_line_with_style(line: &Line<'_>, room: usize, ellipsis: Style) -> Line<'static> {
     let copy = |spans: &[Span<'_>]| -> Vec<Span<'static>> {
         spans
             .iter()
@@ -1560,10 +1649,7 @@ fn trim_line(line: &Line<'_>, room: usize) -> Line<'static> {
             break;
         }
     }
-    kept.push(Span::styled(
-        "\u{2026}",
-        Style::default().fg(Color::DarkGray),
-    ));
+    kept.push(Span::styled("\u{2026}", ellipsis));
     Line::from(kept).style(line.style)
 }
 
@@ -2465,53 +2551,6 @@ fn chrome_rule(state: &InteractiveState, width: u16) -> Line<'static> {
     ))
 }
 
-/// Prefix a dialog with the two rows doge's modal pane adds above it:
-/// one blank and a full-width rule.
-fn prepend_rule(mut rendered: Rendered, width: u16, style: Style) -> Rendered {
-    let height = rendered.buffer.area.height.saturating_add(2);
-    let area = Rect::new(0, 0, width.max(1), height);
-    let mut buffer = Buffer::empty(area);
-    Paragraph::new(Line::from(Span::styled(
-        "\u{2500}".repeat(usize::from(area.width)),
-        style,
-    )))
-    .render(Rect::new(0, 1, area.width, 1), &mut buffer);
-    for y in 0..rendered.buffer.area.height {
-        for x in 0..rendered.buffer.area.width {
-            if let Some(cell) = rendered.buffer.cell(Position::new(x, y)) {
-                if let Some(target) = buffer.cell_mut(Position::new(x, y + 2)) {
-                    *target = cell.clone();
-                }
-            }
-        }
-    }
-    rendered.buffer = buffer;
-    rendered.caret = rendered.caret.map(|(x, y)| (x, y.saturating_add(2)));
-    rendered.focus_row = rendered.focus_row.map(|row| row + 2);
-    rendered
-}
-
-fn indent_rendered(mut rendered: Rendered, width: u16, indent: u16) -> Rendered {
-    if indent == 0 {
-        return rendered;
-    }
-    let height = rendered.buffer.area.height;
-    let area = Rect::new(0, 0, width.max(1), height.max(1));
-    let mut buffer = Buffer::empty(area);
-    for y in 0..height {
-        for x in 0..rendered.buffer.area.width {
-            if let Some(cell) = rendered.buffer.cell(Position::new(x, y))
-                && let Some(target) = buffer.cell_mut(Position::new(x + indent, y))
-            {
-                *target = cell.clone();
-            }
-        }
-    }
-    rendered.buffer = buffer;
-    rendered.caret = rendered.caret.map(|(x, y)| (x + indent, y));
-    rendered
-}
-
 /// The MCP list footer is one column left of the pane body in doge's
 /// `Manage MCP servers` frame. The list itself is painted into the same
 /// indented pane, so move only its final row back by one cell.
@@ -2562,6 +2601,25 @@ fn submit_key(state: &InteractiveState) -> Option<String> {
     .then(|| "Enter".to_owned())
 }
 
+/// Status messages carry severity without widening every setter's signature.
+/// Failure prefixes the CLI already emits (`Failed to save …`, `history not
+/// saved: …`, `Voice error: …`) render in the error role instead of the
+/// interactive accent; everything else keeps the neutral suggestion colour.
+fn status_style(state: &InteractiveState, status: &str) -> Style {
+    let role = if status.starts_with("Failed")
+        || status.starts_with("Error")
+        || status.starts_with("Voice error")
+        || status.starts_with("history not saved")
+    {
+        "error"
+    } else if status.starts_with("Warning") || status.contains("not saved") {
+        "warning"
+    } else {
+        "suggestion"
+    };
+    state.theme.style(role).unwrap_or_default()
+}
+
 fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize) -> Line<'static> {
     if let Some(search) = &state.search {
         // `HistorySearchInput.tsx`: the label swaps to `no matching prompt:`
@@ -2587,10 +2645,7 @@ fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize)
         ]);
     }
     if let Some(status) = &state.status {
-        return Line::from(Span::styled(
-            status.clone(),
-            state.theme.style("suggestion").unwrap_or_default(),
-        ));
+        return Line::from(Span::styled(status.clone(), status_style(state, status)));
     }
     if let Some(index) = state.selected_suggestion {
         if let Some(suggestion) = state.suggestions.get(index) {
@@ -2608,7 +2663,8 @@ fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize)
                     state
                         .theme
                         .style("suggestion")
-                        .unwrap_or_else(|| Style::default().fg(Color::Green)),
+                        .or_else(|| state.theme.style("success"))
+                        .unwrap_or_default(),
                 ),
                 Span::styled(suggestion.description.clone(), dim_style(state)),
             ]);
@@ -2785,7 +2841,7 @@ pub(super) fn mode_segment(
         text,
         theme
             .style(token)
-            .unwrap_or(Style::default().fg(Color::Reset)),
+            .unwrap_or_else(|| theme.style("text").unwrap_or_default()),
     )))
 }
 
@@ -2918,9 +2974,12 @@ pub fn lines(buffer: &Buffer) -> Vec<String> {
 
 /// Flatten a rendered buffer to styled terminal lines for a terminal that
 /// supports [`colour`](crate::tty::colour)`::`[`level`](crate::tty::colour::level)
-/// deep a palette. At level 0 no cell contributes an SGR sequence, so every block
-/// kind — prose, quote bar, border, tool status, spinner footer — comes out plain
-/// while the text and the row count stay identical.
+/// deep a palette. At level 0 no colour reaches the terminal, so every block
+/// kind — prose, quote bar, border, tool status, spinner footer — loses its
+/// colour while the text and the row count stay identical. Visibility overlays
+/// (underline, reverse) are the exception: [`crate::tty::colour::encode`] keeps them so a
+/// selection, find hit or focused dialog row remains discernible on a
+/// monochrome terminal.
 pub fn lines_at(buffer: &Buffer, level: i8) -> Vec<String> {
     let mut out = Vec::with_capacity(buffer.area.height as usize);
     for y in 0..buffer.area.height {
@@ -2994,9 +3053,9 @@ pub fn ansi(style: Style) -> Option<String> {
 
 /// Encode `style` for a terminal at `level`. Delegates the whole palette
 /// question — downgrade truecolor to 256 then to basic, leave indexed and named
-/// colours alone, emit nothing at all at level 0 — to
-/// [`colour::encode`](crate::tty::colour::encode), which is where it is measured
-/// against the legacy implementation.
+/// colours alone, drop all colour at level 0 while keeping underline/reverse
+/// overlays — to [`colour::encode`](crate::tty::colour::encode), which is where
+/// it is measured against the legacy implementation.
 pub fn ansi_at(level: i8, style: Style) -> Option<String> {
     crate::tty::colour::encode(level, style)
 }
@@ -3009,7 +3068,7 @@ pub fn viewport_height(state: &InteractiveState, now: Instant) -> u16 {
             .buffer
             .area
             .height
-            .min(surface_row_limit(state) as u16);
+            .min(LayoutPlan::for_state(state).limit as u16);
     }
     if state.screen == Screen::Transcript {
         return transcript_frame_height(state.size.1);
@@ -3851,7 +3910,7 @@ mod composer_frame_tests {
     }
 
     #[test]
-    fn narrow_assistant_metadata_stays_visible_without_overflow() {
+    fn assistant_metadata_drops_when_narrow_and_shares_the_body_row_when_wide() {
         let mut state = editor();
         state.resize(32, 10);
         state.set_transcript(vec![
@@ -3861,8 +3920,26 @@ mod composer_frame_tests {
         ]);
         state.set_screen(Screen::Transcript);
         let rows = draw(&state).1;
-        assert!(rows.iter().any(|row| row.contains("a-very-long-model")));
+        assert!(
+            !rows.iter().any(|row| row.contains("a-very-long-model")),
+            "metadata must be dropped, not wrapped: {rows:?}"
+        );
         assert!(rows.iter().all(|row| Span::raw(row.as_str()).width() <= 32));
+
+        state.resize(120, 10);
+        let rows = draw(&state).1;
+        let row = rows
+            .iter()
+            .find(|row| row.contains("a-very-long-model"))
+            .expect("wide frame keeps the metadata");
+        assert!(
+            row.contains("answer"),
+            "metadata shares the body row: {row:?}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| Span::raw(row.as_str()).width() <= 120)
+        );
     }
 }
 
@@ -3930,5 +4007,72 @@ mod dialog_viewport_tests {
         assert!(displayed.contains("❯ Compatible API Base URL"), "{rows:?}");
         assert!(displayed.contains(&endpoint), "{rows:?}");
         assert!(rows.iter().all(|row| Span::raw(row.as_str()).width() <= 16));
+    }
+}
+
+#[cfg(test)]
+mod semantic_style_tests {
+    use super::*;
+    use crate::tty::{HistoryStore, Suggestion, colour, theme::Theme};
+
+    /// Semantic colours come from theme tokens, so the rendered value must equal
+    /// the palette's own `color()`, not a hardcoded ratatui constant.
+    #[test]
+    fn ellipsis_uses_the_theme_subtle_token() {
+        for name in ["dark", "light"] {
+            let theme = Theme::from_name(name);
+            let style = ellipsis_style_for(&theme);
+            assert_eq!(style.fg, theme.color("subtle"), "{name}");
+            let trimmed = trim_line_with_style(&Line::from("abcdefghij"), 4, style);
+            let ellipsis = trimmed.spans.last().expect("ellipsis span");
+            assert_eq!(ellipsis.content.as_ref(), "\u{2026}");
+            assert_eq!(ellipsis.style.fg, theme.color("subtle"), "{name}");
+        }
+        // The two default palettes really differ, so the assertion above cannot
+        // be satisfied by one hardcoded value.
+        assert_ne!(
+            Theme::from_name("dark").color("subtle"),
+            Theme::from_name("light").color("subtle")
+        );
+    }
+
+    /// The completion row's fallback used to be `Color::Green`; it now resolves
+    /// the theme's suggestion token first and falls back to another semantic
+    /// token, never to a literal colour.
+    #[test]
+    fn completion_row_uses_the_theme_suggestion_token() {
+        for name in ["dark", "light"] {
+            let mut state =
+                InteractiveState::with_history(HistoryStore::in_memory("semantic", None), (80, 12));
+            state.theme = Theme::from_name(name);
+            state.suggestions = vec![Suggestion::command("help", "Show help")];
+            state.selected_suggestion = Some(0);
+            let line = status_line(&state, "", 80, 0);
+            assert_eq!(
+                line.spans[0].style.fg,
+                state.theme.color("suggestion"),
+                "{name}"
+            );
+        }
+    }
+
+    /// The line painter keeps the find-hit underline at level 0 even though it
+    /// drops the colour. This is the accessibility half of the colour ladder:
+    /// selection/find/focus stay visible on a monochrome terminal.
+    #[test]
+    fn find_hit_underline_survives_a_monochrome_line() {
+        let area = Rect::new(0, 0, 6, 1);
+        let mut buffer = Buffer::empty(area);
+        if let Some(cell) = buffer.cell_mut(Position::new(0, 0)) {
+            cell.set_symbol("h");
+            cell.set_style(Style::default().add_modifier(Modifier::BOLD | Modifier::UNDERLINED));
+        }
+        let rows = lines_at(&buffer, colour::LEVEL_NONE);
+        assert_eq!(rows, vec!["\u{1b}[4mh\u{1b}[0m".to_owned()]);
+        assert!(
+            !rows[0].contains("\u{1b}[1m"),
+            "level 0 must not reintroduce bold: {:?}",
+            rows[0]
+        );
     }
 }

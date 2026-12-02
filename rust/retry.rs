@@ -25,9 +25,11 @@
 //!
 //! # REFERENCE PORT — the binary does NOT execute this module (r98-retrywire, r100-retrymerge)
 //!
-//! This module has **zero in-edges** from reachable code: `run_retry_loop` and
-//! every other item here are called only by this module's own `#[cfg(test)]`
-//! block (pinned by `run_retry_loop_is_unwired_and_api_rs_runs_the_live_loop`).
+//! `run_retry_loop` itself has no production caller (only this module's tests,
+//! pinned by `run_retry_loop_is_unwired_and_api_rs_runs_the_live_loop`), but the
+//! shared decision helpers — [`plan_retry_step`], [`should_retry_529`] and
+//! [`parse_max_tokens_context_overflow_error`] — ARE wired into `api.rs` as of
+//! r132 (see the r132 note below).
 //! The request path the CLI actually runs is a **second, independent port** of
 //! the same legacy function (`withRetry.ts:170-517`), written inline in
 //! `rust/api.rs`:
@@ -229,6 +231,19 @@
 //! `api.rs`; the *error-formatting* half is not. Moving that family out (into
 //! `api.rs` or a dedicated module) is the precondition for deleting this file,
 //! and it is outside this lane's api.rs-retry-region scope.
+//!
+//! # r132-typed-retry: the policy half is now WIRED
+//!
+//! `api.rs::retry_attempts` calls [`plan_retry_step`] for the ordinary
+//! status/header/backoff decision (`ApiClient::plan_status_retry`), re-exports
+//! [`should_retry_529`], and delegates its `max_tokens` overflow parse to
+//! [`parse_max_tokens_context_overflow_error`]. The stateful arms (fast mode,
+//! consecutive-529 counting, model fallback, overflow downgrade, one-shot
+//! credential refresh) remain in `api.rs` ahead of that call, as legacy orders
+//! them. `api.rs::RetryPolicy::status_delay` is retained as an oracle for
+//! `count_tokens` and its direct tests; the two must agree on classification.
+//! Both engines read [`crate::api::ProviderErrorKind`] rather than matching
+//! provider message text.
 #![allow(dead_code)] // duplicated by the live loop in api.rs; see the module note above
 
 use std::collections::BTreeMap;
@@ -469,17 +484,39 @@ impl ApiFailure {
     fn header_truthy(&self, name: &str) -> Option<&str> {
         self.header(name).filter(|value| !value.is_empty())
     }
+
+    /// The typed classification every retry decision in this module reads.
+    /// `api.rs` owns [`crate::api::ProviderErrorKind`], so the two retry engines
+    /// (this reference loop and `api.rs::retry_attempts`) can never disagree.
+    pub fn kind(&self) -> crate::api::ProviderErrorKind {
+        crate::api::classify_failure_kind(
+            self.status,
+            &self.message,
+            self.is_connection_error,
+            self.is_api_error,
+        )
+    }
 }
 
 /// Legacy `is529Error` (`withRetry.ts:610-621`): status 529, or the
 /// `overloaded_error` text spelling the SDK sometimes emits during streaming.
+/// Both resolve through the typed kind; a plain (non-API) error whose message
+/// merely says `overloaded_error` is not an overload, matching legacy.
 pub fn is_529_error(error: &ApiFailure) -> bool {
-    error.status == Some(529) || error.message.contains("\"type\":\"overloaded_error\"")
+    error.kind().is_overload()
 }
 
 /// Legacy `isTransientCapacityError` (`:106-110`).
 pub fn is_transient_capacity_error(error: &ApiFailure) -> bool {
-    is_529_error(error) || (error.is_api_error && error.status == Some(429))
+    let kind = error.kind();
+    kind.is_overload()
+        || (error.is_api_error
+            && matches!(
+                kind,
+                crate::api::ProviderErrorKind::Retryable(
+                    crate::api::RetryableErrorKind::RateLimited
+                )
+            ))
 }
 
 /// Legacy `isStaleConnectionError` (`:112-118`).
@@ -1073,17 +1110,22 @@ pub fn should_retry(error: &ApiFailure, env: &RetryEnv) -> bool {
         return true;
     }
 
-    // CCR mode: infrastructure JWTs make a 401/403 a transient blip.
-    if env.remote && matches!(error.status, Some(401 | 403)) {
+    // CCR mode: infrastructure JWTs make a Permission failure a transient blip.
+    if env.remote && error.kind().needs_reauth() {
         return true;
     }
+
+    let kind = error.kind();
 
     // The SDK sometimes loses the 529 status during streaming.
-    if error.message.contains("\"type\":\"overloaded_error\"") {
+    if kind.is_overload() {
         return true;
     }
 
-    if parse_max_tokens_context_overflow_error(error).is_some() {
+    if matches!(
+        kind,
+        crate::api::ProviderErrorKind::Protocol(crate::api::ProtocolErrorKind::ContextOverflow)
+    ) {
         return true;
     }
 
@@ -1106,35 +1148,34 @@ pub fn should_retry(error: &ApiFailure, env: &RetryEnv) -> bool {
         }
     }
 
-    if error.is_connection_error {
+    // Connection failures, request timeouts, lock timeouts.
+    if matches!(
+        kind,
+        crate::api::ProviderErrorKind::Retryable(
+            crate::api::RetryableErrorKind::Transport | crate::api::RetryableErrorKind::Server
+        )
+    ) {
         return true;
     }
 
-    let Some(status) = error.status else {
-        return false;
-    };
-
-    // Request timeouts, lock timeouts.
-    if status == 408 || status == 409 {
-        return true;
+    match kind {
+        // Rate limits, except for ClaudeAI subscribers (enterprises use PAYG).
+        crate::api::ProviderErrorKind::Retryable(crate::api::RetryableErrorKind::RateLimited) => {
+            !env.claude_ai_subscriber || env.enterprise_subscriber
+        }
+        // Legacy allowlist: 401 refreshes the API key and retries; a revoked
+        // 403 retries after the OAuth refresh. Other permission denials are
+        // terminal. This is the one permission nuance the kind alone cannot
+        // express (both are `Permission`).
+        crate::api::ProviderErrorKind::Permission => {
+            error.status == Some(401) || is_oauth_token_revoked_error(error)
+        }
+        // Overloaded was handled above, but keep the match exhaustive.
+        crate::api::ProviderErrorKind::Retryable(_) => true,
+        crate::api::ProviderErrorKind::Quota
+        | crate::api::ProviderErrorKind::Protocol(_)
+        | crate::api::ProviderErrorKind::Cancelled => false,
     }
-
-    // Rate limits, except for ClaudeAI subscribers (enterprises use PAYG).
-    if status == 429 {
-        return !env.claude_ai_subscriber || env.enterprise_subscriber;
-    }
-
-    // Clear API key cache on 401 and allow retry (side effect elided).
-    if status == 401 {
-        return true;
-    }
-
-    if is_oauth_token_revoked_error(error) {
-        return true;
-    }
-
-    // Internal errors.
-    status >= 500
 }
 
 // ---------------------------------------------------------------------------
@@ -2366,6 +2407,57 @@ mod tests {
         )));
         assert!(!is_529_error(&ApiFailure::api(429, "rate limited")));
         assert!(!is_529_error(&ApiFailure::plain("overloaded_error")));
+    }
+
+    /// The retry decision is the typed kind, not a message scan: the same
+    /// classifier `api.rs::ProviderError::kind` uses.
+    #[test]
+    fn retry_decisions_are_derived_from_the_provider_error_kind() {
+        use crate::api::{ProtocolErrorKind, ProviderErrorKind, RetryableErrorKind};
+
+        let env = RetryEnv::default();
+        assert_eq!(
+            ApiFailure::api(401, "no key").kind(),
+            ProviderErrorKind::Permission
+        );
+        assert_eq!(
+            ApiFailure::api(403, "no access").kind(),
+            ProviderErrorKind::Permission
+        );
+        assert_eq!(
+            ApiFailure::api(429, "slow down").kind(),
+            ProviderErrorKind::Retryable(RetryableErrorKind::RateLimited)
+        );
+        assert_eq!(
+            ApiFailure::api(529, "Overloaded").kind(),
+            ProviderErrorKind::Retryable(RetryableErrorKind::Overloaded)
+        );
+        assert_eq!(
+            ApiFailure::api(500, "down").kind(),
+            ProviderErrorKind::Retryable(RetryableErrorKind::Server)
+        );
+        assert_eq!(
+            ApiFailure::api(400, "prompt is too long: 1 tokens > 0 maximum").kind(),
+            ProviderErrorKind::Protocol(ProtocolErrorKind::PromptTooLong)
+        );
+        assert_eq!(
+            ApiFailure::connection("reset", "ECONNRESET").kind(),
+            ProviderErrorKind::Retryable(RetryableErrorKind::Transport)
+        );
+        assert_eq!(
+            ApiFailure::plain("Request was aborted.").kind(),
+            ProviderErrorKind::Cancelled
+        );
+
+        assert!(should_retry(&ApiFailure::api(500, "down"), &env));
+        assert!(should_retry(&ApiFailure::api(429, "slow"), &env));
+        assert!(should_retry(&ApiFailure::api(401, "no key"), &env));
+        assert!(!should_retry(&ApiFailure::api(403, "no access"), &env));
+        assert!(!should_retry(
+            &ApiFailure::api(400, "prompt is too long: 1 tokens > 0 maximum"),
+            &env
+        ));
+        assert!(!should_retry(&ApiFailure::api(400, "bad request"), &env));
     }
 
     #[test]

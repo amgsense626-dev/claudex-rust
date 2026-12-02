@@ -68,9 +68,11 @@
 //    measured at oracle-zero.json rows[0].state.percentLeft. An `i64` field
 //    cannot represent that, so it silently invents a number.
 //
-// Nothing here reads another module. Model-derived inputs (context window, max
-// output tokens, env overrides, whether auto-compact is on) are parameters, so
-// the caller resolves them wherever it likes.
+// The compaction arithmetic takes model-derived inputs (context window, max
+// output tokens, env overrides, whether auto-compact is on) as parameters, so
+// the caller resolves them wherever it likes. The three `model_*` accessors
+// below are the exception: they resolve the model table through
+// `model_catalog` (Phase 2), which is the single source for those values.
 
 use serde_json::Value;
 
@@ -1042,7 +1044,7 @@ pub fn apply_cache_edits_to_blocks(
                     }
                     insert_block_after_tool_results(
                         &mut messages[index],
-                        WireBlock::CacheEdits(deduped.clone()),
+                        WireBlock::CacheEdits(deduped),
                     );
                     // Legacy pins the ORIGINAL block, not `deduped`.
                     pinned_at = Some(index);
@@ -1084,17 +1086,17 @@ pub fn apply_cache_edits_to_blocks(
                 for block in messages[index].iter_mut() {
                     if let WireBlock::ToolResult { tool_use_id, block } = block {
                         // `Object.assign({}, block, {cache_reference: id})` —
-                        // a NEW object; legacy does not mutate in place because
-                        // a reused block could leak the marker into a request
-                        // for a model without cache-editing support.
-                        let mut replaced = block.clone();
-                        if let Some(object) = replaced.as_object_mut() {
+                        // legacy allocates a new object because blocks may be
+                        // shared references there. A `WireBlock` owns its
+                        // `Value`, so mutating it in place has the same
+                        // observable result and avoids cloning the whole block
+                        // (its content can be large) for every tool result.
+                        if let Some(object) = block.as_object_mut() {
                             object.insert(
                                 "cache_reference".to_owned(),
                                 Value::String(tool_use_id.clone()),
                             );
                         }
-                        *block = replaced;
                     }
                 }
             }
@@ -1923,22 +1925,47 @@ pub fn model_context_window(model: &str) -> i64 {
             }
         }
     }
-    200_000
+    crate::model_catalog::catalog()
+        .lookup(model, crate::api::ProviderKind::Anthropic)
+        .context_window as i64
 }
 
-/// `MAX_OUTPUT_TOKENS_DEFAULT` / `MAX_OUTPUT_TOKENS_UPPER_LIMIT`
-/// (`src/utils/context.ts:23-24`): the fallback row of the table below.
-const MAX_OUTPUT_TOKENS_DEFAULT: i64 = 32_000;
-const MAX_OUTPUT_TOKENS_UPPER_LIMIT: i64 = 64_000;
-
 /// `getModelMaxOutputTokens` (`src/utils/context.ts:197-258`): the model's
-/// `(default, upperLimit)` for `max_tokens`, matched on the canonical name in
-/// legacy's order (`sonnet-4` would also match `sonnet-4-6`, so order is load-
-/// bearing). Two legacy inputs have no source in this build and fall through to
-/// the table: the `USER_TYPE === 'ant'` alias table (`:204-211`) and
-/// `getModelCapability` (`:251-255`), a capabilities cache only first-party
-/// sessions populate.
+/// `(default, upperLimit)` for `max_tokens`.
+///
+/// Phase 2: the descriptor table is authoritative. An id it does not know gets
+/// the provider's conservative default (`32_000`, `64_000`), which is the same
+/// fall-through the pre-catalog table used. The old canonical-name table is
+/// retained under `cfg(test)` as the differential oracle; production no longer
+/// re-derives a family from the id's spelling.
 pub fn model_output_token_limits(model: &str) -> (i64, i64) {
+    let descriptor =
+        crate::model_catalog::catalog().lookup(model, crate::api::ProviderKind::Anthropic);
+    (
+        descriptor.max_output_default as i64,
+        descriptor.max_output_upper as i64,
+    )
+}
+
+/// The thinking-budget ceiling (`thinking_parameters`' `upper_limit`,
+/// `src/utils/thinking.ts`).
+///
+/// The catalog descriptor is authoritative; an unknown id gets the provider's
+/// conservative default (`64_000`), the same value legacy's `upper_limit`
+/// fall-through produced. `providers.rs` reads the same descriptor field
+/// directly on the request path; this helper is the compact-side seam for
+/// callers that need the ceiling without a request body.
+pub fn model_thinking_budget_upper(model: &str) -> u64 {
+    crate::model_catalog::catalog()
+        .lookup(model, crate::api::ProviderKind::Anthropic)
+        .thinking_budget_upper
+}
+
+/// Pre-catalog output table, kept as the differential oracle.
+#[cfg(test)]
+fn legacy_model_output_token_limits(model: &str) -> (i64, i64) {
+    const MAX_OUTPUT_TOKENS_DEFAULT: i64 = 32_000;
+    const MAX_OUTPUT_TOKENS_UPPER_LIMIT: i64 = 64_000;
     let m = crate::prompt_environment::get_canonical_name(model, &Default::default());
     if m.contains("opus-4-6") {
         (64_000, 128_000)
@@ -1960,6 +1987,22 @@ pub fn model_output_token_limits(model: &str) -> (i64, i64) {
         (32_000, 64_000)
     } else {
         (MAX_OUTPUT_TOKENS_DEFAULT, MAX_OUTPUT_TOKENS_UPPER_LIMIT)
+    }
+}
+
+/// Pre-catalog thinking ceiling (`providers::thinking_parameters`), kept as
+/// the differential oracle. Provider adjustments do not change this field.
+#[cfg(test)]
+fn legacy_model_thinking_budget_upper(model: &str) -> u64 {
+    let canonical = crate::api::canonical_model_name(model);
+    if canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6") {
+        128_000
+    } else if canonical.contains("opus-4-1")
+        || (canonical.contains("opus-4") && !canonical.contains("opus-4-5"))
+    {
+        32_000
+    } else {
+        64_000
     }
 }
 
@@ -2022,52 +2065,45 @@ pub fn warning_state_for_process(
     )
 }
 
-/// Convert a live `RichMessage` slice into `EstimatorBlock` vectors and return
-/// the padded token estimate (`estimateMessageTokens`).
+/// Return the padded token estimate (`estimateMessageTokens`) of a live
+/// `RichMessage` slice.
+///
+/// This walks the blocks directly instead of first converting them into owned
+/// [`EstimatorBlock`] clones: the estimator only ever reads `&str`/`&Value`, and
+/// for a long conversation the conversion copied every text body, thinking
+/// body and tool input on every estimate. The per-block arithmetic is the same
+/// [`estimator_block_tokens`] applies, including the zero contribution of
+/// `ToolReferences` and `InstructionAttachment` blocks.
 pub fn estimate_rich_messages_tokens(messages: &[crate::api::RichMessage]) -> i64 {
-    let converted: Vec<Vec<EstimatorBlock>> = messages
+    use crate::api::ContentBlock;
+
+    let total = messages
         .iter()
         .filter(|msg| matches!(msg.role.as_str(), "user" | "assistant"))
         .map(|msg| {
             msg.content
                 .iter()
-                .filter_map(|block| match block {
-                    crate::api::ContentBlock::Text(text) => {
-                        Some(EstimatorBlock::Text(text.clone()))
+                .map(|block| match block {
+                    ContentBlock::Text(text) => rough_token_count(text),
+                    ContentBlock::Reasoning(thinking) | ContentBlock::Thinking { thinking, .. } => {
+                        rough_token_count(thinking)
                     }
-                    crate::api::ContentBlock::Reasoning(thinking)
-                    | crate::api::ContentBlock::Thinking { thinking, .. } => {
-                        Some(EstimatorBlock::Thinking(thinking.clone()))
+                    ContentBlock::RedactedThinking { data } => rough_token_count(data),
+                    ContentBlock::Image(_) | ContentBlock::Document { .. } => IMAGE_MAX_TOKEN_SIZE,
+                    ContentBlock::ToolUse(call) => {
+                        let serialized = compact_json_stringify(&call.input);
+                        rough_token_count(&format!("{}{serialized}", call.name))
                     }
-                    crate::api::ContentBlock::RedactedThinking { data } => {
-                        Some(EstimatorBlock::RedactedThinking(data.clone()))
-                    }
-                    crate::api::ContentBlock::Image(_) => Some(EstimatorBlock::Media),
-                    crate::api::ContentBlock::Document { .. } => Some(EstimatorBlock::Media),
-                    crate::api::ContentBlock::ToolUse(call) => Some(EstimatorBlock::ToolUse {
-                        name: call.name.clone(),
-                        input: call.input.clone(),
-                    }),
-                    crate::api::ContentBlock::ToolResult(result) => {
-                        let content = if result.content.is_empty() {
-                            None
-                        } else {
-                            Some(ToolResultContent::Text(result.content.clone()))
-                        };
-                        Some(EstimatorBlock::ToolResult(content))
-                    }
-                    crate::api::ContentBlock::ToolReferences { names, .. } => {
-                        let inner = names.iter().map(|_| ToolResultInner::Ignored).collect();
-                        Some(EstimatorBlock::ToolResult(Some(ToolResultContent::Blocks(
-                            inner,
-                        ))))
-                    }
-                    crate::api::ContentBlock::InstructionAttachment { .. } => None,
+                    // `Some(Text)` and the empty-content `None` arm both round
+                    // the string length; the empty string is 0 either way.
+                    ContentBlock::ToolResult(result) => rough_token_count(&result.content),
+                    ContentBlock::ToolReferences { .. }
+                    | ContentBlock::InstructionAttachment { .. } => 0,
                 })
-                .collect()
+                .sum::<i64>()
         })
-        .collect();
-    estimate_message_tokens(&converted)
+        .sum::<i64>();
+    pad_token_estimate(total)
 }
 
 /// Apply time-based microcompaction in-place to a `RichMessage` conversation
@@ -2115,12 +2151,10 @@ pub fn maybe_time_based_microcompact(
                 if clear_set.contains(result.id.as_str())
                     && !is_already_cleared(Some(result.content.as_str()))
                 {
-                    let content = if result.content.is_empty() {
-                        None
-                    } else {
-                        Some(ToolResultContent::Text(result.content.clone()))
-                    };
-                    tokens_saved += calculate_tool_result_tokens(&content);
+                    // The old estimate cloned the whole result body into an
+                    // `EstimatorBlock` just to measure it before overwriting it.
+                    // A text result's estimate is exactly `rough_token_count`.
+                    tokens_saved += rough_token_count(&result.content);
                     result.content = TIME_BASED_MC_CLEARED_MESSAGE.to_owned();
                     cleared_count += 1;
                 }
@@ -3150,6 +3184,15 @@ pub fn prompt_too_long_action(
 // provider rejected. Rust keeps a tool_result's structured array in
 // `ToolResult::content_blocks`, so both levels are expressible here.
 
+/// Whether a `tool_result` content-array item is one of the media blocks
+/// `stripImagesFromMessages` rewrites.
+fn is_media_block(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("image" | "document")
+    )
+}
+
 /// Replace one nested media block with the placeholder legacy inserts.
 /// Returns whether anything changed.
 fn strip_media_from_tool_blocks(blocks: &mut [Value]) -> bool {
@@ -3181,6 +3224,21 @@ pub fn strip_images_from_messages(
         .iter()
         .map(|message| {
             if message.role != "user" {
+                return message.clone();
+            }
+            // Scan first: the old code cloned every block into a fresh content
+            // vector and then threw that vector away when nothing needed
+            // stripping, cloning the message a second time. A media-free user
+            // turn can return its clone directly.
+            let has_any_media = message.content.iter().any(|block| match block {
+                ContentBlock::Image(_) | ContentBlock::Document { .. } => true,
+                ContentBlock::ToolResult(result) => result
+                    .content_blocks
+                    .as_ref()
+                    .is_some_and(|blocks| blocks.iter().any(is_media_block)),
+                _ => false,
+            });
+            if !has_any_media {
                 return message.clone();
             }
             let mut has_media = false;
@@ -5831,6 +5889,118 @@ mod tests {
         assert_eq!(second, None);
     }
 
+    /// Parity guard for the clone-free estimator: the direct walk must agree
+    /// with the old `EstimatorBlock` conversion on every block kind, including
+    /// the zero-contribution `ToolReferences`/`InstructionAttachment` arms, and
+    /// stay correct over a long conversation.
+    #[test]
+    fn rich_message_estimate_matches_the_estimator_block_reference() {
+        use crate::api::{ContentBlock, RichMessage};
+        use crate::tools::{ToolCall, ToolResult};
+
+        let mut content = vec![
+            ContentBlock::Reasoning("r".repeat(17)),
+            ContentBlock::Thinking {
+                thinking: "t".repeat(23),
+                signature: "sig".into(),
+            },
+            ContentBlock::RedactedThinking {
+                data: "d".repeat(29),
+            },
+            ContentBlock::Image("data:image/png;base64,AA".into()),
+            ContentBlock::Document {
+                media_type: "application/pdf".into(),
+                data: "AA".into(),
+            },
+            ContentBlock::ToolUse(ToolCall {
+                id: "call".into(),
+                name: "Read".into(),
+                input: serde_json::json!({"file_path": "a.txt"}),
+            }),
+            ContentBlock::ToolResult(ToolResult::success("call", "result".repeat(10))),
+            ContentBlock::ToolReferences {
+                id: "refs".into(),
+                names: vec!["a".into(), "b".into()],
+            },
+            ContentBlock::InstructionAttachment {
+                path: "p".into(),
+                content: "ignored".into(),
+            },
+        ];
+        // A long tail exercises the same path at session scale.
+        for index in 0..2_000 {
+            content.push(ContentBlock::ToolResult(ToolResult::success(
+                format!("call-{index}"),
+                "x".repeat(64),
+            )));
+        }
+        let messages = vec![
+            RichMessage {
+                role: "user".into(),
+                content: vec![ContentBlock::Text("a".repeat(41))],
+                is_meta: None,
+            },
+            RichMessage {
+                role: "assistant".into(),
+                content,
+                is_meta: None,
+            },
+            RichMessage {
+                role: "system".into(),
+                content: vec![ContentBlock::Text("ignored role".into())],
+                is_meta: None,
+            },
+        ];
+
+        let reference: Vec<Vec<EstimatorBlock>> = messages
+            .iter()
+            .filter(|msg| matches!(msg.role.as_str(), "user" | "assistant"))
+            .map(|msg| {
+                msg.content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text(text) => Some(EstimatorBlock::Text(text.clone())),
+                        ContentBlock::Reasoning(thinking)
+                        | ContentBlock::Thinking { thinking, .. } => {
+                            Some(EstimatorBlock::Thinking(thinking.clone()))
+                        }
+                        ContentBlock::RedactedThinking { data } => {
+                            Some(EstimatorBlock::RedactedThinking(data.clone()))
+                        }
+                        ContentBlock::Image(_) | ContentBlock::Document { .. } => {
+                            Some(EstimatorBlock::Media)
+                        }
+                        ContentBlock::ToolUse(call) => Some(EstimatorBlock::ToolUse {
+                            name: call.name.clone(),
+                            input: call.input.clone(),
+                        }),
+                        ContentBlock::ToolResult(result) => {
+                            let content = if result.content.is_empty() {
+                                None
+                            } else {
+                                Some(ToolResultContent::Text(result.content.clone()))
+                            };
+                            Some(EstimatorBlock::ToolResult(content))
+                        }
+                        ContentBlock::ToolReferences { names, .. } => {
+                            let inner = names.iter().map(|_| ToolResultInner::Ignored).collect();
+                            Some(EstimatorBlock::ToolResult(Some(ToolResultContent::Blocks(
+                                inner,
+                            ))))
+                        }
+                        ContentBlock::InstructionAttachment { .. } => None,
+                    })
+                    .collect()
+            })
+            .collect();
+
+        assert_eq!(
+            estimate_rich_messages_tokens(&messages),
+            estimate_message_tokens(&reference),
+            "the direct estimator must match the EstimatorBlock arithmetic"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // Cached-MC WIRE side (claude.ts `addCacheBreakpoints`)
     // -----------------------------------------------------------------------
@@ -6796,5 +6966,220 @@ mod orchestration_tests {
             strip_images_from_messages(&plain)[0].content.as_slice(),
             [ContentBlock::Text(text)] if text.as_str() == "nothing to strip"
         ));
+    }
+}
+
+#[cfg(test)]
+mod model_catalog_compact_differential_tests {
+    use super::*;
+
+    /// One shipped spelling per catalog row, plus the provider/version suffix
+    /// forms the matcher accepts. Every entry must resolve to a known row.
+    const SHIPPED: &[&str] = &[
+        "claude-opus-4-6",
+        "claude-opus-4-6-20260101",
+        "claude-sonnet-4-6",
+        "claude-sonnet-4-6[1m]",
+        "claude-opus-4-5-20251101",
+        "claude-sonnet-4-5-20250929",
+        "claude-sonnet-4-20250514",
+        "claude-opus-4-1-20250805",
+        "claude-opus-4-20250514",
+        "claude-haiku-4-5-20251001",
+        "claude-3-7-sonnet-20250219",
+        "claude-3-5-sonnet-20241022",
+        "claude-3-5-haiku-20241022",
+        "claude-3-opus-20240229",
+        "claude-3-sonnet-20240229",
+        "claude-3-haiku-20240307",
+        "us.anthropic.claude-opus-4-6-v1:0",
+        "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        "claude-sonnet-4-5@20250929",
+    ];
+
+    /// Catalog-known OpenAI ids. The compact helpers consult the Anthropic
+    /// scope, so these exercise the unknown-id default on the live path, while
+    /// the descriptor check below exercises the OpenAI rows.
+    const OPENAI_KNOWN: &[&str] = &[
+        "gpt-4o",
+        "gpt-4o-mini",
+        "gpt-4.1",
+        "gpt-4.1-mini",
+        "gpt-4.1-nano",
+        "gpt-4-turbo",
+        "gpt-4",
+        "gpt-3.5-turbo",
+        "gpt-3.5",
+        "gpt-5.4",
+        "gpt-5.4-mini",
+        "gpt-5-mini",
+        "gpt-5",
+        "o4-mini",
+        "o3-mini",
+        "o3",
+        "o1-mini",
+        "o1",
+    ];
+
+    /// The pre-catalog context answer: every shipped model resolved to 200k.
+    /// (`[1m]`-suffixed inputs are handled before the table and are covered
+    /// separately by the suffix tests.)
+    fn legacy_model_context_window(_model: &str) -> i64 {
+        200_000
+    }
+
+    #[test]
+    fn known_ids_match_the_legacy_context_output_and_thinking_limits() {
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        for id in SHIPPED {
+            let descriptor = catalog
+                .lookup_known(id, crate::api::ProviderKind::Anthropic)
+                .unwrap_or_else(|| panic!("{id} must resolve"));
+            assert_eq!(
+                descriptor.context_window as i64,
+                legacy_model_context_window(id),
+                "context {id}"
+            );
+            assert_eq!(
+                (
+                    descriptor.max_output_default as i64,
+                    descriptor.max_output_upper as i64
+                ),
+                legacy_model_output_token_limits(id),
+                "output {id}"
+            );
+            assert_eq!(
+                descriptor.thinking_budget_upper,
+                legacy_model_thinking_budget_upper(id),
+                "thinking {id}"
+            );
+        }
+        for id in OPENAI_KNOWN {
+            let descriptor = catalog
+                .lookup_known(id, crate::api::ProviderKind::OpenAiChat)
+                .unwrap_or_else(|| panic!("{id} must resolve"));
+            assert_eq!(
+                descriptor.context_window as i64,
+                legacy_model_context_window(id),
+                "context {id}"
+            );
+            assert_eq!(
+                (
+                    descriptor.max_output_default as i64,
+                    descriptor.max_output_upper as i64
+                ),
+                legacy_model_output_token_limits(id),
+                "output {id}"
+            );
+            assert_eq!(
+                descriptor.thinking_budget_upper,
+                legacy_model_thinking_budget_upper(id),
+                "thinking {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn live_compact_helpers_match_the_legacy_functions() {
+        // `model_context_window` reads process env; serialize with the other
+        // tests that mutate it.
+        let _serial = crate::test_support::process_env_guard();
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        for id in SHIPPED {
+            // `model_output_token_limits` and the thinking ceiling strip the
+            // `[1m]` suffix exactly like the catalog matcher, so they are safe
+            // to compare for every spelling.
+            assert_eq!(
+                model_output_token_limits(id),
+                legacy_model_output_token_limits(id),
+                "output {id}"
+            );
+            assert_eq!(
+                model_thinking_budget_upper(id),
+                legacy_model_thinking_budget_upper(id),
+                "thinking {id}"
+            );
+            // The context helper applies the `[1m]` override before consulting
+            // the catalog, so compare only spellings without one.
+            if !id.contains('[') {
+                assert_eq!(
+                    model_context_window(id),
+                    legacy_model_context_window(id),
+                    "context {id}"
+                );
+                assert!(
+                    catalog
+                        .lookup_known(id, crate::api::ProviderKind::Anthropic)
+                        .is_some()
+                );
+            }
+        }
+        // OpenAI ids are outside the Anthropic scope the compact helpers query,
+        // so both paths must land on the same conservative default.
+        for id in OPENAI_KNOWN {
+            assert_eq!(
+                model_output_token_limits(id),
+                legacy_model_output_token_limits(id),
+                "output {id}"
+            );
+            assert_eq!(
+                model_thinking_budget_upper(id),
+                legacy_model_thinking_budget_upper(id),
+                "thinking {id}"
+            );
+            assert_eq!(
+                model_context_window(id),
+                legacy_model_context_window(id),
+                "context {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn fabricated_ids_do_not_hit_or_borrow_a_family() {
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        for (id, provider) in [
+            ("my-opus-4-6-clone", crate::api::ProviderKind::Anthropic),
+            ("fake-claude-opus-4-6", crate::api::ProviderKind::Anthropic),
+            (
+                "claude-opus-4-6-preview",
+                crate::api::ProviderKind::Anthropic,
+            ),
+            (
+                "claude-sonnet-4-6-beta",
+                crate::api::ProviderKind::Anthropic,
+            ),
+            ("gpt-4o-clone", crate::api::ProviderKind::OpenAiChat),
+        ] {
+            assert!(
+                catalog.lookup_known(id, provider).is_none(),
+                "{id} {provider:?}"
+            );
+            assert_eq!(
+                catalog.lookup(id, provider),
+                catalog.default_descriptor(provider),
+                "{id} {provider:?}"
+            );
+        }
+
+        // The legacy substring table would read `claude-opus-4-6-preview` as
+        // Opus 4.6 (64k/128k); the catalog keeps it at the conservative
+        // default, which is the whole point of dropping the substring branch.
+        assert_eq!(
+            legacy_model_output_token_limits("claude-opus-4-6-preview"),
+            (64_000, 128_000)
+        );
+        assert_eq!(
+            model_output_token_limits("claude-opus-4-6-preview"),
+            (32_000, 64_000)
+        );
+        assert_eq!(
+            legacy_model_thinking_budget_upper("claude-opus-4-6-preview"),
+            128_000
+        );
+        assert_eq!(
+            model_thinking_budget_upper("claude-opus-4-6-preview"),
+            64_000
+        );
     }
 }

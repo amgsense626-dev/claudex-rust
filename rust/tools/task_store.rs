@@ -28,6 +28,7 @@
 use super::ordered_json::{Object, from_value, string_array as ordered_string_array};
 use super::todo::VERIFICATION_AGENT_TYPE;
 use super::workspace::Workspace;
+use crate::fs_atomic::{WriteOptions, write_atomic};
 use crate::hooks::{
     HookBaseInput, HookContext, HookEvent, HookRunResult, TOOL_HOOK_EXECUTION_TIMEOUT,
     task_completed_hook_message, task_created_hook_message,
@@ -361,46 +362,6 @@ fn writeln_sync(file: &fs::File, text: &str) -> std::io::Result<()> {
     file.flush()
 }
 
-/// Atomically replace `path` with `content`.
-///
-/// The previous shape here was `remove_file(path)` followed by `rename`: it
-/// unlinked the task file *before* it had a committed replacement, so any
-/// failure or process death between the two destroyed the task. It is replaced
-/// by the no-clobber dance the rest of the crate already uses
-/// (`doge_config.rs:247-274`: temp file in the destination's own directory,
-/// fsync, then `persist`), which never removes the destination: `persist` *is*
-/// the commit, and if it fails the temp file is simply dropped and the original
-/// is exactly where it was.
-///
-/// Dropping the pre-step is safe on this host rather than merely tidier —
-/// measured with a scratch program, `std::fs::rename` here already replaces an
-/// existing plain file, and even one that another handle has open, so the unlink
-/// bought nothing but the window. What it cannot replace is a destination that
-/// is read-only, and that case is what the old order turned into data loss:
-/// `remove_file` on a read-only file *succeeds* (measured), so the old code
-/// deleted the protected task and then failed its own rename.
-fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    let parent = path
-        .parent()
-        .with_context(|| format!("{} has no parent directory", path.display()))?;
-    fs::create_dir_all(parent)
-        .with_context(|| format!("could not create task directory {}", parent.display()))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .with_context(|| format!("could not create a temporary file in {}", parent.display()))?;
-    {
-        use std::io::Write;
-        temp.write_all(content.as_bytes())
-            .with_context(|| format!("could not write {}", temp.path().display()))?;
-    }
-    temp.as_file().sync_all().ok();
-    // `persist` is the atomic commit; a failure here drops `temp` (which
-    // unlinks it) and leaves `path` untouched.
-    temp.persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("could not commit {}", path.display()))
-        .map(|_| ())
-}
-
 /// The task list for one `<config home>` and one task list id.
 #[derive(Clone, Debug)]
 pub struct TaskStore {
@@ -469,7 +430,11 @@ impl TaskStore {
 
     fn write_high_water_mark(&self, value: u64) -> Result<()> {
         self.ensure_dir()?;
-        write_atomic(&self.high_water_mark_path(), &value.to_string())
+        write_atomic(
+            &self.high_water_mark_path(),
+            value.to_string().as_bytes(),
+            &WriteOptions::default(),
+        )
     }
 
     /// `findHighestTaskIdFromFiles` — the largest numeric task file name.
@@ -528,7 +493,11 @@ impl TaskStore {
             Some(metadata) => object.set("metadata", from_value(&Value::Object(metadata.clone()))),
             None => object,
         };
-        write_atomic(&self.task_path(id), &object.to_pretty_string())
+        write_atomic(
+            &self.task_path(id),
+            object.to_pretty_string().as_bytes(),
+            &WriteOptions::default(),
+        )
     }
 
     /// `getTask` — `None` for a missing file or a file that fails the schema

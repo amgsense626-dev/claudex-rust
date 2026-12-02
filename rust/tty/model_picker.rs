@@ -1960,12 +1960,12 @@ mod tests {
         }
     }
 
-    /// The PAYG first-party list the legacy capture shows
-    /// (`model-picker.legacy.txt`, frames `model-open`..`model-up1`): four rows,
-    /// every description carrying its marketing line and per-Mtok price, the
-    /// fast-mode turn-on line above the footer, and the footer's
+    /// The capability list `default_options` builds: a Default row carrying the
+    /// resolved default model and its price, then Fast / Balance / Quality rows
+    /// labelled by capability and deployment with neutral descriptions. The
+    /// fast-mode turn-on line sits above the footer's
     /// "Enter to confirm · Esc to exit".
-    fn legacy_payg_catalog() -> ModelPickerCatalog {
+    fn capability_catalog() -> ModelPickerCatalog {
         ModelPickerCatalog {
             options: vec![
                 ModelPickerOption {
@@ -1981,10 +1981,10 @@ mod tests {
                     },
                 },
                 ModelPickerOption {
-                    model: Some("sonnet[1m]".to_owned()),
+                    model: Some("claude-haiku-4-5-20251001".to_owned()),
                     provider_id: None,
-                    label: "Sonnet (1M context)".to_owned(),
-                    description: "Sonnet 4.6 for long sessions · $3/$15 per Mtok".to_owned(),
+                    label: "Fast · Haiku 4.5".to_owned(),
+                    description: "Fastest".to_owned(),
                     effort: ModelEffort {
                         supported: true,
                         default: EffortLevel::High,
@@ -1992,11 +1992,10 @@ mod tests {
                     },
                 },
                 ModelPickerOption {
-                    model: Some("opus[1m]".to_owned()),
+                    model: Some("claude-sonnet-4-6".to_owned()),
                     provider_id: None,
-                    label: "Opus (1M context)".to_owned(),
-                    description: "Opus 4.6 with 1M context · Most capable for complex work"
-                        .to_owned(),
+                    label: "Balance · Sonnet 4.6".to_owned(),
+                    description: "Best for everyday tasks".to_owned(),
                     effort: ModelEffort {
                         supported: true,
                         default: EffortLevel::High,
@@ -2004,11 +2003,10 @@ mod tests {
                     },
                 },
                 ModelPickerOption {
-                    model: Some("haiku".to_owned()),
+                    model: Some("claude-opus-4-6".to_owned()),
                     provider_id: None,
-                    label: "Haiku".to_owned(),
-                    description: "Haiku 4.5 · Fastest for quick answers · $1/$5 per Mtok"
-                        .to_owned(),
+                    label: "Quality · Opus 4.6".to_owned(),
+                    description: "Most capable".to_owned(),
                     effort: ModelEffort {
                         supported: true,
                         default: EffortLevel::High,
@@ -2025,13 +2023,12 @@ mod tests {
     }
 
     #[test]
-    fn legacy_model_picker_frame_has_prices_fast_notice_and_confirm_footer() {
-        let picker = ModelPickerState::new(legacy_payg_catalog(), ModelPickerOrigin::SlashCommand);
+    fn capability_model_picker_frame_has_default_price_fast_notice_and_confirm_footer() {
+        let picker = ModelPickerState::new(capability_catalog(), ModelPickerOrigin::SlashCommand);
         let rendered = render(&picker, 100);
         let rows = plain_rows(&rendered);
-        // The four option rows, verbatim from the legacy capture minus the
-        // slash-menu overlay artifacts ("ef", "Show C") that Ink's partial
-        // redraw left on screen.
+        // The four capability rows: Default keeps the resolved model and its
+        // price; the tier rows pair a capability label with a neutral role.
         let first = first_option_row(&rows);
         let option_rows = &rows[first..first + 4];
         for (row, index, label, description) in [
@@ -2041,24 +2038,14 @@ mod tests {
                 "Default (recommended)",
                 "Use the default model (currently Sonnet 4.6) · $3/$15 per Mtok",
             ),
-            (
-                &option_rows[1],
-                "2.",
-                "Sonnet (1M context)",
-                "Sonnet 4.6 for long sessions · $3/$15 per Mtok",
-            ),
+            (&option_rows[1], "2.", "Fast · Haiku 4.5", "Fastest"),
             (
                 &option_rows[2],
                 "3.",
-                "Opus (1M context)",
-                "Opus 4.6 with 1M context · Most capable for complex work",
+                "Balance · Sonnet 4.6",
+                "Best for everyday tasks",
             ),
-            (
-                &option_rows[3],
-                "4.",
-                "Haiku",
-                "Haiku 4.5 · Fastest for quick answers · $1/$5 per Mtok",
-            ),
+            (&option_rows[3], "4.", "Quality · Opus 4.6", "Most capable"),
         ] {
             assert!(
                 row.contains(format!("{index} {label}").as_str()) && row.contains(description),
@@ -2099,9 +2086,9 @@ mod tests {
 
     #[test]
     fn cancel_notice_is_slash_only_and_falls_back_through_the_mounted_labels() {
-        let hotkey = ModelPickerState::new(legacy_payg_catalog(), ModelPickerOrigin::Hotkey);
+        let hotkey = ModelPickerState::new(capability_catalog(), ModelPickerOrigin::Hotkey);
         assert_eq!(hotkey.cancel_notice(), None);
-        let mut catalog = legacy_payg_catalog();
+        let mut catalog = capability_catalog();
         catalog.cancel_notice = None;
         catalog.current_label = Some("Current fixture".to_owned());
         let slash = ModelPickerState::new(catalog, ModelPickerOrigin::SlashCommand);
@@ -2109,7 +2096,7 @@ mod tests {
             slash.cancel_notice().as_deref(),
             Some("Kept model as Current fixture")
         );
-        let mut catalog = legacy_payg_catalog();
+        let mut catalog = capability_catalog();
         catalog.cancel_notice = None;
         catalog.current_label = None;
         catalog.initial = Some("claude-sonnet-4-6".to_owned());
@@ -2122,7 +2109,7 @@ mod tests {
 
     #[test]
     fn fast_mode_on_notice_matches_the_legacy_sentence() {
-        let mut catalog = legacy_payg_catalog();
+        let mut catalog = capability_catalog();
         catalog.fast_mode_notice = Some(FastModeNotice::On {
             model: "Opus 4.6".to_owned(),
         });

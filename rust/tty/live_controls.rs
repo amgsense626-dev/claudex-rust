@@ -43,7 +43,11 @@ impl LiveControls {
 
     pub(crate) fn cycle(&self) -> Mode {
         let mut m = self.mode.lock().unwrap_or_else(|p| p.into_inner());
-        m.current = InteractiveState::next_permission_mode(m.current, m.granted && m.allowed);
+        // Local sessions may reach bypass from the keyboard without the
+        // startup-only `--allow-dangerously-skip-permissions` grant. Policy
+        // (`disableBypassPermissionsMode`) and remote sessions still gate it
+        // through `allowed`; entering bypass remains visible in the prompt.
+        m.current = InteractiveState::next_permission_mode(m.current, m.allowed);
         m.current
     }
 
@@ -85,7 +89,9 @@ mod tests {
     #[test]
     fn live_mode_grant_is_scoped_and_reversible() {
         let a = LiveControls::new(Mode::Plan, false, true);
-        assert_eq!(a.cycle(), Mode::Default);
+        // A local session can cycle into bypass even without the startup grant.
+        assert_eq!(a.cycle(), Mode::BypassPermissions);
+        assert_eq!(a.set_host_mode(Mode::Plan), Mode::Plan);
         a.set_bypass(true).unwrap();
         let observer = a.clone();
         assert_eq!(observer.mode(), Mode::BypassPermissions);

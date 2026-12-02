@@ -904,6 +904,43 @@ fn effort_wire_openai_standard_chat_and_responses_do_not_send_gateway_parameters
 }
 
 #[test]
+fn effort_wire_thinking_enabled_without_effort_sends_high() {
+    // The deprecated `--thinking enabled` opt-in has always meant high effort
+    // in this port. It must resolve through the same request-effort entry point
+    // as `--effort` rather than being overwritten by the later registry refresh.
+    let body = effort_body(
+        Protocol::Anthropic,
+        &["--model", "claude-opus-4-6", "--thinking", "enabled"],
+        &[],
+        "/v1/messages",
+        ok_message("effort receipt"),
+    );
+    assert_eq!(
+        body.pointer("/output_config/effort")
+            .and_then(Value::as_str),
+        Some("high"),
+        "{}",
+        body
+    );
+    assert_eq!(body["thinking"], json!({"type":"adaptive"}));
+    assert!(
+        body.get("thinking")
+            .and_then(|v| v.get("budget_tokens"))
+            .is_none()
+    );
+
+    let body = effort_body(
+        Protocol::OpenAi,
+        &["--thinking", "enabled"],
+        &[("CLAUDEX_CHAT_EFFORT_MODE", "standard")],
+        "/v1/chat/completions",
+        ok_chat("effort receipt"),
+    );
+    assert_eq!(body["reasoning_effort"], "high");
+    assert!(body.get("thinking_budget").is_none());
+}
+
+#[test]
 fn effort_wire_anthropic_agent_off_is_scoped_to_the_child_request() {
     let mut agent = ok_message("");
     agent["stop_reason"] = "tool_use".into();
@@ -961,7 +998,7 @@ fn effort_wire_anthropic_agent_off_is_scoped_to_the_child_request() {
 }
 
 #[test]
-fn effort_wire_gateway_retries_only_the_level_and_never_relaxes_standard_off() {
+fn effort_wire_gateway_retries_only_the_level_and_standard_retries_once() {
     let rejection = || {
         Reply { status: 422, ..Reply::json(json!({"detail":[{
         "type":"extra_forbidden", "loc":["body","reasoning_effort"], "msg":"Extra inputs are not permitted"
@@ -987,31 +1024,47 @@ fn effort_wire_gateway_retries_only_the_level_and_never_relaxes_standard_off() {
         Some(json!("low"))
     );
     assert_eq!(requests[1].body, first);
+    // Standard Chat: the first request carries the level; an explicit
+    // rejection gets exactly one transient retry without it, and nothing is
+    // cached, so the next turn would try the level again.
     let (output, requests) = effort_exchange(
         Protocol::OpenAi,
         &["--effort", "none"],
         &[("CLAUDEX_CHAT_EFFORT_MODE", "standard")],
-        vec![rejection()],
+        vec![
+            rejection(),
+            Reply::json(ok_chat("standard recovery").to_string()),
+        ],
     );
-    assert!(!output.status.success());
-    assert_eq!(requests.len(), 1);
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(requests.len(), 2);
     assert_eq!(requests[0].body["reasoning_effort"], "none");
+    assert!(
+        requests[1].body.get("reasoning_effort").is_none(),
+        "only the effort field may be dropped on retry: {}",
+        requests[1].body
+    );
+    assert_eq!(requests[1].body["max_completion_tokens"], 8192);
 }
 
 #[test]
-fn effort_wire_rejects_an_impossible_cap_before_dispatch_and_respects_an_operator_budget() {
+fn effort_wire_degrades_an_impossible_cap_and_respects_an_operator_budget() {
+    // `max_tokens` cannot hold a budget at all: degrade to thinking-on with no
+    // budget instead of failing the round before dispatch.
     let (output, requests) = effort_exchange(
         Protocol::OpenAi,
         &["--max-thinking-tokens", "5000"],
         &[("CLAUDE_CODE_EXTRA_BODY", r#"{"max_tokens":1}"#)],
-        vec![Reply::json(ok_chat("unexpected").to_string())],
+        vec![Reply::json(ok_chat("degraded receipt").to_string())],
     );
-    assert!(!output.status.success());
-    assert!(requests.is_empty());
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].body["max_tokens"], 1);
+    assert_eq!(requests[0].body["enable_thinking"], true);
     assert!(
-        result_errors(&output).contains("less than max_tokens"),
-        "{}",
-        describe(&output)
+        requests[0].body.get("thinking_budget").is_none(),
+        "an impossible budget is dropped, not sent: {}",
+        requests[0].body
     );
     let body = effort_body(
         Protocol::OpenAi,

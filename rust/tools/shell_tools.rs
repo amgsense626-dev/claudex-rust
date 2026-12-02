@@ -3739,7 +3739,7 @@ mod tests {
     use serde_json::json;
 
     fn workspace() -> (tempfile::TempDir, Workspace) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir();
         let workspace = Workspace::new(dir.path(), &[]).unwrap();
         (dir, workspace)
     }
@@ -3943,7 +3943,7 @@ mod tests {
         let Some(bash) = bash_for_execution_test() else {
             return;
         };
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::tempdir();
         let config = root.path().join(".bashrc");
         fs::write(
             &config,
@@ -4016,7 +4016,7 @@ mod tests {
             String::from_utf8_lossy(&ostype.stdout).trim(),
             "msys" | "cygwin"
         );
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::tempdir();
         let config = root.path().join(".bashrc");
         let mut profile = String::new();
         for index in 0..=SNAPSHOT_SECTION_LINE_LIMIT {
@@ -4409,7 +4409,7 @@ mod tests {
         let Some(bash) = bash_for_execution_test() else {
             return;
         };
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::tempdir();
         let dead = root
             .path()
             .join(if cfg!(windows) { "bash.exe" } else { "bash" });
@@ -4498,7 +4498,7 @@ mod tests {
         let Some(bash) = bash_for_execution_test() else {
             return;
         };
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::tempdir();
         let config_dir = root.path().join("profile dir");
         fs::create_dir_all(&config_dir).unwrap();
         let config = config_dir.join(".bashrc with space");
@@ -4776,7 +4776,7 @@ mod tests {
         assert_eq!(args[1], "-l");
         assert!(args[2].contains("eval 'echo hi'"), "{args:?}");
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::tempdir();
         let snapshot_path = dir.path().join("snapshot.sh");
         fs::write(&snapshot_path, "true\n").unwrap();
         let with_snapshot = ShellConfig {
@@ -4964,7 +4964,7 @@ mod tests {
     /// pins the same bytes on every host.
     #[test]
     fn the_shell_layer_splices_the_session_environment_contents_not_their_paths() {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::test_support::tempdir();
         let dir = home.path().join("session-env").join("session-1");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("setup-hook-0.sh"), "export FOO=bar\n").unwrap();
@@ -5481,9 +5481,13 @@ mod tests {
     /// kept, and maintain mode resets silently.
     #[test]
     fn cwd_outside_allowed_roots_is_reset_and_inside_stays() {
-        let _guard = crate::tools::background_tasks::env_test_lock();
+        // The one binary-wide env lock (shared with every other module) plus
+        // the task module's own lock, held together so a background test that
+        // reads these variables cannot observe this test's temporary values.
+        let _env = crate::test_support::process_env_guard();
+        let _task_env = crate::tools::background_tasks::env_test_lock();
         unsafe { env::remove_var("CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR") };
-        let parent = tempfile::tempdir().unwrap();
+        let parent = crate::test_support::tempdir();
         let root = parent.path().join("root");
         let child = root.join("nested");
         let extra = parent.path().join("extra");
@@ -6029,7 +6033,11 @@ mod tests {
         // in a way that changes the asserted numbers... except
         // `effective_timeout_is_legacy_shaped` below, which is why this test
         // serialises on the same lock.
-        let _guard = crate::tools::background_tasks::env_test_lock();
+        // The one binary-wide env lock (shared with every other module) plus
+        // the task module's own lock, held together so a background test that
+        // reads these variables cannot observe this test's temporary values.
+        let _env = crate::test_support::process_env_guard();
+        let _task_env = crate::tools::background_tasks::env_test_lock();
         for raw in ["", "abc", "0", "-5", "0x10"] {
             unsafe { env::set_var("BASH_DEFAULT_TIMEOUT_MS", raw) };
             assert_eq!(default_timeout_ms(), LEGACY_DEFAULT_TIMEOUT_MS, "{raw:?}");
@@ -6062,7 +6070,11 @@ mod tests {
     fn effective_timeout_is_legacy_shaped() {
         // Bash: `timeout || default`, unclamped. PowerShell:
         // `Math.min(timeout || default, max)`. Zero is unset.
-        let _guard = crate::tools::background_tasks::env_test_lock();
+        // The one binary-wide env lock (shared with every other module) plus
+        // the task module's own lock, held together so a background test that
+        // reads these variables cannot observe this test's temporary values.
+        let _env = crate::test_support::process_env_guard();
+        let _task_env = crate::tools::background_tasks::env_test_lock();
         unsafe { env::remove_var("BASH_DEFAULT_TIMEOUT_MS") };
         unsafe { env::remove_var("BASH_MAX_TIMEOUT_MS") };
         assert_eq!(effective_timeout_ms("Bash", None), 120_000);
@@ -6113,51 +6125,63 @@ mod tests {
     /// the shared state between the turn and the task.
     #[test]
     fn background_command_survives_the_call_and_its_output_file_grows() {
-        let (dir, mut workspace) = workspace();
-        let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
-        let output = execute_with_background(
-            &mut workspace,
-            "Bash",
-            &json!({
-                "command": "printf 'first\\n'; sleep 0.2; printf 'second\\n'; sleep 0.2; printf 'third\\n'",
-                "description": "Grow after the turn",
-                "run_in_background": true
-            }),
-            &|| false,
-            Some(&tasks),
-            None,
-        )
-        .unwrap();
-        let id = background_task_id(&output);
-        let path = tasks.output_path(&id);
-        // The tool call is already over. Every byte observed from here was
-        // produced by a task that outlived it.
-        let grew = wait_for(
-            || {
-                let text = tasks.read_output(&id);
-                text.contains("second") || text.contains("third")
-            },
-            Duration::from_secs(10),
-        );
-        assert!(grew, "output never advanced after the call returned");
-        assert!(
-            wait_for(
-                || tasks.read_output(&id).contains("third"),
-                Duration::from_secs(10)
-            ),
-            "task output: {:?}",
-            tasks.read_output(&id)
-        );
-        let settled = tasks
-            .wait(&id, Duration::from_secs(10), &|| false)
-            .unwrap()
-            .expect("task stays registered");
-        assert_eq!(settled.status, "completed", "{settled:?}");
-        assert_eq!(settled.exit_code, Some(0));
-        assert_eq!(
-            fs::read_to_string(&path).unwrap_or_default(),
-            "first\nsecond\nthird\n"
-        );
+        // The registry itself is per-test (`dir/tasks`), so no task is shared
+        // between tests. Shell resolution, however, reads process state (the
+        // cwd, the memoized shell config and the `BASH_*` environment), which
+        // other tests mutate under the one binary-wide lock. Hold that lock for
+        // the whole call so this test never runs from another test's temporary
+        // cwd or with its transient environment.
+        {
+            let _process = crate::test_support::CwdGuard::hold();
+            let (dir, mut workspace) = workspace();
+            let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
+            let output = execute_with_background(
+                &mut workspace,
+                "Bash",
+                &json!({
+                    "command": "printf 'first\\n'; sleep 0.2; printf 'second\\n'; sleep 0.2; printf 'third\\n'",
+                    "description": "Grow after the turn",
+                    "run_in_background": true
+                }),
+                &|| false,
+                Some(&tasks),
+                None,
+            )
+            .unwrap();
+            let id = background_task_id(&output);
+            let path = tasks.output_path(&id);
+            // The tool call is already over. Every byte observed from here was
+            // produced by a task that outlived it.
+            let grew = wait_for(
+                || {
+                    let text = tasks.read_output(&id);
+                    text.contains("second") || text.contains("third")
+                },
+                Duration::from_secs(10),
+            );
+            assert!(grew, "output never advanced after the call returned");
+            assert!(
+                wait_for(
+                    || tasks.read_output(&id).contains("third"),
+                    Duration::from_secs(10)
+                ),
+                "task output: {:?}",
+                tasks.read_output(&id)
+            );
+            let settled = tasks
+                .wait(&id, Duration::from_secs(10), &|| false)
+                .unwrap()
+                .expect("task stays registered");
+            assert_eq!(settled.status, "completed", "{settled:?}");
+            assert_eq!(settled.exit_code, Some(0));
+            assert_eq!(
+                fs::read_to_string(&path).unwrap_or_default(),
+                "first\nsecond\nthird\n"
+            );
+        }
+        // The guard is gone; the next test (in this binary or a sibling module)
+        // must be able to take the same lock.
+        crate::test_support::assert_process_env_guard_released();
     }
 
     /// `TaskStop`/`stopTask` kill the process tree, and the pump join in
@@ -6223,7 +6247,7 @@ mod tests {
         let Some(bash) = bash_for_execution_test() else {
             return;
         };
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::test_support::tempdir();
         fs::write(root.path().join("sample.txt"), "needle\n").unwrap();
         let stub = root.path().join("embedded-search-stub.sh");
         fs::write(
@@ -6298,61 +6322,70 @@ mod tests {
 
     #[test]
     fn run_in_background_spawns_a_registered_task() {
-        let (dir, mut workspace) = workspace();
-        let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
-        let output = execute_with_background(
-            &mut workspace,
-            "Bash",
-            &json!({
-                "command": "echo background-hello",
-                "description": "Say hello in the background",
-                "run_in_background": true
-            }),
-            &|| false,
-            Some(&tasks),
-            None,
-        )
-        .unwrap();
-        assert!(
-            output.starts_with("Command running in background with ID: "),
-            "{output}"
-        );
-        let id = output
-            .split("ID: ")
-            .nth(1)
-            .and_then(|rest| rest.split('.').next())
-            .expect("task id in the spawn result")
-            .to_owned();
-        let task = tasks
-            .wait(&id, Duration::from_secs(10), &|| false)
-            .unwrap()
-            .expect("task stays registered");
-        assert_eq!(task.description, "Say hello in the background");
-        assert!(
-            matches!(task.status.as_str(), "completed" | "failed"),
-            "{}",
-            task.status
-        );
-        assert!(
-            tasks.read_output(&id).contains("background-hello"),
-            "task output: {:?} exit={:?} error={:?} file={:?} exists={}",
-            tasks.read_output(&id),
-            task.exit_code,
-            task.error,
-            tasks.output_path(&id),
-            tasks.output_path(&id).is_file(),
-        );
-        // Without a registry the same request fails rather than silently
-        // running foreground.
-        assert!(
-            execute(
+        // See `background_command_survives_the_call_and_its_output_file_grows`:
+        // the registry is per-test, but shell resolution reads process-wide cwd
+        // and environment state, so hold the binary-wide lock (and pin the cwd)
+        // for the whole test.
+        {
+            let _process = crate::test_support::CwdGuard::hold();
+            let (dir, mut workspace) = workspace();
+            let tasks = BackgroundTasks::new(dir.path().join("tasks")).unwrap();
+            let output = execute_with_background(
                 &mut workspace,
                 "Bash",
-                &json!({"command":"echo hi", "run_in_background": true}),
+                &json!({
+                    "command": "echo background-hello",
+                    "description": "Say hello in the background",
+                    "run_in_background": true
+                }),
                 &|| false,
+                Some(&tasks),
+                None,
             )
-            .is_err()
-        );
+            .unwrap();
+            assert!(
+                output.starts_with("Command running in background with ID: "),
+                "{output}"
+            );
+            let id = output
+                .split("ID: ")
+                .nth(1)
+                .and_then(|rest| rest.split('.').next())
+                .expect("task id in the spawn result")
+                .to_owned();
+            let task = tasks
+                .wait(&id, Duration::from_secs(10), &|| false)
+                .unwrap()
+                .expect("task stays registered");
+            assert_eq!(task.description, "Say hello in the background");
+            assert!(
+                matches!(task.status.as_str(), "completed" | "failed"),
+                "{}",
+                task.status
+            );
+            assert!(
+                tasks.read_output(&id).contains("background-hello"),
+                "task output: {:?} exit={:?} error={:?} file={:?} exists={}",
+                tasks.read_output(&id),
+                task.exit_code,
+                task.error,
+                tasks.output_path(&id),
+                tasks.output_path(&id).is_file(),
+            );
+            // Without a registry the same request fails rather than silently
+            // running foreground.
+            assert!(
+                execute(
+                    &mut workspace,
+                    "Bash",
+                    &json!({"command":"echo hi", "run_in_background": true}),
+                    &|| false,
+                )
+                .is_err()
+            );
+        }
+        // The guard is gone; the next test must be able to take the same lock.
+        crate::test_support::assert_process_env_guard_released();
     }
 
     /// `processBashCommand.tsx:26`: `!` runs PowerShell only when the tool gate
@@ -6465,8 +6498,8 @@ mod tests {
     #[test]
     fn foreground_sink_lives_in_the_tasks_dir_and_is_cleaned_up() {
         let (_dir, mut workspace) = workspace();
-        let tasks = tempfile::tempdir().unwrap();
-        let results = tempfile::tempdir().unwrap();
+        let tasks = crate::test_support::tempdir();
+        let results = crate::test_support::tempdir();
         let tasks_glob = tasks.path().to_string_lossy().replace('\\', "/");
         let command = format!(
             "ls {tasks_glob}/*.output > sink-seen.txt 2>/dev/null; i=0; while [ $i -lt 1000 ]; do printf '0123456789012345678901234567890123456789'; i=$((i+1)); done"
@@ -6515,7 +6548,7 @@ mod tests {
     #[test]
     fn foreground_sink_falls_back_to_tool_results_when_no_task_dir_is_bound() {
         let (_dir, mut workspace) = workspace();
-        let results = tempfile::tempdir().unwrap();
+        let results = crate::test_support::tempdir();
         let results_glob = results.path().to_string_lossy().replace('\\', "/");
         let command = format!(
             "ls {results_glob}/*.output > sink-seen.txt 2>/dev/null; printf 'small-marker\\n'"

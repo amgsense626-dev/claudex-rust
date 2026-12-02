@@ -590,6 +590,12 @@ fn keyterms_build_order_dedup_and_cap() {
 }
 
 /// Env pins with restore-on-drop, the pattern session.rs's own tests use.
+///
+/// This type does not lock by itself: a test may hold several instances at
+/// once (the missing-token test pins two generations), so it must be declared
+/// *after* the test's [`crate::test_support::CwdGuard`], which owns the one
+/// binary-wide env/cwd lock. Drop order then restores these values while that
+/// lock is still held.
 struct PinnedEnv {
     saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
@@ -599,8 +605,9 @@ impl PinnedEnv {
         let mut saved = Vec::new();
         for (name, value) in pairs {
             saved.push((*name, std::env::var_os(name)));
-            // SAFETY: the voice tests run single-threaded (`--test-threads=1`)
-            // under the loopback lock; every value is restored by Drop below.
+            // SAFETY: the test holds `CwdGuard`, which takes the one
+            // binary-wide lock every env test uses; every value is restored by
+            // Drop below while that lock is still held.
             unsafe {
                 match value {
                     Some(value) => std::env::set_var(name, value),
@@ -615,7 +622,7 @@ impl PinnedEnv {
 impl Drop for PinnedEnv {
     fn drop(&mut self) {
         for (name, value) in self.saved.drain(..) {
-            // SAFETY: same single-threaded guarantee as set(); restoring.
+            // SAFETY: same held-lock guarantee as set(); restoring.
             unsafe {
                 match value {
                     Some(value) => std::env::set_var(name, value),
@@ -623,25 +630,6 @@ impl Drop for PinnedEnv {
                 }
             }
         }
-    }
-}
-
-/// cwd pin with restore-on-drop: `keyterms::collect` reads the process cwd.
-struct PinnedCwd {
-    previous: std::path::PathBuf,
-}
-
-impl PinnedCwd {
-    fn enter(path: &std::path::Path) -> Self {
-        let previous = std::env::current_dir().expect("cwd");
-        std::env::set_current_dir(path).expect("set cwd");
-        Self { previous }
-    }
-}
-
-impl Drop for PinnedCwd {
-    fn drop(&mut self) {
-        std::env::set_current_dir(&self.previous).expect("restore cwd");
     }
 }
 
@@ -673,6 +661,9 @@ fn session_config_threads_language_and_keyterms() {
     )
     .expect("settings");
 
+    // Declared before `PinnedEnv` so the lock outlives the env restore; the
+    // guard owns both the process cwd and the binary-wide env lock.
+    let _cwd = crate::test_support::CwdGuard::enter(&project_dir);
     let _env = PinnedEnv::set(&[
         ("VOICE_STREAM_BASE_URL", Some("wss://voice.test".to_owned())),
         ("ANTHROPIC_BASE_URL", Some(String::new())),
@@ -686,7 +677,6 @@ fn session_config_threads_language_and_keyterms() {
         ),
         ("CLAUDE_CODE_USE_COWORK_PLUGINS", Some("0".to_owned())),
     ]);
-    let _cwd = PinnedCwd::enter(&project_dir);
 
     let mut expected_terms = keyterms_globals();
     expected_terms.extend(["voice-proj", "feat", "voice", "Keyterms"].map(str::to_owned));
@@ -739,6 +729,7 @@ fn session_config_names_a_missing_token_and_a_malformed_endpoint() {
     let _serial = voice_loopback_test_lock();
     let home = tempfile::tempdir().expect("config home");
 
+    let _process = crate::test_support::CwdGuard::hold();
     // No `oauth.json`: legacy's `voice.ts:25` hint, byte-for-byte. The base URL
     // resolves (it is read first), so the token read is the only thing that can
     // fail here.
@@ -862,7 +853,7 @@ fn session_config_sends_the_language_setting_and_defaults_to_legacy_en() {
     // A neutral cwd: the merged read consults `${cwd}/.claude/settings.json`,
     // and the repo's own file must not decide this test.
     let project = tempfile::tempdir().expect("project");
-    let _cwd = PinnedCwd::enter(project.path());
+    let _cwd = crate::test_support::CwdGuard::enter(project.path());
     let _env = PinnedEnv::set(&[
         ("VOICE_STREAM_BASE_URL", Some("wss://voice.test".to_owned())),
         ("ANTHROPIC_BASE_URL", Some(String::new())),
@@ -931,6 +922,8 @@ fn session_config_reads_language_from_the_merged_chain_not_only_the_user_source(
     let legacy = tempfile::tempdir().expect("legacy home");
     let project = tempfile::tempdir().expect("project");
     std::fs::create_dir_all(project.path().join(".claude")).expect("project .claude");
+    // Declared before `PinnedEnv` so the env/cwd lock outlives its restore.
+    let _cwd = crate::test_support::CwdGuard::enter(project.path());
     let _env = PinnedEnv::set(&[
         ("VOICE_STREAM_BASE_URL", Some("wss://voice.test".to_owned())),
         ("ANTHROPIC_BASE_URL", Some(String::new())),
@@ -943,7 +936,6 @@ fn session_config_reads_language_from_the_merged_chain_not_only_the_user_source(
             Some(home.path().to_string_lossy().into_owned()),
         ),
     ]);
-    let _cwd = PinnedCwd::enter(project.path());
     std::fs::write(
         home.path().join("oauth.json"),
         r#"{"access_token":"stored-token"}"#,
@@ -1582,6 +1574,8 @@ fn enable_note_persists_legacys_language_hint_counter() {
     let _serial = voice_loopback_test_lock();
     let home = tempfile::tempdir().expect("config home");
     let legacy = tempfile::tempdir().expect("legacy home");
+    // Declared before `PinnedEnv` so the env/cwd lock outlives its restore.
+    let _process = crate::test_support::CwdGuard::hold();
     let _env = PinnedEnv::set(&[
         (
             "CLAUDE_CONFIG_DIR",

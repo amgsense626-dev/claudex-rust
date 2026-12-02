@@ -236,10 +236,102 @@ pub fn symlink_file(target: impl AsRef<std::path::Path>, link: impl AsRef<std::p
 /// One static for the whole binary is the only shape that can work, because the
 /// resource is the process environment, not a value owned by any module.
 pub fn process_env_guard() -> std::sync::MutexGuard<'static, ()> {
-    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    GUARD
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    // Share the same lock as `env_guard::EnvGuard`; two independent mutexes let
+    // a setter in one test race a reader in another.
+    crate::env_guard::lock_test_env()
+}
+
+/// Assert that a test's [`process_env_guard`] was actually released.
+///
+/// Call this only **after** the test's own guard has been dropped: the mutex is
+/// not reentrant, so calling it while still holding the guard would block. A
+/// second thread acquires the same lock; success proves the next test can take
+/// it. The wait is bounded so a leaked guard fails loudly instead of hanging the
+/// whole test binary, which is this repository's FAIL-not-skip rule.
+///
+/// Another serialized test may legitimately hold the lock for a moment, so this
+/// waits rather than requiring the lock to be free at once.
+pub fn assert_process_env_guard_released() {
+    let (released, wait) = std::sync::mpsc::channel();
+    let probe = std::thread::spawn(move || {
+        let _guard = process_env_guard();
+        let _ = released.send(());
+    });
+    wait.recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the process-wide env/cwd lock was not released after the test dropped its guard");
+    probe
+        .join()
+        .expect("the lock-release probe thread panicked while acquiring the lock");
+}
+
+/// The process-wide guard for tests that change (or depend on) the process
+/// current directory.
+///
+/// The cwd is process state exactly like the environment: a test thread that
+/// calls `set_current_dir` moves the ground under every other test that
+/// resolves a relative path. It therefore takes the **same** lock as
+/// [`process_env_guard`] and snapshots the directory when created, restoring it
+/// on drop (during a panic unwind too). Declare it before any fixture whose
+/// `Drop` restores the environment so the lock outlives those restores.
+///
+/// Two shapes cover the two ways a test touches the cwd:
+///
+/// * [`CwdGuard::hold`] for a test that calls something which chdirs
+///   internally (`ExitWorktree`, `cleanupWorktree`) but wants to keep running
+///   from the current directory until then;
+/// * [`CwdGuard::enter`] for a test whose subject resolves relative paths and
+///   that must run inside a fixture directory.
+pub struct CwdGuard {
+    previous: PathBuf,
+    /// Declared last so the directory (and the lock) outlive every other field.
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl CwdGuard {
+    /// Take the process lock and restore the current directory on drop without
+    /// changing it.
+    ///
+    /// Use this for a test that calls a path which chdirs internally: the guard
+    /// owns the process cwd for the test's lifetime so the chdir cannot leak
+    /// into a parallel test or a later one.
+    pub fn hold() -> Self {
+        let lock = process_env_guard();
+        let previous = std::env::current_dir().expect("the process cwd is readable");
+        Self {
+            previous,
+            _lock: lock,
+        }
+    }
+
+    /// Take the process lock, change into `path`, and restore the previous
+    /// directory on drop.
+    ///
+    /// Use this for a test whose subject resolves relative paths from the
+    /// process cwd. A failed entry panics loudly (this repository's
+    /// FAIL-not-skip rule) and still restores the directory.
+    pub fn enter(path: &Path) -> Self {
+        let guard = Self::hold();
+        std::env::set_current_dir(path).unwrap_or_else(|error| {
+            panic!(
+                "could not enter the fixture cwd {}: {error}",
+                path.display()
+            )
+        });
+        guard
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        // Still holding the process lock: put the directory back before any
+        // other test can observe it.
+        std::env::set_current_dir(&self.previous).unwrap_or_else(|error| {
+            panic!(
+                "could not restore the process cwd {}: {error}",
+                self.previous.display()
+            )
+        });
+    }
 }
 
 /// Save a test's environment-variable changes and restore them on every exit.

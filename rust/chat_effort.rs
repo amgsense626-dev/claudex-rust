@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::{LazyLock, Mutex};
+use std::sync::Mutex;
 
 use super::{ProviderKind, RichOptions};
 use anyhow::{Context, Result, bail};
@@ -68,12 +68,19 @@ impl EffortReport {
 pub(super) struct GatewaySupport {
     standard: bool,
     force_switch: bool,
+    /// The gateway origin the rejection keys are scoped to. A client is built
+    /// for one base URL, but including it in the key keeps the cache honest if
+    /// that ever stops being true and keeps two gateways from sharing an entry.
+    origin: String,
     rejected: Mutex<BTreeSet<String>>,
 }
 
 impl GatewaySupport {
-    pub(super) fn for_client(kind: ProviderKind, host: Option<&str>) -> Result<Self> {
-        let mut support = Self::default();
+    pub(super) fn for_client(kind: ProviderKind, host: Option<&str>, origin: &str) -> Result<Self> {
+        let mut support = Self {
+            origin: origin.to_owned(),
+            ..Self::default()
+        };
         if kind == ProviderKind::OpenAiChat {
             match std::env::var("CLAUDEX_CHAT_EFFORT_MODE")
                 .unwrap_or_default()
@@ -92,20 +99,39 @@ impl GatewaySupport {
         self.standard
     }
 
+    /// One rejection is scoped to the (gateway origin, model, field) tuple. The
+    /// field is fixed today (`reasoning_effort`), so the key is explicit about
+    /// it rather than implicitly keyed on the whole body.
+    fn rejection_key(&self, model: &str) -> String {
+        format!("{}|{}|reasoning_effort", self.origin, model)
+    }
+
     pub(super) fn switch_only(&self, model: &str) -> bool {
         self.force_switch
             || self
                 .rejected
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains(model)
+                .contains(&self.rejection_key(model))
     }
 
     pub(super) fn record_rejection(&self, model: &str) {
         self.rejected
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(model.to_owned());
+            .insert(self.rejection_key(model));
+    }
+
+    /// Forget every cached rejection. Explicit `/effort` changes, model swaps
+    /// and provider/config rebuilds call this so one 400 does not downgrade the
+    /// client for the rest of its lifetime. The "retry exactly once" semantics
+    /// are per request (`ApiClient::send_with_retries`'s `downgraded` slot), not
+    /// stored here.
+    pub(super) fn clear_rejections(&self) {
+        self.rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 }
 
@@ -189,15 +215,23 @@ pub(super) fn apply_standard(
     Ok(())
 }
 
-pub(super) fn bound_budget(budget: u64, limit: &Value, minimum: u64) -> Result<u64> {
+/// Clamp a request budget to the wire's actual output cap.
+///
+/// `Ok(Some(tokens))` is the budget to send: at least `minimum`, and below the
+/// cap. `Ok(None)` means the cap cannot hold a valid budget
+/// (`max_tokens <= minimum`); the caller must degrade to adaptive/off instead
+/// of failing the whole round. A below-minimum budget is clamped *up* to
+/// `minimum` — Anthropic Messages (first party, Bedrock, Vertex) uses 1024,
+/// every other wire uses 1 — rather than aborting the request.
+pub(super) fn bound_budget(budget: u64, limit: &Value, minimum: u64) -> Result<Option<u64>> {
     let cap = limit
         .as_u64()
         .context("thinking budget requires an integer max_tokens")?;
-    let bounded = budget.min(cap.saturating_sub(1));
-    if bounded < minimum {
-        bail!("thinking budget must be at least {minimum} and less than max_tokens ({cap})");
+    if cap <= minimum {
+        return Ok(None);
     }
-    Ok(bounded)
+    let bounded = budget.min(cap - 1).max(minimum);
+    Ok(Some(bounded))
 }
 
 pub(super) fn limit_generated_budget(
@@ -214,8 +248,25 @@ pub(super) fn limit_generated_budget(
         _ => return Ok(()),
     };
     if let Some(budget) = wire.pointer(field).and_then(Value::as_u64) {
-        let budget = bound_budget(budget, &wire["max_tokens"], minimum)?;
-        *wire.pointer_mut(field).unwrap() = json!(budget);
+        match bound_budget(budget, &wire["max_tokens"], minimum)? {
+            Some(budget) => *wire.pointer_mut(field).unwrap() = json!(budget),
+            // No valid budget fits below this cap. Degrade to adaptive/off
+            // rather than failing the round: drop the budget-bearing field and
+            // let the provider default apply (Chat keeps `enable_thinking`).
+            None => {
+                let fields = wire
+                    .as_object_mut()
+                    .context("expected a provider request object")?;
+                match kind {
+                    ProviderKind::OpenAiChat => {
+                        fields.remove("thinking_budget");
+                    }
+                    _ => {
+                        fields.remove("thinking");
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -240,6 +291,12 @@ pub(super) fn operator_controls(
 }
 
 pub(super) fn field_rejected(status: u16, body: &str) -> bool {
+    field_rejected_for(status, body, "reasoning_effort")
+}
+
+/// Like [`field_rejected`], for a named effort field. Standard Chat rejects
+/// `reasoning_effort`; standard Responses rejects the nested `reasoning` object.
+pub(super) fn field_rejected_for(status: u16, body: &str, field: &str) -> bool {
     if !matches!(status, 400 | 422) {
         return false;
     }
@@ -248,7 +305,7 @@ pub(super) fn field_rejected(status: u16, body: &str) -> bool {
     };
     if let Some(items) = value.get("detail").and_then(Value::as_array) {
         return items.len() == 1
-            && items[0].get("loc") == Some(&serde_json::json!(["body", "reasoning_effort"]))
+            && items[0].get("loc") == Some(&serde_json::json!(["body", field]))
             && matches!(
                 items[0]["type"].as_str(),
                 Some("extra_forbidden" | "value_error.extra")
@@ -257,7 +314,7 @@ pub(super) fn field_rejected(status: u16, body: &str) -> bool {
     let error = value.get("error").unwrap_or(&value);
     let code = error["code"].as_str().unwrap_or_default();
     if let Some(param) = error["param"].as_str() {
-        if param != "reasoning_effort" {
+        if param != field {
             return false;
         }
         if matches!(
@@ -276,17 +333,15 @@ pub(super) fn field_rejected(status: u16, body: &str) -> bool {
     let Some(msg) = error["message"].as_str() else {
         return false;
     };
-    static UNKNOWN_FIELD: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?ix)^\s*(?:
-                (?:unknown|unrecognized|unsupported|unexpected)\s+(?:request\s+)?(?:parameter|field|argument)(?:\s+supplied)?\s*[:=]?\s*['"`]?reasoning_effort['"`]?
-                | (?:the\s+)?(?:parameter\s+)?['"`]?reasoning_effort['"`]?\s+(?:is\s+)?(?:not\s+(?:supported|allowed|recognized)|unsupported)(?:\s+(?:by|for|with)\s+(?:this|the)\s+model)?
-                | additional\s+properties\s+are\s+not\s+allowed\s*\(\s*['"`]reasoning_effort['"`]\s+was\s+unexpected\s*\)
-            )\s*[.!]?\s*$"#,
-        )
-        .expect("valid gateway validation pattern")
-    });
-    UNKNOWN_FIELD.is_match(msg)
+    let field = regex::escape(field);
+    let pattern = format!(
+        r#"(?ix)^\s*(?:
+            (?:unknown|unrecognized|unsupported|unexpected)\s+(?:request\s+)?(?:parameter|field|argument)(?:\s+supplied)?\s*[:=]?\s*['"`]?{field}['"`]?
+            | (?:the\s+)?(?:parameter\s+)?['"`]?{field}['"`]?\s+(?:is\s+)?(?:not\s+(?:supported|allowed|recognized)|unsupported)(?:\s+(?:by|for|with)\s+(?:this|the)\s+model)?
+            | additional\s+properties\s+are\s+not\s+allowed\s*\(\s*['"`]{field}['"`]\s+was\s+unexpected\s*\)
+        )\s*[.!]?\s*$"#
+    );
+    regex::Regex::new(&pattern).is_ok_and(|regex| regex.is_match(msg))
 }
 
 #[cfg(test)]
@@ -330,7 +385,7 @@ mod tests {
         settings.model = "claude-opus-4-6".into();
         for (cap, budget, wanted) in [
             (1024, 2048, None),
-            (1025, 1023, None),
+            (1025, 1023, Some(1024)),
             (1025, 2048, Some(1024)),
         ] {
             settings.max_tokens = Some(cap);
@@ -356,8 +411,13 @@ mod tests {
                     }
                 );
             } else {
-                assert!(request.unwrap_err().to_string().contains("at least 1024"));
-                assert_eq!(report, EffortReport::Unavailable);
+                // `max_tokens <= minimum` cannot hold a valid budget: the wire
+                // degrades to adaptive/off (no thinking block) while the level
+                // still travels through output_config.
+                let wire = built_request_body(request.unwrap());
+                assert!(wire.get("thinking").is_none(), "{wire}");
+                assert_eq!(wire["output_config"]["effort"], "low");
+                assert_eq!(report, EffortReport::Requested("low".into()));
             }
         }
     }
@@ -493,6 +553,30 @@ mod tests {
     }
 
     #[test]
+    fn chat_effort_rejection_cache_is_scoped_to_the_gateway_and_clearable() {
+        let first = GatewaySupport {
+            origin: "https://gateway.test/v1".into(),
+            ..Default::default()
+        };
+        let second = GatewaySupport {
+            origin: "https://other.test/v1".into(),
+            ..Default::default()
+        };
+        first.record_rejection("model-a");
+        assert!(first.switch_only("model-a"));
+        assert!(!second.switch_only("model-a"));
+        first.clear_rejections();
+        assert!(!first.switch_only("model-a"));
+    }
+
+    #[test]
+    fn bound_budget_clamps_up_and_reports_when_it_cannot_fit() {
+        assert_eq!(bound_budget(10, &json!(100), 1024).unwrap(), None);
+        assert_eq!(bound_budget(1023, &json!(2048), 1024).unwrap(), Some(1024));
+        assert_eq!(bound_budget(9000, &json!(2048), 1024).unwrap(), Some(2047));
+    }
+
+    #[test]
     fn only_an_explicit_field_rejection_negotiates_compatibility() {
         for status in [400, 422] {
             for error in [
@@ -506,6 +590,18 @@ mod tests {
                 status,
                 &json!({"detail":[{"loc":["body","reasoning_effort"],"type":"extra_forbidden"}]})
                     .to_string()
+            ));
+            // Standard Responses rejects the nested `reasoning` object.
+            assert!(field_rejected_for(
+                status,
+                &json!({"error":{"message":"Unknown parameter: 'reasoning'."}}).to_string(),
+                "reasoning",
+            ));
+            assert!(field_rejected_for(
+                status,
+                &json!({"detail":[{"loc":["body","reasoning"],"type":"extra_forbidden"}]})
+                    .to_string(),
+                "reasoning",
             ));
         }
         for (s, error) in [

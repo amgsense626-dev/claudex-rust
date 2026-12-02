@@ -497,15 +497,15 @@ fn busy_effort_tool_continuation(disabled: bool, env_auto: bool) {
     });
     session.write_input(command.as_bytes()).unwrap();
     cap.wait(&mut session, "command typed into the busy composer", |v| {
-        v.contains(PARTIAL) && composer_row(v, '>', command)
+        v.contains(PARTIAL) && composer_row(v, '❯', command)
     });
     session.write_input(b"\r").unwrap();
     let setting_hint = format!("setting: {setting}");
     // Release even on the old queue notice so that the tool-result POST exposes the regression.
     let accepted = cap.wait(&mut session, "busy Enter consumed the command", |v| {
         v.contains(PARTIAL)
-            && !composer_row(v, '>', command)
-            && (composer_row(v, '>', "") || composer_row(v, '❯', ""))
+            && !composer_row(v, '❯', command)
+            && composer_row(v, '❯', "")
             && (v
                 .lines()
                 .any(|r| r.contains("next request") && r.contains(&setting_hint))

@@ -356,9 +356,11 @@ mod tests {
             None,
         )
         .unwrap();
-        let migrated = read();
-        assert_eq!(migrated.model, None);
-        assert_eq!(migrated.model_tier, Some(ModelTier::Balance));
+        let rewritten = read();
+        // A legacy family name is still an opaque deployment reference; it is
+        // written and read back on `model`, never rewritten into a tier.
+        assert_eq!(rewritten.model.as_deref(), Some("sonnet"));
+        assert_eq!(rewritten.model_tier, None);
     }
 
     #[test]

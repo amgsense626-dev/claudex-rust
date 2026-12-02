@@ -73,6 +73,55 @@ pub const THEME_SETTINGS: [&str; 7] = [
     "dark-ansi",
 ];
 
+/// Every setting an **extended** `/theme` selector may offer: `auto` followed by
+/// every renderable palette — the legacy six, then the extended table.
+///
+/// `commands::THEME_OPTIONS` is the command surface and is outside this module's
+/// edit scope, so it still lists only the legacy seven. This function is the
+/// API that picker should consume: once it is wired, a user can select
+/// `solarized-dark` or `nord` and the setter writes a value [`resolve_setting`]
+/// already reads. Until then the extended names are still *reachable* — a
+/// persisted value resolves and [`Theme::from_name`] renders it — they simply
+/// have no row in the interactive picker.
+pub fn selectable_theme_settings() -> Vec<&'static str> {
+    let mut settings =
+        Vec::with_capacity(1 + crate::tty::theme_extended::EXTENDED_THEME_NAMES.len());
+    settings.push("auto");
+    settings.extend_from_slice(crate::tty::theme_extended::EXTENDED_THEME_NAMES);
+    settings
+}
+
+/// A human label for a [`selectable_theme_settings`] value, for a `/theme`
+/// picker row. Unknown values get a generic label so a future palette cannot
+/// become unreachable merely by lacking a label here; the settings list is the
+/// source of truth for which names exist.
+pub fn selectable_theme_label(name: &str) -> &'static str {
+    match name {
+        "auto" => "Auto (match terminal)",
+        "dark" => "Dark mode",
+        "light" => "Light mode",
+        "dark-daltonized" => "Dark mode (colorblind-friendly)",
+        "light-daltonized" => "Light mode (colorblind-friendly)",
+        "dark-ansi" => "Dark mode (ANSI colors only)",
+        "light-ansi" => "Light mode (ANSI colors only)",
+        "solarized-dark" => "Solarized Dark",
+        "solarized-light" => "Solarized Light",
+        "nord" => "Nord",
+        "eye-care" => "Eye Care",
+        "high-contrast-dark" => "High Contrast Dark",
+        "high-contrast-light" => "High Contrast Light",
+        _ => "Theme",
+    }
+}
+
+/// The rows an extended picker renders: `(setting, label)` in selector order.
+pub fn selectable_themes() -> Vec<(&'static str, &'static str)> {
+    selectable_theme_settings()
+        .into_iter()
+        .map(|name| (name, selectable_theme_label(name)))
+        .collect()
+}
+
 /// A terminal's own dark/light answer — the value `'auto'` follows. Both arms are renderable
 /// [`THEME_NAMES`], which is why the resolution step can return a name directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,9 +194,9 @@ fn parse_colorfgbg_bg(value: &str) -> Option<u8> {
 /// `resolveThemeSetting` (`src/utils/systemTheme.ts:42-47`) and `ThemeProvider.tsx:81`:
 /// `'auto'` follows the terminal, every other value is itself a name.
 ///
-/// A value outside the seven settings — hand-edited, or written by a future legacy version
-/// — falls back to legacy's safety arm ([`DEFAULT_THEME`]) rather than resolving to nothing,
-/// so a corrupt setting cannot leave the renderer colourless.
+/// A value outside the seven settings and the extended names — hand-edited, or written by a
+/// future legacy version — falls back to legacy's safety arm ([`DEFAULT_THEME`]) rather than
+/// resolving to nothing, so a corrupt setting cannot leave the renderer colourless.
 pub fn resolve_setting(setting: &str) -> &'static str {
     match setting {
         "auto" => system_theme_name().theme_name(),
@@ -156,27 +205,27 @@ pub fn resolve_setting(setting: &str) -> &'static str {
 }
 
 /// `getTheme`'s switch (`src/utils/theme.ts:598-613`): the five non-default cases map
-/// one-to-one, and everything else — including `'dark'`, which is why `darkTheme` is the
+/// one-to-one, and the legacy fallback — including `'dark'`, which is why `darkTheme` is the
 /// `default:` arm and not a case — resolves to [`DEFAULT_THEME`]. Total by construction; the
-/// result is always one of [`THEME_NAMES`].
+/// result is always a name with a palette.
+///
+/// The extended palettes live in [`crate::tty::theme_extended`]. They are reached through
+/// this same function rather than a second resolver, so a persisted `solarized-dark` (or a
+/// `themeOverrides` key) resolves to a palette instead of silently collapsing to `dark`.
+/// `extended_theme_for_name` is total over the legacy names and its own names, with the same
+/// `dark` fallback, so it can stand in for the switch above without changing any legacy arm.
 pub fn theme_for_name(name: &str) -> &'static str {
-    match name {
-        "light" => "light",
-        "light-ansi" => "light-ansi",
-        "dark-ansi" => "dark-ansi",
-        "light-daltonized" => "light-daltonized",
-        "dark-daltonized" => "dark-daltonized",
-        _ => DEFAULT_THEME,
-    }
+    crate::tty::theme_extended::extended_theme_for_name(name)
 }
 
 /// The palette for a renderable theme name, or `None` if `name` is not one of
-/// [`THEME_NAMES`].
+/// [`THEME_NAMES`] or the extended names.
 pub fn palette(name: &str) -> Option<Palette> {
     PALETTES
         .iter()
         .find(|(n, _)| *n == name)
         .map(|(_, table)| *table)
+        .or_else(|| crate::tty::theme_extended::extended_palette(name))
 }
 
 /// Index of a colour-token key within a palette. [`TOKEN_KEYS`] is the capture's own sorted
@@ -289,17 +338,57 @@ impl Theme {
         }
     }
 
-    /// Legacy's raw string spelling for a colour token (`'rgb(0,204,204)'`,
+    /// Legacy's **raw** string spelling for a colour token (`'rgb(0,204,204)'`,
     /// `'ansi:magenta'`), or `None` for a key the palettes do not carry.
+    ///
+    /// This is the capture accessor: it answers "what did `getTheme(name)[token]` print",
+    /// which is what [`test_palette_table_matches_legacy_capture`] checks the oracle
+    /// against. It is deliberately **not** the paint path — [`Self::color`] is. A token can
+    /// legitimately differ between the two (the default RGB themes pair their own surfaces
+    /// in `themes::default_colors`, and `syntax*`/`subtle` have semantic aliases), so UI
+    /// code must ask [`Self::color`], never parse this string itself.
     pub fn token(&self, token: &str) -> Option<&'static str> {
         let table = palette(self.name)?;
         locate(token).map(|index| table[index].1)
     }
 
-    /// The render colour before terminal depth is applied. Picker instructions use the
-    /// `subtle` foreground. The RGB overrides are exact xterm greys 245 and 242, so they
-    /// retain contrast at 256 colours. [`Self::token`] returns the original palette value.
+    /// The render colour before terminal depth is applied.
+    ///
+    /// # One resolution order
+    ///
+    /// Every lookup — picker, transcript, diff, dialogs — walks this exact chain, so a
+    /// token cannot mean one colour here and another colour at a render site:
+    ///
+    /// 1. `themeOverrides[self.name][token]` (user configuration always wins),
+    /// 2. `resolve_raw`'s semantic aliases (`syntax*` → the matching role, `subtle` → the
+    ///    neutral grey),
+    /// 3. the paired RGB defaults in `themes::default_colors` for `dark`/`light`,
+    /// 4. the legacy corpus spelling through [`Self::token`] and [`parse_color`].
+    ///
+    /// Surface tokens then pass through `separate_surface`, which keeps a bubble or code
+    /// block at least [`MIN_SURFACE_CONTRAST`] away from the theme's own `background`. The
+    /// adjustment is derived from the resolved theme colours rather than a fixed per-theme
+    /// colour, and a `themeOverrides` value is returned verbatim (the user asked for it), so
+    /// every surface stays configurable.
     pub fn color(&self, token: &str) -> Option<Color> {
+        let color = self.resolve_raw(token)?;
+        let overridden = self
+            .overrides
+            .as_ref()
+            .and_then(|map| map.get(self.name))
+            .is_some_and(|roles| roles.contains_key(token));
+        if !overridden && is_surface_token(token) {
+            if let Some(background) = self.resolve_raw("background") {
+                return Some(separate_surface(background, color));
+            }
+        }
+        Some(color)
+    }
+
+    /// Steps 1-4 of [`Self::color`] without the surface-separation pass. Kept private so
+    /// the only public door is `color()`: a caller cannot accidentally bypass the surface
+    /// rule by reaching for an intermediate.
+    fn resolve_raw(&self, token: &str) -> Option<Color> {
         if let Some(color) = self
             .overrides
             .as_ref()
@@ -308,17 +397,18 @@ impl Theme {
         {
             return Some(*color);
         }
+        match (token, self.name) {
+            ("syntaxKeyword", _) => return self.resolve_raw("permission"),
+            ("syntaxFunction", _) => return self.resolve_raw("suggestion"),
+            ("syntaxString", _) => return self.resolve_raw("success"),
+            ("subtle", "dark" | "dark-daltonized") => return Some(Color::Rgb(138, 138, 138)),
+            ("subtle", "light" | "light-daltonized") => return Some(Color::Rgb(108, 108, 108)),
+            _ => {}
+        }
         if let Some(color) = crate::themes::default_colors::color(self.name, token) {
             return Some(color);
         }
-        match (token, self.name) {
-            ("syntaxKeyword", _) => self.color("permission"),
-            ("syntaxFunction", _) => self.color("suggestion"),
-            ("syntaxString", _) => self.color("success"),
-            ("subtle", "dark" | "dark-daltonized") => Some(Color::Rgb(138, 138, 138)),
-            ("subtle", "light" | "light-daltonized") => Some(Color::Rgb(108, 108, 108)),
-            _ => self.token(token).and_then(parse_color),
-        }
+        self.token(token).and_then(parse_color)
     }
 
     pub(super) fn shares_palette(&self, other: &Self) -> bool {
@@ -331,7 +421,12 @@ impl Theme {
     }
 
     pub(crate) fn surface_style(&self) -> Style {
-        let bg = if matches!(self.name, "dark" | "light") {
+        let bg = if matches!(self.name, "dark" | "light")
+            || crate::tty::theme_extended::is_extended_theme(self.name)
+        {
+            // The extended palettes carry their own `background`; the four legacy
+            // non-`dark`/`light` palettes keep the ANSI black/white fallback because their
+            // corpus `background` is a syntax accent (`rgb(0,153,153)`), not a surface.
             self.color("background").unwrap_or(Color::Reset)
         } else if self.name.starts_with("light") {
             Color::White
@@ -347,6 +442,94 @@ impl Theme {
     pub fn style(&self, token: &str) -> Option<Style> {
         self.color(token).map(|color| Style::default().fg(color))
     }
+}
+
+/// Minimum perceptual separation between a surface token (code block, user bubble) and the
+/// theme's `background`. The legacy light palette sinks below it: its
+/// `bashMessageBackgroundColor` is `rgb(250,245,250)` on a `#FAFAF8` field.
+pub const MIN_SURFACE_CONTRAST: f64 = 1.2;
+
+/// Tokens painted *behind* text. They are the only ones that must stay visibly distinct
+/// from `background`; a foreground token deliberately sits close to it.
+const SURFACE_TOKENS: [&str; 6] = [
+    "bashMessageBackgroundColor",
+    "memoryBackgroundColor",
+    "messageActionsBackground",
+    "selectionBg",
+    "userMessageBackground",
+    "userMessageBackgroundHover",
+];
+
+fn is_surface_token(token: &str) -> bool {
+    SURFACE_TOKENS.contains(&token)
+}
+
+/// WCAG relative luminance, or `None` for a named ANSI colour whose RGB a terminal decides.
+fn relative_luminance(color: Color) -> Option<f64> {
+    let Color::Rgb(red, green, blue) = color else {
+        return None;
+    };
+    let linear = |channel: u8| {
+        let value = f64::from(channel) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Some(0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue))
+}
+
+fn contrast_ratio(first: f64, second: f64) -> f64 {
+    (first.max(second) + 0.05) / (first.min(second) + 0.05)
+}
+
+fn blend(from: Color, to: Color, amount: f64) -> Color {
+    let (Color::Rgb(fr, fg, fb), Color::Rgb(tr, tg, tb)) = (from, to) else {
+        return from;
+    };
+    let mix = |a: u8, b: u8| {
+        (f64::from(a) + (f64::from(b) - f64::from(a)) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color::Rgb(mix(fr, tr), mix(fg, tg), mix(fb, tb))
+}
+
+/// Move `surface` just far enough toward black or white to reach
+/// [`MIN_SURFACE_CONTRAST`], preserving its hue on the way. Themes whose surface already
+/// clears the bar (every current dark palette) are returned unchanged, as are ANSI
+/// surfaces, whose RGB is the terminal's to choose.
+fn separate_surface(background: Color, surface: Color) -> Color {
+    let (Some(background_luminance), Some(surface_luminance)) =
+        (relative_luminance(background), relative_luminance(surface))
+    else {
+        return surface;
+    };
+    if contrast_ratio(background_luminance, surface_luminance) >= MIN_SURFACE_CONTRAST {
+        return surface;
+    }
+    let toward = if background_luminance >= 0.5 {
+        Color::Rgb(0, 0, 0)
+    } else {
+        Color::Rgb(255, 255, 255)
+    };
+    // Smallest blend that clears the threshold, with rounding headroom: the final u8
+    // channels can only move the ratio by a fraction of a percent.
+    let (mut low, mut high) = (0.0_f64, 1.0_f64);
+    for _ in 0..24 {
+        let middle = (low + high) / 2.0;
+        let candidate = blend(surface, toward, middle);
+        let reaches = relative_luminance(candidate).is_some_and(|luminance| {
+            contrast_ratio(background_luminance, luminance) >= MIN_SURFACE_CONTRAST + 0.001
+        });
+        if reaches {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    blend(surface, toward, high)
 }
 
 /// Overrides accept exactly six ASCII hex digits or a named ANSI color.
@@ -774,6 +957,176 @@ mod tests {
         assert_eq!(theme_for_name("auto"), "dark");
         assert_eq!(theme_for_name("solarized"), "dark");
         assert_eq!(theme_for_name(""), "dark");
+    }
+
+    #[test]
+    fn test_extended_themes_resolve_to_their_own_palettes() {
+        // The extended palettes are reachable through the one resolver, not a dead
+        // second switch: a persisted extended name must not collapse to `dark`.
+        for (name, background) in [
+            ("solarized-dark", Color::Rgb(0, 43, 54)),
+            ("solarized-light", Color::Rgb(253, 246, 227)),
+            ("nord", Color::Rgb(46, 52, 64)),
+            ("eye-care", Color::Rgb(30, 32, 25)),
+            ("high-contrast-dark", Color::Rgb(0, 0, 0)),
+            ("high-contrast-light", Color::Rgb(255, 255, 255)),
+        ] {
+            assert_eq!(theme_for_name(name), name);
+            let theme = Theme::from_name(name);
+            assert_eq!(theme.name, name);
+            assert_eq!(theme.color("background"), Some(background), "{name}");
+            assert!(theme.token("text").is_some(), "{name}");
+        }
+        // Every name the extended table advertises is reachable through the one resolver.
+        for name in crate::tty::theme_extended::EXTENDED_THEME_NAMES {
+            assert_eq!(theme_for_name(name), *name, "{name}");
+        }
+        // Unknown names still take the legacy safety arm.
+        assert_eq!(theme_for_name("solarized"), "dark");
+    }
+
+    /// The API-side half of wiring extended palettes into `/theme`: the selector
+    /// vocabulary exists, every entry resolves to its own palette, and the legacy
+    /// list stays a subset. The command surface (`commands::THEME_OPTIONS`) is
+    /// outside this module's scope; this test proves the data it needs is ready.
+    #[test]
+    fn test_extended_selector_api_reaches_every_palette() {
+        let settings = selectable_theme_settings();
+        assert_eq!(settings.first(), Some(&"auto"));
+        // Legacy settings remain a subset, so a command list built from the old
+        // constants cannot reject a value this API can hand it.
+        for setting in THEME_SETTINGS {
+            assert!(settings.contains(&setting), "{setting}");
+        }
+        // Every extended name is present and resolves to itself.
+        for name in crate::tty::theme_extended::EXTENDED_THEME_NAMES {
+            assert!(settings.contains(name), "{name}");
+            assert_eq!(theme_for_name(name), *name, "{name}");
+            assert_eq!(Theme::new(name).name, *name, "{name}");
+        }
+        assert!(settings.len() >= crate::tty::theme_extended::EXTENDED_THEME_NAMES.len());
+        // The picker rows carry the same vocabulary, in the same order, with a
+        // non-empty label for every row.
+        let rows = selectable_themes();
+        assert_eq!(
+            rows.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
+            settings
+        );
+        for (name, label) in rows {
+            assert!(!label.is_empty(), "{name}");
+            assert_ne!(label, "Theme", "{name} needs a label");
+        }
+        // A persisted extended value resolves through the live setting path too.
+        assert_eq!(resolve_setting("nord"), "nord");
+        let wrapped = Theme::from_config(&serde_json::json!({"theme": "solarized-light"}));
+        assert_eq!(
+            (wrapped.setting.as_str(), wrapped.name),
+            ("solarized-light", "solarized-light")
+        );
+    }
+
+    /// The diff rows paint `text` on a `diffAdded`/`diffRemoved` background.
+    /// Both default RGB themes must keep that pairing readable; ANSI themes defer
+    /// to the terminal's own palette, which this cannot measure.
+    ///
+    /// Known gap, deliberately not asserted as passing: the extended palettes
+    /// (`solarized-dark`, `nord`, `eye-care`, both high-contrast themes) ship
+    /// diff blends between 1.5:1 and 4.6:1 against `text`, and their definitions
+    /// live in `themes/palettes.rs` / `theme_extended.rs`, outside this phase's
+    /// edit scope. They are reported rather than silently blessed.
+    #[test]
+    fn test_diff_backgrounds_keep_text_readable_on_dark_and_light() {
+        for name in ["dark", "light"] {
+            let theme = Theme::from_name(name);
+            let text = relative_luminance(theme.color("text").unwrap()).unwrap();
+            for token in ["diffAdded", "diffRemoved"] {
+                let background = relative_luminance(theme.color(token).unwrap()).unwrap();
+                let ratio = contrast_ratio(text, background);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}/{token}: text on diff background is {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    /// Item 3: one resolution order, and the tests look at the colour the renderer will
+    /// actually paint (`color()`), not only at the raw capture spelling (`token()`).
+    #[test]
+    fn test_color_is_the_single_resolved_painting_contract() {
+        // `dark`/`light` deliberately pair their own surfaces/foregrounds in
+        // `themes::default_colors`; `token()` keeps the legacy capture and may differ.
+        let dark = Theme::from_name("dark");
+        assert_eq!(dark.token("background"), Some("rgb(0,204,204)"));
+        assert_eq!(dark.color("background"), Some(Color::Rgb(0x18, 0x1B, 0x20)));
+        assert_eq!(dark.token("text"), Some("rgb(255,255,255)"));
+        assert_eq!(dark.color("text"), Some(Color::Rgb(0xE8, 0xE8, 0xE8)));
+
+        // A theme with no paired defaults paints exactly its corpus spelling for every
+        // token that is not a semantic alias or a separated surface. This is the check
+        // that the two data sources cannot silently diverge.
+        for name in ["dark-ansi", "light-ansi", "solarized-dark", "nord"] {
+            let theme = Theme::from_name(name);
+            for token in TOKEN_KEYS {
+                if matches!(
+                    *token,
+                    "syntaxKeyword" | "syntaxFunction" | "syntaxString" | "subtle"
+                ) || SURFACE_TOKENS.contains(token)
+                {
+                    continue;
+                }
+                assert_eq!(
+                    theme.color(token),
+                    theme.token(token).and_then(parse_color),
+                    "{name}/{token}"
+                );
+            }
+        }
+
+        // Overrides still win over every fallback, including the surface adjustment.
+        let configured = Theme::from_config(&serde_json::json!({
+            "theme": "light",
+            "themeOverrides": {"light": {"userMessageBackground": "#123456"}}
+        }));
+        assert_eq!(
+            configured.color("userMessageBackground"),
+            Some(Color::Rgb(0x12, 0x34, 0x56))
+        );
+    }
+
+    #[test]
+    fn test_surface_tokens_clear_the_background_on_dark_and_light() {
+        // Every RGB palette — the two defaults and the extended table. ANSI
+        // palettes are excluded because the terminal chooses their RGB.
+        for name in [
+            "dark",
+            "light",
+            "solarized-dark",
+            "solarized-light",
+            "nord",
+            "eye-care",
+            "high-contrast-dark",
+            "high-contrast-light",
+        ] {
+            let theme = Theme::from_name(name);
+            let background = relative_luminance(theme.color("background").unwrap()).unwrap();
+            for token in ["bashMessageBackgroundColor", "userMessageBackground"] {
+                let surface = relative_luminance(theme.color(token).unwrap()).unwrap();
+                assert!(
+                    contrast_ratio(background, surface) >= MIN_SURFACE_CONTRAST,
+                    "{name}/{token}"
+                );
+            }
+        }
+        // The light palette is the motivating case: without the adjustment the code
+        // surface is `rgb(250,245,250)` on a `#FAFAF8` field (about 1.01:1).
+        let raw = Theme::from_name("light");
+        let raw_surface = parse_color(raw.token("bashMessageBackgroundColor").unwrap()).unwrap();
+        let raw_ratio = contrast_ratio(
+            relative_luminance(raw.color("background").unwrap()).unwrap(),
+            relative_luminance(raw_surface).unwrap(),
+        );
+        assert!(raw_ratio < MIN_SURFACE_CONTRAST, "{raw_ratio}");
     }
 
     #[test]

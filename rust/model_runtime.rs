@@ -904,6 +904,25 @@ pub(crate) fn default_model_for(
     account_defaults(kind, settings, &environment, claudex_home).default_model()
 }
 
+/// The concrete first-party deployment for one capability tier. Command
+/// surfaces (advisor, `/model` display) use this when `modelSelection` has no
+/// binding, instead of leaking the capability name ("quality") as a model ID.
+pub(crate) fn tier_default_model(
+    tier: crate::model_tiers::ModelTier,
+    settings: &Value,
+    claudex_home: &Path,
+) -> String {
+    let environment = ModelEnvironment::read();
+    account_defaults(
+        ProviderKind::Anthropic,
+        settings,
+        &environment,
+        claudex_home,
+    )
+    .default_for_tier(tier)
+    .clone()
+}
+
 /// The `userSettings`-effective `availableModels` allowlist, or `None` when the
 /// key is absent — legacy's `if (!availableModels) return true`
 /// (`modelAllowlist.ts:104-106`). An empty array is NOT absent: it blocks every
@@ -1014,20 +1033,20 @@ fn default_options(
     kind: ProviderKind,
     defaults: &ModelDefaults,
     env: &ModelEnvironment,
-    unknown_oauth_account: bool,
-    fast_mode: bool,
+    _unknown_oauth_account: bool,
+    _fast_mode: bool,
 ) -> Vec<ModelPickerOption> {
-    let third_party = !first_party(kind);
-    // `getDefaultOptionForUser()` PAYG 1P (`modelOptions.ts:72-75`):
-    // `Use the default model (currently {renderDefaultModelSetting(default)})
-    // · {formatModelPricing(COST_TIER_3_15)}`. The display name and price come
-    // from the resolved default and the real cost table, never a literal.
+    // This is a capability menu, not a family menu: every row names a tier and
+    // the deployment that tier resolves to. No `sonnet`/`opus`/`haiku` literal
+    // is composed here, and no `[1m]` variant is synthesized — a deployment
+    // configured with a context suffix keeps the value it was configured with.
+    let first_party_provider = first_party(kind);
     let default_model = defaults.default_model();
     let mut default_description = format!(
         "Use the default model (currently {})",
         render_model_display(defaults, &default_model)
     );
-    if !third_party {
+    if first_party_provider {
         default_description.push_str(&format!(" · {}", model_pricing(&default_model)));
     }
     let mut rows = vec![option(
@@ -1039,127 +1058,34 @@ fn default_options(
         defaults,
         env,
     )];
-    if third_party {
-        // `getSonnet46Option()` (`modelOptions.ts:102-114`).
+    for (tier, description) in [
+        (ModelTier::Fast, "Fastest"),
+        (ModelTier::Balance, "Best for everyday tasks"),
+        (ModelTier::Quality, "Most capable"),
+    ] {
+        // `resolve` applies `modelSelection` and this provider's tier defaults;
+        // an unconfigured capability on a provider that cannot supply one
+        // resolves empty, and that row is skipped rather than filled with a
+        // family alias.
+        let model = defaults.resolve(tier.as_str());
+        if model.trim().is_empty() {
+            continue;
+        }
+        let label = format!(
+            "{} · {}",
+            tier.display_name(),
+            render_model_display(defaults, &model)
+        );
         rows.push(option(
-            Some(if env.present("ANTHROPIC_DEFAULT_SONNET_MODEL") {
-                "sonnet".to_owned()
-            } else {
-                defaults.current_balance.clone()
-            }),
+            Some(model),
             None,
-            "Sonnet",
-            &format!(
-                "Sonnet 4.6 · Best for everyday tasks{}",
-                price_suffix(&defaults.current_balance, third_party)
-            ),
+            &label,
+            description,
             kind,
             defaults,
             env,
         ));
     }
-    let allow_1m = !unknown_oauth_account && !env.truthy("CLAUDE_CODE_DISABLE_1M_CONTEXT");
-    if allow_1m && (!third_party || !env.present("ANTHROPIC_DEFAULT_SONNET_MODEL")) {
-        // `getSonnet46_1MOption()` (`:149-160`).
-        rows.push(option(
-            Some(if third_party {
-                format!("{}[1m]", defaults.current_balance)
-            } else {
-                "sonnet[1m]".to_owned()
-            }),
-            None,
-            "Sonnet (1M context)",
-            &format!(
-                "Sonnet 4.6 for long sessions{}",
-                price_suffix(&defaults.current_balance, third_party)
-            ),
-            kind,
-            defaults,
-            env,
-        ));
-    }
-    if third_party && !env.present("ANTHROPIC_DEFAULT_OPUS_MODEL") {
-        // `getOpus41Option()` (`:131-138`).
-        rows.push(option(
-            // The source's legacy-labelled row is the current "opus" alias.
-            Some("opus".to_owned()),
-            None,
-            "Opus 4.1",
-            "Opus 4.1 · Legacy",
-            kind,
-            defaults,
-            env,
-        ));
-    }
-    let opus = if first_party(kind) && allow_1m {
-        "opus[1m]".to_owned()
-    } else if third_party && !env.present("ANTHROPIC_DEFAULT_OPUS_MODEL") {
-        defaults.quality.clone()
-    } else {
-        "opus".to_owned()
-    };
-    // `getMergedOpus1MOption()` (`:249-259`) for the merged 1M row — its
-    // description is "Opus 4.6 with 1M context" and it carries the Opus price
-    // only when fast mode prices the fast tier — else `getOpus46Option()`
-    // (`:140-150`), which always carries the Opus price on first party.
-    let opus_description = if opus == "opus[1m]" {
-        format!(
-            "Opus 4.6 with 1M context · Most capable for complex work{}",
-            if third_party || !fast_mode {
-                String::new()
-            } else {
-                quality_pricing_suffix(defaults, fast_mode)
-            }
-        )
-    } else {
-        format!(
-            "Opus 4.6 · Most capable for complex work{}",
-            if third_party {
-                String::new()
-            } else {
-                quality_pricing_suffix(defaults, fast_mode)
-            }
-        )
-    };
-    rows.push(option(
-        Some(opus.clone()),
-        None,
-        if opus == "opus[1m]" {
-            "Opus (1M context)"
-        } else {
-            "Opus"
-        },
-        &opus_description,
-        kind,
-        defaults,
-        env,
-    ));
-    if third_party && allow_1m && !env.present("ANTHROPIC_DEFAULT_OPUS_MODEL") {
-        // `getOpus46_1MOption(fastMode)` on a 3P provider: no price suffix
-        // (`getOpus46PricingSuffix` returns "" off first party).
-        rows.push(option(
-            Some(format!("{}[1m]", defaults.quality)),
-            None,
-            "Opus (1M context)",
-            "Opus 4.6 for long sessions",
-            kind,
-            defaults,
-            env,
-        ));
-    }
-    // `getHaiku45Option()` (`:190-199`).
-    rows.push(option(
-        Some("haiku".to_owned()),
-        None,
-        "Haiku",
-        &format!(
-            "Haiku 4.5 · Fastest for quick answers{}",
-            price_suffix(&defaults.fast, third_party)
-        ),
-        kind,
-        defaults,
-        env,
-    ));
     rows
 }
 
@@ -3282,7 +3208,7 @@ mod tests {
     }
 
     #[test]
-    fn api_key_payg_fallback_and_unknown_oauth_do_not_invent_entitlements() {
+    fn capability_rows_resolve_deployments_without_family_literals_or_invented_context() {
         let env = ModelEnvironment::default();
         let defaults = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &env);
         let rows = default_options(ProviderKind::Anthropic, &defaults, &env, false, false);
@@ -3290,14 +3216,88 @@ mod tests {
             rows.iter()
                 .map(|row| row.model.as_deref())
                 .collect::<Vec<_>>(),
-            [None, Some("sonnet[1m]"), Some("opus[1m]"), Some("haiku")]
+            [
+                None,
+                Some("claude-haiku-4-5-20251001"),
+                Some("claude-sonnet-4-6"),
+                Some("claude-opus-4-6"),
+            ]
         );
+        assert_eq!(rows[0].label, "Default (recommended)");
+        assert!(
+            rows[0]
+                .description
+                .starts_with("Use the default model (currently Sonnet 4.6)")
+        );
+        assert!(
+            rows[0].description.contains("per Mtok"),
+            "the first-party Default row keeps its pricing suffix"
+        );
+        for (row, capability, description) in [
+            (&rows[1], "Fast", "Fastest"),
+            (&rows[2], "Balance", "Best for everyday tasks"),
+            (&rows[3], "Quality", "Most capable"),
+        ] {
+            assert!(
+                row.label.starts_with(&format!("{capability} · ")),
+                "expected the capability name in the label, got {:?}",
+                row.label
+            );
+            assert_eq!(row.description, description);
+            assert!(
+                row.model
+                    .as_deref()
+                    .is_some_and(|model| !model.contains("[1m]"))
+            );
+        }
+        // An unknown OAuth account no longer changes which rows exist: there is
+        // no synthetic 1M row to suppress.
         let unknown_oauth = default_options(ProviderKind::Anthropic, &defaults, &env, true, false);
-        assert!(unknown_oauth.iter().all(|row| {
-            row.model
-                .as_deref()
-                .is_none_or(|model| !model.contains("[1m]"))
+        assert_eq!(
+            unknown_oauth
+                .iter()
+                .map(|row| row.model.as_deref())
+                .collect::<Vec<_>>(),
+            rows.iter()
+                .map(|row| row.model.as_deref())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn capability_rows_keep_configured_context_and_skip_missing_tiers() {
+        let env = ModelEnvironment::default();
+        let settings = json!({"modelSelection":{"quality":"claude-opus-4-6[1m]"}});
+        let defaults = ModelDefaults::new(ProviderKind::Anthropic, &settings, &env);
+        let rows = default_options(ProviderKind::Anthropic, &defaults, &env, false, false);
+        let quality = rows.last().unwrap();
+        assert_eq!(quality.model.as_deref(), Some("claude-opus-4-6[1m]"));
+        assert!(
+            quality.label.contains("1M context"),
+            "the configured context suffix comes from the deployment, not a literal: {:?}",
+            quality.label
+        );
+
+        // A third-party provider gets the same capability rows, never a
+        // family-named substitute, and its Default row carries no first-party
+        // price.
+        let bedrock = ModelDefaults::new(ProviderKind::Bedrock, &json!({}), &env);
+        let rows = default_options(ProviderKind::Bedrock, &bedrock, &env, false, true);
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|row| {
+            row.model.as_deref().is_none_or(|model| {
+                model != "sonnet" && model != "opus" && model != "haiku" && !model.contains("[1m]")
+            })
         }));
+        assert!(!rows[0].description.contains("per Mtok"));
+
+        let missing_fast = ModelDefaults {
+            fast: String::new(),
+            ..bedrock
+        };
+        let rows = default_options(ProviderKind::Bedrock, &missing_fast, &env, false, false);
+        assert_eq!(rows.len(), 3, "an unresolvable capability is skipped");
+        assert_eq!(rows[1].label.split(" · ").next(), Some("Balance"));
     }
 
     #[test]

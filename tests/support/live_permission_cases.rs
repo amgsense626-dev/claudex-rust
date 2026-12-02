@@ -136,7 +136,7 @@ struct Console {
 
 // Only consider the footer BELOW the current composer, never a historical mode
 // announcement, echoed slash command or approval choice in scrollback.
-fn mode_frame(view: &str, marker: char, draft: &str, mode: &str) -> bool {
+fn mode_frame(view: &str, marker: char, draft: &str, mode: &str, busy: bool) -> bool {
     let rows: Vec<_> = view.lines().collect();
     let Some(at) = rows
         .iter()
@@ -149,7 +149,7 @@ fn mode_frame(view: &str, marker: char, draft: &str, mode: &str) -> bool {
     }
     let footer = &rows[at + 1..];
     if mode == DEFAULT {
-        let hint = if marker == '>' {
+        let hint = if busy {
             "to interrupt"
         } else if draft.is_empty() {
             PROMPT_FOOTER
@@ -177,7 +177,7 @@ impl Console {
     fn expect_mode(&mut self, marker: char, draft: &str, mode: &str) {
         self.wait(
             &format!("{marker} {draft:?}, effective footer {mode:?}"),
-            |v| mode_frame(v, marker, draft, mode),
+            |v| mode_frame(v, marker, draft, mode, true),
         );
     }
 
@@ -343,9 +343,9 @@ fn live_write(file: &str, modes: &[&str], allowed: bool) {
     let socket = opening_socket(&mut ui, &listener, "Prepare a temporary note.");
     let follow = ScriptedProvider::on_listener(listener, vec![assistant_text(DONE)]);
     ui.keys(DRAFT.as_bytes());
-    ui.expect_mode('>', DRAFT, DEFAULT);
+    ui.expect_mode('❯', DRAFT, DEFAULT);
     for mode in modes {
-        ui.cycle('>', DRAFT, mode);
+        ui.cycle('❯', DRAFT, mode);
     }
     let path = fixture.cwd.join(file);
     assert!(!path.try_exists().unwrap());
@@ -354,7 +354,7 @@ fn live_write(file: &str, modes: &[&str], allowed: bool) {
     let mode = *modes.last().unwrap();
     ui.wait(
         "tool loop finished with the same draft and permission footer",
-        |v| v.contains(DONE) && mode_frame(v, '❯', DRAFT, mode),
+        |v| v.contains(DONE) && mode_frame(v, '❯', DRAFT, mode, true),
     );
     if allowed {
         assert_receipt(
@@ -424,7 +424,7 @@ fn reject_write(
     assert!(!path.try_exists().unwrap());
     ui.keys(b"\x1b");
     ui.wait("explicit rejection returned to the default editor", |v| {
-        v.contains(done) && mode_frame(v, '❯', "", DEFAULT)
+        v.contains(done) && mode_frame(v, '❯', "", DEFAULT, false)
     });
     assert_receipt(provider, id, true, "tool use was rejected");
     assert!(
@@ -458,7 +458,7 @@ fn bare_bypass_on_authorizes_one_session_and_off_restores_approval() {
     ui.bypass(true);
     ui.command("Make the authorized note.");
     ui.wait("explicitly authorized write completed", |v| {
-        v.contains("Authorized note finished.") && mode_frame(v, '❯', "", BYPASS)
+        v.contains("Authorized note finished.") && mode_frame(v, '❯', "", BYPASS, false)
     });
     assert!(has_write(&post(&provider)));
     assert_receipt(&provider, "on", false, "File created successfully at:");
@@ -553,7 +553,7 @@ fn outdent(ui: &mut Console, marker: char, first: &str, second: &str) {
     ui.keys(F6);
     ui.wait(
         "outdented draft in ordinary mode with unchanged permission footer",
-        |v| !v.contains(MULTILINE_HINT) && mode_frame(v, marker, first, DEFAULT),
+        |v| !v.contains(MULTILINE_HINT) && mode_frame(v, marker, first, DEFAULT, true),
     );
 }
 
@@ -573,15 +573,15 @@ fn f6_backtab_outdents_without_cycling_permissions_in_idle_and_busy_editors() {
     assert_wire_user_turns(&first.requests.try_recv().unwrap(), &["first\nnote"]);
     let follow =
         ScriptedProvider::on_listener(listener, vec![assistant_text("Folded draft received.")]);
-    outdent(&mut ui, '>', "second", "note");
+    outdent(&mut ui, '❯', "second", "note");
     first.release_final();
     ui.wait("outdented busy draft folded back to idle", |v| {
-        v.contains("Open for editing. Closed.") && mode_frame(v, '❯', "second", DEFAULT)
+        v.contains("Open for editing. Closed.") && mode_frame(v, '❯', "second", DEFAULT, false)
     });
     assert_no_prompt_request(&follow, "before explicit submission of multiline draft");
     ui.keys(b"\r");
     ui.wait("follow-up answered", |v| {
-        v.contains("Folded draft received.") && mode_frame(v, '❯', "", DEFAULT)
+        v.contains("Folded draft received.") && mode_frame(v, '❯', "", DEFAULT, false)
     });
     let body = follow.requests.try_recv().unwrap();
     assert_wire_user_turns(&body, &["first\nnote", "second\nnote"]);

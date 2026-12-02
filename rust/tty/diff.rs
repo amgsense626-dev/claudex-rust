@@ -23,15 +23,32 @@
 //!    (`src/components/StructuredDiffList.tsx:26-28`). Anything that looks like a
 //!    `+++`/`---`/`@@` line would be an invention.
 //!
-//! Everything here is pure: strings in, `Vec<String>` out. No file reads, no
-//! terminal writes, no theme lookup — width and colours arrive as parameters so
-//! the rendering can be pinned by offline tests.
+//! Two rendering surfaces share one layout pass:
+//!
+//! * [`render_hunk`]/[`render_hunks`]/[`edit_diff_rows`] stay pure `String` builders for
+//!   byte-pinned tests and callers that wrap rows in their own style.
+//! * [`render_hunk_styled`]/[`render_hunks_styled`]/[`render_diff_styled`] emit ratatui
+//!   [`Line`]s whose spans carry the theme's `diffAdded`/`diffRemoved`/`subtle` colours.
+//!   Styling never enters the text, so the colour ladder alone gates SGR and copy/selection
+//!   is unaffected.
+//!
+//! No file reads and no terminal writes happen here; width and the palette arrive as
+//! parameters so the rendering stays pinnable by offline tests.
 //!
 //! Wired into the Edit approval dialog, transcript tool rows and the `/diff`
-//! dialog (`diff_dialog.rs`). [`cap_rows`] remains available for capped views;
-//! [`MAX_LINES_PER_FILE`] and [`DIFF_TRUNCATED_NOTICE`] are used by `/diff`.
+//! dialog (`diff_dialog.rs`). `/diff` consumes the styled form; the first two
+//! still consume the plain form and can switch to [`edit_diff_styled`] /
+//! [`render_hunks_styled`] without changing layout. [`cap_rows`] remains
+//! available for capped views; [`MAX_LINES_PER_FILE`] and
+//! [`DIFF_TRUNCATED_NOTICE`] are used by `/diff`.
+
+use ratatui::{
+    style::{Modifier, Style},
+    text::{Line, Span},
+};
 
 use crate::attachments::{PatchHunk, structured_patch};
+use crate::tty::theme::Theme;
 
 /// `CONTEXT_LINES` — `src/utils/diff.ts:9`.
 pub(crate) const CONTEXT_LINES: usize = 3;
@@ -236,8 +253,20 @@ pub(crate) fn diff_hunks(old_content: &str, new_content: &str) -> Vec<PatchHunk>
     structured_patch(&old, &new, CONTEXT_LINES).unwrap_or_default()
 }
 
-/// One hunk's rendered rows. See the module docs for why there is no `@@` line.
-pub(crate) fn render_hunk(hunk: &PatchHunk, options: &DiffRenderOptions) -> Vec<String> {
+/// Which semantic family a rendered row belongs to. The styled renderer maps these to
+/// theme tokens; the string renderer maps them to [`DiffStyle`] prefixes for callers that
+/// still need a `String`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    Added,
+    Removed,
+    Context,
+}
+
+/// One hunk's textual rows plus their family, shared by [`render_hunk`] (prefix strings) and
+/// [`render_hunk_styled`] (ratatui spans). Keeping the layout in one place is what stops the
+/// coloured path from drifting away from the byte-pinned one.
+fn render_hunk_rows(hunk: &PatchHunk, options: &DiffRenderOptions) -> Vec<(RowKind, String)> {
     let max_digits = max_line_number(hunk).to_string().len();
     let budget = content_width(options.width, max_digits);
     let mut old_line = hunk.old_start;
@@ -255,6 +284,11 @@ pub(crate) fn render_hunk(hunk: &PatchHunk, options: &DiffRenderOptions) -> Vec<
             Some('+') => '+',
             Some('-') => '-',
             _ => ' ',
+        };
+        let kind = match marker {
+            '+' => RowKind::Added,
+            '-' => RowKind::Removed,
+            _ => RowKind::Context,
         };
         let code = &raw[first.map_or(0, char::len_utf8)..];
 
@@ -278,17 +312,11 @@ pub(crate) fn render_hunk(hunk: &PatchHunk, options: &DiffRenderOptions) -> Vec<
         };
 
         let changed = marker != ' ';
-        let style = match marker {
-            '+' => options.style.added,
-            '-' => options.style.removed,
-            _ => options.style.context,
-        };
         let number_field = max_digits + 2;
 
         let chunks = wrap_to_width(code, budget);
         for (index, chunk) in chunks.into_iter().enumerate() {
             let mut row = String::new();
-            row.push_str(style);
             // `addMarker` runs first (index.ts:927) and `addLineNumber` second
             // (:928), each `unshift`ing, so the NUMBER FIELD ends up leftmost:
             // `prefix + marker + code`.
@@ -317,11 +345,32 @@ pub(crate) fn render_hunk(hunk: &PatchHunk, options: &DiffRenderOptions) -> Vec<
                     }
                 }
             }
-            row.push_str(options.style.reset);
-            rows.push(row);
+            rows.push((kind, row));
         }
     }
     rows
+}
+
+fn row_prefix(kind: RowKind, style: &DiffStyle) -> &'static str {
+    match kind {
+        RowKind::Added => style.added,
+        RowKind::Removed => style.removed,
+        RowKind::Context => style.context,
+    }
+}
+
+/// One hunk's rendered rows. See the module docs for why there is no `@@` line.
+pub(crate) fn render_hunk(hunk: &PatchHunk, options: &DiffRenderOptions) -> Vec<String> {
+    render_hunk_rows(hunk, options)
+        .into_iter()
+        .map(|(kind, row)| {
+            format!(
+                "{}{row}{}",
+                row_prefix(kind, &options.style),
+                options.style.reset
+            )
+        })
+        .collect()
 }
 
 /// `renderColorDiff` + `StructuredDiffList`: every hunk's rows, joined by the
@@ -350,6 +399,82 @@ pub(crate) fn render_hunks(hunks: &[PatchHunk], options: &DiffRenderOptions) -> 
         rows.extend(render_hunk(hunk, options));
     }
     rows
+}
+
+/// The theme style for one row family. Changed rows paint a background from the semantic
+/// `diffAdded`/`diffRemoved` tokens with the theme's primary text on top; context rows use
+/// `subtle`; the between-hunk `...` is subdued. All of it is a ratatui [`Style`], so the
+/// colour ladder alone decides whether SGR reaches the terminal (level 0 drops it), and no
+/// escape sequence ever enters the row string or the copy buffer.
+fn row_kind_style(kind: RowKind, theme: &Theme) -> Style {
+    let mut style = match kind {
+        RowKind::Added | RowKind::Removed => theme.style("text").unwrap_or_default(),
+        RowKind::Context => theme.style("subtle").unwrap_or_default(),
+    };
+    let token = match kind {
+        RowKind::Added => "diffAdded",
+        RowKind::Removed => "diffRemoved",
+        RowKind::Context => return style,
+    };
+    if let Some(background) = theme.color(token) {
+        style = style.bg(background);
+    }
+    style
+}
+
+fn separator_style(theme: &Theme) -> Style {
+    theme
+        .style("subtle")
+        .unwrap_or_default()
+        .add_modifier(Modifier::DIM)
+}
+
+/// One hunk as styled rows. `pad_changed_lines` is always on here so a changed row's
+/// background reaches the content width; context rows stay exactly as wide as their text.
+pub(crate) fn render_hunk_styled(
+    hunk: &PatchHunk,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let options = DiffRenderOptions {
+        width,
+        style: DiffStyle::PLAIN,
+        pad_changed_lines: true,
+    };
+    render_hunk_rows(hunk, &options)
+        .into_iter()
+        .map(|(kind, row)| Line::from(Span::styled(row, row_kind_style(kind, theme))))
+        .collect()
+}
+
+/// Every hunk as styled rows, with the same `...` separator row the string renderer uses.
+pub(crate) fn render_hunks_styled(
+    hunks: &[PatchHunk],
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for (index, hunk) in hunks.iter().enumerate() {
+        if index > 0 {
+            rows.push(Line::from(Span::styled(
+                HUNK_SEPARATOR.to_owned(),
+                separator_style(theme),
+            )));
+        }
+        rows.extend(render_hunk_styled(hunk, width, theme));
+    }
+    rows
+}
+
+/// [`render_diff`] for a caller that owns a palette: the same bytes and layout, now painted
+/// with [`render_hunks_styled`].
+pub(crate) fn render_diff_styled(
+    old_content: &str,
+    new_content: &str,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    render_hunks_styled(&diff_hunks(old_content, new_content), width, theme)
 }
 
 /// One file-edit diff body, from the *tool input alone*.
@@ -387,11 +512,7 @@ pub(crate) fn render_hunks(hunks: &[PatchHunk], options: &DiffRenderOptions) -> 
 /// * any other tool, and an `Edit` whose `old_string`/`new_string` are absent or
 ///   not strings — legacy's filter at `:107` drops those, and a call with only
 ///   unusable fields has nothing to render.
-pub(crate) fn edit_diff_rows(
-    name: &str,
-    input: &serde_json::Value,
-    width: usize,
-) -> Option<Vec<String>> {
+fn edit_diff_hunks(name: &str, input: &serde_json::Value) -> Option<Vec<PatchHunk>> {
     if name != "Edit" {
         return None;
     }
@@ -424,11 +545,34 @@ pub(crate) fn edit_diff_rows(
         // (`src/components/StructuredDiffList.tsx:25-28`).
         hunks.extend(diff_hunks(old, new));
     }
+    Some(hunks)
+}
+
+/// [`edit_diff_hunks`] rendered as plain strings. Used by callers that apply their own
+/// style to the whole row; it embeds no SGR whatever the terminal supports.
+pub(crate) fn edit_diff_rows(
+    name: &str,
+    input: &serde_json::Value,
+    width: usize,
+) -> Option<Vec<String>> {
+    let hunks = edit_diff_hunks(name, input)?;
     let options = DiffRenderOptions {
         width,
         ..DiffRenderOptions::default()
     };
     Some(render_hunks(&hunks, &options))
+}
+
+/// The same rows as [`edit_diff_rows`], styled at the ratatui layer from `theme`. This is
+/// the form the Edit permission dialog and transcript body should use; it never puts an
+/// escape sequence into the row text, so level-0 output and copy/selection stay clean.
+pub(crate) fn edit_diff_styled(
+    name: &str,
+    input: &serde_json::Value,
+    width: usize,
+    theme: &Theme,
+) -> Option<Vec<Line<'static>>> {
+    edit_diff_hunks(name, input).map(|hunks| render_hunks_styled(&hunks, width, theme))
 }
 
 /// A string field that is *present and a string*. An empty string counts:
@@ -702,6 +846,79 @@ mod tests {
         assert!(truncated);
         assert_eq!(kept, vec!["a".to_owned(), "b".to_owned()]);
         assert!(DIFF_TRUNCATED_NOTICE.starts_with('\u{2026}'));
+    }
+
+    #[test]
+    fn themed_rows_paint_semantic_colours_without_ansi_in_the_text() {
+        use crate::tty::colour::{LEVEL_NONE, encode};
+        use crate::tty::theme::Theme;
+
+        let theme = Theme::from_name("dark");
+        let rows = render_diff_styled("a\n", "b\n", 40, &theme);
+        let text: Vec<String> = rows
+            .iter()
+            .map(|row| row.to_string().trim_end().to_owned())
+            .collect();
+        assert_eq!(text, render_diff("a\n", "b\n", &plain(40)));
+        for row in &rows {
+            for span in &row.spans {
+                assert!(
+                    !span.content.contains('\u{1b}'),
+                    "row text must never carry SGR: {span:?}"
+                );
+            }
+        }
+        // Removed then added, as the differ emits them.
+        let removed = rows[0].spans[0].style;
+        let added = rows[1].spans[0].style;
+        assert_eq!(removed.fg, theme.color("text"));
+        assert_eq!(removed.bg, theme.color("diffRemoved"));
+        assert_eq!(added.fg, theme.color("text"));
+        assert_eq!(added.bg, theme.color("diffAdded"));
+        // The ladder, not this module, decides whether SGR is printed.
+        assert_eq!(encode(LEVEL_NONE, removed), None);
+        assert_eq!(encode(LEVEL_NONE, added), None);
+
+        let input = serde_json::json!({"old_string": "a\n", "new_string": "b\n"});
+        let styled: Vec<String> = edit_diff_styled("Edit", &input, 40, &theme)
+            .unwrap()
+            .iter()
+            .map(|row| row.to_string().trim_end().to_owned())
+            .collect();
+        assert_eq!(styled, edit_diff_rows("Edit", &input, 40).unwrap());
+    }
+
+    #[test]
+    fn themed_context_and_separator_rows_use_subtle() {
+        use crate::tty::theme::Theme;
+        use ratatui::style::Modifier;
+
+        let theme = Theme::from_name("dark");
+        let old = "one\ntwo\nthree\n";
+        let new = "one\nTWO\nthree\n";
+        let rows = render_diff_styled(old, new, 40, &theme);
+        // Context rows are not padded: no background and no trailing fill.
+        let context = rows
+            .iter()
+            .find(|row| row.to_string() == " 1  one")
+            .expect("context row");
+        assert_eq!(context.spans[0].style.fg, theme.color("subtle"));
+        assert_eq!(context.spans[0].style.bg, None);
+
+        let old: String = (1..=15).map(|n| format!("l{n}\n")).collect();
+        let new = old.replace("l2\n", "N2\n").replace("l12\n", "N12\n");
+        let rows = render_diff_styled(&old, &new, 40, &theme);
+        let separator = rows
+            .iter()
+            .find(|row| row.to_string() == HUNK_SEPARATOR)
+            .expect("separator row");
+        assert_eq!(separator.spans[0].style.fg, theme.color("subtle"));
+        assert!(
+            separator.spans[0]
+                .style
+                .add_modifier
+                .contains(Modifier::DIM)
+        );
     }
 
     #[test]

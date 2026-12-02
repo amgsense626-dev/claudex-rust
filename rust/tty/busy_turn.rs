@@ -1031,14 +1031,15 @@ impl DraftSnapshot {
                 rows.push(status.line_text(index).to_owned());
             }
         }
+        // The busy draft uses the same marker as the idle composer
+        // (`❯` + NBSP), so the input line does not change shape when a turn
+        // starts or ends. `input_prefix` already encodes the narrow-terminal
+        // case (no marker below five columns).
+        let marker = super::input_prefix(width, true);
+        let marker_width = super::band_width(marker);
         if self.text.is_empty() {
-            let prefix = if super::input_prefix(width, true).is_empty() {
-                ""
-            } else {
-                "> "
-            };
-            cursor = Some((prefix.len() as u16, rows.len()));
-            rows.push(prefix.to_owned());
+            cursor = Some((marker_width as u16, rows.len()));
+            rows.push(marker.to_owned());
         } else {
             let caret = self.caret
                 + 3 * self
@@ -1055,17 +1056,21 @@ impl DraftSnapshot {
             // The band can trim this window from the head again on a short screen.
             let (caret_row, caret_col) = measured.position(caret);
             let end = caret_row + 1;
+            let continuation = " ".repeat(marker_width);
             for index in end.saturating_sub(room)..end {
-                let prefix = if super::input_prefix(width, true).is_empty() {
+                let prefix: &str = if marker.is_empty() {
                     ""
                 } else if index == 0 {
-                    "> "
+                    marker
                 } else {
-                    "  "
+                    &continuation
                 };
                 if index == caret_row {
-                    let column =
-                        (prefix.len() + caret_col).min(usize::from(width.saturating_sub(1)));
+                    // `caret_col` is a display-cell offset, so the marker must
+                    // be measured in cells too: `❯` + NBSP is two cells but
+                    // five UTF-8 bytes.
+                    let column = (super::band_width(prefix) + caret_col)
+                        .min(usize::from(width.saturating_sub(1)));
                     cursor = Some((column as u16, rows.len()));
                 }
                 rows.push(format!("{prefix}{}", measured.line_text(index)));
@@ -1195,7 +1200,10 @@ mod tests {
         let toggle = KeyCode::F(6);
         let ctrl_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL);
         drive(&mut kb, vec![press(toggle)], true);
-        assert_eq!(kb.draft_snapshot().rows(80), [multiline::HINT, "> "]);
+        assert_eq!(
+            kb.draft_snapshot().rows(80),
+            [multiline::HINT, "\u{276f}\u{a0}"]
+        );
         assert!(kb.draft_snapshot().rows(12)[0].contains("Esc"));
         let events = vec![
             key_record(toggle, KeyEventKind::Repeat),
@@ -1761,7 +1769,10 @@ mod tests {
         let (mut kb, _) = keyboard();
         assert!(kb.draft_snapshot().rows(40).is_empty());
         kb.handle(InputEvent::Cancel, true);
-        assert_eq!(kb.draft_snapshot().rows(40), ["interrupting...", "> "]);
+        assert_eq!(
+            kb.draft_snapshot().rows(40),
+            ["interrupting...", "\u{276f}\u{a0}"]
+        );
 
         kb.status = None;
         for c in "a long queued note with several words that will wrap around".chars() {
@@ -1786,11 +1797,11 @@ mod tests {
         kb.handle(InputEvent::Left, true);
         kb.handle(InputEvent::Char('B'), true);
         let (rows, cursor) = kb.draft_snapshot().layout(40);
-        assert_eq!(rows, ["> A中BC"]);
+        assert_eq!(rows, ["❯\u{a0}A中BC"]);
         assert_eq!(cursor, Some((6, 0)));
         kb.handle(InputEvent::Submit, true);
         let (rows, cursor) = kb.draft_snapshot().layout(40);
-        assert_eq!(rows, ["queued for next turn", "> "]);
+        assert_eq!(rows, ["queued for next turn", "❯\u{a0}"]);
         assert_eq!(cursor, Some((2, 1)));
     }
 
@@ -1811,7 +1822,7 @@ mod tests {
         }
         assert_eq!(
             snapshot.rows(24),
-            ["> if  ok:", "  ", "      e\u{301}👩‍💻  中文"]
+            ["\u{276f}\u{a0}if  ok:", "  ", "      e\u{301}👩‍💻  中文"]
         );
         assert_eq!(kb.input().text(), text);
 
@@ -1832,7 +1843,7 @@ mod tests {
             kb.handle(InputEvent::Left, true);
         }
         let rows = kb.draft_snapshot().rows(24);
-        assert_eq!(rows, ["> first editing area"]);
+        assert_eq!(rows, ["\u{276f}\u{a0}first editing area"]);
 
         kb.painted_version = kb.version;
         assert_eq!(

@@ -282,8 +282,10 @@ pub fn read_legacy_documents(root: &Path) -> (Value, Value) {
 /// Write the secure sidecar document (`~/.claudex/.credentials.json`) in the
 /// same `{customApiEndpoint:{providers:[{id,apiKey}]}}` shape legacy uses
 /// (`customApiStorage.ts:236` / `plainTextStorage.ts:15`). Legacy's `0o600`
-/// (`plainTextStorage.ts:64`) is not expressible on Windows; the writer keeps an
-/// existing file's read-only flag best-effort.
+/// (`plainTextStorage.ts:64`) is not expressible on Windows; after the atomic
+/// write the writer tightens the Windows DACL to the current user, SYSTEM and
+/// Administrators (with a warning if `icacls` cannot run), matching
+/// `auth.rs::tighten_windows_acl`.
 ///
 /// The secure entries are `{id, apiKey}` pairs only — never profile fields,
 /// never `apiKeyHelper`, never `primaryApiKey`. Atomic via
@@ -310,10 +312,24 @@ pub fn write_secure_sidecar(native_home: &Path, secure_entries: &[Value]) -> any
     contents.push('\n');
     std::fs::create_dir_all(native_home)
         .with_context(|| format!("could not create {}", native_home.display()))?;
-    crate::config::write_text_atomically(
-        &native_home.join(".credentials.json"),
-        contents.as_bytes(),
-    )?;
+    let path = native_home.join(".credentials.json");
+    crate::config::write_text_atomically(&path, contents.as_bytes())?;
+    // This file holds provider API keys. Legacy's `0o600` has no Windows
+    // equivalent, so drop inherited ACEs and grant full control only to the
+    // current user, SYSTEM and Administrators (the same helper `auth.rs` uses
+    // for `oauth.json`). A failed `icacls` must not silently look secure: the
+    // plaintext sidecar is already on disk, so warn exactly like `auth.rs`
+    // instead of failing the import or claiming a restriction that is absent.
+    #[cfg(windows)]
+    {
+        if !crate::auth::tighten_windows_acl(&path) {
+            eprintln!(
+                "Warning: stored provider credentials in plaintext; the Windows ACL tightening \
+                 (icacls) did not run, so other accounts may be able to read {}.",
+                path.display()
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1137,6 +1153,81 @@ mod tests {
                 Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),
                 None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
             }
+        }
+    }
+
+    /// Parse `icacls <path>` into `(principal, permission-flags)` pairs; `None`
+    /// means the environment cannot be inspected, so the test skips.
+    #[cfg(windows)]
+    fn windows_acl_grants(path: &std::path::Path) -> Option<Vec<(String, String)>> {
+        let output = std::process::Command::new("icacls")
+            .arg(path)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let grants: Vec<(String, String)> = text
+            .lines()
+            .filter_map(|line| {
+                let (principal, permissions) = line.trim().split_once(":(")?;
+                Some((principal.to_owned(), permissions.to_owned()))
+            })
+            .collect();
+        (!grants.is_empty()).then_some(grants)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn secure_sidecar_write_tightens_the_windows_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        write_secure_sidecar(
+            dir.path(),
+            &[serde_json::json!({"id":"a","apiKey":"fake-key"})],
+        )
+        .unwrap();
+        let path = dir.path().join(".credentials.json");
+        assert!(path.is_file());
+
+        let Some(grants) = windows_acl_grants(&path) else {
+            // No `icacls`/unparseable output: nothing safe to assert.
+            eprintln!("skipping ACL assertion: icacls output unavailable");
+            return;
+        };
+        let user = std::env::var("USERNAME")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let mut unknown = Vec::new();
+        for (principal, permissions) in grants {
+            let lower = principal.to_ascii_lowercase();
+            assert!(
+                !permissions.starts_with("I)"),
+                "sidecar kept an inherited ACE: {principal}:({permissions}"
+            );
+            assert!(
+                lower != "everyone"
+                    && lower != "users"
+                    && !lower.ends_with("\\users")
+                    && !lower.ends_with("\\authenticated users")
+                    && !lower.ends_with("\\guests"),
+                "sidecar DACL exposes a broad principal: {principal}"
+            );
+            let allowed = (!user.is_empty()
+                && (lower == user || lower.ends_with(&format!("\\{user}"))))
+                || lower == "system"
+                || lower.ends_with("\\system")
+                || lower.contains("administrators");
+            if !allowed {
+                // Localized Windows renders SYSTEM/Administrators in the
+                // display language; skip rather than fail on an unknown name.
+                unknown.push(principal);
+            }
+        }
+        if !unknown.is_empty() {
+            eprintln!(
+                "skipping ACL assertion: unrecognized principals (localized names?): {unknown:?}"
+            );
         }
     }
 }

@@ -2250,11 +2250,8 @@ mod tests {
         let request = build_request(&definition, &input, &context);
         assert_eq!(request.agent_type, "Explore");
         assert_eq!(request.prompt, "the work");
-        assert_eq!(request.model, None);
-        assert_eq!(
-            request.model_tier,
-            Some(crate::model_tiers::ModelTier::Fast)
-        );
+        assert_eq!(request.model.as_deref(), Some("haiku"));
+        assert_eq!(request.model_tier, None);
         assert_eq!(request.cwd, PathBuf::from("/work"));
         assert_eq!(
             request.parent_tool_use_id.as_deref(),

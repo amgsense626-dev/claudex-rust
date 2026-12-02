@@ -3,7 +3,7 @@
 //! Provides comprehensive diagnostic reports combining lifecycle state,
 //! execution metrics, health status, and actionable recommendations.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -422,8 +422,15 @@ pub struct AgentRuntimeMonitor {
     metrics: MetricsCollector,
     health: BTreeMap<String, HealthMonitor>,
     diagnostics: BTreeMap<String, String>,
+    /// Insertion order for bounded diagnostics retention.
+    diagnostics_order: VecDeque<String>,
     resource_limits: ResourceLimits,
 }
+
+/// Keep the finished-report cache bounded on long-lived sessions. The live
+/// lifecycle/executor/metrics/health entries are released when an agent
+/// settles; only this text report survives for `last_diagnostics`.
+const MAX_RETAINED_DIAGNOSTICS: usize = 256;
 
 impl AgentRuntimeMonitor {
     pub fn new() -> Self {
@@ -433,6 +440,7 @@ impl AgentRuntimeMonitor {
             metrics: MetricsCollector::new(),
             health: BTreeMap::new(),
             diagnostics: BTreeMap::new(),
+            diagnostics_order: VecDeque::new(),
             resource_limits: ResourceLimits {
                 max_turns: None,
                 max_tool_calls: None,
@@ -527,6 +535,34 @@ impl AgentRuntimeMonitor {
 
     pub fn system_summary(&self) -> String {
         DiagnosticReporter::new().generate_system_summary(&self.metrics.summary())
+    }
+
+    /// Store a terminal report with a bounded retention window.
+    fn retain_diagnostics(&mut self, agent_id: String, text: String) {
+        if self.diagnostics.insert(agent_id.clone(), text).is_none() {
+            self.diagnostics_order.push_back(agent_id);
+        }
+        while self.diagnostics_order.len() > MAX_RETAINED_DIAGNOSTICS {
+            if let Some(oldest) = self.diagnostics_order.pop_front() {
+                self.diagnostics.remove(&oldest);
+            }
+        }
+    }
+
+    /// Release the live bookkeeping for a settled agent. The id becomes
+    /// reusable by an in-process resume; the terminal diagnostics report stays
+    /// in [`Self::last_diagnostics`].
+    fn release_agent(&mut self, agent_id: &str) {
+        self.executor.remove(agent_id);
+        self.metrics.remove_agent(agent_id);
+        self.health.remove(agent_id);
+        if self
+            .lifecycle
+            .get_state(agent_id)
+            .is_some_and(|state| state.is_terminal())
+        {
+            let _ = self.lifecycle.remove_agent(agent_id);
+        }
     }
 }
 
@@ -781,9 +817,11 @@ impl AgentRunMonitor {
             let cleanup_error = cleanup_result.err().map(|error| format!("{error:#}"));
 
             let diagnostics = capture_diagnostics(runtime, &self.agent_id)?;
-            runtime
-                .diagnostics
-                .insert(self.agent_id.clone(), diagnostics.clone());
+            runtime.retain_diagnostics(self.agent_id.clone(), diagnostics.clone());
+            // The terminal report is now owned by the diagnostics cache. Release
+            // the live bookkeeping so a same-process resume can reuse the id and
+            // long sessions do not accumulate per-agent state forever.
+            runtime.release_agent(&self.agent_id);
             Ok(AgentFinishReport {
                 diagnostics,
                 cleanup_error,
@@ -977,6 +1015,84 @@ mod tests {
         let prom = diagnostics.to_prometheus();
         assert!(prom.contains("agent_health_score"));
         assert!(prom.contains("agent_turns_total"));
+    }
+
+    #[test]
+    fn terminal_release_frees_the_id_but_keeps_the_report() {
+        let mut runtime = AgentRuntimeMonitor::new();
+        let limits = ResourceLimits::default();
+        runtime
+            .lifecycle
+            .create_agent("agent-1".to_owned())
+            .unwrap();
+        runtime
+            .executor
+            .start(
+                "agent-1".to_owned(),
+                "general-purpose".to_owned(),
+                "session".to_owned(),
+                limits.clone(),
+            )
+            .unwrap();
+        runtime
+            .metrics
+            .start_agent(
+                "agent-1".to_owned(),
+                "general-purpose".to_owned(),
+                "session".to_owned(),
+            )
+            .unwrap();
+        runtime.health.insert(
+            "agent-1".to_owned(),
+            HealthMonitor::new(CompositeHealthCheck::with_defaults()),
+        );
+        runtime
+            .lifecycle
+            .transition("agent-1", AgentLifecycleState::Starting)
+            .unwrap();
+        runtime
+            .lifecycle
+            .transition("agent-1", AgentLifecycleState::Running)
+            .unwrap();
+        runtime
+            .lifecycle
+            .transition("agent-1", AgentLifecycleState::Stopping)
+            .unwrap();
+        runtime
+            .lifecycle
+            .transition("agent-1", AgentLifecycleState::Stopped)
+            .unwrap();
+        runtime.retain_diagnostics("agent-1".to_owned(), "report".to_owned());
+
+        runtime.release_agent("agent-1");
+
+        assert!(runtime.lifecycle.get_lifecycle("agent-1").is_none());
+        assert!(runtime.executor.get("agent-1").is_none());
+        assert!(runtime.metrics.get_metrics("agent-1").is_none());
+        assert!(!runtime.health.contains_key("agent-1"));
+        assert_eq!(runtime.last_diagnostics("agent-1"), Some("report"));
+
+        // A reused id starts from a clean slate.
+        runtime
+            .lifecycle
+            .create_agent("agent-1".to_owned())
+            .expect("released id must be reusable");
+    }
+
+    #[test]
+    fn retained_diagnostics_are_bounded() {
+        let mut runtime = AgentRuntimeMonitor::new();
+        for index in 0..(MAX_RETAINED_DIAGNOSTICS + 8) {
+            runtime.retain_diagnostics(format!("agent-{index}"), "report".to_owned());
+        }
+        assert_eq!(runtime.diagnostics.len(), MAX_RETAINED_DIAGNOSTICS);
+        assert!(runtime.last_diagnostics("agent-0").is_none());
+        assert!(runtime.last_diagnostics("agent-7").is_none());
+        assert!(
+            runtime
+                .last_diagnostics(&format!("agent-{}", MAX_RETAINED_DIAGNOSTICS + 7))
+                .is_some()
+        );
     }
 
     #[test]

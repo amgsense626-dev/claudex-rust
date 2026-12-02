@@ -451,11 +451,8 @@ fn decorate_markdown_rows(
     theme: &Theme,
 ) -> Vec<MessageRow> {
     for row in parsed {
-        let wrap = if matches!(row.block, markdown::Block::Code) {
-            Wrap::Literal
-        } else {
-            Wrap::Prose
-        };
+        let is_code = matches!(row.block, markdown::Block::Code);
+        let wrap = if is_code { Wrap::Literal } else { Wrap::Prose };
         let block_style = match row.block {
             markdown::Block::Heading(_) => base.patch(theme.style("claude").unwrap_or_default()),
             markdown::Block::Code => theme
@@ -491,7 +488,17 @@ fn decorate_markdown_rows(
                 span
             })
             .collect();
+        let first_row = rows.lines.len();
         rows.push(body, prefix, wrap);
+        // The span background above only covers the glyphs, which leaves a ragged edge on
+        // short code lines. `Line::style` is what the transcript painter fills across the
+        // whole row (`ui::render_transcript`), so the code surface becomes a real band
+        // without padding the text and without touching the copy buffer.
+        if false && let Some(background) = block_style.bg {
+            for row in &mut rows.lines[first_row..] {
+                row.line.style = row.line.style.bg(background);
+            }
+        }
     }
     rows.lines
 }

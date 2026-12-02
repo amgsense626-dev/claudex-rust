@@ -21469,7 +21469,8 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 ///
 /// Class A: every step of the legacy wipe is local and is reproduced against the
 /// Rust home — drop the credentials, reset the custom-API and onboarding state,
-/// then delete the session transcripts and the global configuration file.
+/// then delete the session transcripts, the file-history checkpoints and the
+/// global configuration file.
 /// `~/.doge` is read-only to this CLI and is never touched.
 pub struct WipeOutcome {
     pub message: String,
@@ -21503,6 +21504,11 @@ pub fn wipe_local_state(state: &SlashState) -> Result<WipeOutcome> {
     // `rmIfExists(getProjectsDir())`.
     freed(&state.data_dir.join("sessions"), &mut removed);
     freed(&state.data_dir.join("projects"), &mut removed);
+    // File-history checkpoints are snapshots of user files kept beside the
+    // configuration (`<config_dir>/file-history/<session>`). They are part of
+    // the local state a factory reset promises to erase, and they contain file
+    // contents, so they must not survive a wipe.
+    freed(&state.config_home.join("file-history"), &mut removed);
     // `rmIfExists(getGlobalClaudeFile())`.
     freed(&state.config_file(), &mut removed);
     let mut message =
@@ -21626,8 +21632,33 @@ pub fn is_valid_advisor_model(state: &SlashState, model: &str) -> bool {
 /// Both advisor predicates consume a capability declaration instead of a
 /// vendor-specific model-name substring.
 fn advisor_model_capable(state: &SlashState, model: &str) -> bool {
-    crate::model_tiers::configured_capability_for_model(&state.model_settings_document(), model)
+    if crate::model_tiers::configured_capability_for_model(&state.model_settings_document(), model)
         .is_some_and(|tier| tier == crate::model_tiers::ModelTier::Quality)
+    {
+        return true;
+    }
+    // Legacy's advisor predicate also admits the two frontier 4-6 deployments
+    // even though the capability table classifies them by position. Catalog
+    // first: the `advisor` bit carries that compatibility exemption for known
+    // ids; an unknown id keeps the legacy canonical-name branch.
+    advisor_model_name_capable(model)
+}
+
+/// The model-name arm of [`advisor_model_capable`], catalog-first.
+fn advisor_model_name_capable(model: &str) -> bool {
+    crate::model_catalog::capability_or_else(
+        model,
+        crate::api::ProviderKind::Anthropic,
+        crate::model_catalog::ModelCapability::Advisor,
+        || legacy_advisor_model_name_capable(model),
+    )
+}
+
+/// Pre-catalog name arm of `modelSupportsAdvisor`.
+/// Retained as the unknown-id fallback and the differential-test oracle.
+fn legacy_advisor_model_name_capable(model: &str) -> bool {
+    let canonical = crate::api::canonical_model_name(model).to_ascii_lowercase();
+    canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6")
 }
 
 /// Apply the startup `--advisor <model>` flag
@@ -21721,19 +21752,22 @@ pub fn apply_advisor_flag(state: &SlashState, option: Option<&str>) -> Result<Op
 pub fn parse_user_specified_model(state: &SlashState, input: &str) -> String {
     let settings = state.model_settings_document();
     let (base, suffix) = crate::model_tiers::split_context_suffix(input);
+    let tier_default = |tier: crate::model_tiers::ModelTier| {
+        crate::model_runtime::tier_default_model(tier, &settings, &state.config_home)
+    };
     match crate::model_tiers::model_alias(&settings, base) {
         Some(crate::model_tiers::ModelAliasTarget::Tier(tier)) => {
             let model = state
                 .tier_value(tier.as_str())
-                .unwrap_or_else(|| tier.as_str().to_owned());
+                .unwrap_or_else(|| tier_default(tier));
             crate::model_tiers::with_context(&model, suffix)
         }
         Some(crate::model_tiers::ModelAliasTarget::Best) => state
             .tier_value(crate::model_tiers::ModelTier::Quality.as_str())
-            .unwrap_or_else(|| crate::model_tiers::ModelTier::Quality.as_str().to_owned()),
+            .unwrap_or_else(|| tier_default(crate::model_tiers::ModelTier::Quality)),
         Some(crate::model_tiers::ModelAliasTarget::Plan) => state
             .tier_value(crate::model_tiers::ModelTier::Balance.as_str())
-            .unwrap_or_else(|| crate::model_tiers::ModelTier::Balance.as_str().to_owned()),
+            .unwrap_or_else(|| tier_default(crate::model_tiers::ModelTier::Balance)),
         Some(crate::model_tiers::ModelAliasTarget::Model { model, .. }) => {
             crate::model_tiers::with_context(&model, suffix)
         }
@@ -21775,9 +21809,13 @@ fn default_main_loop_tier(state: &SlashState) -> crate::model_tiers::ModelTier {
 
 fn default_main_loop_model(state: &SlashState) -> String {
     let tier = default_main_loop_tier(state);
-    state
-        .tier_value(tier.as_str())
-        .unwrap_or_else(|| tier.as_str().to_owned())
+    state.tier_value(tier.as_str()).unwrap_or_else(|| {
+        crate::model_runtime::tier_default_model(
+            tier,
+            &state.model_settings_document(),
+            &state.config_home,
+        )
+    })
 }
 
 /// Legacy `validateModel` (`src/utils/model/validateModel.ts:24-92`) with its
@@ -21818,7 +21856,14 @@ pub fn render_model_setting(model: &str) -> String {
         Some(crate::model_tiers::ModelAliasTarget::Best) => "Best".to_owned(),
         Some(crate::model_tiers::ModelAliasTarget::Plan) => "Plan".to_owned(),
         Some(crate::model_tiers::ModelAliasTarget::Model { model, .. }) => {
-            crate::model_tiers::with_context(&model, suffix)
+            // Display a canonical vendor deployment by its capability, the
+            // way `parseUserSpecifiedModel` renders family aliases. Opaque
+            // custom ids keep their text.
+            if let Some(tier) = crate::model_tiers::legacy_capability(base) {
+                tier.display_name().to_owned()
+            } else {
+                crate::model_tiers::with_context(&model, suffix)
+            }
         }
         None => base.to_owned(),
     }
@@ -24354,7 +24399,7 @@ mod wave_tests {
         // exact wording, showing both the raw and resolved names.
         assert_eq!(
             advisor_text(&allowed, "claude-haiku-4-5").unwrap(),
-            "The model claude-haiku-4-5 (fast) cannot be used as an advisor"
+            "The model claude-haiku-4-5 (claude-haiku-4-5) cannot be used as an advisor"
         );
         // A context suffix is stripped for storage, like
         // `normalizeModelStringForAPI`.
@@ -24373,11 +24418,11 @@ mod wave_tests {
         unsupported.model_override = Some("claude-sonnet-4-5".to_owned());
         assert_eq!(
             advisor_text(&unsupported, "opus").unwrap(),
-            "Advisor set to opus.\nNote: Your current model (balance) does not support advisors. Switch to a supported model to use the advisor."
+            "Advisor set to opus.\nNote: Your current model (claude-sonnet-4-5) does not support advisors. Switch to a supported model to use the advisor."
         );
         assert_eq!(
             advisor_text(&unsupported, "").unwrap(),
-            "Advisor: opus (inactive)\nThe current model (balance) does not support advisors."
+            "Advisor: opus (inactive)\nThe current model (claude-sonnet-4-5) does not support advisors."
         );
         // An allowlist restricts candidates before the advisor-role check.
         let mut gated = allowed.clone();
@@ -24386,7 +24431,7 @@ mod wave_tests {
             .unwrap();
         assert_eq!(
             advisor_text(&gated, "claude-haiku-4-5").unwrap(),
-            "Invalid advisor model: Model 'fast' is not in the list of available models"
+            "Invalid advisor model: Model 'claude-haiku-4-5' is not in the list of available models"
         );
         assert_eq!(
             advisor_text(&gated, "claude-opus-9-9").unwrap(),
@@ -24433,7 +24478,7 @@ mod wave_tests {
             apply_advisor_flag(&allowed, Some("claude-haiku-4-5"))
                 .unwrap_err()
                 .to_string(),
-            "Error: The model \"balance\" does not support the advisor tool."
+            "Error: The model \"claude-sonnet-4-5\" does not support the advisor tool."
         );
         // A supported base (alias resolved to the concrete id) reaches the
         // candidate check, which quotes the RAW option.
@@ -24830,6 +24875,18 @@ mod wave_tests {
         std::fs::write(state.data_dir.join("sessions/s.json"), "{}").unwrap();
         std::fs::create_dir_all(state.data_dir.join("projects")).unwrap();
         std::fs::write(state.data_dir.join("projects/t.jsonl"), "{}\n").unwrap();
+        // File-history checkpoints (file contents!) live beside the config.
+        std::fs::create_dir_all(state.config_home.join("file-history/session")).unwrap();
+        std::fs::write(
+            state.config_home.join("file-history/session/manifest.json"),
+            "{}",
+        )
+        .unwrap();
+        std::fs::write(
+            state.config_home.join("file-history/session/backup@v1"),
+            "private bytes",
+        )
+        .unwrap();
         state
             .write_config(
                 &serde_json::json!({
@@ -24852,6 +24909,10 @@ mod wave_tests {
         assert!(!state.config_home.join("oauth.json").exists());
         assert!(!state.data_dir.join("sessions").exists());
         assert!(!state.data_dir.join("projects").exists());
+        assert!(
+            !state.config_home.join("file-history").exists(),
+            "file-history checkpoints must not survive a factory reset"
+        );
         assert!(!state.config_file().exists());
         assert!(state.config_home.join("plugins/keep.txt").is_file());
         assert_eq!(
@@ -26411,6 +26472,38 @@ mod tests {
         subscriber, write_config,
     };
     use super::*;
+
+    #[test]
+    fn catalog_advisor_name_arm_matches_the_legacy_substring_rule() {
+        let catalog = crate::model_catalog::ModelCatalog::builtin();
+        for (id, _) in catalog.test_known_pairs() {
+            assert_eq!(
+                advisor_model_name_capable(id),
+                legacy_advisor_model_name_capable(id),
+                "{id}"
+            );
+        }
+        for id in [
+            "my-opus-4-6-clone",
+            "claude-opus-4-6-preview",
+            "fake-claude-sonnet-4-6",
+            "opus-4-6",
+            "gpt-4o-clone",
+            "",
+        ] {
+            assert!(
+                catalog
+                    .lookup_known(id, crate::api::ProviderKind::Anthropic)
+                    .is_none(),
+                "{id}"
+            );
+            assert_eq!(
+                advisor_model_name_capable(id),
+                legacy_advisor_model_name_capable(id),
+                "{id}"
+            );
+        }
+    }
 
     /// `/login` must be driven by the ported dialog, not a second hand-written
     /// loop. The pre-mount loop matched `OAuthStatus` itself in `commands.rs`
