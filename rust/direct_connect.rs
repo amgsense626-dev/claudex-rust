@@ -29,12 +29,17 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::remote_session::RemotePermissionResponse;
+
+const DIRECT_CONNECT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+const DIRECT_CONNECT_READ_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const MAX_DIRECT_CONNECT_HTTP_BODY_BYTES: usize = 1024 * 1024;
 
 /// `DirectConnectConfig` (`directConnectManager.ts:13-18`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -335,7 +340,15 @@ pub fn create_direct_connect_session(
     let body = session_body(request.cwd, request.dangerously_skip_permissions);
     let body_text =
         serde_json::to_string(&body).expect("a serde_json::Value always serializes to JSON text");
-    let mut builder = reqwest::blocking::Client::new().post(endpoint);
+    let client = reqwest::blocking::Client::builder()
+        .timeout(DIRECT_CONNECT_HTTP_TIMEOUT)
+        .build()
+        .map_err(|error| {
+            DirectConnectError::new(format!(
+                "Failed to create direct-connect HTTP client: {error}"
+            ))
+        })?;
+    let mut builder = client.post(endpoint);
     for (name, value) in session_headers(request.auth_token) {
         builder = builder.header(name, value);
     }
@@ -353,8 +366,7 @@ pub fn create_direct_connect_session(
             status.canonical_reason().unwrap_or("")
         )));
     }
-    let value: Value = response
-        .json()
+    let value = read_json_bounded(response, MAX_DIRECT_CONNECT_HTTP_BODY_BYTES)
         .map_err(|error| DirectConnectError::new(format!("Invalid session response: {error}")))?;
     let response = parse_session_response(&value)?;
     Ok(DirectConnectSession {
@@ -366,6 +378,27 @@ pub fn create_direct_connect_session(
         },
         work_dir: response.work_dir,
     })
+}
+
+fn read_json_bounded(
+    response: reqwest::blocking::Response,
+    limit: usize,
+) -> std::result::Result<Value, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(format!("response body exceeds {limit} bytes"));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > limit {
+        return Err(format!("response body exceeds {limit} bytes"));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
 /// `connectResponseSchema().safeParse(...)` (`types.ts:5-11`).
@@ -774,6 +807,30 @@ pub(crate) fn headless_permission_result(
 
 type WsSocket = tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>;
 
+fn set_ws_read_timeout(socket: &mut WsSocket, timeout: Duration) {
+    let timeout = Some(timeout.max(Duration::from_millis(1)));
+    match socket.get_mut() {
+        tungstenite::stream::MaybeTlsStream::Plain(stream) => {
+            let _ = stream.set_read_timeout(timeout);
+        }
+        tungstenite::stream::MaybeTlsStream::Rustls(stream) => {
+            let _ = stream.get_mut().set_read_timeout(timeout);
+        }
+        _ => {}
+    }
+}
+
+fn is_ws_read_timeout(error: &tungstenite::Error) -> bool {
+    matches!(
+        error,
+        tungstenite::Error::Io(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            )
+    )
+}
+
 /// `DirectConnectSessionManager` (`directConnectManager.ts:40-213`).
 pub struct DirectConnectSessionManager {
     config: DirectConnectConfig,
@@ -782,6 +839,7 @@ pub struct DirectConnectSessionManager {
     connected: bool,
     disconnected_emitted: bool,
     pending_events: VecDeque<DirectConnectEvent>,
+    read_timeout: Duration,
 }
 
 impl DirectConnectSessionManager {
@@ -793,7 +851,14 @@ impl DirectConnectSessionManager {
             connected: false,
             disconnected_emitted: false,
             pending_events: VecDeque::new(),
+            read_timeout: DIRECT_CONNECT_READ_TIMEOUT,
         }
+    }
+
+    /// Bound one blocking WebSocket read. A peer that sends nothing is failed
+    /// instead of parking the session forever; tests lower this to milliseconds.
+    pub fn set_read_timeout(&mut self, timeout: Duration) {
+        self.read_timeout = timeout;
     }
 
     /// `connect()` (`directConnectManager.ts:50-123`).
@@ -811,7 +876,8 @@ impl DirectConnectSessionManager {
             validate_websocket_transport(&self.config.ws_url, self.config.auth_token.as_deref())?;
         let request = websocket_request(&parsed, self.config.auth_token.as_deref())?;
         match tungstenite::connect(request) {
-            Ok((socket, _response)) => {
+            Ok((mut socket, _response)) => {
+                set_ws_read_timeout(&mut socket, self.read_timeout);
                 self.socket = Some(socket);
                 self.connected = true;
                 self.emit_connected();
@@ -846,6 +912,7 @@ impl DirectConnectSessionManager {
                 Failed(DirectConnectError),
             }
             let step = {
+                let read_timeout = self.read_timeout;
                 let Some(socket) = self.socket.as_mut() else {
                     self.emit_disconnected();
                     return Ok(DirectConnectEvent::Disconnected);
@@ -865,6 +932,12 @@ impl DirectConnectSessionManager {
                     Err(
                         tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed,
                     ) => Step::Closed,
+                    Err(error) if is_ws_read_timeout(&error) => {
+                        Step::Failed(DirectConnectError::new(format!(
+                            "direct-connect WebSocket read timed out after {} ms",
+                            read_timeout.as_millis()
+                        )))
+                    }
                     Err(error) => Step::Failed(DirectConnectError::new(format!(
                         "direct-connect WebSocket read failed: {error}"
                     ))),
@@ -957,6 +1030,10 @@ impl DirectConnectSessionManager {
 
     fn fail_send(&mut self, error: tungstenite::Error) -> DirectConnectError {
         self.connected = false;
+        // A failed write leaves no usable connection. Dropping the socket here
+        // makes the next read observe EOF/Disconnected instead of parking on a
+        // half-dead WebSocket.
+        self.socket.take();
         DirectConnectError::new(format!("direct-connect WebSocket send failed: {error}"))
     }
 
@@ -2068,5 +2145,61 @@ mod tests {
                     .contains("require a Unix host")
             );
         }
+    }
+
+    #[test]
+    fn create_session_rejects_an_oversized_response_body() {
+        let (port, server) = spawn_http_server(|_, _| {
+            (
+                "200 OK".to_owned(),
+                "x".repeat(MAX_DIRECT_CONNECT_HTTP_BODY_BYTES + 1),
+            )
+        });
+        let server_url = format!("http://127.0.0.1:{port}");
+        let cwd = temp_cwd();
+        let error = create_direct_connect_session(CreateSessionRequest {
+            server_url: &server_url,
+            auth_token: Some("secret"),
+            cwd: &cwd,
+            dangerously_skip_permissions: false,
+        })
+        .expect_err("oversized session body must fail");
+        assert!(error.to_string().contains("exceeds"), "{error}");
+        server.join().expect("mock HTTP server");
+    }
+
+    #[test]
+    fn a_silent_server_times_out_instead_of_hanging_read_event() {
+        let (http_port, _ws_port, server) = spawn_session_server(
+            move |ws_port, _| {
+                (
+                    "200 OK".to_owned(),
+                    format!(
+                        r#"{{"session_id":"sess-timeout","ws_url":"ws://127.0.0.1:{ws_port}/ws"}}"#
+                    ),
+                )
+            },
+            |_socket, _| {
+                // Accept the upgrade, then send nothing.
+                std::thread::sleep(Duration::from_millis(800));
+            },
+        );
+        let server_url = format!("http://127.0.0.1:{http_port}");
+        let cwd = temp_cwd();
+        let session = create_direct_connect_session(CreateSessionRequest {
+            server_url: &server_url,
+            auth_token: Some("secret"),
+            cwd: &cwd,
+            dangerously_skip_permissions: false,
+        })
+        .expect("create session");
+        let mut manager =
+            DirectConnectSessionManager::new(session.config, DirectConnectCallbacks::default());
+        manager.set_read_timeout(Duration::from_millis(120));
+        manager.connect().expect("connect");
+        let error = manager.read_event().expect_err("silent peer must time out");
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(!manager.is_connected());
+        server.join().expect("mock session server");
     }
 }

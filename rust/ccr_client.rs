@@ -113,8 +113,9 @@
 //!   values plus the exact bytes this serializer emits.
 #![allow(dead_code)] // Parked: no production caller; see rust/main.rs `mod ccr_client;`
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::io::Read;
 use std::time::Duration;
 
 use crate::bridge_repl::{SessionState, decode_jwt_expiry, random_uuid_v4};
@@ -164,6 +165,13 @@ pub const DELIVERY_MAX_BATCH_SIZE: usize = 64;
 pub const DELIVERY_MAX_QUEUE: usize = 64;
 /// Bounded replacement for legacy's unbounded `flush()` drain loop.
 pub const DEFAULT_FLUSH_MAX_ROUNDS: u32 = 10;
+/// A CCR response is JSON state/events, not an attachment. Bound the adapter
+/// read so a hostile or broken gateway cannot exhaust memory.
+pub const MAX_CCR_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// `readInternalEvents` paginates until the server stops returning a cursor.
+/// These caps also make a repeated/cyclic cursor terminate with a failure.
+pub const PAGINATED_GET_MAX_PAGES: usize = 1_000;
+pub const PAGINATED_GET_MAX_EVENTS: usize = 100_000;
 /// `getClaudeCodeUserAgent` (`src/utils/userAgent.ts:8-10`).
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -913,9 +921,27 @@ impl CcrHttp for ReqwestHttp {
                 )
             })
             .collect();
-        let body = response
-            .text()
-            .map_err(|error| HttpTransportError::new(reqwest_errno(&error), error.to_string()))?;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_CCR_RESPONSE_BYTES as u64)
+        {
+            return Err(HttpTransportError::new(
+                None,
+                format!("CCR response body exceeds {MAX_CCR_RESPONSE_BYTES} bytes"),
+            ));
+        }
+        let mut bytes = Vec::new();
+        response
+            .take(MAX_CCR_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| HttpTransportError::new(None, error.to_string()))?;
+        if bytes.len() > MAX_CCR_RESPONSE_BYTES {
+            return Err(HttpTransportError::new(
+                None,
+                format!("CCR response body exceeds {MAX_CCR_RESPONSE_BYTES} bytes"),
+            ));
+        }
+        let body = String::from_utf8_lossy(&bytes).into_owned();
         Ok(HttpResponse {
             status,
             headers,
@@ -1681,7 +1707,19 @@ impl<H: CcrHttp, C: CcrClock> CcrClient<H, C> {
         }
         let mut all_events = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = HashSet::new();
+        let mut pages = 0usize;
         loop {
+            if pages >= PAGINATED_GET_MAX_PAGES {
+                self.debug_level(
+                    format!(
+                        "CCRClient: {context} pagination exceeded {PAGINATED_GET_MAX_PAGES} pages"
+                    ),
+                    "error",
+                );
+                return None;
+            }
+            pages += 1;
             let mut url = format!("{}{}", self.session_base_url, path);
             let mut query: Vec<(String, String)> = params
                 .iter()
@@ -1702,6 +1740,15 @@ impl<H: CcrHttp, C: CcrClock> CcrClient<H, C> {
             }
             let page = self.get_with_retry(&url, &auth_headers, context)?;
             if let Some(data) = page.get("data").and_then(Value::as_array) {
+                if all_events.len().saturating_add(data.len()) > PAGINATED_GET_MAX_EVENTS {
+                    self.debug_level(
+                        format!(
+                            "CCRClient: {context} pagination exceeded {PAGINATED_GET_MAX_EVENTS} events"
+                        ),
+                        "error",
+                    );
+                    return None;
+                }
                 all_events.extend(data.iter().cloned());
             }
             cursor = page
@@ -1711,6 +1758,15 @@ impl<H: CcrHttp, C: CcrClock> CcrClient<H, C> {
                 .map(str::to_string);
             if cursor.is_none() {
                 break;
+            }
+            if let Some(next) = cursor.as_ref()
+                && !seen_cursors.insert(next.clone())
+            {
+                self.debug_level(
+                    format!("CCRClient: {context} pagination cursor repeated: {next}"),
+                    "error",
+                );
+                return None;
             }
         }
         let subagent_suffix = if params
@@ -3461,6 +3517,24 @@ mod tests {
                 .iter()
                 .any(|entry| entry.message == "CCRClient: GET retries exhausted")
         );
+    }
+
+    #[test]
+    fn pagination_rejects_a_cyclic_cursor_without_looping_forever() {
+        let (mut client, http, _clock) = client();
+        http.push_json(
+            200,
+            json!({ "data": [{ "event_id": "e1" }], "next_cursor": "loop" }),
+        );
+        http.push_json(
+            200,
+            json!({ "data": [{ "event_id": "e2" }], "next_cursor": "loop" }),
+        );
+        assert_eq!(client.read_internal_events(), None);
+        assert_eq!(http.len(), 2, "the repeated cursor must stop the loop");
+        assert!(client.debug_log().iter().any(|entry| {
+            entry.level == Some("error") && entry.message.contains("cursor repeated")
+        }));
     }
 
     #[test]

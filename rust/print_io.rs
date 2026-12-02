@@ -826,6 +826,11 @@ pub struct RemoteMessageSink<T: RemoteTransport> {
     pending: Vec<u8>,
 }
 
+/// One NDJSON frame from the print loop is a single SDK message. This ceiling
+/// keeps a writer that never emits `\n` from growing the bridge buffer without
+/// bound; oversized frames are rejected rather than truncated.
+pub const MAX_SDK_OUTPUT_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
 impl<T: RemoteTransport> RemoteMessageSink<T> {
     pub fn new(remote: std::sync::Arc<std::sync::Mutex<RemoteIo<T>>>) -> Self {
         Self {
@@ -839,6 +844,13 @@ impl<T: RemoteTransport> Write for RemoteMessageSink<T> {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
         self.pending.extend_from_slice(buffer);
         while let Some(position) = self.pending.iter().position(|byte| *byte == b'\n') {
+            if position > MAX_SDK_OUTPUT_FRAME_BYTES {
+                self.pending.clear();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("--sdk-url output frame exceeds {MAX_SDK_OUTPUT_FRAME_BYTES} bytes"),
+                ));
+            }
             let line: Vec<u8> = self.pending.drain(..=position).collect();
             let text = String::from_utf8_lossy(&line[..line.len() - 1]);
             let trimmed = text.trim();
@@ -855,6 +867,13 @@ impl<T: RemoteTransport> Write for RemoteMessageSink<T> {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .write(&value)?;
+        }
+        if self.pending.len() > MAX_SDK_OUTPUT_FRAME_BYTES {
+            self.pending.clear();
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("--sdk-url output frame exceeds {MAX_SDK_OUTPUT_FRAME_BYTES} bytes"),
+            ));
         }
         Ok(buffer.len())
     }
@@ -1929,6 +1948,32 @@ mod tests {
         sink.write_all(b"{\"type\":\"user\"}")
             .expect("partial write");
         assert!(sink.flush().is_err(), "a partial frame must not be dropped");
+    }
+
+    #[test]
+    fn remote_message_sink_rejects_an_unterminated_frame_over_the_limit() {
+        let transport = StdioIoTransport::new(Cursor::new(Vec::<u8>::new()), Vec::<u8>::new());
+        let plan = PrintIoPlan::Remote {
+            url: "ws://127.0.0.1:4000/session".to_string(),
+        };
+        let mut factory = FakeFactory::new();
+        let PrintIoBuilt::Remote(remote) = PrintIo::new(transport, plan)
+            .build(&mut factory, remote_env(), &PollIntervalConfig::default())
+            .expect("remote build")
+        else {
+            panic!("expected the remote arm");
+        };
+        let state = std::rc::Rc::clone(&factory.state);
+        let remote = std::sync::Arc::new(std::sync::Mutex::new(remote));
+        let mut sink = RemoteMessageSink::new(remote);
+
+        let error = sink
+            .write_all(&vec![b'x'; MAX_SDK_OUTPUT_FRAME_BYTES + 1])
+            .expect_err("oversized partial frame must be rejected");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("exceeds"));
+        assert!(state.borrow().writes.is_empty(), "nothing reached the wire");
+        assert!(sink.flush().is_ok(), "the rejected tail was discarded");
     }
 
     // -- End-to-end: decide -> facade ---------------------------------------

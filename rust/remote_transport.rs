@@ -96,7 +96,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -161,6 +161,12 @@ pub const WS_RECONNECT_GIVE_UP_MS: u64 = 600_000;
 pub const WS_SLEEP_DETECTION_THRESHOLD_MS: u64 = WS_MAX_RECONNECT_DELAY_MS * 2;
 /// `WebSocketTransport.ts:42-46`.
 pub const PERMANENT_CLOSE_CODES: [u16; 3] = [1002, 4001, 4003];
+/// Inbound event queue bound for SSE. A consumer that stops reading applies
+/// backpressure to the network reader instead of letting an unbounded channel
+/// grow with every frame.
+pub const SSE_INBOUND_QUEUE_CAPACITY: usize = 1024;
+/// Inbound frame queue bound for WebSocket transports.
+pub const WS_INBOUND_QUEUE_CAPACITY: usize = 1024;
 
 /// `utils/userAgent.ts`'s `getClaudeCodeUserAgent` (`policy_limits.rs:162`).
 pub fn claude_code_user_agent() -> String {
@@ -1154,7 +1160,7 @@ pub struct SseTransport {
     post_client: reqwest::blocking::Client,
     shared: Arc<SseShared>,
     receiver: Receiver<SseInbound>,
-    sender: Option<Sender<SseInbound>>,
+    sender: Option<SyncSender<SseInbound>>,
     thread: Option<JoinHandle<()>>,
     on_data: Option<Box<dyn FnMut(&str) + Send>>,
     on_close: Option<Box<dyn FnMut() + Send>>,
@@ -1172,7 +1178,7 @@ pub struct SseTransport {
 impl SseTransport {
     pub fn new(config: SseConfig, auth: HeaderSource, refresh: Option<HeaderSource>) -> Self {
         let shared = Arc::new(SseShared::new(config.initial_sequence_num));
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(SSE_INBOUND_QUEUE_CAPACITY);
         let post_url = convert_sse_url_to_post_url(&config.url);
         let user_agent = config
             .user_agent
@@ -1263,7 +1269,7 @@ impl SseTransport {
             return Ok(());
         }
         self.shared.set_state(SseState::Reconnecting);
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(SSE_INBOUND_QUEUE_CAPACITY);
         self.receiver = receiver;
         self.sender = Some(sender.clone());
         let client = reqwest::blocking::Client::builder()
@@ -1487,6 +1493,11 @@ impl IoTransport for SseTransport {
     fn close(&mut self) -> io::Result<()> {
         self.shared.set_state(SseState::Closing);
         self.shared.stop.store(true, Ordering::SeqCst);
+        // Drop the live receiver so a reader parked in `SyncSender::send` (the
+        // bounded queue is full because the consumer stopped reading) wakes and
+        // exits instead of pinning the socket/thread until its idle timeout.
+        let (_discard_sender, discard_receiver) = std::sync::mpsc::sync_channel(1);
+        self.receiver = discard_receiver;
         // Do not join the reader: it notices the flag after its current
         // (idle-timeout-bounded) read returns and then exits on its own.
         let _ = self.thread.take();
@@ -1517,7 +1528,7 @@ struct SseRunner {
     timings: SseTimings,
     initial_sequence_num: i64,
     shared: Arc<SseShared>,
-    sender: Sender<SseInbound>,
+    sender: SyncSender<SseInbound>,
     user_agent: String,
     session_id: Option<String>,
 }
@@ -2279,7 +2290,7 @@ pub struct WsConnection {
     auto_reconnect: bool,
     shared: Arc<WsShared>,
     receiver: Receiver<String>,
-    sender: Option<Sender<String>>,
+    sender: Option<SyncSender<String>>,
     thread: Option<JoinHandle<()>>,
     read_timeout_ms: u64,
 }
@@ -2292,7 +2303,7 @@ impl WsConnection {
         timings: WsTimings,
         auto_reconnect: bool,
     ) -> Self {
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(WS_INBOUND_QUEUE_CAPACITY);
         Self {
             url,
             headers,
@@ -2329,7 +2340,7 @@ impl WsConnection {
         }
         self.shared.set_state(WsState::Reconnecting);
         self.shared.stop.store(false, Ordering::SeqCst);
-        let (sender, receiver) = std::sync::mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(WS_INBOUND_QUEUE_CAPACITY);
         self.receiver = receiver;
         self.sender = Some(sender.clone());
         let shared = Arc::clone(&self.shared);
@@ -2392,6 +2403,10 @@ impl WsConnection {
     pub fn close(&mut self) -> io::Result<()> {
         self.shared.set_state(WsState::Closing);
         self.shared.stop.store(true, Ordering::SeqCst);
+        // Wake a reader blocked on a full bounded queue as well as one parked
+        // in `read()`.
+        let (_discard_sender, discard_receiver) = std::sync::mpsc::sync_channel(1);
+        self.receiver = discard_receiver;
         // Drop the socket so the reader's next poll returns immediately.
         self.shared.socket.lock().unwrap().take();
         Ok(())
@@ -2427,7 +2442,7 @@ fn ws_reader_loop(
     mut headers: Vec<(String, String)>,
     refresh: Option<HeaderSource>,
     shared: Arc<WsShared>,
-    sender: Sender<String>,
+    sender: SyncSender<String>,
     timings: WsTimings,
     auto_reconnect: bool,
 ) {
@@ -2539,7 +2554,7 @@ fn set_ws_read_timeout(socket: &mut WsSocket, poll_ms: u64) {
 
 /// Returns `Some(close_code)` when the socket closed, `None` when reading was
 /// stopped by `close()`.
-fn ws_read_messages(shared: &WsShared, sender: &Sender<String>) -> Option<u16> {
+fn ws_read_messages(shared: &WsShared, sender: &SyncSender<String>) -> Option<u16> {
     loop {
         if shared.stopping() {
             return None;

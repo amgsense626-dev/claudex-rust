@@ -51,6 +51,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// An invalid or non-positive value falls back to the legacy default, matching
 /// `parseInt` yielding `NaN`/`0` and the SDK treating those as "no override".
 const LEGACY_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
+/// Non-streaming provider responses are JSON messages or plain text; a peer
+/// cannot make this process grow an unbounded body while the streaming path
+/// already bounds its per-frame buffers.
+const MAX_PROVIDER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 /// Legacy `CLIENT_REQUEST_ID_HEADER`.
 const CLIENT_REQUEST_ID_HEADER: &str = "x-client-request-id";
 /// Legacy `X-Claude-Code-Session-Id`.
@@ -8446,22 +8450,26 @@ fn read_response_cancelable(mut response: Response, cancel: &CancellationToken) 
     let worker_cancel = cancel.clone();
     thread::spawn(move || {
         let _permit = permit;
-        let mut bytes = Vec::new();
-        let mut buffer = [0u8; 8192];
-        loop {
-            if worker_cancel.is_cancelled() {
-                return;
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_PROVIDER_RESPONSE_BYTES as u64)
+        {
+            let _ = sender.send(Err(format!(
+                "provider response body exceeds {MAX_PROVIDER_RESPONSE_BYTES} bytes"
+            )));
+            return;
+        }
+        match read_body_bounded(&mut response, MAX_PROVIDER_RESPONSE_BYTES, || {
+            worker_cancel.is_cancelled()
+        }) {
+            Ok(Some(bytes)) => {
+                let _ = sender.send(Ok(bytes));
             }
-            match response.read(&mut buffer) {
-                Ok(0) => {
-                    let _ = sender.send(Ok(bytes));
-                    return;
-                }
-                Ok(size) => bytes.extend_from_slice(&buffer[..size]),
-                Err(error) => {
-                    let _ = sender.send(Err(error.to_string()));
-                    return;
-                }
+            // Cancellation drops the response without reporting a failure; the
+            // caller observes its own cancellation.
+            Ok(None) => {}
+            Err(error) => {
+                let _ = sender.send(Err(error));
             }
         }
     });
@@ -8475,6 +8483,32 @@ fn read_response_cancelable(mut response: Response, cancel: &CancellationToken) 
                 cancel.check()?;
                 bail!("provider response reader stopped unexpectedly")
             }
+        }
+    }
+}
+
+/// Drain a blocking response body with a hard size ceiling. `Ok(None)` means
+/// the caller cancelled before the peer finished.
+fn read_body_bounded<R: Read>(
+    reader: &mut R,
+    limit: usize,
+    mut cancelled: impl FnMut() -> bool,
+) -> std::result::Result<Option<Vec<u8>>, String> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        if cancelled() {
+            return Ok(None);
+        }
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(Some(bytes)),
+            Ok(size) => {
+                if bytes.len().saturating_add(size) > limit {
+                    return Err(format!("provider response body exceeds {limit} bytes"));
+                }
+                bytes.extend_from_slice(&buffer[..size]);
+            }
+            Err(error) => return Err(error.to_string()),
         }
     }
 }
@@ -19837,6 +19871,26 @@ mod tests {
         assert_eq!(entry["remaining_passes"], 3);
         assert!(cached_passes_entry(&config, "org-2").is_none());
         assert!(cached_passes_entry(&json!({}), "org-1").is_none());
+    }
+
+    #[test]
+    fn provider_body_reader_stops_at_the_byte_ceiling_and_honours_cancel() {
+        let mut exact = std::io::Cursor::new(vec![b'a'; 64]);
+        let body = read_body_bounded(&mut exact, 64, || false)
+            .expect("exact limit")
+            .expect("completed");
+        assert_eq!(body.len(), 64);
+
+        let mut oversized = std::io::Cursor::new(vec![b'a'; 65]);
+        let error = read_body_bounded(&mut oversized, 64, || false).unwrap_err();
+        assert!(error.contains("exceeds 64 bytes"), "{error}");
+
+        let mut cancelled = std::io::Cursor::new(vec![b'a'; 1]);
+        assert!(
+            read_body_bounded(&mut cancelled, 64, || true)
+                .expect("cancel is not an I/O failure")
+                .is_none()
+        );
     }
 }
 

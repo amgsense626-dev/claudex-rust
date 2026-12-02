@@ -34,7 +34,7 @@
 //! session cache, then file).
 
 use std::collections::BTreeMap;
-use std::io::Write as _;
+use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -50,6 +50,9 @@ pub const SETTINGS_FILENAME: &str = "remote-settings.json";
 /// Legacy `SETTINGS_TIMEOUT_MS` (`index.ts:52`).
 #[allow(dead_code)]
 pub const SETTINGS_TIMEOUT_MS: u64 = 10_000;
+/// Managed settings are a small JSON document; cap the response body so a bad
+/// endpoint cannot turn startup settings sync into an unbounded allocation.
+pub const MAX_REMOTE_SETTINGS_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// Legacy `DEFAULT_MAX_RETRIES` (`index.ts:53`).
 #[allow(dead_code)]
 pub const DEFAULT_MAX_RETRIES: usize = 5;
@@ -570,7 +573,7 @@ pub fn fetch_once(request: &RemoteSettingsRequest) -> RemoteSettingsFetch {
         // object (not null) so callers don't fall back to cached settings."
         // (`index.ts:297-306`.)
         204 | 404 => RemoteSettingsFetch::Empty,
-        200 => match response.json::<Value>() {
+        200 => match read_json_bounded(response, MAX_REMOTE_SETTINGS_BODY_BYTES) {
             Ok(data) => match parse_envelope(&data) {
                 Ok(envelope) => {
                     // Full validation of the settings structure
@@ -610,6 +613,27 @@ pub fn fetch_once(request: &RemoteSettingsRequest) -> RemoteSettingsFetch {
             skip_retry: false,
         },
     }
+}
+
+fn read_json_bounded(
+    response: reqwest::blocking::Response,
+    limit: usize,
+) -> std::result::Result<Value, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err(format!("response body exceeds {limit} bytes"));
+    }
+    let mut bytes = Vec::new();
+    response
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > limit {
+        return Err(format!("response body exceeds {limit} bytes"));
+    }
+    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
 fn classify_reqwest_error(error: &reqwest::Error) -> String {
@@ -1613,6 +1637,24 @@ mod tests {
                 error: "Invalid remote settings format".to_owned(),
                 skip_retry: false
             }
+        );
+    }
+
+    #[test]
+    fn oversized_settings_response_is_rejected_without_reading_it_all() {
+        let body = "x".repeat(MAX_REMOTE_SETTINGS_BODY_BYTES + 1);
+        let (address, server) = serve_one(&respond("HTTP/1.1 200 OK", &body));
+        let result = fetch_once(&request_to(address));
+        server.join().unwrap();
+        assert!(
+            matches!(
+                result,
+                RemoteSettingsFetch::Failed {
+                    ref error,
+                    skip_retry: false
+                } if error.contains("exceeds")
+            ),
+            "{result:?}"
         );
     }
 
