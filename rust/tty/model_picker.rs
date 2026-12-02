@@ -740,30 +740,43 @@ impl ModelPickerState {
                 .map(|level| capitalize(level.as_str()))
                 .unwrap_or_else(|| "Auto".into());
             let indicator = Span::styled(Self::effort_symbol(displayed).to_string(), symbol_style);
-            lines.push(Line::from(vec![
+            let label = format!("{level} effort");
+            // The adjustment hint is optional chrome. On a narrow terminal it
+            // is dropped before the effort level it explains, so the block
+            // keeps its one row instead of wrapping the dialog taller (and,
+            // on a short terminal, pushing the footer out of the viewport).
+            let mut spans = vec![
                 Span::raw(indent_str),
                 indicator,
                 Span::raw(" "),
-                Span::styled(format!("{level} effort"), dim),
-                Span::raw(" "),
-                Span::styled("\u{2190} \u{2192} to adjust", subtle),
-            ]));
+                Span::styled(label.clone(), dim),
+            ];
+            let hint = "\u{2190} \u{2192} to adjust";
+            let used = 1 + 1 + Span::raw(label.as_str()).width();
+            if used + 1 + Span::raw(hint).width() <= text_width {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(hint, subtle));
+            }
+            lines.push(Line::from(spans));
         } else {
             let name = self
                 .focused_option()
                 .map(|option| single_line(&option.label))
                 .unwrap_or_default();
+            // Same priority on a narrow row: keep "Effort not supported",
+            // drop the model name before the status itself.
+            let unsupported = "Effort not supported";
+            let with_name = format!("{unsupported} for {name}");
+            let text =
+                if name.is_empty() || 1 + 1 + Span::raw(with_name.as_str()).width() > text_width {
+                    unsupported.to_owned()
+                } else {
+                    with_name
+                };
             lines.push(Line::from(vec![
                 Span::raw(indent_str),
                 Span::styled(Self::effort_symbol(None).to_string(), subtle),
-                Span::styled(
-                    if name.is_empty() {
-                        " Effort not supported".to_owned()
-                    } else {
-                        format!(" Effort not supported for {name}")
-                    },
-                    subtle,
-                ),
+                Span::styled(format!(" {text}"), subtle),
             ]));
         }
         // `marginBottom={1}` on the effort block.
@@ -1423,6 +1436,31 @@ mod tests {
         assert_eq!(
             select(&mut picker, PickerInput::Accept).selected_effort,
             None
+        );
+    }
+
+    #[test]
+    fn effort_row_drops_the_adjust_hint_before_the_level_on_narrow_widths() {
+        let picker = picker(2);
+        let wide = plain_rows(&render(&picker, 60));
+        let narrow = plain_rows(&render(&picker, 20));
+
+        let wide_effort = row_with(&wide, "effort");
+        assert!(wide[wide_effort].contains("to adjust"), "{wide:?}");
+        assert!(wide[wide_effort].contains("Auto effort"), "{wide:?}");
+
+        // The level survives; only the optional arrow hint is sacrificed.
+        let narrow_effort = row_with(&narrow, "effort");
+        assert!(narrow[narrow_effort].contains("Auto effort"), "{narrow:?}");
+        assert!(
+            !narrow.iter().any(|row| row.contains("to adjust")),
+            "the hint must not wrap onto its own row: {narrow:?}"
+        );
+        assert!(
+            narrow
+                .iter()
+                .all(|row| Span::raw(row.as_str()).width() <= 20),
+            "{narrow:?}"
         );
     }
 

@@ -442,12 +442,48 @@ impl Theme {
     pub fn style(&self, token: &str) -> Option<Style> {
         self.color(token).map(|color| Style::default().fg(color))
     }
+
+    /// The foreground to paint on top of `background`, preferring the theme's
+    /// own `text` when it is legible there.
+    ///
+    /// Semantic diff surfaces (`diffAdded`/`diffRemoved`) are chosen for their
+    /// hue, not their luminance, and several extended palettes pair a mid-tone
+    /// text with a mid-tone tint. Painting `text` verbatim left added/removed
+    /// lines as low as 1.5:1. When the theme's text fails
+    /// [`MIN_DIFF_TEXT_CONTRAST`], fall back to whichever of black/white reads
+    /// better on that surface. ANSI themes keep their named `text` because the
+    /// terminal owns both colours and this cannot measure them.
+    pub(crate) fn readable_foreground_on(&self, background: Color) -> Color {
+        let text = self.color("text").unwrap_or(Color::Reset);
+        let Some(background_luminance) = relative_luminance(background) else {
+            return text;
+        };
+        let Some(text_luminance) = relative_luminance(text) else {
+            return text;
+        };
+        if contrast_ratio(text_luminance, background_luminance) >= MIN_DIFF_TEXT_CONTRAST {
+            return text;
+        }
+        let black = contrast_ratio(0.0, background_luminance);
+        let white = contrast_ratio(1.0, background_luminance);
+        if black >= white {
+            Color::Rgb(0, 0, 0)
+        } else {
+            Color::Rgb(255, 255, 255)
+        }
+    }
 }
 
 /// Minimum perceptual separation between a surface token (code block, user bubble) and the
 /// theme's `background`. The legacy light palette sinks below it: its
 /// `bashMessageBackgroundColor` is `rgb(250,245,250)` on a `#FAFAF8` field.
 pub const MIN_SURFACE_CONTRAST: f64 = 1.2;
+
+/// Minimum contrast for text painted on a semantic diff surface. This is WCAG
+/// AA for normal-size text; the plain `text` token is kept whenever it already
+/// clears the bar, so only the extended palettes that ship a low-contrast
+/// pairing are corrected.
+pub const MIN_DIFF_TEXT_CONTRAST: f64 = 4.5;
 
 /// Tokens painted *behind* text. They are the only ones that must stay visibly distinct
 /// from `background`; a foreground token deliberately sits close to it.
@@ -1045,6 +1081,49 @@ mod tests {
                 assert!(
                     ratio >= 4.5,
                     "{name}/{token}: text on diff background is {ratio:.2}:1"
+                );
+            }
+        }
+    }
+
+    /// The renderer corrects the pairing when the palette alone does not: every
+    /// RGB theme resolves a foreground for `diffAdded`/`diffRemoved` that clears
+    /// WCAG AA, including the extended palettes the test above deliberately did
+    /// not bless. ANSI themes are skipped because the terminal owns both
+    /// colours and this cannot measure them.
+    #[test]
+    fn test_diff_rows_pick_a_readable_foreground_on_every_rgb_theme() {
+        for name in crate::tty::theme_extended::EXTENDED_THEME_NAMES {
+            let theme = Theme::from_name(name);
+            for token in ["diffAdded", "diffRemoved"] {
+                let Some(background) = theme.color(token) else {
+                    continue;
+                };
+                let Some(background_luminance) = relative_luminance(background) else {
+                    continue;
+                };
+                let foreground = theme.readable_foreground_on(background);
+                let Some(foreground_luminance) = relative_luminance(foreground) else {
+                    continue;
+                };
+                let ratio = contrast_ratio(foreground_luminance, background_luminance);
+                assert!(
+                    ratio >= MIN_DIFF_TEXT_CONTRAST - 0.01,
+                    "{name}/{token}: {ratio:.2}:1"
+                );
+            }
+        }
+        // Dark and light already pass with their own `text`, so the chooser
+        // must not second-guess them.
+        for name in ["dark", "light"] {
+            let theme = Theme::from_name(name);
+            let text = theme.color("text").unwrap();
+            for token in ["diffAdded", "diffRemoved"] {
+                let background = theme.color(token).unwrap();
+                assert_eq!(
+                    theme.readable_foreground_on(background),
+                    text,
+                    "{name}/{token} should keep the palette text"
                 );
             }
         }

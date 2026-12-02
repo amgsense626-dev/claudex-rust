@@ -417,7 +417,12 @@ fn row_kind_style(kind: RowKind, theme: &Theme) -> Style {
         RowKind::Context => return style,
     };
     if let Some(background) = theme.color(token) {
-        style = style.bg(background);
+        // The tint carries the semantics; the foreground has to stay legible
+        // on it. Extended palettes pair mid-tone text with mid-tone tints, so
+        // keep `text` only when it clears the contrast floor.
+        style = style
+            .fg(theme.readable_foreground_on(background))
+            .bg(background);
     }
     style
 }
@@ -919,6 +924,30 @@ mod tests {
                 .add_modifier
                 .contains(Modifier::DIM)
         );
+    }
+
+    /// Extended palettes pair mid-tone text with mid-tone diff tints, so the
+    /// styled rows must take the corrected foreground instead of painting the
+    /// theme's `text` verbatim. Dark keeps its own text (covered above).
+    #[test]
+    fn extended_diff_rows_paint_the_readable_foreground() {
+        use crate::tty::theme::Theme;
+
+        let theme = Theme::from_name("solarized-dark");
+        let rows = render_diff_styled("a\n", "b\n", 40, &theme);
+        for (row, token) in [
+            (rows[0].spans[0].style, "diffRemoved"),
+            (rows[1].spans[0].style, "diffAdded"),
+        ] {
+            let background = theme.color(token).unwrap();
+            assert_eq!(row.bg, Some(background));
+            assert_eq!(row.fg, Some(theme.readable_foreground_on(background)));
+            assert_ne!(
+                row.fg,
+                theme.color("text"),
+                "{token}: solarized-dark needs a corrected foreground"
+            );
+        }
     }
 
     #[test]
