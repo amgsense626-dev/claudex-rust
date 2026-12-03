@@ -853,9 +853,7 @@ fn effort_wire_openai_standard_chat_and_responses_do_not_send_gateway_parameters
         ("low", Some("low")),
         ("auto", None),
         ("none", Some("none")),
-        // Legacy `resolveAppliedEffort` (`tests/effort_wire_oracle.ts:140`)
-        // maps `max` to `high` for the standard OpenAI wires: `max` is not in
-        // either OpenAI level enum, and a verbatim send is rejected per turn.
+        // This compatibility fixture has no model-specific effort metadata.
         ("max", Some("high")),
     ] {
         let flags = ["--effort", effort, "--max-thinking-tokens", "2048"];

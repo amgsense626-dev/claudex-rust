@@ -4376,7 +4376,8 @@ impl ApiClient {
         stream: bool,
     ) -> Result<Value> {
         let settings = self.settings_snapshot();
-        let options = self.request_options(options, &extra_body_params(&[]))?;
+        let extra = extra_body_params(&[]);
+        let options = self.request_options(options, &extra)?;
         let mut body = adapter_for(self.kind).rich_body_with_source(
             &settings.model,
             self.output_token_limit_for(&settings.model),
@@ -4386,7 +4387,17 @@ impl ApiClient {
             self.query_source(),
         )?;
         if self.standard_effort() {
-            chat_effort::apply_standard(self.kind, &settings.model, &mut body, &options)?;
+            let wire_model = extra
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(&settings.model);
+            chat_effort::apply_standard(
+                self.kind,
+                self.base.host_str(),
+                wire_model,
+                &mut body,
+                &options,
+            )?;
         }
         Ok(body)
     }

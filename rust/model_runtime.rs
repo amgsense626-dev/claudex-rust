@@ -1117,11 +1117,8 @@ fn provider_options(
     rows
 }
 
-/// The endpoint a provider row will actually send to, for the one capability
-/// question that depends on the host: whether a standard OpenAI wire maps `max`
-/// to `high`. A row without a stored `base_url` uses the format's default,
-/// which is `api.openai.com` for both OpenAI formats (`config.rs:659-664`) —
-/// the only case this can change an answer for.
+/// The endpoint a provider row will actually send to. Official model effort
+/// levels depend on the host as well as the model id and wire format.
 fn effective_provider_base_url(provider: &ProviderCatalogEntry) -> String {
     provider
         .base_url
@@ -2372,12 +2369,7 @@ fn effort_caps(
     let supported = model_supports_effort_for_provider(model, kind);
     ModelEffort {
         supported,
-        // A model can accept a named level without accepting `max`, AND a
-        // standard OpenAI wire maps `max` to `high` whatever the model
-        // declares. `max_effort_reaches_the_wire` is the wire's own statement
-        // of that rule (`providers::applied_effort` / `chat_effort::
-        // standard_level`), so the picker cannot offer a level that would
-        // silently become something else in flight.
+        // Offer Max when it selects a distinct level above High on this route.
         supports_max: supported && max_effort_reaches_the_wire(model, kind, base_url),
         supports_none: supported
             && matches!(
@@ -3399,11 +3391,7 @@ mod tests {
             &mut options,
             &mut client,
             "chosen",
-            // The standard Responses wire does not offer `Max` (its
-            // `reasoning.effort` enum stops at `high`, and the wire maps `max`
-            // to `high`; `picker_max_support_matches_the_wire` pins that), so
-            // the cycle is `none | low | medium | high` and ONE increase from
-            // `high` wraps to `none`.
+            // This custom Responses deployment has no advertised level above High.
             &[PickerInput::IncreaseEffort],
         );
         assert_eq!(options.effort.as_deref(), Some("none"));
@@ -3669,14 +3657,7 @@ mod tests {
         );
     }
 
-    /// The picker's `Max` label and the wire must agree.
-    ///
-    /// `effort_caps` decides whether the picker offers `Max`; `applied_effort`
-    /// decides what the request carries. They used to answer differently for
-    /// standard OpenAI wires (the picker offered `Max`, the wire sent `high`),
-    /// which is the same class of bug as a status line that promises a level
-    /// the provider never sees. This test asks the real client what it would
-    /// send for `max` and asserts the row's capability is exactly that answer.
+    /// Max is selectable if the model receives a level above High on this route.
     #[test]
     fn picker_max_support_matches_the_wire() {
         let _guard = crate::env_guard::EnvGuard::set_multiple(&[
@@ -3706,6 +3687,18 @@ mod tests {
                 ProviderKind::OpenAiResponses,
                 crate::config::ApiFormat::OpenaiResponses,
                 "https://api.openai.com/v1",
+                "gpt-5.4",
+            ),
+            (
+                ProviderKind::OpenAiResponses,
+                crate::config::ApiFormat::OpenaiResponses,
+                "https://api.openai.com/v1",
+                "gpt-5.1",
+            ),
+            (
+                ProviderKind::OpenAiResponses,
+                crate::config::ApiFormat::OpenaiResponses,
+                "http://127.0.0.1:9",
                 "gpt-5.4",
             ),
             (
@@ -3758,7 +3751,7 @@ mod tests {
             });
             let wired_max = matches!(
                 &report,
-                crate::api::EffortReport::Requested(level) if level == "max"
+                crate::api::EffortReport::Requested(level) if matches!(level.as_str(), "max" | "xhigh")
             );
             assert_eq!(
                 caps.supports_max, wired_max,

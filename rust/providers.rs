@@ -1240,22 +1240,7 @@ pub fn model_supports_max_effort_for_provider(model: &str, kind: ProviderKind) -
     supports_max_effort(model, kind, &ThinkingGates::from_env())
 }
 
-/// Whether a `Max` selection survives verbatim on the wire this deployment
-/// uses — the capability the picker's `Max` label must advertise.
-///
-/// The wire and the picker read one rule each, and they have to agree:
-///
-/// * a **standard OpenAI wire** maps `max` to `high` before sending it
-///   (`chat_effort::standard_level`), because both OpenAI enums stop at
-///   `high`. That is every Responses client and a Chat client on
-///   `api.openai.com` (or one forced onto the contract with
-///   `CLAUDEX_CHAT_EFFORT_MODE=standard`); [`super::chat_effort::chat_effort_wire`]
-///   is the single split.
-/// * an **Anthropic-family** model that does not declare `max_effort` receives
-///   `high` instead ([`supports_max_effort`]).
-///
-/// A non-standard Chat gateway keeps `max` (its `thinking_parameters` path
-/// passes the level through), so the picker keeps offering it there.
+/// Whether the picker can send a level higher than `high` on this deployment.
 pub fn max_effort_reaches_the_wire(model: &str, kind: ProviderKind, base_url: &str) -> bool {
     let parsed = reqwest::Url::parse(base_url).ok();
     let host = parsed.as_ref().and_then(reqwest::Url::host_str);
@@ -1265,8 +1250,10 @@ pub fn max_effort_reaches_the_wire(model: &str, kind: ProviderKind, base_url: &s
         // unreachable in a running session; treating it as a gateway keeps the
         // picker from hiding a level on a settings typo.
         .unwrap_or_default();
-    !standard
-        && !switch_only
+    if standard {
+        return super::chat_effort::standard_max_level(kind, host, model).is_some();
+    }
+    !switch_only
         && kind != ProviderKind::Gemini
         && model_supports_max_effort_for_provider(model, kind)
 }
