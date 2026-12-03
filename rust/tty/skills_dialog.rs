@@ -71,6 +71,11 @@ impl SkillsDialogState {
 
     pub fn render(&self, width: u16, theme: &Theme) -> ui::Rendered {
         let (subtle, highlight, _selected) = picker_styles(theme);
+        // `picker_frame` wraps every row it is given, and a wrapped skill row is
+        // indistinguishable from a second skill (the continuation carries no
+        // marker of its own), while the extra row comes out of the dialog's
+        // fixed budget. Clip each dynamic row to the pane instead.
+        let room = usize::from(width.max(1));
         let mut lines = vec![Line::from(Span::styled(
             TITLE.to_owned(),
             highlight.add_modifier(Modifier::BOLD),
@@ -105,7 +110,7 @@ impl SkillsDialogState {
                 None => group.title.clone(),
             };
             lines.push(Line::from(Span::styled(
-                heading,
+                super::truncate_to_width(&heading, room),
                 Style::default().add_modifier(Modifier::BOLD | Modifier::DIM),
             )));
             for row in &group.skills {
@@ -117,7 +122,10 @@ impl SkillsDialogState {
                     " \u{b7} ~{} description tokens",
                     format_tokens(row.description_tokens)
                 ));
-                lines.push(Line::from(Span::styled(text, subtle)));
+                lines.push(Line::from(Span::styled(
+                    super::truncate_to_width(&text, room),
+                    subtle,
+                )));
             }
         }
 
@@ -255,6 +263,69 @@ mod tests {
             SkillsDialogOutcome::Redraw
         );
         assert_eq!(dialog.apply(OverlayKey::Cancel), SkillsDialogOutcome::Close);
+    }
+
+    #[test]
+    fn narrow_rows_clip_instead_of_reading_as_extra_skills() {
+        let theme = Theme::from_name("dark");
+        let project = Path::new("E:/repo");
+        let long = row(
+            "code-review-with-a-very-long-name",
+            Some("superpowers"),
+            12_000,
+        );
+        let short = row("alpha", None, 9);
+        for width in [24u16, 40, 60] {
+            let grouped = SkillPanelGroup {
+                source: SkillSource::ProjectSettings,
+                title: "Project skills".to_owned(),
+                subtitle_roots: vec![project.join(".claudex/skills")],
+                skills: vec![long.clone(), short.clone()],
+            };
+            let rendered = state(project, vec![grouped]).render(width, &theme);
+            let rows = ui::plain_rows(&rendered.buffer);
+            // The same panel with two short rows: identical chrome, so the row
+            // budget may only differ if a skill row wrapped.
+            let grouped_short = SkillPanelGroup {
+                source: SkillSource::ProjectSettings,
+                title: "Project skills".to_owned(),
+                subtitle_roots: vec![project.join(".claudex/skills")],
+                skills: vec![short.clone(), short.clone()],
+            };
+            let short_rows = ui::plain_rows(
+                &state(project, vec![grouped_short])
+                    .render(width, &theme)
+                    .buffer,
+            );
+            assert!(
+                rows.iter()
+                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                "width {width}: {rows:?}"
+            );
+            assert_eq!(
+                rows.len(),
+                short_rows.len(),
+                "width {width}: a long skill row wrapped into a second row: {rows:?}"
+            );
+            assert_eq!(
+                rows.iter()
+                    .filter(|row| row.contains("code-review"))
+                    .count(),
+                1,
+                "width {width}: a long row wrapped into a second skill: {rows:?}"
+            );
+            assert_eq!(
+                rows.iter().filter(|row| row.contains("alpha")).count(),
+                1,
+                "width {width}: {rows:?}"
+            );
+            if width >= 40 {
+                assert!(
+                    rows.iter().any(|row| row.ends_with('\u{2026}')),
+                    "width {width}: the clipped row says it continues: {rows:?}"
+                );
+            }
+        }
     }
 
     #[test]

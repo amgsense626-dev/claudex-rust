@@ -516,6 +516,79 @@ fn fresh_start_without_api_or_model_opens_the_composer() {
     assert_eq!(code, 0);
 }
 
+#[test]
+fn skills_dialog_pages_and_keeps_its_tail_after_resize_and_arrow_keys() {
+    fn top_row(view: &str) -> Option<usize> {
+        let range = view.lines().rev().find(|line| line.contains("PgUp/PgDn"))?;
+        range.trim().split_once('–')?.0.parse().ok()
+    }
+
+    let (cwd, config) = trusted_tui_scratch("skills-viewport");
+    std::fs::create_dir(cwd.join(".git")).unwrap();
+    let skills = cwd.join(".claudex/skills");
+    for index in 0..36 {
+        let path = skills.join(format!("skill-{index:02}"));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join("SKILL.md"),
+            format!("---\nname: skill-{index:02}\ndescription: viewport\n---\nbody"),
+        )
+        .unwrap();
+    }
+    let size = PtySize::new(80, 14).unwrap();
+    let mut session = spawn_tui_at(&cwd, &config, &config, &[], &[], size);
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "skills composer", |view| {
+        composer_row(view, '❯', "")
+    });
+    session.write_input(b"/skills\r").unwrap();
+    let first = capture.wait(&mut session, "first skills page", |view| {
+        view.contains("skill-00") && view.contains("Esc to close") && top_row(view).is_some()
+    });
+    assert!(!first.contains("skill-35"), "{first}");
+    let start = top_row(&first).unwrap();
+    session.write_input(b"\x1b[6~").unwrap();
+    let page = capture.wait(&mut session, "skills page down", |view| {
+        top_row(view).is_some_and(|row| row > start + 1)
+    });
+    assert!(page.contains("Esc to close"), "{page}");
+    let paged = top_row(&page).unwrap();
+    session.write_input(b"\x1b[B").unwrap();
+    let arrow = capture.wait(&mut session, "skills arrow keeps page", |view| {
+        top_row(view) == Some(paged + 1)
+    });
+    assert!(arrow.contains("Esc to close"), "{arrow}");
+    capture.resize(&mut session, PtySize::new(32, 12).unwrap());
+    let narrow = capture.wait(&mut session, "skills narrow page", |view| {
+        top_row(view) == Some(paged + 1) && view.contains("Esc to close")
+    });
+    assert!(!narrow.contains("skill-00"), "{narrow}");
+    session.write_input(b"\x1b[F").unwrap();
+    let last = capture.wait(&mut session, "end of skills list", |view| {
+        view.contains("skill-35") && top_row(view).is_some_and(|row| row > paged + 1)
+    });
+    let last_row = top_row(&last).unwrap();
+    session.write_input(b"\r\x1b[A").unwrap();
+    capture.wait(&mut session, "enter leaves the skill list read-only", |view| {
+        top_row(view) == Some(last_row - 1) && view.contains("Esc to close")
+    });
+    session.write_input(b"\x1b[5~").unwrap();
+    capture.wait(&mut session, "skills page up", |view| {
+        top_row(view).is_some_and(|row| row < last_row - 2)
+    });
+    session.write_input(b"\x1b[H").unwrap();
+    capture.wait(&mut session, "home of skills list", |view| {
+        top_row(view) == Some(start) && view.contains("skill-00")
+    });
+    capture.resize(&mut session, size);
+    session.write_input(b"\x1b").unwrap();
+    capture.wait(&mut session, "close skills and resume editing", |view| {
+        composer_row(view, '❯', "") && !view.contains("Esc to close")
+    });
+    let (_, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0);
+}
+
 // ---------------------------------------------------------------------------
 // 4. The interactive interrupt: a real Ctrl+C ends a running turn.
 //

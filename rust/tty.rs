@@ -13375,7 +13375,11 @@ impl InteractiveState {
     pub fn resize(&mut self, width: u16, height: u16) {
         let (width, height) = (width.max(1), height.max(1));
         if self.size != (width, height) {
-            self.overlay_scroll = None;
+            // The skills list has one row per entry at every width. Keep the
+            // reader's row and let the shared viewport clamp it to the new height.
+            if self.skills_dialog.is_none() {
+                self.overlay_scroll = None;
+            }
             if self.screen == Screen::Transcript {
                 let top = self.follow.offset_before_pending(self.scroll_offset);
                 if width != self.size.0 && top > 0 && !self.follow.sticky().pinned() {
@@ -14746,6 +14750,18 @@ impl InteractiveState {
     fn apply_skills_dialog(&mut self, event: InputEvent) -> InteractiveOutcome {
         use skills_dialog::SkillsDialogOutcome;
 
+        match event {
+            InputEvent::Up | InputEvent::Down => {
+                let direction = if event == InputEvent::Up { -1 } else { 1 };
+                ui::scroll_dialog(self, direction, false);
+                return InteractiveOutcome::Redraw;
+            }
+            InputEvent::Home | InputEvent::End => {
+                self.overlay_scroll = (event == InputEvent::End).then_some(usize::MAX);
+                return InteractiveOutcome::Redraw;
+            }
+            _ => {}
+        }
         let Some(key) = Self::editor_key(event) else {
             return InteractiveOutcome::Ignore;
         };
@@ -14756,6 +14772,7 @@ impl InteractiveState {
             SkillsDialogOutcome::Redraw => InteractiveOutcome::Redraw,
             SkillsDialogOutcome::Select(name) => {
                 self.skills_dialog = None;
+                self.overlay_scroll = None;
                 self.finish_submit();
                 self.input.set_text(&format!("/{name} "));
                 self.input.end();
@@ -14763,6 +14780,7 @@ impl InteractiveState {
             }
             SkillsDialogOutcome::Close => {
                 self.skills_dialog = None;
+                self.overlay_scroll = None;
                 self.finish_submit();
                 InteractiveOutcome::SystemMessage(skills_dialog::DISMISS_MESSAGE.to_owned())
             }
@@ -15564,7 +15582,10 @@ impl InteractiveState {
         {
             return InteractiveOutcome::Redraw;
         }
-        if !matches!(event, InputEvent::Tick | InputEvent::Resize(..))
+        // A read-only skills list has no selection to bring back into view.
+        // Its navigation keys keep the offset until the list closes.
+        if self.skills_dialog.is_none()
+            && !matches!(event, InputEvent::Tick | InputEvent::Resize(..))
             && let Some(start) = self.overlay_scroll.take()
             && matches!(
                 event,
