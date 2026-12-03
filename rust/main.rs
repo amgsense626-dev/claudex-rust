@@ -4180,6 +4180,7 @@ fn install_child_runner(
     queue: &TurnQueue,
     models: &model_runtime::ModelRuntime,
 ) -> Result<()> {
+    registry.refresh_prompt_model(client);
     bind_session_task_outputs(registry, state)?;
     registry.local.set_advertised_tools(
         registry
@@ -8092,9 +8093,16 @@ fn dump_system_prompt(argv: &[String]) -> Result<()> {
         .clone()
         .or_else(|| std::env::var("ANTHROPIC_MODEL").ok())
         .unwrap_or_else(|| "claude-sonnet-4-6".into());
+    let provider = options
+        .provider
+        .as_deref()
+        .and_then(api::ProviderKind::from_name)
+        .or_else(|| options.api_format.map(api::ProviderKind::from_format))
+        .unwrap_or(api::ProviderKind::Anthropic);
     let prompt = capture_default_prompt(
         &options,
         &model,
+        provider,
         HashSet::new(),
         false,
         &options.plugin_dir,
@@ -10201,7 +10209,7 @@ impl DefaultPrompt {
     /// capture, which is why legacy clears the section cache at those two call
     /// sites. Everything else stays the startup value on purpose: `is_git`
     /// mirrors legacy's memoized `getIsGit` (`src/utils/git.ts:218`), and the
-    /// OS/shell/model lines cannot change under a running process.
+    /// OS and shell lines stay fixed. Model changes refresh independently.
     ///
     /// A no-op when neither value moved, so an unchanged turn re-sends the exact
     /// bytes the previous request cached rather than a re-rendered copy.
@@ -10225,7 +10233,7 @@ impl DefaultPrompt {
 
 fn load_default_prompt(
     options: &Options,
-    model: &str,
+    client: &ApiClient,
     registry: &mut ToolRegistry,
     plugin_dirs: &[std::path::PathBuf],
     is_worktree: bool,
@@ -10245,7 +10253,8 @@ fn load_default_prompt(
     };
     capture_default_prompt(
         options,
-        model,
+        &client.model(),
+        client.provider(),
         registry
             .definitions
             .iter()
@@ -10257,9 +10266,18 @@ fn load_default_prompt(
     )
 }
 
+fn prompt_uses_global_cache(provider: api::ProviderKind) -> bool {
+    provider == api::ProviderKind::Anthropic
+        && !config::env_truthy("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
+        && !config::env_truthy("CLAUDE_CODE_USE_BEDROCK")
+        && !config::env_truthy("CLAUDE_CODE_USE_VERTEX")
+        && !config::env_truthy("CLAUDE_CODE_USE_FOUNDRY")
+}
+
 fn capture_default_prompt(
     options: &Options,
     model: &str,
+    provider: api::ProviderKind,
     tools: HashSet<String>,
     has_skills: bool,
     plugin_dirs: &[std::path::PathBuf],
@@ -10268,6 +10286,7 @@ fn capture_default_prompt(
     let cwd = std::env::current_dir()?;
     let mut input = system_prompt::PromptInput {
         bare: options.bare || config::env_truthy("CLAUDE_CODE_SIMPLE"),
+        compatible_provider: !provider.is_anthropic_messages(),
         cwd: cwd.to_string_lossy().into_owned(),
         date: prompt_environment::get_session_start_date().into(),
         internal_user: std::env::var("USER_TYPE").as_deref() == Ok("ant"),
@@ -10280,10 +10299,7 @@ fn capture_default_prompt(
         // (`src/constants/prompts.ts:573`); without it the static section and
         // the dynamic tail merge into one element and
         // `splitSysPromptPrefix` can never produce the `scope:'global'` block.
-        global_cache: !config::env_truthy("CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS")
-            && !config::env_truthy("CLAUDE_CODE_USE_BEDROCK")
-            && !config::env_truthy("CLAUDE_CODE_USE_VERTEX")
-            && !config::env_truthy("CLAUDE_CODE_USE_FOUNDRY"),
+        global_cache: prompt_uses_global_cache(provider),
         tools,
         has_skills,
         ..system_prompt::PromptInput::default()
@@ -10337,6 +10353,7 @@ fn capture_default_prompt(
     }
     let mut environment =
         prompt_environment::PromptEnvironmentInput::capture(&cwd, model, &additional, is_worktree)?;
+    environment.model.compatible_provider = input.compatible_provider;
     environment.model.model_overrides = merged["modelOverrides"]
         .as_object()
         .into_iter()
@@ -10542,7 +10559,7 @@ fn configure_session_prompt(
     } else {
         Some(load_default_prompt(
             options,
-            &client.settings_snapshot().model,
+            client,
             registry,
             plugin_dirs,
             session
@@ -10645,7 +10662,7 @@ fn refresh_prompt_context(
     } else {
         Some(load_default_prompt(
             options,
-            &client.settings_snapshot().model,
+            client,
             registry,
             plugin_dirs,
             state
@@ -13469,14 +13486,18 @@ impl ToolRegistry {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .all_instructions();
-            let mut sections = vec![
+            let mut sections = system_prompt::sections(&prompt.input, &instructions);
+            if prompt.input.compatible_provider {
+                return system_prompt::wire_text(&sections, self.default_prompt_append.as_deref());
+            }
+            sections.insert(
+                0,
                 system_prompt::cli_sysprompt_prefix(
                     prompt.input.interactive,
                     self.default_prompt_append.is_some(),
                 )
                 .to_owned(),
-            ];
-            sections.extend(system_prompt::sections(&prompt.input, &instructions));
+            );
             system_prompt::wire_text_with_boundary(&sections, self.default_prompt_append.as_deref())
         })
     }
@@ -13559,6 +13580,25 @@ impl ToolRegistry {
         let is_worktree = self.local.worktree_session().is_some();
         if let Some(prompt) = self.default_prompt.as_mut() {
             prompt.refresh_live_environment(cwd, is_worktree);
+        }
+    }
+
+    fn refresh_prompt_model(&mut self, client: &ApiClient) {
+        let Some(prompt) = self.default_prompt.as_mut() else {
+            return;
+        };
+        let provider = client.provider();
+        let compatible = !provider.is_anthropic_messages();
+        prompt.input.compatible_provider = compatible;
+        prompt.input.global_cache = prompt_uses_global_cache(provider);
+        let Some(env) = prompt.environment.as_mut() else {
+            return; // A bare prompt only carries the client identity and cwd/date.
+        };
+        let model = client.model();
+        if env.model_id != model || env.model.compatible_provider != compatible {
+            env.model_id = model;
+            env.model.compatible_provider = compatible;
+            prompt.input.environment = prompt_environment::compute_simple_env_info(env);
         }
     }
 
@@ -21828,6 +21868,7 @@ fn ask_rich(
                                 .context("No fallback model is configured for this session")?
                                 .check_switch(client, &switch.fallback_model)?;
                             client.set_model(switch.fallback_model.clone())?;
+                            registry.refresh_prompt_model(client);
                             registry.sync_model_hooks(client);
                             let notice = api::render_model_fallback_notice(&switch);
                             tty::report_turn_event(tty::TurnEvent::SystemNotice(notice.clone()));

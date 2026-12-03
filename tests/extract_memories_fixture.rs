@@ -330,10 +330,11 @@ fn extraction_fork_issues_the_expected_prompt_and_tool_set_and_writes_memory() {
         "the fork must advertise exactly the allow-listed pool"
     );
 
+    let memory_dir = find_memory_dir(&root);
     let system = system_text(&extraction["system"]);
     assert!(
-        system.contains("persistent, file-based memory") || system.contains("memory extraction"),
-        "the fork must run under the session memory prompt (or the documented fallback): {system}"
+        system.contains("# auto memory") && system.contains(memory_dir.to_string_lossy().as_ref()),
+        "the extraction fork must receive its session's active memory directory: {system}"
     );
 
     let messages = extraction["messages"].as_array().unwrap();
@@ -358,7 +359,6 @@ fn extraction_fork_issues_the_expected_prompt_and_tool_set_and_writes_memory() {
     assert!(body.contains("## Types of memory"));
     assert!(body.contains("## What NOT to save in memory"));
 
-    let memory_dir = find_memory_dir(&root);
     let saved = fs::read_to_string(memory_dir.join("topic.md"))
         .expect("the extraction fork's Write created the memory file");
     assert!(saved.contains("Remembered by the extraction fork."));

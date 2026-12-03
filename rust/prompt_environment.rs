@@ -23,6 +23,7 @@ pub struct PromptOsInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PromptModelInfo {
     pub foundry: bool,
+    pub compatible_provider: bool,
     pub disable_context_suffix: bool,
     pub internal_user: bool,
     pub undercover: bool,
@@ -73,6 +74,7 @@ impl PromptEnvironmentInput {
                 foundry: !bedrock
                     && !vertex
                     && env_truthy(std::env::var("CLAUDE_CODE_USE_FOUNDRY").ok().as_deref()),
+                compatible_provider: false,
                 disable_context_suffix: env_truthy(
                     std::env::var("CLAUDE_CODE_DISABLE_1M_CONTEXT")
                         .ok()
@@ -143,7 +145,7 @@ pub fn compute_simple_env_info(input: &PromptEnvironmentInput) -> String {
     if let Some(cutoff) = get_knowledge_cutoff(&input.model_id, &input.model) {
         lines.push(format!(" - Assistant knowledge cutoff is {cutoff}."));
     }
-    if !(input.model.internal_user && input.model.undercover) {
+    if !input.model.compatible_provider && !(input.model.internal_user && input.model.undercover) {
         lines.extend(
             [
                 MODEL_FAMILY_DESCRIPTION,

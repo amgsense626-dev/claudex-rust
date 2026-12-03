@@ -1,4 +1,4 @@
-//! Default system prompts must reach the actual Anthropic request, not sessions.
+//! Generated prompts are request context for the selected provider.
 //! In-process model-switch cache lifetime and clear/compact invalidation remain
 //! separate from these subprocess startup/resume fixtures.
 use std::{
@@ -124,7 +124,20 @@ fn provider(turns: usize) -> (String, thread::JoinHandle<Vec<(String, Value)>>) 
                 bytes.extend_from_slice(&buffer[..count]);
             }
             let body: Value = serde_json::from_slice(&bytes[end..end + length]).unwrap();
-            let (reply, kind) = if body["stream"] == true {
+            let request_line = headers.lines().next().unwrap();
+            let (reply, kind) = if request_line.contains("/chat/completions ") {
+                (
+                    json!({"choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}]})
+                        .to_string(),
+                    "application/json",
+                )
+            } else if request_line.contains("/responses ") {
+                (
+                    json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]})
+                        .to_string(),
+                    "application/json",
+                )
+            } else if body["stream"] == true {
                 let events = [
                     json!({"type":"message_start","message":{"id":"fixture","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}),
                     // Open empty and deliver the text in a delta. Text carried on
@@ -169,6 +182,24 @@ fn cli(
     flags: &[&str],
     extra_env: &[(&str, &str)],
 ) -> Output {
+    cli_for_model(
+        cwd,
+        settings_root,
+        url,
+        ("anthropic", "claude-sonnet-4-6"),
+        flags,
+        extra_env,
+    )
+}
+
+fn cli_for_model(
+    cwd: &Path,
+    settings_root: &Path,
+    url: &str,
+    (format, model): (&str, &str),
+    flags: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
     command.env_clear();
     for name in ["PATH", "SystemRoot", "WINDIR"] {
@@ -196,11 +227,11 @@ fn cli(
         .env("API_TIMEOUT_MS", "1500")
         .args([
             "--api-format",
-            "anthropic",
+            format,
             "--base-url",
             url,
             "--model",
-            "claude-sonnet-4-6",
+            model,
             "-p",
         ])
         .args(flags)
@@ -500,6 +531,72 @@ fn bare_system_prompt_is_only_identity_cwd_and_date() {
         !root.join("auto-memory").exists(),
         "bare mode must not initialize default memory"
     );
+}
+
+#[test]
+fn compatible_providers_get_the_selected_client_identity_and_no_cache_delimiter() {
+    let dir = support::tempdir();
+    let root = dir.path();
+    initialize(root, Some("French"), true);
+    const MODEL: &str = "fixture/third-party-model";
+    const SUFFIX: &str = "operator-specified system suffix";
+    let (url, server) = provider(4);
+    for (format, flags) in [
+        ("openai", vec!["--append-system-prompt", SUFFIX]),
+        ("openai-responses", vec!["--append-system-prompt", SUFFIX]),
+        ("openai", vec!["--bare"]),
+        ("openai", vec!["--system-prompt", "exact replacement"]),
+    ] {
+        let mut flags = flags;
+        flags.push("--no-session-persistence");
+        success(&cli_for_model(
+            root,
+            root,
+            &url,
+            (format, MODEL),
+            &flags,
+            &[
+                ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "0"),
+                (
+                    "CLAUDE_COWORK_MEMORY_EXTRA_GUIDELINES",
+                    "fixture memory rule",
+                ),
+            ],
+        ));
+    }
+    let requests = server.join().unwrap();
+    let system_for = |body: &Value| -> String {
+        body["instructions"]
+            .as_str()
+            .or_else(|| {
+                body["messages"]
+                    .as_array()?
+                    .iter()
+                    .find(|m| m["role"] == "system")?["content"]
+                    .as_str()
+            })
+            .expect("compatible wire system prompt")
+            .to_owned()
+    };
+    for (_, body) in &requests[..2] {
+        assert_eq!(body["model"], MODEL);
+        let prompt = system_for(body);
+        assert!(prompt.starts_with("You are the coding agent in Claudex"));
+        assert!(prompt.contains(MODEL));
+        assert!(prompt.contains("# Language\nAlways respond in French."));
+        assert!(prompt.contains(&root.join("auto-memory").to_string_lossy()[..]));
+        assert!(prompt.contains("fixture memory rule"));
+        assert!(!prompt.contains("## Types of memory"));
+        assert!(!prompt.contains("Anthropic's official CLI"));
+        assert!(!prompt.contains("most recent Claude model family"));
+        assert!(!prompt.contains("__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__"));
+        assert!(prompt.ends_with(SUFFIX));
+    }
+    let bare = system_for(&requests[2].1);
+    assert!(bare.starts_with("You are the coding agent in Claudex"));
+    assert!(bare.contains(&format!("CWD: {}", root.display())));
+    assert!(!bare.contains("# System"));
+    assert_eq!(system_for(&requests[3].1), "exact replacement");
 }
 
 #[test]

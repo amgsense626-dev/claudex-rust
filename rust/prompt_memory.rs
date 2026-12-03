@@ -391,8 +391,29 @@ fn load_with(
         .map(|text| vec![text.to_owned()])
         .unwrap_or_default();
     let display_directory = trailing_separator(&write_directory);
+    let prompt = if index
+        .as_ref()
+        .is_some_and(|entry| !entry.content.is_empty())
+    {
+        build_memory_lines("auto memory", &display_directory, &extra, false).join("\n")
+    } else {
+        let mut prompt = format!(
+            "# auto memory\nA persistent project memory directory is available at `{display_directory}`. \
+             Read relevant notes for earlier work or on request. Honor requests to ignore memory or forget a note. Verify recalled details that may have changed.\n\n\
+             Save durable user preferences, feedback, project decisions and references, including when the user asks you to remember them. Keep temporary task state in the conversation. \
+             Omit secrets, Git history, code details and instructions already available in project files. \
+             Update an existing note when possible. Each note is a Markdown file with YAML frontmatter containing `name`, `description` and `type` \
+             (`user`, `feedback`, `project` or `reference`). For feedback and project notes, include the reason and when it applies. \
+             Add a short link to each note in `MEMORY.md`, keeping the index within {MAX_ENTRYPOINT_LINES} lines."
+        );
+        for guideline in &extra {
+            prompt.push('\n');
+            prompt.push_str(guideline);
+        }
+        prompt
+    };
     Ok(Some(PromptMemory {
-        prompt: build_memory_lines("auto memory", &display_directory, &extra, false).join("\n"),
+        prompt,
         index,
         migration_warning: legacy_override.then(|| {
             format!(
@@ -962,6 +983,54 @@ mod tests {
         );
         assert_eq!(fs::read(legacy.join(ENTRYPOINT_NAME)).unwrap(), before);
         assert!(loaded.migration_warning.is_none());
+    }
+
+    #[test]
+    fn empty_memory_keeps_setup_and_operator_guidance_until_the_index_has_notes() {
+        let root = crate::test_support::tempdir();
+        let paths = paths(root.path());
+        let memory = root.path().join("memory");
+        let environment = MemoryEnvironment {
+            path_override: Some(memory.to_string_lossy().into_owned()),
+            extra_guidelines: Some("first operator rule\nsecond operator rule".into()),
+            ..Default::default()
+        };
+        let load = || {
+            load_with(
+                &paths,
+                &json!({}),
+                &environment,
+                None,
+                &PolicySources::default(),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let fresh = load();
+        assert!(fresh.index.is_none());
+        assert!(fresh.prompt.contains(&trailing_separator(&memory)));
+        assert!(fresh.prompt.contains("`MEMORY.md`"));
+        assert!(
+            fresh
+                .prompt
+                .ends_with("first operator rule\nsecond operator rule")
+        );
+        assert!(!fresh.prompt.contains("<examples>"));
+
+        write(&memory.join(ENTRYPOINT_NAME), "<!-- no entries -->\n");
+        let empty = load();
+        assert_eq!(empty.prompt, fresh.prompt);
+        assert!(empty.index.unwrap().content.trim().is_empty());
+
+        write(&memory.join(ENTRYPOINT_NAME), "- [User role](user.md)");
+        let populated = load();
+        assert!(populated.prompt.contains("## Types of memory"));
+        assert!(
+            populated
+                .prompt
+                .contains("first operator rule\nsecond operator rule")
+        );
+        assert_eq!(populated.index.unwrap().content, "- [User role](user.md)");
     }
 
     #[test]

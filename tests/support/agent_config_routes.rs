@@ -389,7 +389,7 @@ fn fallback_policy_is_revalidated_when_switching_provider_in_a_live_session() {
     struct Endpoint {
         url: String,
         stop: Arc<AtomicBool>,
-        events: std::sync::mpsc::Receiver<String>,
+        events: std::sync::mpsc::Receiver<Value>,
         worker: Option<thread::JoinHandle<()>>,
     }
     impl Endpoint {
@@ -425,7 +425,7 @@ fn fallback_policy_is_revalidated_when_switching_provider_in_a_live_session() {
                     };
                     let msg = msg.to_string();
                     write!(socket, "HTTP/1.1 {status}\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{msg}", msg.len()).unwrap();
-                    send.send(model.to_owned()).unwrap();
+                    send.send(body).unwrap();
                 }
             });
             Self {
@@ -512,7 +512,9 @@ fn fallback_policy_is_revalidated_when_switching_provider_in_a_live_session() {
         )
         .unwrap();
         wait(&mut session, "initial request to provider a", |_| {
-            a.events.try_recv().is_ok_and(|id| id == "Lab/Initial")
+            a.events
+                .try_recv()
+                .is_ok_and(|body| body["model"] == "Lab/Initial")
         });
         if revoke {
             fs::write(
@@ -554,7 +556,7 @@ fn fallback_policy_is_revalidated_when_switching_provider_in_a_live_session() {
                 vec!["Lab/Switched", "Lab/Switched", "Lab/Switched", BACKUP],
             )
         };
-        let mut models = Vec::new();
+        let mut requests = Vec::new();
         wait(
             &mut session,
             if revoke {
@@ -563,11 +565,26 @@ fn fallback_policy_is_revalidated_when_switching_provider_in_a_live_session() {
                 "fallback replay on newly selected provider"
             },
             |_| {
-                models.extend(selected.events.try_iter());
-                models.len() >= expected.len()
+                requests.extend(selected.events.try_iter());
+                requests.len() >= expected.len()
             },
         );
-        assert_eq!(models, expected);
+        assert_eq!(requests.len(), expected.len());
+        for (request, model) in requests.iter().zip(expected) {
+            assert_eq!(request["model"], model);
+            let system = request["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "system")
+                .unwrap()["content"]
+                .as_str()
+                .unwrap();
+            assert!(
+                system.contains(&format!("You are powered by the model {model}.")),
+                "the system prompt must follow /provider use and overload fallback to {model}"
+            );
+        }
         assert!(silent.events.try_recv().is_err());
         session.terminate();
     }

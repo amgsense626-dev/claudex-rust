@@ -55,6 +55,8 @@ fn text(name: &str) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct PromptInput {
     pub bare: bool,
+    /// Chat, Responses and Gemini receive the identity of the local client.
+    pub compatible_provider: bool,
     pub cwd: String,
     pub date: String,
     pub internal_user: bool,
@@ -122,6 +124,8 @@ pub fn simple_system_section() -> String {
 pub fn simple_doing_tasks_section(internal_user: bool) -> String {
     text(if internal_user { "doing_ant" } else { "doing" })
 }
+
+const ARTIFACT_GUIDANCE: &str = "When creating a file for someone to use, implement the behavior they will experience. For visual or interactive work, make the subject recognizable and the interactions work in the delivered file. When parts move together, derive their positions from a common state or geometry so their relationships hold throughout the motion. Follow the user's format, scope, and limits on tools or verification.";
 
 /// `getActionsSection`.
 pub fn actions_section() -> String {
@@ -329,22 +333,42 @@ pub fn enhance_system_prompt_with_env_details(
 /// [`sections`] is the live alias used by the session registry.
 pub fn get_system_prompt(input: &PromptInput, mcp: &[(String, String)]) -> Vec<String> {
     if input.bare {
+        let identity = if input.compatible_provider {
+            CLAUDEX_IDENTITY
+        } else {
+            cli_sysprompt_prefix(true, false)
+        };
         return vec![format!(
-            "You are Claude Code, Anthropic's official CLI for Claude.\n\nCWD: {}\nDate: {}",
+            "{identity}\n\nCWD: {}\nDate: {}",
             input.cwd, input.date
         )];
     }
 
-    let mut result = vec![
-        simple_intro_section(input.output_style.as_ref()),
-        simple_system_section(),
-    ];
+    let mut result = Vec::new();
+    if input.compatible_provider {
+        result.push(CLAUDEX_IDENTITY.to_owned());
+    }
+    result.push(simple_intro_section(input.output_style.as_ref()));
+    result.push(simple_system_section());
     if input
         .output_style
         .as_ref()
         .is_none_or(|style| style.keep_coding_instructions)
     {
-        result.push(simple_doing_tasks_section(input.internal_user));
+        let mut tasks = simple_doing_tasks_section(input.internal_user);
+        if input.compatible_provider {
+            tasks = tasks
+                .replace("Get help with using Claude Code", "Get help with using Claudex")
+                .replace(
+                    "https://github.com/anthropics/claude-code/issues",
+                    "https://github.com/amgsense626-dev/claudex-rust/issues",
+                );
+        }
+        if input.tools.contains("Write") || input.tools.contains("Edit") {
+            tasks.push_str("\n - ");
+            tasks.push_str(ARTIFACT_GUIDANCE);
+        }
+        result.push(tasks);
     }
     result.push(actions_section());
     result.push(using_your_tools_section(input));
@@ -425,6 +449,8 @@ pub fn cli_sysprompt_prefix(interactive: bool, has_append: bool) -> &'static str
     }
 }
 
+const CLAUDEX_IDENTITY: &str = "You are the coding agent in Claudex, a terminal client connected to the user's selected model.";
+
 /// [`wire_text`] for the RICH transport: keeps the dynamic boundary marker as
 /// its own element so the adapter can recover legacy's static/dynamic cache
 /// split (`api::expand_system_prompt_text`). The marker is metadata, so only
@@ -453,6 +479,32 @@ mod tests {
             environment: "# Environment\n - Primary working directory: /fixture/project".into(),
             ..PromptInput::default()
         }
+    }
+
+    #[test]
+    fn artifact_guidance_follows_write_tools_and_the_selected_output_style() {
+        let mut input = fixture_input();
+        input.compatible_provider = true;
+        let prompt = |input: &PromptInput| wire_text(&get_system_prompt(input, &[]), None);
+        input.tools.insert("Read".into());
+        assert!(!prompt(&input).contains(ARTIFACT_GUIDANCE));
+        for tool in ["Write", "Edit"] {
+            input.tools.insert(tool.into());
+            let rendered = prompt(&input);
+            assert_eq!(rendered.matches(ARTIFACT_GUIDANCE).count(), 1);
+            assert!(rendered.contains("https://github.com/amgsense626-dev/claudex-rust/issues"));
+            input.tools.remove(tool);
+        }
+        input.tools.insert("Write".into());
+        input.output_style = Some(OutputStyle {
+            name: "Custom".into(),
+            prompt: "Use the supplied format.".into(),
+            keep_coding_instructions: false,
+        });
+        assert!(!prompt(&input).contains(ARTIFACT_GUIDANCE));
+        input.output_style = None;
+        input.bare = true;
+        assert!(!prompt(&input).contains(ARTIFACT_GUIDANCE));
     }
 
     fn environment() -> PromptEnvironmentInput {
