@@ -1495,11 +1495,15 @@ impl Settings {
     /// The `max_tokens` a request for the CURRENT model carries: the explicit
     /// value when one was configured, otherwise `getMaxOutputTokensForModel`
     /// (`src/services/api/claude.ts:3538-3558`), `CLAUDE_CODE_MAX_OUTPUT_TOKENS`
-    /// included. The OpenAI-family wire bodies clamp this again to 8192
-    /// (`providers::compat_max_tokens`), as legacy's `claude.ts:1840` does.
+    /// included. The transport resolves OpenAI-compatible ceilings against the
+    /// active deployment's advertised output limit.
     pub fn effective_max_tokens(&self) -> u32 {
+        self.max_tokens_for_model(&self.model)
+    }
+
+    pub(crate) fn max_tokens_for_model(&self, model: &str) -> u32 {
         self.max_tokens.unwrap_or_else(|| {
-            let tokens = crate::compact::model_max_output_tokens(&self.model);
+            let tokens = crate::compact::model_max_output_tokens(model);
             u32::try_from(tokens.max(1)).unwrap_or(u32::MAX)
         })
     }

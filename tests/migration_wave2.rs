@@ -1928,7 +1928,7 @@ fn chat_cutoff_is_bounded_without_committing_or_consuming_max_turns() {
         assert!(!out.status.success());
         let log = format!("{}{}", stdout(&out), stderr(&out));
         assert!(
-            log.contains("8192 output token maximum")
+            log.contains("15000 output token maximum")
                 && log.contains("No tools from that batch ran"),
             "{log}"
         );
@@ -1936,7 +1936,7 @@ fn chat_cutoff_is_bounded_without_committing_or_consuming_max_turns() {
         let requests = received(rx, handle);
         assert_eq!(requests.len(), 4);
         for request in requests {
-            assert_eq!(request_body(&request)["max_tokens"], 8192);
+            assert_eq!(request_body(&request)["max_tokens"], 15_000);
         }
         if stream {
             let lines: Vec<Value> = stdout(&out)

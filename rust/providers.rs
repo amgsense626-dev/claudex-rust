@@ -1273,11 +1273,8 @@ pub fn max_effort_reaches_the_wire(model: &str, kind: ProviderKind, base_url: &s
 
 /// The budget actually sent after the provider cap is known.
 ///
-/// This is the shared seam for both the adapter and the retry loop. It applies
-/// the same compat cap (`max_tokens`/`max_output_tokens` limited to 8192 on
-/// OpenAI-family wires) and the same Anthropic 1024 floor used by the body
-/// builder, so a retry can re-derive the exact budget from its new ceiling
-/// instead of carrying the old clamped value as a fixed request parameter.
+/// The adapter and retry loop receive the resolved output ceiling. A retry
+/// can re-derive the thinking budget against that new ceiling.
 pub(super) fn effective_thinking_budget(
     kind: ProviderKind,
     model: &str,
@@ -1551,7 +1548,7 @@ impl ChatThinking {
                 _ => None,
             });
         let budget = if let Some(requested) = requested {
-            let cap = compat_max_tokens(max_tokens);
+            let cap = max_tokens;
             // Too small a cap cannot hold a valid budget; degrade to adaptive
             // (thinking on, no budget) instead of aborting the whole round.
             (cap >= 2).then(|| requested.min(u64::from(cap - 1)).max(1))
@@ -2456,8 +2453,7 @@ impl ProviderAdapter for Chat {
         messages: &[Message],
         stream: bool,
     ) -> Result<Value> {
-        let wire_max = compat_max_tokens(max_tokens);
-        let mut body = json!({"model":model,"max_tokens":wire_max,"messages":messages});
+        let mut body = json!({"model":model,"max_tokens":max_tokens,"messages":messages});
         if stream {
             body["stream"] = json!(true);
         }
@@ -2521,8 +2517,7 @@ impl ProviderAdapter for Chat {
             }
             wire.extend(chat_messages(m)?);
         }
-        let wire_max = compat_max_tokens(max_tokens);
-        let mut body = json!({"model":model,"max_tokens":wire_max,"messages":wire});
+        let mut body = json!({"model":model,"max_tokens":max_tokens,"messages":wire});
         if !options.tools.is_empty() {
             body["tools"] = Value::Array(options.tools.iter().map(|tool| {let (name,description,input) = schema(tool)?; Ok(json!({"type":"function","function":{"name":name,"description":description,"parameters":input}}))}).collect::<Result<Vec<_>>>()?);
         }
@@ -2633,8 +2628,7 @@ impl ProviderAdapter for Responses {
             .filter(|m| m.role != "system")
             .map(|m| json!({"role":m.role,"content":m.content}))
             .collect::<Vec<_>>();
-        let wire_max = compat_max_tokens(max_tokens);
-        let mut body = json!({"model":model,"max_output_tokens":wire_max,"input":input});
+        let mut body = json!({"model":model,"max_output_tokens":max_tokens,"input":input});
         if !instructions.is_empty() {
             body["instructions"] = json!(instructions);
         }
@@ -2707,8 +2701,7 @@ impl ProviderAdapter for Responses {
                 input.extend(response_items(m)?);
             }
         }
-        let wire_max = compat_max_tokens(max_tokens);
-        let mut body = json!({"model":model,"max_output_tokens":wire_max,"input":input});
+        let mut body = json!({"model":model,"max_output_tokens":max_tokens,"input":input});
         if !instructions.is_empty() {
             body["instructions"] = json!(instructions.join("\n"));
         }
@@ -2939,7 +2932,7 @@ pub(super) fn gemini_max_tokens(model: &str, max_tokens: u32) -> u32 {
     }) {
         max_tokens.min(65_536)
     } else {
-        compat_max_tokens(max_tokens)
+        max_tokens.min(super::COMPAT_OUTPUT_DEFAULT)
     }
 }
 
@@ -2982,30 +2975,29 @@ fn gemini_usage(usage: Option<&Value>) -> Option<Value> {
     Some(json!({"input_tokens":input,"output_tokens":output,"total_tokens":total}))
 }
 
-/// Legacy caps every OpenAI-family request to
-/// `Math.min(params.max_tokens ?? CAPPED_DEFAULT_MAX_TOKENS, 8192)`
-/// (`src/services/api/claude.ts:1840`, whose comment reads: "OpenAI-compatible
-/// APIs (DeepSeek, etc.) have max_tokens limits (typically 8192). Cap max_tokens
-/// to prevent "max_tokens value out of range" errors."). That one value is then
-/// handed to the legacy compat converters. Gemini 2.5 applies its known
-/// model limit in [`gemini_max_tokens`].
-/// That is also why it lives here rather than in the shared caller: `send_rich`
-/// and `send` both pass one configured budget to every adapter.
-///
-/// The `?? CAPPED_DEFAULT_MAX_TOKENS` half is deliberately not modelled here:
-/// this port resolves a missing budget before the body is built —
-/// `Settings::effective_max_tokens` (`config.rs`) falls back to
-/// `compact::model_max_output_tokens`, legacy's per-model table with
-/// `CLAUDE_CODE_MAX_OUTPUT_TOKENS` bounded by the model's own upper limit
-/// (`claude.ts:3538-3558`, `context.ts:197-258`) — and an explicit `0` is
-/// rejected outright. By the time a body is built the value is a concrete
-/// `u32`, so the `??` branch is unreachable here. Only the upper bound is ours
-/// to apply.
-///
-/// Chat also bounds an explicit thinking budget to one below this limit; a
-/// gateway may count both thinking and answer tokens against the same cap.
-pub(super) fn compat_max_tokens(max_tokens: u32) -> u32 {
-    if max_tokens > 8192 { 8192 } else { max_tokens }
+/// Published output ceilings on api.openai.com. Gateways can use these model
+/// names for different deployments, so their own model listing takes precedence.
+pub(super) fn official_openai_output_limit(model: &str) -> Option<u32> {
+    // OpenAI snapshot ids append an ISO date to the unversioned model id.
+    let family = model.len().checked_sub(11).and_then(|start| {
+        let suffix = model.get(start..)?.as_bytes();
+        suffix.iter().enumerate().all(|(i, byte)| match i {
+            0 | 5 | 8 => *byte == b'-',
+            _ => byte.is_ascii_digit(),
+        }).then(|| &model[..start])
+    }).unwrap_or(model);
+    match model {
+        "gpt-4o-2024-05-13" => Some(4096),
+        _ => match family {
+            "gpt-5.4" | "gpt-5.4-mini" | "gpt-5" | "gpt-5-mini" => Some(128_000),
+            "o4-mini" | "o3" | "o3-mini" | "o1" => Some(100_000),
+            "o1-mini" => Some(65_536),
+            "gpt-4.1" | "gpt-4.1-mini" | "gpt-4.1-nano" => Some(32_768),
+            "gpt-4o" | "gpt-4o-mini" => Some(16_384),
+            "gpt-4-turbo" => Some(4096),
+            _ => None,
+        },
+    }
 }
 
 /// Legacy `mapFinishReason` (`src/services/api/openaiCompat.ts:313-317`):
@@ -4626,7 +4618,7 @@ mod tests {
             thinking_budget_tokens: Some(24_000),
             ..Default::default()
         };
-        for (max, wanted) in [(32_000, 8191), (128, 127)] {
+        for (max, wanted) in [(32_000, 24_000), (8192, 8191), (128, 127)] {
             let plan = ChatThinking::resolve("custom-model", max, &options, &gates).unwrap();
             assert_eq!(plan.budget, Some(wanted));
             assert_eq!(plan.report(false).requested_level(), Some("low"));
@@ -8479,7 +8471,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert_eq!(chat["max_tokens"], 8192);
+        assert_eq!(chat["max_tokens"], oversized);
         let responses = RESPONSES
             .rich_body(
                 "gpt-5",
@@ -8489,7 +8481,7 @@ mod tests {
                 true,
             )
             .unwrap();
-        assert_eq!(responses["max_output_tokens"], 8192);
+        assert_eq!(responses["max_output_tokens"], oversized);
         let gemini = GEMINI
             .rich_body(
                 "gemini-2.5-pro",
@@ -8500,17 +8492,17 @@ mod tests {
             )
             .unwrap();
         assert_eq!(gemini["generationConfig"]["maxOutputTokens"], oversized);
-        // The plain (non-rich) bodies are the same wire and clamp identically.
+        // The plain and the rich bodies receive the same resolved ceiling.
         assert_eq!(
             CHAT.body("m", oversized, &[Message::user("hi")], false)
                 .unwrap()["max_tokens"],
-            8192
+            oversized
         );
         assert_eq!(
             RESPONSES
                 .body("m", oversized, &[Message::user("hi")], false)
                 .unwrap()["max_output_tokens"],
-            8192
+            oversized
         );
         assert_eq!(
             GEMINI

@@ -241,9 +241,13 @@ fn parse_captured(head: &str, body_json: &str) -> Captured {
             headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
         }
     }
-    let body = serde_json::from_str(body_json).unwrap_or_else(|error| {
-        panic!("the CLI sent a body that is not JSON ({error}): {body_json:.400}")
-    });
+    let body = if body_json.is_empty() && request_line.starts_with("GET ") {
+        Value::Null
+    } else {
+        serde_json::from_str(body_json).unwrap_or_else(|error| {
+            panic!("the CLI sent a body that is not JSON ({error}): {body_json:.400}")
+        })
+    };
     Captured {
         request_line,
         headers,
@@ -345,6 +349,7 @@ fn cli_with_format(run: Run<'_>, format: &str) -> Output {
         // `CLAUDE_CODE_MAX_RETRIES` is removed because it outranks the native
         // name; an inherited value would silently change the count.
         .env_remove("CLAUDE_CODE_MAX_RETRIES")
+        .env_remove("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
         // This harness process may itself export the legacy fallback switch
         // (the lane environment does). Remove it so a test that wants the
         // default-on fallback really gets it; `disable_fallback()` sets it
@@ -1162,6 +1167,272 @@ fn effort_wire_overflow_retry_shrinks_the_budget_below_its_new_output_cap() {
         assert_eq!(request.body["max_tokens"], cap);
         assert_eq!(request.body["thinking_budget"], cap - 1);
     }
+}
+
+fn reasoning_only_gateway_error(cap: u32) -> Reply {
+    let message = format!(
+        "小浣熊 Raccoon: an empty reply (the model answered nothing; try again) — cut at its length, the whole output spent on reasoning (the request's limit was {cap} tokens: raise max_tokens in the agent, or ask for less reasoning)"
+    );
+    Reply {
+        status: 502,
+        headers: vec![("retry-after", "0")],
+        ..Reply::json(json!({"error":{"message":message,"type":"api_error"}}).to_string())
+    }
+}
+
+fn reasoning_gateway_catalog() -> Reply {
+    Reply::json(json!({"data":[{
+        "id": Protocol::OpenAi.model(), "context_length": 1_000_000, "max_output_tokens": 128_000
+    }]}).to_string())
+}
+
+fn write_page_exchange(
+    work: &Path,
+    streaming: bool,
+    replies: Vec<Reply>,
+) -> (Output, Vec<Captured>) {
+    let config = tempfile::tempdir().unwrap();
+    let legacy = config.path().join("legacy");
+    let (url, stop, rx, server) = mock(replies);
+    let output = cli(Run {
+        work,
+        config: config.path(),
+        base_url: &url,
+        protocol: Protocol::OpenAi,
+        streaming,
+        env: vec![
+            ("HOME", config.path().to_str().unwrap()),
+            ("USERPROFILE", config.path().to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
+            ("CLAUDEX_MAX_RETRIES", "1"),
+            ("CLAUDE_CODE_EFFORT_LEVEL", ""),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("MAX_THINKING_TOKENS", ""),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1"),
+        ],
+        args: vec![
+            "-p",
+            "Write index.html and confirm.",
+            "--tools",
+            "Write",
+            "--allowed-tools",
+            "Write",
+            "--effort",
+            "high",
+            "--thinking",
+            "adaptive",
+        ],
+    });
+    drop(stop);
+    let requests = take(rx);
+    server.join().unwrap();
+    (output, requests)
+}
+
+#[test]
+fn gateway_reasoning_502_after_write_retries_only_the_model_request() {
+    let work = tempfile::tempdir().unwrap();
+    let page = "<!doctype html><title>Completed write</title>";
+    let args = json!({"file_path":"index.html","content":page}).to_string();
+    let call_id = "write-once";
+    let (output, requests) = write_page_exchange(
+        work.path(),
+        true,
+        vec![
+            Reply::sse(chat_tool_stream("page", &[(call_id, "Write", &[&args])])),
+            reasoning_only_gateway_error(8192),
+            reasoning_gateway_catalog(),
+            Reply::sse(chat_text_stream("receipt", &["Write confirmed."], "stop")),
+        ],
+    );
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(result_text(&output), "Write confirmed.");
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("index.html")).unwrap(),
+        page
+    );
+    let events = ndjson(&output);
+    let tool_results: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "user")
+        .filter_map(|event| event.pointer("/message/content")?.as_array())
+        .flatten()
+        .filter(|block| block["type"] == "tool_result" && block["tool_use_id"] == call_id)
+        .collect();
+    assert_eq!(
+        tool_results.len(),
+        1,
+        "Write must produce exactly one result"
+    );
+    assert_ne!(tool_results[0]["is_error"], true);
+
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests[0].request_line,
+        "POST /v1/chat/completions HTTP/1.1"
+    );
+    assert_eq!(requests[0].request_line, requests[1].request_line);
+    assert_eq!(requests[1].request_line, requests[3].request_line);
+    assert_eq!(requests[2].request_line, "GET /v1/models HTTP/1.1");
+    assert!(requests[2].body.is_null());
+    let original = &requests[1].body;
+    let retry = &requests[3].body;
+    assert_eq!(original["max_tokens"], 8192);
+    assert_eq!(original["reasoning_effort"], "high");
+    assert!(
+        original["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
+    );
+    assert_eq!(retry["max_tokens"], 32000);
+    let mut expected = original.clone();
+    expected["max_tokens"] = retry["max_tokens"].clone();
+    assert_eq!(retry, &expected);
+}
+
+#[test]
+fn gateway_reasoning_502_learns_the_larger_cap_for_the_next_tool_round() {
+    let work = tempfile::tempdir().unwrap();
+    let page = "<!doctype html><title>Complete page</title>";
+    let call_id = "write-page";
+    let tool_reply = json!({"choices":[{
+        "message":{"role":"assistant", "tool_calls":[{
+            "id":call_id,"type":"function", "function":{"name":"Write", "arguments":
+                json!({"file_path":"index.html","content":page}).to_string()}
+        }]}, "finish_reason":"tool_calls"
+    }]});
+    let (output, requests) = write_page_exchange(
+        work.path(),
+        false,
+        vec![
+            reasoning_only_gateway_error(8192),
+            reasoning_gateway_catalog(),
+            Reply::json(tool_reply.to_string()),
+            Reply::json(ok_chat("The page is ready.").to_string()),
+        ],
+    );
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(result_text(&output), "The page is ready.");
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("index.html")).unwrap(),
+        page
+    );
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[1].request_line, "GET /v1/models HTTP/1.1");
+    assert_eq!(requests[0].body["max_tokens"], 8192);
+    assert_eq!(requests[0].body["messages"], requests[2].body["messages"]);
+    for request in &requests[2..] {
+        assert_eq!(request.body["max_tokens"], 32000);
+        assert_eq!(request.body["reasoning_effort"], "high");
+    }
+    assert!(
+        requests[3].body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
+    );
+}
+
+#[test]
+fn gateway_reasoning_502_repeats_only_once_and_reports_the_last_limit() {
+    let (output, requests) = effort_exchange(
+        Protocol::OpenAi,
+        &["--effort", "high", "--thinking", "adaptive"],
+        &[("CLAUDEX_MAX_RETRIES", "3")],
+        vec![
+            reasoning_only_gateway_error(8192),
+            Reply::json(
+                json!({"data":[
+                    {"id":"another-model","max_output_tokens":128000},
+                    {"id": Protocol::OpenAi.model(),"context_length":1000000}
+                ]})
+                .to_string(),
+            ),
+            reasoning_only_gateway_error(16384),
+        ],
+    );
+    assert!(!output.status.success(), "{}", describe(&output));
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].request_line, "GET /v1/models HTTP/1.1");
+    assert_eq!(requests[0].body["max_tokens"], 8192);
+    assert_eq!(requests[2].body["max_tokens"], 16384);
+    let message = result_errors(&output);
+    assert!(
+        message.contains("reasoning") && message.contains("16384"),
+        "{message}"
+    );
+}
+
+#[test]
+fn gateway_reasoning_502_preserves_an_explicit_or_context_limited_ceiling() {
+    for explicit_limit in [true, false] {
+        let mut flags = vec!["--effort", "high", "--thinking", "adaptive"];
+        let mut replies = Vec::new();
+        if explicit_limit {
+            flags.extend(["--max-tokens", "4000"]);
+        } else {
+            replies.push(Reply::error(
+                400,
+                "invalid_request_error",
+                "input length and `max_tokens` exceed context limit: 115000 + 8192 > 120000",
+            ));
+        }
+        replies.push(reasoning_only_gateway_error(4000));
+        let (output, requests) = effort_exchange(
+            Protocol::OpenAi,
+            &flags,
+            &[("CLAUDEX_MAX_RETRIES", "2")],
+            replies,
+        );
+        assert!(!output.status.success(), "{}", describe(&output));
+        let limited = if explicit_limit {
+            requests.as_slice()
+        } else {
+            assert_eq!(requests[0].body["max_tokens"], 8192);
+            &requests[1..]
+        };
+        assert!(!limited.is_empty());
+        for request in limited {
+            assert_eq!(request.request_line, "POST /v1/chat/completions HTTP/1.1");
+            assert_eq!(request.body["max_tokens"], 4000);
+        }
+    }
+}
+
+#[test]
+fn gateway_reasoning_502_obeys_retry_settings_and_leaves_other_502s_alone() {
+    for provider_veto in [false, true] {
+        let mut failure = reasoning_only_gateway_error(8192);
+        if provider_veto {
+            failure.headers.push(("x-should-retry", "false"));
+        }
+        let (output, requests) = effort_exchange(
+            Protocol::OpenAi,
+            &["--effort", "high", "--thinking", "adaptive"],
+            &[("CLAUDEX_MAX_RETRIES", if provider_veto { "2" } else { "0" })],
+            vec![failure],
+        );
+        assert!(!output.status.success(), "{}", describe(&output));
+        assert_eq!(requests.len(), 1, "provider_veto={provider_veto}");
+    }
+    let (output, requests) = effort_exchange(
+        Protocol::OpenAi,
+        &["--effort", "high", "--thinking", "adaptive"],
+        &[("CLAUDEX_MAX_RETRIES", "1")],
+        vec![
+            Reply::error(502, "api_error", "Bad Gateway"),
+            Reply::json(ok_chat("recovered").to_string()),
+        ],
+    );
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].body["max_tokens"], 8192);
+    assert_eq!(requests[1].body, requests[0].body);
 }
 
 fn text_of(blocks: &[Value]) -> String {

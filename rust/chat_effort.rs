@@ -275,23 +275,14 @@ pub(super) fn requested_budget(
     }
 }
 
-/// Resolve the budget after the transport's value has undergone the same
-/// provider-specific cap transform as the builder. `max_tokens` here is the
-/// canonical request cap; OpenAI-family bodies cap it at 8192.
+/// Resolve the budget below the output ceiling selected for this request.
 pub(super) fn effective_request_budget(
-    kind: ProviderKind,
     options: &RichOptions,
     max_thinking_tokens: Option<i64>,
-    max_tokens: u32,
+    cap: u32,
     minimum: u64,
 ) -> Option<u64> {
     let requested = requested_budget(options, max_thinking_tokens)?;
-    let cap = match kind {
-        ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses | ProviderKind::Gemini => {
-            max_tokens.min(8192)
-        }
-        _ => max_tokens,
-    };
     if u64::from(cap) <= minimum {
         return None;
     }
@@ -1564,13 +1555,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            effective_request_budget(ProviderKind::OpenAiChat, &options, None, 32_000, 1),
-            Some(8191),
-            "OpenAI-family bodies cap the wire at 8192"
+            effective_request_budget(&options, None, 32_000, 1),
+            Some(10_000),
         );
         assert_eq!(
             effective_request_budget(
-                ProviderKind::Anthropic,
                 &RichOptions {
                     thinking_mode: Some("enabled".into()),
                     thinking_budget_tokens: Some(1023),
@@ -1584,7 +1573,7 @@ mod tests {
             "Anthropic's floor is applied after the cap transform"
         );
         assert_eq!(
-            effective_request_budget(ProviderKind::Anthropic, &options, None, 1024, 1024,),
+            effective_request_budget(&options, None, 1024, 1024),
             None,
             "a cap at the floor cannot hold a valid budget"
         );

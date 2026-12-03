@@ -55,6 +55,7 @@ const LEGACY_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// cannot make this process grow an unbounded body while the streaming path
 /// already bounds its per-frame buffers.
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const COMPAT_OUTPUT_DEFAULT: u32 = 8192;
 /// Legacy `CLIENT_REQUEST_ID_HEADER`.
 const CLIENT_REQUEST_ID_HEADER: &str = "x-client-request-id";
 /// Legacy `X-Claude-Code-Session-Id`.
@@ -862,7 +863,7 @@ impl TurnStatus {
         if self == &Self::TruncatedToolBatch {
             format!(
                 "API Error: The provider reached the {} output token maximum. {TRUNCATED_TOOL_BATCH} Split the work into smaller edits.",
-                providers::compat_max_tokens(max_tokens)
+                max_tokens
             )
         } else {
             output_limit_error(max_tokens)
@@ -2453,6 +2454,24 @@ impl ContextOverflow {
 }
 
 impl ProviderError {
+    /// A gateway can return HTTP 502 when all generated tokens were reasoning.
+    /// Only negotiate a larger limit when the diagnostic identifies the limit
+    /// on this request and suggests increasing max_tokens.
+    fn exhausted_reasoning_limit(&self) -> Option<u32> {
+        if self.status != 502 {
+            return None;
+        }
+        let message = self.message.to_ascii_lowercase();
+        if !message.contains("whole output spent on reasoning")
+            || !message.contains("raise max_tokens")
+        {
+            return None;
+        }
+        let (_, detail) = message.split_once("the request's limit was ")?;
+        let (tokens, _) = detail.split_once(" tokens")?;
+        tokens.parse::<u32>().ok().filter(|limit| *limit > 0)
+    }
+
     /// The typed verdict every retry/display decision reads. The legacy
     /// `class` field is kept for layout compatibility with existing
     /// constructors, but it is no longer the decision source.
@@ -4140,26 +4159,17 @@ fn apply_max_tokens_override(wire_body: &mut Value, client: &ApiClient, max_toke
         ProviderKind::OpenAiResponses => {
             body.remove("max_tokens");
             body.remove("max_completion_tokens");
-            body.insert(
-                "max_output_tokens".to_owned(),
-                json!(providers::compat_max_tokens(max_tokens)),
-            );
+            body.insert("max_output_tokens".to_owned(), json!(max_tokens));
         }
         ProviderKind::OpenAiChat if client.chat_effort.is_standard() => {
             body.remove("max_tokens");
             body.remove("max_output_tokens");
-            body.insert(
-                "max_completion_tokens".to_owned(),
-                json!(providers::compat_max_tokens(max_tokens)),
-            );
+            body.insert("max_completion_tokens".to_owned(), json!(max_tokens));
         }
         ProviderKind::OpenAiChat => {
             body.remove("max_output_tokens");
             body.remove("max_completion_tokens");
-            body.insert(
-                "max_tokens".to_owned(),
-                json!(providers::compat_max_tokens(max_tokens)),
-            );
+            body.insert("max_tokens".to_owned(), json!(max_tokens));
         }
         ProviderKind::Gemini => {
             body.remove("max_tokens");
@@ -4369,7 +4379,7 @@ impl ApiClient {
         let options = self.request_options(options, &extra_body_params(&[]))?;
         let mut body = adapter_for(self.kind).rich_body_with_source(
             &settings.model,
-            settings.effective_max_tokens(),
+            self.output_token_limit_for(&settings.model),
             messages,
             &options,
             stream,
@@ -4591,6 +4601,137 @@ impl ApiClient {
         settings.api_key = credential.api_key;
         settings.bearer_auth = credential.bearer_auth;
         settings
+    }
+
+    pub(crate) fn output_token_limit(&self) -> u32 {
+        self.output_token_limit_for(&self.model_owned())
+    }
+
+    fn configured_compat_output_limit(&self) -> Option<u32> {
+        self.settings.max_tokens.or_else(|| {
+            let raw = std::env::var("CLAUDE_CODE_MAX_OUTPUT_TOKENS").ok()?;
+            let parsed = crate::compact::js_parse_int_radix10(&raw)?;
+            (parsed > 0).then(|| u32::try_from(parsed).unwrap_or(u32::MAX))
+        })
+    }
+
+    fn known_output_limit(&self, model: &str) -> Option<u32> {
+        if self.base.host_str() == Some("api.openai.com")
+            && let Some(limit) = providers::official_openai_output_limit(model)
+        {
+            return Some(limit);
+        }
+        let path = self.output_limit_cache_path(model);
+        let metadata = std::fs::symlink_metadata(&path).ok()?;
+        if !metadata.is_file() || metadata.len() > 128
+            || metadata.modified().ok()?.elapsed().ok()? > Duration::from_secs(24 * 60 * 60)
+        {
+            return None;
+        }
+        let limit: u32 = std::fs::read_to_string(path).ok()?.trim().parse().ok()?;
+        (limit > 0).then_some(limit)
+    }
+
+    fn output_limit_cache_path(&self, model: &str) -> std::path::PathBuf {
+        let identity = format!("{}\0{}\0{}", self.base.as_str().trim_end_matches('/'), self.kind.as_str(), model);
+        self.settings.config_dir.join("cache").join("model-output-limits")
+            .join(format!("{:x}", Sha256::digest(identity.as_bytes())))
+    }
+
+    fn remember_output_limit(&self, model: &str, limit: u32) -> Result<()> {
+        let path = self.output_limit_cache_path(model);
+        std::fs::create_dir_all(path.parent().expect("cache file has a parent"))?;
+        crate::fs_atomic::write_atomic(&path, limit.to_string().as_bytes(), &Default::default())
+    }
+
+    fn output_token_limit_for(&self, model: &str) -> u32 {
+        if matches!(self.kind, ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses) {
+            let limit = self.known_output_limit(model);
+            let requested = self.configured_compat_output_limit().unwrap_or_else(|| {
+                if limit.is_some() {
+                    crate::compact::model_output_token_limits(model).0 as u32
+                } else {
+                    COMPAT_OUTPUT_DEFAULT
+                }
+            });
+            return limit.map_or(requested, |upper| requested.min(upper));
+        }
+        let cap = self.settings.max_tokens_for_model(model);
+        if self.kind == ProviderKind::Gemini {
+            providers::gemini_max_tokens(model, cap)
+        } else {
+            cap
+        }
+    }
+
+    /// Consult the same deployment's model listing only after the gateway
+    /// specifically reports using its entire output allowance on reasoning.
+    fn reasoning_retry_output_limit(
+        &self,
+        model: &str,
+        current: u32,
+        extra: &serde_json::Map<String, Value>,
+        cancel: &CancellationToken,
+    ) -> Option<u32> {
+        if !matches!(self.kind, ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses)
+            || cancel.is_cancelled()
+            || self.configured_compat_output_limit().is_some()
+            || ["model", "max_tokens", "max_completion_tokens", "max_output_tokens"]
+                .iter()
+                .any(|key| extra.contains_key(*key))
+        {
+            return None;
+        }
+        let upper = self.known_output_limit(model).or_else(|| {
+            let limit = self.discover_output_limit(model, cancel)?;
+            // A read-only config home can still complete this request.
+            let _ = self.remember_output_limit(model, limit);
+            Some(limit)
+        });
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let next = match upper {
+            Some(limit) => {
+                let default = crate::compact::model_output_token_limits(model).0 as u32;
+                default.max(current.saturating_mul(2)).min(limit)
+            }
+            None if current == COMPAT_OUTPUT_DEFAULT => current * 2,
+            None => return None,
+        };
+        (next > current).then_some(next)
+    }
+
+    fn discover_output_limit(&self, model: &str, cancel: &CancellationToken) -> Option<u32> {
+        let mut url = self.base.clone();
+        let path = url.path().trim_end_matches('/');
+        let path = if path.ends_with("/v1") {
+            format!("{path}/models")
+        } else {
+            format!("{path}/v1/models")
+        };
+        url.set_path(&path);
+        // This optional metadata request may carry custom auth headers. Keep
+        // them on the configured origin even when a gateway sends a redirect.
+        let http = http_client_builder(self.timeout.min(Duration::from_secs(2)))
+            .ok()?
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()?;
+        let request = self.decorate(http.get(url.clone()).header("accept", "application/json"));
+        let request = self.authorize(request, &url, &Value::Null, &self.credential()).ok()?;
+        let response = send_request_cancelable(request, cancel).ok()?.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
+        let bytes = read_response_cancelable(response, cancel).ok()?;
+        let listing = serde_json::from_slice::<Value>(&bytes).ok()?;
+        let row = listing["data"].as_array()?.iter().find(|m| m["id"].as_str() == Some(model))?;
+        ["/max_output_tokens", "/max_completion_tokens", "/top_provider/max_completion_tokens"]
+            .iter()
+            .filter_map(|field| u32::try_from(row.pointer(field)?.as_u64()?).ok())
+            .filter(|limit| *limit > 0)
+            .min()
     }
 
     pub fn credential_refresher(&self) -> Option<CredentialRefresher> {
@@ -5986,9 +6127,10 @@ impl ApiClient {
             // the repeated-529 gate never fired for a streamed cascade. Found by
             // lane r101-fallbackmodel while testing the fallback switch; it is a
             // correctness bug independent of that flag.
-            if let Some(delay) =
-                self.plan_status_retry(response.status(), response.headers(), attempt)
-            {
+            let status_retry = self.plan_status_retry(response.status(), response.headers(), attempt);
+            let inspect_reasoning_limit = response.status() == StatusCode::BAD_GATEWAY
+                && matches!(self.kind, ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses);
+            if !inspect_reasoning_limit && let Some(delay) = status_retry {
                 // Consume and discard the unsuccessful response before waiting/retrying.
                 drop(response);
                 cancellable_wait(delay, cancel)?;
@@ -5999,8 +6141,41 @@ impl ApiClient {
                 // (`withRetry.ts:384-427`) sits ABOVE the `shouldRetry` verdict
                 // at `:379`, so it fires on a 400 that `shouldRetry` would
                 // otherwise reject.
-                let (error, overflow, effort_rejection) =
-                    self.error_with_context_overflow(response, cancel)?;
+                let failure = self.error_with_context_overflow(response, cancel);
+                let (error, overflow, effort_rejection) = match failure {
+                    Ok(failure) => failure,
+                    Err(read_error) => {
+                        cancel.check()?;
+                        if inspect_reasoning_limit && let Some(delay) = status_retry {
+                            cancellable_wait(delay, cancel)?;
+                            continue;
+                        }
+                        return Err(read_error);
+                    }
+                };
+                if let Some(delay) = status_retry {
+                    if let Some(limit) = error.exhausted_reasoning_limit() {
+                        let sent_limit = ["max_output_tokens", "max_completion_tokens", "max_tokens"]
+                            .iter()
+                            .find_map(|key| body[*key].as_u64());
+                        // A previous correction, including a context-overflow
+                        // reduction, already chose this request's new ceiling.
+                        if max_tokens_override.is_some() || sent_limit != Some(u64::from(limit)) {
+                            return Err(error.into());
+                        }
+                        let next =
+                            self.reasoning_retry_output_limit(&active_model, limit, &extra, cancel);
+                        cancel.check()?;
+                        let Some(next) = next.filter(|next| *next > limit) else {
+                            return Err(error.into());
+                        };
+                        // Retry this HTTP request only. Already executed tool calls
+                        // and their results stay in the original message history.
+                        max_tokens_override = Some(next);
+                    }
+                    cancellable_wait(delay, cancel)?;
+                    continue;
+                }
                 if let Some(rejection) = effort_rejection
                     && downgraded.is_none()
                     && (chat_model.is_some() || self.standard_effort())
@@ -6507,12 +6682,20 @@ impl ApiClient {
     }
 
     fn body(&self, messages: &[Message], stream: bool) -> Result<Value> {
-        adapter_for(self.kind).body(
-            &self.model_owned(),
-            self.settings.effective_max_tokens(),
+        let model = self.model_owned();
+        let mut body = adapter_for(self.kind).body(
+            &model,
+            self.output_token_limit_for(&model),
             messages,
             stream,
-        )
+        )?;
+        if self.kind == ProviderKind::OpenAiChat && self.chat_effort.is_standard() {
+            let cap = body.as_object_mut().and_then(|fields| fields.remove("max_tokens"));
+            if let Some(cap) = cap {
+                body["max_completion_tokens"] = cap;
+            }
+        }
+        Ok(body)
     }
 
     /// [`Self::body`] plus the aux `thinkingConfig` intent. The adapter stays
@@ -7925,6 +8108,10 @@ fn model_betas(
 /// the environment inside) is what lets [`ApiClient::timeout`] and the
 /// "Request timed out after Ns" message report the number actually enforced.
 fn http_client_with_timeout(timeout: Duration) -> Result<Client> {
+    http_client_builder(timeout)?.build().context("could not initialize HTTP client")
+}
+
+fn http_client_builder(timeout: Duration) -> Result<reqwest::blocking::ClientBuilder> {
     let mut builder = Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(timeout)
@@ -7940,7 +8127,7 @@ fn http_client_with_timeout(timeout: Duration) -> Result<Client> {
     for ca in extra_ca_certificates()?.into_iter().flatten() {
         builder = builder.add_root_certificate(ca);
     }
-    builder.build().context("could not initialize HTTP client")
+    Ok(builder)
 }
 
 /// Legacy `getMTLSConfig` (`src/utils/mtls.ts:17-64`): read the client cert
@@ -15005,6 +15192,80 @@ mod tests {
         }
         assert!(provider_signer(ProviderKind::Anthropic).unwrap().is_none());
         assert!(provider_signer(ProviderKind::Gemini).unwrap().is_none());
+    }
+
+    #[test]
+    fn cached_output_limit_survives_a_new_client_and_honours_its_scope_and_age() {
+        let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "");
+        let home = tempfile::tempdir().unwrap();
+        let mut settings = local_client(ApiFormat::Openai, "http://127.0.0.1:7/v1".into())
+            .settings_snapshot();
+        settings.config_dir = home.path().to_owned();
+        settings.model = "tenant/opaque-id".into();
+        settings.max_tokens = None;
+        let client = ApiClient::new(settings.clone()).unwrap();
+        assert_eq!(client.output_token_limit(), 8192);
+        client.remember_output_limit(&settings.model, 128_000).unwrap();
+        let cache = client.output_limit_cache_path(&settings.model);
+        assert_eq!(std::fs::read_to_string(&cache).unwrap(), "128000");
+        assert_eq!(cache.file_name().unwrap().to_str().unwrap().len(), 64);
+        drop(client);
+
+        let reopened = ApiClient::new(settings.clone()).unwrap();
+        let expected = json!(32_000);
+        let body = reopened.body(&[Message::user("hi")], false).unwrap();
+        assert_eq!(body["max_tokens"], expected);
+        let body = reopened.rich_request_body(&[RichMessage::user("hi")], &RichOptions::default(), true).unwrap();
+        assert_eq!(body["max_tokens"], expected);
+        reopened.set_model("tenant/other").unwrap();
+        assert_eq!(reopened.output_token_limit(), 8192);
+        reopened.set_model(settings.model.clone()).unwrap();
+        let mut other = settings.clone();
+        other.base_url = "http://127.0.0.1:7/other/v1".into();
+        assert_eq!(ApiClient::new(other).unwrap().output_token_limit(), 8192);
+        let mut other = settings.clone();
+        other.api_format = ApiFormat::OpenaiResponses;
+        assert_eq!(ApiClient::new(other).unwrap().output_token_limit(), 8192);
+
+        filetime::set_file_mtime(&cache, filetime::FileTime::from_unix_time(1, 0)).unwrap();
+        assert_eq!(reopened.output_token_limit(), 8192);
+        for invalid in ["0", "invalid", "4294967296"] {
+            std::fs::write(&cache, invalid).unwrap();
+            assert_eq!(reopened.output_token_limit(), 8192);
+        }
+        reopened.remember_output_limit(&settings.model, 2048).unwrap();
+        assert_eq!(reopened.output_token_limit(), 2048);
+        settings.max_tokens = Some(1024);
+        assert_eq!(ApiClient::new(settings).unwrap().output_token_limit(), 1024);
+    }
+
+    #[test]
+    fn configured_and_first_party_output_limits_reach_plain_and_rich_requests() {
+        let _env = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", "48000tokens"),
+            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+        ]);
+        let home = tempfile::tempdir().unwrap();
+        for (format, field) in [
+            (ApiFormat::Openai, "max_tokens"),
+            (ApiFormat::OpenaiResponses, "max_output_tokens"),
+        ] {
+            let mut settings = local_client(format, "http://127.0.0.1:7/v1".into()).settings_snapshot();
+            settings.config_dir = home.path().to_owned();
+            settings.model = "gpt-4o".into();
+            settings.max_tokens = None;
+            let gateway = ApiClient::new(settings.clone()).unwrap();
+            assert_eq!(gateway.body(&[Message::user("hi")], false).unwrap()[field], 48_000);
+            settings.max_tokens = Some(20_000);
+            let explicit = ApiClient::new(settings.clone()).unwrap();
+            assert_eq!(explicit.rich_request_body(&[RichMessage::user("hi")], &RichOptions::default(), false).unwrap()[field], 20_000);
+            settings.base_url = "https://api.openai.com/v1".into();
+            let official = ApiClient::new(settings).unwrap();
+            let field = if format == ApiFormat::Openai { "max_completion_tokens" } else { field };
+            assert_eq!(official.body(&[Message::user("hi")], false).unwrap()[field], 16_384);
+            official.set_model("gpt-4o-2024-05-13").unwrap();
+            assert_eq!(official.output_token_limit(), 4096);
+        }
     }
 
     pub(super) fn local_client(format: ApiFormat, base_url: String) -> ApiClient {

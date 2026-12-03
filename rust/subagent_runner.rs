@@ -1609,7 +1609,7 @@ impl SubagentRunnerImpl {
                         false,
                     );
                     bail!(turn.status.exhausted_recovery_message(
-                        client.settings_snapshot().effective_max_tokens()
+                        client.output_token_limit()
                     ));
                 }
                 turn.status = TurnStatus::Completed;
