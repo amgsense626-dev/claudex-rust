@@ -901,13 +901,55 @@ impl GlobalSearchState {
         self.preview_for = Some(key);
     }
 
-    /// Caret column for the search box: the pane indent (`2`) plus the display
-    /// width of the text before the cursor, clamped into the box's budget.
-    fn caret_column(&self, budget: usize, width: usize) -> u16 {
-        let cursor = self.cursor.min(self.query.chars().count());
-        let prefix: String = self.query.chars().take(cursor).collect();
-        let column = 2 + span_width(&prefix).min(budget.saturating_sub(1));
-        column.min(width.saturating_sub(1).max(2)) as u16
+    /// The visible query and the caret column within it. Align both ends of
+    /// the scrolling window to graphemes so a wide character stays whole.
+    fn query_window(&self, room: usize) -> (String, usize) {
+        if self.query.is_empty() {
+            return (crate::tty::truncate_to_width(PLACEHOLDER, room), 0);
+        }
+        let span = Span::raw(self.query.as_str());
+        let mut glyphs = std::collections::VecDeque::new();
+        // styled_graphemes omits control characters, including pasted tabs.
+        let mut before_caret = self
+            .query
+            .chars()
+            .take(self.cursor)
+            .filter(|c| !c.is_control())
+            .count();
+        let mut cells = 0;
+        let mut caret_cells = 0;
+        let mut found_caret = false;
+        for glyph in span.styled_graphemes(Style::default()) {
+            let width = span_width(glyph.symbol);
+            let chars = glyph.symbol.chars().count();
+            if found_caret && cells + width > room {
+                break;
+            }
+            cells += width;
+            glyphs.push_back((glyph.symbol, width));
+            if found_caret {
+                continue;
+            }
+            found_caret = before_caret < chars;
+            before_caret = before_caret.saturating_sub(chars);
+            // An insertion point after the last glyph needs one free cell.
+            // Within the query the cursor overlays the following glyph.
+            let budget = room - usize::from(!found_caret);
+            while cells > budget {
+                cells -= glyphs
+                    .pop_front()
+                    .expect("window contains a visible glyph")
+                    .1;
+            }
+            if found_caret && width > room {
+                return ("…".into(), 0);
+            }
+            caret_cells = if found_caret { cells - width } else { cells };
+        }
+        (
+            glyphs.into_iter().map(|(symbol, _)| symbol).collect(),
+            caret_cells,
+        )
     }
 
     fn render_inner(&self, width: u16, rows: u16, theme: &theme::Theme) -> super::ui::Rendered {
@@ -1067,17 +1109,11 @@ impl GlobalSearchState {
         }
         // The search box (`SearchBox.tsx`): first row inside its rounded
         // border, placeholder when empty, caret at the cursor offset.
-        let query_text = self.query.clone();
-        let shown = if query_text.is_empty() {
-            PLACEHOLDER.to_owned()
-        } else {
-            query_text.clone()
-        };
-        let budget = w.saturating_sub(8).max(1);
-        let shown = crate::tty::truncate_to_width(&shown, budget);
+        let (query_indent, budget) = if w > 8 { (2, w - 8) } else { (0, w) };
+        let (shown, caret_cells) = self.query_window(budget);
         let search_row = lines.len() as u16;
         lines.push(Line::from(vec![
-            indent.clone(),
+            Span::raw(" ".repeat(query_indent)),
             Span::styled(shown, subtle),
         ]));
         // `Byline.tsx` hints: `↑/↓ navigate · Enter open in editor · Tab
@@ -1105,7 +1141,10 @@ impl GlobalSearchState {
         let height = lines.len() as u16;
         let mut buffer = Buffer::empty(Rect::new(0, 0, width.max(1), height));
         Paragraph::new(lines).render(Rect::new(0, 0, width.max(1), height), &mut buffer);
-        super::ui::Rendered::new(buffer, Some((self.caret_column(budget, w), search_row)))
+        super::ui::Rendered::new(
+            buffer,
+            Some(((query_indent + caret_cells) as u16, search_row)),
+        )
     }
 
     /// [`Self::render`] with an explicit palette (see
@@ -1539,6 +1578,34 @@ mod tests {
         assert_eq!(empty.handle_key(SearchKey::Delete), SearchOutcome::Redraw);
         assert!(empty.query.is_empty());
         assert_eq!(empty.cursor, 0);
+    }
+
+    #[test]
+    fn narrow_query_follows_the_caret_when_editing_and_resizing() {
+        fn query_row(state: &GlobalSearchState, width: u16) -> (String, u16) {
+            let frame = state.render_with_theme(width, 24, &theme::Theme::from_name("dark"));
+            let (col, row) = frame.caret.expect("the search field has a caret");
+            assert!(col < width, "caret column {col} outside {width} columns");
+            let text = super::super::ui::plain_rows(&frame.buffer)[usize::from(row)].clone();
+            (text, col)
+        }
+
+        let mut state = GlobalSearchState::new(GlobalSearchOrigin::Hotkey);
+        state.insert_text("abcdefghijklmnop中文");
+        assert_eq!(query_row(&state, 24), ("  fghijklmnop中文".into(), 17));
+        state.handle_key(SearchKey::Left);
+        let (row, col) = query_row(&state, 24);
+        assert!(row.ends_with("中文"));
+        assert_eq!(col, 16);
+        state.handle_key(SearchKey::Home);
+        assert_eq!(query_row(&state, 24), ("  abcdefghijklmnop".into(), 2));
+        state.handle_key(SearchKey::End);
+        assert_eq!(query_row(&state, 48), ("  abcdefghijklmnop中文".into(), 22));
+        assert_eq!(query_row(&state, 1).1, 0);
+        assert_eq!(query_row(&state, 2).1, 0);
+
+        state.insert_text("👩‍💻e\u{301}");
+        assert_eq!(query_row(&state, 4), ("👩‍💻e\u{301}".into(), 3));
     }
 
     #[test]
