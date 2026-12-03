@@ -21,6 +21,7 @@ use crate::session_jsonl::{self, EntryKind, LegacySessionFile, LegacyTranscript,
 use crate::tools::tool_result_budget::ToolResultReplacementRecord;
 
 const SESSION_VERSION: u32 = 2;
+const SESSION_MIRROR_VERSION: u32 = 1;
 
 #[cfg(test)]
 thread_local! {
@@ -613,6 +614,8 @@ pub struct SessionMetadata {
     /// turn count means a rewind happened and the mirror must be rewritten.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_mirror_source_messages: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_mirror_version: Option<u32>,
 }
 
 /// One turn-boundary permission mode. `message_count` is
@@ -4824,6 +4827,7 @@ impl SessionStore {
         {
             match session_jsonl::write_legacy_transcript_with_outcome(home, &consistent) {
                 Ok(outcome) => {
+                    consistent.metadata.legacy_mirror_version = Some(SESSION_MIRROR_VERSION);
                     consistent.metadata.legacy_mirror_lines = Some(outcome.line_count);
                     consistent.metadata.legacy_mirror_last_uuid = outcome.last_uuid.clone();
                     consistent.metadata.legacy_mirror_source_messages =
@@ -5316,6 +5320,13 @@ impl SessionStore {
     ) -> Option<(Option<usize>, Option<String>, Option<usize>)> {
         let value: Value = serde_json::from_slice(bytes).ok()?;
         let metadata = value.get("metadata")?;
+        // A previous writer flattened tool results and unsigned reasoning.
+        // Rebuild that mirror once from the native rich history before appending.
+        if metadata.get("legacy_mirror_version").and_then(Value::as_u64)
+            != Some(u64::from(SESSION_MIRROR_VERSION))
+        {
+            return Some((None, None, None));
+        }
         Some((
             metadata
                 .get("legacy_mirror_lines")
@@ -7673,6 +7684,78 @@ mod tests {
         assert_eq!(rows.len(), 1000);
         assert_eq!(session_full_reads(), 0, "warm index must not parse bodies");
         assert!(elapsed < Duration::from_secs(5), "list took {elapsed:?}");
+    }
+
+    #[test]
+    fn an_old_mirror_is_regenerated_once_from_native_reasoning_on_the_next_save() {
+        let dir = crate::test_support::tempdir();
+        let data = dir.path().join("data");
+        let home = dir.path().join("legacy");
+        let store = SessionStore::new_with_legacy_home(data.clone(), Some(home.clone())).unwrap();
+        let mut session = store.create(None);
+        let cwd = dir.path().join("work");
+        session.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+        session.record_rich_provider(ApiFormat::Openai);
+        session.messages = vec![Message::user("first"), Message::assistant("answer".into())];
+        session.rich_history = vec![
+            RichMessage::user("first"),
+            RichMessage {
+                role: "assistant".into(),
+                content: vec![
+                    ContentBlock::Reasoning("private".into()),
+                    ContentBlock::Text("answer".into()),
+                ],
+                is_meta: None,
+            },
+        ];
+        store.save(&session).unwrap();
+        let file = store.path_for(&session.id);
+        let mirror = session_jsonl::legacy_transcript_path(&home, &cwd, &session.id);
+        drop(store);
+
+        // Recreate the previous writer's public files, retaining its valid
+        // UUID/line-count bookkeeping and the intact native rich history.
+        let mut state: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        state["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("legacy_mirror_version");
+        fs::write(&file, serde_json::to_vec(&state).unwrap()).unwrap();
+        let mut lines = Vec::new();
+        for line in fs::read_to_string(&mirror).unwrap().lines() {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            row.as_object_mut().unwrap().remove("claudexApiFormat");
+            if row["type"] == "assistant" {
+                row["message"]["content"][0] = json!({"type":"text","text":"private"});
+            }
+            lines.push(row.to_string());
+        }
+        fs::write(&mirror, lines.join("\n") + "\n").unwrap();
+
+        let store = SessionStore::new_with_legacy_home(data, Some(home)).unwrap();
+        let mut session = store.load(&session.id).unwrap();
+        session.messages.push(Message::user("second"));
+        session.rich_history.push(RichMessage::user("second"));
+        store.save(&session).unwrap();
+        let restored = session_jsonl::import(&mirror, None).unwrap();
+        assert_eq!(json!(restored.messages), json!(session.messages));
+        assert!(
+            matches!(restored.rich_history[1].content[0], ContentBlock::Reasoning(ref text) if text == "private")
+        );
+        let repaired = fs::read_to_string(&mirror).unwrap();
+        let prefix = repaired
+            .lines()
+            .filter(|line| !line.starts_with("{\"type\":\"last-prompt\""))
+            .map(|line| format!("{line}\n"))
+            .collect::<String>();
+        session.messages.push(Message::assistant("again".into()));
+        session.rich_history.push(RichMessage {
+            role: "assistant".into(),
+            content: vec![ContentBlock::Text("again".into())],
+            is_meta: None,
+        });
+        store.save(&session).unwrap();
+        assert!(fs::read_to_string(mirror).unwrap().starts_with(&prefix));
     }
 
     #[test]
