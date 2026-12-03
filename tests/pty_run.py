@@ -15,6 +15,8 @@ import time
 from ctypes import wintypes
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+SEM_FAILCRITICALERRORS = 0x0001
+SEM_NOGPFAULTERRORBOX = 0x0002
 
 # --- structs ---
 class COORD(ctypes.Structure):
@@ -215,21 +217,18 @@ def _attempt(argv, out_path, exit_path, timeout_s, cwd, cols=120, rows=30, feed=
     return code.value
 
 
-# STATUS_DLL_INIT_FAILED: on this host the FIRST CreateProcessW after a fresh
-# interpreter start reliably returns this, and every CreateProcessW after it
-# succeeds. So a retry loop MUST live inside one interpreter process — spawning
-# a fresh `pty_run.py` per attempt makes every attempt a "first" and it never
-# succeeds.
+# The first ConPTY launch in a fresh interpreter can fail during DLL startup.
 STATUS_DLL_INIT_FAILED = 0xC0000142
 
 
 def run(argv, out_path, exit_path, timeout_s=120, cwd=None, cols=120, rows=30,
         feed=None, kill_on_timeout=False):
+    # A loader failure happens before the child enters main. Set the inherited
+    # process mode here so an unattended capture can return its exit status.
+    k32.SetErrorMode(k32.GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX)
     code = _attempt(argv, out_path, exit_path, timeout_s, cwd, cols, rows, feed,
                     kill_on_timeout)
-    for _ in range(8):
-        if code != STATUS_DLL_INIT_FAILED:
-            break
+    if code == STATUS_DLL_INIT_FAILED:
         code = _attempt(argv, out_path, exit_path, timeout_s, cwd, cols, rows,
                         feed, kill_on_timeout)
     return code

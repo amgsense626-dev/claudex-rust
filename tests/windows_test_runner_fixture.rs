@@ -14,6 +14,39 @@ fn output_text(output: &Output) -> String {
 }
 
 #[test]
+fn conpty_capture_returns_a_persistent_loader_failure_after_one_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let program = r#"
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import pty_run
+
+root = Path(sys.argv[2])
+attempts = root / 'attempts'
+status = root / 'status'
+# Exit explicitly so the fixture exercises the status without a Windows fault.
+child = '''import ctypes, sys
+with open(sys.argv[1], 'a') as f:
+    print(ctypes.windll.kernel32.GetErrorMode(), file=f)
+ctypes.windll.kernel32.ExitProcess(0xC0000142)'''
+code = pty_run.run([sys.executable, '-I', '-B', '-c', child, str(attempts)],
+                   root / 'console', status, timeout_s=10, cwd=str(root), kill_on_timeout=True)
+assert code == int(status.read_text()) == pty_run.STATUS_DLL_INIT_FAILED, code
+modes = [int(line) for line in attempts.read_text().splitlines()]
+assert len(modes) == 2 and all(mode & 3 == 3 for mode in modes), modes
+"#;
+    let output = Command::new("python.exe")
+        .args(["-I", "-B", "-c", program])
+        .arg(tests)
+        .arg(tmp.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", output_text(&output));
+}
+
+#[test]
 fn windows_test_runner_selects_targets_and_returns_cargo_failures() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("checkout with spaces");
@@ -166,6 +199,9 @@ fn temp_home_runner_isolates_real_cargo_tests_and_cleans_up_on_both_exit_codes()
 #[cfg(test)]
 fn probe() {
     use std::{collections::HashSet, env, fs, path::PathBuf};
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn GetErrorMode() -> u32; }
+    assert_eq!(unsafe { GetErrorMode() } & 3, 3, "headless child error mode");
     let dir = |key| PathBuf::from(env::var_os(key).unwrap());
     let root = dir("HOME").parent().unwrap().to_owned();
     println!("\nfixture-run-root={}", root.display());

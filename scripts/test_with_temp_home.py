@@ -1,5 +1,6 @@
 """Run trusted Windows Cargo tests with disposable user and application directories."""
 
+import ctypes
 import os
 from pathlib import Path
 import shutil
@@ -15,9 +16,15 @@ BUILD_ENV = (
     "WindowsSdkDir", "WindowsSDKVersion", "UniversalCRTSdkDir", "UCRTVersion",
     "VSCMD_ARG_HOST_ARCH", "VSCMD_ARG_TGT_ARCH", "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR",
 )
+SEM_FAILCRITICALERRORS = 0x0001
+SEM_NOGPFAULTERRORBOX = 0x0002
 
 
 def run_tests(args):
+    # Cargo and its test processes inherit this mode even if a DLL fails to
+    # initialize before their own error handling starts.
+    kernel = ctypes.windll.kernel32
+    kernel.SetErrorMode(kernel.GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX)
     parent = os.environ
     env = {key: parent[key] for key in BUILD_ENV if key in parent}
     cargo = shutil.which("cargo.exe", path=env.get("PATH", ""))
