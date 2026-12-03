@@ -319,11 +319,7 @@ fn image_source(url: &str) -> Result<Value> {
         .strip_prefix("data:")
         .and_then(|s| s.split_once(";base64,"))
     {
-        if !matches!(
-            mime,
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-        ) || data.is_empty()
-        {
+        if !crate::image_resizer::IMAGE_MEDIA_TYPES.contains(&mime) || data.is_empty() {
             bail!("unsupported image data URL");
         }
         return Ok(json!({"type":"base64","media_type":mime,"data":data}));
@@ -341,34 +337,115 @@ fn is_thinking_block(block: &ContentBlock) -> bool {
         ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
     )
 }
-/// What the OpenAI-compat adapters put in a `tool`/`function_call_output` body
-/// when the tool result's wire content is an ARRAY of blocks.
-///
-/// Both of them `JSON.stringify` it rather than passing it through:
-/// `src/services/api/openaiCompat.ts:208`
-/// (`content: typeof content === 'string' ? content : JSON.stringify(content)`)
-/// and `src/services/api/openaiResponsesCompat.ts:189`
-/// (`output: typeof content === 'string' ? content : JSON.stringify(content)`).
-/// `contentToText` (`openaiCompat.ts:91-105`) applies the same rule, so the
-/// stringified array is what those providers ever see.
-///
-/// So a picture read by `Read` arrives at an OpenAI-compatible endpoint as JSON
-/// TEXT, not as pixels — a ChatML `role: "tool"` message has no image part to put
-/// them in, and legacy does not invent one. That is legacy's behaviour mirrored,
-/// not a shortfall of this port; the Anthropic-family arms
-/// ([`anthropic_blocks`], which Bedrock and Vertex reuse — see
-/// `bedrock_and_vertex_use_anthropic_wire_format_without_a_model_field`) are the
-/// ones that send the array, and Gemini passes it through unstringified per
-/// `gemini_parts`.
-///
-/// The serialized text is JS-insertion-ordered and uses JS number spelling,
-/// because [`crate::json::stringify_js`] is the same `JSON.stringify` legacy
-/// calls. The values are what matter to the provider; it parses this as opaque
-/// text.
+/// Keep the existing string/JSON encoding for results without images.
 fn compat_tool_result_text(result: &crate::tools::ToolResult) -> String {
     match &result.content_blocks {
         Some(blocks) => crate::json::stringify_js(&Value::Array(blocks.clone())),
         None => result.content.clone(),
+    }
+}
+
+enum ToolOutputPart {
+    Text(String),
+    Image(String),
+}
+
+/// Tool images originate in Read, notebooks, or MCP. Older MCP transcripts
+/// may contain unpadded or URL-safe base64, which the MCP reader also accepts.
+fn tool_image_data_url(source: &Value) -> Option<String> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let mime = source["media_type"].as_str()?;
+    let data = source["data"].as_str()?;
+    if source["type"] != "base64"
+        || !crate::image_resizer::IMAGE_MEDIA_TYPES.contains(&mime)
+        || data.is_empty()
+    {
+        return None;
+    }
+    if STANDARD.decode(data).is_ok() {
+        return Some(format!("data:{mime};base64,{data}"));
+    }
+    let bytes = crate::image_resizer::decode_base64_lenient(data)?;
+    (!bytes.is_empty()).then(|| format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+}
+
+fn tool_image_parts(result: &crate::tools::ToolResult) -> Option<Vec<ToolOutputPart>> {
+    let blocks = result.content_blocks.as_ref()?;
+    let failed = result.is_error || result.error_flag == Some(true);
+    let media = |block: &Value| {
+        matches!(
+            block["type"].as_str(),
+            Some("image" | "document" | "audio" | "video")
+        )
+    };
+    if !blocks
+        .iter()
+        .any(|b| b["type"] == "image" || (failed && media(b)))
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for block in blocks {
+        if failed && media(block) {
+            continue;
+        }
+        parts.push(match (block["type"].as_str(), block["text"].as_str()) {
+            (Some("image"), _) => match tool_image_data_url(&block["source"]) {
+                Some(url) => ToolOutputPart::Image(url),
+                // An external URL supplied by a tool remains readable. The
+                // provider need not fetch it merely to acknowledge this call.
+                None if block["source"]["type"] == "url" => {
+                    ToolOutputPart::Text(crate::json::stringify_js(block))
+                }
+                None => ToolOutputPart::Text("[Tool returned an unsupported image]".into()),
+            },
+            (Some("text"), Some(text)) => ToolOutputPart::Text(text.to_owned()),
+            _ => ToolOutputPart::Text(crate::json::stringify_js(block)),
+        });
+    }
+    if parts.is_empty() {
+        parts.push(ToolOutputPart::Text(
+            "The tool failed without a text message.".into(),
+        ));
+    }
+    Some(parts)
+}
+
+fn chat_tool_result(result: &crate::tools::ToolResult, user_content: &mut Vec<Value>) -> String {
+    let Some(parts) = tool_image_parts(result) else {
+        return compat_tool_result_text(result);
+    };
+    // Chat accepts images in a user message only. The caller emits all linked
+    // role=tool messages first. Keep tool-authored captions in the tool role.
+    let mut text = Vec::new();
+    let mut image_index = 0;
+    for part in parts {
+        match part {
+            ToolOutputPart::Text(value) => text.push(value),
+            ToolOutputPart::Image(url) => {
+                image_index += 1;
+                text.push(format!("[Image {image_index} attached]"));
+                let label = format!("Image {image_index} from tool call {}", result.id);
+                user_content.push(json!({"type":"text", "text":label}));
+                user_content.push(json!({"type":"image_url", "image_url":{"url":url}}));
+            }
+        }
+    }
+    text.join("\n")
+}
+
+fn responses_tool_result(result: &crate::tools::ToolResult) -> Value {
+    match tool_image_parts(result) {
+        None => Value::String(compat_tool_result_text(result)),
+        Some(parts) => Value::Array(
+            parts
+                .into_iter()
+                .map(|part| match part {
+                    ToolOutputPart::Text(text) => json!({"type":"input_text", "text":text}),
+                    ToolOutputPart::Image(url) => json!({"type":"input_image", "image_url":url}),
+                })
+                .collect(),
+        ),
     }
 }
 
@@ -506,7 +583,7 @@ fn chat_messages(message: &RichMessage) -> Result<Vec<Value>> {
             ContentBlock::Document { .. } if message.role == "user" => {}
             ContentBlock::ToolUse(call) if message.role == "assistant" => calls.push(json!({"id":call.id,"type":"function","function":{"name":call.name,"arguments":tool_arguments_text(&call.input)}})),
             ContentBlock::ToolResult(result) if message.role == "user" => {
-                results.push(json!({"role":"tool","tool_call_id":result.id,"content":compat_tool_result_text(result)}))
+                results.push(json!({"role":"tool","tool_call_id":result.id,"content":chat_tool_result(result, &mut content)}))
             }
             ContentBlock::ToolReferences { id, names } if message.role == "user" => results.push(json!({"role":"tool","tool_call_id":id,"content":reference_json_text(names)?})),
             ContentBlock::Reasoning(text) if message.role == "assistant" => {
@@ -526,6 +603,11 @@ fn chat_messages(message: &RichMessage) -> Result<Vec<Value>> {
         bail!("system messages require text");
     }
     let mut out = Vec::new();
+    // OpenAI Chat requires each tool response to immediately follow the
+    // assistant message that issued it. Rich user turns can also carry
+    // follow-up context such as "Tool loaded." or a queued prompt, so emit
+    // their tool results first and retain the user content as the next message.
+    out.extend(results);
     if !content.is_empty() || !calls.is_empty() || !reasoning.is_empty() {
         // Role decides the shape, because legacy uses two different ones.
         // A `user` message always carries the ARRAY
@@ -553,7 +635,6 @@ fn chat_messages(message: &RichMessage) -> Result<Vec<Value>> {
         }
         out.push(msg);
     }
-    out.extend(results);
     Ok(out)
 }
 fn response_items(message: &RichMessage) -> Result<Vec<Value>> {
@@ -568,7 +649,7 @@ fn response_items(message: &RichMessage) -> Result<Vec<Value>> {
             // so a `document` block is dropped rather than rejected.
             ContentBlock::Document { .. } if message.role == "user" => {}
             ContentBlock::ToolUse(call) if message.role == "assistant" => items.push(json!({"type":"function_call","call_id":call.id,"name":call.name,"arguments":tool_arguments_text(&call.input)})),
-            ContentBlock::ToolResult(result) if message.role == "user" => items.push(json!({"type":"function_call_output","call_id":result.id,"output":compat_tool_result_text(result)})),
+            ContentBlock::ToolResult(result) if message.role == "user" => items.push(json!({"type":"function_call_output","call_id":result.id,"output":responses_tool_result(result)})),
             ContentBlock::ToolReferences { id, names } if message.role == "user" => items.push(json!({"type":"function_call_output","call_id":id,"output":reference_json_text(names)?})),
             // Legacy keeps only the assistant's `text` and `tool_use` blocks
             // (`src/services/api/openaiResponsesCompat.ts:206-229`).
@@ -586,10 +667,15 @@ fn response_items(message: &RichMessage) -> Result<Vec<Value>> {
         // (`tests/golden/tool_search_adapter_oracle.jsonl`, the `responses`
         // key). Found by the golden comparison in
         // `rust/computer_use/golden.rs:205`, not by reading.
-        items.insert(
-            0,
-            json!({"type":"message","role":message.role,"content":content}),
-        );
+        let message_item = json!({"type":"message","role":message.role,"content":content});
+        if message.role == "user" {
+            // Responses function_call_output items must follow their
+            // function_call before a subsequent user message. Preserve any
+            // accompanying user text/images after those results.
+            items.push(message_item);
+        } else {
+            items.insert(0, message_item);
+        }
     }
     Ok(items)
 }
@@ -4583,6 +4669,56 @@ mod tests {
     }
 
     #[test]
+    fn mcp_tool_images_keep_captions_ids_and_error_text() {
+        let image = json!({"type":"image", "source":{"type":"base64","media_type":"image/png","data":"_w"}});
+        let blocks = json!([{"type":"text", "text":"first caption"}, image, {"type":"text", "text":"last caption"}]);
+        let message = RichMessage::tool_results([
+            ToolResult::mcp("first", &blocks, false),
+            ToolResult::mcp("second", &json!([image]), false),
+            ToolResult::mcp(
+                "failed",
+                &json!([image, {"type":"text","text":"capture failed"}]),
+                true,
+            ),
+        ]);
+        let url = "data:image/png;base64,/w==";
+        let chat = chat_messages(&message).unwrap();
+        let ids: Vec<_> = chat[..3]
+            .iter()
+            .map(|row| row["tool_call_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["first", "second", "failed"]);
+        assert_eq!(
+            chat[0]["content"],
+            "first caption\n[Image 1 attached]\nlast caption"
+        );
+        assert_eq!(chat[2]["content"], "capture failed");
+        assert_eq!(chat[3]["role"], "user");
+        let pictures = chat[3]["content"].as_array().unwrap();
+        assert_eq!(pictures.len(), 4);
+        for (pair, id) in pictures.chunks_exact(2).zip(["first", "second"]) {
+            assert_eq!(pair[0]["text"], format!("Image 1 from tool call {id}"));
+            assert_eq!(pair[1]["image_url"]["url"], url);
+        }
+        let responses = response_items(&message).unwrap();
+        assert_eq!(responses.len(), 3);
+        assert_eq!(
+            responses[0]["output"],
+            json!([
+                {"type":"input_text","text":"first caption"},
+                {"type":"input_image","image_url":url},
+                {"type":"input_text","text":"last caption"},
+            ])
+        );
+        assert_eq!(responses[1]["call_id"], "second");
+        assert_eq!(responses[1]["output"][0]["image_url"], url);
+        assert_eq!(
+            responses[2]["output"],
+            json!([{"type":"input_text","text":"capture failed"}])
+        );
+    }
+
+    #[test]
     fn js_json_tool_arguments_match_stringify() {
         assert_eq!(tool_arguments_text(&json!({"n": 1.0})), "{\"n\":1}");
         assert_eq!(
@@ -4610,6 +4746,106 @@ mod tests {
             "[{\"type\":\"tool_reference\",\"tool_name\":\"Read\"},\
              {\"type\":\"tool_reference\",\"tool_name\":\"Bash\"}]"
         );
+    }
+
+    #[test]
+    fn chat_tool_results_precede_follow_up_user_content() {
+        let assistant = RichMessage {
+            role: "assistant".into(),
+            content: vec![
+                ContentBlock::ToolUse(crate::tools::ToolCall {
+                    id: "search-1".into(),
+                    name: "ToolSearch".into(),
+                    input: json!({"query":"select:mcp__one__fixture_echo"}),
+                }),
+                ContentBlock::ToolUse(crate::tools::ToolCall {
+                    id: "echo-1".into(),
+                    name: "mcp__one__fixture_echo".into(),
+                    input: json!({"value":"payload"}),
+                }),
+            ],
+            is_meta: None,
+        };
+        let user = RichMessage {
+            role: "user".into(),
+            content: vec![
+                ContentBlock::ToolReferences {
+                    id: "search-1".into(),
+                    names: vec!["mcp__one__fixture_echo".into()],
+                },
+                ContentBlock::ToolResult(ToolResult::success("echo-1", "echoed")),
+                ContentBlock::Text("Tool loaded.".into()),
+                ContentBlock::Image("data:image/png;base64,aGVsbG8=".into()),
+            ],
+            is_meta: Some(true),
+        };
+        let body = adapter_for(ProviderKind::OpenAiChat)
+            .rich_body("fixture", 8192, &[assistant, user], &RichOptions::default(), false)
+            .unwrap();
+        let wire = body["messages"].as_array().unwrap();
+        assert_eq!(wire.len(), 4);
+        assert_eq!(wire[0]["role"], "assistant");
+        assert_eq!(wire[0]["tool_calls"][0]["id"], "search-1");
+        assert_eq!(wire[0]["tool_calls"][1]["id"], "echo-1");
+        assert_eq!(
+            wire[0],
+            json!({"role":"assistant","content":null,"tool_calls":[
+                {"id":"search-1","type":"function","function":{"name":"ToolSearch","arguments":"{\"query\":\"select:mcp__one__fixture_echo\"}"}},
+                {"id":"echo-1","type":"function","function":{"name":"mcp__one__fixture_echo","arguments":"{\"value\":\"payload\"}"}}
+            ]})
+        );
+        assert_eq!(wire[1]["role"], "tool");
+        assert_eq!(wire[1]["tool_call_id"], "search-1");
+        assert_eq!(
+            wire[1]["content"],
+            "[{\"type\":\"tool_reference\",\"tool_name\":\"mcp__one__fixture_echo\"}]"
+        );
+        assert_eq!(wire[2]["role"], "tool");
+        assert_eq!(wire[2]["tool_call_id"], "echo-1");
+        assert_eq!(wire[3]["role"], "user");
+        assert_eq!(wire[3]["content"][0]["text"], "Tool loaded.");
+        assert_eq!(
+            wire[3]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,aGVsbG8="
+        );
+    }
+
+    #[test]
+    fn responses_tool_outputs_precede_follow_up_user_content() {
+        let assistant = RichMessage {
+            role: "assistant".into(),
+            content: vec![ContentBlock::ToolUse(crate::tools::ToolCall {
+                id: "search-1".into(),
+                name: "ToolSearch".into(),
+                input: json!({"query":"select:mcp__one__fixture_echo"}),
+            })],
+            is_meta: None,
+        };
+        let user = RichMessage {
+            role: "user".into(),
+            content: vec![
+                ContentBlock::ToolReferences {
+                    id: "search-1".into(),
+                    names: vec!["mcp__one__fixture_echo".into()],
+                },
+                ContentBlock::Text("Tool loaded.".into()),
+            ],
+            is_meta: Some(true),
+        };
+        let body = adapter_for(ProviderKind::OpenAiResponses)
+            .rich_body("fixture", 8192, &[assistant, user], &RichOptions::default(), false)
+            .unwrap();
+        let wire = body["input"].as_array().unwrap();
+        assert_eq!(wire[0]["type"], "function_call");
+        assert_eq!(wire[0]["call_id"], "search-1");
+        assert_eq!(wire[1]["type"], "function_call_output");
+        assert_eq!(wire[1]["call_id"], "search-1");
+        assert_eq!(
+            wire[1]["output"],
+            "[{\"type\":\"tool_reference\",\"tool_name\":\"mcp__one__fixture_echo\"}]"
+        );
+        assert_eq!(wire[2]["type"], "message");
+        assert_eq!(wire[2]["content"][0]["text"], "Tool loaded.");
     }
 
     #[test]

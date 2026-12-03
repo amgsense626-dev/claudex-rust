@@ -257,16 +257,12 @@ fn final_message(text: &str) -> Value {
 /// under it and changes the message shape these tests index, and the provider
 /// base contained under BOTH names because legacy's `managedEnv` deletes
 /// `ANTHROPIC_BASE_URL` alone.
-fn cli(
-    work_dir: &Path,
-    config_dir: &Path,
-    base_url: &str,
-    extra_env: &[(&str, &str)],
-) -> std::process::Output {
+fn cli(work_dir: &Path, config_dir: &Path, base_url: &str, format: &str) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_claudex"));
     command
         .current_dir(work_dir)
         .env("CLAUDEX_CONFIG_DIR", config_dir)
+        .env("CLAUDE_CONFIG_DIR", config_dir.join("legacy"))
         .env("CLAUDEX_API_KEY", "r57-imageblock-fixture-key")
         .env("DISABLE_PROMPT_CACHING", "0")
         .env_remove("NODE_ENV")
@@ -277,7 +273,7 @@ fn cli(
         .env_remove("CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS")
         .args([
             "--api-format",
-            "anthropic",
+            format,
             "--model",
             "claude-opus-5",
             "--output-format",
@@ -287,12 +283,10 @@ fn cli(
             "read the picture",
             "--tools",
             "Read",
+            "--strict-mcp-config",
             "--allowed-tools",
             "Read",
         ]);
-    for (name, value) in extra_env {
-        command.env(name, value);
-    }
     command.output().expect("the claudex binary runs")
 }
 
@@ -317,6 +311,88 @@ fn tool_result_for(bodies: &[Captured], id: &str) -> Value {
         "no tool_result for {id} reached the mock; requests captured: {}",
         bodies.len()
     );
+}
+
+fn assert_read_pixels(format: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("picture.png"), oracle_png()).unwrap();
+    let legacy = legacy_case("tiny_png");
+    let payload = legacy["wire"]["content"][0]["source"]["data"]
+        .as_str()
+        .unwrap();
+    let data_url = format!("data:image/png;base64,{payload}");
+    let args = json!({"file_path":"picture.png"}).to_string();
+    let replies = if format == "openai" {
+        vec![
+            json!({"choices":[{"message":{"tool_calls":[{"id":"read-png","type":"function","function":{"name":"Read","arguments":args}}]},"finish_reason":"tool_calls"}]}),
+            json!({"choices":[{"message":{"content":"done"},"finish_reason":"stop"}]}),
+        ]
+    } else {
+        vec![
+            json!({"status":"completed","output":[{"type":"function_call","call_id":"read-png","name":"Read","arguments":args}]}),
+            json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}),
+        ]
+    };
+    let (url, captured, server) = mock(replies);
+    let output = cli(dir.path(), &dir.path().join(format), &url, format);
+    assert!(
+        output.status.success(),
+        "{format}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = captured.recv_timeout(Duration::from_secs(5)).unwrap();
+    server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    let body = &requests[1].body;
+    if format == "openai" {
+        let messages = body["messages"].as_array().unwrap();
+        let call = messages
+            .iter()
+            .position(|m| m["tool_calls"][0]["id"] == "read-png")
+            .unwrap();
+        let result = &messages[call + 1];
+        assert_eq!(result["role"], "tool");
+        assert_eq!(result["tool_call_id"], "read-png");
+        assert!(
+            !result["content"].as_str().unwrap().contains(payload),
+            "Chat sent the PNG as tool text"
+        );
+        let attachment = &messages[call + 2];
+        assert_eq!(attachment["role"], "user");
+        assert!(
+            attachment["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|part| part["type"] == "image_url" && part["image_url"]["url"] == data_url)
+        );
+    } else {
+        let input = body["input"].as_array().unwrap();
+        let call = input
+            .iter()
+            .position(|m| m["type"] == "function_call" && m["call_id"] == "read-png")
+            .unwrap();
+        let result = &input[call + 1];
+        assert_eq!(result["type"], "function_call_output");
+        assert_eq!(result["call_id"], "read-png");
+        assert_eq!(result["output"][0]["type"], "input_image");
+        assert_eq!(result["output"][0]["image_url"], data_url);
+    }
+    assert_eq!(
+        body.to_string().matches(payload).count(),
+        1,
+        "{format} duplicated the PNG"
+    );
+}
+
+#[test]
+fn chat_sends_read_pixels_as_image_input() {
+    assert_read_pixels("openai");
+}
+
+#[test]
+fn responses_sends_read_pixels_as_image_input() {
+    assert_read_pixels("openai-responses");
 }
 
 /// A successful image read: what actually goes on the wire, versus the legacy
@@ -359,7 +435,7 @@ fn image_result_on_the_wire_is_a_string_where_legacy_sends_an_array() {
         assistant_tool_use("toolu_probe", "picture.png"),
         final_message("done"),
     ]);
-    let output = cli(&work, &config, &base_url, &[]);
+    let output = cli(&work, &config, &base_url, "anthropic");
     assert!(
         output.status.success(),
         "cli failed: {}",
@@ -502,7 +578,7 @@ fn a_failed_image_read_sends_legacys_error_text_with_the_error_flag() {
         assistant_tool_use("toolu_empty", "empty.png"),
         final_message("done"),
     ]);
-    let output = cli(&work, &config, &base_url, &[]);
+    let output = cli(&work, &config, &base_url, "anthropic");
     assert!(
         output.status.success(),
         "cli failed: {}",
