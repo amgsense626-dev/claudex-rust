@@ -7790,3 +7790,87 @@ fn prompt_row_holds(screen: &str, text: &str) -> bool {
         .lines()
         .any(|line| line.contains("claudex>") && line.contains(text) && !line.contains("/plan"))
 }
+
+#[test]
+fn resizing_a_manually_scrolled_transcript_keeps_the_same_passage() {
+    let content = (0..90)
+        .map(|index| {
+            if index < 30 {
+                format!("{index:02} **{}**", "中文".repeat(19))
+            } else {
+                format!("record-{index:02}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (cwd, config) = trusted_tui_scratch("manual-reader-resize");
+    let id = "e1234567-0000-4000-8000-000000000095";
+    let record = seed_native_session(
+        &config,
+        &cwd,
+        id,
+        "reader resize",
+        None,
+        10,
+        10,
+        serde_json::json!([{"role":"user","content":"read"},{"role":"assistant","content":content}]),
+    );
+    let provider = ScriptedProvider::start(vec![]);
+    let size = PtySize::new(100, 15).unwrap();
+    let mut session = spawn_tui_at(
+        &cwd,
+        &cwd,
+        &config,
+        &["--resume", id, "--base-url", &provider.address],
+        &[
+            ("CLAUDEX_BASE_URL", &provider.address),
+            ("ANTHROPIC_BASE_URL", &provider.address),
+        ],
+        size,
+    );
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "resumed composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
+    session.write_input(b"\x0f").unwrap();
+    let last = capture.wait(&mut session, "tail of the transcript", |v| {
+        v.contains("record-89")
+    });
+    let header = |view: &str| {
+        view.lines()
+            .enumerate()
+            .filter_map(|(i, line)| line.contains("rows ").then_some(i))
+            .last()
+    };
+    let previous_header = last.lines().nth(header(&last).unwrap()).unwrap();
+    session.write_input(b"\x1b[5~").unwrap();
+    let parked = capture.wait(&mut session, "previous transcript page", |v| {
+        header(v).is_some_and(|index| v.lines().nth(index).unwrap() != previous_header)
+            && !v.contains("record-89")
+    });
+    let passage = parked
+        .lines()
+        .nth(header(&parked).unwrap() + 1)
+        .unwrap()
+        .trim();
+    assert!(passage.starts_with("record-"), "{parked}");
+    for size in [
+        PtySize::new(30, 15).unwrap(),
+        PtySize::new(100, 15).unwrap(),
+    ] {
+        capture.resize(&mut session, size);
+        capture.wait(&mut session, "top of the page after rewrapping", |view| {
+            header(view)
+                .and_then(|index| view.lines().nth(index + 1))
+                .is_some_and(|row| row.trim() == passage)
+        });
+    }
+    session.write_input(b"\x0f").unwrap();
+    capture.wait(&mut session, "return to composer", |v| {
+        v.contains(PROMPT_FOOTER)
+    });
+    let (bytes, status) = quit_with_double_ctrl_c(&mut session, capture.bytes);
+    assert_eq!(status, 0, "{}", sample(&bytes));
+    assert_no_prompt_request(&provider, "while resizing saved history");
+    assert_saved_turns(&record, &[("user", "read"), ("assistant", &content)]);
+}

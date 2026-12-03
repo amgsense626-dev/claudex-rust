@@ -13381,6 +13381,19 @@ impl InteractiveState {
         if self.size != (width, height) {
             self.overlay_scroll = None;
             if self.screen == Screen::Transcript {
+                let top = self.follow.offset_before_pending(self.scroll_offset);
+                if width != self.size.0 && top > 0 && !self.follow.sticky().pinned() {
+                    let visible = transcript_body_rows(height);
+                    let (top, total) = ui::reflow_transcript_top(self, top, width, visible);
+                    self.follow.clear_pending();
+                    self.scroll_offset = top;
+                    // The next frame's at-bottom test must compare the new row
+                    // numbers with the new geometry, including after narrowing.
+                    self.follow.observe_position(
+                        selection::FollowFrame::new(total, visible, top),
+                        false,
+                    );
+                }
                 self.clear_transcript_interactions();
                 self.frame_copy.get_mut().take();
                 if !transcript_find::has_bar((width, height)) {

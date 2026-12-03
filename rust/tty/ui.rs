@@ -1538,6 +1538,70 @@ pub(super) fn transcript_rows_tagged(
     width: u16,
     show_all: bool,
 ) -> Vec<TranscriptRow> {
+    layout_transcript(state, width, show_all, |_| {})
+}
+
+/// Map the top of a manually scrolled page to its entry, logical line and
+/// display column. A terminal resize can add many rows before that passage.
+pub(super) fn reflow_transcript_top(
+    state: &InteractiveState,
+    top: usize,
+    new_width: u16,
+    new_visible: usize,
+) -> (usize, usize) {
+    fn positions(rows: &[TranscriptRow]) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let (mut line, mut column) = (0, 0);
+        rows.iter().enumerate().map(move |(index, row)| {
+            match row.copy.before {
+                RowBreak::Hard if index > 0 => {
+                    line += 1;
+                    column = 0;
+                }
+                RowBreak::Soft(gap) => column += gap,
+                _ => {}
+            }
+            let start = (line, column);
+            column += row.line.width().saturating_sub(row.copy.prefix);
+            start
+        })
+    }
+
+    let mut starts = Vec::new();
+    let old = layout_transcript(state, state.size.0, state.show_all_in_transcript, |row| {
+        starts.push(row);
+    });
+    let old_max = old.len().saturating_sub(transcript_body_rows(state.size.1));
+    let top = top.min(old_max);
+    let entry = starts.partition_point(|&r| r <= top).saturating_sub(1);
+    let anchor = starts
+        .get(entry)
+        .and_then(|&first| positions(old.get(first..=top)?).last());
+    drop(old);
+    starts.clear();
+    let new = layout_transcript(state, new_width, state.show_all_in_transcript, |row| {
+        starts.push(row);
+    });
+    let total = new.len();
+    let max = total.saturating_sub(new_visible);
+    if top == old_max && !state.transcript_find.holds_position() {
+        return (max, total);
+    }
+    let Some((anchor, &first)) = anchor.zip(starts.get(entry)) else {
+        return (0, total);
+    };
+    let end = starts.get(entry + 1).copied().unwrap_or(total);
+    let preceding = positions(&new[first..end])
+        .take_while(|pos| *pos <= anchor)
+        .count();
+    ((first + preceding.saturating_sub(1)).min(max), total)
+}
+
+fn layout_transcript(
+    state: &InteractiveState,
+    width: u16,
+    show_all: bool,
+    mut entry_start: impl FnMut(usize),
+) -> Vec<TranscriptRow> {
     #[cfg(test)]
     transcript_frame_tests::ROW_BUILDS.with(|builds| builds.set(builds.get() + 1));
 
@@ -1574,6 +1638,7 @@ pub(super) fn transcript_rows_tagged(
     let mut last_metadata: Option<String> = None;
     let mut seen_assistant = false;
     for entry in entries.iter() {
+        entry_start(rows.len());
         if entry.kind == TranscriptKind::ToolResult && entry.created_file.is_some() {
             rows.extend(
                 tool_activity::result_copy_rows(entry, width, &state.theme, true)
@@ -3498,6 +3563,26 @@ mod transcript_frame_tests {
     use super::*;
     use crate::tty::{HistoryStore, global_search};
     use std::cell::Cell;
+
+    #[test]
+    fn a_readers_column_within_a_soft_wrapped_line_survives_reflow() {
+        let mut state =
+            InteractiveState::with_history(HistoryStore::in_memory("reflow", None), (32, 6));
+        state.screen = Screen::Transcript;
+        state.push_transcript(TranscriptEntry::assistant("开头".repeat(24)));
+        state.push_transcript(TranscriptEntry::assistant(
+            "甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未申酉戌亥",
+        ));
+        state.push_transcript(TranscriptEntry::assistant("tail\n".repeat(20)));
+        let old = transcript_rows_tagged(&state, state.size.0, false);
+        let top = old
+            .iter()
+            .position(|row| row.line.to_string().trim_start().starts_with('巳'))
+            .unwrap();
+        let (top, _) = reflow_transcript_top(&state, top, 14, transcript_body_rows(6));
+        let narrow = transcript_rows_tagged(&state, 14, false);
+        assert_eq!(narrow[top].line.to_string().trim(), "寅卯辰巳午未");
+    }
 
     #[test]
     fn expanded_layout_invalidation_and_budget() {
