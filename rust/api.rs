@@ -4390,19 +4390,21 @@ impl ApiClient {
         let settings = self.settings_snapshot();
         let extra = extra_body_params(&[]);
         let options = self.request_options(options, &extra)?;
+        let wire_model = extra
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(&settings.model);
+        let effort =
+            self.output_limit_effort(wire_model, options.reasoning_effort.as_deref(), &extra);
         let mut body = adapter_for(self.kind).rich_body_with_source(
             &settings.model,
-            self.output_token_limit_for(&settings.model),
+            self.output_token_limit_for(wire_model, effort),
             messages,
             &options,
             stream,
             self.query_source(),
         )?;
         if self.standard_effort() {
-            let wire_model = extra
-                .get("model")
-                .and_then(Value::as_str)
-                .unwrap_or(&settings.model);
             chat_effort::apply_standard(
                 self.kind,
                 self.base.host_str(),
@@ -4626,8 +4628,59 @@ impl ApiClient {
         settings
     }
 
-    pub(crate) fn output_token_limit(&self) -> u32 {
-        self.output_token_limit_for(&self.model_owned())
+    pub(crate) fn output_token_limit(&self, options: &RichOptions) -> u32 {
+        let extra = extra_body_params(&[]);
+        let operator_cap = match self.kind {
+            ProviderKind::OpenAiResponses => extra.get("max_output_tokens"),
+            ProviderKind::OpenAiChat if self.chat_effort.is_standard() => {
+                extra.get("max_completion_tokens")
+            }
+            ProviderKind::Gemini => extra.get("generationConfig").and_then(|v| v.get("maxOutputTokens")),
+            _ => extra.get("max_tokens"),
+        };
+        if let Some(limit) = operator_cap
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+        {
+            return limit;
+        }
+        let model = self.model_owned();
+        let wire_model = extra.get("model").and_then(Value::as_str).unwrap_or(&model);
+        let normalized = self.request_options(options, &extra).ok();
+        let generated = normalized
+            .as_ref()
+            .and_then(|options| options.reasoning_effort.as_deref());
+        let effort = self.output_limit_effort(wire_model, generated, &extra);
+        self.output_token_limit_for(wire_model, effort)
+    }
+
+    /// The output and reasoning share a ceiling. Account for the level that the
+    /// operator or a previously negotiated gateway override will actually send.
+    fn output_limit_effort<'a>(
+        &self,
+        model: &str,
+        generated: Option<&'a str>,
+        extra: &'a serde_json::Map<String, Value>,
+    ) -> Option<&'a str> {
+        match self.kind {
+            ProviderKind::OpenAiResponses if extra.contains_key("reasoning") => {
+                extra["reasoning"]["effort"].as_str()
+            }
+            ProviderKind::OpenAiChat if extra.get("enable_thinking") == Some(&Value::Bool(false)) => None,
+            ProviderKind::OpenAiChat if extra.contains_key("reasoning_effort") => {
+                extra["reasoning_effort"].as_str()
+            }
+            ProviderKind::OpenAiChat if !self.chat_effort.is_standard() => {
+                match self.chat_effort.rejection(model) {
+                    Some(chat_effort::EffortRejection::Field) => None,
+                    Some(chat_effort::EffortRejection::MaxAs(level)) if generated == Some("max") => {
+                        Some(level)
+                    }
+                    _ => generated,
+                }
+            }
+            _ => generated,
+        }
     }
 
     fn configured_compat_output_limit(&self) -> Option<u32> {
@@ -4667,12 +4720,23 @@ impl ApiClient {
         crate::fs_atomic::write_atomic(&path, limit.to_string().as_bytes(), &Default::default())
     }
 
-    fn output_token_limit_for(&self, model: &str) -> u32 {
+    fn compat_default_output_limit(model: &str, effort: Option<&str>) -> u32 {
+        let (default, upper) = crate::compact::model_output_token_limits(model);
+        // Both reasoning and the finished answer draw from this one allowance.
+        // Use the larger allowance only when we have a trusted deployment cap.
+        if matches!(effort, Some("high" | "xhigh" | "max")) {
+            upper as u32
+        } else {
+            default as u32
+        }
+    }
+
+    fn output_token_limit_for(&self, model: &str, effort: Option<&str>) -> u32 {
         if matches!(self.kind, ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses) {
             let limit = self.known_output_limit(model);
             let requested = self.configured_compat_output_limit().unwrap_or_else(|| {
                 if limit.is_some() {
-                    crate::compact::model_output_token_limits(model).0 as u32
+                    Self::compat_default_output_limit(model, effort)
                 } else {
                     COMPAT_OUTPUT_DEFAULT
                 }
@@ -4723,7 +4787,12 @@ impl ApiClient {
         }
         let next = match upper {
             Some(limit) => {
-                let default = crate::compact::model_output_token_limits(model).0 as u32;
+                let generated = body
+                    .get("reasoning_effort")
+                    .or_else(|| body.pointer("/reasoning/effort"))
+                    .and_then(Value::as_str);
+                let effort = self.output_limit_effort(model, generated, extra);
+                let default = Self::compat_default_output_limit(model, effort);
                 default.max(current.saturating_mul(2)).min(limit)
             }
             None if current == COMPAT_OUTPUT_DEFAULT => current * 2,
@@ -6757,7 +6826,7 @@ impl ApiClient {
         let model = self.model_owned();
         let mut body = adapter_for(self.kind).body(
             &model,
-            self.output_token_limit_for(&model),
+            self.output_token_limit_for(&model, None),
             messages,
             stream,
         )?;
@@ -15276,7 +15345,9 @@ mod tests {
         settings.model = "tenant/opaque-id".into();
         settings.max_tokens = None;
         let client = ApiClient::new(settings.clone()).unwrap();
-        assert_eq!(client.output_token_limit(), 8192);
+        let automatic = RichOptions::default();
+        let high = RichOptions { reasoning_effort: Some("high".into()), ..Default::default() };
+        assert_eq!(client.output_token_limit(&high), 8192);
         client.remember_output_limit(&settings.model, 128_000).unwrap();
         let cache = client.output_limit_cache_path(&settings.model);
         assert_eq!(std::fs::read_to_string(&cache).unwrap(), "128000");
@@ -15289,26 +15360,32 @@ mod tests {
         assert_eq!(body["max_tokens"], expected);
         let body = reopened.rich_request_body(&[RichMessage::user("hi")], &RichOptions::default(), true).unwrap();
         assert_eq!(body["max_tokens"], expected);
+        for (level, cap) in [("low", 32_000), ("medium", 32_000), ("high", 64_000), ("max", 64_000)] {
+            let options = RichOptions { reasoning_effort: Some(level.into()), ..Default::default() };
+            let body = reopened.rich_request_body(&[RichMessage::user("hi")], &options, true).unwrap();
+            assert_eq!(body["max_tokens"], cap);
+            assert_eq!(reopened.output_token_limit(&options), cap);
+        }
         reopened.set_model("tenant/other").unwrap();
-        assert_eq!(reopened.output_token_limit(), 8192);
+        assert_eq!(reopened.output_token_limit(&high), 8192);
         reopened.set_model(settings.model.clone()).unwrap();
         let mut other = settings.clone();
         other.base_url = "http://127.0.0.1:7/other/v1".into();
-        assert_eq!(ApiClient::new(other).unwrap().output_token_limit(), 8192);
+        assert_eq!(ApiClient::new(other).unwrap().output_token_limit(&high), 8192);
         let mut other = settings.clone();
         other.api_format = ApiFormat::OpenaiResponses;
-        assert_eq!(ApiClient::new(other).unwrap().output_token_limit(), 8192);
+        assert_eq!(ApiClient::new(other).unwrap().output_token_limit(&high), 8192);
 
         filetime::set_file_mtime(&cache, filetime::FileTime::from_unix_time(1, 0)).unwrap();
-        assert_eq!(reopened.output_token_limit(), 8192);
+        assert_eq!(reopened.output_token_limit(&automatic), 8192);
         for invalid in ["0", "invalid", "4294967296"] {
             std::fs::write(&cache, invalid).unwrap();
-            assert_eq!(reopened.output_token_limit(), 8192);
+            assert_eq!(reopened.output_token_limit(&high), 8192);
         }
         reopened.remember_output_limit(&settings.model, 2048).unwrap();
-        assert_eq!(reopened.output_token_limit(), 2048);
+        assert_eq!(reopened.output_token_limit(&high), 2048);
         settings.max_tokens = Some(1024);
-        assert_eq!(ApiClient::new(settings).unwrap().output_token_limit(), 1024);
+        assert_eq!(ApiClient::new(settings).unwrap().output_token_limit(&high), 1024);
     }
 
     #[test]
@@ -15336,7 +15413,38 @@ mod tests {
             let field = if format == ApiFormat::Openai { "max_completion_tokens" } else { field };
             assert_eq!(official.body(&[Message::user("hi")], false).unwrap()[field], 16_384);
             official.set_model("gpt-4o-2024-05-13").unwrap();
-            assert_eq!(official.output_token_limit(), 4096);
+            assert_eq!(official.output_token_limit(&RichOptions::default()), 4096);
+        }
+    }
+
+    #[test]
+    fn cached_output_allowance_follows_operator_effort_and_explicit_limits() {
+        let home = tempfile::tempdir().unwrap();
+        for (format, extra, expected) in [
+            (ApiFormat::Openai, r#"{"reasoning_effort":"low"}"#, 32_000),
+            (ApiFormat::Openai, r#"{"enable_thinking":false}"#, 32_000),
+            (ApiFormat::Openai, r#"{"max_tokens":4000}"#, 4000),
+            (ApiFormat::OpenaiResponses, r#"{"reasoning":{"effort":"low"}}"#, 32_000),
+            (ApiFormat::OpenaiResponses, r#"{"reasoning":{"effort":"high"}}"#, 64_000),
+            (ApiFormat::OpenaiResponses, r#"{"max_output_tokens":4000}"#, 4000),
+        ] {
+            let _env = crate::env_guard::EnvGuard::set_multiple(&[
+                ("CLAUDE_CODE_MAX_OUTPUT_TOKENS", ""),
+                ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+                ("CLAUDE_CODE_EXTRA_BODY", extra),
+            ]);
+            let mut settings = local_client(format, "http://127.0.0.1:7/v1".into()).settings_snapshot();
+            settings.config_dir = home.path().to_owned();
+            settings.model = "tenant/opaque-id".into();
+            settings.max_tokens = None;
+            let client = ApiClient::new(settings).unwrap();
+            client.remember_output_limit("tenant/opaque-id", 128_000).unwrap();
+            let options = RichOptions { reasoning_effort: Some("high".into()), ..Default::default() };
+            let body = client.rich_request_body(&[RichMessage::user("hi")], &options, true).unwrap();
+            let wire = built_request_body(client.request(&body, true, true, Some(&options), None).unwrap());
+            let key = if format == ApiFormat::Openai { "max_tokens" } else { "max_output_tokens" };
+            assert_eq!(wire[key], expected, "{format:?}: {extra}");
+            assert_eq!(client.output_token_limit(&options), expected, "{format:?}: {extra}");
         }
     }
 

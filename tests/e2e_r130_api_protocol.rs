@@ -1292,7 +1292,7 @@ fn gateway_reasoning_502_after_write_retries_only_the_model_request() {
             .iter()
             .any(|message| message["role"] == "tool" && message["tool_call_id"] == call_id)
     );
-    assert_eq!(retry["max_tokens"], 32000);
+    assert_eq!(retry["max_tokens"], 64_000);
     let mut expected = original.clone();
     expected["max_tokens"] = retry["max_tokens"].clone();
     assert_eq!(retry, &expected);
@@ -1330,7 +1330,7 @@ fn gateway_reasoning_502_learns_the_larger_cap_for_the_next_tool_round() {
     assert_eq!(requests[0].body["max_tokens"], 8192);
     assert_eq!(requests[0].body["messages"], requests[2].body["messages"]);
     for request in &requests[2..] {
-        assert_eq!(request.body["max_tokens"], 32000);
+        assert_eq!(request.body["max_tokens"], 64_000);
         assert_eq!(request.body["reasoning_effort"], "high");
     }
     assert!(
@@ -1467,7 +1467,7 @@ fn gateway_reasoning_sse_recovers_before_output_and_keeps_the_completed_write() 
             .filter(|m| m["role"] == "tool" && m["tool_call_id"] == "write-once").count();
         assert_eq!(receipts, 1);
         let mut expected = original.clone();
-        expected["max_tokens"] = json!(32000);
+        expected["max_tokens"] = json!(64_000);
         assert_eq!(requests[3].body, expected);
     }
 }
@@ -1499,12 +1499,12 @@ fn gateway_reasoning_sse_preserves_partial_output_and_honors_retry_limits() {
         Protocol::OpenAi,
         &["--effort", "high"],
         &[("CLAUDEX_MAX_RETRIES", "3")],
-        vec![reasoning_only_gateway_stream(8192), reasoning_gateway_catalog(), reasoning_only_gateway_stream(32_000)],
+        vec![reasoning_only_gateway_stream(8192), reasoning_gateway_catalog(), reasoning_only_gateway_stream(64_000)],
     );
     assert!(!output.status.success(), "{}", describe(&output));
     assert_eq!(requests.len(), 3);
-    assert_eq!(requests[2].body["max_tokens"], 32_000);
-    assert!(result_errors(&output).contains("32000 tokens"));
+    assert_eq!(requests[2].body["max_tokens"], 64_000);
+    assert!(result_errors(&output).contains("64000 tokens"));
 }
 
 fn text_of(blocks: &[Value]) -> String {

@@ -21923,7 +21923,7 @@ fn ask_rich(
                     && output_limit_recoveries >= MAX_OUTPUT_TOKENS_RECOVERY_LIMIT
                 {
                     bail!(turn.status.exhausted_recovery_message(
-                        client.output_token_limit()
+                        client.output_token_limit(&options)
                     ));
                 }
                 if turn.status == TurnStatus::TruncatedToolBatch && tty::stream_band_live() {

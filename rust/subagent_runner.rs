@@ -1601,9 +1601,10 @@ impl SubagentRunnerImpl {
                         turn_duration,
                         false,
                     );
-                    bail!(turn.status.exhausted_recovery_message(
-                        client.output_token_limit()
-                    ));
+                    bail!(
+                        turn.status
+                            .exhausted_recovery_message(client.output_token_limit(&options))
+                    );
                 }
                 turn.status = TurnStatus::Completed;
                 if turn.tool_calls.is_empty() {
