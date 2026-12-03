@@ -331,6 +331,24 @@ impl TranscriptEntry {
         self.blocks.iter().any(TranscriptBlock::is_tool_use)
     }
 
+    fn carries_replay_state(&self) -> bool {
+        self.blocks.iter().any(|block| {
+            matches!(
+                block,
+                TranscriptBlock::ToolUse { .. }
+                    | TranscriptBlock::ToolResult { .. }
+                    | TranscriptBlock::Thinking { .. }
+                    | TranscriptBlock::RedactedThinking { .. }
+                    | TranscriptBlock::Image { .. }
+                    | TranscriptBlock::Document { .. }
+            )
+        })
+    }
+
+    fn mirror_format(&self) -> Option<crate::config::ApiFormat> {
+        serde_json::from_value(self.raw.get("claudexApiFormat")?.clone()).ok()
+    }
+
     /// Legacy `hasVisibleUserContent`: text or media, not a bare tool_result,
     /// and never a meta message.
     pub fn has_visible_user_content(&self) -> bool {
@@ -442,28 +460,16 @@ impl TranscriptEntry {
                             names,
                         });
                     } else {
-                        // The third question the same raw block answers: whether
-                        // `content` was an ARRAY of blocks on the wire. The
-                        // parsed `TranscriptBlock` flattens an array to its text
-                        // projection (`flatten_tool_result`), which is lossless
-                        // for `text` entries and DESTROYING for the ones that
-                        // have no text form: `image` becomes `"[image]"` and
-                        // `document` `"[document]"`, so a resumed session would
-                        // re-send a string where the wire had pixels — exactly
-                        // the wall `ToolResult::content_blocks` exists for,
-                        // arriving by a different door. Only an array carrying at
-                        // least one such block is recovered; a pure-text array
-                        // keeps today's string form, because for it the
-                        // projection loses nothing and re-emitting the array
-                        // would change byte shapes this build's pins record.
-                        // `FileReadTool.ts:656-668` is the arm that produces one
-                        // today.
+                        // A native mirror can replay the original structured
+                        // payload, including text-only MCP results. Legacy text
+                        // arrays retain their historical string projection.
+                        let native_mirror = self.mirror_format().is_some();
                         let content_blocks = raw_block
                             .as_ref()
                             .and_then(|item| item.get("content"))
                             .and_then(Value::as_array)
                             .filter(|items| {
-                                items.iter().any(|item| {
+                                native_mirror || items.iter().any(|item| {
                                     matches!(
                                         item["type"].as_str(),
                                         Some("image") | Some("document")
@@ -4343,6 +4349,13 @@ pub fn import(path: &Path, requested_id: Option<&str>) -> Result<Session> {
                         is_meta: entry.is_meta.then_some(true),
                     });
                 }
+                // Injected context and intermediate tool activity have no matching
+                // plain conversation turn. Retain them above with their full roles.
+                if entry.mirror_format().is_some()
+                    && (entry.is_meta || entry.has_tool_use() || entry.has_tool_result())
+                {
+                    continue;
+                }
                 let text = entry.text_content();
                 if !text.is_empty() {
                     messages.push(if entry.kind == EntryKind::User {
@@ -4350,9 +4363,7 @@ pub fn import(path: &Path, requested_id: Option<&str>) -> Result<Session> {
                     } else {
                         Message::assistant(text)
                     });
-                } else if entry.has_tool_result() || entry.has_tool_use() {
-                    // Internal to a visible turn; represented in rich_history.
-                } else {
+                } else if !entry.carries_replay_state() {
                     warnings.push(format!(
                         "legacy entry {} ({}) had no representable text and was not imported as a message",
                         entry.uuid.as_deref().unwrap_or("(no uuid)"),
@@ -4424,6 +4435,17 @@ pub fn import(path: &Path, requested_id: Option<&str>) -> Result<Session> {
     session.id = id.to_owned();
     session.messages = messages;
     session.rich_history = rich_history;
+    // Legacy transcripts have no wire-format field. Only adopt the native
+    // provenance when every provider-specific entry on this branch agrees.
+    // Older or mixed histories retain the conservative legacy replay policy.
+    let mut formats = entries.iter()
+        .filter(|entry| entry.carries_replay_state())
+        .map(TranscriptEntry::mirror_format);
+    if let Some(Some(format)) = formats.next()
+        && formats.all(|other| other == Some(format))
+    {
+        session.record_rich_provider(format);
+    }
     session.transcript = entries;
     session.metadata.cwd = transcript.metadata.cwd.clone();
     // Legacy `loadFullLog` publishes `mostRecentLeaf.gitBranch` (falling back to
@@ -4821,30 +4843,20 @@ fn legacy_block_json(block: &ContentBlock) -> Value {
         ContentBlock::ToolUse(call) => json!({
             "type": "tool_use", "id": call.id, "name": call.name, "input": call.input
         }),
-        ContentBlock::ToolResult(result) => {
-            let mut value = json!({
-                "tool_use_id": result.id,
-                "type": "tool_result",
-                "content": result.content
-            });
-            if result.error_flag.unwrap_or(result.is_error) {
-                value["is_error"] = json!(true);
-            }
-            value
-        }
+        ContentBlock::ToolResult(result) => result.anthropic_block(),
         // A `tool_reference` result is legacy's second spelling of a
         // tool_result; the transcript keeps it as a result carrying the loaded
         // names so a legacy reader can still pair it with its `tool_use`.
         ContentBlock::ToolReferences { id, names } => json!({
             "tool_use_id": id,
             "type": "tool_result",
-            "content": names.join("\n")
+            "content": names.iter().map(|name| json!({"type":"tool_reference","tool_name":name})).collect::<Vec<_>>()
         }),
         ContentBlock::InstructionAttachment { path, content } => json!({
             "type": "text",
             "text": crate::instruction_context::reminder(path, content)
         }),
-        ContentBlock::Reasoning(text) => json!({"type": "text", "text": text}),
+        ContentBlock::Reasoning(text) => json!({"type": "thinking", "thinking": text}),
         ContentBlock::Thinking {
             thinking,
             signature,
@@ -5635,7 +5647,7 @@ fn legacy_turn_lines(
         let has_tool_result = turn
             .content
             .iter()
-            .any(|block| matches!(block, ContentBlock::ToolResult(_)));
+            .any(|block| matches!(block, ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. }));
         // Legacy logs one `enqueue` (with the queued value) and one `dequeue`
         // for every command that passes through `messageQueueManager`
         // (`logOperation`, `messageQueueManager.ts:31-42`), and both records
@@ -5691,6 +5703,9 @@ fn legacy_turn_lines(
             .fields
             .push(("sessionId".to_owned(), json!(&session.id)));
         entry.fields.push(("version".to_owned(), json!(version)));
+        if let Some(format) = session.metadata.rich_provider {
+            entry.fields.push(("claudexApiFormat".to_owned(), json!(format)));
+        }
         if let Some(branch) = git_branch {
             entry.fields.push(("gitBranch".to_owned(), json!(branch)));
         }
@@ -6044,7 +6059,7 @@ fn first_user_text_over_turns(turns: &[RichMessage]) -> Option<String> {
         let has_tool_result = turn
             .content
             .iter()
-            .any(|block| matches!(block, ContentBlock::ToolResult(_)));
+            .any(|block| matches!(block, ContentBlock::ToolResult(_) | ContentBlock::ToolReferences { .. }));
         if turn.role == "user"
             && !has_tool_result
             && !is_local_command_turn(turn)
@@ -6241,6 +6256,151 @@ mod tests {
             text_entry.replay_blocks().0[0],
             ContentBlock::ToolResult(_)
         ));
+    }
+
+    #[test]
+    fn native_jsonl_mirror_preserves_tools_pixels_and_private_reasoning_on_resume() {
+        use crate::config::ApiFormat;
+
+        let dir = crate::test_support::tempdir();
+        let message = |role: &str, content| RichMessage {
+            role: role.into(),
+            content,
+            is_meta: None,
+        };
+        let call = |id: &str, name: &str| {
+            ContentBlock::ToolUse(ToolCall {
+                id: id.into(),
+                name: name.into(),
+                input: json!({}),
+            })
+        };
+        let image = json!({"type":"image", "source":{"type":"base64", "media_type":"image/png", "data":"iVBORw0KGgo="}});
+        let caption = json!({"type":"text", "text":"caption"});
+        let mut original = Session::new(None);
+        original.metadata.cwd = Some(dir.path().to_string_lossy().into_owned());
+        original.record_rich_provider(ApiFormat::Openai);
+        original.messages = vec![Message::user("inspect"), Message::assistant("done".into())];
+        original.rich_history = vec![
+            RichMessage::meta_user(format!(
+                "{}:\n- example\n</system-reminder>",
+                crate::session::SKILL_LISTING_REMINDER_PREFIX
+            )),
+            RichMessage::user("inspect"),
+            message(
+                "assistant",
+                vec![
+                    ContentBlock::Reasoning("private draft".into()),
+                    ContentBlock::Text("Looking for a tool.".into()),
+                    call("lookup", "ToolSearch"),
+                ],
+            ),
+            message(
+                "user",
+                vec![ContentBlock::ToolReferences {
+                    id: "lookup".into(),
+                    names: vec!["Read".into()],
+                }],
+            ),
+            message(
+                "assistant",
+                vec![
+                    call("picture", "Read"),
+                    call("command", "Bash"),
+                    call("failed", "Read"),
+                    call("echo", "mcp__test__echo"),
+                ],
+            ),
+            RichMessage::tool_results([
+                ToolResult::blocks(
+                    "picture",
+                    "Image read",
+                    vec![image.clone(), caption.clone()],
+                ),
+                ToolResult::sent("command", "ok", false),
+                ToolResult::failure("failed", "missing"),
+                ToolResult::mcp("echo", &json!([caption]), false),
+            ]),
+            message(
+                "assistant",
+                vec![
+                    ContentBlock::Reasoning("private summary".into()),
+                    ContentBlock::Text("done".into()),
+                ],
+            ),
+        ];
+
+        let file = write_legacy_transcript(&dir.path().join("legacy"), &original).unwrap();
+        let source = fs::read(&file).unwrap();
+        let mut restored = import(&file, None).unwrap();
+        assert_eq!(json!(restored.messages), json!(original.messages));
+        let record = restored
+            .transcript
+            .iter()
+            .find(|row| {
+                row.blocks
+                    .iter()
+                    .any(|b| b.tool_result_id() == Some("lookup"))
+            })
+            .unwrap();
+        assert!(record.raw["sourceToolAssistantUUID"].is_string());
+        restored.prepare_for_resume();
+        let rich = restored
+            .replay_history_for_provider(ApiFormat::Openai)
+            .unwrap();
+        let blocks: Vec<_> = rich.iter().flat_map(|row| row.content.iter()).collect();
+        assert!(blocks.iter().any(|block| matches!(block, ContentBlock::ToolReferences { id, names } if id == "lookup" && names == &["Read"])));
+        assert!(blocks.iter().any(
+            |block| matches!(block, ContentBlock::Reasoning(text) if text == "private summary")
+        ));
+        let results: Vec<_> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult(result) => Some(result.anthropic_block()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0]["tool_use_id"], "picture");
+        assert_eq!(results[0]["content"], json!([image, caption]));
+        assert!(results[0].get("is_error").is_none());
+        assert_eq!(results[1]["is_error"], false);
+        assert_eq!(results[2]["is_error"], true);
+        assert_eq!(results[3]["content"], json!([caption]));
+        assert!(
+            restored
+                .replay_history_for_provider(ApiFormat::OpenaiResponses)
+                .is_err()
+        );
+        assert_eq!(fs::read(&file).unwrap(), source);
+
+        // An unknown or mixed origin cannot authorize replay of unsigned reasoning.
+        for replacement in [Value::Null, json!("openai_responses")] {
+            let mut rows: Vec<Value> = std::str::from_utf8(&source)
+                .unwrap()
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            rows.iter_mut()
+                .find(|row| row["type"] == "assistant")
+                .unwrap()["claudexApiFormat"] = replacement;
+            let other = dir.path().join("mixed.jsonl");
+            fs::write(
+                &other,
+                rows.iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+            .unwrap();
+            let mixed = import(&other, None).unwrap();
+            assert!(mixed.metadata.rich_provider.is_none());
+            assert!(
+                mixed
+                    .replay_history_for_provider(ApiFormat::Openai)
+                    .is_err()
+            );
+        }
     }
 
     // --- existing text-only importer contract ------------------------------
