@@ -1587,10 +1587,11 @@ impl SubagentRunnerImpl {
                         false,
                     )?;
                     disposition?;
-                    if max_turns.is_some_and(|max| turns >= max) {
-                        truncated = true;
-                        break;
-                    }
+                    // A reasoning-only reply did not finish the requested
+                    // model turn. The final-answer recovery request is part
+                    // of that same turn, just like output-limit and
+                    // prompt-too-long recovery below.
+                    turns = turns.saturating_sub(1);
                     continue;
                 }
             }
@@ -5685,7 +5686,15 @@ mod tests {
         settings.api_format = ApiFormat::Openai;
         let host = Arc::new(RecordingHost::new("unexpected tool"));
         let runner = SubagentRunnerImpl::new(settings, host.clone(), dir.path().to_path_buf());
-        let outcome = runner.run(&request("return your result")).unwrap();
+        let mut req = request("return your result");
+        req.max_turns = Some(1);
+        let outcome = runner.run(&req).unwrap();
+        assert_eq!(
+            outcome.content,
+            vec![SubagentTextBlock {
+                text: "finished".into()
+            }]
+        );
         assert_eq!(outcome.last_assistant_message.as_deref(), Some("finished"));
         assert_eq!(outcome.usage.input_tokens, 25);
         assert_eq!(outcome.usage.output_tokens, 14);
