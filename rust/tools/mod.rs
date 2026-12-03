@@ -6246,6 +6246,11 @@ mod tests {
             );
             for (name, want) in LEGACY_DESCRIPTION_SHA256 {
                 let definition = definition(name, false);
+                if name == "Skill" {
+                    // Claudex advertises its skill selection and opt-out rules.
+                    assert_eq!(definition.description, skill::SKILL_DESCRIPTION);
+                    continue;
+                }
                 let description = if name == "WebSearch" {
                     web_search_description_at_capture()
                 } else {
@@ -10248,7 +10253,7 @@ mod tests {
         rows
     }
 
-    /// Every advertised description must still be legacy's captured prompt.
+    /// Compare the native descriptions with the legacy capture and the Claudex Skill prompt.
     ///
     /// This is the definition-side twin of `tests/tool_description_fixture.rs`:
     /// that fixture proves the bytes reach the request body, this one proves the
@@ -10279,11 +10284,16 @@ mod tests {
                 continue;
             }
             compared += 1;
-            if definition.description != *legacy {
+            let expected = if name == "Skill" {
+                skill::SKILL_DESCRIPTION
+            } else {
+                legacy.as_str()
+            };
+            if definition.description != expected {
                 mismatched.push(format!(
-                    "{name}: advertised {} bytes, legacy {}",
+                    "{name}: advertised {} bytes, expected {}",
                     definition.description.as_bytes().len(),
-                    legacy.as_bytes().len()
+                    expected.len()
                 ));
             }
         }
