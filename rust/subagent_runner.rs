@@ -1519,18 +1519,10 @@ impl SubagentRunnerImpl {
                 }
             }
             if search_enabled {
-                let mut names: Vec<_> = search_pool
-                    .iter()
-                    .filter(|tool| tool.deferred)
-                    .map(|tool| tool.name.as_str())
-                    .collect();
-                names.sort();
-                request_messages.insert(
-                    0,
-                    RichMessage::user(format!(
-                        "<available-deferred-tools>\n{}\n</available-deferred-tools>",
-                        names.join("\n")
-                    )),
+                crate::tool_discovery::insert_catalog(
+                    &mut request_messages,
+                    &search_pool,
+                    client.provider(),
                 );
             }
             let turn_started = Instant::now();

@@ -9,6 +9,33 @@ use crate::{
 };
 use std::collections::HashSet;
 
+/// Chat templates commonly extract an initial system message. Other adapters
+/// lift system instructions into a separate field during serialization.
+pub fn insert_catalog(
+    history: &mut Vec<RichMessage>,
+    pool: &[crate::tools::tool_search::SearchableTool],
+    provider: ProviderKind,
+) {
+    let mut names: Vec<_> = pool
+        .iter()
+        .filter(|tool| tool.deferred)
+        .map(|tool| tool.name.as_str())
+        .collect();
+    names.sort_unstable();
+    let index = if provider == ProviderKind::OpenAiChat {
+        history.iter().take_while(|m| m.role == "system").count()
+    } else {
+        0
+    };
+    let list = names.join("\n");
+    history.insert(
+        index,
+        RichMessage::meta_user(format!(
+            "<available-deferred-tools>\n{list}\n</available-deferred-tools>"
+        )),
+    );
+}
+
 pub fn discovered(messages: &[RichMessage]) -> HashSet<String> {
     messages
         .iter()

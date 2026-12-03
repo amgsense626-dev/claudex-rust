@@ -21613,21 +21613,10 @@ fn ask_rich(
             }
             request_history = registry.request_history(&request_history);
             if registry.search_enabled {
-                let mut names = registry
-                    .search_pool
-                    .iter()
-                    .filter(|tool| tool.deferred)
-                    .map(|tool| tool.name.as_str())
-                    .collect::<Vec<_>>();
-                names.sort();
-                // Legacy claude.ts:1338-1349 prepends this request-only meta
-                // message; never persist it as a visible user session turn.
-                request_history.insert(
-                    0,
-                    RichMessage::user(format!(
-                        "<available-deferred-tools>\n{}\n</available-deferred-tools>",
-                        names.join("\n")
-                    )),
+                tool_discovery::insert_catalog(
+                    &mut request_history,
+                    &registry.search_pool,
+                    client.provider(),
                 );
             }
             // ---- streaming tool executor ----------------------------------

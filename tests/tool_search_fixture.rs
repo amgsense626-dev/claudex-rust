@@ -981,6 +981,21 @@ fn openai_compat_search_call_and_resume_follow_legacy_reference_encoding() {
         };
         assert!(tool_names(&requests[0].1).contains(&"ToolSearch".to_owned()));
         assert!(!tool_names(&requests[0].1).contains(&"mcp__one__fixture_echo".to_owned()));
+        if format == "openai" {
+            for (_, body) in &requests {
+                let messages = body["messages"].as_array().unwrap();
+                assert_eq!(messages[0]["role"], "system");
+                assert!(messages[0]["content"].as_str().unwrap().contains("Claudex"));
+                assert_eq!(messages[1]["role"], "user");
+                assert!(
+                    messages[1]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("<available-deferred-tools>")
+                );
+                assert!(messages[1].to_string().contains("mcp__one__fixture_echo"));
+            }
+        }
         for index in [1, 2, 3] {
             let body = &requests[index].1;
             assert!(tool_names(body).contains(&"mcp__one__fixture_echo".to_owned()));
