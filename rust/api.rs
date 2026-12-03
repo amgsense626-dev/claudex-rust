@@ -2453,25 +2453,20 @@ impl ContextOverflow {
     }
 }
 
-impl ProviderError {
-    /// A gateway can return HTTP 502 when all generated tokens were reasoning.
-    /// Only negotiate a larger limit when the diagnostic identifies the limit
-    /// on this request and suggests increasing max_tokens.
-    fn exhausted_reasoning_limit(&self) -> Option<u32> {
-        if self.status != 502 {
-            return None;
-        }
-        let message = self.message.to_ascii_lowercase();
-        if !message.contains("whole output spent on reasoning")
-            || !message.contains("raise max_tokens")
-        {
-            return None;
-        }
-        let (_, detail) = message.split_once("the request's limit was ")?;
-        let (tokens, _) = detail.split_once(" tokens")?;
-        tokens.parse::<u32>().ok().filter(|limit| *limit > 0)
+/// Gateways report this diagnostic either as an HTTP 502 or inside a stream
+/// whose HTTP headers have already been sent. Both identify the rejected cap.
+fn exhausted_reasoning_limit(message: &str) -> Option<u32> {
+    let message = message.to_ascii_lowercase();
+    if !message.contains("whole output spent on reasoning") || !message.contains("raise max_tokens")
+    {
+        return None;
     }
+    let (_, detail) = message.split_once("the request's limit was ")?;
+    let (tokens, _) = detail.split_once(" tokens")?;
+    tokens.parse::<u32>().ok().filter(|limit| *limit > 0)
+}
 
+impl ProviderError {
     /// The typed verdict every retry/display decision reads. The legacy
     /// `class` field is kept for layout compatibility with existing
     /// constructors, but it is no longer the decision source.
@@ -3865,15 +3860,32 @@ impl std::fmt::Display for StreamOverload {
 
 impl std::error::Error for StreamOverload {}
 
-fn terminal_overload(error: &anyhow::Error) -> bool {
-    if error.downcast_ref::<StreamOverload>().is_some() {
+#[derive(Debug)]
+struct StreamReasoningLimit {
+    limit: u32,
+    before_output: bool,
+    message: String,
+}
+
+impl std::fmt::Display for StreamReasoningLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for StreamReasoningLimit {}
+
+// The request retry loop has already decided whether this failure can be
+// recovered. Starting a fresh non-streaming request would reset that decision.
+fn skip_stream_fallback(error: &anyhow::Error) -> bool {
+    if error.is::<StreamOverload>() || error.is::<StreamReasoningLimit>() {
         return true;
     }
     if find_typed::<ProviderError>(error).is_some_and(|error| error.kind().is_overload()) {
         return true;
     }
     if let Some(iteration) = error.downcast_ref::<StreamIterationFailure>() {
-        return terminal_overload(&iteration.0);
+        return skip_stream_fallback(&iteration.0);
     }
     false
 }
@@ -4681,11 +4693,18 @@ impl ApiClient {
         &self,
         model: &str,
         current: u32,
+        body: &Value,
+        previous_override: Option<u32>,
         extra: &serde_json::Map<String, Value>,
         cancel: &CancellationToken,
     ) -> Option<u32> {
+        let sent_limit = ["max_output_tokens", "max_completion_tokens", "max_tokens"]
+            .iter()
+            .find_map(|key| body[*key].as_u64());
         if !matches!(self.kind, ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses)
             || cancel.is_cancelled()
+            || previous_override.is_some()
+            || sent_limit != Some(u64::from(current))
             || self.configured_compat_output_limit().is_some()
             || ["model", "max_tokens", "max_completion_tokens", "max_output_tokens"]
                 .iter()
@@ -5310,7 +5329,7 @@ impl ApiClient {
         let outcome = self.try_stream(messages, cancel, &mut emit);
         let outcome = match outcome {
             Ok(text) => Ok(text),
-            Err(error) if terminal_overload(&error) => Err(error),
+            Err(error) if skip_stream_fallback(&error) => Err(error),
             Err(error) => match self.nonstreaming_text_fallback(messages, cancel) {
                 Some(Ok(text)) => Ok(text),
                 // Same diagnostic rule as `stream_rich`: when recovery fails,
@@ -5397,7 +5416,7 @@ impl ApiClient {
                         state.accept(&frame, emit)
                     });
                     if let Err(error) = accepted {
-                        if !error.is::<StreamOverload>() && !state.emitted_any_content() && is_retryable_stream_error(&error) {
+                        if !skip_stream_fallback(&error) && !state.emitted_any_content() && is_retryable_stream_error(&error) {
                             retry_reason = Some(error.to_string());
                             return Ok(ChunkFlow::Stop);
                         }
@@ -5736,7 +5755,7 @@ impl ApiClient {
         let outcome = self.try_stream_rich(messages, options, cancel, &mut emit);
         let outcome = match outcome {
             Ok(turn) => Ok(turn),
-            Err(error) if terminal_overload(&error) => Err(error),
+            Err(error) if skip_stream_fallback(&error) => Err(error),
             Err(error) => {
                 // Legacy seeds the non-streaming retry with
                 // `initialConsecutive529Errors: is529Error(streamingError) ? 1 : 0`
@@ -5840,7 +5859,7 @@ impl ApiClient {
                                 |frame| state.accept(frame, emit),
                             );
                             if let Err(error) = accepted {
-                                if !error.is::<StreamOverload>()
+                                if !skip_stream_fallback(&error)
                                     && !state.emitted_any_content()
                                     && is_retryable_stream_error(&error)
                                 {
@@ -5917,7 +5936,7 @@ impl ApiClient {
         // `stream_rich` distinguish legacy's iteration-catch fallback from a
         // creation error the outer catch rethrows (`claude.ts:2600-2720`).
         match outcome {
-            Err(error) if started && !terminal_overload(&error) => {
+            Err(error) if started && !skip_stream_fallback(&error) => {
                 Err(StreamIterationFailure(error).into())
             }
             other => other,
@@ -6165,19 +6184,19 @@ impl ApiClient {
                     }
                 };
                 if let Some(delay) = status_retry {
-                    if let Some(limit) = error.exhausted_reasoning_limit() {
-                        let sent_limit = ["max_output_tokens", "max_completion_tokens", "max_tokens"]
-                            .iter()
-                            .find_map(|key| body[*key].as_u64());
-                        // A previous correction, including a context-overflow
-                        // reduction, already chose this request's new ceiling.
-                        if max_tokens_override.is_some() || sent_limit != Some(u64::from(limit)) {
-                            return Err(error.into());
-                        }
-                        let next =
-                            self.reasoning_retry_output_limit(&active_model, limit, &extra, cancel);
+                    if inspect_reasoning_limit
+                        && let Some(limit) = exhausted_reasoning_limit(&error.message)
+                    {
+                        let next = self.reasoning_retry_output_limit(
+                            &active_model,
+                            limit,
+                            body,
+                            max_tokens_override,
+                            &extra,
+                            cancel,
+                        );
                         cancel.check()?;
-                        let Some(next) = next.filter(|next| *next > limit) else {
+                        let Some(next) = next else {
                             return Err(error.into());
                         };
                         // Retry this HTTP request only. Already executed tool calls
@@ -6299,10 +6318,37 @@ impl ApiClient {
                 }
                 return Err(error.into());
             }
+            // Once a streaming response has started, only its body can report
+            // the upstream failure. Keep the retry directives from the headers.
+            let stream_headers = stream.then(|| response.headers().clone());
             match consume(response, cancel) {
                 Ok(Attempt::Done(value)) => return Ok(value),
                 Ok(Attempt::Retry(reason)) => last_reason = Some(reason),
                 Err(error) => {
+                    if let Some(exhausted) = error.downcast_ref::<StreamReasoningLimit>() {
+                        cancel.check()?;
+                        let delay = stream_headers.as_ref().and_then(|headers| {
+                            self.plan_status_retry(StatusCode::BAD_GATEWAY, headers, attempt)
+                        });
+                        let Some(delay) = delay.filter(|_| exhausted.before_output) else {
+                            return Err(error);
+                        };
+                        let next = self.reasoning_retry_output_limit(
+                            &active_model,
+                            exhausted.limit,
+                            body,
+                            max_tokens_override,
+                            &extra,
+                            cancel,
+                        );
+                        cancel.check()?;
+                        let Some(next) = next else {
+                            return Err(error);
+                        };
+                        max_tokens_override = Some(next);
+                        cancellable_wait(delay, cancel)?;
+                        continue;
+                    }
                     let Some(overload) = error.downcast_ref::<StreamOverload>() else {
                         return Err(error);
                     };
@@ -6473,6 +6519,21 @@ impl ApiClient {
     ) -> Result<()> {
         let overload = frame.is_overload();
         accept(frame).map_err(|error| {
+            if matches!(self.kind, ProviderKind::OpenAiChat | ProviderKind::OpenAiResponses) {
+                let message = error.to_string();
+                if let Some(limit) = message
+                    .strip_prefix("provider SSE error: ")
+                    .or_else(|| message.strip_prefix("Responses failed: "))
+                    .and_then(exhausted_reasoning_limit)
+                {
+                    return StreamReasoningLimit {
+                        limit,
+                        before_output: !emitted,
+                        message,
+                    }
+                    .into();
+                }
+            }
             if overload {
                 StreamOverload {
                     reason: error.to_string(),
