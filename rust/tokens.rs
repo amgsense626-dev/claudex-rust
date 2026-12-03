@@ -98,6 +98,61 @@ impl std::fmt::Display for ReportedOutputUsage {
     }
 }
 
+/// Usage of completed main-model responses to one user prompt, including
+/// tool rounds. Transport attempts that never return usage are not estimated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PromptOutputUsage {
+    responses: u32,
+    reasoning_tokens: u64,
+    reasoning_reports: u32,
+    output_tokens: u64,
+    output_reports: u32,
+}
+
+impl PromptOutputUsage {
+    pub(crate) fn record(&mut self, usage: Option<&Value>) {
+        let latest = ReportedOutputUsage::from_usage(usage);
+        self.responses = self.responses.saturating_add(1);
+        if let Some(count) = latest.reasoning {
+            self.reasoning_tokens = self.reasoning_tokens.saturating_add(count);
+            self.reasoning_reports = self.reasoning_reports.saturating_add(1);
+        }
+        if let Some(count) = latest.output {
+            self.output_tokens = self.output_tokens.saturating_add(count);
+            self.output_reports = self.output_reports.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn multiple(self) -> Option<Self> {
+        (self.responses > 1).then_some(self)
+    }
+
+    pub(crate) fn status(self, latest: ReportedOutputUsage) -> String {
+        let mut line = latest.to_string();
+        if self.responses > 1 {
+            let metric = |name: &str, total, reported| {
+                if reported == 0 {
+                    format!("no {name} count")
+                } else if reported == self.responses {
+                    format!("{total} {name} tokens")
+                } else {
+                    format!(
+                        "{total} {name} tokens ({reported}/{} reported)",
+                        self.responses
+                    )
+                }
+            };
+            line.push_str(&format!(
+                "\nAcross {} main-model responses, the provider reported {} and {}.",
+                self.responses,
+                metric("reasoning", self.reasoning_tokens, self.reasoning_reports),
+                metric("output", self.output_tokens, self.output_reports),
+            ));
+        }
+        line
+    }
+}
+
 /// `SYNTHETIC_MODEL` (`src/utils/messages.ts:300`).
 pub const SYNTHETIC_MODEL: &str = "<synthetic>";
 
@@ -502,6 +557,25 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn prompt_usage_reports_partial_coverage_across_tool_rounds() {
+        let mut usage = PromptOutputUsage::default();
+        usage.record(Some(
+            &json!({"output_tokens":70,"output_tokens_details":{"reasoning_tokens":0}}),
+        ));
+        assert!(usage.multiple().is_none());
+        usage.record(Some(&json!({"completion_tokens":12})));
+        let latest = ReportedOutputUsage::from_usage(Some(&json!({"completion_tokens":12})));
+        let status = usage.status(latest);
+        assert!(status.contains("0 reasoning tokens (1/2 reported) and 82 output tokens"));
+        usage.record(None);
+        assert!(
+            usage
+                .status(latest)
+                .contains("0 reasoning tokens (1/3 reported) and 82 output tokens (2/3 reported)")
+        );
     }
 
     fn usage() -> Value {

@@ -117,6 +117,7 @@ struct State {
     enabled: Option<bool>,
     sent: Option<EffortReport>,
     last_usage: crate::tokens::ReportedOutputUsage,
+    prompt_usage: crate::tokens::PromptOutputUsage,
 }
 
 impl State {
@@ -161,8 +162,14 @@ impl PendingEffort {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    pub(crate) fn record_usage(&self, usage: Option<&serde_json::Value>) {
-        self.state().last_usage = crate::tokens::ReportedOutputUsage::from_usage(usage);
+    pub(crate) fn record_usage(
+        &self,
+        usage: Option<&serde_json::Value>,
+        prompt: crate::tokens::PromptOutputUsage,
+    ) {
+        let mut state = self.state();
+        state.last_usage = crate::tokens::ReportedOutputUsage::from_usage(usage);
+        state.prompt_usage = prompt;
     }
 
     pub(crate) fn refresh(&self, mirror: EffortMirror) {
@@ -180,7 +187,8 @@ impl PendingEffort {
                 if let Some(sent) = &state.sent {
                     text.push_str(&format!(" · last sent at check: {}", sent.label()));
                 }
-                text.push_str(&format!("\n{}", state.last_usage));
+                text.push('\n');
+                text.push_str(&state.prompt_usage.status(state.last_usage));
                 return text;
             }
             "unset" => state.levels.push_back("auto"),
@@ -369,14 +377,17 @@ mod tests {
     fn busy_effort_status_reports_only_the_latest_available_usage() {
         let host = PendingEffort::default();
         host.refresh(mirror("enabled", None, false));
-        host.record_usage(Some(&serde_json::json!({
-            "completion_tokens":11,"completion_tokens_details":{"reasoning_tokens":7}
-        })));
+        host.record_usage(
+            Some(&serde_json::json!({
+                "completion_tokens":11,"completion_tokens_details":{"reasoning_tokens":7}
+            })),
+            Default::default(),
+        );
         assert!(
             host.command("status")
                 .contains("7 reasoning tokens out of 11 output tokens")
         );
-        host.record_usage(None);
+        host.record_usage(None, Default::default());
         assert!(
             host.command("status")
                 .contains("No provider-reported output or reasoning usage")

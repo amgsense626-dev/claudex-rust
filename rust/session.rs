@@ -598,6 +598,8 @@ pub struct SessionMetadata {
     /// after a resume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_usage: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) last_prompt_output_usage: Option<crate::tokens::PromptOutputUsage>,
     /// Bookkeeping for the user-visible legacy JSONL mirror: number of lines
     /// the mirror held when it was last written (the trailing `last-prompt`
     /// metadata line included). `None` on sessions that were never mirrored.

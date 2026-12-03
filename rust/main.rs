@@ -369,7 +369,8 @@ fn busy_effort_mirror(
 fn refresh_busy_effort(client: &ApiClient, registry: &ToolRegistry) {
     if let Some(live) = &registry.live_controls {
         live.effort.refresh(busy_effort_mirror(client, registry));
-        live.effort.record_usage(registry.last_usage.as_ref());
+        live.effort
+            .record_usage(registry.last_usage.as_ref(), registry.prompt_usage);
     }
 }
 
@@ -7077,7 +7078,7 @@ fn handle_action(
         }
         slash::Action::Effort(argument) => {
             let argument = argument.trim();
-            const USAGE: &str = "Usage: /effort [none|low|medium|high|max|auto|status]\nUse /effort status to see the active request setting and the last reported response usage. With auto, the provider chooses the level.";
+            const USAGE: &str = "Usage: /effort [none|low|medium|high|max|auto|status]\nUse /effort status to see the active setting and reported token usage for the last response and its tool rounds. With auto, the provider chooses the level.";
             let lower = argument.to_ascii_lowercase();
             let env = model_runtime::EffortEnv::from_env();
             let describe = |registry: &ToolRegistry| {
@@ -7096,7 +7097,9 @@ fn handle_action(
                     "Effort setting: {} (session preference).\n{}\n{}",
                     models.app_effort_level().as_deref().unwrap_or("auto"),
                     describe(registry),
-                    tokens::ReportedOutputUsage::from_usage(registry.last_usage.as_ref())
+                    registry.prompt_usage.status(tokens::ReportedOutputUsage::from_usage(
+                        registry.last_usage.as_ref()
+                    ))
                 ),
                 "auto" | "unset" => {
                     models.set_effort_level(options, None)?;
@@ -7394,6 +7397,9 @@ fn handle_action(
             // so nothing from the old session survives into the new one.
             end_queue_audit_session(queue);
             state.clear_conversation(messages, &mut registry.history)?;
+            registry.prompt_usage = Default::default();
+            registry.last_usage = None;
+            registry.last_input_tokens = None;
             bind_queue_audit(queue, state);
             if state.locator.is_none() {
                 bind_session_task_outputs(registry, state)?;
@@ -10491,6 +10497,9 @@ fn resolve_main_thread_agent(
 /// `session::RestoredSkillState` and `session::restore_agent_from_session` for
 /// the audited transforms and the exact consumer gap.
 fn apply_restored_session_state(registry: &mut ToolRegistry, session: Option<&Session>) {
+    registry.prompt_usage = session
+        .and_then(|session| session.metadata.last_prompt_output_usage)
+        .unwrap_or_default();
     let Some(session) = session else {
         return;
     };
@@ -12104,9 +12113,9 @@ fn record_local_command(
         history.push(RichMessage::user(output_message));
     }
 
-    if let Err(error) =
-        state.update_with_provider(messages, &history, None, registry.last_usage.clone())
-    {
+    if let Err(error) = state.update_with_provider(
+        messages, &history, None, registry.last_usage.clone(), registry.prompt_usage,
+    ) {
         registry.history = previous_history;
         return Err(error);
     }
@@ -12171,9 +12180,9 @@ fn run_bash_mode_prompt(
     ] {
         history.push(RichMessage::user(text));
     }
-    if let Err(error) =
-        state.update_with_provider(messages, &history, None, registry.last_usage.clone())
-    {
+    if let Err(error) = state.update_with_provider(
+        messages, &history, None, registry.last_usage.clone(), registry.prompt_usage,
+    ) {
         messages.truncate(base);
         registry.history = previous_history;
         return Err(error);
@@ -12513,6 +12522,7 @@ fn ask_with_cancel_and_sdk_permission(
                 &mut rollback_len,
             )
         } else {
+            registry.prompt_usage = Default::default();
             client
                 .send_cancelable(&registry.request_messages(messages), &cancel)
                 .and_then(|answer| {
@@ -12532,6 +12542,7 @@ fn ask_with_cancel_and_sdk_permission(
                         &history,
                         None,
                         registry.last_usage.clone(),
+                        registry.prompt_usage,
                     ) {
                         messages.pop();
                         return Err(error);
@@ -12568,6 +12579,7 @@ fn ask_with_cancel_and_sdk_permission(
                     &registry.history,
                     None,
                     registry.last_usage.clone(),
+                    registry.prompt_usage,
                 ) {
                     eprintln!("claudex: could not record the interrupted turn: {error}");
                 }
@@ -12849,6 +12861,7 @@ struct ToolRegistry {
     /// The `token_usage` attachment wants the SUM with the cache and output
     /// halves, which is why the whole object is retained rather than re-derived.
     last_usage: Option<serde_json::Value>,
+    prompt_usage: tokens::PromptOutputUsage,
     /// The saved cost state restored by `restoreCostStateForSession`
     /// (`src/cost-tracker.ts:130-138`). Legacy's restore writes the process
     /// accumulator, which this port cannot reach from `main.rs`; the spend cap
@@ -14573,6 +14586,7 @@ impl ToolRegistry {
             sdk_url: options.sdk_url_enabled(),
             last_input_tokens: None,
             last_usage: None,
+            prompt_usage: Default::default(),
             restored_cost: None,
             output_style_setting,
             budget: tools::tool_result_budget::BudgetSession {
@@ -21430,6 +21444,7 @@ fn ask_rich(
     // present rather than omitted (PROTO-013).
     initial_stats.permission_denials = Some(Vec::new());
     let mut tx = OutputTransaction::with_stats(writer, &mut stdout, initial_stats);
+    registry.prompt_usage = Default::default();
     let outcome = (|| -> Result<()> {
         // Legacy enforces `maxTurns` only when the caller supplied it. With no
         // ceiling the loop ends when the model stops requesting tools. Schema
@@ -21649,7 +21664,7 @@ fn ask_rich(
             // is reconciled against this set once the request returns.
             let mut streamed_calls = std::collections::HashSet::new();
             if let Some(live) = &registry.live_controls {
-                live.effort.record_usage(registry.last_usage.as_ref());
+                live.effort.record_usage(registry.last_usage.as_ref(), registry.prompt_usage);
                 live.effort
                     .begin_request(busy_effort_mirror(client, registry), &mut options);
             }
@@ -21882,6 +21897,10 @@ fn ask_rich(
                 }
             };
             let mut turn = turn;
+            registry.prompt_usage.record(turn.usage.as_ref());
+            if let Some(live) = &registry.live_controls {
+                live.effort.record_usage(turn.usage.as_ref(), registry.prompt_usage);
+            }
             registry.sync_model_hooks(client);
             // A 529/model fallback can swap the client mid-turn; legacy's
             // assistant message reports the model the API actually answered
@@ -22004,9 +22023,6 @@ fn ask_rich(
             }
             registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
             registry.last_usage = turn.usage.clone();
-            if let Some(live) = &registry.live_controls {
-                live.effort.record_usage(registry.last_usage.as_ref());
-            }
             // `src/query.ts:1001-1008` — the post-sampling hook point. The
             // assistant turn exists and its usage is recorded, but no tool has
             // run and the message is not yet committed to the transcript: the
@@ -22030,6 +22046,7 @@ fn ask_rich(
                     &history,
                     Some(client.api_format()),
                     registry.last_usage.clone(),
+                    registry.prompt_usage,
                 ) {
                     messages.pop();
                     return Err(error);
@@ -22147,6 +22164,7 @@ fn ask_rich(
                         &history,
                         Some(client.api_format()),
                         registry.last_usage.clone(),
+                        registry.prompt_usage,
                     ) {
                         messages.pop();
                         return Err(error);
@@ -22571,6 +22589,7 @@ fn ask_rich(
                 &recovered.rich_history,
                 Some(client.api_format()),
                 registry.last_usage.clone(),
+                registry.prompt_usage,
             ) {
                 return error.context(format!(
                     "could not save completed tool results: {save_error:#}"
@@ -22966,6 +22985,7 @@ impl SessionState {
         rich_history: &[RichMessage],
         provider: Option<ApiFormat>,
         last_usage: Option<serde_json::Value>,
+        prompt_usage: tokens::PromptOutputUsage,
     ) -> Result<()> {
         // L7plan: drain ExitPlanMode's queued plan snapshots (fired from
         // `tools::plan_mode::exit` after the edited-plan write,
@@ -22983,6 +23003,7 @@ impl SessionState {
             // are what `restoreCostStateForSession` and
             // `tokenCountFromLastAPIResponse` read on the next resume.
             updated.record_last_usage(last_usage);
+            updated.metadata.last_prompt_output_usage = prompt_usage.multiple();
             updated.record_cost_state();
             if let Some(provider) = provider {
                 updated.record_rich_provider(provider);
@@ -23400,6 +23421,7 @@ mod command_queue_turn_tests {
             sdk_url: false,
             last_input_tokens: None,
             last_usage: None,
+            prompt_usage: Default::default(),
             restored_cost: None,
             // No settings document in the unit-test doubles, so this is
             // legacy's `undefined` — the producer folds it to "default" and

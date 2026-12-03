@@ -1001,35 +1001,93 @@ fn busy_effort_reaches_an_agent_launched_after_the_keypress() {
 
 #[test]
 fn effort_status_shows_the_last_response_usage_without_sending_a_query() {
+    const SESSION: &str = "77bf3f37-3684-4a4e-848d-ef0f0fe43823";
+    const LATEST: &str = "0 reasoning tokens out of 112 output tokens";
+    const TOTAL: &str = "4550 reasoning tokens and 8159 output tokens";
     let server = ScriptedProvider::with_responses(
         TcpListener::bind("127.0.0.1:0").unwrap(),
-        vec![ScriptedReply::ok(serde_json::json!({
-            "choices": [{"message": {"role": "assistant", "content": "RECEIPT-READY"}, "finish_reason": "stop"}],
-            "usage": {"completion_tokens": 112, "completion_tokens_details": {"reasoning_tokens": 0}}
-        }))],
+        vec![
+            ScriptedReply::ok(serde_json::json!({
+                "choices": [{"message":{"tool_calls":[{"id":"write","type":"function","function":{
+                    "name":"Write", "arguments":r#"{"file_path":"receipt.txt","content":"saved"}"#
+                }}]}, "finish_reason":"tool_calls"}],
+                "usage":{"completion_tokens":8047, "completion_tokens_details":{"reasoning_tokens":4550}}
+            })),
+            ScriptedReply::ok(serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "RECEIPT-READY"}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 112, "completion_tokens_details": {"reasoning_tokens": 0}}
+            })),
+        ],
     );
     let (cwd, config) = fixture("effort-response-usage", &server.address);
-    let (mut session, mut cap) = start(&cwd, &config, &["--effort", "high"], "auto");
+    let (mut session, mut cap) = start(
+        &cwd,
+        &config,
+        &[
+            "--session-id",
+            SESSION,
+            "--effort",
+            "high",
+            "--tools",
+            "Write",
+            "--permission-mode",
+            "acceptEdits",
+        ],
+        "auto",
+    );
     cap.wait(&mut session, "initial composer", |view| {
-        view.contains(PROMPT_FOOTER)
+        view.contains("accept edits on") && composer_row(view, '❯', "")
     });
-    submit(&mut session, &mut cap, "Hello");
+    submit(&mut session, &mut cap, "Write receipt.txt and confirm");
     let body = live_request(&server, &mut session, &mut cap, "high-effort query");
     fields(&body, Some("high"), true);
+    let confirm = live_request(&server, &mut session, &mut cap, "write receipt");
+    assert!(
+        confirm["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool_call_id"] == "write")
+    );
     cap.wait(&mut session, "provider reply", |view| {
         view.contains("RECEIPT-READY") && composer_row(view, '❯', "")
     });
+    let session_file = config.join("data/sessions").join(format!("{SESSION}.json"));
+    let saved = read_json(&session_file);
+    let recorded = &saved["metadata"]["last_prompt_output_usage"];
+    assert_eq!(recorded["responses"], 2);
+    assert_eq!(recorded["reasoning_tokens"], 4550);
+    assert_eq!(recorded["output_tokens"], 8159);
+    assert_eq!(std::fs::read_to_string(cwd.join("receipt.txt")).unwrap(), "saved");
     submit(&mut session, &mut cap, "/effort status");
     cap.wait(
         &mut session,
         "requested effort and reported usage",
         |view| {
             view.contains("Request effort: high")
-                && view.contains("0 reasoning tokens out of 112 output tokens")
+                && view.contains(LATEST)
+                && view.contains(TOTAL)
                 && composer_row(view, '❯', "")
         },
     );
     exit(&mut session, cap);
+    // Use the file captured before the local command so the new process has
+    // no earlier status output in its transcript to satisfy the assertions.
+    for older_format in [false, true] {
+        let mut record = saved.clone();
+        if older_format {
+            record["metadata"].as_object_mut().unwrap().remove("last_prompt_output_usage");
+        }
+        std::fs::write(&session_file, serde_json::to_vec(&record).unwrap()).unwrap();
+        let (mut resumed, mut capture) = start(&cwd, &config, &["--resume", SESSION], "auto");
+        capture.wait(&mut resumed, "resumed composer", |view| composer_row(view, '❯', ""));
+        submit(&mut resumed, &mut capture, "/effort status");
+        let view = capture.wait(&mut resumed, "reported usage after resume", |view| {
+            view.contains(LATEST) && composer_row(view, '❯', "")
+        });
+        assert_eq!(view.contains(TOTAL), !older_format, "{view}");
+        exit(&mut resumed, capture);
+    }
     assert_no_prompt_request(&server, "after reading the reported reasoning usage");
 }
 
