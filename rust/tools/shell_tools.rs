@@ -2757,8 +2757,8 @@ fn run_prepared_shell(
                 strip_verbatim_prefix(&original).display()
             )
         });
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = decode_shell_output(&output.stdout);
+    let stderr = decode_shell_output(&output.stderr);
     // Legacy hands `trackGitOperations` a single string: `result.stdout`
     // (`BashTool.tsx:683`, `PowerShellTool.tsx:504`), which for both shells
     // already contains stderr because the two share one descriptor — "stderr is
@@ -3304,7 +3304,98 @@ fn read_output_prefix(path: &Path, limit: usize) -> Option<String> {
     let file = fs::File::open(path).ok()?;
     let mut bytes = Vec::new();
     file.take(limit as u64).read_to_end(&mut bytes).ok()?;
-    Some(String::from_utf8_lossy(&bytes).into_owned())
+    Some(decode_shell_output(&bytes))
+}
+
+/// Decode one captured shell stream into model-facing text.
+///
+/// `String::from_utf8_lossy` was the whole story before this function, and it
+/// is the wrong answer twice on this host:
+///
+/// * **UTF-16.** PowerShell 5.1's `Out-File`/`Set-Content` default is
+///   UTF-16LE, and a child that writes UTF-16 to its stdout (including
+///   `powershell.exe` under some hosts) hands us code units with a `0x00` in
+///   every other byte. Lossy decoding turns those into one U+FFFD per byte, so
+///   the model receives `G\0e\0t\0…`-shaped mojibake it cannot read.
+///   Alternatively — because NUL *is* valid UTF-8 — the NULs are preserved and
+///   the text reaches the model with embedded `\0`s.
+/// * **OEM code page.** Windows PowerShell 5.1 writes redirected output in the
+///   console's active code page (typically CP437/CP850/CP936/CP1251), not UTF-8,
+///   so every non-ASCII character of a native command's output is destroyed.
+///   This function cannot remap an arbitrary OEM page without a table, so it
+///   degrades to the lossy form there; the UTF-16 path is the part it fixes
+///   exactly. See the round-01 report for the remaining OEM gap.
+///
+/// Detection is BOM first (definitive), then a byte-distribution test that only
+/// runs when the stream actually contains a NUL — which is what keeps ordinary
+/// UTF-8 (including text with a stray NUL) untouched.
+pub(crate) fn decode_shell_output(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16_units(
+            rest.chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+        );
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16_units(
+            rest.chunks_exact(2)
+                .map(|pair| u16::from_be_bytes([pair[0], pair[1]])),
+        );
+    }
+    if bytes.contains(&0)
+        && let Some(little_endian) = utf16_byte_order_hint(bytes)
+    {
+        return if little_endian {
+            decode_utf16_units(
+                bytes
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+            )
+        } else {
+            decode_utf16_units(
+                bytes
+                    .chunks_exact(2)
+                    .map(|pair| u16::from_be_bytes([pair[0], pair[1]])),
+            )
+        };
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// `Some(true)` for UTF-16LE, `Some(false)` for UTF-16BE, `None` when the NUL
+/// distribution does not look like UTF-16 at all.
+///
+/// Latin text in UTF-16 has a zero high byte for every character, so a quarter
+/// of the code units is already a very strong signal; binary noise rarely
+/// reaches it, and a stream with no NULs never gets here.
+fn utf16_byte_order_hint(bytes: &[u8]) -> Option<bool> {
+    if bytes.len() < 4 || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let units = bytes.len() / 2;
+    let low_zeros = bytes.iter().step_by(2).filter(|byte| **byte == 0).count();
+    let high_zeros = bytes
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .filter(|byte| **byte == 0)
+        .count();
+    let threshold = units.div_ceil(4);
+    match (high_zeros >= threshold, low_zeros >= threshold) {
+        // A zero every other byte starting at the high byte: little-endian.
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
+    }
+}
+
+fn decode_utf16_units(units: impl Iterator<Item = u16>) -> String {
+    char::decode_utf16(units)
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 /// `extractBaseCommand` (`src/tools/PowerShellTool/commandSemantics.ts:114-128`):
@@ -5981,6 +6072,56 @@ mod tests {
                 "{invalid} must be rejected"
             );
         }
+    }
+
+    /// A captured stream is decoded as the text the child actually produced.
+    ///
+    /// `from_utf8_lossy` alone answers with one U+FFFD per byte for UTF-16
+    /// (PowerShell 5.1's `Out-File` default, and any child that writes UTF-16 to
+    /// a redirected stdout) and destroys every non-ASCII byte of OEM-code-page
+    /// output. This pins the UTF-16 half, which is decodable exactly.
+    #[test]
+    fn shell_output_decoding_handles_utf16_and_utf8() {
+        // Plain UTF-8 is returned unchanged, NUL-free.
+        assert_eq!(decode_shell_output(b"ls -la\n"), "ls -la\n");
+        assert_eq!(
+            decode_shell_output("héllo wörld\n".as_bytes()),
+            "héllo wörld\n"
+        );
+        assert_eq!(decode_shell_output(b""), "");
+
+        // UTF-16LE with BOM (`Out-File -Encoding unicode`).
+        let mut le = vec![0xFF, 0xFE];
+        for unit in "Get-ChildItem".encode_utf16() {
+            le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_shell_output(&le), "Get-ChildItem");
+
+        // UTF-16BE with BOM.
+        let mut be = vec![0xFE, 0xFF];
+        for unit in "Get-ChildItem".encode_utf16() {
+            be.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(decode_shell_output(&be), "Get-ChildItem");
+
+        // BOM-less UTF-16LE, which is what a raw `WriteAllText(..., Unicode)`
+        // without a preamble produces: the NUL distribution is the only signal.
+        let mut bare_le = Vec::new();
+        for unit in "C:\\用户\\文档".encode_utf16() {
+            bare_le.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_shell_output(&bare_le), "C:\\用户\\文档");
+
+        // A lone surrogate becomes U+FFFD instead of a panic or a dropped byte.
+        assert_eq!(
+            decode_shell_output(&[0xFF, 0xFE, 0x00, 0xD8, 0x41, 0x00]),
+            "\u{FFFD}A"
+        );
+
+        // Invalid UTF-8 that is not UTF-16 still degrades lossily rather than
+        // being misread as UTF-16.
+        let lossy = decode_shell_output(&[0x41, 0x80, 0x42]);
+        assert!(lossy.starts_with('A') && lossy.ends_with('B'), "{lossy:?}");
     }
 
     #[test]

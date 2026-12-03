@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
+use std::time::Duration;
 
 /// Reply the mock sends for a `Write` tool call.
 const TOOL_INPUT: &str = r#"{"file_path":"__TARGET__","content":"written-by-mock\n"}"#;
@@ -45,6 +46,20 @@ struct Mock {
     _thread: thread::JoinHandle<()>,
     port: u16,
     bodies: mpsc::Receiver<String>,
+}
+
+/// Wait for one recorded request without hanging a broken run forever.
+///
+/// The mock's `accept()` is already bounded by the process ending, but a
+/// regression that stops the CLI after the first turn leaves `recv()` blocked
+/// forever and takes the whole suite down with it. A bounded wait turns that
+/// into the fixture's own FAIL-not-skip diagnostic.
+fn next_body(mock: &Mock, turn: &str) -> String {
+    mock.bodies
+        .recv_timeout(Duration::from_secs(45))
+        .unwrap_or_else(|error| {
+            panic!("{turn}: no request reached the provider mock within 45s: {error}")
+        })
 }
 
 fn start_mock(target: &Path) -> Mock {
@@ -275,8 +290,8 @@ fn the_tool_result_is_sent_back_to_the_provider() {
     args.extend_from_slice(BASE_ARGS);
     let _ = run_against(mock.port, &dir, &args);
 
-    let first = mock.bodies.recv().expect("first request");
-    let second = mock.bodies.recv().expect("second request");
+    let first = next_body(&mock, "first request");
+    let second = next_body(&mock, "second request");
     let second: Value = serde_json::from_str(&second).expect("second body is JSON");
     let messages = second["messages"].as_array().expect("messages array");
     let result = messages
@@ -355,10 +370,13 @@ fn the_streamed_path_runs_the_same_tool_loop() {
         Some("written-by-mock\n"),
         "the streamed tool_use must have produced the file"
     );
-    let bodies: Vec<Value> = [mock.bodies.recv(), mock.bodies.recv()]
-        .into_iter()
-        .map(|body| serde_json::from_str::<Value>(&body.expect("body")).expect("JSON"))
-        .collect();
+    let bodies: Vec<Value> = [
+        next_body(&mock, "first request"),
+        next_body(&mock, "second request"),
+    ]
+    .into_iter()
+    .map(|body| serde_json::from_str::<Value>(&body).expect("JSON"))
+    .collect();
     assert_eq!(
         bodies[0]["stream"].as_bool(),
         Some(true),

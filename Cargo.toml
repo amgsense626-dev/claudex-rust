@@ -7,8 +7,7 @@ description = "A Rust CLI for Anthropic and OpenAI-compatible conversations"
 authors = ["Claudex contributors"]
 readme = "README.md"
 license-file = "LICENSE"
-homepage = "https://docs.rs/claudex"
-repository = "https://github.com/claudex/claudex"
+repository = "https://github.com/amgsense626-dev/claudex-rust"
 documentation = "https://docs.rs/claudex"
 keywords = ["cli", "anthropic", "openai", "terminal"]
 categories = ["command-line-utilities"]
@@ -49,6 +48,19 @@ debug = 1
 
 [profile.test.package."*"]
 debug = false
+
+[features]
+# Enables the synthetic hot-path probes in `rust/perf/hot_paths.rs`.
+#
+# The probes reference binary-crate modules (`crate::api`, `crate::compact`,
+# ...), so they only compile from `rust/main.rs`. They are feature-gated
+# instead of `cfg(test)`-only because `tests/perf_diagnostics.rs` mounts
+# `rust/perf/mod.rs` into a separate test crate whose root has none of those
+# modules; leaving them enabled there broke `cargo check --tests`.
+#
+# Run them with:
+#   cargo test --bin claudex --features hot-path-probes perf::hot_paths
+hot-path-probes = []
 
 [dependencies]
 anyhow = "1"

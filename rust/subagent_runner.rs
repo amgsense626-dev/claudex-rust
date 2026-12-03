@@ -288,16 +288,19 @@ where
         .or_else(|| error.chain().find_map(|cause| cause.downcast_ref::<T>()))
 }
 
-/// Whether this outcome stopped at `max_turns` instead of the model finishing.
+/// Whether this outcome stopped at a run cap instead of the model finishing.
 ///
 /// The marker lives in `content` because [`SubagentOutcome`] carries no
 /// truncation flag; a parent that wants a structured answer can use this
-/// helper rather than matching text itself.
+/// helper rather than matching text itself. Both cap markers count: `max_turns`
+/// ([`crate::agents::SUBAGENT_TRUNCATED_MARKER`]) and a run budget such as the
+/// tool-call cap ([`crate::agents::SUBAGENT_BUDGET_MARKER`]).
 pub fn outcome_is_truncated(outcome: &SubagentOutcome) -> bool {
     outcome.content.iter().any(|block| {
         block
             .text
             .contains(crate::agents::SUBAGENT_TRUNCATED_MARKER)
+            || block.text.contains(crate::agents::SUBAGENT_BUDGET_MARKER)
     })
 }
 
@@ -1468,6 +1471,15 @@ impl SubagentRunnerImpl {
         let mut usage = SubagentUsage::default();
         let mut assistant_texts: Vec<Vec<SubagentTextBlock>> = Vec::new();
         let mut truncated = false;
+        // Which cap marker the final report carries when `truncated` is set: the
+        // `max_turns` one by default, the run-budget one when a tool-call budget
+        // ended the batch.
+        let mut truncation_marker = crate::agents::SUBAGENT_TRUNCATED_MARKER;
+        // Set when a run budget (today: the tool-call cap) ended the batch: the
+        // remaining calls of that batch were answered with synthetic failures so
+        // the assistant turn keeps one `tool_result` per `tool_use`, and the loop
+        // must not ask the provider for another turn.
+        let mut budget_stop = false;
         // `hasAttemptedReactiveCompact` (`query.ts:209`): one prompt-too-long
         // compaction per run, exactly like the parent turn loop.
         let mut reactive_compact = crate::compact::ReactiveCompactState::new();
@@ -1663,12 +1675,51 @@ impl SubagentRunnerImpl {
             // (`FileReadTool.ts:879-890`, `:916-945`, `:999-1016`), collected
             // here and pushed after the results, as in the parent loop.
             let mut meta_notes: Vec<Vec<crate::api::ContentBlock>> = Vec::new();
-            for call in &turn.tool_calls {
+            for (index, call) in turn.tool_calls.iter().enumerate() {
                 if cancelled() {
                     cancel.cancel();
                 }
                 cancel.check()?;
-                monitor.begin_tool_call()?;
+                if let Err(error) = monitor.begin_tool_call() {
+                    // A run BUDGET is not a tool failure. Answer every call of
+                    // this batch that did not run — the current one included —
+                    // so the assistant turn keeps one `tool_result` per
+                    // `tool_use` (a resume's `filter_unresolved_tool_uses` must
+                    // not have to paper over this turn), then end the run with
+                    // the budget marker instead of an opaque limit error. Any
+                    // other limit — the run deadline, memory — still ends the
+                    // run here, which is the caller-visible hard stop.
+                    //
+                    // The limit's text is copied out first: the typed read
+                    // borrows `error`, and the `Err` arm below has to move it.
+                    let budget_limit = crate::agent_execution::limit_exceeded(&error)
+                        .filter(|limit| {
+                            matches!(
+                                limit.limit(),
+                                crate::agent_execution::ResourceLimitExceeded::MaxToolCalls { .. }
+                            )
+                        })
+                        .map(|limit| limit.to_string());
+                    let Some(limit_message) = budget_limit else {
+                        return Err(error);
+                    };
+                    monitor.record_error("resource_limit", &limit_message);
+                    let answer = format!(
+                        "<tool_use_error>Error: the subagent run's tool-call budget was reached \
+                         before this call ran ({limit_message}). The run is ending; report what \
+                         you have so far.</tool_use_error>"
+                    );
+                    for skipped in &turn.tool_calls[index..] {
+                        results.push(ContentBlock::ToolResult(ToolResult::failure(
+                            &skipped.id,
+                            answer.clone(),
+                        )));
+                    }
+                    truncated = true;
+                    truncation_marker = crate::agents::SUBAGENT_BUDGET_MARKER;
+                    budget_stop = true;
+                    break;
+                }
                 let tool_started = Instant::now();
                 // Legacy's child runs the same `toolExecution` the parent does,
                 // so a session hook's `PreToolUse` answer decides a subagent's
@@ -2048,6 +2099,11 @@ impl SubagentRunnerImpl {
                 messages.push(RichMessage::meta_blocks(blocks));
             }
 
+            if budget_stop {
+                // The batch was answered in place above; asking the provider for
+                // another turn would spend the budget it just refused.
+                break;
+            }
             if let Some(max) = max_turns
                 && turns >= max
             {
@@ -2070,7 +2126,7 @@ impl SubagentRunnerImpl {
             .unwrap_or_default();
         if truncated {
             content.push(SubagentTextBlock {
-                text: crate::agents::SUBAGENT_TRUNCATED_MARKER.to_owned(),
+                text: truncation_marker.to_owned(),
             });
         }
         let last_assistant_message = assistant_texts
@@ -3368,6 +3424,13 @@ fn is_thinking_block(block: &ContentBlock) -> bool {
 /// `filterUnresolvedToolUses` (`messages.ts:2795-2840`): drop an assistant
 /// message only when ALL of its tool_use blocks lack a tool_result. A partially
 /// resolved turn (parallel calls across sibling assistant messages) survives.
+///
+/// A tool result is carried by two `ContentBlock` variants in this port:
+/// `ToolResult` and `ToolReferences` (a ToolSearch answer, which providers
+/// encode as a `tool_result` — see `rust/tool_pairing.rs`). Recognising only
+/// the first made a resumed agent whose `ToolSearch` call was answered by
+/// references look unresolved, so its assistant turn was dropped and the
+/// restored history started at the wrong place.
 fn filter_unresolved_tool_uses(turns: Vec<ResumeTurn>) -> Vec<ResumeTurn> {
     let mut tool_use_ids = BTreeSet::new();
     let mut tool_result_ids = BTreeSet::new();
@@ -3379,6 +3442,9 @@ fn filter_unresolved_tool_uses(turns: Vec<ResumeTurn>) -> Vec<ResumeTurn> {
                 }
                 ContentBlock::ToolResult(result) => {
                     tool_result_ids.insert(result.id.clone());
+                }
+                ContentBlock::ToolReferences { id, .. } => {
+                    tool_result_ids.insert(id.clone());
                 }
                 _ => {}
             }
@@ -5277,6 +5343,90 @@ mod tests {
             requests.len(),
             1,
             "max_turns=1 allows exactly one model call"
+        );
+    }
+
+    /// The tool-call cap is a run BUDGET, not a tool failure.
+    ///
+    /// Before this fix `monitor.begin_tool_call()?` aborted the whole run the
+    /// moment the cap was reached: the assistant turn had already been written
+    /// to the transcript with N `tool_use` blocks and only k of them had a
+    /// result, and the parent was told the run failed. Now the rest of the batch
+    /// is answered with explicit `tool_use_error` results (so the turn stays
+    /// paired for a resume) and the report carries the budget marker.
+    #[test]
+    fn a_tool_call_cap_answers_the_rest_of_the_batch_and_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let two_calls = json!({
+            "content": [
+                {"type": "text", "text": "working"},
+                {"type": "tool_use", "id": "toolu_a", "name": "Read", "input": {"file_path": "x"}},
+                {"type": "tool_use", "id": "toolu_b", "name": "Read", "input": {"file_path": "y"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        // A second response is scripted but must never be requested.
+        let (base_url, server) = scripted_server(vec![
+            two_calls,
+            json!({
+                "content": [{"type": "text", "text": "never requested"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+        ]);
+
+        let host = Arc::new(RecordingHost::new("recorded"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host.clone(),
+            dir.path().to_path_buf(),
+        )
+        .with_agent_resource_limits(crate::agent_execution::ResourceLimits {
+            max_tool_calls: Some(1),
+            max_duration: None,
+            max_memory_mb: None,
+            ..crate::agent_execution::ResourceLimits::default()
+        });
+        let mut req = request("read both");
+        req.max_turns = Some(10);
+        let outcome = runner.run(&req).expect("a budget stop is not a failed run");
+
+        // One call ran; the second is answered, not executed.
+        let calls = host.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1, "only the in-budget call may execute");
+        assert_eq!(calls[0].id, "toolu_a");
+        drop(calls);
+
+        // The report says it was cut off, and says which cap did it.
+        assert!(outcome_is_truncated(&outcome), "{:?}", outcome.content);
+        assert_eq!(outcome.content[0].text, "working");
+        assert_eq!(
+            outcome.content[1].text,
+            crate::agents::SUBAGENT_BUDGET_MARKER
+        );
+        // The model's two `tool_use` blocks were both accounted for.
+        assert_eq!(outcome.total_tool_use_count, 2);
+
+        let transcript = std::fs::read_to_string(outcome.transcript_path.unwrap()).unwrap();
+        let result_line = transcript
+            .lines()
+            .find(|line| line.contains("\"tool_result\""))
+            .expect("the batch's results must be persisted");
+        assert_eq!(
+            result_line.matches("\"tool_result\"").count(),
+            2,
+            "one result per tool_use: {result_line}"
+        );
+        assert!(result_line.contains("toolu_a"), "{result_line}");
+        assert!(result_line.contains("toolu_b"), "{result_line}");
+        assert!(result_line.contains("tool-call budget"), "{result_line}");
+
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "the loop must not request another turn after a budget stop"
         );
     }
 
@@ -7393,6 +7543,58 @@ mod resume_tests {
             resumed.messages[0].content.first(),
             Some(ContentBlock::Text(text)) if text == "done"
         ));
+    }
+
+    #[test]
+    fn a_toolsearch_result_counts_as_resolved_when_resuming() {
+        // A `ToolSearch` answer is persisted as a `ToolReferences` block, which
+        // the provider encodes as a `tool_result`. If the resume filter only
+        // recognises `ToolResult`, this assistant turn looks unanswered and is
+        // dropped — the resumed agent then loses the call it already made.
+        let root = temp_root("resume-toolreferences");
+        let path = root.join("agent-5.jsonl");
+        let body = [
+            line(json!({
+                "type": "user", "uuid": "u1", "parentUuid": Value::Null,
+                "sessionId": "agent-5", "isSidechain": true, "agentId": "agent-5",
+                "message": {"role": "user", "content": [{"type": "text", "text": "find a tool"}]}
+            })),
+            line(json!({
+                "type": "assistant", "uuid": "a1", "parentUuid": "u1",
+                "sessionId": "agent-5", "isSidechain": true, "agentId": "agent-5",
+                "message": {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "toolu_search", "name": "ToolSearch",
+                     "input": {"query": "read"}}
+                ]}
+            })),
+            line(json!({
+                "type": "user", "uuid": "u2", "parentUuid": "a1",
+                "sessionId": "agent-5", "isSidechain": true, "agentId": "agent-5",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_search",
+                     "content": [{"type": "tool_reference", "tool_name": "Read"}]}
+                ]}
+            })),
+            line(json!({
+                "type": "assistant", "uuid": "a2", "parentUuid": "u2",
+                "sessionId": "agent-5", "isSidechain": true, "agentId": "agent-5",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": "found it"}]}
+            })),
+        ]
+        .concat();
+        std::fs::write(&path, body).expect("write fixture");
+        let resumed = load_resumed_agent(&path, "agent-5").expect("load");
+        assert!(
+            resumed
+                .messages
+                .iter()
+                .any(|message| message.content.iter().any(|block| matches!(
+                    block,
+                    ContentBlock::ToolUse(call) if call.id == "toolu_search"
+                ))),
+            "the resolved ToolSearch turn must survive resume: {:?}",
+            resumed.messages
+        );
     }
 
     #[test]

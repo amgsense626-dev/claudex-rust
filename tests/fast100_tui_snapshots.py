@@ -53,6 +53,8 @@ import difflib
 import faulthandler
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -72,6 +74,38 @@ if os.environ.get("FAST100_PTY_TRACE"):
 REPO = Path(__file__).resolve().parents[1]
 GOLDEN = REPO / "tests" / "golden" / "fast100"
 HEADER_SEPARATOR = "---\n"
+
+# A capture must name a model: the screen environment points the client at the
+# local mock server, which is not a first-party endpoint, so the "native model
+# default" branch of config resolution is intentionally closed. Without this the
+# child exits before the TUI paints ("No model configured for this compatible
+# provider"). Pin the Balance tier's deployment so every frame is comparable.
+DEFAULT_MODEL = "claude-sonnet-4-6"
+
+# Default capture matrix. `main` and `help` are the surfaces the status/footer
+# work touched, so they cover the four audited widths plus a short frame. The
+# dialogs stay at the two historical sizes to keep the check under two minutes.
+DEFAULT_SIZES = {
+    "main": [(40, 24), (60, 24), (80, 24), (120, 30), (40, 12)],
+    "help": [(40, 24), (60, 24), (80, 24), (120, 30), (40, 12)],
+    "model": [(80, 24), (120, 30)],
+    "config": [(80, 24), (120, 30)],
+}
+
+
+def stable_frame(text: str, scratch: Path) -> str:
+    """Replace the run's absolute scratch home so the grid is portable.
+
+    The welcome header paints `current_dir()`. The capture uses a deterministic
+    scratch directory under TEMP, but its absolute prefix still differs between
+    machines and would otherwise be baked into the golden body (the header is
+    already excluded by `_screen_body`). A middle-ellipsized path such as
+    `E:\\…\\fast100-tui-main-40x24\\cwd` no longer contains the full prefix, so
+    that form is normalized from the stable directory leaf.
+    """
+    text = text.replace(str(scratch), "<home>")
+    leaf = re.escape(scratch.name)
+    return re.sub(rf"[A-Za-z]:\\…\\{leaf}", "<home>", text)
 
 
 def _screen_body(text: str) -> str:
@@ -320,6 +354,7 @@ SCREENS = {
     # keystroke accepts it. The settle window must outlast the last keystroke
     # plus the repaint; snapshots are taken at the deadline.
     "main": [(2.5, b"\r")],
+    "help": [(2.5, b"\r"), (4.5, b"?")],
     "model": [(2.5, b"\r"), (4.5, b"/model"), (5.0, b"\r")],
     "config": [(2.5, b"\r"), (4.5, b"/config"), (5.0, b"\r")],
 }
@@ -332,9 +367,14 @@ def run_screen(
     rows: int,
     settle: float,
     raw_dir: Path,
+    model: str,
 ) -> dict:
     server, port = start_mock()
-    scratch = Path(tempfile.mkdtemp(prefix=f"fast100-tui-{screen}-", dir=os.environ.get("TEMP") or None))
+    # A stable scratch name keeps the absolute project path printed in the
+    # welcome header identical between a generate run and a later check. The
+    # directory is reset so no trust marker or settings survive into the frame.
+    scratch = Path(tempfile.gettempdir()) / f"fast100-tui-{screen}-{cols}x{rows}"
+    shutil.rmtree(scratch, ignore_errors=True)
     cwd = scratch / "cwd"
     config = scratch / "config"
     cwd.mkdir(parents=True, exist_ok=True)
@@ -359,7 +399,7 @@ def run_screen(
 
     out_path = raw_dir / f"{screen}_{cols}x{rows}.bin"
     exit_path = raw_dir / f"{screen}_{cols}x{rows}.exit"
-    argv = [str(binary)]
+    argv = [str(binary), "--model", model]
     started = time.monotonic()
     try:
         code = pty_run.run(
@@ -382,7 +422,7 @@ def run_screen(
     raw = out_path.read_bytes() if out_path.exists() else b""
     grid = Screen(cols, rows)
     grid.feed(raw)
-    text = grid.render()
+    text = stable_frame(grid.render(), scratch)
     return {
         "screen": screen,
         "cols": cols,
@@ -396,10 +436,23 @@ def run_screen(
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        # The ConPTY replay is UTF-8, but a default Windows console stream is
+        # GBK. The unified diff contains `❯`/box glyphs, so an un-reconfigured
+        # stream used to abort the whole check with UnicodeEncodeError instead
+        # of reporting the frame.
+        stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--bin", type=Path, required=True)
+    parser.add_argument(
+        "--model",
+        default=DEFAULT_MODEL,
+        help="deployment passed with --model so the mock endpoint has one",
+    )
     parser.add_argument("--screen", choices=[*SCREENS, "all"], default="all")
-    parser.add_argument("--cols", type=int, choices=[80, 120], default=0, help="0 = both")
+    parser.add_argument(
+        "--cols", type=int, choices=[40, 60, 80, 120], default=0, help="0 = 80 and 120"
+    )
     parser.add_argument("--rows", type=int, default=0, help="0 = 24 for 80 cols, 30 for 120")
     parser.add_argument("--settle", type=float, default=4.0, help="seconds before the snapshot deadline")
     parser.add_argument("--raw-dir", type=Path, default=REPO / "target" / "fast100-tui")
@@ -418,7 +471,6 @@ def main() -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     screens = list(SCREENS) if args.screen == "all" else [args.screen]
-    widths = [args.cols] if args.cols else [80, 120]
     results = []
     failures: list[str] = []
     actual_dir = args.raw_dir / "actual"
@@ -426,10 +478,16 @@ def main() -> int:
         actual_dir.mkdir(parents=True, exist_ok=True)
 
     for screen in screens:  # serial: never two ConPTY children at once
-        for cols in widths:
-            rows = args.rows or (24 if cols == 80 else 30)
+        if args.cols or args.rows:
+            widths = [args.cols] if args.cols else [80, 120]
+            sizes = [(cols, args.rows or (24 if cols <= 80 else 30)) for cols in widths]
+        else:
+            sizes = DEFAULT_SIZES.get(screen, [(80, 24), (120, 30)])
+        for cols, rows in sizes:
             print(f"[{screen} {cols}x{rows}] capturing ...", flush=True)
-            result = run_screen(args.bin, screen, cols, rows, args.settle, args.raw_dir)
+            result = run_screen(
+                args.bin, screen, cols, rows, args.settle, args.raw_dir, args.model
+            )
             header = (
                 "# fast100 TUI snapshot\n"
                 f"screen: {screen}\n"

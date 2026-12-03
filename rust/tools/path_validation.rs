@@ -2049,12 +2049,24 @@ pub fn check_path_constraints(
     PermissionResult::passthrough("All path commands validated successfully")
 }
 
-/// `/>>\s*>\s*\(|>\s*>\s*\(|<\s*\(/`.
+/// `/[<>]\s*\(/` — the process-substitution shape, either direction.
+///
+/// The detector has to cover BOTH directions. `<(cmd)` only ever *reads* a
+/// command's output, but `>(cmd)` feeds a pipe into `cmd`, which executes it —
+/// the write side is the one that can mutate the filesystem, so missing it is
+/// the dangerous half.
+///
+/// The previous alternation required two `>` before the `(`
+/// (`>>\s*>\s*\(`, `>\s*>\s*\(`), so a plain `>(...)` matched nothing. With the
+/// tree-sitter AST unavailable on this host the caller always takes this
+/// fallback (`crate::tools::check_bash_permission` passes `None, None`), and the
+/// redirection extractor treats `>` followed by an `Op("(")` token as neither a
+/// simple target nor a dangerous expansion, so nothing else raised an ask
+/// either: `tee >(sh -c …) file` reached the mode baseline instead of the
+/// "process substitution requires manual approval" prompt.
 fn process_substitution_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r">>\s*>\s*\(|>\s*>\s*\(|<\s*\(").expect("static process substitution regex")
-    })
+    REGEX.get_or_init(|| Regex::new(r"[<>]\s*\(").expect("static process substitution regex"))
 }
 
 // ============================================================================
@@ -2586,5 +2598,69 @@ mod tests {
             "{:?}",
             result.message
         );
+    }
+
+    /// Both process-substitution directions must reach the "requires manual
+    /// approval" ask on the non-AST path (`ast_commands == None`, which is what
+    /// `crate::tools::check_bash_permission` always passes on this host).
+    ///
+    /// `>(cmd)` is the half that executes a command fed by the outer command's
+    /// stdout, so a miss there is a write-side bypass, not a cosmetic gap.
+    #[test]
+    fn process_substitution_is_detected_in_both_directions() {
+        let homedir = || HOMEDIR.to_string();
+        let deps = PathValidationDeps {
+            platform_windows: PLATFORM_WINDOWS,
+            user_type_is_ant: USER_TYPE_IS_ANT,
+            homedir: &homedir,
+            validate_path: &validate_stub,
+            get_directory_for_path: &get_directory_for_path_stub,
+            create_read_rule_suggestion: &create_read_rule_suggestion_stub,
+        };
+        let check = |command: &str| {
+            check_path_constraints(
+                &BashInput::from_command(command),
+                CWD,
+                &context(),
+                Some(false),
+                None,
+                None,
+                &deps,
+            )
+        };
+        for command in [
+            "tee >(sh -c 'touch /tmp/pwned') out.txt",
+            "tee > (cat)",
+            "cat <(echo hi)",
+            "diff <(a) <(b)",
+            "echo hi > >(cat)",
+        ] {
+            let result = check(command);
+            assert_eq!(
+                result.behavior,
+                PermissionBehavior::Ask,
+                "{command:?} must ask: {:?}",
+                result.message
+            );
+            assert_eq!(
+                result.message.as_deref(),
+                Some(
+                    "Process substitution (>(...) or <(...)) can execute arbitrary commands and requires manual approval"
+                ),
+                "{command:?}"
+            );
+        }
+        // Ordinary redirections are not process substitutions and must keep
+        // flowing through the redirection validator untouched.
+        for command in ["echo hi > out.txt", "echo hi >> out.txt", "cat < in.txt"] {
+            let result = check(command);
+            assert_ne!(
+                result.message.as_deref(),
+                Some(
+                    "Process substitution (>(...) or <(...)) can execute arbitrary commands and requires manual approval"
+                ),
+                "{command:?} is a plain redirection"
+            );
+        }
     }
 }

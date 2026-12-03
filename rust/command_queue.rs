@@ -313,7 +313,8 @@ pub struct QueueAuditStats {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QueueAuditSinkMetrics {
     pub persisted: u64,
-    /// Batches or events rejected because the sink's own buffer was full.
+    /// Batches or events rejected by the sink's buffer or the durable audit
+    /// sidecar's size bound.
     pub dropped: u64,
     /// Events whose write failed.
     pub failed: u64,

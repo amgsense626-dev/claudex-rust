@@ -87,6 +87,14 @@ struct Replay {
 
 #[test]
 fn live_legacy_agrees_with_the_corpus_the_rust_port_is_pinned_to() {
+    if legacy_oracle_root_if_present().is_none() || !bun_available() {
+        eprintln!(
+            "SKIP live_legacy_agrees_with_the_corpus_the_rust_port_is_pinned_to: \
+             this checkout has no full legacy tree and/or no Bun; set \
+             CLAUDEX_LEGACY_ROOT and CLAUDEX_LEGACY_BUN to run the live oracle."
+        );
+        return;
+    }
     let corpus = golden_path();
     let rows = load_rows(&corpus);
     assert!(
@@ -260,6 +268,40 @@ fn legacy_root() -> PathBuf {
         root.display()
     );
     root
+}
+
+/// The same discovery as [`legacy_root`], but absent instead of fatal.
+fn legacy_oracle_root_if_present() -> Option<PathBuf> {
+    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_ROOT") {
+        let candidate = PathBuf::from(&from_env);
+        return is_legacy_tree(&candidate).then_some(candidate);
+    }
+    let output = Command::new(git_program())
+        .arg("-C")
+        .arg(env!("CARGO_MANIFEST_DIR"))
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let common = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let common = PathBuf::from(&common);
+    let common = if common.is_absolute() {
+        common
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(&common)
+    };
+    let root = common.parent()?.to_path_buf();
+    is_legacy_tree(&root).then_some(root)
+}
+
+fn bun_available() -> bool {
+    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_BUN") {
+        return Path::new(&from_env).is_file();
+    }
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .any(|dir| dir.join("bun.exe").is_file())
 }
 
 /// `git` is not on PATH by default on this box, so the pinned mingit copy is

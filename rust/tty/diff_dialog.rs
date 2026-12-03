@@ -358,6 +358,8 @@ impl DiffDialogState {
             lines.push(Line::from(Span::styled(message, subtle)));
         } else if self.view == View::List {
             let content_width = usize::from(width.saturating_sub(4));
+            // The path column keeps the legacy proportion when there is room for
+            // it, and yields to the `+n -n` column when there is not.
             let max_path_width = usize::from(width).saturating_sub(16 + 3 + 4).max(20);
             let needs_pagination = self.data.files.len() > MAX_VISIBLE_FILES;
             let start = self
@@ -381,7 +383,22 @@ impl DiffDialogState {
             for (index, file) in self.data.files[start..end].iter().enumerate() {
                 let index = start + index;
                 let focused = index == self.focus;
-                let display_path = truncate_start_to_width(&file.path, max_path_width);
+                let stats = file_stats(file, focused, subtle, theme);
+                let stats_width = stats.iter().map(Span::width).sum::<usize>();
+                // Legacy's row is a flex row: the stats column keeps its width and
+                // the path yields. The old `.max(20)` floor let the path keep
+                // twenty cells plus the marker and the stats, so at 24–40 columns
+                // the row was wider than the pane and `dialog_frame` wrapped it
+                // onto an extra row — the stats dropped to a line of their own and
+                // the list body lost a row. Cap the path by what is actually left
+                // after the marker and the stats.
+                let marker_width = 2; // "❯ " / "  "
+                let path_room = max_path_width.min(
+                    content_width
+                        .saturating_sub(marker_width + stats_width)
+                        .max(4),
+                );
+                let display_path = truncate_start_to_width(&file.path, path_room);
                 let path = Span::styled(
                     format!("{} {}", if focused { "❯" } else { " " }, display_path),
                     if focused {
@@ -391,8 +408,6 @@ impl DiffDialogState {
                     },
                 );
                 let path_width = path.width();
-                let stats = file_stats(file, focused, subtle, theme);
-                let stats_width = stats.iter().map(Span::width).sum::<usize>();
                 let spacer = content_width.saturating_sub(path_width + stats_width);
                 let mut spans = vec![path, Span::raw(" ".repeat(spacer))];
                 spans.extend(stats);
@@ -414,7 +429,22 @@ impl DiffDialogState {
             }
         } else if let Some(file) = self.data.files.get(self.focus) {
             let content_width = usize::from(width.saturating_sub(4));
-            let mut header = vec![Span::styled(file.path.clone(), highlight)];
+            // The header is one row: the file name gets whatever the status
+            // suffixes leave, cut from its start so the basename survives. An
+            // unclipped path here wrapped the header onto a second row at narrow
+            // widths, which then pushed the whole diff body down a row.
+            let mut suffix_width = 0;
+            if file.untracked {
+                suffix_width += Span::raw(" (untracked)").width();
+            }
+            if file.truncated {
+                suffix_width += Span::raw(" (truncated)").width();
+            }
+            let header_room = content_width.saturating_sub(suffix_width).max(4);
+            let mut header = vec![Span::styled(
+                truncate_start_to_width(&file.path, header_room),
+                highlight,
+            )];
             if file.untracked {
                 header.push(Span::styled(" (untracked)", subtle));
             }
@@ -430,7 +460,10 @@ impl DiffDialogState {
                 let note = subtle.add_modifier(Modifier::ITALIC);
                 lines.push(Line::from(Span::styled("New file not yet staged.", note)));
                 lines.push(Line::from(Span::styled(
-                    format!("Run `git add {}` to see line counts.", file.path),
+                    super::truncate_to_width(
+                        &format!("Run `git add {}` to see line counts.", file.path),
+                        content_width.max(1),
+                    ),
                     note,
                 )));
             } else if file.binary {
@@ -665,6 +698,40 @@ mod tests {
         assert!(lines[5].contains("file0.txt"), "{lines:?}");
         assert!(lines[9].contains("file4.txt"), "{lines:?}");
         assert_eq!(lines[10], "   ↓ 2 more files");
+    }
+
+    #[test]
+    fn narrow_panes_keep_a_file_and_its_stats_on_one_row() {
+        let mut data = data();
+        data.files.truncate(1);
+        data.files[0].path = r"deep/nested/directory/structure/源文件.rs".into();
+        let state = DiffDialogState::new(data);
+        for width in [24u16, 28, 40, 60] {
+            let rendered = state.render(width, &crate::tty::theme::Theme::from_name("dark"));
+            let lines = ui::lines_at(&rendered.buffer, crate::tty::colour::LEVEL_NONE);
+            let row = lines
+                .iter()
+                .position(|line| without_sgr(line).contains('❯'))
+                .unwrap();
+            let text = without_sgr(&lines[row]);
+            assert!(
+                Span::raw(text.as_str()).width() <= usize::from(width),
+                "{width}: {text:?}"
+            );
+            assert!(
+                text.ends_with("+1 -1"),
+                "the stats keep their column on the file row at {width}: {text:?}"
+            );
+            assert!(
+                text.contains(".rs"),
+                "the path keeps its file name at {width}: {text:?}"
+            );
+            assert!(
+                !without_sgr(&lines[row + 1]).contains("+1 -1"),
+                "the stats wrapped onto a second row at {width}: {:?}",
+                lines[row + 1]
+            );
+        }
     }
 
     #[test]

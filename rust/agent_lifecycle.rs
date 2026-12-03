@@ -3,7 +3,7 @@
 //! Provides state machine, transition management, and lifecycle event tracking
 //! for agent execution. Ensures proper cleanup and state consistency.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -309,7 +309,12 @@ impl AgentLifecycle {
 /// Manages lifecycle for all agents in the system
 pub struct AgentLifecycleManager {
     agents: BTreeMap<String, AgentLifecycle>,
-    event_log: Vec<LifecycleEvent>,
+    /// Ring of recent events, oldest first. A `VecDeque` because this log is
+    /// kept at exactly [`Self::max_event_log_size`] entries for the whole
+    /// process lifetime: with a `Vec`, every `push` past the cap shifted the
+    /// entire tail down one slot (`drain(0..excess)`), so appending N events cost
+    /// O(N × cap) memmoves — quadratic in a long session with many agents.
+    event_log: VecDeque<LifecycleEvent>,
     max_event_log_size: usize,
 }
 
@@ -317,7 +322,7 @@ impl AgentLifecycleManager {
     pub fn new() -> Self {
         Self {
             agents: BTreeMap::new(),
-            event_log: Vec::new(),
+            event_log: VecDeque::new(),
             max_event_log_size: 10_000,
         }
     }
@@ -472,12 +477,12 @@ impl AgentLifecycleManager {
 
     /// Log lifecycle event
     fn log_event(&mut self, event: LifecycleEvent) {
-        self.event_log.push(event);
+        self.event_log.push_back(event);
 
-        // Trim event log if too large
-        if self.event_log.len() > self.max_event_log_size {
-            let excess = self.event_log.len() - self.max_event_log_size;
-            self.event_log.drain(0..excess);
+        // Trim event log if too large. `pop_front` on the ring is O(1); the
+        // previous `Vec::drain(0..excess)` moved every retained event.
+        while self.event_log.len() > self.max_event_log_size {
+            self.event_log.pop_front();
         }
     }
 
@@ -647,6 +652,32 @@ mod tests {
             manager.get_state("agent1"),
             Some(AgentLifecycleState::Running)
         );
+    }
+
+    #[test]
+    fn the_event_log_is_a_bounded_ring_that_keeps_the_newest_events() {
+        let mut manager = AgentLifecycleManager::new();
+        manager.max_event_log_size = 4;
+        for index in 0..10 {
+            manager.log_event(LifecycleEvent {
+                agent_id: format!("agent-{index}"),
+                timestamp: Instant::now(),
+                from_state: None,
+                to_state: AgentLifecycleState::Created,
+                metadata: BTreeMap::new(),
+            });
+        }
+        assert_eq!(manager.event_log.len(), 4);
+        // Newest first through the public accessors, and only the last four ids
+        // survive — the same contract the `Vec` implementation had.
+        let all: Vec<&str> = manager
+            .get_all_events(10)
+            .into_iter()
+            .map(|event| event.agent_id.as_str())
+            .collect();
+        assert_eq!(all, vec!["agent-9", "agent-8", "agent-7", "agent-6"]);
+        assert_eq!(manager.get_events("agent-9", 10).len(), 1);
+        assert!(manager.get_events("agent-0", 10).is_empty());
     }
 
     #[test]

@@ -84,12 +84,30 @@ impl ResourceLimits {
 }
 
 /// Current resource usage
+///
+/// The two `input_tokens`/`output_tokens` totals are CUMULATIVE run spend, kept
+/// for metrics and diagnostics. The `max_input_tokens`/`max_output_tokens`
+/// limits are NOT compared against them: a token limit is a per-request bound
+/// (the provider's own `max_tokens` for the response, and the context window for
+/// the prompt), so it is evaluated against [`Self::last_turn_input_tokens`] and
+/// [`Self::last_turn_output_tokens`]. Comparing a limit against the run total
+/// made `ResourceLimits::default()`'s 16 000-output-token cap — the per-response
+/// bound `main.rs:4266` installs for every production child — abort a perfectly
+/// healthy multi-turn subagent once its *cumulative* output crossed it
+/// ("Maximum output tokens exceeded: 20000 > 16000"). Run-level budgets are
+/// `turns`, `tool_calls` and `elapsed`, which are cumulative by definition.
 #[derive(Clone, Debug, Default)]
 pub struct ResourceUsage {
     pub turns: u32,
     pub tool_calls: u32,
+    /// Cumulative input tokens billed by this run (reporting only).
     pub input_tokens: u64,
+    /// Cumulative output tokens billed by this run (reporting only).
     pub output_tokens: u64,
+    /// Input tokens of the most recent turn — what `max_input_tokens` bounds.
+    pub last_turn_input_tokens: u64,
+    /// Output tokens of the most recent turn — what `max_output_tokens` bounds.
+    pub last_turn_output_tokens: u64,
     pub elapsed: Duration,
     pub peak_memory_mb: u64,
 }
@@ -161,6 +179,72 @@ impl ResourceLimitExceeded {
             Self::MaxMemory { limit, used } => percentage(*used, *limit),
         }
     }
+}
+
+/// A hard resource limit that stopped a run, as a typed cause.
+///
+/// The limit stops used to surface only as formatted strings
+/// (`bail!("{message}")`), so a caller could not tell "the run's tool-call
+/// budget was reached" from "the tool failed" without sniffing text. The
+/// [`std::fmt::Display`] output is byte-identical to the old messages, so every
+/// string-based assertion still sees the same bytes; [`limit_exceeded`] is the
+/// typed read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentLimitExceeded {
+    limit: ResourceLimitExceeded,
+}
+
+impl AgentLimitExceeded {
+    pub fn new(limit: ResourceLimitExceeded) -> Self {
+        Self { limit }
+    }
+
+    pub fn limit(&self) -> &ResourceLimitExceeded {
+        &self.limit
+    }
+}
+
+impl std::fmt::Display for AgentLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.limit.message())
+    }
+}
+
+impl std::error::Error for AgentLimitExceeded {}
+
+/// The resource limit carried by this error chain, when the failure was a limit
+/// stop rather than an execution/provider error.
+pub fn limit_exceeded(error: &anyhow::Error) -> Option<&AgentLimitExceeded> {
+    error.downcast_ref::<AgentLimitExceeded>().or_else(|| {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<AgentLimitExceeded>())
+    })
+}
+
+/// One limit stop. The Display text is the limit's own message.
+fn limit_reached(limit: ResourceLimitExceeded) -> anyhow::Error {
+    anyhow::Error::new(AgentLimitExceeded::new(limit))
+}
+
+/// A limit stop carrying several violations keeps the joined message as the
+/// outer context while the FIRST violation stays typed (the limit is what the
+/// caller classifies on; the text keeps every violated bound visible).
+fn limit_reached_many(violations: &[ResourceLimitExceeded]) -> anyhow::Error {
+    // Unreachable from both callers (they only call this with a non-empty
+    // `critical_violations`), but a defensive arm must not invent a limit.
+    let Some(first) = violations.first() else {
+        return anyhow::anyhow!("resource limit reached");
+    };
+    if violations.len() == 1 {
+        return limit_reached(first.clone());
+    }
+    let message = violations
+        .iter()
+        .map(ResourceLimitExceeded::message)
+        .collect::<Vec<_>>()
+        .join("; ");
+    anyhow::Error::new(AgentLimitExceeded::new(first.clone())).context(message)
 }
 
 fn percentage(used: u64, limit: u64) -> u32 {
@@ -333,14 +417,10 @@ impl AgentExecutionContext {
         if let Some(limit) = self.limits.max_turns
             && self.usage.turns >= limit
         {
-            bail!(
-                "{}",
-                ResourceLimitExceeded::MaxTurns {
-                    limit,
-                    used: self.usage.turns
-                }
-                .message()
-            );
+            return Err(limit_reached(ResourceLimitExceeded::MaxTurns {
+                limit,
+                used: self.usage.turns,
+            }));
         }
         self.ensure_no_critical_limits()
     }
@@ -357,14 +437,10 @@ impl AgentExecutionContext {
         if let Some(limit) = self.limits.max_tool_calls
             && self.usage.tool_calls >= limit
         {
-            bail!(
-                "{}",
-                ResourceLimitExceeded::MaxToolCalls {
-                    limit,
-                    used: self.usage.tool_calls
-                }
-                .message()
-            );
+            return Err(limit_reached(ResourceLimitExceeded::MaxToolCalls {
+                limit,
+                used: self.usage.tool_calls,
+            }));
         }
         self.ensure_no_critical_limits()
     }
@@ -374,13 +450,7 @@ impl AgentExecutionContext {
         if check.critical_violations.is_empty() {
             Ok(())
         } else {
-            let message = check
-                .critical_violations
-                .iter()
-                .map(ResourceLimitExceeded::message)
-                .collect::<Vec<_>>()
-                .join("; ");
-            bail!("{message}");
+            Err(limit_reached_many(&check.critical_violations))
         }
     }
 
@@ -429,40 +499,34 @@ impl AgentExecutionContext {
             }
         }
 
-        // Check input tokens
+        // Check input tokens. Bounded per request, not per run: the limit is the
+        // prompt/context bound, so the most recent turn's usage is what it can
+        // meaningfully bound (see [`ResourceUsage`]).
         if let Some(limit) = self.limits.max_input_tokens {
-            if self.usage.input_tokens > limit {
-                critical.push(ResourceLimitExceeded::MaxInputTokens {
-                    limit,
-                    used: self.usage.input_tokens,
-                });
+            let used = self.usage.last_turn_input_tokens;
+            if used > limit {
+                critical.push(ResourceLimitExceeded::MaxInputTokens { limit, used });
             } else {
-                let used_pct = usage_percent_u64(self.usage.input_tokens, limit);
+                let used_pct = usage_percent_u64(used, limit);
                 headroom.insert("input_tokens".to_string(), remaining_percent(used_pct));
                 if used_pct > 80.0 {
-                    warnings.push(ResourceLimitExceeded::MaxInputTokens {
-                        limit,
-                        used: self.usage.input_tokens,
-                    });
+                    warnings.push(ResourceLimitExceeded::MaxInputTokens { limit, used });
                 }
             }
         }
 
-        // Check output tokens
+        // Check output tokens. Same rule: `max_output_tokens` is the
+        // response bound, so it is evaluated against the last turn's output
+        // rather than the run's cumulative spend.
         if let Some(limit) = self.limits.max_output_tokens {
-            if self.usage.output_tokens > limit {
-                critical.push(ResourceLimitExceeded::MaxOutputTokens {
-                    limit,
-                    used: self.usage.output_tokens,
-                });
+            let used = self.usage.last_turn_output_tokens;
+            if used > limit {
+                critical.push(ResourceLimitExceeded::MaxOutputTokens { limit, used });
             } else {
-                let used_pct = usage_percent_u64(self.usage.output_tokens, limit);
+                let used_pct = usage_percent_u64(used, limit);
                 headroom.insert("output_tokens".to_string(), remaining_percent(used_pct));
                 if used_pct > 80.0 {
-                    warnings.push(ResourceLimitExceeded::MaxOutputTokens {
-                        limit,
-                        used: self.usage.output_tokens,
-                    });
+                    warnings.push(ResourceLimitExceeded::MaxOutputTokens { limit, used });
                 }
             }
         }
@@ -530,6 +594,10 @@ impl AgentExecutionContext {
         self.usage.turns += 1;
         self.usage.input_tokens += tokens_in;
         self.usage.output_tokens += tokens_out;
+        // The per-request view the token limits are evaluated against; the
+        // cumulative totals above stay reporting-only (see [`ResourceUsage`]).
+        self.usage.last_turn_input_tokens = tokens_in;
+        self.usage.last_turn_output_tokens = tokens_out;
 
         if let Ok(mut metrics) = self.metrics.lock() {
             metrics.turns_completed += 1;
@@ -826,5 +894,133 @@ mod tests {
 
         executor.remove("agent1");
         assert_eq!(executor.active_count(), 0);
+    }
+
+    /// `ResourceLimits::default()` is what `main.rs:4266` installs for every
+    /// production child: `max_output_tokens = 16_000`. Comparing that bound
+    /// against the run's CUMULATIVE output killed a healthy multi-turn subagent
+    /// once its total crossed 16k ("Maximum output tokens exceeded"). The bound
+    /// is per response — the same axis as the provider's own `max_tokens` — so
+    /// seventeen 1k-output turns must not trip it, while one oversized response
+    /// must.
+    #[test]
+    fn token_limits_bound_a_single_response_not_the_run_total() {
+        let mut ctx = AgentExecutionContext::new(
+            "agent1".to_string(),
+            "general-purpose".to_string(),
+            "session1".to_string(),
+            ResourceLimits {
+                max_turns: None,
+                max_duration: None,
+                max_memory_mb: None,
+                ..ResourceLimits::default()
+            },
+        );
+
+        for _ in 0..17 {
+            ctx.record_turn(10_000, 1_000);
+            ctx.begin_turn()
+                .expect("a per-response token bound must not end the run");
+            let check = ctx.check_limits().unwrap();
+            assert!(
+                check.critical_violations.is_empty(),
+                "cumulative spend {}in/{}out must not violate the per-response bound",
+                ctx.usage.input_tokens,
+                ctx.usage.output_tokens
+            );
+        }
+        assert!(
+            ctx.usage.output_tokens > 16_000,
+            "the totals really accumulated past the per-response bound"
+        );
+
+        // One oversized response IS the violation, and it stays typed.
+        ctx.record_turn(0, 20_000);
+        let error = ctx.begin_turn().unwrap_err();
+        let limit = limit_exceeded(&error).expect("a limit stop must stay typed");
+        assert_eq!(
+            limit.limit(),
+            &ResourceLimitExceeded::MaxOutputTokens {
+                limit: 16_000,
+                used: 20_000
+            }
+        );
+        // The Display text is the pre-existing message bytes.
+        assert_eq!(
+            error.to_string(),
+            "Maximum output tokens exceeded: 20000 > 16000"
+        );
+
+        // Same rule for the prompt side.
+        let mut ctx = AgentExecutionContext::new(
+            "agent2".to_string(),
+            "general-purpose".to_string(),
+            "session1".to_string(),
+            ResourceLimits {
+                max_turns: None,
+                max_duration: None,
+                max_memory_mb: None,
+                ..ResourceLimits::default()
+            },
+        );
+        for _ in 0..5 {
+            ctx.record_turn(30_000, 10);
+        }
+        assert!(ctx.usage.input_tokens > 100_000);
+        assert!(ctx.check_limits().unwrap().critical_violations.is_empty());
+        ctx.record_turn(400_001, 10);
+        assert!(!ctx.check_limits().unwrap().critical_violations.is_empty());
+    }
+
+    /// A turn/tool-call stop stays available as a typed cause so the subagent
+    /// loop can answer the rest of a batch instead of failing the run.
+    #[test]
+    fn a_tool_call_cap_stop_is_typed() {
+        let mut ctx = AgentExecutionContext::new(
+            "agent1".to_string(),
+            "general-purpose".to_string(),
+            "session1".to_string(),
+            ResourceLimits {
+                max_tool_calls: Some(1),
+                ..ResourceLimits::default()
+            },
+        );
+        ctx.begin_tool_call()
+            .expect("the first call is inside the cap");
+        ctx.record_tool_call(true);
+        let error = ctx.begin_tool_call().unwrap_err();
+        let limit = limit_exceeded(&error).expect("typed");
+        assert_eq!(
+            limit.limit(),
+            &ResourceLimitExceeded::MaxToolCalls { limit: 1, used: 1 }
+        );
+        assert!(error.to_string().contains("Maximum tool calls exceeded"));
+    }
+
+    /// The cap is inclusive: `begin_turn` refuses the (limit + 1)-th turn and
+    /// the refusal is typed, not a bare string.
+    #[test]
+    fn the_turn_cap_is_typed_and_refuses_the_turn_after_the_last() {
+        let mut ctx = AgentExecutionContext::new(
+            "agent1".to_string(),
+            "general-purpose".to_string(),
+            "session1".to_string(),
+            ResourceLimits {
+                max_turns: Some(2),
+                max_duration: None,
+                max_memory_mb: None,
+                ..ResourceLimits::default()
+            },
+        );
+        for _ in 0..2 {
+            ctx.begin_turn().unwrap();
+            ctx.record_turn(1, 1);
+        }
+        let error = ctx.begin_turn().unwrap_err();
+        let limit = limit_exceeded(&error).expect("typed");
+        assert_eq!(
+            limit.limit(),
+            &ResourceLimitExceeded::MaxTurns { limit: 2, used: 2 }
+        );
     }
 }

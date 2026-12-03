@@ -1076,6 +1076,7 @@ pub(crate) use chat_effort::EffortReport;
 #[path = "providers.rs"]
 mod providers;
 pub(crate) use providers::model_supports_effort_for_provider;
+pub(crate) use providers::model_supports_max_effort_for_provider;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Message {
@@ -3527,15 +3528,25 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
 ///   IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`), RFC 850 (`Sunday,
 ///   06-Nov-94 08:49:37 GMT`) and asctime (`Sun Nov  6 08:49:37 1994`) — read
 ///   as UTC. A date in the past yields a zero delay ("retry now"), which is
-///   the directive honoured literally; `status_delay` still caps the result
-///   at `max_server_wait`, so a far-future date cannot wait unbounded.
+///   the directive honoured literally.
+///
+/// Both arms are capped at [`MAX_SERVER_DIRECTED_WAIT`]. That ceiling used to
+/// exist only in the callers (`.min(max_server_wait)` in `status_delay_for`),
+/// which left the parse itself able to produce a `Duration` larger than any
+/// clock can represent — and a hostile or broken sender controls the value.
 fn retry_after_delay(raw: &str, now_unix: u64) -> Option<Duration> {
     if let Some(delay) = parse_int_prefix_millis(raw) {
         return Some(delay);
     }
     let value = raw.trim();
     let target = parse_http_date(value)?;
-    Some(Duration::from_secs(target.saturating_sub(now_unix)))
+    // Capped here as well as in the `delay-seconds` arm, for the same reason:
+    // the value is sender-controlled, and a `Duration` no clock can add to an
+    // `Instant` is a panic waiting for the first caller that does arithmetic on
+    // it (`trigger_fast_mode_cooldown`, `api.rs:4814`). A year-long
+    // `Retry-After` means "do not retry soon", which six hours expresses as
+    // well as 300 million years does.
+    Some(Duration::from_secs(target.saturating_sub(now_unix)).min(MAX_SERVER_DIRECTED_WAIT))
 }
 
 /// JS `parseInt(value, 10)` as a delay: optional leading whitespace, an
@@ -3544,6 +3555,14 @@ fn retry_after_delay(raw: &str, now_unix: u64) -> Option<Duration> {
 /// callers treat as "no server directive — use the backoff". A negative
 /// value is a valid parse in legacy (`-5000` ms fed to `sleep`) and
 /// collapses to zero here — an immediate retry, matching legacy.
+///
+/// A positive value saturates and is capped at [`MAX_SERVER_DIRECTED_WAIT`].
+/// The previous `checked_mul(1000)?` turned an oversized but perfectly
+/// parseable directive into `None`, i.e. "no opinion, use exponential
+/// backoff", so `Retry-After: 100000000000000000` made this transport retry in
+/// ~30 s instead of waiting — exactly the amplification the header exists to
+/// damp. Saturation keeps the directive, and the cap keeps the `Duration`
+/// representable so no caller can panic adding it to an `Instant`.
 fn parse_int_prefix_millis(raw: &str) -> Option<Duration> {
     let trimmed = raw.trim_start();
     let (negative, digits) = match trimmed.strip_prefix('-') {
@@ -3560,8 +3579,8 @@ fn parse_int_prefix_millis(raw: &str) -> Option<Duration> {
     if negative {
         return Some(Duration::ZERO);
     }
-    let millis = seconds.checked_mul(1000)?;
-    Some(Duration::from_millis(millis as u64))
+    let millis = seconds.saturating_mul(1000);
+    Some(Duration::from_millis(millis as u64).min(MAX_SERVER_DIRECTED_WAIT))
 }
 
 /// Parse an HTTP-date (§5.6.7 of RFC 9110) to a unix-second timestamp, in any
@@ -3602,6 +3621,14 @@ fn parse_http_date(value: &str) -> Option<u64> {
 /// so a fractional value truncates through `parseInt`; an empty, junk or
 /// non-positive value yields no delay. HTTP-date directives are not a
 /// `getRetryAfterMs` result; existing `retry_after()` keeps those separate.
+///
+/// The result is capped at [`MAX_SERVER_DIRECTED_WAIT`] like every other
+/// server-directed wait. This one needed it most: `seconds as u64 * 1000`
+/// panicked on overflow in debug builds and wrapped in release, and the
+/// unclamped value feeds `trigger_fast_mode_cooldown`, whose
+/// `Instant::now() + cooldown` panics for a `Duration` outside `Instant`'s
+/// range. A `Retry-After` of 10^17 seconds is a broken or hostile sender, not
+/// an instruction to sleep for three billion years.
 fn get_retry_after_ms(headers: &HeaderMap) -> Option<Duration> {
     let raw = headers.get(RETRY_AFTER)?.to_str().ok()?;
     let trimmed = raw.trim();
@@ -3622,7 +3649,8 @@ fn get_retry_after_ms(headers: &HeaderMap) -> Option<Duration> {
     if seconds <= 0 {
         return None;
     }
-    Some(Duration::from_millis(seconds as u64 * 1000))
+    let millis = (seconds as u64).saturating_mul(1000);
+    Some(Duration::from_millis(millis).min(MAX_SERVER_DIRECTED_WAIT))
 }
 
 /// `anthropic-ratelimit-unified-reset` is the unix-second reset of the window.
@@ -8429,7 +8457,10 @@ static TRANSPORT_WORKERS: AtomicUsize = AtomicUsize::new(0);
 struct TransportWorkerPermit;
 impl TransportWorkerPermit {
     fn acquire() -> Result<Self> {
-        TRANSPORT_WORKERS
+        // `fetch_update` is the 1.98-compatible spelling of the method renamed
+        // to `try_update` in 1.100; this crate's MSRV is 1.98.
+        #[allow(deprecated)]
+        let _ = TRANSPORT_WORKERS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < MAX_TRANSPORT_WORKERS).then_some(count + 1)
             })
@@ -17050,6 +17081,46 @@ mod tests {
             headers.insert(*name, value.parse().unwrap());
         }
         headers
+    }
+
+    /// A sender-controlled `Retry-After` must never produce a `Duration` that
+    /// cannot be added to an `Instant`.
+    ///
+    /// Two defects used to meet here: `get_retry_after_ms` computed
+    /// `seconds as u64 * 1000` (debug panic, release wrap — and a wrapped-small
+    /// value reads as "retry now"), and `parse_int_prefix_millis` used
+    /// `checked_mul(1000)?`, which silently discarded an oversized directive so
+    /// the transport fell back to a ~30 s exponential backoff instead of
+    /// honouring the wait. Both now saturate and cap at
+    /// [`MAX_SERVER_DIRECTED_WAIT`], so a hostile header lands on the ceiling.
+    #[test]
+    fn hostile_retry_after_is_capped_not_panicking() {
+        // `i64::MAX` seconds: the multiply overflowed both ways it used to be
+        // done (`seconds as u64 * 1000` panicked/wrapped; `checked_mul` bailed
+        // out to the backoff).
+        const HUGE: &str = "9223372036854775807";
+        let capped = get_retry_after_ms(&header_map(&[("Retry-After", HUGE)]));
+        assert_eq!(capped, Some(MAX_SERVER_DIRECTED_WAIT));
+        // The same value through `retry_after`'s `delay-seconds` arm lands on
+        // the same ceiling instead of the exponential backoff.
+        let now = 1_700_000_000u64;
+        assert_eq!(
+            retry_after_delay(HUGE, now),
+            Some(MAX_SERVER_DIRECTED_WAIT),
+            "an oversized directive must saturate, not be discarded"
+        );
+        // One second past the cap is still the cap; just under it is exact.
+        const OVER: &str = "21601"; // MAX_SERVER_DIRECTED_WAIT = 6 h = 21600 s
+        const UNDER: &str = "21599";
+        assert_eq!(retry_after_delay(OVER, now), Some(MAX_SERVER_DIRECTED_WAIT));
+        assert_eq!(
+            retry_after_delay(UNDER, now),
+            Some(Duration::from_secs(21_599))
+        );
+        // A caller that adds the result to an `Instant` (the fast-mode
+        // cooldown) must not panic.
+        let cooldown = capped.expect("capped delay");
+        let _ = std::time::Instant::now() + cooldown;
     }
 
     #[test]

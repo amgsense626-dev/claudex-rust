@@ -421,6 +421,10 @@ pub struct StreamingToolExecutor<A> {
     /// The transcript description of the call that failed most recently, used
     /// by [`Self::synthetic_result`]'s sibling-error text.
     yielded_count: usize,
+    /// How many [`Self::add_tool`] calls were ignored because their `tool_use`
+    /// id was already tracked (or empty). See `add_tool` for why an id may only
+    /// own one slot.
+    duplicate_adds: usize,
 }
 
 impl<A> Default for StreamingToolExecutor<A> {
@@ -445,6 +449,7 @@ impl<A> StreamingToolExecutor<A> {
             progress_rx,
             progress_throttle: Arc::new(Mutex::new(ToolProgressState::default())),
             yielded_count: 0,
+            duplicate_adds: 0,
         }
     }
 
@@ -502,8 +507,23 @@ impl<A> StreamingToolExecutor<A> {
     /// An unknown tool is completed immediately, in its arrival slot, with the
     /// legacy `No such tool available` error and no execution
     /// (`StreamingToolExecutor.ts:77-102`).
+    ///
+    /// **One slot per `tool_use` id.** Every completion is matched to a slot by
+    /// id ([`Self::apply_completion`]) and [`Self::next_action`] only reports
+    /// [`ExecutorAction::Done`] once nothing is left executing, so a second slot
+    /// sharing an id could never be completed: the tool would run TWICE (both
+    /// starts go out, one result lands) and the driver would then block on
+    /// `Wait` forever — a hang, not an error. A repeated id is therefore not
+    /// queued: a transport that replays a `content_block_stop` after a retry, or
+    /// a provider that re-emits a block, gets one execution and one paired
+    /// result. An empty id is treated the same way, because it cannot be paired
+    /// with anything the model sent. [`Self::duplicate_adds`] counts both.
     pub fn add_tool(&mut self, call: ToolCall, spec: ToolSpec) {
         let abort = Arc::new(AtomicBool::new(false));
+        if call.id.trim().is_empty() || self.tools.iter().any(|tool| tool.id == call.id) {
+            self.duplicate_adds += 1;
+            return;
+        }
         if !spec.known {
             let result =
                 ToolResult::failure(&call.id, crate::tool_loop::unknown_tool_message(&call.name));
@@ -936,6 +956,14 @@ impl<A> StreamingToolExecutor<A> {
     #[cfg_attr(not(test), allow(dead_code))] // asserted by this module's tests
     pub fn yielded_count(&self) -> usize {
         self.yielded_count
+    }
+
+    /// How many adds were refused because the `tool_use` id was already tracked
+    /// (or empty). Non-zero means the transport or the provider repeated a
+    /// block; the executor ran it once. See [`Self::add_tool`].
+    #[cfg_attr(not(test), allow(dead_code))] // asserted by this module's tests
+    pub fn duplicate_adds(&self) -> usize {
+        self.duplicate_adds
     }
 
     /// Legacy's `setHasInterruptibleToolInProgress` (`:254-260`): true when at
@@ -1880,6 +1908,47 @@ mod tests {
             "the poll loop must report progress while the shell runs (saw {})",
             ticks.load(Ordering::SeqCst)
         );
+    }
+
+    /// A repeated `tool_use` id must own exactly one slot.
+    ///
+    /// A second slot with the same id can never be completed — completions are
+    /// matched by id — so before this guard the call ran twice (both starts went
+    /// out, one result landed) and the driver then waited on the orphaned
+    /// `Executing` slot forever. Here: one start, one result, and `Done`.
+    #[test]
+    fn a_repeated_tool_use_id_starts_once_and_still_reaches_done() {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        let spec = ToolSpec::known_call("Read");
+        executor.add_tool(call("dup", "Read", json!({"file_path":"a"})), spec);
+        executor.add_tool(call("dup", "Read", json!({"file_path":"a"})), spec);
+        assert_eq!(executor.duplicate_adds(), 1);
+        assert_eq!(executor.status("dup"), Some(ToolStatus::Queued));
+
+        let mut starts = 0;
+        let messages = drive_inline(&mut executor, |start| {
+            starts += 1;
+            Completion::new(&start.id, ToolResult::success(&start.id, "once"))
+        });
+        assert_eq!(starts, 1, "a duplicate id must not execute twice");
+        assert_eq!(result_ids(&messages), ["dup"]);
+        assert_eq!(executor.status("dup"), Some(ToolStatus::Yielded));
+        // `drive_inline` only returns on `Done`: the orphaned slot that used to
+        // keep `next_action` in `Wait` is gone.
+    }
+
+    /// An id that cannot pair with anything the model sent is not queued, and it
+    /// must not leave a slot behind that stops the driver from finishing.
+    #[test]
+    fn a_blank_tool_use_id_is_ignored_and_the_executor_still_finishes() {
+        let mut executor = StreamingToolExecutor::<()>::new();
+        executor.add_tool(
+            call("", "Read", json!({"file_path":"a"})),
+            ToolSpec::known_call("Read"),
+        );
+        assert_eq!(executor.duplicate_adds(), 1);
+        assert!(matches!(executor.next_action(), ExecutorAction::Done));
+        assert!(executor.finish().is_empty());
     }
 
     #[test]

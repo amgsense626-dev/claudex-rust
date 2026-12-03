@@ -18,7 +18,7 @@ This guide covers development setup, coding standards, and the contribution work
 rustup update stable
 
 # Clone the repository
-git clone https://github.com/claudex/claudex.git
+git clone https://github.com/amgsense626-dev/claudex-rust.git
 cd claudex
 
 # Build the project
@@ -644,8 +644,8 @@ cargo publish
 
 ## Getting Help
 
-- **Questions**: Open a [Discussion](https://github.com/claudex/claudex/discussions)
-- **Bugs**: Open an [Issue](https://github.com/claudex/claudex/issues)
+- **Questions**: Open a [Discussion](https://github.com/amgsense626-dev/claudex-rust/discussions)
+- **Bugs**: Open an [Issue](https://github.com/amgsense626-dev/claudex-rust/issues)
 - **Security**: Email security@claudex.example (DO NOT open public issues)
 
 ## License

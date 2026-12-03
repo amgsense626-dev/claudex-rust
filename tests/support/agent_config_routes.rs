@@ -350,6 +350,12 @@ fn fallback_policy_preserves_native_family_rules_and_denies_empty_allowlists() {
         )
         .unwrap();
         let output = isolated_route_command(root.path(), &native, &doge)
+            // This case is the legacy allowlist's family-narrowing rule: a
+            // retired vendor-family name (`opus`) must still resolve to the
+            // concrete first-party id the allowlist names. That vocabulary is
+            // deliberately opt-in in the Rust runtime, so the fixture must
+            // enable the migration boundary it is exercising.
+            .env("CLAUDEX_LEGACY_MODEL_MIGRATION", "1")
             .args([
                 "-p",
                 "/cost",

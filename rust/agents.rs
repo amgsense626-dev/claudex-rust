@@ -3126,6 +3126,15 @@ pub struct SubagentRequest {
 /// the parent-side consumers agree without matching free-form text.
 pub const SUBAGENT_TRUNCATED_MARKER: &str = "[subagent truncated: max_turns reached]";
 
+/// The text block a subagent runner appends when the loop stopped because it
+/// reached a run BUDGET it could not continue past (today: the tool-call cap),
+/// as opposed to the model finishing or the `max_turns` cap.
+///
+/// Same role as [`SUBAGENT_TRUNCATED_MARKER`] — the outcome type carries no
+/// truncation flag — but a distinct spelling so a parent can tell "ran out of
+/// turns" from "ran out of tool calls" without parsing the transcript.
+pub const SUBAGENT_BUDGET_MARKER: &str = "[subagent truncated: run budget exhausted]";
+
 /// What a subagent run produced. `content` is the report the parent relays.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct SubagentOutcome {

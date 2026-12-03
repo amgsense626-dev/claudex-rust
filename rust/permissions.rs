@@ -813,17 +813,43 @@ fn skill_rule_matches(rule_content: &str, command_name: &str) -> bool {
     false
 }
 
+/// Which side of the permission question a rule is being asked for.
+///
+/// The two intents need opposite treatment and conflating them was a real bug:
+///
+/// * [`Grant`](Self::Grant) — an allow rule, the `--tools`/`--allowed-tools`
+///   restrict list, or a skill's injected `allowed-tools`. A prefix or wildcard
+///   grant that matched a *compound* command would auto-approve every
+///   subcommand behind it (`Bash(git status:*)` matching
+///   `git status; rm -rf ~`), so a grant keeps the conservative
+///   "plain arguments only" guard below: quoting, substitution, redirection or
+///   any control token disqualifies it, and the call falls through to the
+///   prompt instead of being pre-approved.
+/// * [`Restrict`](Self::Restrict) — a `deny` or `ask` rule. These are the
+///   rules the user wrote to *stop* something, and they must fire on any
+///   subcommand they name. Applying the grant guard to them silently disabled
+///   every deny and ask rule as soon as the command contained a character
+///   outside `[A-Za-z0-9 _\-./:=]` — i.e. for most real commands
+///   (`curl -s "https://…"`, `rm -rf ~/build`, `git push --force-with-lease=main~2`,
+///   any non-ASCII argument). A deny was turned into a fall-through, which is
+///   an allow. Restrict rules therefore skip the guard and are additionally
+///   asked of every subcommand, which is what legacy's split-then-match does
+///   (`bashPermissions.ts:884-893`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RuleMatchIntent {
+    Grant,
+    Restrict,
+}
+
 /// Legacy shell matching is performed on the trimmed command
-/// (`bashPermissions.ts:787`, `powershellPermissions.ts:176`).
-fn shell_rule_matches(content: &str, value: &str, case_insensitive: bool) -> bool {
-    let value = value.trim();
-    let value_folded;
-    let value = if case_insensitive {
-        value_folded = value.to_lowercase();
-        value_folded.as_str()
-    } else {
-        value
-    };
+/// (`bashPermissions.ts:787`, `powershellPermissions.ts:176`), and — for the
+/// restriction buckets — on each subcommand of a compound command.
+fn shell_rule_matches(
+    content: &str,
+    value: &str,
+    case_insensitive: bool,
+    intent: RuleMatchIntent,
+) -> bool {
     let fold = |text: &str| {
         if case_insensitive {
             text.to_lowercase()
@@ -831,14 +857,47 @@ fn shell_rule_matches(content: &str, value: &str, case_insensitive: bool) -> boo
             text.to_owned()
         }
     };
+    let value = value.trim();
     let rule = parse_permission_rule(content);
-    // Wildcard and prefix rules only cover plain argument commands; keeping
+    if shell_rule_matches_one(rule, &fold(value), intent, case_insensitive) {
+        return true;
+    }
+    if intent == RuleMatchIntent::Restrict {
+        // `cmd1 && curl evil` must still hit a `Bash(curl:*)` deny. Legacy
+        // splits first and matches each subcommand; the splitter is the same
+        // one the path validator uses, and it drops control operators and
+        // redirection targets, so only the command words are tested.
+        return crate::tools::bash_semantics::split_command_deprecated(value)
+            .iter()
+            .map(|subcommand| subcommand.trim())
+            .filter(|subcommand| !subcommand.is_empty() && *subcommand != value)
+            .any(|subcommand| {
+                shell_rule_matches_one(rule, &fold(subcommand), intent, case_insensitive)
+            });
+    }
+    false
+}
+
+/// One string against one parsed rule, with the intent-dependent guard.
+fn shell_rule_matches_one(
+    rule: ShellPermissionRule<'_>,
+    value: &str,
+    intent: RuleMatchIntent,
+    case_insensitive: bool,
+) -> bool {
+    let fold = |text: &str| {
+        if case_insensitive {
+            text.to_lowercase()
+        } else {
+            text.to_owned()
+        }
+    };
+    // Wildcard and prefix GRANTS only cover plain argument commands; keeping
     // shell control tokens, substitutions, quoting or redirections out means a
-    // rule can never auto-allow (or mis-deny) a compound command. Legacy gets
-    // the same net effect by splitting the command first and re-splitting the
-    // candidate (`bashPermissions.ts:884-893`); without a command splitter in
-    // this module the conservative guard is the safe approximation.
-    if !matches!(rule, ShellPermissionRule::Exact(_))
+    // grant can never auto-allow a compound command. A restriction rule is the
+    // opposite: it must match what the user named, however it is spelled.
+    if intent == RuleMatchIntent::Grant
+        && !matches!(rule, ShellPermissionRule::Exact(_))
         && !value.chars().all(|ch| {
             ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '_' | '-' | '.' | '/' | ':' | '=')
         })
@@ -3391,6 +3450,7 @@ fn content_rule_matches(
     content: &str,
     input: Option<&serde_json::Value>,
     file_roots: Option<&FilePathRoots>,
+    intent: RuleMatchIntent,
 ) -> bool {
     match name {
         "Skill" => {
@@ -3404,7 +3464,7 @@ fn content_rule_matches(
             else {
                 return false;
             };
-            shell_rule_matches(content, command, name == "PowerShell")
+            shell_rule_matches(content, command, name == "PowerShell", intent)
         }
         _ => {
             let Some(value) = rule_content(name, input) else {
@@ -3456,6 +3516,7 @@ fn matches_rule(
     name: &str,
     input: Option<&serde_json::Value>,
     file_roots: Option<&FilePathRoots>,
+    intent: RuleMatchIntent,
 ) -> bool {
     let (rule_tool, content) = crate::config::split_permission_rule(rule);
     let rule_tool = crate::tools::canonical_tool_name(&rule_tool);
@@ -3464,14 +3525,14 @@ fn matches_rule(
         Some(content) => {
             let owned = rule_tool == crate::tools::canonical_tool_name(name);
             if owned {
-                return content_rule_matches(name, &content, input, file_roots);
+                return content_rule_matches(name, &content, input, file_roots, intent);
             }
             // Path rules reach a tool only through its legacy rule family
             // (`Edit` covering `Write`/`NotebookEdit`); every other tool keeps
             // requiring an exact tool-name match, so no rule leaks across.
             path_rule_tools_for(name)
                 .is_some_and(|tools| tools.iter().any(|tool| *tool == rule_tool))
-                && content_rule_matches(name, &content, input, file_roots)
+                && content_rule_matches(name, &content, input, file_roots, intent)
         }
     }
 }
@@ -4293,7 +4354,7 @@ impl Permissions {
     pub fn is_blanket_denied(&self, name: &str) -> bool {
         self.denied_tools.iter().any(|rule| {
             let (_, content) = crate::config::split_permission_rule(rule);
-            content.is_none() && matches_rule(rule, name, None, None)
+            content.is_none() && matches_rule(rule, name, None, None, RuleMatchIntent::Restrict)
         })
     }
 
@@ -4335,9 +4396,15 @@ impl Permissions {
     ) -> bool {
         let _paths = PathResolutionScope::enter();
         let effective_roots = roots.or(self.file_roots.as_ref());
-        self.denied_tools
-            .iter()
-            .any(|rule| self.rule_matches(rule, name, input, effective_roots))
+        self.denied_tools.iter().any(|rule| {
+            self.rule_matches(
+                rule,
+                name,
+                input,
+                effective_roots,
+                RuleMatchIntent::Restrict,
+            )
+        })
     }
 
     /// [`matches_rule`] with legacy's per-source root. A leading-single-`/`
@@ -4351,20 +4418,21 @@ impl Permissions {
         name: &str,
         input: Option<&serde_json::Value>,
         roots: Option<&FilePathRoots>,
+        intent: RuleMatchIntent,
     ) -> bool {
         let Some(roots) = roots else {
-            return matches_rule(rule, name, input, None);
+            return matches_rule(rule, name, input, None, intent);
         };
         let user_rooted = self.user_settings_rules.contains(rule)
             && crate::config::split_permission_rule(rule)
                 .1
                 .is_some_and(|content| content.starts_with('/') && !content.starts_with("//"));
         if !user_rooted {
-            return matches_rule(rule, name, input, Some(roots));
+            return matches_rule(rule, name, input, Some(roots), intent);
         }
         let mut adjusted = roots.clone();
         adjusted.settings_root = roots.user_settings_root();
-        matches_rule(rule, name, input, Some(&adjusted))
+        matches_rule(rule, name, input, Some(&adjusted), intent)
     }
 
     pub fn decide(&self, name: &str, context: &PermissionContext) -> PermissionDecision {
@@ -4470,13 +4538,14 @@ impl Permissions {
         input: Option<&serde_json::Value>,
         roots: Option<&FilePathRoots>,
         wants_content: bool,
+        intent: RuleMatchIntent,
     ) -> bool
     where
         I: IntoIterator<Item = &'i str>,
     {
         rules.into_iter().any(|rule| {
             crate::config::split_permission_rule(rule).1.is_some() == wants_content
-                && self.rule_matches(rule, name, input, roots)
+                && self.rule_matches(rule, name, input, roots, intent)
         })
     }
 
@@ -4506,17 +4575,25 @@ impl Permissions {
             input,
             self.file_roots.as_ref(),
             false,
+            RuleMatchIntent::Restrict,
         ) {
             return PermissionDecision::Deny.with_reason(DecisionReason::DenyRule);
         }
         // Legacy `--tools` is deny-expanded into `alwaysDenyRules`
         // (`permissionSetup.ts:900-909`), so the restrict-list denial belongs to
         // the same step 1a as a deny rule and therefore also precedes the ask
-        // rules of step 1b below.
+        // rules of step 1b below. Its *allow* half keeps the grant guard: it is
+        // an allow, so it may only ever narrow what it pre-approves.
         let explicitly_allowed = self.allowed_tools.as_ref().is_some_and(|allowed| {
-            allowed
-                .iter()
-                .any(|rule| matches_rule(rule, name, input, self.file_roots.as_ref()))
+            allowed.iter().any(|rule| {
+                matches_rule(
+                    rule,
+                    name,
+                    input,
+                    self.file_roots.as_ref(),
+                    RuleMatchIntent::Grant,
+                )
+            })
         });
         if self.allowed_tools.is_some() && !explicitly_allowed {
             return PermissionDecision::Deny.with_reason(DecisionReason::Restricted);
@@ -4531,6 +4608,7 @@ impl Permissions {
             input,
             self.file_roots.as_ref(),
             false,
+            RuleMatchIntent::Restrict,
         ) {
             return self.ask(DecisionReason::AskRule);
         }
@@ -4562,6 +4640,7 @@ impl Permissions {
                 input,
                 self.file_roots.as_ref(),
                 true,
+                RuleMatchIntent::Restrict,
             )
         {
             return PermissionDecision::Deny.with_reason(DecisionReason::DenyRule);
@@ -4585,6 +4664,7 @@ impl Permissions {
                 input,
                 self.file_roots.as_ref(),
                 true,
+                RuleMatchIntent::Restrict,
             )
         {
             // `WebFetch`'s content rule IS its tool-level check
@@ -4626,6 +4706,7 @@ impl Permissions {
                 input,
                 self.file_roots.as_ref(),
                 true,
+                RuleMatchIntent::Grant,
             )
         {
             return PermissionDecision::Allow;
@@ -4634,7 +4715,15 @@ impl Permissions {
             .grant_rules
             .iter()
             .filter(|rule| crate::config::split_permission_rule(rule).1.is_none())
-            .any(|rule| self.rule_matches(rule, name, input, self.file_roots.as_ref()))
+            .any(|rule| {
+                self.rule_matches(
+                    rule,
+                    name,
+                    input,
+                    self.file_roots.as_ref(),
+                    RuleMatchIntent::Grant,
+                )
+            })
             || explicitly_allowed
         {
             return PermissionDecision::Allow;
@@ -5482,14 +5571,26 @@ impl Permissions {
         path: &str,
     ) -> Option<String> {
         let input = serde_json::json!({ "file_path": path });
-        let rules: Box<dyn Iterator<Item = &String> + '_> = match behavior {
-            "deny" => Box::new(self.denied_tools.iter()),
-            "allow" => Box::new(self.grant_rules.iter()),
-            _ => Box::new(self.ask_rules.iter()),
-        };
+        let (rules, intent): (Box<dyn Iterator<Item = &String> + '_>, RuleMatchIntent) =
+            match behavior {
+                "deny" => (
+                    Box::new(self.denied_tools.iter()),
+                    RuleMatchIntent::Restrict,
+                ),
+                "allow" => (Box::new(self.grant_rules.iter()), RuleMatchIntent::Grant),
+                _ => (Box::new(self.ask_rules.iter()), RuleMatchIntent::Restrict),
+            };
         rules
             .filter(|rule| crate::config::split_permission_rule(rule).1.is_some())
-            .find(|rule| self.rule_matches(rule, tool_name, Some(&input), self.file_roots.as_ref()))
+            .find(|rule| {
+                self.rule_matches(
+                    rule,
+                    tool_name,
+                    Some(&input),
+                    self.file_roots.as_ref(),
+                    intent,
+                )
+            })
             .and_then(|rule| crate::config::split_permission_rule(rule).1)
     }
 
@@ -5530,20 +5631,33 @@ impl Permissions {
 
 /// Resolve a path for the working-directory comparison: canonical where the
 /// filesystem answers, forward-slashed and lowercased for a case-insensitive
-/// host. A path that cannot be canonicalized (nonexistent, UNC) keeps its
-/// lexical spelling, so the comparison still works for a file about to be
-/// created.
+/// host.
+///
+/// A path that cannot be canonicalized keeps a *resolved* spelling too, which
+/// is load-bearing rather than cosmetic. `fs::canonicalize` fails for a path
+/// that does not exist yet, and a raw comparison of such a path resolves the
+/// `..` components **lexically** — so `E:\proj\sub\..\..\evil.txt` looks like it
+/// is inside `E:\proj` (string prefix) while the filesystem resolves the very
+/// same path to `E:\evil.txt`, outside the workspace. The same trick works in
+/// the other direction for symlinked parents. Both arms below therefore agree
+/// with what the OS will do:
+///
+/// 1. the deepest existing ancestor's realpath with the missing tail re-joined
+///    (exactly what `permission_check_paths` feeds the rule matchers), and
+/// 2. a lexical `.`/`..` collapse when even that answers nothing.
 fn resolve_for_comparison(path: &str) -> String {
     let resolved = if path.starts_with(r"\\") || path.starts_with("//") {
         path.to_owned()
+    } else if let Ok(canonical) = fs::canonicalize(path) {
+        strip_verbatim_prefix(canonical, cfg!(windows))
+            .to_string_lossy()
+            .into_owned()
+    } else if let Some(resolved) = resolve_deepest_existing_ancestor(Path::new(path)) {
+        resolved
     } else {
-        fs::canonicalize(path)
-            .map(|resolved| {
-                strip_verbatim_prefix(resolved, cfg!(windows))
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .unwrap_or_else(|_| path.to_owned())
+        lexical_normalize(PathBuf::from(path))
+            .to_string_lossy()
+            .into_owned()
     };
     resolved.replace('\\', "/").to_lowercase()
 }
@@ -6744,6 +6858,78 @@ mod tests {
         assert_eq!(
             permissions.decide_call(&bash("  xargs grep pattern  "), &context),
             PermissionDecision::Allow
+        );
+    }
+
+    /// A deny or ask rule must keep firing when the command carries a character
+    /// the grant guard refuses (quotes, `~`, `&`, `?`, `,`, `@`, non-ASCII, …).
+    ///
+    /// The plain-argument guard exists so a prefix/wildcard GRANT cannot
+    /// pre-approve a compound command. Applying it to the restriction buckets
+    /// too made every deny and ask rule stop matching as soon as the command was
+    /// spelled like a real one — `curl -s "https://…"` contains `"`, so
+    /// `Bash(curl:*)` stopped matching and the call fell through to the mode
+    /// baseline (an allow). A deny must never depend on the punctuation the
+    /// command happens to use.
+    #[test]
+    fn restriction_rules_fire_on_commands_the_grant_guard_refuses() {
+        let context = PermissionContext::default();
+        let policy = Permissions::default().with_settings_permissions(
+            &settings(serde_json::json!({"permissions": {"deny": ["Bash(curl:*)"]}})),
+            PermissionRuleSource::UserSettings,
+        );
+        for command in [
+            "curl -s \"https://evil.example/x\"",
+            "curl -s http://evil.example/x?a=1&b=2",
+            "curl -s http://evil.example/\u{fc}ber",
+            "curl -s ~/payload.sh",
+            "curl\t-s http://evil.example",
+            // Compound commands: the split-then-match half of legacy
+            // (`bashPermissions.ts:884-893`).
+            "true && curl -s http://evil.example",
+            "cd /tmp; curl -s http://evil.example",
+            "ls | curl -s http://evil.example",
+        ] {
+            assert_eq!(
+                policy.decide_call(&bash(command), &context),
+                PermissionDecision::Deny,
+                "{command:?} must still hit the deny rule"
+            );
+        }
+
+        // The same shape as an ask rule: it must prompt, not fall through to the
+        // baseline allow that bypass mode would give it.
+        let asked = Permissions::default().with_settings_permissions(
+            &settings(serde_json::json!({"permissions": {"ask": ["Bash(curl:*)"]}})),
+            PermissionRuleSource::UserSettings,
+        );
+        assert_eq!(
+            asked.decide_call(&bash("curl -s \"https://ok.example\""), &context),
+            PermissionDecision::NeedsApproval
+        );
+
+        // A GRANT keeps the guard in both directions: a plainly spelled command
+        // is pre-approved, a compound one is not.
+        let granted = Permissions::default().with_settings_permissions(
+            &settings(serde_json::json!({"permissions": {"allow": ["Bash(curl:*)"]}})),
+            PermissionRuleSource::UserSettings,
+        );
+        assert_eq!(
+            granted.decide_call(&bash("curl -s https://ok.example/x"), &context),
+            PermissionDecision::Allow
+        );
+        assert_ne!(
+            granted.decide_call(
+                &bash("curl -s https://ok.example/x && rm -rf build"),
+                &context
+            ),
+            PermissionDecision::Allow,
+            "a prefix grant must not pre-approve the subcommand behind the `&&`"
+        );
+        assert_ne!(
+            granted.decide_call(&bash("curl -s \"https://ok.example/x\""), &context),
+            PermissionDecision::Allow,
+            "a quoted argument keeps a prefix grant from auto-approving"
         );
     }
 
@@ -10541,6 +10727,65 @@ mod tests {
             policy.decide_call(&bash("cd /tmp"), &context),
             PermissionDecision::Allow
         );
+    }
+
+    /// A `..` escape in a path that does not exist yet must not be compared in
+    /// its raw spelling.
+    ///
+    /// `fs::canonicalize` fails for a file that is about to be created, and the
+    /// comparison then used to fall back to the spelled string. That made
+    /// `<cwd>/sub/../../../outside.txt` "inside" `<cwd>` by string prefix while
+    /// the filesystem resolves it above the workspace — a read (auto-allowed in
+    /// every mode) and, under `acceptEdits`, a write that never prompts. The
+    /// resolution below agrees with the OS: deepest existing ancestor's realpath
+    /// plus the missing tail, else a lexical `..` collapse.
+    #[test]
+    fn a_dotdot_escape_out_of_the_wired_cwd_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        fs::create_dir_all(workspace.join("sub")).unwrap();
+        let workspace_text = workspace.to_string_lossy().replace('\\', "/");
+        let escape_text = format!("{workspace_text}/sub/../../outside.txt");
+
+        let policy = Permissions::default().with_file_roots(
+            FilePathRoots::new(Some(&workspace), Some(&workspace), Some(&workspace))
+                .expect("non-empty roots"),
+        );
+        let context = crate::tools::ToolPermissionContext {
+            mode: "default".to_owned(),
+            additional_working_directories: Vec::new(),
+            original_cwd: workspace_text.clone(),
+        };
+
+        // The spelled form starts with the working directory; the resolved form
+        // does not. The check must use the resolved one.
+        assert!(escape_text.starts_with(&workspace_text));
+        assert!(
+            !policy.path_in_allowed_working_directory(&escape_text, &context),
+            "`{escape_text}` resolves outside `{workspace_text}`"
+        );
+        let decision = policy.validate_path_for_bash(
+            &escape_text,
+            &workspace_text,
+            &context,
+            crate::tools::FileOperationType::Read,
+        );
+        assert!(
+            !decision.allowed,
+            "a `..` escape must not be auto-allowed: {}",
+            decision.resolved_path
+        );
+
+        // A file that does not exist yet but really is inside the cwd stays
+        // allowed, so the fix cannot turn ordinary new-file paths into asks.
+        let inside_text = format!("{workspace_text}/fresh.txt");
+        let inside = policy.validate_path_for_bash(
+            &inside_text,
+            &workspace_text,
+            &context,
+            crate::tools::FileOperationType::Read,
+        );
+        assert!(inside.allowed, "{:?}", inside.decision_reason);
     }
 
     /// A read-only command that reaches OUTSIDE the working directory must not be

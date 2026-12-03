@@ -61,15 +61,29 @@ for %%V in (
     CLAUDE_CODE_DISABLE_FAST_MODE
     CLAUDE_CODE_SUBAGENT_MODEL
     CLAUDE_CODE_OAUTH_TOKEN
+    CLAUDE_CODE_USE_BEDROCK
+    CLAUDE_CODE_USE_VERTEX
+    CLAUDE_CODE_USE_FOUNDRY
+    CLAUDE_CONFIG_DIR
     ANTHROPIC_API_KEY
     ANTHROPIC_AUTH_TOKEN
+    ANTHROPIC_BASE_URL
     OPENAI_API_KEY
+    OPENAI_BASE_URL
+    BEDROCK_BASE_URL
+    VERTEX_BASE_URL
+    ANTHROPIC_VERTEX_PROJECT_ID
+    ANTHROPIC_FOUNDRY_BASE_URL
+    ANTHROPIC_FOUNDRY_RESOURCE
     CLAUDEX_API_KEY
     CLAUDEX_API_FORMAT
     CLAUDEX_BASE_URL
     CLAUDEX_MODEL
     CLAUDEX_CONFIG_DIR
+    CLAUDEX_BEDROCK_BEARER_TOKEN
+    CLAUDEX_VERTEX_ACCESS_TOKEN
     DOGE_API_KEY
+    DOGE_BASE_URL
     MAX_THINKING_TOKENS
 ) do set "%%V="
 exit /b 0
@@ -79,6 +93,7 @@ REM ConPTY capture scratch from tests\fast100_tui_snapshots.py, plus any
 REM stale per-screen directories the script creates under TEMP. Only these
 REM known prefixes are touched.
 if exist "target\fast100-tui" rd /s /q "target\fast100-tui" 2>nul
+if defined CARGO_TARGET_DIR if exist "%CARGO_TARGET_DIR%\fast100-tui" rd /s /q "%CARGO_TARGET_DIR%\fast100-tui" 2>nul
 if defined TEMP (
     for /d %%D in ("%TEMP%\fast100-tui-*") do rd /s /q "%%D" 2>nul
 )

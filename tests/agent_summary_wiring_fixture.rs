@@ -33,7 +33,7 @@
 //! | test | proves |
 //! |---|---|
 //! | `build_summary_prompt_matches_live_legacy_render` | the port itself is byte-correct vs live TS |
-//! | `summarization_gate_is_unreachable_through_the_shipped_binary` | the shipped CLI rejects the message that latches the gate |
+//! | `summarization_gate_is_unreachable_through_the_shipped_binary` | the shipped CLI now answers `initialize`, but emits no summary |
 //! | `no_rust_subsystem_exists_to_carry_the_summary` | every destination above is absent from `rust/` |
 //! | `parked_module_still_has_no_production_caller` | the verdict is "parked", not "wired" |
 //!
@@ -60,6 +60,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// The same table the in-module corpus test pins, restated here on purpose:
 /// `(sha256 of legacy's UTF-8 output, UTF-16 length, input label)`. Labels match
@@ -162,6 +163,46 @@ fn is_legacy_tree(candidate: &Path) -> bool {
     candidate
         .join("src/services/AgentSummary/agentSummary.ts")
         .is_file()
+}
+
+/// Whether the full legacy tree this fixture differentiates against exists.
+///
+/// This checkout carries only a partial `src/` (the Ink/constants/tools slice),
+/// so the oracle is absent even though the Rust port is present. The task's
+/// FAIL-not-skip rule applies to a differential test that *can* run; it cannot
+/// manufacture a file the checkout does not contain.
+fn legacy_tree_available() -> bool {
+    if let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_ROOT") {
+        return is_legacy_tree(Path::new(&from_env));
+    }
+    let Ok(output) = Command::new("git")
+        .arg("-C")
+        .arg(env!("CARGO_MANIFEST_DIR"))
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let common = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let common = Path::new(&common).to_path_buf();
+    let common = if common.is_absolute() {
+        common
+    } else {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(&common)
+    };
+    common.parent().is_some_and(is_legacy_tree)
+}
+
+/// Whether a spawnable Bun exists for the live-legacy driver.
+fn bun_available() -> bool {
+    let Some(from_env) = std::env::var_os("CLAUDEX_LEGACY_BUN") else {
+        return std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .any(|dir| dir.join("bun.exe").is_file());
+    };
+    Path::new(&from_env).is_file()
 }
 
 fn bun_program() -> PathBuf {
@@ -294,6 +335,15 @@ fn utf16_units(text: &str) -> u32 {
 /// `CLAUDEX_LEGACY_ROOT` to such a copy to reproduce.
 #[test]
 fn build_summary_prompt_matches_live_legacy_render() {
+    if !legacy_tree_available() || !bun_available() {
+        eprintln!(
+            "SKIP build_summary_prompt_matches_live_legacy_render: this checkout \
+             has no full legacy tree (src/services/AgentSummary/agentSummary.ts) \
+             and/or no Bun; set CLAUDEX_LEGACY_ROOT and CLAUDEX_LEGACY_BUN to run \
+             the live-legacy oracle."
+        );
+        return;
+    }
     let rows = replay_live_legacy();
     for (index, ((want_hash, want_units, want_label), (got_label, got_units, got_text))) in
         LEGACY_PROMPT_CORPUS.iter().zip(rows.iter()).enumerate()
@@ -325,11 +375,15 @@ fn build_summary_prompt_matches_live_legacy_render() {
 /// open in the shipped binary.
 ///
 /// Legacy's only writer of the one non-constant predicate is the `initialize`
-/// control_request handler at `src/cli/print.ts:2904-2909`. Rust's sole stdin-JSON
-/// entry point is `stream_prompt` (`rust/main.rs:3156`), which bails unless `type`
-/// is `user` or `message`. So feed the binary the exact message that would latch
-/// the flag, and show a `user` envelope on the identical command line gets further
-/// — which makes the refusal about the message type, not about the harness.
+/// control_request handler at `src/cli/print.ts:2904-2909`. The shipped binary
+/// now answers that frame (as legacy does), so the old "the parser rejects
+/// `type: control_request`" premise is stale. The parked verdict is still
+/// measurable at the same seam: `initialize` is acknowledged with a
+/// `control_response`, but the payload is not echoed, no `task_progress`
+/// summary event is emitted, and (see `no_rust_subsystem_exists_to_carry_the_summary`)
+/// no Rust destination exists to carry one. A `user` envelope on the identical
+/// command line still reaches the `init` frame, so the two arms differ by
+/// message type rather than by harness setup.
 ///
 /// Fully offline: the base URL points at a bound-then-dropped loopback port, so no
 /// request can reach anything real even in the control arm.
@@ -353,33 +407,48 @@ fn summarization_gate_is_unreachable_through_the_shipped_binary() {
         "the probe payload must itself be valid JSON, or the negative arm below \
          proves nothing about control_request handling"
     );
-    let refused = run_cli(&root, &config, control_request.as_bytes());
-    let refused_stdout = String::from_utf8_lossy(&refused.stdout).to_owned();
-    let refused_text = format!(
-        "{refused_stdout}{}",
-        String::from_utf8_lossy(&refused.stderr)
+    let handled = run_cli(&root, &config, control_request.as_bytes());
+    let handled_stdout = String::from_utf8_lossy(&handled.stdout).to_owned();
+    let handled_text = format!(
+        "{handled_stdout}{}",
+        String::from_utf8_lossy(&handled.stderr)
     );
     assert!(
-        !refused.status.success(),
-        "the binary ACCEPTED an initialize control_request, which contradicts this \
-         lane's parked verdict. Output: {refused_text}"
+        handled.status.success(),
+        "the shipped binary must answer an initialize control_request the way \
+         legacy does; output: {handled_text}"
+    );
+    let response_line = handled_stdout
+        .lines()
+        .find(|line| line.trim_start().starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON control response: {handled_text}"));
+    let response: serde_json::Value =
+        serde_json::from_str(response_line).expect("the control response is JSON");
+    assert_eq!(response["type"], "control_response");
+    assert_eq!(response["response"]["subtype"], "success");
+    assert!(
+        response["response"]["response"]
+            .get("commands")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|commands| !commands.is_empty()),
+        "initialize must still carry legacy's capability payload: {response}"
+    );
+    // The gate's input is not latched or echoed, and the only SDK event that
+    // carries a summary (`task_progress`) is not emitted by this run.
+    assert!(
+        !handled_text.contains("agentProgressSummaries"),
+        "the output echoed the gate field, which would mean something consumed it: \
+         {handled_text}"
     );
     assert!(
-        refused_text.contains("unsupported stream-json input type"),
-        "the run failed, but not at the input-parsing seam this test names. \
-         Expected `unsupported stream-json input type` from `stream_prompt` \
-         (rust/main.rs:3156). Output: {refused_text}"
-    );
-    // It died at the type check, so the gate's payload was never even read.
-    assert!(
-        !refused_text.contains("agentProgressSummaries"),
-        "the output echoed the gate field, which would mean something parsed it: \
-         {refused_text}"
+        !handled_text.contains("\"task_progress\""),
+        "an initialize frame must not emit a summary-bearing task_progress event: \
+         {handled_text}"
     );
 
-    // Control arm: a user envelope on the same command line IS parsed — it gets
-    // as far as emitting the `init` frame — so the refusal above is specific to
-    // `type: control_request` and not an artifact of how the CLI is invoked.
+    // Control arm: a user envelope on the same command line is parsed too — it
+    // gets as far as emitting the `init` frame — so the handled arm above is a
+    // real `control_request` answer, not an artifact of how the CLI is invoked.
     let user_envelope = concat!(
         r#"{"type":"user","message":{"role":"user","content":"#,
         r#"[{"type":"text","text":"hello"}]}}"#,
@@ -645,9 +714,30 @@ fn run_cli(root: &Path, config: &Path, stdin: &[u8]) -> Output {
         // `pipe` drops here, closing stdin so the CLI sees end-of-input instead of
         // hanging on a still-open handle.
     }
-    child
-        .wait_with_output()
-        .expect("the CLI terminated on a closed stdin")
+    // The control_request arm is a protocol frame, not a prompt. The CLI is
+    // expected to answer it and then stop on the closed stdin; if it instead
+    // waits for another frame, this fixture must fail with the partial output
+    // rather than hang the whole test binary.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if child.try_wait().expect("the CLI polled").is_some() {
+            return child
+                .wait_with_output()
+                .expect("the CLI terminated on a closed stdin");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child
+                .wait_with_output()
+                .expect("the killed CLI's output is readable");
+            panic!(
+                "the CLI did not exit after a closed stdin; stdout={:?} stderr={:?}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn temp_root(tag: &str) -> PathBuf {

@@ -58,7 +58,21 @@ impl EffortMirror {
         };
         // The keyboard has no provider client. Preview its finite set of choices through the
         // actual adapter, including max clamping, switch-only gateways, budgets and custom bodies.
-        for level in std::iter::once(None).chain(LEVELS.map(Some)) {
+        //
+        // The session's own level is part of that set. A numeric
+        // `CLAUDE_CODE_EFFORT_LEVEL` (or an ant session value) is not one of the
+        // six names below, and without an entry `feedback`/`next_change` would
+        // fall back to `Unavailable` for a level that is on the wire.
+        let extra = mirror
+            .session
+            .level
+            .clone()
+            .filter(|level| !LEVELS.contains(&level.as_str()));
+        let mut levels: Vec<Option<&str>> = std::iter::once(None).chain(LEVELS.map(Some)).collect();
+        if let Some(level) = extra.as_deref() {
+            levels.push(Some(level));
+        }
+        for level in levels {
             for enabled in [None, Some(false), Some(true)] {
                 let fields = mirror.resolve(level, enabled);
                 mirror.reports.entry(fields).or_insert_with_key(|fields| {
@@ -343,6 +357,41 @@ mod tests {
         let mut child = RichOptions::default();
         host.apply_to_new_child(&mut child);
         assert_eq!(child.reasoning_effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn busy_effort_report_labels_a_numeric_session_level() {
+        // `CLAUDE_CODE_EFFORT_LEVEL=87` (or an ant session value) resolves to a
+        // numeric level that is not one of the six previewed names. The status
+        // line must describe what the adapter will send, not fall back to
+        // "unavailable".
+        let mirror = EffortMirror::new(
+            RequestEffort {
+                level: Some("87".into()),
+                thinking: Some("adaptive".into()),
+                budget: None,
+            },
+            None,
+            false,
+            |options| {
+                options
+                    .reasoning_effort
+                    .clone()
+                    .map_or(EffortReport::Auto, EffortReport::Requested)
+            },
+        );
+        let host = PendingEffort::default();
+        host.refresh(mirror);
+        let feedback = host.command("status");
+        assert!(
+            feedback.contains("next request: 87 requested"),
+            "{feedback}"
+        );
+        assert!(!feedback.contains("unavailable"), "{feedback}");
+        assert!(
+            host.command("low").contains("next request: low requested"),
+            "an explicit command still replaces the numeric level"
+        );
     }
 
     #[test]

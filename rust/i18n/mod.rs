@@ -9,7 +9,7 @@ pub use loader::TranslationLoader;
 pub use locale::{Locale, LocaleDetector};
 
 use anyhow::{Context, Result};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Normalize a translated value for a single-line terminal surface.
 ///
@@ -73,6 +73,111 @@ pub fn truncate_to_width(text: &str, max_width: usize) -> String {
     }
     kept.push('\u{2026}');
     kept
+}
+
+/// Where the effective UI locale came from.
+///
+/// The order below is also the startup precedence: an explicit flag wins over
+/// an explicit environment override, which wins over the persisted setting, and
+/// the system locale only fills the gap before the English default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocaleSource {
+    Flag,
+    Environment,
+    Settings,
+    System,
+    Default,
+    /// A locale selected at runtime by a command and persisted for next launch.
+    Runtime,
+}
+
+impl LocaleSource {
+    /// Stable machine-readable name. Never localized.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Flag => "flag",
+            Self::Environment => "environment",
+            Self::Settings => "setting",
+            Self::System => "system",
+            Self::Default => "default",
+            Self::Runtime => "runtime",
+        }
+    }
+}
+
+/// The effective locale and the source that supplied it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocaleResolution {
+    pub locale: Locale,
+    pub source: LocaleSource,
+}
+
+/// Resolve a locale from the precedence ladder without touching process state.
+///
+/// * `flag` is `--locale`; an invalid value is an error because the user asked
+///   for a specific locale and silently choosing another would hide the typo.
+/// * `env` is `CLAUDEX_LANG`/`CLAUDEX_LOCALE`; a malformed value is ignored so a
+///   stray shell variable cannot stop startup.
+/// * `setting` is the persisted `uiLanguage` value.
+/// * `system` is `LANG`/`LC_ALL`/`LC_MESSAGES` plus platform detection.
+pub fn resolve_locale_precedence(
+    flag: Option<&str>,
+    env: Option<&str>,
+    setting: Option<Locale>,
+    system: Option<Locale>,
+) -> Result<LocaleResolution> {
+    if let Some(raw) = flag {
+        let locale = raw.parse::<Locale>().with_context(|| {
+            format!(
+                "unknown locale {raw:?}; supported locales: {}",
+                supported_locale_codes()
+            )
+        })?;
+        return Ok(LocaleResolution {
+            locale,
+            source: LocaleSource::Flag,
+        });
+    }
+    if let Some(raw) = env {
+        if let Ok(locale) = raw.parse::<Locale>() {
+            return Ok(LocaleResolution {
+                locale,
+                source: LocaleSource::Environment,
+            });
+        }
+    }
+    if let Some(locale) = setting {
+        return Ok(LocaleResolution {
+            locale,
+            source: LocaleSource::Settings,
+        });
+    }
+    if let Some(locale) = system {
+        return Ok(LocaleResolution {
+            locale,
+            source: LocaleSource::System,
+        });
+    }
+    Ok(LocaleResolution {
+        locale: Locale::English,
+        source: LocaleSource::Default,
+    })
+}
+
+/// Resolve using the live process environment and a prepared setting value.
+pub fn resolve_locale(flag: Option<&str>, setting: Option<Locale>) -> Result<LocaleResolution> {
+    let detector = LocaleDetector::new();
+    let env = detector.explicit_env_value();
+    resolve_locale_precedence(flag, env.as_deref(), setting, detector.detect_system())
+}
+
+/// Comma-separated supported locale codes, for diagnostics.
+pub fn supported_locale_codes() -> String {
+    I18n::available_locales()
+        .into_iter()
+        .map(|locale| locale.code())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Main i18n manager for the application
@@ -216,6 +321,75 @@ impl Default for I18n {
     }
 }
 
+struct ActiveLocale {
+    i18n: I18n,
+    source: LocaleSource,
+}
+
+static ACTIVE_LOCALE: OnceLock<RwLock<ActiveLocale>> = OnceLock::new();
+
+/// Install the process-wide locale used by production surfaces.
+///
+/// Idempotent: the first installation wins for the life of the process. Later
+/// locale changes go through [`set_active_locale`] so existing clones see the
+/// new value.
+pub fn install(resolution: LocaleResolution) -> Result<()> {
+    let i18n = I18n::with_locale(resolution.locale)?;
+    let _ = ACTIVE_LOCALE.set(RwLock::new(ActiveLocale {
+        i18n,
+        source: resolution.source,
+    }));
+    Ok(())
+}
+
+/// Resolve and install the startup locale from the CLI flag and settings.
+///
+/// The settings read is deliberately fail-open: an unreadable or malformed
+/// settings chain leaves `setting` as `None`, and resolution continues through
+/// environment, system and English instead of refusing to start.
+pub fn install_startup_locale(
+    flag: Option<&str>,
+    settings_override: Option<&str>,
+) -> Result<LocaleResolution> {
+    let setting = crate::config::ui_locale_for_settings(settings_override);
+    let resolution = resolve_locale(flag, setting)?;
+    install(resolution)?;
+    Ok(resolution)
+}
+
+/// The installed process-wide manager, if startup reached installation.
+pub fn active_i18n() -> Option<I18n> {
+    ACTIVE_LOCALE
+        .get()
+        .map(|state| state.read().unwrap().i18n.clone())
+}
+
+pub fn active_locale() -> Option<Locale> {
+    active_i18n().map(|i18n| i18n.current_locale())
+}
+
+pub fn active_source() -> Option<LocaleSource> {
+    ACTIVE_LOCALE
+        .get()
+        .map(|state| state.read().unwrap().source)
+}
+
+/// Change the process-wide locale without restarting.
+///
+/// If startup has not installed a manager yet (as in a focused unit test), this
+/// installs one so callers still observe the requested locale.
+pub fn set_active_locale(locale: Locale, source: LocaleSource) -> Result<()> {
+    match ACTIVE_LOCALE.get() {
+        Some(state) => {
+            let mut state = state.write().unwrap();
+            state.i18n.set_locale(locale)?;
+            state.source = source;
+            Ok(())
+        }
+        None => install(LocaleResolution { locale, source }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,5 +476,86 @@ mod tests {
         let i18n = I18n::with_loader(Locale::Japanese, loader);
         assert_eq!(i18n.t_plural("items.count", 1), "1 item");
         assert_eq!(i18n.t_plural("items.count", 2), "2 items");
+    }
+
+    #[test]
+    fn locale_precedence_is_flag_then_explicit_env_then_setting_then_system() {
+        let all = resolve_locale_precedence(
+            Some("ja"),
+            Some("zh-CN"),
+            Some(Locale::Spanish),
+            Some(Locale::English),
+        )
+        .unwrap();
+        assert_eq!(all.locale, Locale::Japanese);
+        assert_eq!(all.source, LocaleSource::Flag);
+
+        let env_over_setting = resolve_locale_precedence(
+            None,
+            Some("zh-CN"),
+            Some(Locale::Spanish),
+            Some(Locale::English),
+        )
+        .unwrap();
+        assert_eq!(env_over_setting.locale, Locale::ChineseSimplified);
+        assert_eq!(env_over_setting.source, LocaleSource::Environment);
+
+        let setting_over_system =
+            resolve_locale_precedence(None, None, Some(Locale::Spanish), Some(Locale::Japanese))
+                .unwrap();
+        assert_eq!(setting_over_system.locale, Locale::Spanish);
+        assert_eq!(setting_over_system.source, LocaleSource::Settings);
+
+        let system = resolve_locale_precedence(None, None, None, Some(Locale::Japanese)).unwrap();
+        assert_eq!(system.locale, Locale::Japanese);
+        assert_eq!(system.source, LocaleSource::System);
+
+        let default = resolve_locale_precedence(None, None, None, None).unwrap();
+        assert_eq!(default.locale, Locale::English);
+        assert_eq!(default.source, LocaleSource::Default);
+    }
+
+    #[test]
+    fn malformed_env_is_ignored_but_a_malformed_flag_is_reported() {
+        let setting = resolve_locale_precedence(
+            None,
+            Some("klingon"),
+            Some(Locale::Spanish),
+            Some(Locale::Japanese),
+        )
+        .unwrap();
+        assert_eq!(setting.locale, Locale::Spanish);
+        assert_eq!(setting.source, LocaleSource::Settings);
+
+        let error = resolve_locale_precedence(Some("klingon"), None, None, None).unwrap_err();
+        assert!(error.to_string().contains("unknown locale"));
+        assert!(error.to_string().contains("zh-CN"));
+    }
+
+    #[test]
+    fn english_catalog_keeps_the_legacy_bytes() {
+        let i18n = I18n::with_locale(Locale::English).unwrap();
+        assert_eq!(i18n.t("app.title"), "Claude Code");
+        assert_eq!(i18n.t("menu.file"), "File");
+        assert_eq!(i18n.t("menu.language"), "Language");
+        assert_eq!(i18n.t("dialog.cancel"), "Cancel");
+        assert_eq!(i18n.t("dialog.ok"), "OK");
+        assert_eq!(
+            i18n.t_with("time.minutes_ago", &[("minutes", "5")]),
+            "5 minutes ago"
+        );
+    }
+
+    #[test]
+    fn malformed_pack_rejection_leaves_the_embedded_catalog_intact() {
+        let mut loader = TranslationLoader::builtin();
+        assert!(
+            loader
+                .apply_locale_bytes(Locale::Japanese, br#"{"menu":{"file":"broken"}"#)
+                .is_err()
+        );
+        let i18n = I18n::with_loader(Locale::Japanese, loader);
+        assert_eq!(i18n.t("menu.file"), "ファイル");
+        assert_eq!(i18n.t("app.title"), "Claude Code");
     }
 }

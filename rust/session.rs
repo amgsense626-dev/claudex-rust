@@ -7742,6 +7742,88 @@ mod tests {
         );
     }
 
+    /// Collect the chain-line timestamps of a written mirror, in file order.
+    ///
+    /// `{"parentUuid":` at offset 0 is the same classifier legacy's
+    /// `walkChainBeforeParse` uses, so queue-operation and metadata lines are
+    /// excluded.
+    fn chain_stamps_ms(transcript: &str) -> Vec<i64> {
+        transcript
+            .lines()
+            .filter(|line| line.starts_with("{\"parentUuid\":"))
+            .filter_map(|line| session_jsonl::extract_last_json_string_field(line, "timestamp"))
+            .filter_map(|stamp| session_jsonl::parse_iso_timestamp_ms(&stamp))
+            .map(|ms| ms as i64)
+            .collect()
+    }
+
+    /// A full rewrite stamps one line per millisecond, so a long one leaves the
+    /// mirrored tail AHEAD of the wall clock. The next save appends; without the
+    /// tail anchor the appended records carry earlier timestamps than the prefix
+    /// they follow, and `latest_non_sidechain_message_in` — legacy's
+    /// `findLatestMessage`, which selects the leaf by MAX timestamp — keeps the
+    /// old leaf and silently drops every appended turn on the next resume.
+    ///
+    /// DISCRIMINATES: 120 turns emit ~480 lines, so the rewrite's tail sits well
+    /// above the clock during the second save. Before the anchor, the appended
+    /// stamps restart at now+1 and the strictly-increasing assertion fails.
+    #[test]
+    fn an_appended_mirror_keeps_its_timestamps_above_the_previous_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let store = SessionStore::new_with_legacy_home(dir.path().join("data"), Some(home.clone()))
+            .unwrap();
+        let mut session = store.create(None);
+        let cwd = dir.path().join("work");
+        session.metadata.cwd = Some(cwd.to_string_lossy().into_owned());
+        for index in 0..120 {
+            session
+                .messages
+                .push(Message::user(&format!("prompt {index}")));
+            session
+                .messages
+                .push(Message::assistant(format!("answer {index}")));
+        }
+        store.save(&session).unwrap();
+        let path = session_jsonl::legacy_transcript_path(&home, &cwd, &session.id);
+        let first = fs::read_to_string(&path).unwrap();
+        let tail_stamp = *chain_stamps_ms(&first)
+            .last()
+            .expect("a full rewrite ends with a chain line");
+
+        session.messages.push(Message::user("appended prompt"));
+        session
+            .messages
+            .push(Message::assistant("appended answer".into()));
+        store.save(&session).unwrap();
+        let second = fs::read_to_string(&path).unwrap();
+        assert!(second.len() > first.len(), "the second save must append");
+
+        let stamps = chain_stamps_ms(&second);
+        assert_eq!(
+            stamps.len(),
+            session.messages.len(),
+            "every visible turn keeps one chain line"
+        );
+        assert!(
+            stamps.windows(2).all(|pair| pair[1] > pair[0]),
+            "timestamps must stay strictly increasing across an append \
+             (rewrite tail {tail_stamp}): {stamps:?}"
+        );
+        assert!(
+            stamps.last().is_some_and(|last| *last > tail_stamp),
+            "the appended leaf must be the newest record"
+        );
+
+        // The observable consequence: a resume of the mirror keeps every turn.
+        let imported = session_jsonl::import(&path, Some(session.id.as_str())).unwrap();
+        assert_eq!(
+            imported.messages.len(),
+            session.messages.len(),
+            "resume must not drop the appended turns"
+        );
+    }
+
     /// An external edit breaks the persisted tail bookkeeping, so the append
     /// attempt is skipped and the whole mirror is atomically rewritten.
     #[test]

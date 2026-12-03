@@ -185,60 +185,31 @@ pub(crate) fn convert_leading_tabs_to_spaces(content: &str) -> String {
     out
 }
 
-/// Display width of one codepoint. Mirrors the `stringWidth` the legacy gutter
-/// and wrap maths use (`src/native-ts/color-diff/index.ts:659-661`) for the
-/// ranges that actually show up in source files: combining marks and controls
-/// are zero, East Asian Wide/Fullwidth and the emoji blocks are two.
+/// Display width of one grapheme cluster — the `stringWidth` the legacy gutter
+/// and wrap maths use (`src/native-ts/color-diff/index.ts:659-661`).
 ///
-/// This is a range table, not a full wcwidth — see the "NOT claimed" list in
-/// the lane report.
-pub(crate) fn char_width(ch: char) -> usize {
-    let cp = ch as u32;
-    if cp == 0 {
-        return 0;
-    }
-    if cp < 0x20 || (0x7f..0xa0).contains(&cp) {
-        return 0;
-    }
-    if is_combining(cp) {
-        return 0;
-    }
-    if is_wide(cp) {
-        return 2;
-    }
-    1
+/// This is the crate's measured Bun rule ([`crate::skills::string_width`]):
+/// East Asian Wide/Fullwidth and emoji clusters are two columns, combining marks
+/// and control characters zero, East Asian Ambiguous narrow
+/// (`ambiguousIsNarrow: true`). A hand-rolled range table used to live here, and
+/// it disagreed with that rule in two visible directions:
+///
+/// * an emoji outside U+1F300–U+1F64F / U+1F900–U+1F9FF measured **one** column
+///   (`🚀` U+1F680, `🛸` U+1F6F8, flags U+1F1E6–U+1F1FF), so a changed row
+///   painted a cell wider than the budget it was wrapped and padded for: its
+///   right-hand background stopped short of the column other rows reach and the
+///   painter clipped the last glyph;
+/// * a ZWJ or VS16 cluster measured the sum of its parts (`👩‍💻` = 4), which
+///   under-padded the row and moved every wrap point after it.
+pub(crate) fn cluster_width(text: &str) -> usize {
+    crate::skills::string_width(text)
 }
 
-fn is_combining(cp: u32) -> bool {
-    matches!(cp,
-        0x0300..=0x036f
-            | 0x1ab0..=0x1aff
-            | 0x200b..=0x200f
-            | 0xfe00..=0xfe0f
-            | 0xfe20..=0xfe2f)
-}
-
-fn is_wide(cp: u32) -> bool {
-    matches!(cp,
-        0x1100..=0x115f
-            | 0x2e80..=0x303e
-            | 0x3041..=0x33ff
-            | 0x3400..=0x4dbf
-            | 0x4e00..=0x9fff
-            | 0xa000..=0xa4cf
-            | 0xac00..=0xd7a3
-            | 0xf900..=0xfaff
-            | 0xfe30..=0xfe6f
-            | 0xff00..=0xff60
-            | 0xffe0..=0xffe6
-            | 0x1f300..=0x1f64f
-            | 0x1f900..=0x1f9ff
-            | 0x20000..=0x2fffd)
-}
-
-/// `stringWidth` for a whole string.
+/// `stringWidth` for a whole string: the sum of its clusters' widths, because
+/// the legacy answer is a sum (`"a\nb"` is 2, not the 1 a max-line measure
+/// returns) and a diff chunk never spans a line break.
 pub(crate) fn display_width(text: &str) -> usize {
-    text.chars().map(char_width).sum()
+    cluster_width(text)
 }
 
 /// `diffLinesResultToPatch` + `CONTEXT_LINES`, run over the display-normalised
@@ -608,13 +579,16 @@ fn wrap_to_width(text: &str, budget: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut current = String::new();
     let mut used = 0usize;
-    for ch in text.chars() {
-        let w = char_width(ch);
+    // Per cluster, not per scalar: a code point split out of a ZWJ sequence or
+    // away from its base would be measured as a glyph of its own and painted as
+    // two cells the row never budgeted for.
+    for glyph in ratatui::text::Span::raw(text).styled_graphemes(ratatui::style::Style::default()) {
+        let w = cluster_width(glyph.symbol);
         if used + w > budget && !current.is_empty() {
             out.push(std::mem::take(&mut current));
             used = 0;
         }
-        current.push(ch);
+        current.push_str(glyph.symbol);
         used += w;
     }
     out.push(current);
@@ -793,6 +767,42 @@ mod tests {
         assert_eq!(content_width(8, 1), 4);
         assert_eq!(rows, vec![" 1 -x", " 1 +你好", "   +世界"]);
         assert_eq!(display_width("你好"), 4);
+    }
+
+    #[test]
+    fn emoji_and_zwj_clusters_measure_two_columns_and_pad_to_the_budget() {
+        // `stringWidth` measures a cluster, not the sum of its scalars. The
+        // hand-rolled range table this module used before measured U+1F680 as
+        // ONE column and a ZWJ family as four.
+        assert_eq!(display_width("\u{1f680}"), 2);
+        assert_eq!(display_width("\u{1f6f8}"), 2);
+        assert_eq!(display_width("\u{1f1ef}\u{1f1f5}"), 2);
+        assert_eq!(
+            display_width("\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}"),
+            2
+        );
+        assert_eq!(display_width("e\u{301}"), 1);
+        assert_eq!(display_width("日本"), 4);
+        // budget = 8 - 1 - 2 - 1 = 4, so two rockets per row and the row lands
+        // exactly on the terminal width the block was given.
+        assert_eq!(content_width(8, 1), 4);
+        let rows = render_diff("", "\u{1f680}\u{1f680}\u{1f680}\n", &plain(8));
+        assert_eq!(rows, vec![" 1 +\u{1f680}\u{1f680}", "   +\u{1f680}"]);
+        assert!(rows.iter().all(|row| display_width(row) <= 8), "{rows:?}");
+        // The styled path pads a changed row out to the content width so its
+        // background reaches the right edge; the glyphs must add up to that
+        // width in PAINTED cells, or the row overruns and is clipped.
+        let hunk = PatchHunk {
+            old_start: 1,
+            old_lines: 0,
+            new_start: 1,
+            new_lines: 1,
+            lines: vec!["+\u{1f680}".into()],
+        };
+        let theme = crate::tty::theme::Theme::from_name("dark");
+        let styled = render_hunk_styled(&hunk, 12, &theme);
+        assert_eq!(styled.len(), 1);
+        assert_eq!(styled[0].width(), 12, "{:?}", styled[0].to_string());
     }
 
     #[test]

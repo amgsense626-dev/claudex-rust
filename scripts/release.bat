@@ -30,6 +30,7 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -Command ^
   "    }" ^
   "}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE };" ^
   "if (-not $artifact -or -not (Test-Path -LiteralPath $artifact -PathType Leaf)) { throw 'Cargo did not report an existing claudex executable.' };" ^
+  "& $artifact --version; if ($LASTEXITCODE -ne 0) { throw 'Release binary --version smoke test failed.' };" ^
   "Write-Host ('Built: ' + $artifact)"
 set "RC=%ERRORLEVEL%"
 

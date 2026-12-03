@@ -34,9 +34,12 @@
 //! * the chokidar file watcher and the 1 s `setInterval` — [`CronScheduler::tick`]
 //!   is what such a timer would call, so the timer belongs to whoever owns the
 //!   event loop (`rust/tty.rs` for the REPL);
-//! * the cross-process lease lock (`src/utils/cronTasksLock.ts`,
-//!   `scheduled_tasks.lock`): [`CronScheduler::set_owner`] takes its verdict as
-//!   an argument rather than reading a lock file;
+//! * the long-lived scheduler lease (`src/utils/cronTasksLock.ts`):
+//!   [`CronScheduler::set_owner`] now acquires a durable sibling lease
+//!   (`scheduled_tasks.owner.lock`), so two live sessions cannot both fire the
+//!   file-backed jobs. Store mutations still use a separate short-lived
+//!   per-update lock (`scheduled_tasks.lock`), so concurrent CLI writers cannot
+//!   lose a read-modify-write;
 //! * the React hook (`src/hooks/useScheduledTasks.ts`) and the message-queue
 //!   enqueue — [`CronScheduler::tick`] returns the fires instead of calling
 //!   `onFireTask`;
@@ -44,11 +47,11 @@
 //!   `getJitterConfig` / `filter` options). This port is the REPL shape: one
 //!   project root, one session store, one jitter config.
 //!
-//! The keep-alive half of the lease lock: [`CronScheduler::set_owner`] takes the
-//! verdict, but the `O_EXCL` create + PID-liveness probe
-//! (`src/utils/cronTasksLock.ts`, 195 lines) is not ported. Two sessions in one
-//! directory must not both answer `set_owner(true)`; that guard belongs with the
-//! lock file, beside `computerUseLock.ts`.
+//! The two locks have different lifetimes on purpose. The owner lease is held
+//! for as long as a scheduler owns file-backed firing and is reclaimed only when
+//! its holder is provably gone. The store lock is released after one small
+//! read-modify-write, so the owner can still create, update, and delete tasks
+//! while it owns the schedule.
 //!
 //! One behavioural gap worth naming: legacy deletes an orphaned *teammate* cron in
 //! the host when the teammate it routes to is gone
@@ -118,10 +121,12 @@ use anyhow::{Context, Result, bail};
 use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use serde_json::{Map, Value, json};
 use std::{
-    fs,
+    fs::{self, OpenOptions},
+    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 // ---------------------------------------------------------------------------
@@ -153,6 +158,15 @@ pub const DEFAULT_MAX_AGE_DAYS: u64 = 7;
 pub const CRON_CONFIG_DIR: &str = ".claudex";
 /// `cronTasks.ts:74` — the file name itself, unchanged from legacy.
 pub const CRON_FILE_NAME: &str = "scheduled_tasks.json";
+/// How long a store mutation waits for another process's update lease. Legacy's
+/// `proper-lockfile` retries for roughly this window; the operations under the
+/// lock are one small read-modify-write, so this is generous headroom rather
+/// than a performance path.
+const CRON_LOCK_BUDGET: Duration = Duration::from_secs(5);
+/// How long [`CronScheduler::set_owner`] waits for another live scheduler to
+/// release the durable ownership lease. This is a startup decision, not a hot
+/// path; the same retry budget as the store lock keeps failure bounded.
+const CRON_OWNER_LEASE_BUDGET: Duration = Duration::from_secs(5);
 
 /// The local override legacy honours above the GrowthBook gate
 /// (`prompt.ts:38`): any truthy value kills cron entirely.
@@ -872,6 +886,110 @@ impl CronRead {
     }
 }
 
+/// A cross-process cron lock file. It stores the same [`FileLockPayload`] shape
+/// as the session locks so a dead holder can be identified and reclaimed.
+///
+/// The guard removes only the exact file it created: a lock that was reclaimed
+/// and replaced while we held it belongs to another process.
+///
+/// [`FileLockPayload`]: crate::session::FileLockPayload
+#[derive(Debug)]
+struct CronFileLock {
+    path: PathBuf,
+    contents: String,
+}
+
+impl CronFileLock {
+    fn acquire(path: PathBuf) -> Result<Self> {
+        let shown = path.clone();
+        Self::try_acquire_within(path, CRON_LOCK_BUDGET)?
+            .ok_or_else(|| anyhow::anyhow!("could not lock cron store: {}", shown.display()))
+    }
+
+    fn acquire_within(path: PathBuf, budget: Duration) -> Result<Self> {
+        let shown = path.clone();
+        Self::try_acquire_within(path, budget)?
+            .ok_or_else(|| anyhow::anyhow!("could not lock cron store: {}", shown.display()))
+    }
+
+    /// Return `Ok(None)` when a live holder keeps the lock for the whole budget,
+    /// so the caller can report "not owner" rather than treating ordinary
+    /// contention as an I/O failure.
+    fn try_acquire_within(path: PathBuf, budget: Duration) -> Result<Option<Self>> {
+        let deadline = Instant::now() + budget;
+        let bytes = crate::session::FileLockPayload::current().encode();
+        let mut reclaims = 0;
+        loop {
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    if let Err(error) = write_lock_payload(&file, &bytes) {
+                        let _ = fs::remove_file(&path);
+                        return Err(error).with_context(|| {
+                            format!(
+                                "could not record the cron store lock holder in {}",
+                                path.display()
+                            )
+                        });
+                    }
+                    return Ok(Some(Self {
+                        path,
+                        contents: bytes,
+                    }));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match crate::session::handle_existing_lock(&path)? {
+                        crate::session::LockContention::Reclaimed => {
+                            reclaims += 1;
+                            if reclaims > crate::session::MAX_LOCK_RECLAIM_ATTEMPTS {
+                                bail!(
+                                    "cron store lock kept being replaced faster than it could be taken: {}",
+                                    path.display()
+                                );
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        crate::session::LockContention::Held => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                return Ok(None);
+                            }
+                            let remaining = deadline.saturating_duration_since(now);
+                            thread::sleep(remaining.min(Duration::from_millis(50)));
+                        }
+                    }
+                }
+                Err(error) => {
+                    if let Some(legacy) = crate::session::legacy_directory_lock_error(&path) {
+                        return Err(legacy);
+                    }
+                    return Err(error)
+                        .with_context(|| format!("could not lock cron store: {}", path.display()));
+                }
+            }
+        }
+    }
+}
+
+impl CronFileLock {
+    fn still_held(&self) -> bool {
+        fs::read_to_string(&self.path).is_ok_and(|current| current == self.contents)
+    }
+}
+
+impl Drop for CronFileLock {
+    fn drop(&mut self) {
+        if self.still_held() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn write_lock_payload(file: &fs::File, text: &str) -> std::io::Result<()> {
+    let mut file = file;
+    file.write_all(text.as_bytes())?;
+    file.flush()
+}
+
 /// `cronTasks.ts`'s file store plus its `bootstrap/state.ts` session store.
 ///
 /// The session half is shared by every clone (`Arc<Mutex<…>>`), because legacy
@@ -908,6 +1026,43 @@ impl CronStore {
     /// `getCronFilePath()`.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Legacy's `scheduled_tasks.lock` sibling. `with_extension` turns
+    /// `scheduled_tasks.json` into exactly that path.
+    fn lock_path(&self) -> PathBuf {
+        self.path.with_extension("lock")
+    }
+
+    /// Durable ownership lease. Kept separate from [`Self::lock_path`] because
+    /// the owner holds this for its whole session while store mutations still
+    /// need to acquire the short-lived sibling.
+    fn owner_lease_path(&self) -> PathBuf {
+        self.path.with_extension("owner.lock")
+    }
+
+    /// Take the short-lived mutation lock, creating the store directory first
+    /// so `create_new` has a parent even when this is the first write.
+    fn acquire_lock(&self) -> Result<CronFileLock> {
+        self.ensure_directory()?;
+        CronFileLock::acquire(self.lock_path())
+    }
+
+    fn acquire_owner_lease_within(&self, budget: Duration) -> Result<Option<CronFileLock>> {
+        self.ensure_directory()?;
+        CronFileLock::try_acquire_within(self.owner_lease_path(), budget)
+    }
+
+    fn ensure_directory(&self) -> Result<()> {
+        if let Some(parent) = self
+            .path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("could not create {}", parent.display()))?;
+        }
+        Ok(())
     }
 
     fn session(&self) -> std::sync::MutexGuard<'_, Vec<CronTask>> {
@@ -1015,6 +1170,11 @@ impl CronStore {
     /// key: `durable` and `agentId` are stripped (runtime-only), `lastFiredAt`
     /// and `permanent` appear only when set, `recurring` only when true.
     pub fn write(&self, tasks: &[CronTask]) -> Result<()> {
+        let _lock = self.acquire_lock()?;
+        self.write_unlocked(tasks)
+    }
+
+    fn write_unlocked(&self, tasks: &[CronTask]) -> Result<()> {
         let directory = self
             .path
             .parent()
@@ -1103,6 +1263,7 @@ impl CronStore {
             session.push(session_task);
             return Ok(id);
         }
+        let _lock = self.acquire_lock()?;
         let mut tasks = self.file_tasks()?;
         let session_ids = self.session_task_ids();
         let id = allocate_id(
@@ -1115,7 +1276,7 @@ impl CronStore {
             short_id,
         )?;
         tasks.push(task(id.clone()));
-        self.write(&tasks)?;
+        self.write_unlocked(&tasks)?;
         Ok(id)
     }
 
@@ -1139,6 +1300,7 @@ impl CronStore {
         if removed_from_session == ids.len() {
             return Ok(removed_from_session);
         }
+        let _lock = self.acquire_lock()?;
         let tasks = self.file_tasks()?;
         let remaining: Vec<CronTask> = tasks
             .iter()
@@ -1148,7 +1310,7 @@ impl CronStore {
         if remaining.len() == tasks.len() {
             return Ok(removed_from_session);
         }
-        self.write(&remaining)?;
+        self.write_unlocked(&remaining)?;
         Ok(removed_from_session + (tasks.len() - remaining.len()))
     }
 
@@ -1189,6 +1351,7 @@ impl CronStore {
         if ids.is_empty() {
             return Ok(false);
         }
+        let _lock = self.acquire_lock()?;
         let mut tasks = self.file_tasks()?;
         let mut changed = false;
         for task in &mut tasks {
@@ -1200,7 +1363,7 @@ impl CronStore {
         if !changed {
             return Ok(false);
         }
-        self.write(&tasks)?;
+        self.write_unlocked(&tasks)?;
         Ok(true)
     }
 }
@@ -2076,11 +2239,11 @@ impl CronTick {
 /// * `in_flight` — ids enqueued but not yet removed, which stops a second tick
 ///   from double-firing while the deletion lands.
 ///
-/// `is_owner` is [`CronScheduler::set_owner`], legacy's lease-lock verdict. When
-/// it is false, file-backed tasks are not processed at all — another session owns
-/// them — but session-only tasks still are, because they are process-private and
-/// invisible to the other session, so there is no double-fire risk
-/// (`cronScheduler.ts:371-378`).
+/// `is_owner` is backed by a durable lease acquired through
+/// [`CronScheduler::set_owner`]. When it is false, file-backed tasks are not
+/// processed at all — another session owns them — but session-only tasks still
+/// are, because they are process-private and invisible to the other session, so
+/// there is no double-fire risk (`cronScheduler.ts:371-378`).
 #[derive(Clone, Debug)]
 pub struct CronScheduler {
     store: CronStore,
@@ -2093,6 +2256,7 @@ pub struct CronScheduler {
     missed_asked: std::collections::HashSet<String>,
     in_flight: std::collections::HashSet<String>,
     is_owner: bool,
+    owner_lease: Option<Arc<CronFileLock>>,
     loaded: bool,
 }
 
@@ -2120,6 +2284,7 @@ impl CronScheduler {
             missed_asked: std::collections::HashSet::new(),
             in_flight: std::collections::HashSet::new(),
             is_owner: false,
+            owner_lease: None,
             loaded: false,
         }
     }
@@ -2141,9 +2306,52 @@ impl CronScheduler {
         self
     }
 
-    /// The lease-lock verdict (`tryAcquireSchedulerLock`). Read by the next tick.
+    /// Acquire or release the durable scheduler-ownership lease. This is the
+    /// port's `tryAcquireSchedulerLock`: `true` succeeds only when no other live
+    /// scheduler holds the lease. Contention, including a lock left by a failed
+    /// owner, is handled by the shared stale-lock rules.
+    ///
+    /// The legacy-shaped setter stays infallible for existing callers. Use
+    /// [`Self::try_set_owner`] when the caller needs the outcome; either way,
+    /// [`Self::is_owner`] reports the lease actually held.
     pub fn set_owner(&mut self, is_owner: bool) {
-        self.is_owner = is_owner;
+        if let Err(error) = self.try_set_owner(is_owner) {
+            self.is_owner = false;
+            self.owner_lease = None;
+            eprintln!("claudex: could not update the cron scheduler lease: {error:#}");
+        }
+    }
+
+    /// Acquire (`true`) or release (`false`) the durable owner lease and report
+    /// whether this scheduler now owns file-backed firing.
+    pub fn try_set_owner(&mut self, is_owner: bool) -> Result<bool> {
+        self.try_set_owner_within(is_owner, CRON_OWNER_LEASE_BUDGET)
+    }
+
+    fn try_set_owner_within(&mut self, is_owner: bool, budget: Duration) -> Result<bool> {
+        if !is_owner {
+            self.owner_lease = None;
+            self.is_owner = false;
+            return Ok(false);
+        }
+        if self
+            .owner_lease
+            .as_ref()
+            .is_some_and(|lease| lease.still_held())
+        {
+            self.is_owner = true;
+            return Ok(true);
+        }
+        self.owner_lease = None;
+        self.is_owner = false;
+        match self.store.acquire_owner_lease_within(budget)? {
+            Some(lease) => {
+                self.owner_lease = Some(Arc::new(lease));
+                self.is_owner = true;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     pub fn is_owner(&self) -> bool {
@@ -2225,8 +2433,21 @@ impl CronScheduler {
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut fired_file_recurring: Vec<String> = Vec::new();
 
-        // File-backed tasks: only while this session owns the lock, so two
-        // sessions in one directory cannot double-fire the same on-disk task.
+        // A lease file removed or reclaimed out from under us means this
+        // scheduler is no longer the live owner. Fail closed for this tick
+        // instead of firing alongside the replacement owner.
+        if self.is_owner
+            && !self
+                .owner_lease
+                .as_ref()
+                .is_some_and(|lease| lease.still_held())
+        {
+            self.is_owner = false;
+            self.owner_lease = None;
+        }
+
+        // File-backed tasks: only while this session owns the durable lease, so
+        // two sessions in one directory cannot double-fire the same on-disk task.
         if self.is_owner {
             for task in self.file_tasks.clone() {
                 self.process(
@@ -2777,6 +2998,305 @@ mod tests {
         assert_eq!(fs::read(store.path()).unwrap(), original);
 
         fs::set_permissions(store.path(), permissions).unwrap();
+    }
+
+    #[test]
+    fn concurrent_durable_writers_preserve_every_update() {
+        const WRITERS: usize = 8;
+
+        let root = tempfile::tempdir().unwrap();
+        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
+        let handles = (0..WRITERS)
+            .map(|index| {
+                let path = root.path().to_path_buf();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let mut store = CronStore::for_root(&path);
+                    barrier.wait();
+                    store
+                        .add(
+                            "*/5 * * * *",
+                            &format!("writer-{index}"),
+                            true,
+                            true,
+                            None,
+                            1_700_000_000_000 + index as i64,
+                        )
+                        .unwrap();
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let store = CronStore::for_root(root.path());
+        assert_eq!(
+            store.list_all().unwrap().len(),
+            WRITERS,
+            "no writer may overwrite another writer's durable task"
+        );
+        assert!(
+            !store.lock_path().exists(),
+            "the short-lived mutation lock must be released"
+        );
+    }
+
+    #[test]
+    fn a_live_store_lock_fails_clearly_within_the_budget() {
+        let (_root, store) = dir();
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let payload = crate::session::FileLockPayload::current().encode();
+        fs::write(store.lock_path(), &payload).unwrap();
+
+        let error = CronFileLock::acquire_within(store.lock_path(), Duration::from_millis(40))
+            .expect_err("a live holder must not be stolen");
+        assert!(
+            error.to_string().contains("could not lock cron store"),
+            "{error:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(store.lock_path()).unwrap(),
+            payload,
+            "the failed waiter must leave the live holder's lock untouched"
+        );
+        fs::remove_file(store.lock_path()).unwrap();
+        assert_eq!(
+            store.list_all().unwrap().len(),
+            0,
+            "the temp root starts empty"
+        );
+    }
+
+    fn dead_owner_payload() -> crate::session::FileLockPayload {
+        crate::session::FileLockPayload {
+            pid: u32::MAX - 1,
+            identity: None,
+            taken_at: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            nonce: Some("dead-owner".to_owned()),
+        }
+    }
+
+    #[test]
+    fn only_one_live_scheduler_can_own_and_fire_file_backed_jobs() {
+        let (root, mut store) = dir();
+        let created = millis(2026, 3, 5, 8, 0);
+        store
+            .add("0 9 * * *", "owner only", false, true, None, created)
+            .unwrap();
+        let mut owner = CronScheduler::new(store)
+            .with_zone(UTC)
+            .with_jitter(no_jitter());
+        let mut rival = CronScheduler::new(CronStore::for_root(root.path()))
+            .with_zone(UTC)
+            .with_jitter(no_jitter());
+        owner.reload().unwrap();
+        rival.reload().unwrap();
+
+        assert!(owner.try_set_owner(true).unwrap());
+        assert!(
+            !rival
+                .try_set_owner_within(true, Duration::from_millis(40))
+                .unwrap(),
+            "a live owner must not be stolen"
+        );
+        assert!(!rival.is_owner());
+
+        let due = millis(2026, 3, 5, 9, 0);
+        assert_eq!(owner.tick(due).unwrap().fired.len(), 1);
+        assert!(
+            rival.tick(due).unwrap().fired.is_empty(),
+            "the non-owner must not fire the same file-backed task"
+        );
+    }
+
+    #[test]
+    fn a_lease_left_by_a_dead_owner_is_reclaimed() {
+        let (_root, store) = dir();
+        fs::create_dir_all(store.owner_lease_path().parent().unwrap()).unwrap();
+        let stale = dead_owner_payload();
+        fs::write(store.owner_lease_path(), stale.encode()).unwrap();
+
+        let mut scheduler = CronScheduler::new(store).with_zone(UTC);
+        assert!(scheduler.try_set_owner(true).unwrap());
+        assert!(scheduler.is_owner());
+        assert_ne!(
+            fs::read_to_string(scheduler.store().owner_lease_path()).unwrap(),
+            stale.encode(),
+            "the dead owner's payload must be replaced by the live holder"
+        );
+    }
+
+    #[test]
+    fn a_lost_owner_lease_fails_closed_until_another_owner_acquires_it() {
+        let (root, mut store) = dir();
+        let created = millis(2026, 3, 5, 8, 0);
+        store
+            .add("0 9 * * *", "handoff", false, true, None, created)
+            .unwrap();
+        let mut owner = CronScheduler::new(store)
+            .with_zone(UTC)
+            .with_jitter(no_jitter());
+        owner.reload().unwrap();
+        assert!(owner.try_set_owner(true).unwrap());
+
+        fs::remove_file(owner.store().owner_lease_path()).unwrap();
+        let due = millis(2026, 3, 5, 9, 0);
+        assert!(
+            owner.tick(due).unwrap().fired.is_empty(),
+            "a scheduler that lost its lease must fail closed"
+        );
+        assert!(!owner.is_owner());
+
+        let mut replacement = CronScheduler::new(CronStore::for_root(root.path()))
+            .with_zone(UTC)
+            .with_jitter(no_jitter());
+        replacement.reload().unwrap();
+        assert!(replacement.try_set_owner(true).unwrap());
+        assert_eq!(replacement.tick(due).unwrap().fired.len(), 1);
+    }
+
+    #[test]
+    fn concurrent_owner_candidates_elect_exactly_one_live_owner() {
+        const CANDIDATES: usize = 6;
+        let root = tempfile::tempdir().unwrap();
+        let start = Arc::new(std::sync::Barrier::new(CANDIDATES));
+        let finish = Arc::new(std::sync::Barrier::new(CANDIDATES));
+        let handles = (0..CANDIDATES)
+            .map(|_| {
+                let root = root.path().to_path_buf();
+                let start = Arc::clone(&start);
+                let finish = Arc::clone(&finish);
+                thread::spawn(move || {
+                    let mut scheduler = CronScheduler::new(CronStore::for_root(&root));
+                    start.wait();
+                    let owned = scheduler
+                        .try_set_owner_within(true, Duration::from_millis(200))
+                        .unwrap_or(false);
+                    finish.wait();
+                    owned
+                })
+            })
+            .collect::<Vec<_>>();
+        let owners = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .filter(|owned| *owned)
+            .count();
+        assert_eq!(owners, 1, "only one live candidate may acquire the lease");
+        assert!(
+            !CronStore::for_root(root.path()).owner_lease_path().exists(),
+            "the last owner must release its lease when dropped"
+        );
+    }
+
+    const CRON_OWNER_CHILD_ROOT: &str = "CLAUDEX_TEST_CRON_OWNER_ROOT";
+    const CRON_OWNER_CHILD_RESULT: &str = "CLAUDEX_TEST_CRON_OWNER_RESULT";
+    const CRON_OWNER_CHILD_RELEASE: &str = "CLAUDEX_TEST_CRON_OWNER_RELEASE";
+    const CRON_OWNER_CHILD_HOLD: &str = "CLAUDEX_TEST_CRON_OWNER_HOLD";
+    const CRON_OWNER_CHILD_BUDGET_MS: &str = "CLAUDEX_TEST_CRON_OWNER_BUDGET_MS";
+
+    fn spawn_owner_child(
+        root: &Path,
+        result: &Path,
+        release: &Path,
+        hold: bool,
+        budget_ms: u64,
+    ) -> std::process::Child {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--nocapture", "cron_owner_process_helper"])
+            .env(CRON_OWNER_CHILD_ROOT, root)
+            .env(CRON_OWNER_CHILD_RESULT, result)
+            .env(CRON_OWNER_CHILD_RELEASE, release)
+            .env(CRON_OWNER_CHILD_HOLD, if hold { "1" } else { "0" })
+            .env(CRON_OWNER_CHILD_BUDGET_MS, budget_ms.to_string())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap()
+    }
+
+    fn wait_for_owner_result(child: &mut std::process::Child, result: &Path) -> String {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if result.exists() {
+                return fs::read_to_string(result).unwrap().trim().to_owned();
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("cron owner helper exited before reporting ownership: {status}");
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("timed out waiting for {}", result.display());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[ignore = "child process body for the cross-process owner-lease test"]
+    fn cron_owner_process_helper() {
+        let Some(root) = std::env::var_os(CRON_OWNER_CHILD_ROOT) else {
+            return;
+        };
+        let result = std::env::var_os(CRON_OWNER_CHILD_RESULT).unwrap();
+        let release = std::env::var_os(CRON_OWNER_CHILD_RELEASE).unwrap();
+        let hold = std::env::var(CRON_OWNER_CHILD_HOLD).as_deref() == Ok("1");
+        let budget_ms = std::env::var(CRON_OWNER_CHILD_BUDGET_MS)
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(1_000);
+
+        let mut scheduler = CronScheduler::new(CronStore::for_root(Path::new(&root)));
+        let owned = scheduler
+            .try_set_owner_within(true, Duration::from_millis(budget_ms))
+            .unwrap_or(false);
+        fs::write(&result, if owned { "1" } else { "0" }).unwrap();
+        if owned && hold {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !Path::new(&release).exists() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+
+    #[test]
+    fn owner_lease_excludes_another_process_and_releases_on_step_down() {
+        let root = tempfile::tempdir().unwrap();
+        let release = root.path().join("release");
+        let holder_result = root.path().join("holder.result");
+        let rival_result = root.path().join("rival.result");
+        let successor_result = root.path().join("successor.result");
+
+        let mut holder = spawn_owner_child(root.path(), &holder_result, &release, true, 1_000);
+        assert_eq!(
+            wait_for_owner_result(&mut holder, &holder_result),
+            "1",
+            "the first live process must acquire the lease"
+        );
+
+        let mut rival = spawn_owner_child(root.path(), &rival_result, &release, false, 100);
+        assert_eq!(
+            wait_for_owner_result(&mut rival, &rival_result),
+            "0",
+            "a second process must not acquire while the first is alive"
+        );
+        rival.wait().unwrap();
+
+        fs::write(&release, "release").unwrap();
+        holder.wait().unwrap();
+
+        let mut successor =
+            spawn_owner_child(root.path(), &successor_result, &release, false, 1_000);
+        assert_eq!(
+            wait_for_owner_result(&mut successor, &successor_result),
+            "1",
+            "the lease must be acquirable after the owner steps down"
+        );
+        successor.wait().unwrap();
     }
 
     #[test]

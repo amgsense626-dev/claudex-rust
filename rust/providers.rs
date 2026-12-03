@@ -1198,8 +1198,46 @@ pub fn model_supports_effort_for_provider(model: &str, kind: ProviderKind) -> bo
     supports_effort(model, kind, &ThinkingGates::from_env())
 }
 
-fn applied_effort<'a>(_model: &str, _kind: ProviderKind, effort: &'a str) -> &'a str {
-    effort
+/// Legacy `resolveAppliedEffort` (`src/utils/effort.ts`): `max` is an
+/// application-level choice, not every effort-capable model accepts it. A
+/// model that advertises `effort` without `max_effort` receives `high`, which
+/// is the highest level it actually declared. Unknown/custom models keep
+/// `max` so a gateway that accepts the level is not downgraded on a guess.
+fn applied_effort<'a>(
+    model: &str,
+    kind: ProviderKind,
+    effort: &'a str,
+    gates: &ThinkingGates,
+) -> &'a str {
+    if effort == "max" && !supports_max_effort(model, kind, gates) {
+        "high"
+    } else {
+        effort
+    }
+}
+
+fn supports_max_effort(model: &str, kind: ProviderKind, gates: &ThinkingGates) -> bool {
+    if let Some(supported) = gates.capability(model, kind, "max_effort") {
+        return supported;
+    }
+    if !supports_effort(model, kind, gates) {
+        return false;
+    }
+    // The legacy `max` downgrade is an Anthropic Messages rule. The OpenAI
+    // compat wires (Chat standard / Responses) deliberately keep the level for
+    // gateways that understand it, which the wire tests pin.
+    if !kind.is_anthropic_messages() {
+        return true;
+    }
+    let canonical = super::canonical_model_name(model);
+    canonical.contains("opus-4-6")
+}
+
+/// The UI-side twin of [`supports_max_effort`]. `ModelRuntime::effort_caps`
+/// uses this so the picker cannot offer a `Max` level that
+/// [`applied_effort`] would silently downgrade on the wire.
+pub fn model_supports_max_effort_for_provider(model: &str, kind: ProviderKind) -> bool {
+    supports_max_effort(model, kind, &ThinkingGates::from_env())
 }
 
 /// The budget actually sent after the provider cap is known.
@@ -1557,7 +1595,7 @@ pub(super) fn effort_report(
         _ if let Some(level) = effort
             && supports_effort(model, kind, &gates) =>
         {
-            E::Requested(applied_effort(model, kind, level).into())
+            E::Requested(applied_effort(model, kind, level, &gates).into())
         }
         _ => thinking
             .and_then(|v| v["budget_tokens"].as_u64())
@@ -2078,7 +2116,7 @@ fn anthropic_rich_body_with(
             // Preserve configureEffortParams' raw `none` output; the caller
             // controls which models expose that choice. No vendor acceptance
             // is inferred from this request-shape parity.
-            body["output_config"] = json!({"effort":applied_effort(model, kind, effort)});
+            body["output_config"] = json!({"effort":applied_effort(model, kind, effort, &gates)});
         }
         if kind == ProviderKind::Bedrock && (effort.is_some() || intent.is_some()) {
             body["anthropic_beta"] = json!([EFFORT_BETA]);
@@ -4687,8 +4725,17 @@ mod tests {
                 (
                     "claude-sonnet-4-6",
                     "max",
-                    Some("max"),
+                    Some("high"),
                     json!({"type":"adaptive"}),
+                ),
+                // Sonnet 4.5 has thinking budgets but does not advertise a
+                // named effort capability, so no `output_config` is emitted
+                // even when `max` is requested.
+                (
+                    "claude-sonnet-4-5",
+                    "max",
+                    None,
+                    json!({"type":"enabled","budget_tokens":31_999}),
                 ),
                 (
                     "claude-sonnet-4-5",
@@ -5643,7 +5690,7 @@ mod tests {
             &gates
         ));
         assert_eq!(
-            applied_effort("custom-pinned-model", ProviderKind::Bedrock, "max"),
+            applied_effort("custom-pinned-model", ProviderKind::Bedrock, "max", &gates),
             "max"
         );
         let options = RichOptions {

@@ -56,7 +56,7 @@
 // surfaces that the renderer does not print from warning.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -423,14 +423,13 @@ impl BreakdownBlock {
     }
 
     /// `msg.attachment.type || 'unknown'` (`:846`).
-    fn attachment_type(&self) -> Option<String> {
+    fn attachment_type(&self) -> Option<&str> {
         match self {
             Self::Other(value) => value
                 .get("attachment")
                 .and_then(|a| a.get("type"))
                 .and_then(Value::as_str)
-                .filter(|t| !t.is_empty())
-                .map(str::to_owned),
+                .filter(|t| !t.is_empty()),
             _ => None,
         }
     }
@@ -991,31 +990,22 @@ pub fn count_system_tokens(
     boundary_marker: &str,
     api_count: Option<&dyn Fn(&ApiCountRequest) -> Option<i64>>,
 ) -> (i64, Vec<NamedTokens>) {
-    let entries: Vec<(String, String)> = parts
+    let mut sections = Vec::with_capacity(parts.len());
+    let mut total = 0i64;
+    for part in parts
         .iter()
         .filter(|p| !p.content.is_empty() && !(p.is_boundary || p.content == boundary_marker))
-        .map(|p| {
-            let name = p
-                .name
-                .clone()
-                .unwrap_or_else(|| extract_section_name(&p.content));
-            (name, p.content.clone())
-        })
-        .collect();
-
-    if entries.is_empty() {
-        return (0, Vec::new());
-    }
-
-    let mut sections = Vec::with_capacity(entries.len());
-    let mut total = 0i64;
-    for (name, content) in entries {
+    {
+        let name = part
+            .name
+            .clone()
+            .unwrap_or_else(|| extract_section_name(&part.content));
         let tokens = api_count
             .and_then(|f| {
                 f(&ApiCountRequest {
                     purpose: ApiCountPurpose::SystemPromptSection,
                     tools: Vec::new(),
-                    messages: vec![user_message(&content)],
+                    messages: vec![user_message(&part.content)],
                 })
             })
             .unwrap_or(0);
@@ -1095,7 +1085,8 @@ pub fn count_builtin_tool_tokens(
 
     // isDeferredTool (ToolSearchTool/prompt.ts:62): an alwaysLoad tool is never
     // deferred, so intersect the caller's set with !always_load.
-    let defers = |t: &BreakdownTool| !t.always_load && deferred_names.iter().any(|n| *n == t.name);
+    let deferred_names: HashSet<&str> = deferred_names.iter().map(String::as_str).collect();
+    let defers = |t: &BreakdownTool| !t.always_load && deferred_names.contains(t.name.as_str());
     let always_loaded: Vec<&BreakdownTool> =
         built_in.iter().copied().filter(|t| !defers(t)).collect();
     let deferred: Vec<&BreakdownTool> = built_in.iter().copied().filter(|t| defers(t)).collect();
@@ -1161,13 +1152,14 @@ pub fn count_builtin_tool_tokens(
     }
 
     // :442-491 — per-tool counts, overhead removed, only loaded ones kept.
+    let loaded_tool_names: HashSet<&str> = loaded_tool_names.iter().map(String::as_str).collect();
     let mut details = Vec::new();
     let mut loaded_total = 0i64;
     let mut all_total = 0i64;
     for tool in deferred {
         let raw = count_tool_definition_tokens(&[tool], true, api_count);
         let tokens = subtract_overhead(raw);
-        let is_loaded = loaded_tool_names.iter().any(|n| *n == tool.name);
+        let is_loaded = loaded_tool_names.contains(tool.name.as_str());
         all_total = all_total.saturating_add(tokens);
         if is_loaded {
             loaded_total = loaded_total.saturating_add(tokens);
@@ -1224,6 +1216,7 @@ pub fn count_mcp_tool_tokens(
     api_count: Option<&dyn Fn(&ApiCountRequest) -> Option<i64>>,
 ) -> (i64, Vec<McpToolDetail>, i64) {
     let mcp_tools: Vec<&BreakdownTool> = tools.iter().filter(|t| t.is_mcp).collect();
+    let loaded_tool_names: HashSet<&str> = loaded_tool_names.iter().map(String::as_str).collect();
     let total_raw = count_tool_definition_tokens(&mcp_tools, tool_search_defers, api_count);
     let total_tokens = subtract_overhead(total_raw);
 
@@ -1235,8 +1228,7 @@ pub fn count_mcp_tool_tokens(
 
     let mut details = Vec::new();
     for (i, tool) in mcp_tools.iter().enumerate() {
-        let is_loaded =
-            loaded_tool_names.iter().any(|n| *n == tool.name) || !is_deferred_tool(tool);
+        let is_loaded = loaded_tool_names.contains(tool.name.as_str()) || !is_deferred_tool(tool);
         details.push(McpToolDetail {
             name: tool.name.clone(),
             server_name: tool
@@ -1284,9 +1276,9 @@ pub fn count_custom_agents(
     let details = custom
         .iter()
         .map(|a| {
-            let content = format!("{} {}", a.agent_type, a.when_to_use);
             let tokens = api_count
                 .and_then(|f| {
+                    let content = format!("{} {}", a.agent_type, a.when_to_use);
                     f(&ApiCountRequest {
                         purpose: ApiCountPurpose::CustomAgent,
                         tools: Vec::new(),
@@ -1448,7 +1440,7 @@ pub fn approximate_message_breakdown(messages: &[BreakdownMessage]) -> MessageBr
                         BreakdownBlock::ToolUse { name, .. } => {
                             out.tool_call_tokens = out.tool_call_tokens.saturating_add(tokens);
                             let key = if name.is_empty() { "unknown" } else { name };
-                            bump_indexed(&mut calls, &mut call_index, key.to_owned(), tokens);
+                            bump_indexed(&mut calls, &mut call_index, key, tokens);
                         }
                         // :798 else-branch: text and everything non-tool_use
                         _ => {
@@ -1471,9 +1463,9 @@ pub fn approximate_message_breakdown(messages: &[BreakdownMessage]) -> MessageBr
                         BreakdownBlock::ToolResult { tool_use_id, .. } => {
                             out.tool_result_tokens = out.tool_result_tokens.saturating_add(tokens);
                             let name = tool_use_id
-                                .as_ref()
-                                .and_then(|id| id_to_name.get(id).cloned())
-                                .unwrap_or_else(|| "unknown".to_owned());
+                                .as_deref()
+                                .and_then(|id| id_to_name.get(id).map(String::as_str))
+                                .unwrap_or("unknown");
                             bump_indexed(&mut results, &mut result_index, name, tokens);
                         }
                         _ => {
@@ -1487,9 +1479,7 @@ pub fn approximate_message_breakdown(messages: &[BreakdownMessage]) -> MessageBr
                 for block in &msg.blocks {
                     let tokens = block.tokens();
                     out.attachment_tokens = out.attachment_tokens.saturating_add(tokens);
-                    let kind = block
-                        .attachment_type()
-                        .unwrap_or_else(|| "unknown".to_owned());
+                    let kind = block.attachment_type().unwrap_or("unknown");
                     bump_indexed(&mut attachments, &mut attachment_index, kind, tokens);
                 }
             }
@@ -1546,14 +1536,14 @@ pub fn approximate_message_breakdown(messages: &[BreakdownMessage]) -> MessageBr
 fn bump_indexed(
     map: &mut Vec<(String, i64)>,
     index: &mut HashMap<String, usize>,
-    key: String,
+    key: &str,
     tokens: i64,
 ) {
-    match index.get(&key) {
+    match index.get(key) {
         Some(&position) => map[position].1 = map[position].1.saturating_add(tokens),
         None => {
-            index.insert(key.clone(), map.len());
-            map.push((key, tokens));
+            index.insert(key.to_owned(), map.len());
+            map.push((key.to_owned(), tokens));
         }
     }
 }

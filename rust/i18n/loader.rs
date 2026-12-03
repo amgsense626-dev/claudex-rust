@@ -333,6 +333,12 @@ impl TranslationLoader {
                 "hours_ago": "{hours} hours ago",
                 "one_day_ago": "1 day ago",
                 "days_ago": "{days} days ago"
+            },
+            "language": {
+                "current": "UI language: {locale} ({code})",
+                "source": "Source: {source}",
+                "available": "Available: {locales}",
+                "changed": "UI language set to {locale} ({code})."
             }
         })
     }
@@ -391,6 +397,12 @@ impl TranslationLoader {
                 "hours_ago": "{hours} 小时前",
                 "one_day_ago": "1 天前",
                 "days_ago": "{days} 天前"
+            },
+            "language": {
+                "current": "界面语言：{locale}（{code}）",
+                "source": "来源：{source}",
+                "available": "可用语言：{locales}",
+                "changed": "界面语言已设置为 {locale}（{code}）。"
             }
         })
     }
@@ -449,6 +461,12 @@ impl TranslationLoader {
                 "hours_ago": "{hours}時間前",
                 "one_day_ago": "1日前",
                 "days_ago": "{days}日前"
+            },
+            "language": {
+                "current": "UI 言語: {locale} ({code})",
+                "source": "取得元: {source}",
+                "available": "利用可能: {locales}",
+                "changed": "UI 言語を {locale} ({code}) に設定しました。"
             }
         })
     }
@@ -507,6 +525,12 @@ impl TranslationLoader {
                 "hours_ago": "Hace {hours} horas",
                 "one_day_ago": "Hace 1 día",
                 "days_ago": "Hace {days} días"
+            },
+            "language": {
+                "current": "Idioma de la interfaz: {locale} ({code})",
+                "source": "Origen: {source}",
+                "available": "Disponibles: {locales}",
+                "changed": "Idioma de la interfaz establecido en {locale} ({code})."
             }
         })
     }

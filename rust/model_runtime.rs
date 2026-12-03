@@ -8,7 +8,10 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::{
-    api::{ApiClient, ProviderKind, model_supports_effort_for_provider},
+    api::{
+        ApiClient, ProviderKind, model_supports_effort_for_provider,
+        model_supports_max_effort_for_provider,
+    },
     cli_args::Options,
     config::{self, PolicySources, ProviderCatalog, ProviderCatalogEntry, Settings, SettingsPaths},
     model_tiers::ModelTier,
@@ -2331,7 +2334,10 @@ fn effort_caps(
     let supported = model_supports_effort_for_provider(model, kind);
     ModelEffort {
         supported,
-        supports_max: supported,
+        // A model can accept a named level without accepting `max`; the wire
+        // maps `max` to `high` for those models, so the picker must not offer a
+        // level that would silently become something else.
+        supports_max: supported && model_supports_max_effort_for_provider(model, kind),
         supports_none: supported
             && matches!(
                 kind,
@@ -3653,6 +3659,66 @@ mod tests {
             capability_override("cloud-fixture-extra", "effort", ProviderKind::Bedrock, &env),
             None
         );
+    }
+
+    /// `request_effort()` is the one value that seeds `registry.effort`, which
+    /// every request's `RichOptions.reasoning_effort` is copied from. Pin the
+    /// whole chain here: settings file < CLI flag < `CLAUDE_CODE_EFFORT_LEVEL`,
+    /// with `auto`/`unset` masking the level instead of falling through, and an
+    /// unparseable override falling through to the next source.
+    #[test]
+    fn request_effort_orders_env_over_cli_over_settings() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = paths(root.path());
+        // The canonical user settings file; `--setting-sources user,project`
+        // reads it as the user source.
+        write_document(
+            &paths.user_settings_file(),
+            &json!({ "effortLevel": "low" }),
+        )
+        .unwrap();
+        let initial = settings(root.path(), "http://127.0.0.1:1", "chosen");
+
+        // No flag: the settings file decides.
+        let settings_only = ModelRuntime::with_paths(
+            &effort_options(&["--model", "chosen"]),
+            &initial,
+            paths.clone(),
+        )
+        .unwrap();
+        assert_eq!(settings_only.app_effort_level().as_deref(), Some("low"));
+        assert_eq!(settings_only.request_effort().as_deref(), Some("low"));
+
+        // A CLI flag outranks the settings file.
+        let flagged = ModelRuntime::with_paths(
+            &effort_options(&["--model", "chosen", "--effort", "medium"]),
+            &initial,
+            paths.clone(),
+        )
+        .unwrap();
+        assert_eq!(flagged.app_effort_level().as_deref(), Some("medium"));
+        assert_eq!(flagged.request_effort().as_deref(), Some("medium"));
+
+        // The environment override outranks both, and `auto` masks them.
+        {
+            let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_EFFORT_LEVEL", "max");
+            assert_eq!(flagged.request_effort().as_deref(), Some("max"));
+            assert_eq!(settings_only.request_effort().as_deref(), Some("max"));
+        }
+        {
+            let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_EFFORT_LEVEL", "auto");
+            assert_eq!(flagged.request_effort(), None);
+            assert_eq!(settings_only.request_effort(), None);
+        }
+        {
+            let _env = crate::env_guard::EnvGuard::set("CLAUDE_CODE_EFFORT_LEVEL", "bogus");
+            assert_eq!(
+                flagged.request_effort().as_deref(),
+                Some("medium"),
+                "an unparseable override is not a level"
+            );
+            assert_eq!(settings_only.request_effort().as_deref(), Some("low"));
+        }
     }
 
     #[test]

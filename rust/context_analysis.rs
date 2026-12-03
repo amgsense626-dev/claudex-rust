@@ -274,7 +274,7 @@ fn process_block(block: &Value, role: AnalysisRole, stats: &mut TokenStats, stat
             }
         }
         Some(other) if OTHER_BLOCK_TYPES.contains(&other) => {
-            stats.other += tokens;
+            stats.other = stats.other.saturating_add(tokens);
         }
         _ => {}
     }
@@ -809,5 +809,29 @@ mod tests {
         increment(&mut map, &mut index, "tool", i64::MAX);
         increment(&mut map, &mut index, "tool", 1);
         assert_eq!(map, vec![("tool".to_owned(), i64::MAX)]);
+    }
+
+    /// The `other` bucket is the one accumulator `process_block` used to grow
+    /// with a plain `+=`; every sibling bucket and `total` saturate. A wrapped
+    /// bucket reports a NEGATIVE token count for blocks that were present,
+    /// which is worse than the saturated clamp.
+    #[test]
+    fn the_other_bucket_saturates_instead_of_wrapping() {
+        let mut stats = TokenStats {
+            other: i64::MAX - 1,
+            ..TokenStats::default()
+        };
+        let mut state = WalkState::default();
+        process_block(
+            &json!({"type": "thinking", "thinking": "consider this", "signature": "s"}),
+            AnalysisRole::Assistant,
+            &mut stats,
+            &mut state,
+        );
+        assert_eq!(stats.other, i64::MAX);
+        assert!(
+            stats.total > 0,
+            "the block still contributes to the total: {stats:?}"
+        );
     }
 }

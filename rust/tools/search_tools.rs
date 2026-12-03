@@ -1,7 +1,7 @@
 //! Glob and Grep: workspace-scoped ripgrep-backed search.
 use super::shell_tools::run_bounded;
 use super::workspace::Workspace;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde_json::Value;
 use std::{path::Path, process::Command, time::Duration};
 
@@ -382,9 +382,20 @@ pub(crate) fn execute(
     }
     // Pass a root-relative path so ripgrep emits root-relative filenames for
     // both filenames and content mode, on Windows and Unix alike.
-    let relative = path
-        .strip_prefix(workspace.root())
-        .context("search path escaped workspace")?;
+    //
+    // The workspace may have MORE than one root: `--add-dir` / session
+    // additional directories are roots too, and `Workspace::resolve_search`
+    // already accepted a path under any of them (`contains_path`). Such a path
+    // is not under the PRIMARY root, so `strip_prefix` used to fail and this
+    // arm bailed with "search path escaped workspace" — a misleading refusal
+    // that made every `Grep`/`Glob` inside an additional directory unusable.
+    // Pass it absolutely instead (ripgrep accepts an absolute operand with a
+    // different working directory and prints absolute hits).
+    let primary_relative = path.strip_prefix(workspace.root()).ok();
+    let relative: &Path = match primary_relative {
+        Some(relative) => relative,
+        None => path.as_path(),
+    };
     cmd.arg("--").arg(if relative.as_os_str().is_empty() {
         Path::new(".")
     } else {
@@ -659,6 +670,49 @@ mod tests {
         )
         .unwrap();
         assert!(grep.contains("sample.txt"), "{grep}");
+    }
+
+    /// A `--add-dir` / additional working directory is a workspace root
+    /// (`Workspace::resolve_search` accepts it through `contains_path`), so
+    /// `Grep`/`Glob` must search it instead of refusing with the misleading
+    /// "search path escaped workspace" error the primary-root `strip_prefix`
+    /// produced.
+    #[test]
+    fn grep_and_glob_search_an_additional_root() {
+        let root = tempfile::tempdir().unwrap();
+        let extra = tempfile::tempdir().unwrap();
+        std::fs::write(extra.path().join("outside.txt"), "unique needle\n").unwrap();
+        let workspace = Workspace::new(root.path(), &[extra.path().to_path_buf()]).unwrap();
+        let target = extra.path().to_string_lossy().into_owned();
+
+        let grep = execute(
+            &workspace,
+            "Grep",
+            &json!({"pattern": "unique needle", "path": target}),
+            &|| false,
+        )
+        .expect("an additional root is searchable");
+        assert!(grep.contains("outside.txt"), "{grep}");
+
+        let glob = execute(
+            &workspace,
+            "Glob",
+            &json!({"pattern": "*.txt", "path": target}),
+            &|| false,
+        )
+        .expect("an additional root is searchable");
+        assert!(glob.contains("outside.txt"), "{glob}");
+
+        // The boundary itself is unchanged: a directory outside every root is
+        // still refused, so this fix cannot widen the search surface.
+        let stranger = tempfile::tempdir().unwrap();
+        let refused = execute(
+            &workspace,
+            "Glob",
+            &json!({"pattern": "*.txt", "path": stranger.path().to_string_lossy()}),
+            &|| false,
+        );
+        assert!(refused.is_err(), "{refused:?}");
     }
 
     #[test]

@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### 2026-12-03 autonomous iteration round 1
+- TUI: diff rows measure emoji/ZWJ clusters with the shared width rule (no
+  overflow on `🚀`/`👩‍💻`), `/diff` file rows keep their stats on one row at
+  24–40 columns, and the permissions dialog clips long rule and typed values
+  instead of wrapping them off-pane.
+- Models and effort: the standard OpenAI Chat/Responses wires map `max` to
+  `high` (both enums stop at `high`; a literal `max` failed every turn), the
+  busy-effort chip previews numeric session levels, and the wire path is
+  covered by a loopback capture probe.
+- Agent loop: token limits are per response rather than cumulative
+  (production subagents were killed at 16k cumulative output); a tool-call cap
+  answers the remaining batch and ends cleanly instead of leaving unpaired
+  `tool_use`; duplicate streamed tool ids execute once; `agents create
+  --force` creates the file.
+- Sessions: appended legacy mirrors keep timestamps above the surviving tail
+  (resume no longer silently drops appended turns); oversized-record
+  diagnostics report real byte counts; context buckets saturate.
+- Transport: a hostile `Retry-After` saturates and is capped instead of
+  panicking or wrapping, oversized directives are honored up to the cap, and
+  the worker-state uploader gives up after a bounded wait.
+- Permissions: deny/ask rules match commands containing quotes, `~`, `&`, or
+  non-ASCII (previously inert and therefore allowed); `>(cmd)` process
+  substitution is detected; `..` escapes through not-yet-existing paths are
+  resolved and refused; UTF-16/OEM shell output is decoded; `Grep`/`Glob`
+  honor `--add-dir`.
+
 ### 2026-12 continuous hardening iteration
 - TUI: the busy turn keeps the composer live (draft plus queued prompts),
   `Esc`/`Ctrl+C` cancel only the in-flight request, the effort chip shows the

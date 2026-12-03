@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::ProviderKind;
 use crate::cli_args::Options;
+use crate::i18n::Locale;
 
 #[path = "doge_config.rs"]
 mod doge_config;
@@ -3584,6 +3585,19 @@ impl SettingsPaths {
             .cloned()
     }
 
+    /// The persisted UI locale (`uiLanguage`) from the merged settings chain.
+    ///
+    /// `language` is reserved for voice dictation, so it is deliberately NOT
+    /// consulted here. A malformed or unknown value reads as `None`, letting
+    /// startup continue to its environment/system/English fallbacks.
+    pub fn read_ui_locale(
+        &self,
+        enabled: &[SettingSource],
+        policy: &PolicySources,
+    ) -> Option<Locale> {
+        ui_locale_from_setting(&self.read_setting(UI_LOCALE_SETTING, enabled, policy)?)
+    }
+
     /// `getMemoryPath`. The canonical user memory lives in the Rust home; the
     /// legacy fork's copy is additionally read through [`Self::user_memory_files`].
     pub fn memory_path(&self, memory_type: MemoryType) -> PathBuf {
@@ -6462,6 +6476,43 @@ pub(crate) fn write_text_atomically(path: &Path, contents: &[u8]) -> Result<()> 
         &target,
         contents,
         &crate::fs_atomic::WriteOptions::default(),
+    )
+}
+
+/// The settings key for the UI locale. Kept separate from `language`, which is
+/// the voice-dictation language (`rust/voice/language.rs`).
+pub const UI_LOCALE_SETTING: &str = "uiLanguage";
+
+/// Parse a persisted `uiLanguage` value into a supported [`Locale`].
+pub fn ui_locale_from_setting(value: &serde_json::Value) -> Option<Locale> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<Locale>().ok())
+}
+
+/// Read the effective persisted UI locale for a CLI invocation.
+///
+/// Fails open: an unreadable or invalid settings chain yields `None`, which is
+/// how startup falls through to the environment/system/English defaults.
+pub fn ui_locale_for_settings(settings_override: Option<&str>) -> Option<Locale> {
+    let paths = SettingsPaths::resolve_with_settings(settings_override).ok()?;
+    let enabled = enabled_setting_sources();
+    let policy = local_policy_sources(&paths);
+    paths.read_ui_locale(&enabled, &policy)
+}
+
+/// Persist a UI locale to the writable native user settings file.
+///
+/// The legacy `~/.doge` file is read-only to this port, so this cannot affect
+/// it. The write goes through [`update_settings_for_source`], which validates
+/// existing JSON and resets the settings cache.
+pub fn persist_ui_locale(paths: &SettingsPaths, locale: Locale) -> Result<()> {
+    update_settings_for_source(
+        paths,
+        SettingSource::User,
+        &serde_json::json!({ UI_LOCALE_SETTING: locale.code() }),
     )
 }
 
@@ -16605,4 +16656,90 @@ pub(crate) fn doge_provider_update_model(
         return Ok(None);
     }
     doge_config::try_update_saved_model(&root, target, model, add, create)
+}
+
+#[cfg(test)]
+mod ui_locale_setting_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn paths(root: &Path) -> SettingsPaths {
+        SettingsPaths::from_parts(
+            root.join("claudex-home"),
+            root.join("doge-home"),
+            root.join("project"),
+            root.join("managed"),
+        )
+    }
+
+    fn write(path: &Path, value: serde_json::Value) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, serde_json::to_string(&value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn ui_locale_reads_the_merged_chain_with_project_over_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        write(
+            &paths.user_settings_file(),
+            json!({"uiLanguage": "es", "language": "de"}),
+        );
+
+        let enabled = SettingSource::ALL;
+        let policy = local_policy_sources(&paths);
+        assert_eq!(
+            paths.read_ui_locale(&enabled, &policy),
+            Some(Locale::Spanish),
+            "`uiLanguage`, not the voice `language` key, decides the UI locale"
+        );
+
+        write(
+            &paths.project_settings_file(SettingSource::Project).unwrap(),
+            json!({"uiLanguage": "ja"}),
+        );
+        assert_eq!(
+            paths.read_ui_locale(&enabled, &policy),
+            Some(Locale::Japanese),
+            "a project-scoped value outranks the user source"
+        );
+    }
+
+    #[test]
+    fn malformed_ui_locale_values_fall_back_to_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        write(
+            &paths.user_settings_file(),
+            json!({"uiLanguage": "Klingon"}),
+        );
+
+        let enabled = SettingSource::ALL;
+        let policy = local_policy_sources(&paths);
+        assert_eq!(paths.read_ui_locale(&enabled, &policy), None);
+    }
+
+    #[test]
+    fn persist_ui_locale_writes_only_the_native_user_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths(dir.path());
+        write(
+            &paths.legacy_user_settings_file(),
+            json!({"uiLanguage": "en"}),
+        );
+
+        persist_ui_locale(&paths, Locale::ChineseSimplified).unwrap();
+
+        assert_eq!(
+            paths.read_user_setting(UI_LOCALE_SETTING).unwrap(),
+            json!("zh-CN")
+        );
+        let native = std::fs::read_to_string(paths.user_settings_file()).unwrap();
+        assert!(native.contains("\"uiLanguage\": \"zh-CN\""));
+        let legacy = std::fs::read_to_string(paths.legacy_user_settings_file()).unwrap();
+        let legacy: serde_json::Value = serde_json::from_str(&legacy).unwrap();
+        assert_eq!(legacy["uiLanguage"], json!("en"));
+    }
 }

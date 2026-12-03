@@ -1870,6 +1870,17 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // `apply_full_settings_env_for_implicit_trust` (headless) and
     // `post_dialog_env_should_apply` (interactive).
     apply_safe_settings_env(&options);
+    // UI locale: `--locale` > `CLAUDEX_LANG`/`CLAUDEX_LOCALE` > persisted
+    // `uiLanguage` > system locale > English. Install one process-wide manager
+    // before subcommand dispatch and TUI startup so human-facing reports can
+    // consult it. Structured output (JSON/stream-json) never reads translations.
+    let locale =
+        i18n::install_startup_locale(options.locale.as_deref(), options.settings.as_deref())?;
+    log_debug(&format!(
+        "ui locale: {} ({})",
+        locale.locale.code(),
+        locale.source.as_str()
+    ));
     // Explicit legacy-config import (BLOCKERS B5, Option B): `--import-legacy-providers`
     // is a Rust-invented, user-invoked surface — legacy has no such flag
     // (its only provider surface is `/provider [info|use|add|rename|remove]`,
@@ -15945,6 +15956,48 @@ fn mark_project_trusted(
         .or_insert_with(config::default_project_config);
     entry["hasTrustDialogAccepted"] = serde_json::json!(true);
     Ok(updated)
+}
+
+#[cfg(test)]
+mod i18n_startup_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn locale_is_installed_before_subcommands_and_the_tui() {
+        let source = include_str!("main.rs").replace("\r\n", "\n");
+        let install = source
+            .find("i18n::install_startup_locale(")
+            .expect("startup must install the i18n manager");
+        let dispatch = source
+            .find("dispatch_command(command, &shutdown, &options)")
+            .expect("subcommand dispatch");
+        let tui = source
+            .find("tty::run_with_plugins_and_models(")
+            .expect("interactive entry point");
+        assert!(
+            install < dispatch,
+            "locale must be installed before subcommand dispatch"
+        );
+        assert!(install < tui, "locale must be installed before TUI startup");
+    }
+
+    #[test]
+    fn hidden_locale_flag_parses_without_changing_help_bytes() {
+        let options = Options::try_parse_from(["claudex", "--locale", "ja", "-p", "hi"])
+            .expect("--locale must parse");
+        assert_eq!(options.locale.as_deref(), Some("ja"));
+
+        use clap::CommandFactory;
+        let mut help = Vec::new();
+        Options::command()
+            .write_long_help(&mut help)
+            .expect("help renders");
+        let help = String::from_utf8(help).unwrap();
+        assert!(
+            !help.contains("--locale"),
+            "the Rust-only locale flag stays hidden from the legacy help surface"
+        );
+    }
 }
 
 #[cfg(test)]

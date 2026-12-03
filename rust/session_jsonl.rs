@@ -29,7 +29,8 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail};
@@ -39,6 +40,7 @@ use serde_json::{Value, json};
 use crate::api::{ContentBlock, Message, RichMessage};
 use crate::command_queue::{QueueAuditSink, QueueAuditSinkMetrics, QueueOperation};
 use crate::commit_attribution::{AttributionSnapshotMessage, FileAttributionState};
+use crate::fs_atomic::{WriteOptions, write_atomic};
 use crate::session::{Session, validate_session_id};
 use crate::tools::{ToolCall, ToolResult};
 
@@ -1386,7 +1388,10 @@ pub fn read_transcript(path: &Path) -> Result<LegacyTranscript> {
             LineOutcome::Oversized => {
                 parser.lines_read += 1;
                 parser.bytes_read = parser.bytes_read.saturating_add(line_bytes as u64);
-                parser.push_oversized_line(line.len());
+                // `line` was cleared when the cap was crossed, so the retained
+                // buffer is empty here; `line_bytes` is the record's consumed
+                // size (newline included) and is what the diagnostic reports.
+                parser.push_oversized_line(line_bytes);
             }
             LineOutcome::Eof => unreachable!(),
         }
@@ -1429,7 +1434,7 @@ pub fn read_transcript_preview(path: &Path, max_bytes: u64) -> Result<LegacyTran
             LineOutcome::Oversized => {
                 parser.lines_read += 1;
                 parser.bytes_read = parser.bytes_read.saturating_add(line_bytes as u64);
-                parser.push_oversized_line(line.len());
+                parser.push_oversized_line(line_bytes);
             }
             LineOutcome::Eof => unreachable!(),
         }
@@ -2112,6 +2117,11 @@ impl<'a> TranscriptParser<'a> {
         }
     }
 
+    /// `line_bytes` is the record's size as consumed from the file (its line
+    /// ending included). The streamed callers pass [`read_line_capped`]'s byte
+    /// count because the retained buffer is cleared the moment the cap is
+    /// crossed — measuring `buffer.len()` there reports every oversized record
+    /// as 0 bytes.
     fn push_oversized_line(&mut self, line_bytes: usize) {
         self.oversized_lines += 1;
         self.quarantine.push(QuarantinedEntry {
@@ -2732,18 +2742,24 @@ impl LegacyTranscript {
                             parent.insert(head_uuid, segment.anchor_uuid.clone());
                         }
                     }
-                    if let Some(anchor_uuid) = segment.anchor_uuid.clone() {
-                        let live_uuids: Vec<String> = live
-                            .iter()
-                            .filter_map(|index| self.entries[*index].uuid.clone())
-                            .collect();
-                        for uuid in &live_uuids {
-                            if Some(uuid.as_str()) == segment.head_uuid.as_deref() {
+                    if let Some(anchor_uuid) = segment.anchor_uuid.as_deref() {
+                        // Walk `live` in place. The previous form collected every
+                        // uuid in the transcript into a scratch `Vec<String>`
+                        // (a full O(n) clone) on every `chain_view()` call, which
+                        // the resume and leaf-tip paths each perform.
+                        for &index in &live {
+                            let Some(uuid) = self.entries[index].uuid.as_deref() else {
+                                continue;
+                            };
+                            if Some(uuid) == segment.head_uuid.as_deref() {
                                 continue;
                             }
-                            if parent.get(uuid).cloned().flatten() == Some(anchor_uuid.clone()) {
-                                parent.insert(uuid.clone(), segment.tail_uuid.clone());
+                            if parent.get(uuid).and_then(|parent| parent.as_deref())
+                                != Some(anchor_uuid)
+                            {
+                                continue;
                             }
+                            parent.insert(uuid.to_owned(), segment.tail_uuid.clone());
                         }
                     }
                     // Legacy also zeroes the stale token usage on preserved
@@ -3793,15 +3809,22 @@ pub fn count_visible_messages(entries: &[TranscriptEntry]) -> usize {
 
 /// Legacy `removeExtraFields`: strip the transcript-only link fields
 /// (`parentUuid`, `isSidechain`) from each serialized message.
+///
+/// The entry's `raw` document is the value that is returned, so it is stripped
+/// in place and moved out; the previous form cloned the whole `Value` and then
+/// cloned the object out of it a second time, which for a resumed or imported
+/// session is one full extra copy of every entry.
 pub fn remove_extra_fields(entries: &[TranscriptEntry]) -> Vec<Value> {
     entries
         .iter()
         .filter_map(|entry| {
             let mut value = entry.raw.clone();
-            let object = value.as_object_mut()?;
-            object.remove("parentUuid");
-            object.remove("isSidechain");
-            Some(Value::Object(object.clone()))
+            {
+                let object = value.as_object_mut()?;
+                object.remove("parentUuid");
+                object.remove("isSidechain");
+            }
+            Some(value)
         })
         .collect()
 }
@@ -4957,10 +4980,262 @@ fn legacy_queue_operation_line(
 /// disk, so the runtime audit trail gets its own durable JSONL beside the
 /// session transcript. It uses the same project directory and session id, which
 /// makes it easy to correlate with the transcript without ever touching the
-/// resume chain.
+/// resume chain. The active file is capped at [`QUEUE_AUDIT_MAX_BYTES`] and
+/// rotated through [`QUEUE_AUDIT_ROTATED_FILES`] generations, so an idle
+/// session cannot grow this sidecar without limit.
 pub fn queue_audit_path(config_home: &Path, cwd: &Path, session_id: &str) -> PathBuf {
     legacy_transcript_path(config_home, cwd, session_id)
         .with_file_name(format!("{session_id}.queue-audit.jsonl"))
+}
+
+/// Maximum bytes in one queue-audit JSONL file. The active sidecar plus its
+/// rotated generations are capped, so a long-lived session cannot grow audit
+/// storage without limit.
+pub const QUEUE_AUDIT_MAX_BYTES: u64 = 8 * 1024 * 1024;
+/// Number of rotated generations kept beside the active sidecar. The newest is
+/// `.1`; the oldest is removed when the active file rotates.
+pub const QUEUE_AUDIT_ROTATED_FILES: usize = 2;
+/// How long one append waits for another process's audit sidecar lock. The
+/// worker only writes already-drained batches, so a bounded failure is safer
+/// than letting an audit write pin the session indefinitely.
+const QUEUE_AUDIT_LOCK_BUDGET: Duration = Duration::from_secs(2);
+const QUEUE_AUDIT_LOCK_POLL: Duration = Duration::from_millis(10);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct QueueAuditAppend {
+    written: usize,
+    dropped: usize,
+}
+
+fn queue_audit_lock_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "queue-audit.jsonl".to_owned());
+    path.with_file_name(format!("{name}.lock"))
+}
+
+/// Cross-process critical section for one queue-audit append. Rotation renames
+/// and removes several sibling files, so serialising only the final `append`
+/// would still let two writers rotate over each other and lose a generation.
+#[derive(Debug)]
+struct QueueAuditLock {
+    path: PathBuf,
+    contents: String,
+}
+
+impl QueueAuditLock {
+    fn acquire(path: &Path) -> Result<Self> {
+        let lock_path = queue_audit_lock_path(path);
+        Self::acquire_within(lock_path, QUEUE_AUDIT_LOCK_BUDGET)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "could not lock queue audit sidecar: {}",
+                queue_audit_lock_path(path).display()
+            )
+        })
+    }
+
+    fn acquire_within(lock_path: PathBuf, budget: Duration) -> Result<Option<Self>> {
+        if let Some(parent) = lock_path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("could not create {}", parent.display()))?;
+        }
+        let deadline = Instant::now() + budget;
+        let contents = crate::session::FileLockPayload::current().encode();
+        let mut reclaims = 0;
+        loop {
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(mut file) => {
+                    if let Err(error) = file.write_all(contents.as_bytes()) {
+                        let _ = fs::remove_file(&lock_path);
+                        return Err(error).with_context(|| {
+                            format!(
+                                "could not record the queue audit lock holder in {}",
+                                lock_path.display()
+                            )
+                        });
+                    }
+                    file.sync_all().ok();
+                    return Ok(Some(Self {
+                        path: lock_path,
+                        contents,
+                    }));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    match crate::session::handle_existing_lock(&lock_path)? {
+                        crate::session::LockContention::Reclaimed => {
+                            reclaims += 1;
+                            if reclaims > crate::session::MAX_LOCK_RECLAIM_ATTEMPTS {
+                                bail!(
+                                    "queue audit lock kept being replaced faster than it could be taken: {}",
+                                    lock_path.display()
+                                );
+                            }
+                            thread::sleep(Duration::from_millis(1));
+                        }
+                        crate::session::LockContention::Held => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                return Ok(None);
+                            }
+                            let remaining = deadline.saturating_duration_since(now);
+                            thread::sleep(remaining.min(QUEUE_AUDIT_LOCK_POLL));
+                        }
+                    }
+                }
+                Err(error) => {
+                    if let Some(legacy) = crate::session::legacy_directory_lock_error(&lock_path) {
+                        return Err(legacy);
+                    }
+                    return Err(error).with_context(|| {
+                        format!(
+                            "could not lock queue audit sidecar: {}",
+                            lock_path.display()
+                        )
+                    });
+                }
+            }
+        }
+    }
+
+    fn still_held(&self) -> bool {
+        fs::read_to_string(&self.path).is_ok_and(|current| current == self.contents)
+    }
+}
+
+impl Drop for QueueAuditLock {
+    fn drop(&mut self) {
+        if self.still_held() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn rotated_queue_audit_path(path: &Path, index: usize) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "queue-audit.jsonl".to_owned());
+    path.with_file_name(format!("{name}.{index}"))
+}
+
+/// Move the active sidecar to `.1`, shift older generations, and remove the
+/// oldest. The suffix comes after `.jsonl` so transcript discovery never mistakes
+/// a rotated audit file for a session transcript.
+fn rotate_queue_audit(path: &Path, max_bytes: u64, max_rotated: usize) -> Result<()> {
+    if max_rotated == 0 {
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("could not remove {}", path.display()));
+            }
+        }
+        return Ok(());
+    }
+
+    let oldest = rotated_queue_audit_path(path, max_rotated);
+    match fs::remove_file(&oldest) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not remove {}", oldest.display()));
+        }
+    }
+    for index in (1..max_rotated).rev() {
+        let from = rotated_queue_audit_path(path, index);
+        if !from.exists() {
+            continue;
+        }
+        let to = rotated_queue_audit_path(path, index + 1);
+        fs::rename(&from, &to).with_context(|| {
+            format!(
+                "could not rotate queue audit {} to {}",
+                from.display(),
+                to.display()
+            )
+        })?;
+    }
+    if path.exists() {
+        let newest = rotated_queue_audit_path(path, 1);
+        fs::rename(path, &newest).with_context(|| {
+            format!(
+                "could not rotate queue audit {} to {}",
+                path.display(),
+                newest.display()
+            )
+        })?;
+    }
+    // A sidecar written by an older build may already exceed the new bound.
+    // Trim every retained generation so the cap applies immediately, not only
+    // after the next `max_rotated` rotations.
+    for index in 1..=max_rotated {
+        trim_queue_audit_file(&rotated_queue_audit_path(path, index), max_bytes)?;
+    }
+    Ok(())
+}
+
+/// Keep the newest complete JSONL lines under `max_bytes`. An active file with
+/// one unterminated oversized line is reduced to empty rather than retaining an
+/// unbounded fragment.
+fn trim_queue_audit_file(path: &Path, max_bytes: u64) -> Result<()> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error).with_context(|| format!("could not stat {}", path.display()));
+        }
+    };
+    if metadata.len() <= max_bytes {
+        return Ok(());
+    }
+
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("could not open {} for pruning", path.display()))?;
+    let start = metadata.len() - max_bytes;
+    file.seek(SeekFrom::Start(start))
+        .with_context(|| format!("could not seek {}", path.display()))?;
+    let mut tail = Vec::new();
+    file.read_to_end(&mut tail)
+        .with_context(|| format!("could not read {}", path.display()))?;
+    drop(file);
+    let keep_from = tail
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map(|index| index + 1)
+        .unwrap_or(tail.len());
+    write_atomic(path, &tail[keep_from..], &WriteOptions::default())
+        .with_context(|| format!("could not prune {}", path.display()))
+}
+
+fn fit_queue_audit_lines(lines: &[String], max_bytes: u64) -> (String, usize) {
+    let mut keep = Vec::new();
+    let mut bytes = 0u64;
+    for line in lines.iter().rev() {
+        let needed = line.len() as u64 + 1;
+        if needed > max_bytes {
+            continue;
+        }
+        if bytes.saturating_add(needed) > max_bytes {
+            break;
+        }
+        bytes += needed;
+        keep.push(line);
+    }
+    keep.reverse();
+    let mut body = String::with_capacity(bytes as usize);
+    for line in &keep {
+        body.push_str(line);
+        body.push('\n');
+    }
+    (body, keep.len())
 }
 
 fn append_queue_operations_with_stamp(
@@ -4968,27 +5243,74 @@ fn append_queue_operations_with_stamp(
     session_id: &str,
     ops: &[QueueOperation],
     last_stamp_ms: &mut i64,
-) -> Result<usize> {
+) -> Result<QueueAuditAppend> {
+    append_queue_operations_bounded(
+        path,
+        session_id,
+        ops,
+        last_stamp_ms,
+        QUEUE_AUDIT_MAX_BYTES,
+        QUEUE_AUDIT_ROTATED_FILES,
+    )
+}
+
+fn append_queue_operations_bounded(
+    path: &Path,
+    session_id: &str,
+    ops: &[QueueOperation],
+    last_stamp_ms: &mut i64,
+    max_bytes: u64,
+    max_rotated: usize,
+) -> Result<QueueAuditAppend> {
     if ops.is_empty() {
-        return Ok(0);
+        return Ok(QueueAuditAppend::default());
+    }
+    if max_bytes == 0 {
+        bail!("queue audit byte limit must be nonzero");
     }
     let now_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
-    let mut stamp_ms = (*last_stamp_ms).max(now_ms as i64);
-    let mut body = String::new();
+    let mut next_stamp_ms = (*last_stamp_ms).max(now_ms as i64);
+    let mut lines = Vec::with_capacity(ops.len());
+    let mut body_bytes = 0u64;
     for op in ops {
-        stamp_ms += 1;
+        next_stamp_ms += 1;
         let line = legacy_queue_operation_line(
             op.operation.as_legacy(),
             session_id,
-            &crate::timestamps::iso_millis(stamp_ms),
+            &crate::timestamps::iso_millis(next_stamp_ms),
             op.content.as_deref(),
         )?;
-        body.push_str(&line);
-        body.push('\n');
+        body_bytes = body_bytes.saturating_add(line.len() as u64 + 1);
+        lines.push(line);
     }
-    append_mirror_line(path, body.as_bytes())?;
-    *last_stamp_ms = stamp_ms;
-    Ok(ops.len())
+
+    // Everything from the size check through rotation and append is one
+    // critical section. Without this, two processes can both observe a
+    // below-limit file and then rotate/rename different generations.
+    let _lock = QueueAuditLock::acquire(path)?;
+    let current_bytes = fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    if current_bytes > 0 && current_bytes.saturating_add(body_bytes) > max_bytes {
+        rotate_queue_audit(path, max_bytes, max_rotated)?;
+    }
+
+    let (body, written) = if body_bytes <= max_bytes {
+        let mut body = String::with_capacity(body_bytes as usize);
+        for line in &lines {
+            body.push_str(line);
+            body.push('\n');
+        }
+        (body, lines.len())
+    } else {
+        fit_queue_audit_lines(&lines, max_bytes)
+    };
+    if !body.is_empty() {
+        append_mirror_line(path, body.as_bytes())?;
+    }
+    *last_stamp_ms = next_stamp_ms;
+    Ok(QueueAuditAppend {
+        written,
+        dropped: lines.len() - written,
+    })
 }
 
 /// Persist one already-drained batch to the session's queue-audit JSONL.
@@ -5002,7 +5324,7 @@ pub fn append_queue_operations(
     ops: &[QueueOperation],
 ) -> Result<usize> {
     let mut last_stamp_ms = 0;
-    append_queue_operations_with_stamp(path, session_id, ops, &mut last_stamp_ms)
+    Ok(append_queue_operations_with_stamp(path, session_id, ops, &mut last_stamp_ms)?.written)
 }
 
 #[derive(Debug, Default)]
@@ -5183,10 +5505,13 @@ fn run_queue_audit_worker(
                     &ops,
                     &mut last_stamp_ms,
                 ) {
-                    Ok(written) => {
+                    Ok(result) => {
                         counters
                             .persisted
-                            .fetch_add(written as u64, Ordering::Relaxed);
+                            .fetch_add(result.written as u64, Ordering::Relaxed);
+                        counters
+                            .dropped
+                            .fetch_add(result.dropped as u64, Ordering::Relaxed);
                         last_error = None;
                     }
                     Err(error) => {
@@ -5258,12 +5583,22 @@ fn legacy_transcript_context(session: &Session) -> LegacyTranscriptContext {
 
 /// Build the turn lines for `turns`, starting from an optional parent chain.
 /// Returns `(lines, last_chain_uuid, first_user_text)`.
+///
+/// `min_stamp_ms` is the timestamp of the last chain line already present in the
+/// destination file, for the incremental-append arm. Every emitted line must be
+/// strictly later than it: [`LegacyTranscript::latest_non_sidechain_message_in`]
+/// (legacy's `findLatestMessage`) picks the leaf by MAXIMUM timestamp, so a
+/// record appended with an earlier stamp than the tail it follows makes the
+/// resume tip search keep the older leaf and silently drop every appended turn.
+/// A full rewrite replaces the whole file, so it passes `None` and only needs
+/// monotonicity within itself.
 fn legacy_turn_lines(
     session: &Session,
     turns: &[RichMessage],
     context: &LegacyTranscriptContext,
     start_parent: Option<String>,
     start_last_assistant: Option<String>,
+    min_stamp_ms: Option<i64>,
 ) -> Result<(Vec<String>, Option<String>, Option<String>)> {
     let cwd = &context.cwd;
     let version = &context.version;
@@ -5278,7 +5613,16 @@ fn legacy_turn_lines(
     // strictly increasing so the resume chain's leaf is the LAST message;
     // equal stamps make `latest_non_sidechain_message_in` pick the first one
     // and silently truncate the imported conversation.
-    let mut stamp_ms = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    //
+    // The clock therefore only supplies the FLOOR for the sequence: emitting one
+    // line per millisecond means a long rewrite stamps its tail ahead of the
+    // wall clock, and the next append would otherwise restart below that tail.
+    // `min_stamp_ms` carries the previous file's last stamp so an append stays
+    // above it (see the parameter doc).
+    let mut stamp_ms: i128 = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    if let Some(floor) = min_stamp_ms {
+        stamp_ms = stamp_ms.max(floor as i128);
+    }
     let mut next_stamp = || {
         stamp_ms += 1;
         crate::timestamps::iso_millis(stamp_ms as i64)
@@ -5438,7 +5782,7 @@ pub fn legacy_transcript_lines(session: &Session) -> Result<Vec<String>> {
     let turns = transcript_turns(session);
     let context = legacy_transcript_context(session);
     let (lines, _last_uuid, _first_user_text) =
-        legacy_turn_lines(session, &turns, &context, None, None)?;
+        legacy_turn_lines(session, &turns, &context, None, None, None)?;
     Ok(lines)
 }
 
@@ -5537,7 +5881,7 @@ pub fn write_legacy_transcript_with_outcome(
         }
     }
     let (lines, last_uuid, _first_user_text) =
-        legacy_turn_lines(session, &turns, &context, None, None)?;
+        legacy_turn_lines(session, &turns, &context, None, None, None)?;
     let line_count = lines.len();
     let appended = false;
     let mut body = String::new();
@@ -5573,6 +5917,10 @@ pub fn write_legacy_transcript_with_outcome(
 /// truncates that line. The caller has already verified the tail against the
 /// persisted bookkeeping; any error here makes
 /// [`write_legacy_transcript_with_outcome`] fall back to a full rewrite.
+///
+/// The first new record's timestamp is forced above the surviving tail's
+/// ([`mirror_tail_timestamp_ms`]): a fresh append must not sort before records
+/// that are already in the file, or the resume tip search keeps the old leaf.
 #[allow(clippy::too_many_arguments)]
 fn append_legacy_transcript(
     path: &Path,
@@ -5584,12 +5932,16 @@ fn append_legacy_transcript(
     parent: &str,
 ) -> Result<LegacyMirrorWrite> {
     let previous = previous_source.min(turns.len());
+    // Read the stamp of the tail we are about to keep BEFORE `truncate_trailing_last_prompt`
+    // removes the trailing metadata line: the appended records must sort after it.
+    let min_stamp_ms = mirror_tail_timestamp_ms(path);
     let (mut new_lines, last_uuid, _first_user_text) = legacy_turn_lines(
         session,
         &turns[previous..],
         context,
         Some(parent.to_owned()),
         Some(parent.to_owned()),
+        min_stamp_ms,
     )?;
     // The suffix's own prompt line is not the conversation's first prompt.
     new_lines.pop();
@@ -5746,6 +6098,41 @@ fn mirror_tail_matches(path: &Path, expected_uuid: &str, expected_lines: usize) 
         }
     });
     Ok(found.as_deref() == Some(expected_uuid))
+}
+
+/// Timestamp (ms since the epoch) of the last chain line currently in the
+/// mirror, read from the same bounded tail window [`mirror_tail_matches`] uses.
+///
+/// `None` covers "no readable chain line" (empty/missing file, or a tail with no
+/// `{"parentUuid":` record) and "unparseable timestamp"; both leave
+/// [`legacy_turn_lines`] anchoring on the wall clock, which is what a full
+/// rewrite does.
+///
+/// The line format is fixed by [`TranscriptWrite::to_line`]: `parentUuid` first,
+/// then `uuid`, then `timestamp` — so the scan is the same byte prefix
+/// `mirror_tail_matches` and legacy's `walkChainBeforeParse` already key on.
+fn mirror_tail_timestamp_ms(path: &Path) -> Option<i64> {
+    let metadata = fs::metadata(path).ok()?;
+    if metadata.len() == 0 {
+        return None;
+    }
+    let window = metadata.len().min(64 * 1024) as usize;
+    let mut file = fs::File::open(path).ok()?;
+    file.seek(SeekFrom::End(-(window as i64))).ok()?;
+    let mut buffer = vec![0u8; window];
+    file.read_exact(&mut buffer).ok()?;
+    let text = String::from_utf8_lossy(&buffer);
+    // The window can start mid-line, but the scan runs backwards so the true
+    // last record is reached before that partial first line is.
+    for line in text.lines().rev() {
+        if !line.starts_with("{\"parentUuid\":") {
+            continue;
+        }
+        if let Some(stamp) = extract_last_json_string_field(line, "timestamp") {
+            return parse_iso_timestamp_ms(&stamp).and_then(|ms| i64::try_from(ms).ok());
+        }
+    }
+    None
 }
 
 /// Append bytes to the legacy mirror. The public [`append_line`] deliberately
@@ -7181,6 +7568,17 @@ mod tests {
             "an oversized record must not be copied into quarantine"
         );
         assert!(transcript.quarantine[0].reason.contains("record limit"));
+        // The retained buffer is cleared when the cap is crossed, so a
+        // `buffer.len()`-based message reports every oversized record as
+        // "0 bytes". The diagnostic must name the record's real size (the
+        // bytes consumed, line ending included).
+        assert!(
+            transcript.quarantine[0]
+                .reason
+                .contains(&format!("line is {} bytes", huge.len() + 1)),
+            "oversized diagnostic must report the consumed size: {:?}",
+            transcript.quarantine[0].reason
+        );
     }
 
     #[test]
@@ -9062,6 +9460,329 @@ mod queue_audit_sink_tests {
         assert_eq!(enqueues.len(), 2);
         assert!(enqueues[0].contains("\"content\":\"one\""));
         assert!(enqueues[1].contains("\"content\":\"two\""));
+    }
+
+    #[test]
+    fn queue_audit_rotation_bounds_active_and_rotated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.queue-audit.jsonl");
+        let max_bytes = 512;
+        let mut last_stamp_ms = 0;
+
+        for index in 0..120 {
+            let content = format!("event-{index:03}-{}", "x".repeat(40));
+            let batch = ops(&[("enqueue", Some(content.as_str()))]);
+            let result = append_queue_operations_bounded(
+                &path,
+                "session-1",
+                &batch,
+                &mut last_stamp_ms,
+                max_bytes,
+                2,
+            )
+            .unwrap();
+            assert_eq!(result.written, 1, "{result:?}");
+            assert_eq!(result.dropped, 0, "{result:?}");
+        }
+
+        let active = fs::read_to_string(&path).unwrap();
+        assert!(active.contains("event-119"), "{active}");
+        assert!(!rotated_queue_audit_path(&path, 3).exists());
+        let mut audit_files = Vec::new();
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("s.queue-audit.jsonl"))
+            {
+                assert!(
+                    fs::metadata(&path).unwrap().len() <= max_bytes,
+                    "{} exceeded the audit cap",
+                    path.display()
+                );
+                audit_files.push(path);
+            }
+        }
+        assert_eq!(
+            audit_files.len(),
+            3,
+            "active + two retained generations: {audit_files:?}"
+        );
+        let retained = audit_files
+            .iter()
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect::<String>();
+        assert!(
+            !retained.contains("event-000"),
+            "old generations were pruned"
+        );
+    }
+
+    #[test]
+    fn an_oversized_audit_line_is_dropped_without_growing_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.queue-audit.jsonl");
+        let max_bytes = 512;
+        let mut last_stamp_ms = 0;
+
+        let huge = "x".repeat(2048);
+        let batch = ops(&[("enqueue", Some(huge.as_str()))]);
+        let result = append_queue_operations_bounded(
+            &path,
+            "session-1",
+            &batch,
+            &mut last_stamp_ms,
+            max_bytes,
+            2,
+        )
+        .unwrap();
+        assert_eq!(result.written, 0, "{result:?}");
+        assert_eq!(result.dropped, 1, "{result:?}");
+        assert!(!path.exists(), "an oversized line must not create the file");
+
+        let batch = ops(&[("dequeue", None)]);
+        let result = append_queue_operations_bounded(
+            &path,
+            "session-1",
+            &batch,
+            &mut last_stamp_ms,
+            max_bytes,
+            2,
+        )
+        .unwrap();
+        assert_eq!(result.written, 1, "{result:?}");
+        assert!(fs::metadata(&path).unwrap().len() <= max_bytes);
+    }
+
+    #[test]
+    fn rotation_prunes_an_oversized_legacy_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.queue-audit.jsonl");
+        let line = format!(
+            "{{\"type\":\"queue-operation\",\"operation\":\"enqueue\",\"content\":\"{}\"}}\n",
+            "y".repeat(200)
+        );
+        fs::write(&path, line.repeat(10)).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() > 512);
+
+        let mut last_stamp_ms = 0;
+        let batch = ops(&[("dequeue", None)]);
+        append_queue_operations_bounded(&path, "session-1", &batch, &mut last_stamp_ms, 512, 2)
+            .unwrap();
+
+        let rotated = rotated_queue_audit_path(&path, 1);
+        assert!(rotated.exists());
+        assert!(
+            fs::metadata(&rotated).unwrap().len() <= 512,
+            "the rotated sidecar must be pruned to the same cap"
+        );
+        assert!(fs::metadata(&path).unwrap().len() <= 512);
+    }
+
+    fn dead_audit_lock_payload() -> crate::session::FileLockPayload {
+        crate::session::FileLockPayload {
+            pid: u32::MAX - 1,
+            identity: None,
+            taken_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            nonce: Some("dead-audit-lock".to_owned()),
+        }
+    }
+
+    #[test]
+    fn a_stale_audit_lock_is_reclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.queue-audit.jsonl");
+        let lock = queue_audit_lock_path(&path);
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        fs::write(&lock, dead_audit_lock_payload().encode()).unwrap();
+
+        let batch = ops(&[("enqueue", Some("after stale lock"))]);
+        let mut last_stamp_ms = 0;
+        append_queue_operations_bounded(
+            &path,
+            "session-1",
+            &batch,
+            &mut last_stamp_ms,
+            QUEUE_AUDIT_MAX_BYTES,
+            QUEUE_AUDIT_ROTATED_FILES,
+        )
+        .unwrap();
+        assert!(!lock.exists(), "the dead holder's lock must be reclaimed");
+        assert_eq!(fs::read_to_string(&path).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn a_live_audit_lock_fails_within_the_budget_and_preserves_the_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.queue-audit.jsonl");
+        let lock = queue_audit_lock_path(&path);
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        let holder = crate::session::FileLockPayload::current().encode();
+        fs::write(&lock, &holder).unwrap();
+
+        let started = Instant::now();
+        let contended =
+            QueueAuditLock::acquire_within(lock.clone(), Duration::from_millis(40)).unwrap();
+        assert!(contended.is_none(), "a live holder must not be stolen");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "the lock wait must stay bounded"
+        );
+        assert_eq!(fs::read_to_string(&lock).unwrap(), holder);
+        assert!(
+            !path.exists(),
+            "a failed lock attempt must not create the audit sidecar"
+        );
+    }
+
+    #[test]
+    fn concurrent_audit_threads_write_only_complete_records() {
+        const WRITERS: usize = 8;
+        const BATCHES: usize = 20;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.queue-audit.jsonl");
+        let barrier = Arc::new(std::sync::Barrier::new(WRITERS));
+        let handles = (0..WRITERS)
+            .map(|writer| {
+                let path = path.clone();
+                let barrier = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let mut last_stamp_ms = 0;
+                    barrier.wait();
+                    for batch in 0..BATCHES {
+                        let content = format!("thread-{writer}-{batch}");
+                        let batch = ops(&[("enqueue", Some(content.as_str()))]);
+                        let result = append_queue_operations_bounded(
+                            &path,
+                            "session-1",
+                            &batch,
+                            &mut last_stamp_ms,
+                            1024 * 1024,
+                            QUEUE_AUDIT_ROTATED_FILES,
+                        )
+                        .unwrap();
+                        assert_eq!(result.written, 1);
+                        assert_eq!(result.dropped, 0);
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let body = fs::read_to_string(&path).unwrap();
+        let lines = body.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), WRITERS * BATCHES);
+        for line in lines {
+            serde_json::from_str::<Value>(line).expect("every audit record must be complete JSON");
+        }
+    }
+
+    const QUEUE_AUDIT_CHILD_PATH: &str = "CLAUDEX_TEST_QUEUE_AUDIT_PATH";
+    const QUEUE_AUDIT_CHILD_WRITER: &str = "CLAUDEX_TEST_QUEUE_AUDIT_WRITER";
+    const QUEUE_AUDIT_CHILD_COUNT: &str = "CLAUDEX_TEST_QUEUE_AUDIT_COUNT";
+    const QUEUE_AUDIT_CHILD_MAX_BYTES: &str = "CLAUDEX_TEST_QUEUE_AUDIT_MAX_BYTES";
+
+    #[test]
+    #[ignore = "child process body for cross-process queue-audit contention"]
+    fn queue_audit_process_helper() {
+        let Some(path) = std::env::var_os(QUEUE_AUDIT_CHILD_PATH) else {
+            return;
+        };
+        let writer = std::env::var(QUEUE_AUDIT_CHILD_WRITER)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(0);
+        let count = std::env::var(QUEUE_AUDIT_CHILD_COUNT)
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .unwrap_or(1);
+        let max_bytes = std::env::var(QUEUE_AUDIT_CHILD_MAX_BYTES)
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(QUEUE_AUDIT_MAX_BYTES);
+        let mut last_stamp_ms = 0;
+        for index in 0..count {
+            let content = format!("process-{writer}-{index}-{}", "x".repeat(150));
+            let batch = ops(&[("enqueue", Some(content.as_str()))]);
+            let result = append_queue_operations_bounded(
+                Path::new(&path),
+                "session-1",
+                &batch,
+                &mut last_stamp_ms,
+                max_bytes,
+                QUEUE_AUDIT_ROTATED_FILES,
+            )
+            .unwrap();
+            assert_eq!(result.written, 1, "writer {writer} batch {index}");
+            assert_eq!(result.dropped, 0, "writer {writer} batch {index}");
+        }
+    }
+
+    #[test]
+    fn cross_process_audit_writers_lose_no_records_across_rotation() {
+        const WRITERS: usize = 4;
+        const RECORDS_PER_WRITER: usize = 30;
+        const MAX_BYTES: u64 = 16 * 1024;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.queue-audit.jsonl");
+        let mut children = Vec::new();
+        for writer in 0..WRITERS {
+            children.push(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--ignored", "--nocapture", "queue_audit_process_helper"])
+                    .env(QUEUE_AUDIT_CHILD_PATH, &path)
+                    .env(QUEUE_AUDIT_CHILD_WRITER, writer.to_string())
+                    .env(QUEUE_AUDIT_CHILD_COUNT, RECORDS_PER_WRITER.to_string())
+                    .env(QUEUE_AUDIT_CHILD_MAX_BYTES, MAX_BYTES.to_string())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::inherit())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        for mut child in children {
+            let status = child.wait().unwrap();
+            assert!(status.success(), "audit child failed: {status}");
+        }
+
+        let mut records = Vec::new();
+        let mut files = vec![path.clone()];
+        files.extend(
+            (1..=QUEUE_AUDIT_ROTATED_FILES)
+                .map(|index| rotated_queue_audit_path(&path, index))
+                .filter(|path| path.exists()),
+        );
+        for file in &files {
+            assert!(
+                fs::metadata(file).unwrap().len() <= MAX_BYTES,
+                "{} exceeded the rotation cap",
+                file.display()
+            );
+            let body = fs::read_to_string(file).unwrap();
+            for line in body.lines() {
+                let value: Value =
+                    serde_json::from_str(line).expect("no cross-process append may tear a line");
+                // Keep the WHOLE record: deduplicating only a `process-N`
+                // prefix would collapse every writer's 30 records into one and
+                // make the total unrepresentable no matter how lossless the
+                // rotation was.
+                records.push(value["content"].as_str().unwrap().to_owned());
+            }
+        }
+        records.sort();
+        records.dedup();
+        assert_eq!(
+            records.len(),
+            WRITERS * RECORDS_PER_WRITER,
+            "rotation under contention must not lose or duplicate a record"
+        );
     }
 
     #[test]

@@ -96,7 +96,10 @@ fn both_band_paint_sites_ask_the_ladder_instead_of_emitting_attributes() {
     let src = tty_source();
     for (painter, anchor) in [
         ("repaint_at", "fn repaint_at<W: Write>"),
-        ("commit_rows_at", "fn commit_rows_at<W: Write>"),
+        (
+            "commit_activity_lines",
+            "fn commit_activity_lines<W: Write>",
+        ),
     ] {
         let region = production_region(&src, anchor);
         assert!(
@@ -113,6 +116,15 @@ fn both_band_paint_sites_ask_the_ladder_instead_of_emitting_attributes() {
              `attributes_at(level)`."
         );
     }
+    // `commit_rows_at` may delegate to the helper above, but the delegation must
+    // keep passing the level. Without this an empty `commit_rows_at` body would
+    // satisfy the two painter regions while dropping the commit path's gate.
+    assert!(
+        production_region(&src, "fn commit_rows_at<W: Write>")
+            .contains("commit_activity_lines(out, &extra, level)"),
+        "`commit_rows_at` no longer routes through `commit_activity_lines` with the \
+         detected level"
+    );
 }
 
 #[test]
@@ -205,10 +217,13 @@ fn the_colour_gate_reaches_the_terminal_only_through_the_band_painters() {
     assert_eq!(src.matches(emitter).count(), 1, "ungated attribute writer");
     assert_eq!(
         src.matches("write_band_line(").count(),
-        2,
-        "unexpected band writer caller"
+        3,
+        "unexpected band writer caller (two styled rows + the extra/transcript row)"
     );
-    for anchor in ["fn repaint_at<W: Write>", "fn commit_rows_at<W: Write>"] {
+    for anchor in [
+        "fn repaint_at<W: Write>",
+        "fn commit_activity_lines<W: Write>",
+    ] {
         let region = production_region(&src, anchor);
         assert!(
             region.contains("self.kind.attributes_at(level)"),

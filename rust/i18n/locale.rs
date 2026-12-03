@@ -146,20 +146,35 @@ impl LocaleDetector {
         Self
     }
 
-    /// Detect locale from environment variables
-    pub fn detect(&self) -> Locale {
-        // Check CLAUDEX_LANG first
-        if let Ok(lang) = std::env::var("CLAUDEX_LANG") {
-            if let Ok(locale) = lang.parse::<Locale>() {
-                return locale;
+    /// The raw value of an explicit UI-language environment override.
+    ///
+    /// `CLAUDEX_LANG` is the documented spelling; `CLAUDEX_LOCALE` is accepted
+    /// as a synonym because the setting and the CLI flag both call the value a
+    /// locale. The raw string is returned (rather than a parsed locale) so the
+    /// precedence helper can ignore a malformed override and continue to the
+    /// next source instead of failing startup.
+    pub fn explicit_env_value(&self) -> Option<String> {
+        for var in ["CLAUDEX_LANG", "CLAUDEX_LOCALE"] {
+            if let Ok(value) = std::env::var(var) {
+                return Some(value);
             }
         }
+        None
+    }
 
+    /// The explicit environment override, when it parses.
+    pub fn detect_explicit(&self) -> Option<Locale> {
+        self.explicit_env_value()
+            .and_then(|value| value.parse::<Locale>().ok())
+    }
+
+    /// The system locale, without the process-wide "default to English" step.
+    pub fn detect_system(&self) -> Option<Locale> {
         // Check standard locale env vars
         for var in &["LANG", "LC_ALL", "LC_MESSAGES"] {
             if let Ok(lang) = std::env::var(var) {
                 if let Some(locale) = self.parse_lang_var(&lang) {
-                    return locale;
+                    return Some(locale);
                 }
             }
         }
@@ -168,12 +183,18 @@ impl LocaleDetector {
         #[cfg(target_os = "windows")]
         {
             if let Some(locale) = self.detect_windows_locale() {
-                return locale;
+                return Some(locale);
             }
         }
 
-        // Default to English
-        Locale::English
+        None
+    }
+
+    /// Detect locale from environment variables
+    pub fn detect(&self) -> Locale {
+        self.detect_explicit()
+            .or_else(|| self.detect_system())
+            .unwrap_or(Locale::English)
     }
 
     fn parse_lang_var(&self, lang: &str) -> Option<Locale> {

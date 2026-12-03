@@ -14,10 +14,10 @@
 //! globals, which is what makes it testable and what keeps a render pass from
 //! acquiring the ring's lock.
 
-use ratatui::text::{Line, Span};
-use ratatui::widgets::Widget;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Widget;
 
 use super::theme::Theme;
 
@@ -245,7 +245,13 @@ impl LogPickerState {
             // The body keeps the writer's screen below the filter bar.
         }
         let window = self.visible_window(height);
-        for index in self.visible.iter().copied().skip(window.start).take(window.len()) {
+        for index in self
+            .visible
+            .iter()
+            .copied()
+            .skip(window.start)
+            .take(window.len())
+        {
             let mut row = self.rows[index].clone();
             if index == self.visible[self.focus] {
                 let style = theme.style("selection").unwrap_or_default();
@@ -323,7 +329,9 @@ fn fit(lines: Vec<Line<'static>>, width: usize, height: usize) -> Vec<Line<'stat
         if line.width() <= width {
             out.push(line);
         } else {
-            out.push(Line::from(line.to_string().chars().take(width).collect::<String>()));
+            out.push(Line::from(
+                line.to_string().chars().take(width).collect::<String>(),
+            ));
         }
     }
     while out.len() < height {

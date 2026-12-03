@@ -833,16 +833,31 @@ impl AgentRunMonitor {
             let cleanup_result = runtime.lifecycle.transition(&self.agent_id, terminal);
             let cleanup_error = cleanup_result.err().map(|error| format!("{error:#}"));
 
-            let diagnostics = capture_diagnostics(runtime, &self.agent_id)?;
-            runtime.retain_diagnostics(self.agent_id.clone(), diagnostics.clone());
-            // The terminal report is now owned by the diagnostics cache. Release
-            // the live bookkeeping so a same-process resume can reuse the id and
-            // long sessions do not accumulate per-agent state forever.
-            runtime.release_agent(&self.agent_id);
-            Ok(AgentFinishReport {
-                diagnostics,
-                cleanup_error,
-            })
+            // Capture the report, but never let a capture failure strand the
+            // agent's bookkeeping: the `?` that used to be here returned before
+            // `release_agent`, leaving the execution context, metrics, health
+            // monitor and a terminal lifecycle entry behind for the rest of the
+            // process. That leak also poisoned the id — the next `start` (a
+            // same-process `SendMessage` resume) failed with "Agent X already
+            // exists in lifecycle manager".
+            match capture_diagnostics(runtime, &self.agent_id) {
+                Ok(diagnostics) => {
+                    runtime.retain_diagnostics(self.agent_id.clone(), diagnostics.clone());
+                    // The terminal report is now owned by the diagnostics cache.
+                    // Release the live bookkeeping so a same-process resume can
+                    // reuse the id and long sessions do not accumulate per-agent
+                    // state forever.
+                    runtime.release_agent(&self.agent_id);
+                    Ok(AgentFinishReport {
+                        diagnostics,
+                        cleanup_error,
+                    })
+                }
+                Err(error) => {
+                    runtime.release_agent(&self.agent_id);
+                    Err(error.context("agent settlement could not capture diagnostics"))
+                }
+            }
         })
     }
 }
@@ -1012,6 +1027,79 @@ mod tests {
         monitor
             .finish(AgentTerminalOutcome::Completed, None)
             .expect("settle");
+    }
+
+    /// Regression for the production limits `main.rs:4266` installs
+    /// (`ResourceLimits::default()`, `max_output_tokens: Some(16_000)`).
+    ///
+    /// Every `complete_turn` runs `ensure_limits_and_health`, which used to
+    /// compare that bound against the run's CUMULATIVE output. A subagent that
+    /// was working normally therefore died mid-run — "Maximum output tokens
+    /// exceeded: 17000 > 16000" — and settled as `Failed`. The bound is a
+    /// per-response one, so twenty 1 000-token turns must all be accepted.
+    #[test]
+    fn a_healthy_multi_turn_run_is_not_killed_by_its_cumulative_output() {
+        let runtime = Arc::new(Mutex::new(
+            AgentRuntimeMonitor::new().with_resource_limits(ResourceLimits::default()),
+        ));
+        let monitor =
+            AgentRuntimeMonitor::start(&runtime, &request("agent-budget")).expect("start");
+        for _ in 0..20 {
+            monitor.begin_turn().expect("the turn cap is far away");
+            monitor
+                .complete_turn(20_000, 1_000, Duration::from_millis(5), true)
+                .expect("a per-response token bound must not end the run");
+            monitor
+                .begin_tool_call()
+                .expect("the tool-call cap is far away");
+            monitor
+                .complete_tool_call("Read", Duration::from_millis(1), true, None)
+                .expect("a healthy call must not trip the health checks");
+        }
+        let report = monitor
+            .finish(AgentTerminalOutcome::Completed, None)
+            .expect("settle");
+        assert!(
+            !report
+                .diagnostics
+                .contains("Maximum output tokens exceeded"),
+            "{}",
+            report.diagnostics
+        );
+    }
+
+    /// A settlement that cannot build its text report must still release the
+    /// agent's live bookkeeping.
+    ///
+    /// The `?` on `capture_diagnostics` used to return before `release_agent`,
+    /// so one failed report stranded the execution context, metrics, health
+    /// monitor and a terminal lifecycle entry for the rest of the process — and
+    /// the next `start` for that id (an in-process `SendMessage` resume) failed
+    /// with "Agent X already exists in lifecycle manager".
+    #[test]
+    fn a_settlement_that_cannot_capture_its_report_still_releases_the_id() {
+        let runtime = Arc::new(Mutex::new(AgentRuntimeMonitor::new()));
+        let monitor = AgentRuntimeMonitor::start(&runtime, &request("agent-leak")).expect("start");
+        // Simulate the state a concurrent settle (or a poisoned lock) leaves
+        // behind: the metrics the report is built from are gone.
+        let _ = runtime.lock().unwrap().metrics.remove_agent("agent-leak");
+
+        let error = monitor
+            .finish(AgentTerminalOutcome::Failed, None)
+            .expect_err("the report cannot be captured");
+        assert!(
+            format!("{error:#}").contains("capture diagnostics"),
+            "{error:#}"
+        );
+
+        let mut runtime = runtime.lock().unwrap();
+        assert!(runtime.executor.get("agent-leak").is_none());
+        assert!(runtime.metrics.get_metrics("agent-leak").is_none());
+        assert!(!runtime.health.contains_key("agent-leak"));
+        runtime
+            .lifecycle
+            .create_agent("agent-leak".to_owned())
+            .expect("the released id must be reusable");
     }
 
     #[test]

@@ -14,9 +14,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: target
 
 jobs:
   verify:
@@ -26,31 +31,145 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       semver: ${{ steps.version.outputs.semver }}
+      asset: ${{ steps.version.outputs.asset }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Verify release tag and Cargo package version
+      - name: Set up Python for release metadata checks
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify release tag and package metadata
         id: version
         env:
           DISPATCH_VERSION: ${{ inputs.version }}
-        shell: python
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          import os
-          import re
-          import tomllib
+          tag="$REF_NAME"
+          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
+            tag="$DISPATCH_VERSION"
+          fi
+          python scripts/verify-release.py --tag "$tag" --github-output "$GITHUB_OUTPUT"
 
-          source = 'DISPATCH_VERSION' if os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch' else 'GITHUB_REF_NAME'
-          tag = os.environ[source]
-          if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag):
-              raise SystemExit('Expected a release tag of the form vX.Y.Z')
-          with open('Cargo.toml', 'rb') as manifest:
-              version = tomllib.load(manifest)['package']['version']
-          if tag != f'v{version}':
-              raise SystemExit(f'Cargo.toml version {version} does not match tag {tag}')
-          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
-              print(f'version={tag}\nsemver={version}', file=output)
+  test:
+    name: Release Test Gate
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python for Windows fixtures
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node for launcher tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify Windows test prerequisites
+        shell: pwsh
+        run: |
+          python -c "import sys; assert sys.version_info >= (3, 8), sys.version; print(f'Python {sys.version.split()[0]}')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Clear host-injected Claude environment
+        shell: pwsh
+        run: |
+          $names = @(
+            'CLAUDE_CODE_EFFORT_LEVEL',
+            'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
+            'CLAUDE_CODE_DISABLE_FAST_MODE',
+            'CLAUDE_CODE_SUBAGENT_MODEL',
+            'CLAUDE_CODE_OAUTH_TOKEN',
+            'CLAUDE_CODE_USE_BEDROCK',
+            'CLAUDE_CODE_USE_VERTEX',
+            'CLAUDE_CODE_USE_FOUNDRY',
+            'CLAUDE_CONFIG_DIR',
+            'ANTHROPIC_API_KEY',
+            'ANTHROPIC_AUTH_TOKEN',
+            'ANTHROPIC_BASE_URL',
+            'OPENAI_API_KEY',
+            'OPENAI_BASE_URL',
+            'BEDROCK_BASE_URL',
+            'VERTEX_BASE_URL',
+            'ANTHROPIC_VERTEX_PROJECT_ID',
+            'ANTHROPIC_FOUNDRY_BASE_URL',
+            'ANTHROPIC_FOUNDRY_RESOURCE',
+            'CLAUDEX_API_KEY',
+            'CLAUDEX_API_FORMAT',
+            'CLAUDEX_BASE_URL',
+            'CLAUDEX_MODEL',
+            'CLAUDEX_CONFIG_DIR',
+            'CLAUDEX_BEDROCK_BEARER_TOKEN',
+            'CLAUDEX_VERTEX_ACCESS_TOKEN',
+            'DOGE_API_KEY',
+            'DOGE_BASE_URL',
+            'MAX_THINKING_TOKENS'
+          )
+          foreach ($name in $names) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+            "$name=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+
+      - name: Build debug
+        run: cargo build --locked --verbose
+
+      - name: Run package launcher tests
+        run: node --test tests/package_launcher.test.cjs
+
+      - name: Run parallel test suite
+        timeout-minutes: 25
+        run: >-
+          cargo test --locked --verbose --all-features --
+          --skip background_command_survives_the_call_and_its_output_file_grows
+          --skip task_stop_kills_a_background_shell_and_the_output_stops_growing
+          --skip run_in_background_spawns_a_registered_task
+          --skip status_text_delegates_to_its_own_cwd_lookup
+
+      - name: Verify serial group filters
+        shell: pwsh
+        run: ./scripts/check-serial-groups.ps1
+
+      - name: Run serial groups
+        shell: bash
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          groups=()
+          while IFS= read -r group; do
+            group="${group%$'\r'}"
+            [[ -z "$group" || "$group" == \#* ]] && continue
+            groups+=("$group")
+          done < scripts/serial-groups.txt
+          if [[ ${#groups[@]} -eq 0 ]]; then
+            echo "scripts/serial-groups.txt contains no filters" >&2
+            exit 1
+          fi
+          for group in "${groups[@]}"; do
+            echo "::group::$group"
+            cargo test --locked --all-features --bin claudex "$group" -- --test-threads=1
+            echo "::endgroup::"
+          done
+
+      - name: Verify packaged launcher against debug binary
+        run: node scripts/prepare-package.cjs --verify-only --binary target/debug/claudex.exe
 
   build:
     name: Build Release
@@ -60,7 +179,8 @@ jobs:
     env:
       CARGO_TARGET_DIR: target
       TARGET: x86_64-pc-windows-msvc
-      ASSET: claudex-${{ needs.verify.outputs.semver }}-windows-x64.exe
+      SEMVER: ${{ needs.verify.outputs.semver }}
+      ASSET: ${{ needs.verify.outputs.asset }}
 
     steps:
       - name: Checkout code
@@ -70,6 +190,24 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ env.TARGET }}
+
+      - name: Set up Python for release metadata checks
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node 24 for package verification
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify release toolchain prerequisites
+        shell: pwsh
+        run: |
+          python -c "import sys; assert sys.version_info >= (3, 11), sys.version; print(f'Python {sys.version.split()[0]}')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -83,13 +221,25 @@ jobs:
       - name: Build release binary
         run: cargo build --locked --release --bin claudex --target ${{ env.TARGET }}
 
+      - name: Verify release metadata and asset name
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.version }}
+        run: python scripts/verify-release.py --tag "$RELEASE_TAG" --expected-asset "$ASSET"
+
+      - name: Verify packaged launcher against release binary
+        run: >-
+          node scripts/prepare-package.cjs --verify-only
+          --binary "target/${{ env.TARGET }}/release/claudex.exe"
+
       - name: Smoke-test and checksum the Windows asset
         shell: bash
         run: |
+          test -s "target/$TARGET/release/claudex.exe"
           mkdir -p dist
           cp "target/$TARGET/release/claudex.exe" "dist/$ASSET"
           cd dist
           "./$ASSET" --help > /dev/null
+          "./$ASSET" --version | grep -F "$SEMVER"
           sha256sum --binary "$ASSET" > "$ASSET.sha256"
 
       - name: Upload artifact
@@ -104,13 +254,13 @@ jobs:
 
   package:
     name: Package Release
-    needs: [verify, build]
+    needs: [verify, build, test]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: write
     env:
-      ASSET: claudex-${{ needs.verify.outputs.semver }}-windows-x64.exe
+      ASSET: ${{ needs.verify.outputs.asset }}
       TAG: ${{ needs.verify.outputs.version }}
 
     steps:
@@ -118,6 +268,14 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Set up Python for release metadata checks
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify release metadata before publishing
+        run: python scripts/verify-release.py --tag "$TAG" --expected-asset "$ASSET"
 
       - name: Check existing release tag points to the built commit
         run: |

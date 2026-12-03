@@ -288,26 +288,38 @@ fn collect_candidates_by_message(messages: &[RichMessage]) -> Vec<Vec<ToolResult
     groups
 }
 
-/// `buildToolNameMap` (`toolResultStorage.ts:531-546`): tool_use id → name
-/// from assistant blocks.
-fn build_tool_name_map(messages: &[RichMessage]) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
+/// The ids whose tool name is in `skip_tool_names`, with `Map.set` overwrite
+/// semantics for duplicate ids.
+///
+/// `buildToolNameMap` builds the whole id → name map, but this budget only
+/// ever asks whether an id resolves to a skipped tool. Recording just those ids
+/// avoids cloning every tool name in a long transcript; a later duplicate id
+/// with a non-skipped name removes the entry, matching the last-set name.
+fn collect_skipped_tool_ids(
+    messages: &[RichMessage],
+    skip_tool_names: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut skipped = BTreeSet::new();
     for message in messages {
         if message.role != "assistant" {
             continue;
         }
         for block in &message.content {
             if let ContentBlock::ToolUse(call) = block {
-                map.insert(call.id.clone(), call.name.clone());
+                if skip_tool_names.contains(&call.name) {
+                    skipped.insert(call.id.clone());
+                } else {
+                    skipped.remove(&call.id);
+                }
             }
         }
     }
-    map
+    skipped
 }
 
 #[derive(Default)]
 struct CandidatePartition {
-    must_reapply: Vec<(ToolResultCandidate, String)>,
+    must_reapply: Vec<ToolResultCandidate>,
     frozen: Vec<ToolResultCandidate>,
     fresh: Vec<ToolResultCandidate>,
 }
@@ -320,11 +332,7 @@ fn partition_by_prior_decision(
     let mut partition = CandidatePartition::default();
     for candidate in candidates {
         match state.replacements.get(&candidate.tool_use_id) {
-            Some(replacement) => {
-                partition
-                    .must_reapply
-                    .push((candidate, replacement.clone()));
-            }
+            Some(_) => partition.must_reapply.push(candidate),
             None if state.seen_ids.contains(&candidate.tool_use_id) => {
                 partition.frozen.push(candidate);
             }
@@ -383,15 +391,15 @@ pub fn enforce_tool_result_budget(
     tool_results_dir: Option<&Path>,
 ) -> EnforcementReport {
     let candidates_by_message = collect_candidates_by_message(messages);
-    let name_by_tool_use_id = if skip_tool_names.is_empty() {
+    let skipped_tool_ids = if skip_tool_names.is_empty() {
         None
     } else {
-        Some(build_tool_name_map(messages))
+        Some(collect_skipped_tool_ids(messages, skip_tool_names))
     };
     let should_skip = |id: &str| -> bool {
-        name_by_tool_use_id.as_ref().is_some_and(|names| {
-            skip_tool_names.contains(names.get(id).map(String::as_str).unwrap_or(""))
-        })
+        skipped_tool_ids
+            .as_ref()
+            .is_some_and(|ids| ids.contains(id))
     };
 
     let mut replacement_map: BTreeMap<String, String> = BTreeMap::new();
@@ -399,20 +407,21 @@ pub fn enforce_tool_result_budget(
     let mut report = EnforcementReport::default();
 
     for candidates in candidates_by_message {
-        let partition = partition_by_prior_decision(candidates.clone(), state);
+        let partition = partition_by_prior_decision(candidates, state);
 
         // Re-apply: pure map lookups. No file I/O, byte-identical, cannot fail.
-        for (candidate, replacement) in &partition.must_reapply {
-            replacement_map.insert(candidate.tool_use_id.clone(), replacement.clone());
+        for candidate in &partition.must_reapply {
+            if let Some(replacement) = state.replacements.get(&candidate.tool_use_id) {
+                replacement_map.insert(candidate.tool_use_id.clone(), replacement.clone());
+            }
+            state.seen_ids.insert(candidate.tool_use_id.clone());
+        }
+        for candidate in &partition.frozen {
+            state.seen_ids.insert(candidate.tool_use_id.clone());
         }
         report.reapplied += partition.must_reapply.len();
 
         if partition.fresh.is_empty() {
-            // Every id was already in seenIds when first seen; re-adding is a
-            // no-op that keeps the invariant explicit.
-            for candidate in &candidates {
-                state.seen_ids.insert(candidate.tool_use_id.clone());
-            }
             continue;
         }
 
@@ -438,13 +447,15 @@ pub fn enforce_tool_result_budget(
         // Every candidate NOT selected becomes seen NOW, atomically with the
         // decision; selected ids are added after the persist, next to
         // `replacements.set`, so no reader ever sees seen-without-replacement.
-        let selected_ids: BTreeSet<&str> = selected
-            .iter()
-            .map(|candidate| candidate.tool_use_id.as_str())
-            .collect();
-        for candidate in &candidates {
-            if !selected_ids.contains(candidate.tool_use_id.as_str()) {
-                state.seen_ids.insert(candidate.tool_use_id.clone());
+        {
+            let selected_ids: BTreeSet<&str> = selected
+                .iter()
+                .map(|candidate| candidate.tool_use_id.as_str())
+                .collect();
+            for candidate in &eligible {
+                if !selected_ids.contains(candidate.tool_use_id.as_str()) {
+                    state.seen_ids.insert(candidate.tool_use_id.clone());
+                }
             }
         }
 
@@ -563,16 +574,14 @@ pub fn reconstruct_content_replacement_state(
     records: &[ToolResultReplacementRecord],
 ) -> ContentReplacementState {
     let mut state = create_content_replacement_state();
-    let candidate_ids: BTreeSet<String> = collect_candidates_by_message(messages)
+    for candidate in collect_candidates_by_message(messages)
         .into_iter()
         .flatten()
-        .map(|candidate| candidate.tool_use_id)
-        .collect();
-    for id in &candidate_ids {
-        state.seen_ids.insert(id.clone());
+    {
+        state.seen_ids.insert(candidate.tool_use_id);
     }
     for record in records {
-        if candidate_ids.contains(&record.tool_use_id) {
+        if state.seen_ids.contains(&record.tool_use_id) {
             state
                 .replacements
                 .insert(record.tool_use_id.clone(), record.replacement.clone());

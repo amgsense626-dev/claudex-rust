@@ -460,7 +460,12 @@ fn utf16_length(text: &str) -> usize {
 /// For a non-negative integer `v` and positive `b`, `floor(v/b + 0.5)` equals
 /// `(2v + b) / (2b)` in integer division — exact, no floating point.
 pub fn rough_token_count_estimation(content: &str, bytes_per_token: i64) -> i64 {
-    let v = utf16_length(content) as i128;
+    rough_token_count_utf16_units(utf16_length(content), bytes_per_token)
+}
+
+/// The shared integer form for callers that already know the UTF-16 length.
+fn rough_token_count_utf16_units(units: usize, bytes_per_token: i64) -> i64 {
+    let v = units as i128;
     let b = bytes_per_token.max(1) as i128;
     ((2 * v + b) / (2 * b)) as i64
 }
@@ -552,7 +557,11 @@ fn estimator_block_tokens(block: &EstimatorBlock) -> i64 {
             // removing any, and this path only ever measures LENGTH, so the
             // estimate is unaffected. Pinned by oracle-micro.json `combos`
             // ["tool_use with nested object input"] = 24.
-            rough_token_count(&format!("{name}{}", compact_json_stringify(input)))
+            let serialized = compact_json_stringify(input);
+            rough_token_count_utf16_units(
+                utf16_length(name).saturating_add(utf16_length(&serialized)),
+                4,
+            )
         }
         EstimatorBlock::Media => IMAGE_MAX_TOKEN_SIZE,
         EstimatorBlock::ToolResult(content) => calculate_tool_result_tokens(content),
@@ -2096,7 +2105,10 @@ pub fn estimate_rich_messages_tokens(messages: &[crate::api::RichMessage]) -> i6
                     ContentBlock::Image(_) | ContentBlock::Document { .. } => IMAGE_MAX_TOKEN_SIZE,
                     ContentBlock::ToolUse(call) => {
                         let serialized = compact_json_stringify(&call.input);
-                        rough_token_count(&format!("{}{serialized}", call.name))
+                        rough_token_count_utf16_units(
+                            utf16_length(&call.name).saturating_add(utf16_length(&serialized)),
+                            4,
+                        )
                     }
                     // `Some(Text)` and the empty-content `None` arm both round
                     // the string length; the empty string is 0 either way.

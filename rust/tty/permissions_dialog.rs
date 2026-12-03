@@ -1020,13 +1020,16 @@ impl PermissionsDialogState {
                 ));
                 if let Some(input) = &self.rule_input {
                     input_row = Some(lines.len());
+                    let label = format!("New {} rule: ", self.tab.label().to_ascii_lowercase());
+                    // One row, and the end the user is typing is the end that
+                    // has to stay on screen: the dialog has no horizontal scroll,
+                    // and a row wider than the pane is wrapped by the frame,
+                    // which steals a body row from the rule list.
+                    let room = width_usize.saturating_sub(2 + display_width(&label));
                     lines.push(Line::from(vec![
                         Span::raw("  "),
-                        Span::styled(
-                            format!("New {} rule: ", self.tab.label().to_ascii_lowercase()),
-                            Style::default().add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(input.clone(), selected_style),
+                        Span::styled(label, Style::default().add_modifier(Modifier::BOLD)),
+                        Span::styled(tail_to_width(input, room), selected_style),
                     ]));
                 }
                 lines.push(Line::default());
@@ -1065,7 +1068,7 @@ impl PermissionsDialogState {
             )),
             Line::default(),
             Line::from(Span::styled(
-                format!("  {rule}"),
+                format!("  {}", clip_row(rule, width_usize.saturating_sub(2))),
                 Style::default().add_modifier(Modifier::BOLD),
             )),
             Line::default(),
@@ -1116,7 +1119,10 @@ impl PermissionsDialogState {
             )),
             Line::default(),
             Line::from(Span::styled(
-                format!("  {}", detail.rule),
+                format!(
+                    "  {}",
+                    clip_row(&detail.rule, width_usize.saturating_sub(2))
+                ),
                 Style::default().add_modifier(Modifier::BOLD),
             )),
             Line::from(Span::styled(
@@ -1172,19 +1178,19 @@ impl PermissionsDialogState {
         selected: Style,
     ) -> ui::Rendered {
         let width_usize = usize::from(width.max(1));
+        // The typed path is one row and the tail is what the user is editing;
+        // a longer path wrapped the frame and moved the prompt row down.
+        let value = if input.input.is_empty() {
+            ADD_DIRECTORY_PLACEHOLDER
+        } else {
+            &input.input
+        };
         let mut lines = vec![
             Line::from(Span::styled("Add directory".to_owned(), highlight)),
             Line::default(),
             Line::from(ADD_DIRECTORY_PROMPT.to_owned()),
             Line::from(Span::styled(
-                format!(
-                    "  {}",
-                    if input.input.is_empty() {
-                        ADD_DIRECTORY_PLACEHOLDER
-                    } else {
-                        &input.input
-                    }
-                ),
+                format!("  {}", tail_to_width(value, width_usize.saturating_sub(2))),
                 selected,
             )),
         ];
@@ -1214,7 +1220,13 @@ impl PermissionsDialogState {
             )),
             Line::default(),
             Line::from(Span::styled(
-                format!("  {}", removal.path.display()),
+                format!(
+                    "  {}",
+                    clip_row(
+                        &removal.path.display().to_string(),
+                        width_usize.saturating_sub(2)
+                    )
+                ),
                 Style::default().add_modifier(Modifier::BOLD),
             )),
         ];
@@ -1503,6 +1515,54 @@ fn truncate_to_width(text: &str, width: usize) -> String {
     out
 }
 
+/// One row of a value the dialog only *shows* (a rule, a directory): cut to
+/// `width` cells with an ellipsis so the closing marker means "there is more"
+/// rather than "the pane ends here". The dialog is fitted to a row budget, so a
+/// value that wraps costs the list body a row.
+fn clip_row(text: &str, width: usize) -> String {
+    let text = text.replace(['\r', '\n'], " ");
+    if display_width(&text) <= width {
+        return text;
+    }
+    if width <= 1 {
+        return "\u{2026}".to_owned();
+    }
+    format!("{}\u{2026}", truncate_to_width(&text, width - 1))
+}
+
+/// One row of a value the user is *editing*: keep the tail, like the transcript
+/// find bar's query row, because the characters just typed are the ones that
+/// have to stay visible — the dialog has no horizontal scroll.
+fn tail_to_width(text: &str, width: usize) -> String {
+    let text = text.replace(['\r', '\n'], " ");
+    if display_width(&text) <= width {
+        return text;
+    }
+    if width <= 1 {
+        return "\u{2026}".to_owned();
+    }
+    let span = Span::raw(text);
+    let glyphs: Vec<&str> = span
+        .styled_graphemes(Style::default())
+        .map(|glyph| glyph.symbol)
+        .collect();
+    let mut start = glyphs.len();
+    let mut used = 0;
+    while start > 0 {
+        let following = display_width(glyphs[start - 1]);
+        if used + following > width - 1 {
+            break;
+        }
+        used += following;
+        start -= 1;
+    }
+    let mut out = String::from("\u{2026}");
+    for glyph in &glyphs[start..] {
+        out.push_str(glyph);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1515,7 +1575,7 @@ mod tests {
         }
     }
 
-    fn state(rules: Vec<PermissionEditorRule>) -> PermissionsDialogState {
+    fn dialog_state(rules: Vec<PermissionEditorRule>) -> PermissionsDialogState {
         PermissionsDialogState::from_parts(Path::new("E:/proj"), rules, Vec::new())
     }
 
@@ -1532,7 +1592,7 @@ mod tests {
 
     #[test]
     fn empty_allow_tab_has_the_doge_scaffold_and_no_fabricated_rules() {
-        let state = state(Vec::new());
+        let state = dialog_state(Vec::new());
         let text = joined(&state, 80);
         assert!(text.contains("Permissions:  Recently denied"));
         assert!(text.contains("Claude Code won't ask before using allowed tools."));
@@ -1550,7 +1610,7 @@ mod tests {
 
     #[test]
     fn narrow_headers_keep_the_active_tab_on_the_focused_row() {
-        let mut state = state(Vec::new());
+        let mut state = dialog_state(Vec::new());
         for tab in PermissionsTab::ALL {
             state.select_tab(tab);
             for width in [20, 30, 48] {
@@ -1564,7 +1624,7 @@ mod tests {
 
     #[test]
     fn tabs_cycle_in_doge_order_in_both_directions() {
-        let mut state = state(Vec::new());
+        let mut state = dialog_state(Vec::new());
         assert_eq!(state.active_tab(), PermissionsTab::Allow);
 
         for expected in [
@@ -1602,7 +1662,7 @@ mod tests {
 
     #[test]
     fn down_enters_the_list_and_up_returns_to_the_tabs() {
-        let mut state = state(vec![
+        let mut state = dialog_state(vec![
             rule(PermissionRuleBehavior::Allow, "Read"),
             rule(PermissionRuleBehavior::Allow, "Bash"),
         ]);
@@ -1661,7 +1721,7 @@ mod tests {
                 &format!("Tool{index:02}"),
             ));
         }
-        let mut state = state(rules);
+        let mut state = dialog_state(rules);
         let text = joined(&state, 80);
         assert!(text.contains("Tool00"), "{text}");
         assert!(
@@ -1740,7 +1800,7 @@ mod tests {
 
     #[test]
     fn search_filters_rules_and_add_row_disappears() {
-        let mut state = state(vec![
+        let mut state = dialog_state(vec![
             rule(PermissionRuleBehavior::Allow, "Bash"),
             rule(PermissionRuleBehavior::Allow, "Read"),
         ]);
@@ -1772,7 +1832,7 @@ mod tests {
 
     #[test]
     fn recently_denied_and_workspace_render_real_empty_states() {
-        let mut state = state(Vec::new());
+        let mut state = dialog_state(Vec::new());
         state.select_tab(PermissionsTab::RecentlyDenied);
         let recent = joined(&state, 80);
         assert!(recent.contains(EMPTY_RECENT_DENIALS), "{recent}");
@@ -1791,7 +1851,7 @@ mod tests {
 
     #[test]
     fn esc_clears_search_first_and_then_closes() {
-        let mut state = state(vec![rule(PermissionRuleBehavior::Allow, "Bash")]);
+        let mut state = dialog_state(vec![rule(PermissionRuleBehavior::Allow, "Bash")]);
         assert_eq!(
             state.apply(OverlayKey::Cancel),
             PermissionsDialogOutcome::Close(DISMISS_MESSAGE.to_owned())
@@ -1820,7 +1880,7 @@ mod tests {
 
     #[test]
     fn rule_detail_confirmation_deletes_only_on_yes_and_esc_returns() {
-        let mut state = state(vec![rule(PermissionRuleBehavior::Allow, "Bash")]);
+        let mut state = dialog_state(vec![rule(PermissionRuleBehavior::Allow, "Bash")]);
         assert_eq!(
             state.apply(OverlayKey::Down),
             PermissionsDialogOutcome::Redraw
@@ -1895,7 +1955,7 @@ mod tests {
 
     #[test]
     fn managed_rule_details_are_read_only_and_escape_returns() {
-        let mut state = state(vec![PermissionEditorRule {
+        let mut state = dialog_state(vec![PermissionEditorRule {
             source: PermissionRuleSource::PolicySettings,
             behavior: PermissionRuleBehavior::Allow,
             rule: "Bash".to_owned(),
@@ -2035,7 +2095,7 @@ mod tests {
             reason: "destructive".to_owned(),
             timestamp: 1,
         };
-        let mut state = state(Vec::new()).with_denials(vec![denial]);
+        let mut state = dialog_state(Vec::new()).with_denials(vec![denial]);
         assert_eq!(state.active_tab(), PermissionsTab::RecentlyDenied);
         assert!(joined(&state, 80).contains("\u{2717} rm -rf build"));
         assert_eq!(
@@ -2065,5 +2125,50 @@ mod tests {
             }
         );
         assert!(!joined(&state, 80).contains("(retry)"));
+    }
+
+    #[test]
+    fn a_value_wider_than_the_pane_stays_one_row_and_typing_keeps_its_tail() {
+        // `dialog_frame` wraps anything wider than the pane, so before the clip a
+        // long rule or path split across rows: the list body lost a row and the
+        // continuation carried no marker saying the value was cut.
+        let wide = format!("Bash(npm run {})", "build ".repeat(20));
+        let mut state = dialog_state(Vec::new());
+        state.pending_rule = Some(wide.clone());
+        for width in [24u16, 32, 48] {
+            let rows = ui::plain_rows(&state.render(width, &Theme::default()).buffer);
+            let row = rows
+                .iter()
+                .find(|row| row.contains("Bash(npm run"))
+                .expect("the pending rule is painted");
+            assert!(row.trim_end().ends_with('\u{2026}'), "{width}: {row:?}");
+            assert!(
+                Span::raw(row.as_str()).width() <= usize::from(width),
+                "{width}: {row:?}"
+            );
+            assert_eq!(
+                rows.iter().filter(|row| row.contains("build")).count(),
+                1,
+                "the rule wrapped onto another row at {width}: {rows:?}"
+            );
+        }
+        // The editor row shows the tail: the characters just typed are the ones
+        // that must stay visible, exactly like the transcript find bar's query.
+        let mut state = dialog_state(Vec::new());
+        state.tab = PermissionsTab::Allow;
+        state.rule_input = Some(format!("{wide}{}", "尾".repeat(8)));
+        let rows = ui::plain_rows(&state.render(30, &Theme::default()).buffer);
+        let row = rows
+            .iter()
+            .find(|row| row.contains("New allow rule:"))
+            .expect("the input row is painted");
+        assert!(row.contains('\u{2026}'), "{row:?}");
+        assert!(row.trim_end().ends_with('尾'), "{row:?}");
+        assert!(Span::raw(row.as_str()).width() <= 30, "{row:?}");
+        assert_eq!(
+            rows.iter().filter(|row| row.contains('尾')).count(),
+            1,
+            "the typed value wrapped: {rows:?}"
+        );
     }
 }

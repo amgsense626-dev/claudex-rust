@@ -288,6 +288,9 @@ fn acquire_parser_slot(budget: Duration) -> Option<ParserPermit> {
     loop {
         // Decrement only when the count is provably non-zero, so the counter can
         // never wrap to a huge value and let an unbounded number of spawns in.
+        // `fetch_update` is the 1.98-compatible spelling of the method renamed
+        // to `try_update` in 1.100; this crate's MSRV is 1.98.
+        #[allow(deprecated)]
         let taken = PARSER_SLOTS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
             if n > 0 { Some(n - 1) } else { None }
         });

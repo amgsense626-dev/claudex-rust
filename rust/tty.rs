@@ -5634,12 +5634,17 @@ impl SettingsDialogState {
         use ratatui::text::{Line, Span};
         fn property(lines: &mut Vec<Line<'static>>, label: &str, value: &str, width: usize) {
             let bold = ratatui::style::Style::default().add_modifier(Modifier::BOLD);
+            // `label` is prefixed by two cells of indent and followed by a
+            // colon and one space. Measure in cells: `label.len()` is bytes,
+            // so a non-ASCII label (or a future localized one) would reserve
+            // too much room and truncate the value early.
+            let used = 2 + ratatui::text::Span::raw(label).width() + 2;
             lines.push(Line::from(vec![
                 Span::raw("  "),
                 Span::styled(format!("{label}:"), bold),
                 Span::raw(" "),
                 Span::styled(
-                    truncate_to_width(value, width.saturating_sub(label.len() + 4)),
+                    truncate_to_width(value, width.saturating_sub(used)),
                     ratatui::style::Style::default(),
                 ),
             ]));

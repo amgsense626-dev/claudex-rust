@@ -41,7 +41,7 @@
 use std::{
     io::{Read, Write},
     net::TcpListener,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::mpsc,
     thread,
@@ -242,8 +242,8 @@ fn final_turn() -> Reply {
 /// `grants` are extra CLI arguments: the allowed run passes
 /// `["--allowed-tools", "Bash"]`, the denied run passes nothing.
 fn run_bash(calls: &[(&str, &str)], grants: &[&str]) -> Run {
-    let work = tempfile::tempdir().unwrap();
-    let config = tempfile::tempdir().unwrap();
+    let work = scratch("work");
+    let config = scratch("config");
     let mut replies = Vec::new();
     for (id, command) in calls {
         replies.push(tool_turn(id, command));
@@ -300,6 +300,23 @@ fn run_bash(calls: &[(&str, &str)], grants: &[&str]) -> Run {
         output,
         requests,
     }
+}
+
+/// A scratch directory on the Cargo target volume, not the OS temp root.
+///
+/// Git Bash aliases the Windows temp directory as `/tmp`; `pwd -P` in a
+/// `tempfile::tempdir()` therefore reports `/tmp/...`, which legacy's
+/// `posixPathToWindowsPath` (and this port) deliberately does not translate.
+/// The cwd-tracking assertions are about `cd` semantics, not that alias, so the
+/// fixture keeps its child-visible directories on the target drive where the
+/// shell reports the `/e/...` form the converter owns.
+fn scratch(tag: &str) -> tempfile::TempDir {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bash_exec_fixture");
+    std::fs::create_dir_all(&root).expect("bash fixture scratch root");
+    tempfile::Builder::new()
+        .prefix(&format!("{tag}-"))
+        .tempdir_in(&root)
+        .expect("scratch dir under the target volume")
 }
 
 fn result_content(result: &Value) -> &str {

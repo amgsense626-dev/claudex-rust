@@ -2067,6 +2067,18 @@ pub struct WorkerUploaderConfig {
     pub base_delay_ms: u64,
     pub max_delay_ms: u64,
     pub jitter_ms: u64,
+    /// Upper bound on one `drain` call, i.e. on how long a single `enqueue` may
+    /// block while its `PUT /worker` keeps failing. `None` restores legacy's
+    /// unbounded retry.
+    ///
+    /// Legacy's drain is `async` and awaits `sleep()`, so an unbounded retry
+    /// only delays that promise. This port drains inline on the caller's
+    /// thread, which makes "infinite retry" mean "the caller never returns" —
+    /// and it cannot be interrupted, because `close()` is reachable only from
+    /// that same thread. `UploaderConfig::max_total_wait_ms` exists for exactly
+    /// this hazard in the sibling uploader (`SerialBatchEventUploader`); the
+    /// same bound belongs here.
+    pub max_total_wait_ms: Option<u64>,
 }
 
 impl Default for WorkerUploaderConfig {
@@ -2075,6 +2087,7 @@ impl Default for WorkerUploaderConfig {
             base_delay_ms: 500,
             max_delay_ms: 8_000,
             jitter_ms: 1_000,
+            max_total_wait_ms: Some(60_000),
         }
     }
 }
@@ -2090,6 +2103,10 @@ pub struct WorkerStateUploader {
     closed: bool,
     send: Box<dyn FnMut(&Value) -> bool>,
     send_calls: u64,
+    /// Patches abandoned because `max_total_wait_ms` expired first. Legacy has
+    /// no such counter because it never gives up; a bounded port has to say
+    /// what it dropped instead of dropping it silently.
+    dropped_patches: u64,
 }
 
 impl WorkerStateUploader {
@@ -2100,6 +2117,7 @@ impl WorkerStateUploader {
             closed: false,
             send,
             send_calls: 0,
+            dropped_patches: 0,
         }
     }
 
@@ -2129,6 +2147,11 @@ impl WorkerStateUploader {
         self.send_calls
     }
 
+    /// Patches dropped because the retry budget expired (`max_total_wait_ms`).
+    pub fn dropped_patch_count(&self) -> u64 {
+        self.dropped_patches
+    }
+
     fn drain(&mut self) {
         if self.closed {
             return;
@@ -2136,19 +2159,49 @@ impl WorkerStateUploader {
         let Some(mut current) = self.pending.take() else {
             return;
         };
+        let deadline = self
+            .config
+            .max_total_wait_ms
+            .map(|ms| Instant::now() + Duration::from_millis(ms));
         let mut failures: u32 = 0;
-        while !self.closed {
+        loop {
+            if self.closed {
+                return;
+            }
+            // Checked before each send and each sleep, so the whole call is
+            // bounded by `max_total_wait_ms` rather than by one extra attempt
+            // past it.
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                // Give up on this patch. The caller *is* this thread, so an
+                // unbounded loop here means the caller never returns, and
+                // `close()` cannot break it — it is only reachable from the
+                // same thread.
+                self.dropped_patches += 1;
+                return;
+            }
             self.send_calls += 1;
             if (self.send)(&current) {
                 return;
             }
             failures += 1;
-            thread::sleep(Duration::from_millis(worker_retry_delay_ms(
+            let delay = worker_retry_delay_ms(
                 failures,
                 self.config.base_delay_ms,
                 self.config.max_delay_ms,
                 self.config.jitter_ms,
-            )));
+            );
+            let sleep_for = match deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        self.dropped_patches += 1;
+                        return;
+                    }
+                    Duration::from_millis(delay).min(remaining)
+                }
+                None => Duration::from_millis(delay),
+            };
+            thread::sleep(sleep_for);
             // Absorb any patches that arrived during the retry (`:80-84`).
             if let Some(patch) = self.pending.take() {
                 current = coalesce_patches(&current, &patch);
@@ -4690,6 +4743,7 @@ mod tests {
                 base_delay_ms: 1,
                 max_delay_ms: 2,
                 jitter_ms: 0,
+                ..WorkerUploaderConfig::default()
             },
             Box::new(move |patch| {
                 sink.lock().unwrap().push(patch.clone());
@@ -4734,6 +4788,7 @@ mod tests {
                 base_delay_ms: 1,
                 max_delay_ms: 2,
                 jitter_ms: 0,
+                ..WorkerUploaderConfig::default()
             },
             Box::new(move |patch| {
                 sink.lock().unwrap().push(patch.clone());
@@ -4744,5 +4799,53 @@ mod tests {
         uploader.enqueue(json!({"b": 2}));
         assert_eq!(uploader.send_calls(), 2);
         assert_eq!(calls.lock().unwrap().len(), 2);
+    }
+
+    /// A permanently failing `PUT /worker` must not pin the caller forever.
+    /// Before `max_total_wait_ms` existed, `drain` retried without a bound and
+    /// `close()` could not break it: `close` is only reachable from the thread
+    /// that is inside `drain`. The patch is dropped (and counted) once the
+    /// budget expires.
+    #[test]
+    fn worker_gives_up_and_counts_the_dropped_patch() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sink = Arc::clone(&calls);
+        let mut uploader = WorkerStateUploader::new(
+            WorkerUploaderConfig {
+                base_delay_ms: 1,
+                max_delay_ms: 1,
+                jitter_ms: 0,
+                max_total_wait_ms: Some(5),
+            },
+            Box::new(move |_patch| {
+                sink.fetch_add(1, Ordering::SeqCst);
+                false
+            }),
+        );
+        let started = Instant::now();
+        uploader.enqueue(json!({"worker_status": "busy"}));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "drain must stop at its retry budget, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(uploader.dropped_patch_count(), 1);
+        assert!(
+            calls.load(Ordering::SeqCst) >= 2,
+            "it must actually retry before giving up"
+        );
+        // The uploader stays usable for the next patch.
+        uploader.enqueue(json!({"worker_status": "idle"}));
+        assert_eq!(uploader.dropped_patch_count(), 2);
+    }
+
+    /// `None` restores the unbounded behaviour, so a caller that wants legacy's
+    /// retry-forever semantics can still ask for it.
+    #[test]
+    fn worker_config_default_bounds_the_drain() {
+        assert_eq!(
+            WorkerUploaderConfig::default().max_total_wait_ms,
+            Some(60_000)
+        );
     }
 }

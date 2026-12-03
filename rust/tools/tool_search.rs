@@ -1329,9 +1329,7 @@ mod tests {
         let oversized = "x".repeat(TOOL_SEARCH_MAX_QUERY_CHARS + 1);
         assert_eq!(
             execute(&json!({"query": oversized}), &p, &d, &[]).unwrap_err(),
-            format!(
-                "query exceeds the maximum length of {TOOL_SEARCH_MAX_QUERY_CHARS} characters"
-            )
+            format!("query exceeds the maximum length of {TOOL_SEARCH_MAX_QUERY_CHARS} characters")
         );
         let exact = "x".repeat(TOOL_SEARCH_MAX_QUERY_CHARS);
         assert!(execute(&json!({"query": exact}), &p, &d, &[]).is_ok());

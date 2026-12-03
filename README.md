@@ -105,7 +105,7 @@ cargo fmt -- --check
 
 **Test prerequisites.** The test suite spawns fixture processes by name:
 
-- `python` (Python 3.8+) must be on `PATH`. The Windows PTY acceptance suite in `tests\tui_pty_acceptance.rs` (including prompt/transcript editor handoff and terminal copy/clipboard cases), permission-prompt tests, and many MCP fixtures declare `"command": "python"`. The Windows `py` launcher alone does not satisfy that declaration.
+- `python` (Python 3.8+) must be on `PATH`. The Windows PTY acceptance suite in `tests\tui_pty_acceptance.rs` (including prompt/transcript editor handoff and terminal copy/clipboard cases), permission-prompt tests, and many MCP fixtures declare `"command": "python"`. The Windows `py` launcher alone does not satisfy that declaration. CI installs Python 3.12 before every Windows test lane and checks the version first.
 - Node 24+ must be on `PATH`. `cargo test --locked` runs `tests\package_launcher_fixture.rs`, which invokes Node, and the launcher-only suite is `node --test tests\package_launcher.test.cjs`. CI installs Node 24 before both.
 
 **Clean-environment tests.** Tests that resolve model names, effort, fast mode, or credentials read the process environment. A desktop shell that injects `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, or `DOGE_*` values can make unrelated tests fail before product code runs. Remove those variables for a representative run; on Windows PowerShell use `Remove-Item Env:NAME -ErrorAction SilentlyContinue` rather than `env -i`. Use `scripts\test.bat serial` for the process-global, loopback, and timing-sensitive groups. See [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment) for the full cleanup and group list.
@@ -119,7 +119,7 @@ cargo nextest run --locked --all-features -E 'binary(claudex)'     # binary unit
 scripts\nextest.bat unit                                           # clear host env, then the unit groups
 ```
 
-`scripts\nextest.bat clean` removes ConPTY capture scratch (`target\fast100-tui` and `%TEMP%\fast100-tui-*`). The wrapper mirrors the CI environment cleanup and prints no credential values.
+`scripts\nextest.bat clean` removes ConPTY capture scratch (`target\fast100-tui` and `%TEMP%\fast100-tui-*`). The wrapper mirrors the CI environment cleanup and prints no credential values. The serial cargo filters live in `scripts\serial-groups.txt`; `scripts\test.bat serial-groups` runs the same list locally, and `scripts\check-serial-groups.ps1` fails if any filter matches zero tests.
 
 **TUI golden frames.** The fast100 snapshots in `tests\golden\fast100` are captured through a real Windows ConPTY (one child at a time) and compared by their final screen grid:
 
@@ -139,9 +139,9 @@ Cargo reports its configured output root as `target_directory` in `cargo metadat
 
 `bin/claudex.cjs` is the tracked Node launcher. It is Windows-only and resolves `CLAUDEX_BINARY`, then `CLAUDEX_NATIVE_BINARY`, then `<package root>\target\release\claudex.exe`. It does not search `PATH` or `PATHEXT`, and it forwards arguments, stdio, signals, and the child exit status. The launcher's default path is fixed at `target\release`, so if Cargo uses `CARGO_TARGET_DIR`, `--target-dir`, or a target-triple subdirectory, set `CLAUDEX_BINARY` to the reported executable before launching. The same rule applies to `scripts\tui_snapshots.bat`, which otherwise looks under `target\release` and then `target\debug`; pass the binary explicitly when those are not the active Cargo output.
 
-The release helper does not create `bin\claudex.exe` or modify the tracked launcher.
+The release helper does not create `bin\claudex.exe` or modify the tracked launcher. It runs the built executable's `--version` as a smoke test before reporting success.
 
-### Local release and historical package metadata
+### Local release and npm package
 
 ```powershell
 .\scripts\release.bat --print-target-dir  # Metadata only; does not build
@@ -150,11 +150,21 @@ The release helper does not create `bin\claudex.exe` or modify the tracked launc
 
 Run the printed executable with `--help`, or install with Cargo as shown above. The helper neither installs the executable nor publishes a package.
 
-The npm manifest is a historical reference, not a working installation method for this checkout. `package.json` maps `claudex启动` to `bin/claudex.cjs` (a tracked launcher that expects a built native Windows binary) and `claudex-legacy` to `src/bootstrap-entry.ts`, which is not present. Some manifest scripts are Cargo wrappers, but the Rust CLI does not require npm, Bun, or the historical TypeScript runtime.
+The npm manifest is a Windows-only native package, not the TypeScript runtime. `package.json` exposes the standard `claudex` command through `bin\claudex.cjs` and packages exactly one native artifact: `target\release\claudex.exe`. The whole `target\` tree, target-triple build products, legacy `src\` files, shims, and Bun dependencies are excluded.
+
+```powershell
+node scripts\prepare-package.cjs               # build release, stage the launcher, run package smoke tests
+node scripts\prepare-package.cjs --verify-only # verify an already staged package
+node --test tests\package_launcher.test.cjs    # launcher-only suite (Node 24+)
+```
+
+`prepare-package.cjs` reads Cargo's actual `target_directory`, so it also works with `CARGO_TARGET_DIR` or a configured Cargo target directory: it copies the freshly built `release\claudex.exe` to the package's fixed `target\release` layout, then runs the launcher and the native binary with identical `--version`, `--help`, and invalid-option arguments. `npm pack` and `npm publish` run the same helper through `prepack`, so a missing, empty, stale, or wrong-platform binary fails before a tarball is produced.
 
 ## CI/CD Pipeline
 
-The [CI](.github/workflows/ci.yml), [security](.github/workflows/security.yml), and [quality](.github/workflows/quality.yml) workflows are configured for pushes and pull requests targeting `main`. The separate [release workflow](.github/workflows/release.yml) is configured for `v*.*.*` tags or manual dispatch. Jobs that build or run Claudex use Windows; host-independent checks and summaries can run on Linux. The release workflow packages only the Windows x64 MSVC executable and its SHA-256 checksum.
+The [CI](.github/workflows/ci.yml), [security](.github/workflows/security.yml), and [quality](.github/workflows/quality.yml) workflows are configured for pushes and pull requests targeting `main`. The separate [release workflow](.github/workflows/release.yml) is configured for `v*.*.*` tags or manual dispatch; the tag or dispatched version must equal both `Cargo.toml` and `package.json`, and the asset name is derived from that verified version. Jobs that build or run Claudex use Windows; host-independent checks and summaries can run on Linux. The release workflow packages only the Windows x64 MSVC executable and its SHA-256 checksum.
+
+Every Windows test lane sets `CARGO_TARGET_DIR=target`, installs Python and Node 24, and verifies both before testing. The release workflow cannot publish until its Windows test gate passes; that gate builds the debug binary, runs the Node launcher suite, the parallel Cargo suite, and every filter in `scripts\serial-groups.txt`.
 
 ### Security Checks
 
@@ -169,7 +179,7 @@ The [CI](.github/workflows/ci.yml), [security](.github/workflows/security.yml), 
 
 **Workflow**: `.github/workflows/quality.yml`
 
-- **Code formatting**: `cargo fmt -- --check` checks style. It is advisory until the existing formatting debt is cleared.
+- **Code formatting**: `cargo fmt -- --check` still reports the pre-existing full-tree debt as advisory, but `scripts\check-changed-rustfmt.py` blocks formatting regressions in Rust files changed by the PR/push.
 - **Clippy lints**: Runs the all-feature/all-target configuration shown in `.github/workflows/quality.yml`, including pedantic and nursery warning groups. It is advisory for the same reason.
 - **Code coverage**: The workflow generates `cargo-llvm-cov` reports and checks the configured 70% threshold.
 - **Code metrics**: Tracks lines of code, complexity, and binary bloat with `tokei` and `cargo-bloat`.
@@ -178,9 +188,10 @@ The [CI](.github/workflows/ci.yml), [security](.github/workflows/security.yml), 
 
 **Workflow**: `.github/workflows/ci.yml`
 
-- The Windows runner builds the release executable and runs unit and integration tests.
+- The Windows runner installs and verifies Python 3.12 and Node 24, builds the release executable, and runs unit and integration tests.
 - A Node 24 step runs `node --test tests/package_launcher.test.cjs`; the Rust suite separately runs `tests/package_launcher_fixture.rs`, so both the launcher-only and compiled-binary paths are covered.
-- A serial lane reruns the process-global, loopback-socket, and timing-sensitive groups with `--test-threads=1`; these are listed in [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment). The default parallel job skips the three background-shell tests and the status cwd lookup by name so the serial lanes own them.
+- The release build is followed by `prepare-package.cjs --verify-only`, which checks the exact npm payload and launches the staged release binary through the shipped launcher.
+- A serial lane reruns the process-global, loopback-socket, and timing-sensitive groups with `--test-threads=1`; the source of truth is `scripts\serial-groups.txt`, mirrored in [CONTRIBUTING.md](CONTRIBUTING.md#clean-windows-test-environment). It fails before running if any filter matches zero tests. The default parallel job skips the three background-shell tests and the status cwd lookup by name so the serial lane owns them.
 - A nextest lane runs the binary unit tests under `.config/nextest.toml`, which supplies slow-timeouts and the serial shell/plan/worktree/voice/MCP-loopback groups. It uploads `junit.xml` and has no retries.
 - Jobs clear host-injected `CLAUDE_*`, `ANTHROPIC_*`, `CLAUDEX_*`, `OPENAI_*`, and `DOGE_*` variables before running tests, so a developer shell or runner image cannot change model/effort/credential resolution.
 - The documentation job runs `cargo doc --locked --all-features --no-deps --document-private-items` on Windows with `RUSTDOCFLAGS=-D rustdoc::broken_intra_doc_links`. The package has no library doctests; `cargo test --all-features` includes eligible doctests automatically if a library is added.
@@ -203,6 +214,9 @@ cargo nextest run --locked --all-features -E 'binary(claudex)'
 
 # Run the Node launcher suite (Node 24+)
 node --test tests/package_launcher.test.cjs
+
+# Build and verify the exact npm package payload
+node scripts/prepare-package.cjs
 
 # Compare the TUI goldens (Windows ConPTY; build the binary first)
 scripts\tui_snapshots.bat check

@@ -444,8 +444,13 @@ step one
         text.contains(&format!("{slug}.md")),
         "the existing plan's own path must be named: {text}"
     );
+    // The bare sentence also appears in the static plan-workflow prose, so the
+    // exclusivity check has to name the arm: the *path-bearing* "create your
+    // plan at" sentence is the one the selected branch renders.
     assert!(
-        !text.contains("No plan file exists yet."),
+        !text.contains(&format!(
+            "No plan file exists yet. You should create your plan at {slug}.md"
+        )),
         "the two plan-file arms are exclusive: {text}"
     );
 }

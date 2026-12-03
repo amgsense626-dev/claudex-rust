@@ -153,6 +153,20 @@ cargo bench --bench perf_monitoring
 # - Concurrent collection throughput
 ```
 
+### Local hot-path probes
+
+The startup parser, token estimator, context breakdown, tool-result budget,
+attachment recent-tool scan, and bounded file-state cache have synthetic
+network-free probes in `hot_paths.rs`:
+
+```bash
+cargo test --bin claudex perf::hot_paths -- --nocapture
+```
+
+The probes build their fixtures before timing, warm once, print median/min/max
+for each path, and assert the semantic result after every run. They use no
+network, credentials, paid calls, or provider fixtures.
+
 ## Dashboard Example
 
 ```

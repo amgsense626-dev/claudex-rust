@@ -491,6 +491,10 @@ fn legend_line(
     } else {
         format!("{:.1}%", category.tokens as f64 / raw_max as f64 * 100.0)
     };
+    // The category name can be a multi-column or multi-byte label, so measure
+    // it as terminal cells instead of bytes. `name.len()` gave a CJK category
+    // three times the room it painted in, pushing the row past the panel.
+    let reserved = Span::raw(category.name.as_str()).width() + 3;
     Line::from(vec![
         Span::styled(symbol.to_owned(), category_style(theme, &category.color)),
         Span::raw(" ".to_owned()),
@@ -498,7 +502,7 @@ fn legend_line(
         Span::styled(
             truncate(
                 &format!(" {} tokens ({})", format_tokens(category.tokens), percent),
-                width.saturating_sub(category.name.len() + 3),
+                width.saturating_sub(reserved),
             ),
             dim_style(theme),
         ),

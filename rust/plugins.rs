@@ -3836,8 +3836,7 @@ fn ensure_bundle_extracted(
     // Bounded so a genuinely un-renamable destination (permissions, an open
     // handle) still fails promptly instead of spinning.
     let deadline = std::time::Instant::now() + Duration::from_millis(250);
-    let mut last_error = None;
-    loop {
+    let last_error = loop {
         if complete_extraction() {
             return Ok(());
         }
@@ -3864,15 +3863,14 @@ fn ensure_bundle_extracted(
                 if complete_extraction() {
                     return Ok(());
                 }
-                last_error = Some(error);
                 if std::time::Instant::now() >= deadline {
-                    break;
+                    break error;
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
-    }
-    Err(last_error.expect("at least one publish attempt ran")).with_context(|| {
+    };
+    Err(last_error).with_context(|| {
         format!(
             "could not publish MCPB extraction {}",
             extract_dir.display()

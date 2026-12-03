@@ -1442,11 +1442,17 @@ impl<H: CcrHttp, C: CcrClock> CcrClient<H, C> {
                 );
                 // `:623-629`
                 if status == 429 {
+                    // `retry-after` is server-controlled: `seconds as u64 * 1000`
+                    // panicked on overflow in debug builds and wrapped in release,
+                    // where a wrapped-small value reads as "retry immediately" —
+                    // a retry storm produced by the very header meant to damp one.
+                    // Saturate here; `retry_delay` clamps the result into
+                    // `[base, max]` before it is used as a sleep.
                     let retry_after_ms = response
                         .header("retry-after")
                         .and_then(js_parse_int)
                         .filter(|seconds| *seconds >= 0)
-                        .map(|seconds| seconds as u64 * 1000);
+                        .map(|seconds| (seconds as u64).saturating_mul(1000));
                     return RequestResult::Failed { retry_after_ms };
                 }
                 RequestResult::Failed {
@@ -2771,6 +2777,30 @@ mod tests {
         client.report_state(SessionState::Running, None);
         client.pump();
         assert_eq!(clock.sleeps(), vec![750]);
+    }
+
+    /// A `Retry-After` large enough to overflow the old `seconds as u64 * 1000`
+    /// must be clamped by `retry_delay`, not panicked on (debug) or wrapped into
+    /// a tiny delay (release), which would turn the damping header into a
+    /// retry storm.
+    #[test]
+    fn request_429_with_overflowing_retry_hint_is_clamped() {
+        let (mut client, http, clock) = client();
+        client.worker_epoch = 7;
+        http.push(Ok(response_with_header(
+            429,
+            "{}",
+            "retry-after",
+            "9223372036854775807",
+        )));
+        client
+            .write_event(&json!({ "type": "system", "uuid": "u1" }))
+            .unwrap();
+        client.pump();
+        // Clamped to `UPLOADER_MAX_DELAY_MS` (30 s) plus the test clock's 0.5
+        // of the 0.5 s jitter bound, never an immediate retry.
+        assert_eq!(clock.sleeps(), vec![30_250]);
+        assert_eq!(client.client_events_pending(), 1);
     }
 
     #[test]

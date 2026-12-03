@@ -18,6 +18,26 @@ cargo nextest list --locked --all-features -E "binary(claudex) and test(=command
 cargo nextest list --locked --all-features -E "binary(claudex) and test(=tools::shell_tools::tests::background_command_survives_the_call_and_its_output_file_grows)"
 ```
 
+## Windows: serial cargo groups
+
+```powershell
+scripts\test.bat serial-groups
+```
+
+`scripts\serial-groups.txt` is the shared list used by local runs and CI. `scripts\test.bat serial-groups` clears the same host-injected provider variables as CI, then runs each filter with `--test-threads=1`. `scripts\check-serial-groups.ps1` validates the list against the binary's test inventory and fails if a filter matches zero tests.
+
+## Windows: npm package payload
+
+Node 24+ is required. The package ships only `bin\claudex.cjs` and the native `target\release\claudex.exe`; the whole Cargo target tree is not included.
+
+```powershell
+node scripts\prepare-package.cjs               # build release and verify the packaged layout
+node scripts\prepare-package.cjs --verify-only # verify an already built layout
+node --test tests\package_launcher.test.cjs    # launcher-only Node tests
+```
+
+`prepare-package.cjs` reads Cargo metadata, so it honors `CARGO_TARGET_DIR` and a target directory configured through Cargo. It copies the built binary into the fixed package layout and compares the launcher with the native executable for `--version`, `--help`, and an invalid option. `npm pack` and `npm publish` run it through `prepack`.
+
 ## Windows: fast100 TUI golden frames
 
 Requires Windows (ConPTY), Python 3.8+, and a built `claudex.exe`. The wrapper clears host-injected provider variables, then resolves the binary from the explicit argument, `target\release\claudex.exe`, or `target\debug\claudex.exe`, in that order.
@@ -40,7 +60,7 @@ py -3 -I scripts\test_with_temp_home.py --test windows_test_runner_fixture
 py -3 -I scripts\test_with_temp_home.py --bin claudex swarm::spawn::tests:: -- --test-threads=1
 ```
 
-This opt-in wrapper runs `cargo test --locked --offline` from the **current directory**. With no arguments it runs the default Cargo test targets. Pass ordinary Cargo arguments, including `--` before test-harness arguments; quote paths with spaces normally. `python -I` works in place of `py -3 -I`. Output and exit status come from Cargo. `scripts\test.bat` and its named modes are unchanged.
+This opt-in wrapper runs `cargo test --locked --offline` from the **current directory**. With no arguments it runs the default Cargo test targets. Pass ordinary Cargo arguments, including `--` before test-harness arguments; quote paths with spaces normally. `python -I` works in place of `py -3 -I`. Output and exit status come from Cargo. `scripts\test.bat` provides the same Cargo modes, adds `serial-groups`, and clears host-injected provider variables.
 
 Each invocation creates fresh home, profile, application/config, temp and `CLAUDEX_TEST_ROOT` directories inside one private temporary directory. They are removed after Cargo exits, including a failed test. Use a user-private temporary location outside any checkout. Only Windows system/compiler paths and the toolchain selection are forwarded; provider credentials, URLs, Git settings and proxy credentials are not. Git prompts are disabled. HTTP(S) clients that honor proxy settings can use loopback; other addresses get an unavailable local proxy.
 

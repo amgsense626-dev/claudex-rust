@@ -176,7 +176,7 @@ This release represents collaborative work across multiple parallel development 
 
 ```bash
 # From source
-git clone https://github.com/claudex/claudex
+git clone https://github.com/amgsense626-dev/claudex-rust
 cd claudex
 cargo build --locked --release --bin claudex
 

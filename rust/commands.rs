@@ -4639,6 +4639,9 @@ fn build_remote_claudex_command(
 
 pub fn config_command(args: &GenericArgs) -> Result<()> {
     let action = args.args.first().map(String::as_str).unwrap_or("show");
+    if matches!(action, "language" | "locale" | "ui-language") {
+        return language_command(&args.args[1..]);
+    }
     if args.args.len() > 1 || (action.starts_with('-') && action != "--show") {
         bail!("usage: claudex config [show|path]");
     }
@@ -4678,6 +4681,142 @@ pub fn config_command(args: &GenericArgs) -> Result<()> {
             Ok(())
         }
         _ => bail!("usage: claudex config [show|path]"),
+    }
+}
+
+/// Per-invocation view of the effective UI language.
+fn current_language_state() -> (crate::i18n::Locale, crate::i18n::LocaleSource) {
+    let active_locale = crate::i18n::active_locale();
+    let active_source = crate::i18n::active_source();
+    let persisted = config::ui_locale_for_settings(settings_override_argument().as_deref());
+    let locale = active_locale
+        .or(persisted)
+        .unwrap_or(crate::i18n::Locale::English);
+    let source = active_source.unwrap_or_else(|| {
+        if persisted.is_some() {
+            crate::i18n::LocaleSource::Settings
+        } else {
+            crate::i18n::LocaleSource::Default
+        }
+    });
+    (locale, source)
+}
+
+fn language_available_text() -> String {
+    crate::i18n::I18n::available_locales()
+        .into_iter()
+        .map(|locale| format!("{} ({})", locale.code(), locale.native_name()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn language_error(value: &str) -> String {
+    format!(
+        "Unknown language: {value}. Supported languages: {}",
+        language_available_text()
+    )
+}
+
+/// Human report for `claudex config language`.
+///
+/// This is the one production surface that renders translated labels, so its
+/// data fields (codes and source names) stay machine-stable English while the
+/// surrounding sentences come from the active locale's catalog.
+fn language_report_text(
+    locale: crate::i18n::Locale,
+    source: crate::i18n::LocaleSource,
+) -> Result<String> {
+    let i18n = crate::i18n::I18n::with_locale(locale)?;
+    let available = language_available_text();
+    Ok(format!(
+        "{}\n{}\n{}",
+        i18n.t_with(
+            "language.current",
+            &[("locale", locale.native_name()), ("code", locale.code())],
+        ),
+        i18n.t_with("language.source", &[("source", source.as_str())]),
+        i18n.t_with("language.available", &[("locales", available.as_str())]),
+    ))
+}
+
+/// Stable machine-readable form. Keys and identifiers are never translated.
+fn language_json_value(
+    locale: crate::i18n::Locale,
+    source: crate::i18n::LocaleSource,
+) -> serde_json::Value {
+    serde_json::json!({
+        "locale": locale.code(),
+        "name": locale.native_name(),
+        "source": source.as_str(),
+        "available": crate::i18n::I18n::available_locales()
+            .into_iter()
+            .map(|candidate| serde_json::json!({
+                "code": candidate.code(),
+                "name": candidate.native_name(),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+fn language_list_text() -> String {
+    let (current, _) = current_language_state();
+    let mut lines = vec!["Available UI languages:".to_owned()];
+    for locale in crate::i18n::I18n::available_locales() {
+        let marker = if locale == current { "*" } else { " " };
+        lines.push(format!(
+            " {marker} {:<6} {}",
+            locale.code(),
+            locale.native_name()
+        ));
+    }
+    lines.join("\n")
+}
+
+/// `claudex config language [show|list|json|<code>]`.
+///
+/// Reports the effective locale and source, or persists a new `uiLanguage`
+/// value to the native user settings file and applies it to the live process.
+fn language_command(arguments: &[String]) -> Result<()> {
+    if arguments.len() > 1 {
+        bail!("usage: claudex config language [list|json|<locale>]");
+    }
+    let (current, source) = current_language_state();
+    let action = arguments.first().map(String::as_str).unwrap_or("show");
+    match action {
+        "show" | "status" => {
+            println!("{}", language_report_text(current, source)?);
+            Ok(())
+        }
+        "list" => {
+            println!("{}", language_list_text());
+            Ok(())
+        }
+        "json" => {
+            println!(
+                "{}",
+                crate::json::stringify_js(&language_json_value(current, source))
+            );
+            Ok(())
+        }
+        value => {
+            let locale = value
+                .parse::<crate::i18n::Locale>()
+                .map_err(|_| anyhow::anyhow!(language_error(value)))?;
+            let paths = config::SettingsPaths::resolve_with_settings(
+                settings_override_argument().as_deref(),
+            )?;
+            config::persist_ui_locale(&paths, locale)?;
+            crate::i18n::set_active_locale(locale, crate::i18n::LocaleSource::Runtime)?;
+            let i18n = crate::i18n::I18n::with_locale(locale)?;
+            println!(
+                "{}",
+                i18n.t_with(
+                    "language.changed",
+                    &[("locale", locale.native_name()), ("code", locale.code())],
+                )
+            );
+            Ok(())
+        }
     }
 }
 
@@ -33085,5 +33224,66 @@ mod install_setup_tests {
             installation_type_for_checks("package-manager"),
             "package-manager"
         );
+    }
+}
+
+#[cfg(test)]
+mod language_command_tests {
+    use super::*;
+    use crate::i18n::{I18n, Locale, LocaleSource};
+
+    #[test]
+    fn machine_readable_language_report_has_stable_english_keys() {
+        for locale in I18n::available_locales() {
+            let encoded =
+                crate::json::stringify_js(&language_json_value(locale, LocaleSource::Settings));
+            let decoded: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+            assert!(
+                decoded
+                    .get("locale")
+                    .and_then(|value| value.as_str())
+                    .is_some()
+            );
+            assert!(
+                decoded
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .is_some()
+            );
+            assert_eq!(
+                decoded.get("source").and_then(|value| value.as_str()),
+                Some("setting")
+            );
+            assert_eq!(
+                decoded
+                    .get("available")
+                    .and_then(|value| value.as_array())
+                    .map(Vec::len),
+                Some(I18n::available_locales().len())
+            );
+            assert!(
+                encoded.contains("\"locale\""),
+                "translated labels must never replace the JSON schema: {encoded}"
+            );
+        }
+    }
+
+    #[test]
+    fn human_report_uses_the_selected_catalog() {
+        let english = language_report_text(Locale::English, LocaleSource::Flag).unwrap();
+        assert!(english.contains("UI language: English (en)"));
+        assert!(english.contains("Source: flag"));
+
+        let japanese = language_report_text(Locale::Japanese, LocaleSource::Settings).unwrap();
+        assert!(japanese.contains("UI 言語"));
+        assert!(japanese.contains("日本語"));
+    }
+
+    #[test]
+    fn unknown_language_is_refused_without_persisting() {
+        let error = language_command(&["klingon".to_owned()]).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("Unknown language: klingon"));
+        assert!(message.contains("zh-CN"));
     }
 }

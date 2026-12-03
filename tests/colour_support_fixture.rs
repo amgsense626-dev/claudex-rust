@@ -135,7 +135,15 @@ fn the_port_rejects_the_argv_colour_forms_because_legacy_rejects_them() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        if output.status.success() || !text.contains("unexpected argument") {
+        // Clap names an unknown flag either "unexpected argument" or "unknown
+        // option" depending on where it appears; both are the rejection this
+        // test pins. A zero exit, or a failure that is not the parser naming the
+        // flag, still fails.
+        let rejected = !output.status.success()
+            && (text.contains("unexpected argument")
+                || text.contains("unknown option")
+                || text.contains("unexpected option"));
+        if !rejected {
             accepted.push(format!(
                 "{flag} => rc {:?} {}",
                 output.status.code(),

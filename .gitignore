@@ -15,6 +15,9 @@ coverage/
 
 .doge/
 .claudex/
+# Runtime agent worktrees created by the worktree isolation tests and the
+# `EnterWorktree` tool; never source.
+.claude/worktrees/
 target/
 target-*/
 .idea/
@@ -75,6 +78,10 @@ heaptrack.*
 !/.github/**/*.json
 !/.config/**/*.json
 !/package.json
+
+# Autonomous iteration workspace: agent reports and round scratch. Generated,
+# never source, and kept out of the repository.
+.iteration/
 
 # Local audit / profiling artifacts (generated, not source).
 /build_check_new.txt

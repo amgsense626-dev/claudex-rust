@@ -641,6 +641,9 @@ impl ModelPickerState {
         let description_room =
             usize::from(width).saturating_sub(PANE_PADDING + max_label_width + 2);
         let stack_description = description_room < 16;
+        // Where the description column starts in every non-stacked row. The
+        // padding below pins each row to `max_label_width`, so this is constant.
+        let description_column = max_label_width + PANE_PADDING + 2;
 
         let mut focus_row = None;
         for (offset, index) in (self.visible.start..self.visible.end).enumerate() {
@@ -692,6 +695,7 @@ impl ModelPickerState {
                 spans.push(Span::raw(" "));
                 spans.push(Span::styled(TICK.to_string(), success.unwrap_or_default()));
             }
+            let mut description_rows = Vec::new();
             if !stack_description && !option.description.is_empty() {
                 let cell = 2
                     + index_width
@@ -699,12 +703,25 @@ impl ModelPickerState {
                     + if selected { 2 } else { 0 };
                 let padding = max_label_width.saturating_sub(cell) + 2;
                 spans.push(Span::raw(" ".repeat(padding)));
-                spans.push(Span::styled(
-                    single_line(&option.description),
-                    label_style.add_modifier(Modifier::DIM),
-                ));
+                // Ink's `Text` word-wraps; the cell-based fallback in
+                // `dialog_frame_with_focus` would split a word and start the
+                // remainder at column 0. Wrap here instead so a narrow frame
+                // keeps the description aligned under its own column.
+                let description_style = label_style.add_modifier(Modifier::DIM);
+                let mut rows =
+                    wrap_words(&single_line(&option.description), description_room).into_iter();
+                if let Some(first) = rows.next() {
+                    spans.push(Span::styled(first, description_style));
+                }
+                for row in rows {
+                    description_rows.push(Line::from(vec![
+                        Span::raw(" ".repeat(description_column)),
+                        Span::styled(row, description_style),
+                    ]));
+                }
             }
             lines.push(Line::from(spans));
+            lines.extend(description_rows);
         }
         let hidden = total.saturating_sub(VISIBLE_OPTIONS);
         if hidden > 0 {
@@ -2143,6 +2160,42 @@ mod tests {
             slash.cancel_notice().as_deref(),
             Some("Kept model as claude-sonnet-4-6")
         );
+    }
+
+    /// The default row's description is longer than the description column at
+    /// 60 and 80 columns. It must wrap at word boundaries and align every
+    /// continuation under the column it started in; the cell-level fallback
+    /// used to split "currently" and start the rest at column 0.
+    #[test]
+    fn capability_descriptions_wrap_under_their_column_on_narrow_frames() {
+        let picker = ModelPickerState::new(capability_catalog(), ModelPickerOrigin::SlashCommand);
+        for width in [60u16, 80] {
+            let rendered = render(&picker, width);
+            let rows = plain_rows(&rendered);
+            assert!(
+                rows.iter()
+                    .all(|row| Span::raw(row.as_str()).width() <= usize::from(width)),
+                "{width}: row too wide: {rows:?}"
+            );
+            let text = rows.join("\n");
+            assert!(
+                !text.contains("curren\ntly"),
+                "{width}: the description was split mid-word: {rows:?}"
+            );
+            let first = first_option_row(&rows);
+            let column = rows[first].find("Use the default model").unwrap();
+            let continuation = &rows[first + 1];
+            assert!(
+                continuation.starts_with(&" ".repeat(column)),
+                "{width}: continuation does not align at column {column}: {continuation:?}"
+            );
+            assert!(
+                continuation.contains("currently")
+                    || continuation.contains("$3/$15")
+                    || continuation.contains("per Mtok"),
+                "{width}: unexpected continuation: {continuation:?}"
+            );
+        }
     }
 
     #[test]

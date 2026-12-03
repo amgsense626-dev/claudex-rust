@@ -1514,6 +1514,14 @@ pub struct Options {
     pub replay_user_messages: bool,
     #[arg(long)]
     pub settings: Option<String>,
+    /// Explicit UI-language override (`--locale ja`).
+    ///
+    /// Hidden so the legacy `--help` page keeps its measured bytes: this is a
+    /// Rust extension with no legacy spelling. Precedence is flag >
+    /// `CLAUDEX_LANG`/`CLAUDEX_LOCALE` > persisted `uiLanguage` > system >
+    /// English. Machine-readable output never consults translations.
+    #[arg(long, value_name = "LOCALE", hide = true)]
+    pub locale: Option<String>,
     /// Legacy's row is
     /// `--permission-mode <mode>  Permission mode to use for the session
     /// (choices: "acceptEdits", "bypassPermissions", "default", "dontAsk", "plan")`

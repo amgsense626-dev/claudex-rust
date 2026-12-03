@@ -2818,7 +2818,8 @@ pub fn collect_recent_successful_tools(
     last_user_message: Option<&TurnMessage>,
 ) -> Vec<String> {
     let mut use_id_to_name: Vec<(String, String)> = Vec::new();
-    let mut result_by_use_id: Vec<(String, bool)> = Vec::new();
+    let mut use_index: HashMap<String, usize> = HashMap::new();
+    let mut result_by_use_id: HashMap<String, bool> = HashMap::new();
     for message in messages.iter().rev() {
         let is_boundary = message.is_human_turn()
             && last_user_message.map_or(true, |last| !std::ptr::eq(message, last));
@@ -2827,23 +2828,21 @@ pub fn collect_recent_successful_tools(
         }
         for block in &message.blocks {
             match block {
-                TurnBlock::ToolUse { id, name } => {
-                    if let Some(existing) = use_id_to_name.iter_mut().find(|(k, _)| k == id) {
-                        existing.1 = name.clone();
-                    } else {
+                TurnBlock::ToolUse { id, name } => match use_index.get(id) {
+                    Some(&index) => use_id_to_name[index].1 = name.clone(),
+                    None => {
+                        use_index.insert(id.clone(), use_id_to_name.len());
                         use_id_to_name.push((id.clone(), name.clone()));
                     }
-                }
+                },
                 TurnBlock::ToolResult {
                     tool_use_id,
                     is_error,
                 } => {
-                    if let Some(existing) =
-                        result_by_use_id.iter_mut().find(|(k, _)| k == tool_use_id)
-                    {
-                        existing.1 = *is_error;
+                    if let Some(existing) = result_by_use_id.get_mut(tool_use_id) {
+                        *existing = *is_error;
                     } else {
-                        result_by_use_id.push((tool_use_id.clone(), *is_error));
+                        result_by_use_id.insert(tool_use_id.clone(), *is_error);
                     }
                 }
                 _ => {}
@@ -2851,14 +2850,14 @@ pub fn collect_recent_successful_tools(
         }
     }
 
-    let mut failed: Vec<&String> = Vec::new();
-    let mut succeeded: Vec<&String> = Vec::new();
+    let mut failed: HashSet<&str> = HashSet::new();
+    let mut succeeded: Vec<&str> = Vec::new();
     for (id, name) in &use_id_to_name {
-        let Some((_, errored)) = result_by_use_id.iter().find(|(k, _)| k == id) else {
+        let Some(errored) = result_by_use_id.get(id) else {
             continue;
         };
         if *errored {
-            failed.push(name);
+            failed.insert(name);
         } else {
             succeeded.push(name);
         }
@@ -2866,8 +2865,8 @@ pub fn collect_recent_successful_tools(
     uniq(
         succeeded
             .into_iter()
-            .filter(|name| !failed.iter().any(|failed| failed == name))
-            .cloned()
+            .filter(|name| !failed.contains(*name))
+            .map(str::to_owned)
             .collect::<Vec<_>>(),
     )
 }
@@ -4062,10 +4061,7 @@ pub fn get_changed_files(
 ) -> Vec<Attachment> {
     let mut evict = Vec::new();
     let mut out = Vec::new();
-    for file_path in read_file_state.keys() {
-        let Some(state) = read_file_state.get(&file_path).cloned() else {
-            continue;
-        };
+    for (file_path, state) in read_file_state.entries() {
         // `expandPath` runs inside the per-file body in legacy, so the ENOENT
         // probe is against the expanded path.
         let normalized = env.expand(&file_path);

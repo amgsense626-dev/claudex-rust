@@ -7,17 +7,23 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   RUST_BACKTRACE: 1
   CARGO_TERM_COLOR: always
+  CARGO_TARGET_DIR: target
 
 jobs:
   test:
     name: Test Suite (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 30
-    env:
-      CARGO_TARGET_DIR: target
 
     steps:
       - name: Checkout code
@@ -29,6 +35,24 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+
+      - name: Set up Python for Windows fixtures
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node for launcher tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify Windows test prerequisites
+        shell: pwsh
+        run: |
+          python -c "import sys; assert sys.version_info >= (3, 8), sys.version; print(f'Python {sys.version.split()[0]}')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -66,15 +90,29 @@ jobs:
             'CLAUDE_CODE_DISABLE_FAST_MODE',
             'CLAUDE_CODE_SUBAGENT_MODEL',
             'CLAUDE_CODE_OAUTH_TOKEN',
+            'CLAUDE_CODE_USE_BEDROCK',
+            'CLAUDE_CODE_USE_VERTEX',
+            'CLAUDE_CODE_USE_FOUNDRY',
+            'CLAUDE_CONFIG_DIR',
             'ANTHROPIC_API_KEY',
             'ANTHROPIC_AUTH_TOKEN',
+            'ANTHROPIC_BASE_URL',
             'OPENAI_API_KEY',
+            'OPENAI_BASE_URL',
+            'BEDROCK_BASE_URL',
+            'VERTEX_BASE_URL',
+            'ANTHROPIC_VERTEX_PROJECT_ID',
+            'ANTHROPIC_FOUNDRY_BASE_URL',
+            'ANTHROPIC_FOUNDRY_RESOURCE',
             'CLAUDEX_API_KEY',
             'CLAUDEX_API_FORMAT',
             'CLAUDEX_BASE_URL',
             'CLAUDEX_MODEL',
             'CLAUDEX_CONFIG_DIR',
+            'CLAUDEX_BEDROCK_BEARER_TOKEN',
+            'CLAUDEX_VERTEX_ACCESS_TOKEN',
             'DOGE_API_KEY',
+            'DOGE_BASE_URL',
             'MAX_THINKING_TOKENS'
           )
           foreach ($name in $names) {
@@ -100,11 +138,6 @@ jobs:
       - name: Build debug
         run: cargo build --locked --verbose
 
-      - name: Set up Node for launcher tests
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
       - name: Run package launcher tests
         run: node --test tests/package_launcher.test.cjs
 
@@ -128,6 +161,37 @@ jobs:
       - name: Build release
         run: cargo build --locked --release --verbose
 
+      - name: Verify release package payload
+        run: node scripts/prepare-package.cjs --verify-only
+
+      - name: Verify npm pack payload
+        shell: pwsh
+        run: |
+          $json = npm pack --dry-run --json --ignore-scripts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $info = @($json | ConvertFrom-Json)[0]
+          $paths = @($info.files | ForEach-Object { $_.path })
+          $allowed = @(
+            'package.json',
+            'README.md',
+            'LICENSE',
+            'bin/claudex.cjs',
+            'target/release/claudex.exe'
+          )
+          $required = @('bin/claudex.cjs', 'target/release/claudex.exe')
+          foreach ($path in $required) {
+            if ($paths -notcontains $path) {
+              Write-Error "npm package is missing $path"
+              exit 1
+            }
+          }
+          $unexpected = @($paths | Where-Object { $allowed -notcontains $_ })
+          if ($unexpected.Count -gt 0) {
+            Write-Error ("npm package contains unexpected paths: " + ($unexpected -join ', '))
+            exit 1
+          }
+          Write-Host ("npm package payload: " + ($paths -join ', '))
+
       - name: Upload release binary
         uses: actions/upload-artifact@v4
         with:
@@ -150,8 +214,65 @@ jobs:
         with:
           components: llvm-tools-preview
 
+      - name: Set up Python for Windows fixtures
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node for launcher fixture
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify Windows test prerequisites
+        shell: pwsh
+        run: |
+          python -c "import sys; assert sys.version_info >= (3, 8), sys.version; print(f'Python {sys.version.split()[0]}')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Install cargo-llvm-cov
         run: cargo install cargo-llvm-cov --locked
+
+      - name: Clear host-injected Claude environment
+        shell: pwsh
+        run: |
+          $names = @(
+            'CLAUDE_CODE_EFFORT_LEVEL',
+            'CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS',
+            'CLAUDE_CODE_DISABLE_FAST_MODE',
+            'CLAUDE_CODE_SUBAGENT_MODEL',
+            'CLAUDE_CODE_OAUTH_TOKEN',
+            'CLAUDE_CODE_USE_BEDROCK',
+            'CLAUDE_CODE_USE_VERTEX',
+            'CLAUDE_CODE_USE_FOUNDRY',
+            'CLAUDE_CONFIG_DIR',
+            'ANTHROPIC_API_KEY',
+            'ANTHROPIC_AUTH_TOKEN',
+            'ANTHROPIC_BASE_URL',
+            'OPENAI_API_KEY',
+            'OPENAI_BASE_URL',
+            'BEDROCK_BASE_URL',
+            'VERTEX_BASE_URL',
+            'ANTHROPIC_VERTEX_PROJECT_ID',
+            'ANTHROPIC_FOUNDRY_BASE_URL',
+            'ANTHROPIC_FOUNDRY_RESOURCE',
+            'CLAUDEX_API_KEY',
+            'CLAUDEX_API_FORMAT',
+            'CLAUDEX_BASE_URL',
+            'CLAUDEX_MODEL',
+            'CLAUDEX_CONFIG_DIR',
+            'CLAUDEX_BEDROCK_BEARER_TOKEN',
+            'CLAUDEX_VERTEX_ACCESS_TOKEN',
+            'DOGE_API_KEY',
+            'DOGE_BASE_URL',
+            'MAX_THINKING_TOKENS'
+          )
+          foreach ($name in $names) {
+            Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+            "$name=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
 
       # Same four serial-only exclusions as the test job: the background-shell
       # timing group and the status cwd lookup are covered by the serial and
@@ -200,7 +321,7 @@ jobs:
   integration:
     name: Integration Tests
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     needs: test
 
     steps:
@@ -209,6 +330,24 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up Python for Windows fixtures
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node for launcher fixture
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify Windows test prerequisites
+        shell: pwsh
+        run: |
+          python -c "import sys; assert sys.version_info >= (3, 8), sys.version; print(f'Python {sys.version.split()[0]}')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Clear host-injected Claude environment
         shell: pwsh
@@ -219,15 +358,29 @@ jobs:
             'CLAUDE_CODE_DISABLE_FAST_MODE',
             'CLAUDE_CODE_SUBAGENT_MODEL',
             'CLAUDE_CODE_OAUTH_TOKEN',
+            'CLAUDE_CODE_USE_BEDROCK',
+            'CLAUDE_CODE_USE_VERTEX',
+            'CLAUDE_CODE_USE_FOUNDRY',
+            'CLAUDE_CONFIG_DIR',
             'ANTHROPIC_API_KEY',
             'ANTHROPIC_AUTH_TOKEN',
+            'ANTHROPIC_BASE_URL',
             'OPENAI_API_KEY',
+            'OPENAI_BASE_URL',
+            'BEDROCK_BASE_URL',
+            'VERTEX_BASE_URL',
+            'ANTHROPIC_VERTEX_PROJECT_ID',
+            'ANTHROPIC_FOUNDRY_BASE_URL',
+            'ANTHROPIC_FOUNDRY_RESOURCE',
             'CLAUDEX_API_KEY',
             'CLAUDEX_API_FORMAT',
             'CLAUDEX_BASE_URL',
             'CLAUDEX_MODEL',
             'CLAUDEX_CONFIG_DIR',
+            'CLAUDEX_BEDROCK_BEARER_TOKEN',
+            'CLAUDEX_VERTEX_ACCESS_TOKEN',
             'DOGE_API_KEY',
+            'DOGE_BASE_URL',
             'MAX_THINKING_TOKENS'
           )
           foreach ($name in $names) {
@@ -240,8 +393,10 @@ jobs:
 
       - name: Run integration tests
         shell: bash
-        run: cargo test --locked --test '*' --all-features 2>&1 | tee integration-test-results.log
-        timeout-minutes: 15
+        run: |
+          set -o pipefail
+          cargo test --locked --tests --all-features 2>&1 | tee integration-test-results.log
+        timeout-minutes: 30
 
       - name: Upload test results
         if: always()
@@ -268,6 +423,24 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up Python for Windows fixtures
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node for launcher fixture
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify Windows test prerequisites
+        shell: pwsh
+        run: |
+          python -c "import sys; assert sys.version_info >= (3, 8), sys.version; print(f'Python {sys.version.split()[0]}')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -288,15 +461,29 @@ jobs:
             'CLAUDE_CODE_DISABLE_FAST_MODE',
             'CLAUDE_CODE_SUBAGENT_MODEL',
             'CLAUDE_CODE_OAUTH_TOKEN',
+            'CLAUDE_CODE_USE_BEDROCK',
+            'CLAUDE_CODE_USE_VERTEX',
+            'CLAUDE_CODE_USE_FOUNDRY',
+            'CLAUDE_CONFIG_DIR',
             'ANTHROPIC_API_KEY',
             'ANTHROPIC_AUTH_TOKEN',
+            'ANTHROPIC_BASE_URL',
             'OPENAI_API_KEY',
+            'OPENAI_BASE_URL',
+            'BEDROCK_BASE_URL',
+            'VERTEX_BASE_URL',
+            'ANTHROPIC_VERTEX_PROJECT_ID',
+            'ANTHROPIC_FOUNDRY_BASE_URL',
+            'ANTHROPIC_FOUNDRY_RESOURCE',
             'CLAUDEX_API_KEY',
             'CLAUDEX_API_FORMAT',
             'CLAUDEX_BASE_URL',
             'CLAUDEX_MODEL',
             'CLAUDEX_CONFIG_DIR',
+            'CLAUDEX_BEDROCK_BEARER_TOKEN',
+            'CLAUDEX_VERTEX_ACCESS_TOKEN',
             'DOGE_API_KEY',
+            'DOGE_BASE_URL',
             'MAX_THINKING_TOKENS'
           )
           foreach ($name in $names) {
@@ -307,26 +494,25 @@ jobs:
             "$name=" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           }
 
+      - name: Verify serial group filters
+        shell: pwsh
+        run: ./scripts/check-serial-groups.ps1
+
       - name: Run serial groups
         shell: bash
         timeout-minutes: 25
         run: |
           set -euo pipefail
-          groups=(
-            "tools::worktree_session"
-            "tty::permissions_dialog"
-            "tools::ask_user"
-            "tools::shell_tools"
-            "commands::tests::status_text_delegates_to_its_own_cwd_lookup"
-            "voice::"
-            "upstream_proxy::"
-            "error_log::"
-            "auth::tests::concurrent_refreshes_share_one_token_post"
-            "session::tests::a_warm_index_lists_a_thousand_sessions_without_body_reads"
-            "mcp::legacy::headers_helper_deadline_is_ten_seconds_and_enforced"
-            "mcp::legacy::begin_oauth_flow_reports_the_url_and_saves_tokens_in_the_background"
-            "mcp::legacy::a_plugin_http_server_starts_the_same_auth_flow_and_reconnects"
-          )
+          groups=()
+          while IFS= read -r group; do
+            group="${group%$'\r'}"
+            [[ -z "$group" || "$group" == \#* ]] && continue
+            groups+=("$group")
+          done < scripts/serial-groups.txt
+          if [[ ${#groups[@]} -eq 0 ]]; then
+            echo "scripts/serial-groups.txt contains no filters" >&2
+            exit 1
+          fi
           for group in "${groups[@]}"; do
             echo "::group::$group"
             cargo test --locked --all-features --bin claudex "$group" -- --test-threads=1
@@ -351,6 +537,24 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up Python for Windows fixtures
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Node for launcher and unit fixtures
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Verify Windows test prerequisites
+        shell: pwsh
+        run: |
+          python -c "import sys; assert sys.version_info >= (3, 8), sys.version; print(f'Python {sys.version.split()[0]}')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node -e "const major = Number(process.versions.node.split('.')[0]); if (major < 24) { console.error('Node 24+ required'); process.exit(1) } console.log('Node ' + process.versions.node)"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Cache cargo
         uses: actions/cache@v4
         with:
@@ -371,15 +575,29 @@ jobs:
             'CLAUDE_CODE_DISABLE_FAST_MODE',
             'CLAUDE_CODE_SUBAGENT_MODEL',
             'CLAUDE_CODE_OAUTH_TOKEN',
+            'CLAUDE_CODE_USE_BEDROCK',
+            'CLAUDE_CODE_USE_VERTEX',
+            'CLAUDE_CODE_USE_FOUNDRY',
+            'CLAUDE_CONFIG_DIR',
             'ANTHROPIC_API_KEY',
             'ANTHROPIC_AUTH_TOKEN',
+            'ANTHROPIC_BASE_URL',
             'OPENAI_API_KEY',
+            'OPENAI_BASE_URL',
+            'BEDROCK_BASE_URL',
+            'VERTEX_BASE_URL',
+            'ANTHROPIC_VERTEX_PROJECT_ID',
+            'ANTHROPIC_FOUNDRY_BASE_URL',
+            'ANTHROPIC_FOUNDRY_RESOURCE',
             'CLAUDEX_API_KEY',
             'CLAUDEX_API_FORMAT',
             'CLAUDEX_BASE_URL',
             'CLAUDEX_MODEL',
             'CLAUDEX_CONFIG_DIR',
+            'CLAUDEX_BEDROCK_BEARER_TOKEN',
+            'CLAUDEX_VERTEX_ACCESS_TOKEN',
             'DOGE_API_KEY',
+            'DOGE_BASE_URL',
             'MAX_THINKING_TOKENS'
           )
           foreach ($name in $names) {

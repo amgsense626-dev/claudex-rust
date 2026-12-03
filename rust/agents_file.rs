@@ -165,7 +165,11 @@ pub fn save_agent_to_file(
         effort,
     );
     let mut options = std::fs::OpenOptions::new();
-    options.write(true);
+    // `create` is required on BOTH arms: `create_new` implies it, but the
+    // `force` arm only truncates. Without it `--force` on a path that does not
+    // exist yet failed with the OS "file not found" error instead of creating
+    // the agent file — the common case for `agents create --force`.
+    options.write(true).create(true);
     if force {
         options.truncate(true);
     } else {
@@ -283,6 +287,74 @@ pub fn delete_agent_file(agent: &AgentDefinition) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn force_creates_a_missing_file_and_overwrites_an_existing_one() {
+        let root = tempfile::tempdir().unwrap();
+        // The bug: `force` opened the path write+truncate with no `create`, so
+        // creating a NEW agent with `--force` failed with the OS "not found".
+        let path = save_agent_to_file(
+            AgentSource::Project,
+            root.path(),
+            "forced",
+            "desc",
+            None,
+            "first prompt",
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .expect("--force must create a file that does not exist yet");
+        assert!(path.exists(), "{}", path.display());
+        assert!(
+            crate::agents::parse_agent_markdown(&path, AgentSource::Project)
+                .unwrap()
+                .system_prompt
+                .contains("first prompt")
+        );
+
+        // And it still overwrites: no `AlreadyExists`, new bytes on disk.
+        save_agent_to_file(
+            AgentSource::Project,
+            root.path(),
+            "forced",
+            "desc",
+            None,
+            "second prompt",
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("second prompt"), "{contents}");
+        assert!(!contents.contains("first prompt"), "{contents}");
+
+        // Without `force`, the same path is refused (create_new semantics).
+        assert!(
+            save_agent_to_file(
+                AgentSource::Project,
+                root.path(),
+                "forced",
+                "desc",
+                None,
+                "third prompt",
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn formats_the_fields_in_legacy_order() {

@@ -239,12 +239,36 @@ pub(super) fn effective_request_budget(
     Some(requested.min(u64::from(cap - 1)).max(minimum))
 }
 
+/// The level a STANDARD OpenAI wire can actually carry.
+///
+/// `max` is an application-level choice, not a member of either OpenAI enum:
+/// the Chat `reasoning_effort` field and the Responses `reasoning.effort`
+/// object both stop at `high` (`none` is the extra value newer models add).
+/// Legacy's only effort translation for these wires is
+/// `mapEffortToResponsesReasoning` (`openaiResponsesCompat.ts:82-102`), which
+/// sends `high` for `max` — `tests/effort_wire_oracle.ts:140` pins
+/// `effort === 'max' ? 'high' : …` — and `resolveAppliedEffort` never hands a
+/// wire a level above the highest one the model declares.
+///
+/// Leaving `max` on the wire is not a cosmetic difference: the provider
+/// answers `invalid_value`/`unsupported_value`, and
+/// [`field_rejected_for`] deliberately does NOT negotiate those codes away (a
+/// retry without the field would silently change the request), so every turn
+/// fails for a user who picked Max. A live capture on this tree
+/// (`.iteration/round-01/probe`) showed `{"effort":"max"}` going out on
+/// `/v1/responses` before this mapping existed.
+///
+/// Only the two standard wires reach here (`ApiClient::standard_effort`). The
+/// non-standard Chat gateway keeps `max` through `providers::ChatThinking`, so
+/// a gateway that understands the level still receives it.
 fn standard_level(options: &RichOptions) -> Result<Option<&str>> {
     if explicitly_off(options) {
         return Ok(Some("none"));
     }
     match options.reasoning_effort.as_deref() {
-        Some("max") => Ok(Some("max")),
+        // Highest value both OpenAI enums declare. `standard_report` reads the
+        // same function, so the report cannot disagree with the request.
+        Some("max") => Ok(Some("high")),
         Some(level) if level.parse::<i64>().is_ok() => Ok(Some("high")),
         Some(level @ ("low" | "medium" | "high")) => Ok(Some(level)),
         None => Ok(None),
@@ -279,8 +303,8 @@ pub(super) fn apply_standard(
         .as_object_mut()
         .context("expected a provider request object")?;
     let level = standard_level(options)?;
-    // `max` used to bypass the capability check, so a non-reasoning model
-    // reported `max requested` while the wire carried no level at all. Both
+    // A level used to bypass the capability check, so a non-reasoning model
+    // reported `<level> requested` while the wire carried no level at all. Both
     // the report and the encoder read this one predicate now.
     let supports_effort = super::model_supports_effort_for_provider(model, kind);
     match kind {
@@ -623,8 +647,13 @@ mod tests {
         }
     }
 
+    /// Both OpenAI enums stop at `high`, so an explicit `max` must reach the
+    /// standard wire as `high` — a literal `max` is an invalid enum value the
+    /// retry loop will not negotiate away. The mapping is a property of the
+    /// WIRE, not of the model name: an unknown chat model gets it too, and a
+    /// model with no reasoning support still drops the level entirely.
     #[test]
-    fn standard_wire_preserves_explicit_max_without_model_name_clamping() {
+    fn standard_wire_maps_explicit_max_to_the_top_enum_value() {
         use super::super::tests::{built_request_body, local_client};
         use crate::api::{ApiClient, RichMessage};
         use crate::config::ApiFormat;
@@ -664,14 +693,18 @@ mod tests {
                     .request(&body, false, true, Some(&options), None)
                     .unwrap(),
             );
+            // The report reads the same mapping, so it names the value the
+            // provider will see rather than the level the user typed.
             assert_eq!(
                 client.effort_report(&options),
-                EffortReport::Requested("max".into())
+                EffortReport::Requested("high".into()),
+                "{model}: {wire}"
             );
             if format == ApiFormat::Openai {
-                assert_eq!(wire["reasoning_effort"], "max", "{model}: {wire}");
+                assert_eq!(wire["reasoning_effort"], "high", "{model}: {wire}");
             } else {
-                assert_eq!(wire["reasoning"]["effort"], "max", "{model}: {wire}");
+                assert_eq!(wire["reasoning"]["effort"], "high", "{model}: {wire}");
+                assert_eq!(wire["reasoning"]["summary"], "auto", "{model}: {wire}");
             }
         }
 
@@ -689,6 +722,64 @@ mod tests {
         );
         assert!(wire.get("reasoning_effort").is_none(), "{wire}");
         assert_eq!(client.effort_report(&options), EffortReport::Unavailable);
+    }
+
+    /// The value set a standard OpenAI wire can legally receive, and the
+    /// streaming body the live loop actually sends (`send_rich` builds
+    /// `stream:true`). Pins the invariant rather than one case: whatever the
+    /// session resolves — a named level, `max`, `none`, or a numeric
+    /// `CLAUDE_CODE_EFFORT_LEVEL` — both standard wires carry one of
+    /// `none | low | medium | high`, and the streaming encode is not bypassed.
+    #[test]
+    fn standard_openai_wires_never_stream_an_out_of_enum_level() {
+        use super::super::tests::{built_request_body, local_client};
+        use crate::api::{ApiClient, RichMessage};
+        use crate::config::ApiFormat;
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+        ]);
+        let messages = [RichMessage::user("stream effort")];
+        let allowed = ["none", "low", "medium", "high"];
+        for (format, field) in [
+            (ApiFormat::Openai, "reasoning_effort"),
+            (ApiFormat::OpenaiResponses, "reasoning"),
+        ] {
+            let mut settings =
+                local_client(format, "https://api.openai.com/v1".into()).settings_snapshot();
+            settings.model = "gpt-5.4".into();
+            let client = ApiClient::new(settings).unwrap();
+            for level in ["none", "low", "medium", "high", "max", "87"] {
+                let options = RichOptions {
+                    thinking_mode: Some("adaptive".into()),
+                    reasoning_effort: Some(level.into()),
+                    ..Default::default()
+                };
+                // `true` = the streaming encode `send_rich` performs.
+                let body = client.rich_request_body(&messages, &options, true).unwrap();
+                let wire = built_request_body(
+                    client
+                        .request(&body, true, true, Some(&options), None)
+                        .unwrap(),
+                );
+                let sent = if format == ApiFormat::Openai {
+                    wire.get(field).and_then(Value::as_str)
+                } else {
+                    wire.pointer("/reasoning/effort").and_then(Value::as_str)
+                }
+                .unwrap_or_else(|| panic!("{format:?}/{level}: effort missing from {wire}"));
+                assert!(
+                    allowed.contains(&sent),
+                    "{format:?}/{level}: out-of-enum level {sent} on the wire: {wire}"
+                );
+                if level == "max" {
+                    assert_eq!(sent, "high", "{format:?}: max must map to high");
+                }
+                assert_eq!(wire["stream"], json!(true), "{format:?}: not a stream body");
+            }
+        }
     }
 
     #[test]
@@ -782,19 +873,23 @@ mod tests {
         };
         // Standard Chat: the exact `reasoning_effort` field, its absence on
         // unsupported models, and the report that describes each request.
+        // `max` is not in the Chat enum, so the standard wire carries `high`
+        // (see `standard_level`); every other level is sent verbatim.
         for (model, supported) in [("gpt-5.4", true), ("gpt-4o", false)] {
             let client = client(ProviderKind::OpenAiChat, model, "https://api.openai.com/v1");
             for level in ["low", "medium", "high", "max"] {
                 let config = options(Some(level));
                 let wire = wire_for(&client, &messages, &config);
+                let applied = if level == "max" { "high" } else { level };
                 if supported {
                     assert_eq!(
                         wire_level(ProviderKind::OpenAiChat, &wire).as_deref(),
-                        Some(level)
+                        Some(applied),
+                        "{model}/{level}: {wire}"
                     );
                     assert_eq!(
                         client.effort_report(&config),
-                        EffortReport::Requested(level.into()),
+                        EffortReport::Requested(applied.into()),
                         "{model}/{level}: {wire}"
                     );
                 } else {
@@ -911,7 +1006,8 @@ mod tests {
         );
 
         // Responses: standard Chat/Responses now agree on levels and
-        // unsupported-model behaviour.
+        // unsupported-model behaviour. `max` becomes `high` for the same
+        // enum reason as the Chat wire above.
         for (model, supported) in [("gpt-5.4", true), ("gpt-4o", false)] {
             let client = client(
                 ProviderKind::OpenAiResponses,
@@ -921,10 +1017,12 @@ mod tests {
             for level in ["low", "medium", "high", "max"] {
                 let config = options(Some(level));
                 let wire = wire_for(&client, &messages, &config);
+                let applied = if level == "max" { "high" } else { level };
                 if supported {
                     assert_eq!(
                         wire_level(ProviderKind::OpenAiResponses, &wire).as_deref(),
-                        Some(level)
+                        Some(applied),
+                        "{model}/{level}: {wire}"
                     );
                     assert_eq!(
                         wire.pointer("/reasoning/summary"),
@@ -933,7 +1031,8 @@ mod tests {
                     );
                     assert_eq!(
                         client.effort_report(&config),
-                        EffortReport::Requested(level.into())
+                        EffortReport::Requested(applied.into()),
+                        "{model}/{level}: {wire}"
                     );
                 } else {
                     assert!(
@@ -990,13 +1089,21 @@ mod tests {
         ] {
             let client = client(kind, model, base);
             for level in ["low", "medium", "high", "max"] {
+                // `max` is an application-level choice: only Opus 4.6 declares
+                // `max_effort` on the Anthropic-family wires, so every other
+                // model receives the highest level it advertised (`high`).
+                let applied = if level == "max" && !model.contains("opus-4-6") {
+                    "high"
+                } else {
+                    level
+                };
                 let config = options(Some(level));
                 let wire = wire_for(&client, &messages, &config);
-                assert_eq!(wire_level(kind, &wire).as_deref(), Some(level), "{wire}");
+                assert_eq!(wire_level(kind, &wire).as_deref(), Some(applied), "{wire}");
                 assert_eq!(wire_budget(kind, &wire), None, "{wire}");
                 assert_eq!(
                     client.effort_report(&config),
-                    EffortReport::Requested(level.into())
+                    EffortReport::Requested(applied.into())
                 );
             }
             let none = options(Some("none"));

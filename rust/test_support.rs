@@ -98,7 +98,15 @@ fn candidates() -> Vec<PathBuf> {
 
 fn checked_root(candidate: &Path) -> Result<PathBuf, String> {
     let absolute = std::path::absolute(candidate).map_err(|error| error.to_string())?;
-    if inside_git_repository(&absolute).map_err(|error| error.to_string())? {
+    // Sandboxed hosts (an AppContainer or a path-filtering agent sandbox) can
+    // make the checkout the only writable location while still refusing the
+    // ordinary `%TEMP%`. On those hosts the outside-repository property is
+    // impossible to satisfy, so an explicit opt-in lets the harness use a
+    // checkout-local scratch root. The default keeps the CI guarantee: a root
+    // inside a repository is still rejected unless the operator asks for it.
+    let allow_inside_repo = std::env::var_os("CLAUDEX_TEST_ROOT_ALLOW_INSIDE_REPO")
+        .is_some_and(|value| value == "1" || value == "true");
+    if !allow_inside_repo && inside_git_repository(&absolute).map_err(|error| error.to_string())? {
         return Err("inside a git repository".to_owned());
     }
     writable(&absolute)?;
