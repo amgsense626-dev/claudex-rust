@@ -269,7 +269,36 @@ impl LiveBand {
             && self.text.raw().trim().is_empty()
             && self.draft.is_empty();
         if placeholder {
-            rows.push(super::ui::design::streaming_placeholder(&self.theme));
+            // `truncate_to_width` is also required for the first-token
+            // placeholder. Unlike streamed Markdown it bypasses the normal
+            // wrapped-row layout, so a narrow terminal could soft-wrap this
+            // single logical row while `visible` still counted one. TurnFinished
+            // would then erase one row too few and leave the wrapped tail in
+            // scrollback.
+            let placeholder = super::ui::design::streaming_placeholder(&self.theme);
+            let mut remaining = width;
+            let mut spans = Vec::new();
+            for span in placeholder.spans {
+                if remaining == 0 {
+                    break;
+                }
+                let source = span.content.as_ref();
+                let source_width = super::band_width(source);
+                let text = if source_width > remaining {
+                    truncate_to_width(source, remaining)
+                } else {
+                    source.to_owned()
+                };
+                let used = super::band_width(&text);
+                if !text.is_empty() {
+                    spans.push(Span::styled(text, span.style));
+                }
+                remaining = remaining.saturating_sub(used);
+                if used < source_width {
+                    break;
+                }
+            }
+            rows.push(Line::from(spans));
         }
         // Mark the last streamed row while the turn is live. The cursor only
         // paints in a free trailing cell, so a row that exactly fills the width
@@ -396,6 +425,50 @@ mod tests {
         band.turn_chrome = Some(TurnChrome::new(&state, now));
         band.set_tail(&mut Vec::new(), tail).unwrap();
         band
+    }
+
+    #[test]
+    fn narrow_first_token_placeholder_erases_cleanly_after_a_tool_finishes() {
+        let now = Instant::now();
+        let width = 8;
+        let mut band = LiveBand::with_rows(width, 4);
+        band.theme = theme::Theme::from_name("dark");
+        band.set_frame(TurnFrame {
+            show_status: true,
+            tip: None,
+            spinner: 0,
+            verb: "Working".into(),
+            interrupt_key: "esc".into(),
+            started_at: now,
+            ticked_at: now,
+        });
+        band.begin_tool("tool0", "Bash", now);
+        band.finish_tool("tool0");
+        band.refresh_footer(now);
+
+        let mut output = Vec::new();
+        band.repaint_at(&mut output, colour::LEVEL_NONE).unwrap();
+        let rows = band.block_rows();
+        assert_eq!(
+            rows.first().map(String::as_str),
+            Some("● waiti…"),
+            "{rows:?}"
+        );
+        assert!(
+            rows.iter().all(|row| band_width(row) <= usize::from(width)),
+            "the placeholder must occupy one terminal row: {rows:?}"
+        );
+        assert_eq!(band.visible_rows(), rows.len());
+
+        output.clear();
+        band.apply(&mut output, &TurnEvent::TurnFinished).unwrap();
+        let erase = String::from_utf8(output).unwrap();
+        assert!(
+            erase.contains("\u{1b}[J"),
+            "the finish must clear the placeholder viewport: {erase:?}"
+        );
+        assert_eq!(band.visible_rows(), 0);
+        assert!(band.block_rows().is_empty());
     }
 
     #[test]
