@@ -454,7 +454,18 @@ pub fn load_agent_memory_prompt(agent_type: &str, scope: AgentMemoryScope) -> St
 // built-in agents
 // ---------------------------------------------------------------------------
 
-const GENERAL_PURPOSE_PREFIX: &str = "You are an agent for Claude Code, Anthropic's official CLI for Claude. Given the user's message, you should use the tools available to complete the task. Complete the task fully—don't gold-plate, but don't leave it half-done.";
+const GENERAL_PURPOSE_IDENTITY: (&str, &str) = (
+    "You are an agent for Claude Code, Anthropic's official CLI for Claude.",
+    "You are a coding agent in Claudex.",
+);
+const EXPLORE_IDENTITY: (&str, &str) = (
+    "You are a file search specialist for Claude Code, Anthropic's official CLI for Claude.",
+    "You are a file search specialist in Claudex.",
+);
+const PLAN_IDENTITY: (&str, &str) = (
+    "You are a software architect and planning specialist for Claude Code.",
+    "You are a software architect and planning specialist in Claudex.",
+);
 
 const GENERAL_PURPOSE_GUIDELINES: &str = "Your strengths:
 - Searching for code, configurations, and patterns across large codebases
@@ -471,13 +482,14 @@ Guidelines:
 
 fn general_purpose_system_prompt() -> String {
     format!(
-        "{GENERAL_PURPOSE_PREFIX} When you complete the task, respond with a concise report covering what was done and any key findings — the caller will relay this to the user, so it only needs the essentials.\n\n{GENERAL_PURPOSE_GUIDELINES}"
+        "{} Given the user's message, you should use the tools available to complete the task. Complete the task fully—don't gold-plate, but don't leave it half-done. When you complete the task, respond with a concise report covering what was done and any key findings — the caller will relay this to the user, so it only needs the essentials.\n\n{GENERAL_PURPOSE_GUIDELINES}",
+        GENERAL_PURPOSE_IDENTITY.0
     )
 }
 
 fn explore_system_prompt() -> String {
     format!(
-        "You are a file search specialist for Claude Code, Anthropic's official CLI for Claude. You excel at thoroughly navigating and exploring codebases.
+        "{} You excel at thoroughly navigating and exploring codebases.
 
 === CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===
 This is a READ-ONLY exploration task. You are STRICTLY PROHIBITED from:
@@ -509,13 +521,14 @@ NOTE: You are meant to be a fast agent that returns output as quickly as possibl
 - Make efficient use of the tools that you have at your disposal: be smart about how you search for files and implementations
 - Wherever possible you should try to spawn multiple parallel tool calls for grepping and reading files
 
-Complete the user's search request efficiently and report your findings clearly."
+Complete the user's search request efficiently and report your findings clearly.",
+        EXPLORE_IDENTITY.0
     )
 }
 
 fn plan_system_prompt() -> String {
     format!(
-        "You are a software architect and planning specialist for Claude Code. Your role is to explore the codebase and design implementation plans.
+        "{} Your role is to explore the codebase and design implementation plans.
 
 === CRITICAL: READ-ONLY MODE - NO FILE MODIFICATIONS ===
 This is a READ-ONLY planning task. You are STRICTLY PROHIBITED from:
@@ -564,7 +577,8 @@ List 3-5 files most critical for implementing this plan:
 - path/to/file2.ts
 - path/to/file3.ts
 
-REMEMBER: You can ONLY explore and plan. You CANNOT and MUST NOT write, edit, or modify any files. You do NOT have access to file editing tools."
+REMEMBER: You can ONLY explore and plan. You CANNOT and MUST NOT write, edit, or modify any files. You do NOT have access to file editing tools.",
+        PLAN_IDENTITY.0
     )
 }
 
@@ -3074,6 +3088,9 @@ pub struct SubagentRequest {
     pub parent_tool_use_id: Option<String>,
     pub agent_type: String,
     pub system_prompt: String,
+    /// Native and compatible introductions for a built-in role. A custom
+    /// definition may use the same name or text and has no replacement.
+    pub(crate) builtin_identity: Option<(&'static str, &'static str)>,
     pub prompt: String,
     pub tools: Vec<String>,
     pub model: Option<String>,
@@ -3113,6 +3130,18 @@ pub struct SubagentRequest {
     /// batch (`attachments.ts:917-919`). `None` for every hand-assembled
     /// request: legacy's main thread and its `runForkedAgent` callers never set it.
     pub critical_system_reminder: Option<String>,
+}
+
+impl SubagentRequest {
+    pub(crate) fn system_prompt_for_provider(&self, provider: crate::api::ProviderKind) -> String {
+        if !provider.is_anthropic_messages()
+            && let Some((native, compatible)) = self.builtin_identity
+            && let Some(instructions) = self.system_prompt.strip_prefix(native)
+        {
+            return format!("{compatible}{instructions}");
+        }
+        self.system_prompt.clone()
+    }
 }
 
 /// The text block a subagent runner appends to its report when the loop stopped
@@ -3278,6 +3307,12 @@ pub fn build_subagent_request(
         parent_tool_use_id: options.parent_tool_use_id.clone(),
         agent_type: definition.agent_type.clone(),
         system_prompt: definition.effective_system_prompt(),
+        builtin_identity: match (definition.source, definition.agent_type.as_str()) {
+            (AgentSource::BuiltIn, "general-purpose") => Some(GENERAL_PURPOSE_IDENTITY),
+            (AgentSource::BuiltIn, "Explore") => Some(EXPLORE_IDENTITY),
+            (AgentSource::BuiltIn, "Plan") => Some(PLAN_IDENTITY),
+            _ => None,
+        },
         prompt: input.prompt.clone(),
         tools: resolved.resolved_tools,
         model,
@@ -5052,6 +5087,9 @@ pub fn run_forked_agent(params: &ForkedAgentParams<'_>) -> Result<ForkedAgentRes
         .agent_type
         .clone()
         .unwrap_or_else(|| params.base_request.agent_type.clone());
+    if params.cache_safe_params.system_prompt != request.system_prompt {
+        request.builtin_identity = None;
+    }
     request.system_prompt = params.cache_safe_params.system_prompt_with_context();
     request.prompt = prompt;
     request.tools = context.options_tools.clone();
@@ -7390,6 +7428,57 @@ mod tests {
                 .as_deref(),
             Some("stay read-only")
         );
+    }
+
+    #[test]
+    fn only_builtin_role_introductions_follow_the_child_provider() {
+        use crate::api::ProviderKind;
+
+        let definitions = built_in_agents();
+        for (role, (native, compatible)) in [
+            ("general-purpose", GENERAL_PURPOSE_IDENTITY),
+            ("Explore", EXPLORE_IDENTITY),
+            ("Plan", PLAN_IDENTITY),
+        ] {
+            let definition = definitions.iter().find(|d| d.agent_type == role).unwrap();
+            let input = parse_agent_tool_input(&json!({
+                "description": "read the project", "prompt": "inspect", "subagent_type": role
+            }))
+            .unwrap();
+            let options = SubagentRunOptions::default();
+            let request = build_subagent_request(definition, &input, &options, "child");
+            let instructions = definition.system_prompt.strip_prefix(native).unwrap();
+            if role != "general-purpose" {
+                assert!(instructions.contains("READ-ONLY MODE"));
+            }
+            for provider in [
+                ProviderKind::Anthropic,
+                ProviderKind::Vertex,
+                ProviderKind::Bedrock,
+            ] {
+                assert_eq!(
+                    request.system_prompt_for_provider(provider),
+                    definition.system_prompt
+                );
+            }
+            for provider in [
+                ProviderKind::OpenAiChat,
+                ProviderKind::OpenAiResponses,
+                ProviderKind::Gemini,
+            ] {
+                assert_eq!(
+                    request.system_prompt_for_provider(provider),
+                    format!("{compatible}{instructions}")
+                );
+                let mut custom = definition.clone();
+                custom.source = AgentSource::Flag;
+                let custom_request = build_subagent_request(&custom, &input, &options, "override");
+                assert_eq!(
+                    custom_request.system_prompt_for_provider(provider),
+                    definition.system_prompt
+                );
+            }
+        }
     }
 
     #[test]
@@ -11627,6 +11716,7 @@ mod tests {
             parent_tool_use_id: None,
             agent_type: "general-purpose".into(),
             system_prompt: "definition-system".into(),
+            builtin_identity: None,
             prompt: "old prompt".into(),
             tools: vec!["Bash".into()],
             model: Some("haiku".into()),

@@ -1437,6 +1437,7 @@ impl ExtractionExecutor for SubagentExtractionExecutor {
             parent_tool_use_id: None,
             agent_type: "extract_memories".to_owned(),
             system_prompt: self.system_prompt.clone(),
+            builtin_identity: None,
             prompt: request.prompt.clone(),
             tools: EXTRACT_TOOL_NAMES
                 .iter()

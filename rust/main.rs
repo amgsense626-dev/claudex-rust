@@ -4408,6 +4408,7 @@ impl auto_dream::DreamExecutor for DreamChildExecutor {
             parent_tool_use_id: None,
             agent_type: "dream".to_owned(),
             system_prompt: self.system_prompt.clone(),
+            builtin_identity: None,
             prompt: fire.prompt.clone(),
             // `createAutoMemCanUseTool` pins Read/Grep/Glob unrestricted and
             // Bash read-only; the model sees exactly this pool.
@@ -6899,6 +6900,7 @@ fn handle_action(
                     parent_tool_use_id: None,
                     agent_type: "session-memory".into(),
                     system_prompt: "Update only the supplied session-memory file.".into(),
+                    builtin_identity: None,
                     prompt: request.prompt,
                     tools: vec!["Edit".into()],
                     model: None,
@@ -20886,6 +20888,7 @@ fn maybe_run_session_memory(
             parent_tool_use_id: None,
             agent_type: "session-memory".to_owned(),
             system_prompt: system_prompt.clone(),
+            builtin_identity: None,
             prompt: request.prompt.clone(),
             // Legacy's `createMemoryFileCanUseTool` allows the `Edit` tool on
             // exactly the memory path and denies everything else. The `tools`

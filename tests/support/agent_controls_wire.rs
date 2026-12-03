@@ -228,6 +228,18 @@ fn agent_controls_explicit_tier_uses_only_its_current_profile() {
         json!({"modelSelection":{"balance":{"providerId":"lab", "model":"Lab/Balance.v3"}}});
     let requests = chat_exchange_with_settings(&[], &[], input, settings);
     assert_chat(&requests[1], "Lab/Balance.v3", true, None);
+    let system = requests[1]["messages"][0]["content"].as_str().unwrap();
+    assert!(system.starts_with("You are a coding agent in Claudex."));
+    assert!(system.contains("Complete the task fully"));
+}
+
+#[test]
+fn a_custom_agent_shadowing_a_builtin_keeps_its_identity_on_chat() {
+    let prompt = "You are an agent for Claude Code, Anthropic's official CLI for Claude.\nUser-defined role and wording.";
+    let agents =
+        json!({"general-purpose": {"description": "Team reviewer", "prompt": prompt}}).to_string();
+    let requests = chat_exchange(&["--agents", &agents], &[], args("general-purpose"));
+    assert_eq!(requests[1]["messages"][0]["content"], prompt);
 }
 
 #[test]

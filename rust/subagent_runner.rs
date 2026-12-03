@@ -1428,7 +1428,9 @@ impl SubagentRunnerImpl {
         if !request.system_prompt.trim().is_empty() {
             messages.push(RichMessage {
                 role: "system".into(),
-                content: vec![ContentBlock::Text(request.system_prompt.clone())],
+                content: vec![ContentBlock::Text(
+                    request.system_prompt_for_provider(client.provider()),
+                )],
                 is_meta: None,
             });
         }
@@ -3954,6 +3956,7 @@ mod tests {
             parent_tool_use_id: None,
             agent_type: "general-purpose".to_owned(),
             system_prompt: "You are a subagent.".to_owned(),
+            builtin_identity: None,
             prompt: prompt.to_owned(),
             tools: vec!["Read".to_owned()],
             model: None,

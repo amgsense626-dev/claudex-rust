@@ -956,6 +956,7 @@ mod tests {
             parent_tool_use_id: None,
             agent_type: "general-purpose".to_owned(),
             system_prompt: String::new(),
+            builtin_identity: None,
             prompt: "p".to_owned(),
             tools: Vec::new(),
             model: None,
