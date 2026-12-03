@@ -499,8 +499,18 @@ fn fresh_start_without_api_or_model_opens_the_composer() {
         composer_row(view, '❯', "")
     });
     session.write_input(b"hi\r").unwrap();
+    let login_hint = "Not logged in · Please run /login";
     capture.wait(&mut session, "turn-local credential prompt", |view| {
-        view.contains("Not logged in") && view.contains("/login")
+        view.contains(login_hint) && composer_row(view, '❯', "")
+    });
+    session.write_input(b"x").unwrap();
+    let idle = capture.wait(&mut session, "editable unconfigured composer", |view| {
+        composer_row(view, '❯', "x")
+    });
+    assert_eq!(idle.matches(login_hint).count(), 1, "{idle}");
+    session.write_input(b"\x7f").unwrap();
+    capture.wait(&mut session, "draft cleared", |view| {
+        composer_row(view, '❯', "")
     });
     let (_, code) = quit_with_exit_command(&mut session, capture.bytes);
     assert_eq!(code, 0);

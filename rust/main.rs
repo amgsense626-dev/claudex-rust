@@ -5989,9 +5989,8 @@ mod turn_credential_tests {
 
 /// Refuse a turn with legacy's unauthenticated text and exit semantics.
 ///
-/// TUI: record the user row and the assistant line legacy paints
-/// (`Not logged in · Please run /login`), then return Ok so the REPL keeps
-/// running. Headless: reuse the existing legacy headless terminal emitter
+/// The TUI commits the local answer to scrollback and returns to the composer.
+/// Headless callers use the existing legacy terminal emitter
 /// (`-p` text prints the line and exits 1; stream-json emits the synthetic
 /// `assistant` + terminal `result`), which `main()` maps to a silent rc 1 via
 /// `HeadlessUnauthenticated`.
@@ -6001,7 +6000,9 @@ fn refuse_turn(options: &Options, state: &SessionState, prompt: &str) -> Result<
             tty::report_system_result(auth::NOT_LOGGED_IN_MESSAGE);
         } else {
             tty::record_scrollback_entry(tty::TranscriptEntry::user(prompt.to_owned()));
-            tty::record_transcript(tty::TranscriptEntry::assistant(
+            tty::report_turn_event(tty::TurnEvent::TurnFinished);
+            tty::write_interactive_answer(auth::NOT_LOGGED_IN_MESSAGE, &mut io::stdout())?;
+            tty::record_scrollback_entry(tty::TranscriptEntry::assistant(
                 auth::NOT_LOGGED_IN_MESSAGE.to_owned(),
             ));
         }
