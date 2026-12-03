@@ -1017,6 +1017,11 @@ fn effort_status_shows_the_last_response_usage_without_sending_a_query() {
                 "choices": [{"message": {"role": "assistant", "content": "RECEIPT-READY"}, "finish_reason": "stop"}],
                 "usage": {"completion_tokens": 112, "completion_tokens_details": {"reasoning_tokens": 0}}
             })),
+            ScriptedReply {
+                status: "400 Bad Request",
+                request_id: None,
+                body: serde_json::json!({"error": {"message": "REJECTED-BEFORE-OUTPUT"}}),
+            },
         ],
     );
     let (cwd, config) = fixture("effort-response-usage", &server.address);
@@ -1059,6 +1064,13 @@ fn effort_status_shows_the_last_response_usage_without_sending_a_query() {
     assert_eq!(recorded["reasoning_tokens"], 4550);
     assert_eq!(recorded["output_tokens"], 8159);
     assert_eq!(std::fs::read_to_string(cwd.join("receipt.txt")).unwrap(), "saved");
+    // An HTTP rejection supplies no new response usage. Query status for the
+    // first time after the error so a stale status screen cannot satisfy it.
+    submit(&mut session, &mut cap, "Try the unavailable request");
+    live_request(&server, &mut session, &mut cap, "rejected request");
+    cap.wait(&mut session, "request rejected before output", |view| {
+        view.contains("REJECTED-BEFORE-OUTPUT") && composer_row(view, '❯', "")
+    });
     submit(&mut session, &mut cap, "/effort status");
     cap.wait(
         &mut session,

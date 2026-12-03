@@ -12522,10 +12522,13 @@ fn ask_with_cancel_and_sdk_permission(
                 &mut rollback_len,
             )
         } else {
-            registry.prompt_usage = Default::default();
             client
                 .send_cancelable(&registry.request_messages(messages), &cancel)
                 .and_then(|answer| {
+                    // This text-only path returns no provider usage with the answer.
+                    registry.last_usage = None;
+                    registry.last_input_tokens = None;
+                    registry.prompt_usage = Default::default();
                     let mut history = session::reconcile_rich_history(
                         &messages[..messages.len() - 1],
                         &registry.history,
@@ -21444,7 +21447,7 @@ fn ask_rich(
     // present rather than omitted (PROTO-013).
     initial_stats.permission_denials = Some(Vec::new());
     let mut tx = OutputTransaction::with_stats(writer, &mut stdout, initial_stats);
-    registry.prompt_usage = Default::default();
+    let mut prompt_usage = tokens::PromptOutputUsage::default();
     let outcome = (|| -> Result<()> {
         // Legacy enforces `maxTurns` only when the caller supplied it. With no
         // ceiling the loop ends when the model stops requesting tools. Schema
@@ -21897,7 +21900,8 @@ fn ask_rich(
                 }
             };
             let mut turn = turn;
-            registry.prompt_usage.record(turn.usage.as_ref());
+            prompt_usage.record(turn.usage.as_ref());
+            registry.prompt_usage = prompt_usage;
             if let Some(live) = &registry.live_controls {
                 live.effort.record_usage(turn.usage.as_ref(), registry.prompt_usage);
             }
