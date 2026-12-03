@@ -1502,7 +1502,7 @@ impl SubagentRunnerImpl {
             );
             let mut request_messages =
                 crate::tool_discovery::request_history(&messages, search_enabled);
-            final_answer.prepare(&mut request_messages, &mut options);
+            final_answer.prepare(&mut request_messages, &mut options, total_tool_use_count > 0);
             // `query.ts:381-392` for the child: apply the per-message budget to
             // the REQUEST copy. Never to `messages` (and therefore never to the
             // transcript), because legacy keeps the original bytes on disk and

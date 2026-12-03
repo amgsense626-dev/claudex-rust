@@ -1627,7 +1627,7 @@ fn max_effort_recovers_a_reasoning_only_chat_response_without_saving_an_empty_re
         assert_eq!(request_body(request)["reasoning_effort"], "max");
     }
     let retry = request_body(&requests[1]);
-    assert!(retry.get("tools").is_none());
+    assert_eq!(retry["tools"], request_body(&requests[0])["tools"]);
     assert!(
         retry
             .to_string()
@@ -1768,6 +1768,108 @@ fn chat_cut_reply(mut calls: Vec<Value>, finish: &str, stream: bool) -> Reply {
             json!({"choices":[{"message":{"tool_calls":calls}, "finish_reason":finish}]})
                 .to_string(),
         )
+    }
+}
+
+#[test]
+fn reasoning_only_recovery_can_make_the_first_write_and_protects_a_completed_write() {
+    for (write_first, effort, stop) in [(false, "max", "length"), (true, "high", "stop")] {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str| {
+            chat_cut_reply(
+                vec![chat_cut_write(
+                    name,
+                    &json!({"file_path":name, "content":"<title>Saved</title>"}).to_string(),
+                )],
+                "tool_calls",
+                false,
+            )
+        };
+        let thinking = Reply::ok(
+            json!({"choices":[{
+                "message":{"content":null,"reasoning_content":"private-draft-sentinel"},
+                "finish_reason":stop
+            }]})
+            .to_string(),
+        );
+        let replies = if write_first {
+            vec![write("page.html"), thinking, write("duplicate.html")]
+        } else {
+            vec![thinking, write("page.html"), Reply::ok(response("Saved."))]
+        };
+        let (url, rx, server) = fixture(replies);
+        let legacy = dir.path().join("legacy");
+        let output = cli_raw(
+            dir.path(),
+            &[
+                "--api-format",
+                "openai",
+                "--model",
+                "fixture",
+                "--base-url",
+                &url,
+                "--effort",
+                effort,
+                "--thinking",
+                "adaptive",
+                "--tools",
+                "Write",
+                "--allowed-tools",
+                "Write",
+                "--strict-mcp-config",
+                "--no-session-persistence",
+                "-p",
+                "Create page.html and confirm.",
+            ],
+            &[
+                ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
+                ("CLAUDE_CODE_EFFORT_LEVEL", effort),
+                ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+                ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+                ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ],
+        );
+        if write_first {
+            assert!(!output.status.success());
+            assert!(
+                stderr(&output).contains("requested another tool"),
+                "{}",
+                stderr(&output)
+            );
+        } else {
+            assert!(output.status.success(), "{}", stderr(&output));
+            assert_eq!(stdout(&output).trim(), "Saved.");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("page.html")).unwrap(),
+            "<title>Saved</title>"
+        );
+        assert!(!dir.path().join("duplicate.html").exists());
+        let requests: Vec<Value> = received(rx, server)
+            .iter()
+            .map(|raw| request_body(raw))
+            .collect();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|body| body["reasoning_effort"] == effort)
+        );
+        let retry = &requests[if write_first { 2 } else { 1 }];
+        assert!(!retry.to_string().contains("private-draft-sentinel"));
+        if write_first {
+            assert!(retry.get("tools").is_none());
+        } else {
+            assert_eq!(retry["tools"], requests[0]["tools"]);
+            assert_eq!(retry["tools"][0]["function"]["name"], "Write");
+        }
+        let receipts = requests[2]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool" && message["tool_call_id"] == "page.html")
+            .count();
+        assert_eq!(receipts, 1);
     }
 }
 

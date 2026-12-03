@@ -2,6 +2,7 @@
 use crate::api::{ContentBlock, ProviderTurn, RichMessage, RichOptions, TurnStatus};
 
 const FINAL_ANSWER_REQUEST: &str = "Please give the user your final answer now, using the information and tool results already available.";
+const CONTINUE_TASK_REQUEST: &str = "Continue the user's task. If you need an available tool to do the work, call it now. Otherwise, give the user your final answer.";
 
 fn has_visible_answer(turn: &ProviderTurn) -> bool {
     turn.content
@@ -31,17 +32,41 @@ pub(crate) enum FinalAnswerRecovery {
 }
 
 impl FinalAnswerRecovery {
-    pub(crate) fn prepare(&self, history: &mut Vec<RichMessage>, options: &mut RichOptions) {
+    pub(crate) fn prepare(
+        &self,
+        history: &mut Vec<RichMessage>,
+        options: &mut RichOptions,
+        has_completed_tools: bool,
+    ) {
         if matches!(self, Self::Requested) {
-            // This instruction belongs only to the retry, never to a saved session.
-            history.push(RichMessage::meta_user(FINAL_ANSWER_REQUEST));
-            options.tools.retain(|tool| tool.name == "StructuredOutput");
-            options.tool_choice = None;
+            // A reasoning-only response can precede the first action. Keep
+            // the original tool selection until this prompt has a tool receipt.
+            let instruction = if has_completed_tools {
+                options.tools.retain(|tool| tool.name == "StructuredOutput");
+                if options.tools.is_empty()
+                    || !matches!(
+                        options.tool_choice.as_deref(),
+                        Some("StructuredOutput" | "none")
+                    )
+                {
+                    options.tool_choice = None;
+                }
+                FINAL_ANSWER_REQUEST
+            } else {
+                CONTINUE_TASK_REQUEST
+            };
+            history.push(RichMessage::meta_user(instruction));
         }
     }
 
     pub(crate) fn allows_call(&self, name: &str, options: &RichOptions) -> bool {
-        !matches!(self, Self::Requested) || options.tools.iter().any(|tool| tool.name == name)
+        !matches!(self, Self::Requested)
+            || (options.tools.iter().any(|tool| tool.name == name)
+                && match options.tool_choice.as_deref() {
+                    None | Some("auto" | "required") => true,
+                    Some("none") => false,
+                    Some(chosen) => chosen == name,
+                })
     }
 
     pub(crate) fn observe(
@@ -183,7 +208,7 @@ mod tests {
         };
         assert!(recovery.observe(&thinking, &options).unwrap());
         let mut wire = vec![RichMessage::user("hi")];
-        recovery.prepare(&mut wire, &mut options);
+        recovery.prepare(&mut wire, &mut options, true);
         assert_eq!(wire.len(), 2);
         assert_eq!(wire[1].is_meta, Some(true));
         assert_eq!(options.reasoning_effort.as_deref(), Some("max"));
@@ -201,6 +226,43 @@ mod tests {
                 .observe(&unexpected, &options)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn recovery_before_any_tool_result_keeps_the_callers_tool_choice() {
+        let retry = FinalAnswerRecovery::Requested;
+        let tools: Vec<_> = ["Read", "Write", "StructuredOutput"]
+            .map(|name| {
+                crate::tools::ToolDefinition::new(name, "", serde_json::json!({"type":"object"}))
+            })
+            .into();
+        for choice in [
+            None,
+            Some("auto"),
+            Some("none"),
+            Some("required"),
+            Some("Read"),
+            Some("StructuredOutput"),
+        ] {
+            let mut options = RichOptions {
+                tools: tools.clone(),
+                tool_choice: choice.map(str::to_owned),
+                ..RichOptions::default()
+            };
+            let mut history = vec![RichMessage::user("create the artifact")];
+            retry.prepare(&mut history, &mut options, false);
+            assert_eq!(options.tool_choice.as_deref(), choice);
+            assert_eq!(options.tools, tools);
+            assert_eq!(history.last().unwrap().is_meta, Some(true));
+            let accepts_any = matches!(choice, None | Some("auto" | "required"));
+            for tool in &tools {
+                assert_eq!(
+                    retry.allows_call(&tool.name, &options),
+                    accepts_any || choice == Some(tool.name.as_str())
+                );
+            }
+            assert!(!retry.allows_call("Unadvertised", &options));
+        }
     }
 
     #[test]

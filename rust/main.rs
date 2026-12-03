@@ -21574,7 +21574,11 @@ fn ask_rich(
             );
             let mut request_history =
                 tool_discovery::request_history(&conversation, registry.search_enabled);
-            final_answer.prepare(&mut request_history, &mut options);
+            final_answer.prepare(
+                &mut request_history,
+                &mut options,
+                last_completed_tool.is_some(),
+            );
             // `applyToolResultBudget(messagesForQuery, contentReplacementState,
             // …, new Set(options.tools.filter(t =>
             // !Number.isFinite(t.maxResultSizeChars)).map(t => t.name))`
