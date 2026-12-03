@@ -3291,16 +3291,22 @@ fn is_resume_only_reminder(text: &str) -> bool {
 /// Legacy rebuilds the skill listing (and, formerly, the companion intro) for the next user
 /// turn on every request; they never appear in a loaded transcript. Returns the
 /// number of blocks removed.
-pub fn strip_resume_only_reminders(history: &mut [RichMessage]) -> usize {
+pub fn strip_resume_only_reminders(history: &mut Vec<RichMessage>) -> usize {
     let mut removed = 0;
-    for message in history.iter_mut() {
+    history.retain_mut(|message| {
         let before = message.content.len();
         message.content.retain(|block| match block {
             ContentBlock::Text(text) => !is_resume_only_reminder(text),
             _ => true,
         });
         removed += before - message.content.len();
-    }
+        // A standalone injected reminder has no row in the visible transcript.
+        // Keeping its empty shell makes replay discard subsequent tool rounds.
+        !(before > 0
+            && message.content.is_empty()
+            && message.role == "user"
+            && message.is_meta == Some(true))
+    });
     removed
 }
 
@@ -12729,6 +12735,30 @@ mod p4c_resume_tests {
                 is_meta: None,
             },
         ]
+    }
+
+    #[test]
+    fn a_standalone_skill_listing_keeps_tools_aligned_on_resume() {
+        let mut session = Session::new(None);
+        session.record_rich_provider(ApiFormat::Openai);
+        session.messages = vec![Message::user("hi"), Message::assistant("probe done".into())];
+        let mut expected = tool_round_history();
+        expected[0] = RichMessage::user("hi");
+        expected[1]
+            .content
+            .insert(0, ContentBlock::Reasoning("reading tool output".into()));
+        session.rich_history = expected.clone();
+        session
+            .rich_history
+            .insert(0, RichMessage::meta_user(SKILLS));
+
+        for _ in 0..2 {
+            assert_eq!(session.prepare_for_resume(), TurnInterruptionState::None);
+            let replay = session
+                .replay_history_for_provider(ApiFormat::Openai)
+                .unwrap();
+            assert_eq!(json!(replay), json!(expected));
+        }
     }
 
     /// PROTO-017: legacy replays 3 turns. The assistant records merge to

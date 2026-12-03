@@ -66,11 +66,15 @@ fn provider(
                 headers,
                 serde_json::from_slice::<Value>(&data[end..end + length]).unwrap(),
             ));
-            let (body, kind) = if requests.last().unwrap().1["stream"] == true {
+            // Only Anthropic replies have a content-block stream. The OpenAI
+            // tool-search scenarios supply their own provider-native JSON replies.
+            let (body, kind) = if requests.last().unwrap().1["stream"] == true
+                && let Some(blocks) = reply["content"].as_array()
+            {
                 let mut events = vec![
                     json!({"type":"message_start","message":{"id":"fixture","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}),
                 ];
-                for (index, block) in reply["content"].as_array().unwrap().iter().enumerate() {
+                for (index, block) in blocks.iter().enumerate() {
                     let mut start = block.clone();
                     if block["type"] == "tool_use" {
                         start["input"] = json!({});
@@ -982,29 +986,31 @@ fn openai_compat_search_call_and_resume_follow_legacy_reference_encoding() {
             assert!(tool_names(body).contains(&"mcp__one__fixture_echo".to_owned()));
             assert!(!body.to_string().contains("defer_loading"));
             assert!(!requests[index].0.contains("anthropic-beta"));
-            let result = if format == "openai" {
-                body["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|m| m["role"] == "tool" && m["tool_call_id"] == "s1")
-                    .unwrap()["content"]
-                    .as_str()
-                    .unwrap()
-            } else {
-                body["input"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|m| m["type"] == "function_call_output" && m["call_id"] == "s1")
-                    .unwrap()["output"]
-                    .as_str()
-                    .unwrap()
+            let result = |id: &str| {
+                let value = if format == "openai" {
+                    body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+                        .and_then(|m| m["content"].as_str())
+                } else {
+                    body["input"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|m| m["type"] == "function_call_output" && m["call_id"] == id)
+                        .and_then(|m| m["output"].as_str())
+                };
+                value.unwrap_or_else(|| panic!("{format} request {index} lost tool result {id}"))
             };
             assert_eq!(
-                result,
+                result("s1"),
                 r#"[{"type":"tool_reference","tool_name":"mcp__one__fixture_echo"}]"#
             );
+            if index >= 2 {
+                assert_eq!(result("m1"), r#"[{"type":"text","text":"one:payload"}]"#);
+            }
         }
         let persisted = std::fs::read_to_string(
             dir.path()
