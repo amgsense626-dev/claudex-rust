@@ -4,8 +4,8 @@
 //!
 //! Legacy's advertised text is `tool.prompt()`
 //! (`src/utils/api.ts:169-178` → `await tool.prompt({…})`), and what Rust sends is
-//! `ToolDefinition::description` forwarded verbatim by `providers.rs` (`schema()`
-//! hands `&tool.description` to every adapter). Two indirections, so a unit test on
+//! `ToolDefinition::description` on Anthropic and an optional tool-supplied brief
+//! on the OpenAI function-calling providers. Two indirections, so a unit test on
 //! the constant proves the constant, not the request. Every assertion here therefore
 //! reads the `tools[]` array out of a real request body an in-process mock provider
 //! received — the same shape `tests/tool_pool_fixture.rs` uses, and the same method
@@ -86,12 +86,12 @@ const FIXED_BY_THIS_LANE: [&str; 4] = ["Read", "Edit", "Write", "Grep"];
 /// The byte figures that were wrong when this fixture was written:
 ///   EnterPlanMode   89 -> 4022   ExitPlanMode   51 -> 1849
 ///   EnterWorktree   91 -> 1337   ExitWorktree   93 -> 1929   Skill  668 -> 1272
-const FIXED_BY_LANE_R62: [&str; 5] = [
+// Skill now follows the user's explicit tool preference; it has its own wire assertions.
+const FIXED_BY_LANE_R62: [&str; 4] = [
     "EnterPlanMode",
     "ExitPlanMode",
     "EnterWorktree",
     "ExitWorktree",
-    "Skill",
 ];
 
 /// A tool whose advertised text is faithful but whose exact bytes depend on the agent
@@ -128,8 +128,8 @@ struct RosterDependent {
 /// guard. It became a length-and-head guard instead, keeping the anti-silence purpose
 /// (`reason`-style prose lives in the failure text) without asserting environment-dependent
 /// bytes. `EnterPlanMode`, `ExitPlanMode`, `EnterWorktree`, `ExitWorktree` and `Skill`
-/// left the old list when r62-toolface landed them byte-exact; they are roster-independent
-/// and so stay in `FIXED_BY_LANE_R62`, compared byte-equal.
+/// left the old list when r62-toolface landed them byte-exact. The four mode/worktree
+/// descriptions remain byte-equal. `Skill` now honors the user's skill preference.
 const ROSTER_DEPENDENT: [RosterDependent; 1] = [RosterDependent {
     name: "Agent",
     head: "Launch a new agent to handle complex, multi-step tasks autonomously.",
@@ -342,16 +342,23 @@ fn read_request(socket: &mut TcpStream) -> Result<Value, String> {
         .map_err(|error| format!("request body is not JSON: {error}"))
 }
 
-fn anthropic_reply(socket: &mut TcpStream) {
-    let body = json!({
-        "id": "msg_1",
-        "type": "message",
-        "role": "assistant",
-        "model": "fixture",
-        "content": [{"type": "text", "text": "description probe done"}],
-        "stop_reason": "end_turn",
-        "usage": {"input_tokens": 1, "output_tokens": 1},
-    })
+fn reply(socket: &mut TcpStream, format: &str) {
+    let body = match format {
+        "anthropic" => json!({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "fixture",
+            "content": [{"type": "text", "text": "description probe done"}],
+            "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1}
+        }),
+        "openai" => json!({
+            "id": "chat_1", "choices": [{"index": 0, "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "description probe done"}}]
+        }),
+        "openai-responses" => json!({
+            "id": "resp_1", "status": "completed", "output": [{"type": "message",
+                "role": "assistant", "content": [{"type": "output_text", "text": "description probe done"}]}]
+        }),
+        other => panic!("unsupported provider format {other}"),
+    }
     .to_string();
     write!(
         socket,
@@ -412,6 +419,14 @@ fn names_and_descriptions(request: &Value) -> WireTools {
 /// pins all three off. Inherited values would change membership and the coverage
 /// assertion would then compare two different cells.
 fn wire() -> (tempfile::TempDir, WireTools) {
+    wire_with("anthropic", &[], &[])
+}
+
+fn wire_with(
+    format: &'static str,
+    extra_args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> (tempfile::TempDir, WireTools) {
     let dir = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -445,7 +460,7 @@ fn wire() -> (tempfile::TempDir, WireTools) {
                             // Answer every request so a client that asks twice can still
                             // finish; the FIRST body is the one asserted, i.e. the initial
                             // advertise of the whole tool set.
-                            anthropic_reply(&mut socket);
+                            reply(&mut socket, format);
                             if first.is_none() {
                                 first = Some(request);
                             }
@@ -500,14 +515,16 @@ fn wire() -> (tempfile::TempDir, WireTools) {
         // reads the same variable, so this drives the shipped override rather than
         // bypassing it.
         .env("CLAUDE_CODE_OVERRIDE_DATE", "2026-10-16")
+        .envs(extra_env.iter().copied())
         .args([
             "--api-format",
-            "anthropic",
+            format,
             "--base-url",
             &url,
             "--model",
             "fixture",
         ])
+        .args(extra_args)
         .args(["-p", "describe yourself"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -573,8 +590,7 @@ fn golden_is_non_empty_and_covers_the_advertised_set() {
     );
 }
 
-/// The eight already-faithful tools, the four `mod.rs` abbreviations, and the five
-/// abbreviations lane r62-toolface landed: exact equality against the golden row.
+/// Check the tools that retain their native legacy instructions byte-for-byte.
 #[test]
 fn advertised_descriptions_equal_the_legacy_capture() {
     let rows = golden_rows();
@@ -610,6 +626,49 @@ fn advertised_descriptions_equal_the_legacy_capture() {
                 got.as_bytes().len()
             );
         }
+    }
+    assert_skill_respects_user_preference(&map);
+}
+
+fn assert_skill_respects_user_preference(tools: &WireTools) {
+    let skill = tools.get("Skill").expect("Skill advertised");
+    assert!(skill.contains("when the user requests it or when its instructions fit the task"));
+    assert!(skill.contains("If the user forbids skills, skip this tool"));
+    assert!(skill.contains("<command-name>"));
+    assert!(!skill.contains("BLOCKING REQUIREMENT"));
+}
+
+#[test]
+fn function_calling_descriptions_follow_the_selected_tools_and_live_agent_roster() {
+    let selected = ["Agent", "Read", "Skill", "TodoWrite", "Write"];
+    let expected: BTreeSet<String> = selected.iter().map(|name| (*name).into()).collect();
+    let roster = r#"{"wire-reader":{"description":"Describe a local fixture","prompt":"Inspect the fixture","tools":["Read"]}}"#;
+    for format in ["openai", "openai-responses"] {
+        let (_dir, tools) = wire_with(
+            format,
+            &[
+                "--agents",
+                roster,
+                "--tools",
+                &selected.join(","),
+                "--strict-mcp-config",
+            ],
+            &[
+                ("CLAUDE_CODE_AGENT_LIST_IN_MESSAGES", "1"),
+                ("ENABLE_TOOL_SEARCH", "0"),
+            ],
+        );
+        assert_eq!(tools.names(), expected, "{format} tool selection");
+        let agent = tools.get("Agent").unwrap();
+        assert!(
+            agent.contains("wire-reader: Describe a local fixture (Tools: Read)"),
+            "{agent}"
+        );
+        assert!(!agent.contains("greeting-responder"));
+        let todo = tools.get("TodoWrite").unwrap();
+        assert!(todo.contains("in_progress"));
+        assert!(!todo.contains("<reasoning>"));
+        assert_skill_respects_user_preference(&tools);
     }
 }
 

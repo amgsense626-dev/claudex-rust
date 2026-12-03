@@ -2702,13 +2702,12 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     // the already-built Agent description with the same live roster used for
     // dispatch, so custom rows are advertised on the wire (tool-001).
     let prompt_roster = tools::agent_prompt_roster(&active_agents, &[], None, &[]);
-    let description = tools::agent_prompt_description(&prompt_roster);
     if let Some(agent) = registry
         .definitions
         .iter_mut()
         .find(|definition| definition.name == tools::AGENT_TOOL_NAME)
     {
-        agent.description = description;
+        tools::set_agent_tool_roster(agent, &prompt_roster);
     }
     // Apply the selected agent exactly where legacy does: persist
     // `agent-setting` for the next resume, take the custom agent's prompt for

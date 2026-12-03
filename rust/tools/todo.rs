@@ -428,6 +428,7 @@ pub(crate) fn definition() -> super::ToolDefinition {
             "additionalProperties": false
         }),
     )
+    .with_function_description("Track complex or explicitly requested tasks by replacing the session's todo list. Skip this tool for a single straightforward action or a conversational reply. Give each item an imperative content and a present-continuous activeForm. Keep one item in_progress while working, mark completed work promptly, and leave unfinished work open. Remove obsolete items when updating the list.")
 }
 
 #[cfg(test)]

@@ -259,6 +259,22 @@ fn schema(tool: &ToolDefinition) -> Result<(&str, &str, &Value)> {
     }
     Ok((&tool.name, &tool.description, &tool.input_schema))
 }
+
+fn function_schemas(tools: &[ToolDefinition], chat: bool) -> Result<Vec<Value>> {
+    tools
+        .iter()
+        .map(|tool| {
+            let (name, original, parameters) = schema(tool)?;
+            let description = tool.function_description.as_deref().unwrap_or(original);
+            Ok(if chat {
+                json!({"type":"function", "function":{"name":name, "description":description, "parameters":parameters}})
+            } else {
+                json!({"type":"function", "name":name, "description":description, "parameters":parameters})
+            })
+        })
+        .collect()
+}
+
 fn choice(options: &RichOptions, kind: ProviderKind) -> Result<Option<Value>> {
     let Some(value) = options.tool_choice.as_deref() else {
         return Ok(None);
@@ -2506,7 +2522,7 @@ impl ProviderAdapter for Chat {
         }
         let mut body = json!({"model":model,"max_tokens":max_tokens,"messages":wire});
         if !options.tools.is_empty() {
-            body["tools"] = Value::Array(options.tools.iter().map(|tool| {let (name,description,input) = schema(tool)?; Ok(json!({"type":"function","function":{"name":name,"description":description,"parameters":input}}))}).collect::<Result<Vec<_>>>()?);
+            body["tools"] = Value::Array(function_schemas(&options.tools, true)?);
         }
         if let Some(c) = choice(options, ProviderKind::OpenAiChat)? {
             body["tool_choice"] = c;
@@ -2693,7 +2709,7 @@ impl ProviderAdapter for Responses {
             body["instructions"] = json!(instructions.join("\n"));
         }
         if !options.tools.is_empty() {
-            body["tools"] = Value::Array(options.tools.iter().map(|tool| {let (name,description,input) = schema(tool)?;Ok(json!({"type":"function","name":name,"description":description,"parameters":input}))}).collect::<Result<Vec<_>>>()?);
+            body["tools"] = Value::Array(function_schemas(&options.tools, false)?);
         }
         if let Some(c) = choice(options, ProviderKind::OpenAiResponses)? {
             body["tool_choice"] = c;
@@ -6312,6 +6328,58 @@ mod tests {
         );
         assert!(serialized.contains("hi"));
     }
+    #[test]
+    fn function_tool_descriptions_are_opt_in_and_keep_the_original_schema() {
+        let definition = crate::tools::definitions()
+            .into_iter()
+            .find(|tool| tool.name == "TodoWrite")
+            .unwrap();
+        let original = &definition.description;
+        let brief = definition.function_description.as_deref().unwrap();
+        assert!(original.contains("<reasoning>"));
+        assert!(!brief.contains("<reasoning>"));
+
+        let external_schema = json!({"type":"object", "required":["label"],
+            "properties":{"label":{"type":"string"}}});
+        let external = ToolDefinition::new(
+            "TodoWrite",
+            "User's own replacement",
+            external_schema.clone(),
+        );
+        let mcp = ToolDefinition::new(
+            "mcp__custom__TodoWrite",
+            "Remote tool instructions",
+            external_schema,
+        );
+        for (tool, expected_brief) in [
+            (&definition, brief),
+            (&external, "User's own replacement"),
+            (&mcp, "Remote tool instructions"),
+        ] {
+            let options = RichOptions {
+                tools: vec![tool.clone()],
+                ..Default::default()
+            };
+            for format in [
+                ApiFormat::Anthropic,
+                ApiFormat::Openai,
+                ApiFormat::OpenaiResponses,
+            ] {
+                let request = adapter(format)
+                    .rich_body("m", 100, &[RichMessage::user("hello")], &options, false)
+                    .unwrap();
+                let wire = &request["tools"][0];
+                let (entry, schema_field, expected) = match format {
+                    ApiFormat::Anthropic => (wire, "input_schema", tool.description.as_str()),
+                    ApiFormat::Openai => (&wire["function"], "parameters", expected_brief),
+                    ApiFormat::OpenaiResponses => (wire, "parameters", expected_brief),
+                };
+                assert_eq!(entry["description"], expected);
+                assert_eq!(entry[schema_field], tool.input_schema);
+            }
+        }
+    }
+
     #[test]
     fn rich_tools_round_trip_all_wire_formats() {
         let tools = RichOptions {

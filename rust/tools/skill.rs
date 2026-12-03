@@ -39,51 +39,16 @@ use std::{
 };
 
 pub const SKILL_TOOL_NAME: &str = "Skill";
-/// Legacy's `SkillTool.prompt()` output, verbatim, rendered by `getPrompt()`
-/// (`src/tools/SkillTool/prompt.ts:173-196`) and put on the wire by `toolToAPISchema` ->
-/// `await tool.prompt({...})` (`src/utils/api.ts:169-178`) — the field Rust's
-/// `providers.rs` `schema()` forwards as `&tool.description`.
-///
-/// Measured, not transcribed: `tests/golden/tool_descriptions_legacy.txt` row `Skill`,
-/// **1272 bytes**, captured off the wire under bun from a clean `src/` at `e9d4c49`
-/// (`git log e9d4c49..HEAD -- src/` is empty at this base, so the row is still current).
-/// Pure ASCII; ends with a newline, as legacy sends it.
-///
-/// The 668-byte text this replaces was a true PREFIX of legacy's (verified: common prefix =
-/// 668 bytes = the whole old string), i.e. the Rust port had dropped the trailing six-bullet
-/// "Important:" block — an append-only gap. The block is not decoration:
-///
-///   * its second bullet is the BLOCKING-REQUIREMENT sentence ("invoke the relevant Skill
-///     tool BEFORE generating any other response about the task");
-///   * its last bullet is the `<command-name>` rule, which is what stops the duplicate Skill
-///     invocation this repo documents elsewhere.
-///
-/// Note this constant ends WITHOUT the trailing blank line the old escape-quoted literal had
-/// implicitly, and WITH legacy's final newline; `prompt()` returns it verbatim, so the
-/// advertised bytes are the golden bytes. Pinned byte-equal by
-/// `tests/tool_description_fixture.rs::advertised_descriptions_equal_the_legacy_capture`.
-pub const SKILL_DESCRIPTION: &str = r#"Execute a skill within the main conversation
-
-When users ask you to perform tasks, check if any of the available skills match. Skills provide specialized capabilities and domain knowledge.
-
-When users reference a "slash command" or "/<something>" (e.g., "/commit", "/review-pr"), they are referring to a skill. Use this tool to invoke it.
-
-How to invoke:
-- Use this tool with the skill name and optional arguments
-- Examples:
-  - `skill: "pdf"` - invoke the pdf skill
-  - `skill: "commit", args: "-m 'Fix bug'"` - invoke with arguments
-  - `skill: "review-pr", args: "123"` - invoke with arguments
-  - `skill: "ms-office-suite:pdf"` - invoke using fully qualified name
-
-Important:
-- Available skills are listed in system-reminder messages in the conversation
-- When a skill matches the user's request, this is a BLOCKING REQUIREMENT: invoke the relevant Skill tool BEFORE generating any other response about the task
-- NEVER mention a skill without actually calling this tool
-- Do not invoke a skill that is already running
-- Do not use this tool for built-in CLI commands (like /help, /clear, etc.)
-- If you see a <command-name> tag in the current conversation turn, the skill has ALREADY been loaded - follow the instructions directly instead of calling this tool again
-"#;
+/// Honor the user's preferences when selecting a skill for the current task.
+pub const SKILL_DESCRIPTION: &str = concat!(
+    "Use a listed skill when the user requests it or when its instructions fit the task. ",
+    "If the user forbids skills, skip this tool and complete the task directly. ",
+    "Available skills are listed in system-reminder messages. A request to run a listed ",
+    "/skill-name selects that skill. Supply its name, including any plugin namespace, and optional arguments. ",
+    "Skip skills that are already running. A <command-name> tag means the skill was already loaded ",
+    "for this turn. Follow its instructions without calling this tool again. Built-in CLI commands ",
+    "such as /help and /clear do not use this tool."
+);
 
 /// Where a skill's prompt is expanded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

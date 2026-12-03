@@ -353,6 +353,7 @@ pub(crate) fn enter_definition() -> super::ToolDefinition {
             "additionalProperties": false
         }),
     )
+    .with_function_description("Request the user's approval to enter plan mode for implementation work with unresolved requirements, architectural choices or substantial changes. Direct, well-specified tasks can proceed without a separate plan. In plan mode, explore the project and write the plan to the designated plan file. Wait for approval before implementation.")
 }
 
 pub(crate) fn exit_definition() -> super::ToolDefinition {
@@ -396,6 +397,7 @@ pub(crate) fn exit_definition() -> super::ToolDefinition {
             "additionalProperties": {}
         }),
     )
+    .with_function_description("In plan mode, submit the implementation plan for the user's approval. Write it to the plan file named by the session before calling this tool. Include allowedPrompts only for permissions the implementation needs. Use AskUserQuestion for unresolved requirements and ExitPlanMode for plan approval.")
 }
 
 #[cfg(test)]

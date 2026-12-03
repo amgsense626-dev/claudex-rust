@@ -130,6 +130,7 @@ mod worktree_session;
 // layer (tool names, schemas and the structured outputs of each tool). Some of
 // them are only consumed by other domains, so silence the unused-import lint
 // rather than trimming the documented surface.
+pub(crate) use agent_tool::set_agent_tool_roster;
 #[allow(unused_imports)]
 pub use agent_tool::{
     AGENT_TOOL_DESCRIPTION, AGENT_TOOL_NAME, AgentRefusal, AgentRun, AgentRunContext, RunnerHandle,
@@ -243,6 +244,9 @@ use std::{
 pub struct ToolDefinition {
     pub name: String,
     pub description: String,
+    /// Function-calling APIs can use a concise description supplied by the tool itself.
+    /// MCP and other externally supplied definitions use their original description.
+    pub(crate) function_description: Option<std::borrow::Cow<'static, str>>,
     pub input_schema: Value,
     pub defer_loading: bool,
     /// Legacy `Tool.searchHint` (`src/Tool.ts:378`), the curated capability
@@ -261,6 +265,7 @@ impl ToolDefinition {
         Self {
             name: name.into(),
             description: description.into(),
+            function_description: None,
             input_schema,
             defer_loading: false,
             search_hint: None,
@@ -269,6 +274,14 @@ impl ToolDefinition {
 
     pub fn with_search_hint(mut self, hint: impl Into<String>) -> Self {
         self.search_hint = Some(hint.into());
+        self
+    }
+
+    pub(crate) fn with_function_description(
+        mut self,
+        description: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> Self {
+        self.function_description = Some(description.into());
         self
     }
 
@@ -1251,10 +1264,7 @@ pub fn definitions_with_swarms_and_tool_search(
         // `tests/agent_description_fixture.rs`, against a golden captured WITH a roster
         // (the shared `tool_descriptions_legacy.txt` `Agent` row was captured with an
         // empty one and is not a valid oracle for this text).
-        agent_tool::agent_tool_definition_for(
-            &agent_tool::agent_prompt_description_default(),
-            swarms_enabled,
-        ),
+        agent_tool::session_tool_definition(swarms_enabled),
         ToolDefinition::new(
             "Read",
             // Legacy advertises `tool.prompt()` (`src/utils/api.ts:171`, from
@@ -1360,9 +1370,7 @@ pub fn definitions_with_swarms_and_tool_search(
                     "multiline":{"description":"Enable multiline mode where . matches newlines and patterns can span lines (rg -U --multiline-dotall). Default: false.","type":"boolean"}
             }, "required":["pattern"], "additionalProperties":false}),
         ),
-        ToolDefinition::new(
-            "Bash",
-            bash_prompt::description(),
+        bash_prompt::definition(
             json!({"type":"object", "properties":{    "command":{"type":"string", "description":"The command to execute"},    "timeout":{"description":"Optional timeout in milliseconds (max 600000)","type":"number"},    "description":{"description":"Clear, concise description of what this command does in active voice. Never use words like \"complex\" or \"risk\" in the description - just describe what it does.\n\nFor simple commands (git, npm, standard CLI tools), keep it brief (5-10 words):\n- ls → \"List files in current directory\"\n- git status → \"Show working tree status\"\n- npm install → \"Install package dependencies\"\n\nFor commands that are harder to parse at a glance (piped commands, obscure flags, etc.), add enough context to clarify what it does:\n- find . -name \"*.tmp\" -exec rm {} \\; → \"Find and delete all .tmp files recursively\"\n- git reset --hard origin/main → \"Discard all local changes and match remote main\"\n- curl -s url | jq '.data[]' → \"Fetch JSON from URL and extract data array elements\"","type":"string"},    "run_in_background":{"description":"Set to true to run this command in the background. Use Read to read the output later.","type":"boolean"},    "dangerouslyDisableSandbox":{"description":"Set this to true to dangerously override sandbox mode and run commands without sandboxing.","type":"boolean"}
             }, "required":["command"], "additionalProperties":false}),
         ),

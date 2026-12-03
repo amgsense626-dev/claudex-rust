@@ -923,6 +923,29 @@ pub fn agent_prompt_description(roster: &[AgentDefinition]) -> String {
     agent_prompt_description_for(roster, should_inject_agent_list_in_messages())
 }
 
+/// Keep the advertised roster in both tool formats whenever the session replaces it.
+pub(crate) fn set_agent_tool_roster(tool: &mut ToolDefinition, roster: &[AgentDefinition]) {
+    tool.description = agent_prompt_description(roster);
+    let mut brief = String::from(concat!(
+        "Delegate a self-contained task that benefits from a specialized agent. Supply a short ",
+        "description and a prompt covering the goal, relevant context, expected result and whether ",
+        "changes are requested. Unspecified subagent_type selects general-purpose. Launch independent ",
+        "assignments together. Foreground runs return their result, and background runs notify you ",
+        "when complete. Each new run starts fresh. Use the reported result to answer the user.\n\n"
+    ));
+    // The function-calling providers do not emit agent_listing_delta attachments.
+    brief.push_str(AGENT_PROMPT_LIST_INLINE_HEADING);
+    brief.push_str(&agent_prompt_roster_lines(roster));
+    tool.function_description = Some(brief.into());
+}
+
+pub(super) fn session_tool_definition(swarms_enabled: bool) -> ToolDefinition {
+    let roster = agent_prompt_roster(&default_roster(), &[], None, &[]);
+    let mut tool = agent_tool_definition_for(AGENT_TOOL_DESCRIPTION, swarms_enabled);
+    set_agent_tool_roster(&mut tool, &roster);
+    tool
+}
+
 /// The `Agent` tool's advertised prompt for the session's default roster — the caller
 /// the API wiring needs.
 ///

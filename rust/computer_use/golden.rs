@@ -191,6 +191,7 @@ mod tests {
         let tool = crate::tools::ToolDefinition {
             name: "mcp__one__echo".into(),
             description: "echo".into(),
+            function_description: None,
             input_schema: serde_json::json!({"type": "object"}),
             defer_loading: true,
             search_hint: None,

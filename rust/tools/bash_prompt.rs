@@ -76,6 +76,52 @@ pub fn description() -> String {
     description_with_attribution(&texts.commit, &texts.pr)
 }
 
+/// Build both wire descriptions with the session's attribution and Git settings.
+pub(super) fn definition(schema: serde_json::Value) -> super::ToolDefinition {
+    let model = session_model();
+    let texts = attribution_texts_for_prompt(model.as_deref());
+    let include_git = should_include_git_instructions();
+    let full = description_with_git_gate(&texts.commit, &texts.pr, include_git);
+    let brief = function_description(&texts.commit, &texts.pr, include_git);
+    super::ToolDefinition::new("Bash", full, schema).with_function_description(brief)
+}
+
+fn function_description(
+    commit_attribution: &str,
+    pr_attribution: &str,
+    include_git: bool,
+) -> String {
+    let mut prompt = String::from(concat!(
+        "Run a Bash command and return its output. The working directory persists between calls. ",
+        "Shell variables and functions are local to each call. Use the available file and search tools ",
+        "for reading, editing, writing and searching files. Quote paths containing spaces, use absolute ",
+        "paths to preserve the working directory, and check the parent before creating files or directories. ",
+        "Issue independent commands in parallel and chain dependent commands with &&. Set run_in_background ",
+        "when the result can wait. Completion is reported automatically. Diagnose failures before retrying. ",
+        "Check for a safer alternative before destructive Git operations. Preserve hooks and signing unless ",
+        "the user expressly authorizes an exception. Prefer a new commit to amending."
+    ));
+    if include_git {
+        prompt.push_str(concat!(
+            "\nFor commits and pull requests, follow the user's request. Commit and push only when requested. ",
+            "Inspect status, diff and recent commits, stage only the intended files, exclude secrets, and verify ",
+            "status afterwards. Keep Git configuration intact. Destructive Git operations require explicit ",
+            "authorization. Never force push to main/master. Use noninteractive commands and create a new commit ",
+            "after fixing a failed hook. Skip empty commits. For a requested pull request, inspect all changes ",
+            "against the base, use gh with a concise title, summary and test plan, then return its URL."
+        ));
+        if !commit_attribution.is_empty() {
+            prompt.push_str("\nEnd the commit message with:\n");
+            prompt.push_str(commit_attribution);
+        }
+        if !pr_attribution.is_empty() {
+            prompt.push_str("\nEnd the pull request description with:\n");
+            prompt.push_str(pr_attribution);
+        }
+    }
+    prompt
+}
+
 /// The attribution-injecting renderer used by [`description`]. Tests use
 /// [`description_with_git_gate`] so the user's real settings cannot decide
 /// whether the git section exists.
@@ -320,6 +366,23 @@ mod tests {
 
     const TEST_TRAILER: &str = "Co-Authored-By: Test Model <noreply@example.test>";
     const TEST_PR: &str = "\u{1f916} Generated with [Claude Code](https://example.test)";
+
+    #[test]
+    fn function_description_respects_the_git_and_attribution_settings() {
+        let with_git = function_description(TEST_TRAILER, TEST_PR, true);
+        assert_eq!(with_git.matches(TEST_TRAILER).count(), 1);
+        assert_eq!(with_git.matches(TEST_PR).count(), 1);
+        assert!(with_git.contains("Commit and push only when requested"));
+
+        let no_attribution = function_description("", "", true);
+        assert!(!no_attribution.contains("End the commit message"));
+        assert!(!no_attribution.contains("End the pull request description"));
+        let no_git = function_description(TEST_TRAILER, TEST_PR, false);
+        assert!(!no_git.contains(TEST_TRAILER));
+        assert!(!no_git.contains(TEST_PR));
+        assert!(!no_git.contains("For commits and pull requests"));
+        assert!(no_git.contains("Preserve hooks and signing"));
+    }
 
     #[test]
     fn carries_the_major_legacy_sections() {
