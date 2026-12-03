@@ -8649,10 +8649,6 @@ pub enum InteractiveReply {
         client: ClientIdentity,
     },
     ModelCatalog(ModelPickerCatalog),
-    TierModelCatalog {
-        catalog: ModelPickerCatalog,
-        selected: String,
-    },
     Export {
         content: String,
         filename: String,
@@ -24142,16 +24138,6 @@ fn load_model_picker(
     origin: ModelPickerOrigin,
 ) -> Result<()> {
     match handle(InteractiveRequest::LoadModelPicker(origin))? {
-        InteractiveReply::TierModelCatalog { catalog, selected }
-            if matches!(origin, ModelPickerOrigin::Tier(_)) =>
-        {
-            state.open_model_picker(catalog, origin);
-            if let Some(picker) = &mut state.model_picker {
-                picker.focus_key(&selected);
-                picker.catalog.initial = Some(selected);
-            }
-            Ok(())
-        }
         InteractiveReply::ModelCatalog(catalog) => {
             state.open_model_picker(catalog, origin);
             Ok(())

@@ -825,6 +825,46 @@ fn effort_env_status_edits_and_headless_requests_agree_on_the_wire() {
 }
 
 #[test]
+fn confirming_a_shared_model_stays_on_the_current_provider() {
+    let other = ScriptedProvider::with_responses(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        vec![reply("UNEXPECTED-ROUTE")],
+    );
+    let active = ScriptedProvider::with_responses(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        vec![reply("ACTIVE-ROUTE")],
+    );
+    let (cwd, config) = fixture("shared-picker-route", &active.address);
+    let path = config.join("config.json");
+    let mut doc = read_json(&path);
+    let providers = doc["providers"].as_array_mut().unwrap();
+    let mut second_route = providers[0].clone();
+    second_route["id"] = "alternate".into();
+    second_route["name"] = "Alternate Chat".into();
+    second_route["base_url"] = other.address.clone().into();
+    providers.insert(0, second_route);
+    std::fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+    let (mut session, mut cap) = start(&cwd, &config, &["--effort", "high"], "auto");
+    footer(&mut session, &mut cap, "high requested");
+    submit(&mut session, &mut cap, "/model");
+    cap.wait(&mut session, "active route selected", |view| {
+        view.lines().any(|line| {
+            line.trim_start().starts_with('❯') && line.contains('✔') && line.contains("Fixture Chat")
+        })
+    });
+    session.write_input(b"\r").unwrap();
+    footer(&mut session, &mut cap, "high requested");
+    submit(&mut session, &mut cap, "check the active route");
+    fields(&live_request(&active, &mut session, &mut cap, "active gateway"), Some("high"), true);
+    wait_for_chat_reply(&mut session, &mut cap, "ACTIVE-ROUTE", "high requested");
+    exit(&mut session, cap);
+    assert_eq!(read_json(&path)["current_provider_id"], "gateway");
+    assert_no_prompt_request(&other, "after accepting the active provider");
+    assert_no_prompt_request(&active, "after a single turn on the active provider");
+}
+
+#[test]
 fn model_confirmation_keeps_cli_effort_high_without_persisting_it() {
     let server = ScriptedProvider::with_responses(
         TcpListener::bind("127.0.0.1:0").unwrap(),

@@ -5,7 +5,7 @@
 //! two-column layout (`select.tsx:492-531`, `TwoColumnRow` `:660-689`), which is
 //! what the picker selects because its options carry descriptions and no `input`
 //! row. `NOTES.md` records the side-by-side comparison and what is still missing.
-use std::{collections::HashMap, ops::Range};
+use std::ops::Range;
 
 use ratatui::{
     style::{Color, Modifier, Style},
@@ -144,6 +144,7 @@ pub enum FastModeNotice {
 pub struct ModelPickerCatalog {
     pub options: Vec<ModelPickerOption>,
     pub initial: Option<String>,
+    pub initial_provider_id: Option<String>,
     pub session_model: Option<String>,
     pub current_label: Option<String>,
     /// `renderActiveModelSetting(mainLoopModel)` (`model.ts:371-380`), prebuilt
@@ -196,66 +197,41 @@ pub enum PickerOutcome {
 pub struct ModelPickerState {
     pub origin: ModelPickerOrigin,
     pub catalog: ModelPickerCatalog,
-    /// First physical row with the focused key, like Select's focusedIndex.
+    /// The row that Enter will choose.
     pub focused: Option<usize>,
-    /// The effective options.slice(from, to) range, safe for Rust indexing.
     pub visible: Range<usize>,
     pub effort: Option<EffortLevel>,
     pub toggled_effort: bool,
-    keys: Vec<String>,
-    /// OptionMap retains the last item for each key but links physical rows.
-    last_indices: HashMap<String, usize>,
-    raw_visible: Range<isize>,
+    /// The active route on opening the picker, marked even after focus moves.
+    selected: Option<usize>,
 }
 
 impl ModelPickerState {
     pub fn new(mut catalog: ModelPickerCatalog, origin: ModelPickerOrigin) -> Self {
-        if let Some(initial) = &catalog.initial {
-            if !catalog
-                .options
-                .iter()
-                .any(|option| option.model.as_ref() == Some(initial))
-            {
-                catalog.options.push(ModelPickerOption {
-                    model: Some(initial.clone()),
-                    provider_id: None,
-                    label: catalog
-                        .current_label
-                        .clone()
-                        .unwrap_or_else(|| initial.clone()),
-                    description: "Current model".to_owned(),
-                    effort: catalog.current_effort,
-                });
-            }
+        let mut selected = catalog.options.iter().position(|option| {
+            option.model == catalog.initial && option.provider_id == catalog.initial_provider_id
+        });
+        if selected.is_none() {
+            selected = catalog.options.iter().position(|option| {
+                option.model == catalog.initial
+                    && (option.provider_id.is_none() || catalog.initial_provider_id.is_none())
+            });
         }
-        let initial_key = catalog.initial.as_deref().unwrap_or(NO_PREFERENCE);
-        let keys = catalog
-            .options
-            .iter()
-            .map(ModelPickerOption::key)
-            .collect::<Vec<_>>();
-        let last_indices = keys
-            .iter()
-            .enumerate()
-            .map(|(index, key)| (key.clone(), index))
-            .collect::<HashMap<_, _>>();
-        // The source passes an uncomposed initial key into CustomSelect. With
-        // provider-suffixed keys its OptionMap falls back to the first row.
-        let initial_item = last_indices.get(initial_key).copied();
-        let focused = initial_item
-            .map(|_| keys.iter().position(|key| key == initial_key).unwrap())
-            .or_else(|| (!keys.is_empty()).then_some(0));
+        if selected.is_none() && let Some(initial) = &catalog.initial {
+            selected = Some(catalog.options.len());
+            catalog.options.push(ModelPickerOption {
+                model: Some(initial.clone()),
+                provider_id: catalog.initial_provider_id.clone(),
+                label: catalog.current_label.clone().unwrap_or_else(|| initial.clone()),
+                description: "Current model".to_owned(),
+                effort: catalog.current_effort,
+            });
+        }
+        let selected = selected.or_else(|| {
+            catalog.options.iter().position(|option| option.provider_id == catalog.initial_provider_id)
+        }).or_else(|| (!catalog.options.is_empty()).then_some(0));
         let count = VISIBLE_OPTIONS.min(catalog.options.len());
-        let mut from = 0;
-        let mut to = count;
-        if let Some(index) = initial_item {
-            if index >= count {
-                to = last_indices.len().min(index + 1);
-                from = to.saturating_sub(count);
-            }
-            from = from.min(last_indices.len().saturating_sub(1));
-            to = last_indices.len().min(count.max(to));
-        }
+        let start = selected.map_or(0, |row| (row + 1).saturating_sub(count));
         let effort = catalog
             .app_effort
             .as_ref()
@@ -263,15 +239,12 @@ impl ModelPickerState {
         let mut picker = Self {
             origin,
             catalog,
-            focused,
-            visible: 0..0,
+            focused: selected,
+            visible: start..start + count,
             effort,
             toggled_effort: false,
-            keys,
-            last_indices,
-            raw_visible: from as isize..to as isize,
+            selected,
         };
-        picker.update_visible_slice();
         picker.follow_focused_default();
         picker
     }
@@ -291,89 +264,45 @@ impl ModelPickerState {
 
     fn move_focus(&mut self, next: bool, page: bool) {
         let Some(focused) = self.focused else { return };
-        let index = self.last_indices[&self.keys[focused]];
-        let row_count = self.keys.len();
-        let map_size = self.last_indices.len();
+        let row_count = self.catalog.options.len();
         let count = VISIBLE_OPTIONS.min(row_count);
         let target = if page {
             if next {
-                index.saturating_add(count).min(map_size - 1)
+                focused.saturating_add(count).min(row_count - 1)
             } else {
-                index.saturating_sub(count)
+                focused.saturating_sub(count)
             }
         } else if next {
-            (index + 1) % row_count
+            (focused + 1) % row_count
         } else {
-            (index + row_count - 1) % row_count
+            (focused + row_count - 1) % row_count
         };
-        if page {
-            if next {
-                let to = map_size.min(target + 1);
-                self.raw_visible = to.saturating_sub(count) as isize..to as isize;
-            } else {
-                self.raw_visible =
-                    target as isize..target.saturating_add(count).min(map_size) as isize;
-            }
-        } else if next && index == row_count - 1 {
-            self.raw_visible = 0..count as isize;
-        } else if !next && index == 0 {
-            self.raw_visible = map_size.saturating_sub(count) as isize..map_size as isize;
-        } else if next && target as isize >= self.raw_visible.end {
-            let to = (map_size as isize).min(self.raw_visible.end + 1);
-            // Unlike page navigation, the source does not clamp this start:
-            // duplicate keys can produce a negative slice start and no rows.
-            self.raw_visible = to - count as isize..to;
-        } else if !next && target as isize <= self.raw_visible.start {
-            let from = (self.raw_visible.start - 1).max(0);
-            self.raw_visible = from..from + count as isize;
-        }
-        self.set_focused_row(target);
-        self.update_visible_slice();
-    }
-
-    fn update_visible_slice(&mut self) {
-        let len = self.keys.len();
-        let normalize = |index: isize| {
-            if index < 0 {
-                len.saturating_sub(index.unsigned_abs())
-            } else {
-                (index as usize).min(len)
-            }
+        let start = match (page, next) {
+            (true, true) => (target + 1).saturating_sub(count),
+            (true, false) => target,
+            (false, false) if target == self.visible.start => target.saturating_sub(1),
+            _ => self.visible.start,
         };
-        let start = normalize(self.raw_visible.start);
-        let end = normalize(self.raw_visible.end).max(start);
-        self.visible = start..end;
+        self.focus_row(target, start);
     }
 
-    fn set_focused_row(&mut self, index: usize) {
-        let key = &self.keys[index];
-        let focused = self.keys.iter().position(|candidate| candidate == key);
-        if self.focused != focused {
-            self.focused = focused;
-            self.follow_focused_default();
-        }
+    fn focus_row(&mut self, row: usize, preferred_start: usize) {
+        let total = self.catalog.options.len();
+        let count = VISIBLE_OPTIONS.min(total);
+        let start = preferred_start.clamp((row + 1).saturating_sub(count), row.min(total - count));
+        self.visible = start..start + count;
+        self.focused = Some(row);
+        self.follow_focused_default();
     }
 
-    /// Select's programmatic focus uses its keyed map, not a physical index.
     pub fn focus_key(&mut self, key: &str) -> PickerOutcome {
-        if self.focused.is_some_and(|index| self.keys[index] == key) {
+        if self.focused_option().is_some_and(|option| option.key() == key) {
             return PickerOutcome::Ignore;
         }
-        let Some(&index) = self.last_indices.get(key) else {
+        let Some(index) = self.catalog.options.iter().position(|option| option.key() == key) else {
             return PickerOutcome::Ignore;
         };
-        let map_size = self.last_indices.len();
-        let count = VISIBLE_OPTIONS.min(self.keys.len());
-        if !(index as isize >= self.raw_visible.start && (index as isize) < self.raw_visible.end) {
-            self.raw_visible = if (index as isize) < self.raw_visible.start {
-                index as isize..map_size.min(index + count) as isize
-            } else {
-                let to = map_size.min(index + 1);
-                to.saturating_sub(count) as isize..to as isize
-            };
-        }
-        self.set_focused_row(index);
-        self.update_visible_slice();
+        self.focus_row(index, self.visible.start);
         PickerOutcome::Redraw
     }
 
@@ -412,17 +341,8 @@ impl ModelPickerState {
         self.toggled_effort = true;
     }
 
-    fn option_for_row(&self, index: usize) -> Option<&ModelPickerOption> {
-        let key = self.keys.get(index)?;
-        // Numeric selection emits a key, then ModelPicker's callback finds
-        // the first matching original option rather than the numeric row.
-        self.catalog
-            .options
-            .get(self.keys.iter().position(|candidate| candidate == key)?)
-    }
-
     fn selection(&self, index: usize) -> Option<ModelPickerSelection> {
-        let option = self.option_for_row(index)?;
+        let option = self.catalog.options.get(index)?;
         Some(ModelPickerSelection {
             origin: self.origin,
             model: option.model.clone(),
@@ -485,33 +405,6 @@ impl ModelPickerState {
                 .unwrap_or("Default");
             format!("Kept model as {}", single_line(label))
         })
-    }
-
-    /// The key CustomSelect is mounted with a *selected* value of — legacy's
-    /// `defaultValue={initialFocusValue}` (`ModelPicker.tsx:302`).
-    ///
-    /// `defaultValue` is `initialValue` when some option matches it either by
-    /// composed key or by its bare model (`ModelPicker.tsx:126-134`), else the
-    /// first option's key. That second arm is why a provider-suffixed list shows
-    /// no tick: the bare initial matches a row's *model* but not its key, so the
-    /// selected value is a string no option carries.
-    fn selection_key(&self) -> Option<String> {
-        let initial = self.catalog.initial.as_deref().unwrap_or(NO_PREFERENCE);
-        if self.keys.iter().any(|key| key == initial) {
-            return Some(initial.to_owned());
-        }
-        if self.catalog.initial.is_some()
-            && self
-                .catalog
-                .options
-                .iter()
-                .any(|option| option.model.as_deref() == self.catalog.initial.as_deref())
-        {
-            // Matched by model but not by key: `defaultValue` is the bare
-            // string, which no composed key equals.
-            return Some(initial.to_owned());
-        }
-        self.keys.first().cloned()
     }
 
     /// `EffortLevelIndicator` (`ModelPicker.tsx:419-444`): `none` renders the
@@ -612,7 +505,6 @@ impl ModelPickerState {
         // `marginBottom={1}` on the header block.
         lines.push(Line::default());
 
-        let selection = self.selection_key();
         let total = self.catalog.options.len();
         let max_index_width = total.to_string().len();
         let index_width = max_index_width + 2;
@@ -621,9 +513,7 @@ impl ModelPickerState {
             .map(|index| match self.catalog.options.get(index) {
                 Some(option) => (
                     single_line(&option.label),
-                    selection
-                        .as_deref()
-                        .is_some_and(|key| self.keys[index].as_str() == key),
+                    self.selected == Some(index),
                 ),
                 None => (String::new(), false),
             })
@@ -651,9 +541,7 @@ impl ModelPickerState {
                 continue;
             };
             let (label, selected) = labels[offset].clone();
-            let focused = self
-                .focused
-                .is_some_and(|focused| self.keys[focused] == self.keys[index]);
+            let focused = self.focused == Some(index);
             if focused && focus_row.is_none() {
                 focus_row = Some(lines.len());
             }
@@ -1047,6 +935,7 @@ mod tests {
     fn provider_identity_does_not_deduplicate_identical_model_names() {
         let catalog = ModelPickerCatalog {
             initial: Some("same".into()),
+            initial_provider_id: Some("b".into()),
             options: vec![
                 option(Some("same"), Some("a"), EffortLevel::High),
                 option(Some("same"), Some("b"), EffortLevel::High),
@@ -1056,15 +945,16 @@ mod tests {
         assert_eq!(catalog.options[0].key(), "same\0a");
         assert_eq!(catalog.options[1].key(), "same\0b");
         let mut picker = ModelPickerState::new(catalog, ModelPickerOrigin::SlashCommand);
-        assert_eq!(picker.focused, Some(0));
-        let selected = select(&mut picker, PickerInput::Numeric("2".into()));
+        assert_eq!(picker.focused, Some(1));
+        let selected = select(&mut picker, PickerInput::Accept);
         assert_eq!(selected.model.as_deref(), Some("same"));
         assert_eq!(selected.provider_id.as_deref(), Some("b"));
         assert_eq!(selected.origin, ModelPickerOrigin::SlashCommand);
+        assert_eq!(select(&mut picker, PickerInput::Numeric("1".into())).provider_id.as_deref(), Some("a"));
     }
 
     #[test]
-    fn provider_initial_key_falls_back_to_first_row_even_when_model_matches_later() {
+    fn a_bare_initial_model_focuses_its_matching_provider_row() {
         let catalog = ModelPickerCatalog {
             initial: Some("same".into()),
             options: vec![
@@ -1074,8 +964,8 @@ mod tests {
             ..Default::default()
         };
         let picker = ModelPickerState::new(catalog, ModelPickerOrigin::SlashCommand);
-        assert_eq!(picker.focused, Some(0));
-        assert_eq!(picker.effort, Some(EffortLevel::Medium));
+        assert_eq!(picker.focused, Some(1));
+        assert_eq!(picker.effort, Some(EffortLevel::High));
         assert_eq!(picker.catalog.options.len(), 2);
     }
 
@@ -1100,247 +990,64 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_keys_use_last_linked_item_but_first_display_index_and_shared_highlights() {
+    fn duplicate_routes_have_one_pointer_and_each_row_can_be_selected() {
         let mut picker = duplicate_picker();
-        assert_eq!(picker.last_indices.len(), 3);
-        picker.apply(PickerInput::Next);
-        assert_eq!(picker.focused, Some(1));
-        assert_eq!(picker.last_indices[&picker.keys[1]], 2);
-        let rendered = render(&picker, 80);
-        let rows = plain_rows(&rendered);
-        // Both physical rows of the duplicated key carry the pointer and the
-        // `suggestion` colour, because focus is by KEY (`select.tsx:572`:
-        // `state.focusedValue === option.value`). The row shape is
-        // `{marker} {index} {label}`, with the pane's two-column indent and the
-        // index padded to the list's digit width (`select.tsx:522`).
-        let first = first_option_row(&rows);
-        for (row, expected) in [
-            (first + 1, "\u{276f} 2. duplicate first"),
-            (first + 2, "\u{276f} 3. duplicate later"),
-        ] {
-            assert!(
-                rows[row].trim_start().starts_with(expected),
-                "row {row}: {:?}",
-                rows[row]
-            );
-            // The marker cell carries `suggestion`; the indent before it and the
-            // dim index after it do not.
-            let suggestion = dark().color("suggestion").unwrap();
-            assert_eq!(
-                rendered
-                    .buffer
-                    .cell(ratatui::layout::Position::new(
-                        PANE_PADDING as u16,
-                        row as u16
-                    ))
-                    .unwrap()
-                    .fg,
-                suggestion,
-                "focused pointer at row {row} must paint `suggestion`",
-            );
-            assert_ne!(
-                rendered
-                    .buffer
-                    .cell(ratatui::layout::Position::new(
-                        (PANE_PADDING + 2) as u16,
-                        row as u16
-                    ))
-                    .unwrap()
-                    .fg,
-                suggestion,
-                "the index is dim even inside a focused row (`select.tsx:522`)",
-            );
+        picker.catalog.options[2].effort.supported = false;
+        for (index, label) in [(1, "duplicate first"), (2, "duplicate later")] {
+            picker.apply(PickerInput::Next);
+            assert_eq!(picker.focused, Some(index));
+            assert_eq!(picker.focused_option().unwrap().label, label);
+            let rendered = render(&picker, 80);
+            let rows = option_rows(&plain_rows(&rendered));
+            assert_eq!(rows.iter().filter(|row| row.contains(POINTER)).count(), 1);
+            assert!(rows[index].contains(POINTER) && rows[index].contains(label));
+            assert!(rows[0].contains(TICK));
+            assert!(picker.visible.contains(&index));
         }
-        picker.apply(PickerInput::Next);
-        assert_eq!(picker.focused, Some(3));
-        picker.apply(PickerInput::Next);
-        assert_eq!((picker.focused, picker.visible.clone()), (Some(0), 0..4));
-    }
-
-    #[test]
-    fn duplicate_key_previous_can_focus_offscreen_and_then_remain_on_same_key() {
-        let mut picker = duplicate_picker();
-        picker.apply(PickerInput::Previous);
-        assert_eq!((picker.focused, picker.visible.clone()), (Some(3), 0..3));
-        let rendered = render(&picker, 80);
-        let rows = plain_rows(&rendered);
-        assert!(
-            !rows.iter().any(|row| row.contains(POINTER)),
-            "the legacy wrapped focus can be outside its viewport"
-        );
-        // With focus offscreen the last visible row still gets the scroll hint
-        // (`select.tsx:569-570`: `visibleToIndex < options.length`), but no row
-        // is painted as focused.
-        let suggestion = dark().color("suggestion").unwrap();
-        let first = first_option_row(&rows);
-        for row in first..first + 3 {
-            assert_ne!(
-                rendered
-                    .buffer
-                    .cell(ratatui::layout::Position::new(
-                        PANE_PADDING as u16,
-                        row as u16
-                    ))
-                    .unwrap()
-                    .fg,
-                suggestion,
-                "visible row {row} must not be marked focused when focus is offscreen",
-            );
-        }
-        assert!(
-            rows[first + 2].contains(ARROW_DOWN),
-            "the last visible row of a longer list carries the down arrow: {:?}",
-            rows[first + 2]
-        );
+        picker.toggled_effort = true;
+        assert!(select(&mut picker, PickerInput::Numeric("2".into())).selected_effort.is_some());
+        assert!(select(&mut picker, PickerInput::Numeric("3".into())).selected_effort.is_none());
+        assert!(select(&mut picker, PickerInput::Accept).selected_effort.is_none());
         picker.apply(PickerInput::Previous);
         assert_eq!(picker.focused, Some(1));
-        for _ in 0..3 {
-            picker.apply(PickerInput::Previous);
-            assert_eq!(
-                picker.focused,
-                Some(1),
-                "the last mapped duplicate points back to its own key"
-            );
-        }
-    }
-
-    #[test]
-    fn duplicate_key_pages_clamp_by_distinct_map_size_not_physical_row_count() {
-        let mut picker = duplicate_picker();
-        for _ in 0..2 {
-            picker.apply(PickerInput::PageDown);
-            assert_eq!((picker.focused, picker.visible.clone()), (Some(1), 0..3));
-        }
-        picker.apply(PickerInput::PageUp);
-        assert_eq!((picker.focused, picker.visible.clone()), (Some(0), 0..3));
-    }
-
-    #[test]
-    fn duplicate_numeric_selection_emits_first_original_option_without_changing_focus() {
-        let mut picker = duplicate_picker();
-        assert_eq!(picker.option_for_row(2).unwrap().label, "duplicate first");
-        let selected = select(&mut picker, PickerInput::Numeric("3".into()));
-        assert_eq!(selected.model.as_deref(), Some("dup"));
-        assert_eq!(selected.provider_id.as_deref(), Some("d"));
-        assert_eq!(picker.focused, Some(0));
-        assert_eq!(
-            select(&mut picker, PickerInput::Accept).model.as_deref(),
-            Some("first")
-        );
-        picker.focus_key("dup\0d");
-        assert_eq!(
-            picker
-                .option_for_row(picker.focused.unwrap())
-                .unwrap()
-                .label,
-            "duplicate first"
-        );
-        assert_eq!(
-            select(&mut picker, PickerInput::Accept).model.as_deref(),
-            Some("dup")
-        );
-    }
-
-    #[test]
-    fn duplicate_key_initial_exact_match_shrinks_viewport_using_map_size() {
-        let mut catalog = duplicate_picker().catalog;
-        for row in &mut catalog.options {
-            row.provider_id = None;
-        }
-        catalog.initial = Some("dup".into());
-        let picker = ModelPickerState::new(catalog, ModelPickerOrigin::Hotkey);
-        assert_eq!(picker.catalog.options.len(), 4);
-        assert_eq!(
-            (picker.focused, picker.raw_visible.clone()),
-            (Some(1), 0..3)
-        );
-        assert_eq!(picker.visible, 0..3);
-    }
-
-    fn long_duplicate_picker() -> ModelPickerState {
-        let short = duplicate_picker();
-        let mut options = vec![short.catalog.options[0].clone()];
-        options.extend(std::iter::repeat_n(short.catalog.options[1].clone(), 10));
-        options.push(short.catalog.options[3].clone());
-        ModelPickerState::new(
-            ModelPickerCatalog {
-                options,
-                ..Default::default()
-            },
-            ModelPickerOrigin::Hotkey,
-        )
-    }
-
-    #[test]
-    fn duplicate_key_scroll_can_create_negative_slice_with_empty_render_then_wrap_recovers() {
-        let mut picker = long_duplicate_picker();
-        picker.apply(PickerInput::Next);
-        assert_eq!(picker.focused, Some(1));
-        picker.apply(PickerInput::Next);
-        assert_eq!(picker.focused, Some(11));
-        assert_eq!(picker.raw_visible, -7..3);
-        assert_eq!(picker.visible, 5..5);
-        assert_eq!(
-            select(&mut picker, PickerInput::Accept).model.as_deref(),
-            Some("last")
-        );
-        for width in [1, 8, 80] {
-            let rendered = render(&picker, width);
-            // Pane divider, title, header (wrapped, so 1+ rows), the header's
-            // `marginBottom`, then the list block — which has no rows here
-            // (`visible` is empty), only its `and N more…` hint and its own
-            // `marginBottom` — then the effort block's row + gap and the footer.
-            // The exact height depends on how many rows the header needs at
-            // `width`, so the invariant asserted is the one that matters:
-            // the buffer is as tall as the rows it holds, and it is never empty.
-            assert_eq!(
-                rendered.buffer.area.height,
-                plain_rows(&rendered).len() as u16
-            );
-            assert!(rendered.buffer.area.height >= 7);
-            assert_eq!(rendered.caret, None);
-        }
-        picker.apply(PickerInput::Next);
-        assert_eq!((picker.focused, picker.visible.clone()), (Some(0), 0..10));
-    }
-
-    #[test]
-    fn duplicate_key_programmatic_focus_uses_last_map_index_and_does_not_repair_offscreen_focus() {
-        let mut picker = long_duplicate_picker();
-        assert_eq!(picker.focus_key("dup\0d"), PickerOutcome::Redraw);
-        assert_eq!((picker.focused, picker.visible.clone()), (Some(1), 0..3));
-        assert_eq!(picker.focus_key("missing"), PickerOutcome::Ignore);
+        assert_eq!(picker.focus_key("dup\0d"), PickerOutcome::Ignore);
         assert_eq!(picker.focus_key("last\0l"), PickerOutcome::Redraw);
-        assert_eq!((picker.focused, picker.visible.clone()), (Some(11), 0..3));
-        assert_eq!(picker.focus_key("last\0l"), PickerOutcome::Ignore);
-        assert_eq!(picker.visible, 0..3);
+        assert_eq!(picker.focused, Some(3));
+        assert_eq!(picker.focus_key("missing"), PickerOutcome::Ignore);
     }
 
     #[test]
-    fn all_duplicate_keys_can_reverse_page_range_without_panicking_or_repairing_focus() {
+    fn navigation_always_keeps_the_focused_physical_row_visible() {
+        let mut options = vec![option(Some("first"), Some("f"), EffortLevel::High)];
+        options.extend(std::iter::repeat_n(option(Some("dup"), Some("d"), EffortLevel::High), 12));
+        options.push(option(Some("last"), Some("l"), EffortLevel::Low));
         let mut picker = ModelPickerState::new(
             ModelPickerCatalog {
-                options: std::iter::repeat_n(option(Some("dup"), Some("d"), EffortLevel::High), 13)
-                    .collect(),
+                options,
+                initial: Some("last".into()),
+                initial_provider_id: Some("l".into()),
                 ..Default::default()
             },
-            ModelPickerOrigin::Hotkey,
+            ModelPickerOrigin::SlashCommand,
         );
-        picker.apply(PickerInput::PageDown);
-        assert_eq!((picker.focused, picker.visible.clone()), (Some(0), 0..1));
-        picker.apply(PickerInput::PageUp);
-        assert_eq!(picker.raw_visible, 2..1);
-        assert_eq!(picker.visible, 2..2);
-        assert_eq!(picker.focus_key("dup\0d"), PickerOutcome::Ignore);
-        assert_eq!(picker.raw_visible, 2..1);
-        assert_eq!(
-            select(&mut picker, PickerInput::Numeric("13".into()))
-                .model
-                .as_deref(),
-            Some("dup")
-        );
-        picker.apply(PickerInput::Next);
-        assert_eq!(picker.visible, 0..10);
+        assert_eq!(picker.focused, Some(13));
+        for input in [PickerInput::Next, PickerInput::Previous, PickerInput::PageUp, PickerInput::PageDown] {
+            for _ in 0..15 {
+                picker.apply(input.clone());
+                let focus = picker.focused.unwrap();
+                assert!(picker.visible.contains(&focus));
+                assert_eq!(picker.visible.len(), VISIBLE_OPTIONS);
+                let rows = option_rows(&plain_rows(&render(&picker, 80)));
+                assert_eq!(rows.len(), VISIBLE_OPTIONS);
+                assert_eq!(rows.iter().filter(|row| row.contains(POINTER)).count(), 1);
+                assert!(rows[focus - picker.visible.start].contains(POINTER));
+            }
+        }
+        for (key, index) in [("dup\0d", 1), ("last\0l", 13), ("first\0f", 0)] {
+            picker.focus_key(key);
+            assert_eq!(picker.focused, Some(index));
+            assert!(picker.visible.contains(&index));
+        }
     }
 
     #[test]
@@ -1789,12 +1496,7 @@ mod tests {
     }
 
     #[test]
-    fn a_provider_suffixed_list_shows_no_tick_because_the_mounted_value_matches_no_key() {
-        // `initialFocusValue` is the bare `initial` when some option's MODEL
-        // equals it, but the SELECTED value is that same bare string, which no
-        // provider-composed key equals (`ModelPicker.tsx:126-134`,
-        // `_temp3`/`makeOptionKey` `:394-404`). Legacy therefore shows no tick
-        // here — the row is focused, not selected.
+    fn a_provider_scoped_model_has_a_single_visible_selection_tick() {
         let mut catalog = picker(2).catalog;
         catalog.initial = Some("model-0".to_owned());
         catalog.options[0].provider_id = Some("p".to_owned());
@@ -1807,10 +1509,8 @@ mod tests {
             "the row is focused: {:?}",
             rows[first]
         );
-        assert!(
-            !rows.iter().any(|row| row.contains(TICK)),
-            "no row may be ticked when the mounted value matches no composed key: {rows:?}"
-        );
+        assert!(rows[first].contains(TICK), "{rows:?}");
+        assert_eq!(rows.iter().filter(|row| row.contains(TICK)).count(), 1);
     }
 
     #[test]
@@ -2183,10 +1883,12 @@ mod tests {
                 "{width}: the description was split mid-word: {rows:?}"
             );
             let first = first_option_row(&rows);
-            let column = rows[first].find("Use the default model").unwrap();
+            let (label, _) = rows[first].split_once("Use the default model").unwrap();
+            let column = Span::raw(label).width();
             let continuation = &rows[first + 1];
-            assert!(
-                continuation.starts_with(&" ".repeat(column)),
+            assert_eq!(
+                continuation.len() - continuation.trim_start_matches(' ').len(),
+                column,
                 "{width}: continuation does not align at column {column}: {continuation:?}"
             );
             assert!(

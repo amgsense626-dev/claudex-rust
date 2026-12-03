@@ -438,6 +438,7 @@ impl ModelRuntime {
         Ok(ModelPickerCatalog {
             options: rows,
             initial: self.selected_model.clone(),
+            initial_provider_id: providers.current_provider_id.clone(),
             session_model: None,
             current_label: self.selected_model.clone(),
             cancel_notice,
@@ -500,12 +501,10 @@ impl ModelRuntime {
             &environment,
             &self.paths.claudex_home,
         );
-        if selection.origin == ModelPickerOrigin::SlashCommand {
-            if let Some(id) = selection.provider_id.as_deref() {
-                providers
-                    .provider(id)
-                    .with_context(|| format!("unknown provider id: {id}"))?;
-            }
+        if let Some(id) = selection.provider_id.as_deref() {
+            providers
+                .provider(id)
+                .with_context(|| format!("unknown provider id: {id}"))?;
         }
         if let Some(model) = selection.model.as_deref() {
             if model.trim().is_empty() || model.chars().any(char::is_whitespace) {
@@ -524,16 +523,11 @@ impl ModelRuntime {
             Some(model) => defaults.resolve_profile_model(model, profile)?,
             None => default_model(options, &providers, &defaults, &self.paths, client)?,
         };
-        // Legacy request construction associates a model with the first matching
-        // provider, even when /model just persisted another row with that model.
-        let route = compat_model_route(
-            configured_provider_for_model(&model, &providers, &merged, &defaults),
-            &providers,
-        )
-        .or_else(|| {
-            (selection.origin == ModelPickerOrigin::SlashCommand)
-                .then(|| selection.provider_id.clone())
-                .flatten()
+        let route = selection.provider_id.clone().or_else(|| {
+            compat_model_route(
+                configured_provider_for_model(&model, &providers, &merged, &defaults),
+                &providers,
+            )
         });
         let previous = client.settings_snapshot();
         let next_settings = if let Some(id) = route.as_deref() {
@@ -1454,8 +1448,9 @@ fn configured_provider_for_model(
         }
     }
     providers
-        .providers
-        .iter()
+        .current()
+        .into_iter()
+        .chain(&providers.providers)
         .find(|provider| {
             provider
                 .model
@@ -3087,14 +3082,14 @@ mod tests {
     }
 
     #[test]
-    fn host_slash_duplicate_model_persists_second_row_but_requests_first_match() {
+    fn host_slash_duplicate_model_sends_to_the_selected_provider_with_its_credential() {
         let _lock = FIXTURE_ENV.lock().unwrap();
         let _keys = FakeKeys::install();
         let root = tempfile::tempdir().unwrap();
-        let (url_a, server_a) = server();
+        let (url_b, server_b) = server();
         let unused = TcpListener::bind("127.0.0.1:0").unwrap();
         unused.set_nonblocking(true).unwrap();
-        let url_b = format!("http://{}", unused.local_addr().unwrap());
+        let url_a = format!("http://{}", unused.local_addr().unwrap());
         let file = provider_file(root.path(), &url_a, &url_b, true);
         let mut options =
             Options::try_parse_from(["claudex", "--settings", file.to_str().unwrap()]).unwrap();
@@ -3119,17 +3114,18 @@ mod tests {
             )
             .unwrap();
         assert_eq!(read_document(&file).unwrap()["current_provider_id"], "b");
+        assert_eq!(client.settings_snapshot().base_url, url_b);
         assert_eq!(
             client.send(&[Message::user("duplicate")]).unwrap(),
             "runtime-ok"
         );
-        let request = server_a.join().unwrap();
+        let request = server_b.join().unwrap();
         assert!(
             request
                 .to_ascii_lowercase()
-                .contains("authorization: bearer fake-runtime-a")
+                .contains("authorization: bearer fake-runtime-b")
         );
-        assert!(!request.contains("fake-runtime-b"));
+        assert!(!request.contains("fake-runtime-a"));
         assert_eq!(
             unused.accept().unwrap_err().kind(),
             std::io::ErrorKind::WouldBlock

@@ -18,32 +18,27 @@ pub(crate) fn picker_catalog(
     catalog.options.retain(|row| row.model.is_some());
     catalog.options.insert(0, default);
     catalog.initial = model.map(str::to_owned);
+    catalog.initial_provider_id = provider.map(str::to_owned);
     catalog.current_label = catalog.initial.clone();
-    let selected = match catalog
+    if !catalog
         .options
         .iter()
-        .find(|row| row.model.as_deref() == model && row.provider_id.as_deref() == provider)
+        .any(|row| row.model.as_deref() == model && row.provider_id.as_deref() == provider)
     {
-        Some(row) => row.key(),
-        None => {
-            let row = ModelPickerOption {
-                model: catalog.initial.clone(),
-                provider_id: provider.map(str::to_owned),
-                label: model.unwrap_or("Default").to_owned(),
-                description: "Current tier mapping".into(),
-                effort: Default::default(),
-            };
-            let key = row.key();
-            catalog.options.push(row);
-            key
-        }
-    };
+        catalog.options.push(ModelPickerOption {
+            model: catalog.initial.clone(),
+            provider_id: catalog.initial_provider_id.clone(),
+            label: model.unwrap_or("Default").to_owned(),
+            description: "Current tier mapping".into(),
+            effort: Default::default(),
+        });
+    }
     // Selecting a tier does not change the main session's effort or fast mode.
     for row in &mut catalog.options {
         row.effort.supported = false;
     }
     catalog.fast_mode_notice = None;
-    super::InteractiveReply::TierModelCatalog { catalog, selected }
+    super::InteractiveReply::ModelCatalog(catalog)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
