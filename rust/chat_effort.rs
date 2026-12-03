@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::{ProviderKind, RichOptions};
@@ -104,27 +104,74 @@ pub(super) struct GatewaySupport {
     /// for one base URL, but including it in the key keeps the cache honest if
     /// that ever stops being true and keeps two gateways from sharing an entry.
     origin: String,
-    rejected: Mutex<BTreeSet<String>>,
+    rejected: Mutex<BTreeMap<String, EffortRejection>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EffortRejection {
+    Field,
+    MaxAs(&'static str),
+}
+
+impl EffortRejection {
+    /// Change only the generated field rejected by the provider. An enum
+    /// restriction on `max` has no effect on any other requested level.
+    pub(super) fn apply(self, body: &mut Value, field: &str) -> bool {
+        let Some(fields) = body.as_object_mut() else {
+            return false;
+        };
+        match self {
+            Self::Field => fields.remove(field).is_some(),
+            Self::MaxAs(level) if fields.get(field).and_then(Value::as_str) == Some("max") => {
+                fields.insert(field.into(), json!(level));
+                true
+            }
+            Self::MaxAs(_) => false,
+        }
+    }
+}
+
+/// The standard/gateway split for one (kind, host) pair.
+///
+/// `standard` selects the OpenAI enum contract — the two enums that stop at
+/// `high` — and `toggle_only` selects the gateway's switch-only mode. This is
+/// the ONE place that split is decided: the wire
+/// ([`GatewaySupport::for_client`] → `ApiClient::standard_effort` →
+/// [`apply_standard`]) and the picker's `Max` capability
+/// (`providers::max_effort_reaches_the_wire`) both read this function, so a
+/// `Max` label can never promise a level the wire would quietly send as
+/// `high`.
+pub(super) fn chat_effort_wire(kind: ProviderKind, host: Option<&str>) -> Result<(bool, bool)> {
+    if kind == ProviderKind::OpenAiResponses {
+        // `/v1/responses` has exactly one effort encoding, so it is always the
+        // standard contract (`reasoning.effort`, enum stops at `high`).
+        return Ok((true, false));
+    }
+    if kind != ProviderKind::OpenAiChat {
+        return Ok((false, false));
+    }
+    Ok(
+        match std::env::var("CLAUDEX_CHAT_EFFORT_MODE")
+            .unwrap_or_default()
+            .trim()
+        {
+            "" | "auto" => (host == Some("api.openai.com"), false),
+            "standard" => (true, false),
+            "toggle-only" => (false, true),
+            _ => bail!("CLAUDEX_CHAT_EFFORT_MODE must be auto, standard or toggle-only"),
+        },
+    )
 }
 
 impl GatewaySupport {
     pub(super) fn for_client(kind: ProviderKind, host: Option<&str>, origin: &str) -> Result<Self> {
-        let mut support = Self {
+        let (standard, force_switch) = chat_effort_wire(kind, host)?;
+        Ok(Self {
+            standard,
+            force_switch,
             origin: origin.to_owned(),
             ..Self::default()
-        };
-        if kind == ProviderKind::OpenAiChat {
-            match std::env::var("CLAUDEX_CHAT_EFFORT_MODE")
-                .unwrap_or_default()
-                .trim()
-            {
-                "" | "auto" => support.standard = host == Some("api.openai.com"),
-                "standard" => support.standard = true,
-                "toggle-only" => support.force_switch = true,
-                _ => bail!("CLAUDEX_CHAT_EFFORT_MODE must be auto, standard or toggle-only"),
-            }
-        }
-        Ok(support)
+        })
     }
 
     pub(super) fn is_standard(&self) -> bool {
@@ -138,20 +185,32 @@ impl GatewaySupport {
         format!("{}|{}|reasoning_effort", self.origin, model)
     }
 
-    pub(super) fn switch_only(&self, model: &str) -> bool {
-        self.force_switch
-            || self
-                .rejected
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .contains(&self.rejection_key(model))
-    }
-
-    pub(super) fn record_rejection(&self, model: &str) {
+    pub(super) fn rejection(&self, model: &str) -> Option<EffortRejection> {
+        if self.force_switch {
+            return Some(EffortRejection::Field);
+        }
         self.rejected
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(self.rejection_key(model));
+            .get(&self.rejection_key(model))
+            .copied()
+    }
+
+    pub(super) fn switch_only(&self, model: &str) -> bool {
+        self.rejection(model) == Some(EffortRejection::Field)
+    }
+
+    pub(super) fn record_rejection(&self, model: &str, rejection: EffortRejection) {
+        self.rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(self.rejection_key(model))
+            .and_modify(|known| {
+                if *known != EffortRejection::Field {
+                    *known = rejection;
+                }
+            })
+            .or_insert(rejection);
     }
 
     /// Forget every cached rejection. Explicit `/effort` changes, model swaps
@@ -414,6 +473,9 @@ pub(super) fn rebuild_request_budget(
 ) -> Result<()> {
     let field = match kind {
         ProviderKind::OpenAiChat if !extra.contains_key("thinking_budget") => "/thinking_budget",
+        ProviderKind::Gemini if !extra.contains_key("generationConfig") => {
+            "/generationConfig/thinkingConfig/thinkingBudget"
+        }
         k if k.is_anthropic_messages() && !extra.contains_key("thinking") => {
             "/thinking/budget_tokens"
         }
@@ -426,6 +488,10 @@ pub(super) fn rebuild_request_budget(
         super::providers::effective_thinking_budget(kind, model, max_tokens, options)?
     {
         *wire.pointer_mut(field).expect("budget pointer just read") = json!(budget);
+    } else if kind == ProviderKind::Gemini
+        && let Some(config) = wire.get_mut("generationConfig").and_then(Value::as_object_mut)
+    {
+        config.remove("thinkingConfig");
     }
     Ok(())
 }
@@ -451,6 +517,59 @@ pub(super) fn operator_controls(
 
 pub(super) fn field_rejected(status: u16, body: &str) -> bool {
     field_rejected_for(status, body, "reasoning_effort")
+}
+
+/// A value error can still leave the effort field usable. Restrict the retry
+/// to a provider-declared list for the exact field. Messages about budgets,
+/// tools, or unrelated validation failures keep their original error.
+pub(super) fn max_alternative(status: u16, body: &str) -> Option<&'static str> {
+    if !matches!(status, 400 | 422) {
+        return None;
+    }
+    let value: Value = serde_json::from_str(body).ok()?;
+    let allowed = if let Some(details) = value.get("detail").and_then(Value::as_array) {
+        let [error] = details.as_slice() else {
+            return None;
+        };
+        if error["loc"] != json!(["body", "reasoning_effort"])
+            || error["type"] != "literal_error"
+            || error["input"] != "max"
+        {
+            return None;
+        }
+        error.pointer("/ctx/expected")?.as_str()?
+    } else {
+        let error = value.get("error").unwrap_or(&value);
+        if error["param"] != "reasoning_effort"
+            || !matches!(
+                error["code"].as_str(),
+                Some("invalid_value" | "unsupported_value" | "invalid_enum_value")
+            )
+        {
+            return None;
+        }
+        static LIST: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(
+                r"(?i)\b(?:supported values?(?: are)?|expected one of|(?:not|must be) one of)\b",
+            )
+            .unwrap()
+        });
+        let message = error["message"].as_str()?;
+        &message[LIST.find(message)?.end()..]
+    };
+    let levels = ["minimal", "low", "medium", "high", "xhigh"];
+    let mut highest = None;
+    for word in allowed.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        match word {
+            "" | "and" | "or" | "none" => continue,
+            "max" => return None,
+            level => match levels.iter().position(|&known| known == level) {
+                Some(rank) => highest = highest.max(Some(rank)),
+                None => return None,
+            },
+        }
+    }
+    highest.map(|rank| levels[rank])
 }
 
 /// Like [`field_rejected`], for a named effort field. Standard Chat rejects
@@ -1371,7 +1490,7 @@ mod tests {
     fn chat_effort_rejections_are_local_to_a_single_client_and_model() {
         let first = GatewaySupport::default();
         let other = GatewaySupport::default();
-        first.record_rejection("model-a");
+        first.record_rejection("model-a", EffortRejection::Field);
         assert!(first.switch_only("model-a"));
         assert!(!first.switch_only("model-b"));
         assert!(!other.switch_only("model-a"));
@@ -1387,7 +1506,7 @@ mod tests {
             origin: "https://other.test/v1".into(),
             ..Default::default()
         };
-        first.record_rejection("model-a");
+        first.record_rejection("model-a", EffortRejection::Field);
         assert!(first.switch_only("model-a"));
         assert!(!second.switch_only("model-a"));
         first.clear_rejections();
@@ -1532,5 +1651,85 @@ mod tests {
         ] {
             assert!(!field_rejected(s, &json!({"error":error}).to_string()));
         }
+    }
+
+    #[test]
+    fn gateway_max_uses_only_an_advertised_alternative_for_the_exact_field() {
+        let openai = |param: &str, message: &str| {
+            json!({"error":{"param":param,"code":"unsupported_value","message":message}}).to_string()
+        };
+        let values = "Unsupported value 'max'. Supported values are: 'none', 'medium', 'xhigh' and 'high'.";
+        assert_eq!(max_alternative(400, &openai("reasoning_effort", values)), Some("xhigh"));
+        assert_eq!(max_alternative(500, &openai("reasoning_effort", values)), None);
+        assert_eq!(max_alternative(400, &openai("tool.reasoning_effort", values)), None);
+        for message in [
+            "The output token budget is too high.",
+            "Supported values are 'max' and 'high'.",
+            "Supported values are 'high_cost' and 'normal'.",
+            "Supported values are 'none'.",
+        ] {
+            assert_eq!(max_alternative(400, &openai("reasoning_effort", message)), None);
+        }
+        let detail = json!({"loc":["body","reasoning_effort"], "type":"literal_error",
+                            "input":"max", "ctx":{"expected":"'low', 'medium' or 'high'"}});
+        assert_eq!(max_alternative(422, &json!({"detail":[detail]}).to_string()), Some("high"));
+        assert_eq!(max_alternative(422, &json!({"detail":[detail, detail]}).to_string()), None);
+    }
+
+    #[test]
+    fn gemini_max_reserves_answer_tokens_after_a_retry_changes_the_cap() {
+        use super::super::tests::{built_request_body, local_client};
+        use crate::api::{ApiClient, RichMessage};
+        use crate::config::ApiFormat;
+
+        let _environment = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+        ]);
+        let mut settings = local_client(ApiFormat::Anthropic, "http://127.0.0.1:9".into())
+            .settings_snapshot();
+        settings.model = "gemini-2.5-pro".into();
+        settings.max_tokens = Some(32_000);
+        let client = ApiClient::new_for_provider(settings, ProviderKind::Gemini).unwrap();
+        let options = RichOptions {
+            reasoning_effort: Some("max".into()),
+            thinking_mode: Some("adaptive".into()),
+            ..Default::default()
+        };
+        let body = client.rich_request_body(&[RichMessage::user("reply")], &options, true).unwrap();
+        assert_eq!(client.effort_report(&options), EffortReport::Budget(8192));
+        for (retry_cap, output_cap, budget) in [
+            (None, 32_000, Some(8192)),
+            (Some(8192), 8192, Some(7168)),
+            (Some(1500), 1500, Some(750)),
+            (Some(255), 255, None),
+        ] {
+            let wire = built_request_body(client.request(&body, true, true, Some(&options), retry_cap).unwrap());
+            let config = &wire["generationConfig"];
+            assert_eq!(config["maxOutputTokens"], output_cap);
+            assert_eq!(config.pointer("/thinkingConfig/thinkingBudget").and_then(Value::as_u64), budget);
+            if budget.is_none() {
+                assert!(config.get("thinkingConfig").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn remembered_max_restriction_preserves_other_levels_and_model_scopes() {
+        let gateway = GatewaySupport::default();
+        let other_gateway = GatewaySupport::default();
+        gateway.record_rejection("model-a", EffortRejection::MaxAs("high"));
+        let restriction = gateway.rejection("model-a").unwrap();
+        assert!(!gateway.switch_only("model-a"));
+        assert_eq!(gateway.rejection("model-b"), None);
+        assert_eq!(other_gateway.rejection("model-a"), None);
+        for level in ["low", "medium", "high", "max"] {
+            let mut body = json!({"reasoning_effort":level,"thinking_budget":2000});
+            assert_eq!(restriction.apply(&mut body, "reasoning_effort"), level == "max");
+            let expected = if level == "max" { "high" } else { level };
+            assert_eq!(body, json!({"reasoning_effort":expected,"thinking_budget":2000}));
+        }
+        gateway.clear_rejections_for("model-a");
+        assert_eq!(gateway.rejection("model-a"), None);
     }
 }

@@ -9,8 +9,7 @@ use serde_json::{Value, json};
 
 use crate::{
     api::{
-        ApiClient, ProviderKind, model_supports_effort_for_provider,
-        model_supports_max_effort_for_provider,
+        ApiClient, ProviderKind, max_effort_reaches_the_wire, model_supports_effort_for_provider,
     },
     cli_args::Options,
     config::{self, PolicySources, ProviderCatalog, ProviderCatalogEntry, Settings, SettingsPaths},
@@ -260,6 +259,15 @@ impl ModelRuntime {
                     .unwrap_or_else(|| ProviderKind::from_format(entry.api_format))
             })
             .unwrap_or(client.provider());
+        // The endpoint a row built from `effort_kind` sends to. Only one
+        // capability question depends on the wire rather than the model —
+        // whether `max` survives or becomes `high` — so every session-scoped
+        // row (custom model, tier menu, cached row, current model) is priced
+        // against the same URL the live client uses.
+        let effort_base_url = providers
+            .current()
+            .map(effective_provider_base_url)
+            .unwrap_or_else(|| client.settings_snapshot().base_url);
         // `getModelOptions(isFastMode)` (`ModelPicker.tsx:74-77`) takes the
         // AppState toggle; the transport carries it as the client's intent
         // (`main.tsx` installs `settings.fastMode` through `with_fast_mode`).
@@ -277,12 +285,14 @@ impl ModelRuntime {
                     model,
                     "Custom model",
                     effort_kind,
+                    &effort_base_url,
                     &defaults,
                     &environment,
                 ));
             } else {
                 rows = default_options(
                     effort_kind,
+                    &effort_base_url,
                     &defaults,
                     &environment,
                     self.unknown_oauth_account,
@@ -305,6 +315,7 @@ impl ModelRuntime {
                         .get("ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION")
                         .unwrap_or("Custom model"),
                     effort_kind,
+                    &effort_base_url,
                     &defaults,
                     &environment,
                 ));
@@ -336,6 +347,7 @@ impl ModelRuntime {
                     .and_then(Value::as_str)
                     .unwrap_or("Custom model"),
                 effort_kind,
+                &effort_base_url,
                 &defaults,
                 &environment,
             ));
@@ -348,6 +360,7 @@ impl ModelRuntime {
                     model,
                     "Current model",
                     effort_kind,
+                    &effort_base_url,
                     &defaults,
                     &environment,
                 ));
@@ -398,11 +411,12 @@ impl ModelRuntime {
             fast_mode,
             fast_mode_entitled,
         );
-        let mut current_effort =
-            effort_caps(&client.model(), client.provider(), &defaults, &environment);
+        let model = client.model();
+        let base = client.settings_snapshot().base_url;
+        let mut current_effort = effort_caps(&model, client.provider(), &base, &defaults, &environment);
         if client.provider() == ProviderKind::OpenAiChat {
-            current_effort.supported &= !client.chat_switch_only(&client.model());
-            let base = client.settings_snapshot().base_url;
+            current_effort.supported &= !client.chat_switch_only(&model);
+            current_effort.supports_max &= client.chat_accepts_max(&model);
             for row in &mut rows {
                 let same_endpoint = row.provider_id.as_ref().is_none_or(|id| {
                     providers.provider(id).is_some_and(|p| {
@@ -414,10 +428,10 @@ impl ModelRuntime {
                             })
                     })
                 });
-                if same_endpoint
-                    && client.chat_switch_only(row.model.as_deref().unwrap_or(&self.active_model))
-                {
-                    row.effort.supported = false;
+                if same_endpoint {
+                    let model = row.model.as_deref().unwrap_or(&self.active_model);
+                    row.effort.supported &= !client.chat_switch_only(model);
+                    row.effort.supports_max &= client.chat_accepts_max(model);
                 }
             }
         }
@@ -1086,6 +1100,7 @@ fn provider_options(
             index + 1,
             family.as_str()
         );
+        let base_url = effective_provider_base_url(provider);
         for model in models {
             rows.push(option(
                 Some(model.to_owned()),
@@ -1093,6 +1108,7 @@ fn provider_options(
                 model,
                 &description,
                 family,
+                &base_url,
                 defaults,
                 env,
             ));
@@ -1101,12 +1117,30 @@ fn provider_options(
     rows
 }
 
+/// The endpoint a provider row will actually send to, for the one capability
+/// question that depends on the host: whether a standard OpenAI wire maps `max`
+/// to `high`. A row without a stored `base_url` uses the format's default,
+/// which is `api.openai.com` for both OpenAI formats (`config.rs:659-664`) —
+/// the only case this can change an answer for.
+fn effective_provider_base_url(provider: &ProviderCatalogEntry) -> String {
+    provider
+        .base_url
+        .clone()
+        .unwrap_or_else(|| match provider.api_format {
+            crate::config::ApiFormat::Anthropic => "https://api.anthropic.com".to_owned(),
+            crate::config::ApiFormat::Openai | crate::config::ApiFormat::OpenaiResponses => {
+                "https://api.openai.com".to_owned()
+            }
+        })
+}
+
 fn option(
     model: Option<String>,
     provider_id: Option<String>,
     label: &str,
     description: &str,
     kind: ProviderKind,
+    base_url: &str,
     defaults: &ModelDefaults,
     env: &ModelEnvironment,
 ) -> ModelPickerOption {
@@ -1119,12 +1153,13 @@ fn option(
         provider_id,
         label: label.to_owned(),
         description: description.to_owned(),
-        effort: effort_caps(&resolved, kind, defaults, env),
+        effort: effort_caps(&resolved, kind, base_url, defaults, env),
     }
 }
 
 fn default_options(
     kind: ProviderKind,
+    base_url: &str,
     defaults: &ModelDefaults,
     env: &ModelEnvironment,
     _unknown_oauth_account: bool,
@@ -1149,6 +1184,7 @@ fn default_options(
         "Default (recommended)",
         &default_description,
         kind,
+        base_url,
         defaults,
         env,
     )];
@@ -1176,6 +1212,7 @@ fn default_options(
             &label,
             description,
             kind,
+            base_url,
             defaults,
             env,
         ));
@@ -2328,16 +2365,20 @@ fn capability_override(
 fn effort_caps(
     model: &str,
     kind: ProviderKind,
+    base_url: &str,
     _defaults: &ModelDefaults,
     _env: &ModelEnvironment,
 ) -> ModelEffort {
     let supported = model_supports_effort_for_provider(model, kind);
     ModelEffort {
         supported,
-        // A model can accept a named level without accepting `max`; the wire
-        // maps `max` to `high` for those models, so the picker must not offer a
-        // level that would silently become something else.
-        supports_max: supported && model_supports_max_effort_for_provider(model, kind),
+        // A model can accept a named level without accepting `max`, AND a
+        // standard OpenAI wire maps `max` to `high` whatever the model
+        // declares. `max_effort_reaches_the_wire` is the wire's own statement
+        // of that rule (`providers::applied_effort` / `chat_effort::
+        // standard_level`), so the picker cannot offer a level that would
+        // silently become something else in flight.
+        supports_max: supported && max_effort_reaches_the_wire(model, kind, base_url),
         supports_none: supported
             && matches!(
                 kind,
@@ -2559,7 +2600,7 @@ fn restore_original(path: &Path, bytes: Option<&[u8]>) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{
-        api::{CredentialRefresher, Message, StaticTokenSigner},
+        api::{CredentialRefresher, Message, RichOptions, StaticTokenSigner},
         tty::model_picker::{ModelPickerState, PickerInput, PickerOutcome},
     };
     use clap::Parser;
@@ -3358,7 +3399,12 @@ mod tests {
             &mut options,
             &mut client,
             "chosen",
-            &[PickerInput::IncreaseEffort, PickerInput::IncreaseEffort],
+            // The standard Responses wire does not offer `Max` (its
+            // `reasoning.effort` enum stops at `high`, and the wire maps `max`
+            // to `high`; `picker_max_support_matches_the_wire` pins that), so
+            // the cycle is `none | low | medium | high` and ONE increase from
+            // `high` wraps to `none`.
+            &[PickerInput::IncreaseEffort],
         );
         assert_eq!(options.effort.as_deref(), Some("none"));
         assert_eq!(runtime.app_effort_level().as_deref(), Some("none"));
@@ -3449,7 +3495,7 @@ mod tests {
     fn capability_rows_resolve_deployments_without_family_literals_or_invented_context() {
         let env = ModelEnvironment::default();
         let defaults = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &env);
-        let rows = default_options(ProviderKind::Anthropic, &defaults, &env, false, false);
+        let rows = default_options(ProviderKind::Anthropic, "https://api.anthropic.com", &defaults, &env, false, false);
         assert_eq!(
             rows.iter()
                 .map(|row| row.model.as_deref())
@@ -3490,7 +3536,7 @@ mod tests {
         }
         // An unknown OAuth account no longer changes which rows exist: there is
         // no synthetic 1M row to suppress.
-        let unknown_oauth = default_options(ProviderKind::Anthropic, &defaults, &env, true, false);
+        let unknown_oauth = default_options(ProviderKind::Anthropic, "https://api.anthropic.com", &defaults, &env, true, false);
         assert_eq!(
             unknown_oauth
                 .iter()
@@ -3507,7 +3553,7 @@ mod tests {
         let env = ModelEnvironment::default();
         let settings = json!({"modelSelection":{"quality":"claude-opus-4-6[1m]"}});
         let defaults = ModelDefaults::new(ProviderKind::Anthropic, &settings, &env);
-        let rows = default_options(ProviderKind::Anthropic, &defaults, &env, false, false);
+        let rows = default_options(ProviderKind::Anthropic, "https://api.anthropic.com", &defaults, &env, false, false);
         let quality = rows.last().unwrap();
         assert_eq!(quality.model.as_deref(), Some("claude-opus-4-6[1m]"));
         assert!(
@@ -3520,7 +3566,7 @@ mod tests {
         // family-named substitute, and its Default row carries no first-party
         // price.
         let bedrock = ModelDefaults::new(ProviderKind::Bedrock, &json!({}), &env);
-        let rows = default_options(ProviderKind::Bedrock, &bedrock, &env, false, true);
+        let rows = default_options(ProviderKind::Bedrock, "https://bedrock-runtime.us-east-1.amazonaws.com", &bedrock, &env, false, true);
         assert_eq!(rows.len(), 4);
         assert!(rows.iter().all(|row| {
             row.model.as_deref().is_none_or(|model| {
@@ -3533,7 +3579,7 @@ mod tests {
             fast: String::new(),
             ..bedrock
         };
-        let rows = default_options(ProviderKind::Bedrock, &missing_fast, &env, false, false);
+        let rows = default_options(ProviderKind::Bedrock, "https://bedrock-runtime.us-east-1.amazonaws.com", &missing_fast, &env, false, false);
         assert_eq!(rows.len(), 3, "an unresolvable capability is skipped");
         assert_eq!(rows[1].label.split(" · ").next(), Some("Balance"));
     }
@@ -3561,13 +3607,45 @@ mod tests {
     fn effort_runtime_preserves_max_for_the_wire_adapter() {
         let env = ModelEnvironment::default();
         let defaults = ModelDefaults::new(ProviderKind::Anthropic, &json!({}), &env);
-        assert!(effort_caps("custom-fixture", ProviderKind::Anthropic, &defaults, &env).supported);
         assert!(
-            effort_caps("custom-fixture", ProviderKind::OpenAiChat, &defaults, &env).supports_none
+            effort_caps(
+                "custom-fixture",
+                ProviderKind::Anthropic,
+                "https://api.anthropic.com",
+                &defaults,
+                &env
+            )
+            .supported
         );
-        assert!(!effort_caps("custom-fixture", ProviderKind::Bedrock, &defaults, &env).supported);
         assert!(
-            !effort_caps("claude-haiku-4-5", ProviderKind::Anthropic, &defaults, &env).supported
+            effort_caps(
+                "custom-fixture",
+                ProviderKind::OpenAiChat,
+                "http://127.0.0.1:9",
+                &defaults,
+                &env
+            )
+            .supports_none
+        );
+        assert!(
+            !effort_caps(
+                "custom-fixture",
+                ProviderKind::Bedrock,
+                "https://bedrock-runtime.us-east-1.amazonaws.com",
+                &defaults,
+                &env
+            )
+            .supported
+        );
+        assert!(
+            !effort_caps(
+                "claude-haiku-4-5",
+                ProviderKind::Anthropic,
+                "https://api.anthropic.com",
+                &defaults,
+                &env
+            )
+            .supported
         );
         assert_eq!(
             applied_effort(
@@ -3589,6 +3667,109 @@ mod tests {
             .as_deref(),
             Some("max")
         );
+    }
+
+    /// The picker's `Max` label and the wire must agree.
+    ///
+    /// `effort_caps` decides whether the picker offers `Max`; `applied_effort`
+    /// decides what the request carries. They used to answer differently for
+    /// standard OpenAI wires (the picker offered `Max`, the wire sent `high`),
+    /// which is the same class of bug as a status line that promises a level
+    /// the provider never sees. This test asks the real client what it would
+    /// send for `max` and asserts the row's capability is exactly that answer.
+    #[test]
+    fn picker_max_support_matches_the_wire() {
+        let _guard = crate::env_guard::EnvGuard::set_multiple(&[
+            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CLAUDE_CODE_ALWAYS_ENABLE_EFFORT", "0"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+            ("MAX_THINKING_TOKENS", ""),
+        ]);
+        let env = ModelEnvironment::default();
+        let root = tempfile::tempdir().unwrap();
+        for (kind, format, base, model) in [
+            (
+                ProviderKind::OpenAiChat,
+                crate::config::ApiFormat::Openai,
+                "https://api.openai.com/v1",
+                "gpt-5.4",
+            ),
+            // A non-standard Chat gateway keeps the level on the wire.
+            (
+                ProviderKind::OpenAiChat,
+                crate::config::ApiFormat::Openai,
+                "http://127.0.0.1:9",
+                "gateway-model",
+            ),
+            (
+                ProviderKind::OpenAiResponses,
+                crate::config::ApiFormat::OpenaiResponses,
+                "https://api.openai.com/v1",
+                "gpt-5.4",
+            ),
+            (
+                ProviderKind::Gemini,
+                crate::config::ApiFormat::Openai,
+                "https://generativelanguage.googleapis.com",
+                "gemini-2.5-pro",
+            ),
+            (
+                ProviderKind::Anthropic,
+                crate::config::ApiFormat::Anthropic,
+                "https://api.anthropic.com",
+                "claude-opus-4-6",
+            ),
+            (
+                ProviderKind::Anthropic,
+                crate::config::ApiFormat::Anthropic,
+                "https://api.anthropic.com",
+                "claude-sonnet-4-6",
+            ),
+            (
+                ProviderKind::Anthropic,
+                crate::config::ApiFormat::Anthropic,
+                "https://api.anthropic.com",
+                "claude-haiku-4-5",
+            ),
+        ] {
+            let defaults = ModelDefaults::new(kind, &json!({}), &env);
+            let caps = effort_caps(model, kind, base, &defaults, &env);
+            let client = ApiClient::new_for_provider(
+                Settings {
+                    api_format: format,
+                    provider: Some(kind),
+                    base_url: base.into(),
+                    model: model.into(),
+                    max_tokens: Some(4096),
+                    api_key: "picker-wire-fixture".into(),
+                    bearer_auth: false,
+                    headers: BTreeMap::new(),
+                    config_dir: root.path().join("config"),
+                    data_dir: root.path().join("data"),
+                },
+                kind,
+            )
+            .unwrap();
+            let report = client.effort_report(&RichOptions {
+                reasoning_effort: Some("max".into()),
+                thinking_mode: Some("adaptive".into()),
+                ..RichOptions::default()
+            });
+            let wired_max = matches!(
+                &report,
+                crate::api::EffortReport::Requested(level) if level == "max"
+            );
+            assert_eq!(
+                caps.supports_max, wired_max,
+                "{kind:?}/{model} @ {base}: picker says supports_max={} but the wire reports {report:?}",
+                caps.supports_max
+            );
+            // A `Max` offer also requires a supported level at all.
+            if caps.supports_max {
+                assert!(caps.supported, "{kind:?}/{model}: max without a level");
+            }
+        }
     }
 
     #[test]

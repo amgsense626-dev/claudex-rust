@@ -196,8 +196,10 @@ fn binary() -> PathBuf {
 fn scratch(tag: &str) -> PathBuf {
     thread_local! {
         static RUN: tempfile::TempDir = {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("lane-r120-tuipty");
-            std::fs::create_dir_all(&root).expect("fixture root under target/");
+            let root = std::env::var_os("CLAUDEX_TEST_ROOT").map(PathBuf::from).unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("target").join("lane-r120-tuipty")
+            });
+            std::fs::create_dir_all(&root).expect("create PTY fixture root");
             tempfile::Builder::new().prefix("run-").tempdir_in(root).expect("unique fixture directory")
         };
     }
@@ -281,13 +283,22 @@ fn isolated_env_with(config_home: &Path, home: &Path, extra: &[(&str, &str)]) ->
                 && !matches!(
                     key.as_str(),
                     "CLAUDEX_API_KEY"
+                        | "CLAUDEX_CONFIG_DIR"
+                        | "CLAUDEX_API_FORMAT"
+                        | "CLAUDEX_MODEL"
+                        | "CLAUDEX_PROVIDER"
+                        | "CLAUDEX_BASE_URL"
                         | "ANTHROPIC_API_KEY"
                         | "ANTHROPIC_AUTH_TOKEN"
                         | "ANTHROPIC_BASE_URL"
+                        | "ANTHROPIC_MODEL"
                         | "CLAUDE_CODE_OAUTH_TOKEN"
                         | "OPENAI_API_KEY"
                         | "DOGE_API_KEY"
                         | "CLAUDE_CONFIG_DIR"
+                        | "HOME"
+                        | "USERPROFILE"
+                        | "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"
                         | "USER_TYPE"
                         | "CLAUDE_CODE_USE_BEDROCK"
                         | "CLAUDE_CODE_USE_VERTEX"
@@ -465,57 +476,34 @@ fn help_arrives_through_the_console() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// 3. The interactive TUI: frame, quit, restore, resize.
-//    BLOCKED for the same reason, one level up: with no relayed bytes there is
-//    no frame to assert on. The startup gate was measured instead, and it is
-//    recorded absolutely rather than pretended around.
-// ---------------------------------------------------------------------------
-
-/// WHICH GATE a credential-free interactive start hits, measured.
-///
-/// This is the one interactive-path fact that does not need the relay: it is a
-/// property of the CLI's own gate order, observable through an ordinary pipe.
-/// Measured on the shipped binary:
-///
-/// * no credential  -> rc 1, stderr `claudex: set CLAUDEX_API_KEY, a provider
-///   API key, or an Anthropic OAuth bearer token` (`rust/config.rs`'s
-///   credential bail in `Settings::load`), BEFORE the trust dialog.
-/// * fake credential -> rc 1, stderr `claudex: interactive mode needs a
-///   terminal; use -p for piped input` (`rust/main.rs`, after the trust gate).
-///
-/// So an interactive start cannot reach the trust dialog or the login surface
-/// at all without a credential: the credential gate is first. That is why the
-/// TUI legs below drive a FAKE key — a local string, never a real one, and the
-/// only request it could authorise is one this test never triggers because the
-/// session is quit before the first turn.
 #[test]
-fn the_credential_gate_fires_before_the_trust_dialog() {
-    let cwd = scratch("gate-cwd");
-    let config = scratch("gate-config");
-    let no_credential = std::process::Command::new(binary())
-        .args(["--version"])
-        .current_dir(&cwd)
-        .env_remove("CLAUDEX_API_KEY")
-        .env_remove("ANTHROPIC_API_KEY")
-        .env_remove("ANTHROPIC_AUTH_TOKEN")
-        .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
-        .env("CLAUDEX_CONFIG_DIR", &config)
-        .env("HOME", &cwd)
-        .env("USERPROFILE", &cwd)
-        .output()
-        .expect("spawn claudex --version");
-    assert_eq!(
-        no_credential.status.code(),
-        Some(0),
-        "--version needs no credential: {}",
-        String::from_utf8_lossy(&no_credential.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&no_credential.stdout);
-    assert!(
-        stdout.contains("0.1.0-legacy"),
-        "--version prints the legacy label, got {stdout:?}"
-    );
+fn fresh_start_without_api_or_model_opens_the_composer() {
+    let cwd = scratch("unconfigured-project");
+    let config = scratch("unconfigured-config");
+    let home = scratch("unconfigured-home");
+    let env = isolated_env(&config, &home);
+    let size = PtySize::new(120, 30).unwrap();
+    let mut session = PtySession::spawn_with_env(
+        &command_line(&[&binary().to_string_lossy()]),
+        &cwd,
+        size,
+        env.as_deref(),
+    )
+    .expect("launch with an empty configuration");
+    let mut capture = ResizeCapture::new(size);
+    capture.wait(&mut session, "fresh workspace trust dialog", |view| {
+        view.contains("I trust this folder")
+    });
+    session.write_input(b"\r").unwrap();
+    capture.wait(&mut session, "unconfigured composer", |view| {
+        composer_row(view, '❯', "")
+    });
+    session.write_input(b"hi\r").unwrap();
+    capture.wait(&mut session, "turn-local credential prompt", |view| {
+        view.contains("Not logged in") && view.contains("/login")
+    });
+    let (_, code) = quit_with_exit_command(&mut session, capture.bytes);
+    assert_eq!(code, 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -5789,6 +5777,28 @@ fn delayed_sse_text_is_visible_before_completion_and_saved_once() {
         screen_view(&relayed)
     );
 
+    // A draft typed after completion proves this is a fresh composer frame.
+    // Inspect the terminal grid, since a raw capture includes normal repaints.
+    let draft = "idle edit";
+    session.write_input(draft.as_bytes()).unwrap();
+    assert!(
+        pump_until(&mut session, &mut relayed, Duration::from_secs(20), |bytes| {
+            let view = screen_view(bytes);
+            composer_row(&view, '❯', draft)
+        }),
+        "the idle composer did not accept the draft:\n{}",
+        screen_view(&relayed)
+    );
+    let idle = screen_view(&relayed);
+    assert_eq!(
+        idle.matches("stream the answer in two batches").count(),
+        1,
+        "{idle}"
+    );
+    assert_eq!(idle.matches(FIRST).count(), 1, "{idle}");
+    assert_eq!(idle.matches(LAST).count(), 1, "{idle}");
+
+    session.write_input(b"\x15").expect("clear the idle draft");
     session
         .write_input(b"\x0f")
         .expect("open the completed turn transcript");
@@ -5811,8 +5821,8 @@ fn delayed_sse_text_is_visible_before_completion_and_saved_once() {
     // ConPTY can retain the preceding inline answer above the transcript frame.
     let header = rows[..footer]
         .iter()
-        .rposition(|row| row.trim_start().starts_with("rows ") && row.contains(" of "))
-        .expect("transcript row range is visible");
+        .rposition(|row| row.contains("rows ") && row.contains(" of "))
+        .unwrap_or_else(|| panic!("transcript row range is missing:\n{transcript}"));
     let messages = rows[header + 1..footer].join("\n");
     let saved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&record).expect("saved session")).unwrap();

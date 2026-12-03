@@ -103,6 +103,56 @@ fn exit(session: &mut PtySession, cap: ResizeCapture) {
 }
 
 #[test]
+fn repeated_hi_renders_one_question_and_one_answer_per_chat_request() {
+    const ANSWER: &str = "Hi! What can I help you with?";
+    let provider = ScriptedProvider::with_responses(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        vec![reply(ANSWER), reply(ANSWER)],
+    );
+    let (cwd, config) = fixture("chat-greeting", &provider.address);
+    let (mut session, mut cap) = start(&cwd, &config, &["--effort", "high"], "auto");
+    cap.wait(&mut session, "initial composer", |view| {
+        view.contains(PROMPT_FOOTER)
+    });
+
+    for round in 1..=2 {
+        session.write_input(b"hi\r").unwrap();
+        let sent = request(&provider);
+        assert_eq!(sent["reasoning_effort"], "high");
+        let user = sent["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(user["role"], "user");
+        assert!(
+            user["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|part| part["text"] == "hi")
+        );
+
+        cap.wait(&mut session, "answered greeting", |view| {
+            view.matches(ANSWER).count() >= round && view.contains(PROMPT_FOOTER)
+        });
+        // Typing a draft forces the same idle repaint that used to echo the entire turn.
+        session.write_input(b"x").unwrap();
+        let view = cap.wait(&mut session, "idle editor accepted the draft", |view| {
+            composer_row(view, '❯', "x")
+        });
+        let questions = view
+            .lines()
+            .filter(|row| composer_row(row, '❯', "hi"))
+            .count();
+        assert_eq!(questions, round, "{view}");
+        assert_eq!(view.matches(ANSWER).count(), round, "{view}");
+        session.write_input(b"\x7f").unwrap();
+        cap.wait(&mut session, "draft removed", |view| {
+            composer_row(view, '❯', "")
+        });
+    }
+    exit(&mut session, cap);
+    assert_no_prompt_request(&provider, "after two greetings");
+}
+
+#[test]
 fn chat_effort_tracks_real_requests_restarts_and_disabled_mode() {
     let tags = [
         "low", "medium", "high", "restart", "max", "none", "auto", "disabled",

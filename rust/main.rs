@@ -6000,7 +6000,7 @@ fn refuse_turn(options: &Options, state: &SessionState, prompt: &str) -> Result<
         if prompt.trim_start().starts_with('/') {
             tty::report_system_result(auth::NOT_LOGGED_IN_MESSAGE);
         } else {
-            tty::record_transcript(tty::TranscriptEntry::user(prompt.to_owned()));
+            tty::record_scrollback_entry(tty::TranscriptEntry::user(prompt.to_owned()));
             tty::record_transcript(tty::TranscriptEntry::assistant(
                 auth::NOT_LOGGED_IN_MESSAGE.to_owned(),
             ));
@@ -12464,7 +12464,12 @@ fn ask_with_cancel_and_sdk_permission(
         // only appends to a capped global sink that nothing reads, so stdout is
         // byte-identical for `-p` and piped runs; the interactive loop pulls it
         // once per pass. See `tty::record_transcript`.
-        tty::record_transcript(tty::TranscriptEntry::user(prompt.clone()));
+        let prompt_entry = tty::TranscriptEntry::user(prompt.clone());
+        if queued_visible == Some(false) {
+            tty::record_transcript(prompt_entry);
+        } else {
+            tty::record_scrollback_entry(prompt_entry);
+        }
         // Record the mode for the turn that starts at this message count before
         // appending the prompt, matching legacy's per-user-message
         // `permissionMode` (`src/utils/messages.ts:473-519`). `--rewind-to` and
@@ -12559,7 +12564,7 @@ fn ask_with_cancel_and_sdk_permission(
             // Record from the committed history rather than reconstructing it, so the
             // plain and rich paths share one call site and a rolled-back turn never
             // leaves an assistant row behind (the err branch above restores history).
-            tty::record_transcript(tty::TranscriptEntry::assistant(answer.content.clone()));
+            tty::record_scrollback_entry(tty::TranscriptEntry::assistant(answer.content.clone()));
         }
         // `src/query/stopHooks.ts:136-156` — the background bookkeeping block
         // runs once per completed user turn and is skipped for `--bare`
@@ -21351,6 +21356,7 @@ fn ask_rich(
     let mut schema_retries: usize = 0;
     let max_schema_retries = structured_output_retry_limit();
     let mut output_limit_recoveries: usize = 0;
+    let mut final_answer = query_helpers::FinalAnswerRecovery::default();
     // Legacy `AutoCompactTrackingState` (`query.ts:207`) and the
     // `hasAttemptedReactiveCompact` cell (`:209`). The decision layer lives in
     // `compact::auto_compact_decision` / `compact::prompt_too_long_action`;
@@ -21525,6 +21531,7 @@ fn ask_rich(
             );
             let mut request_history =
                 tool_discovery::request_history(&conversation, registry.search_enabled);
+            final_answer.prepare(&mut request_history, &mut options);
             // `applyToolResultBudget(messagesForQuery, contentReplacementState,
             // …, new Set(options.tools.filter(t =>
             // !Number.isFinite(t.maxResultSizeChars)).map(t => t.name))`
@@ -21613,6 +21620,7 @@ fn ask_rich(
                     // BEFORE the non-streaming response arrives, then start with
                     // a fresh executor. Nothing queued here may execute.
                     if matches!(&event, api::RichEvent::StreamingFallback) {
+                        tty::report_turn_event(tty::TurnEvent::ProviderRequestStarted);
                         executor.discard();
                         executor = streaming_tool_executor::StreamingToolExecutor::<
                             ToolWorkerAttachment,
@@ -21629,6 +21637,9 @@ fn ask_rich(
                     // legacy's `query.ts:840-849` feeds `addTool` from the
                     // assistant message yielded at `content_block_stop`.
                     if let api::RichEvent::ToolUse(call) = &event {
+                        if !final_answer.allows_call(&call.name, &options) {
+                            return;
+                        }
                         let known = known_definitions
                             .iter()
                             .any(|name| name.as_str() == tools::canonical_tool_name(&call.name));
@@ -21726,6 +21737,9 @@ fn ask_rich(
                     &options,
                     cancel,
                     |event| match event {
+                        api::RichEvent::StreamingFallback => {
+                            tty::report_turn_event(tty::TurnEvent::ProviderRequestStarted);
+                        }
                         api::RichEvent::Text(delta) => {
                             tty::report_turn_event(tty::TurnEvent::AssistantText(delta));
                         }
@@ -21844,6 +21858,12 @@ fn ask_rich(
             // `Option` keeps legacy's literal `stop_reason: null` for a turn
             // that reported none.
             tx.stats_mut().stop_reason = Some(turn.stop_reason.clone());
+            if final_answer.observe(&turn, &options)? {
+                registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
+                registry.last_usage = turn.usage.clone();
+                turn_index = turn_index.saturating_sub(1);
+                continue;
+            }
             // Record the provider assistant id for every call before the
             // executor can start them; grouping reads this map at render time.
             for call in &turn.tool_calls {

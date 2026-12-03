@@ -216,12 +216,15 @@ fn response(text: &str) -> String {
 
 /// One OpenAI chat-completions SSE frame plus the terminating `[DONE]`.
 fn sse(body: Value) -> String {
-    format!("data: {body}\n\ndata: [DONE]\n\n")
+    format!("{}data: [DONE]\n\n", sse_frame(&body))
 }
 
-/// An SSE frame that asks the model to call one tool.
-fn tool_call_frame(id: &str, name: &str, arguments: Value) -> String {
-    sse(json!({
+fn sse_frame(body: &Value) -> String {
+    format!("data: {body}\n\n")
+}
+
+fn chat_tool_chunk(id: &str, name: &str, arguments: Value) -> Value {
+    json!({
         "choices": [{
             "delta": {"tool_calls": [{
                 "index": 0,
@@ -231,12 +234,138 @@ fn tool_call_frame(id: &str, name: &str, arguments: Value) -> String {
             }]},
             "finish_reason": "tool_calls"
         }]
-    }))
+    })
+}
+
+/// An SSE frame that asks the model to call one tool.
+fn tool_call_frame(id: &str, name: &str, arguments: Value) -> String {
+    sse(chat_tool_chunk(id, name, arguments))
 }
 
 /// An SSE frame that finishes the turn with assistant text.
 fn text_frame(text: &str) -> String {
     sse(json!({"choices": [{"delta": {"content": text}, "finish_reason": "stop"}]}))
+}
+
+fn chat_eof_cli(dir: &Path, url: &str, mcp: &McpHttpFixture, format: &str) -> std::process::Output {
+    let config = json!({"mcpServers":{"remote":{"type":"http", "url":mcp.url}}}).to_string();
+    cli_raw(
+        dir,
+        &[
+            "--api-format",
+            "openai",
+            "--base-url",
+            url,
+            "--model",
+            "fixture",
+            "--output-format",
+            format,
+            "--verbose",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--mcp-config",
+            &config,
+            "--tools",
+            "mcp__remote__echo",
+            "--allowed-tools",
+            "mcp__remote__echo",
+            "-p",
+            "echo once",
+        ],
+        &[
+            ("CLAUDE_CONFIG_DIR", dir.join("legacy").to_str().unwrap()),
+            ("CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION", "0"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1"),
+            ("CLAUDEX_MAX_RETRIES", "0"),
+        ],
+    )
+}
+
+#[test]
+fn chat_finish_reason_at_eof_executes_the_tool_once_and_resumes_a_length_stop() {
+    for format in ["text", "stream-json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp = mcp_http_fixture(&["echo"]);
+        let tool = chat_tool_chunk("call-1", "mcp__remote__echo", json!({"text":"once"}));
+        let partial =
+            json!({"choices":[{"delta":{"content":"partial answer"},"finish_reason":"length"}]});
+        let answer =
+            json!({"choices":[{"delta":{"content":"complete answer"},"finish_reason":"stop"}]});
+        let usage = json!({"choices":[],"usage":{"prompt_tokens":13,"completion_tokens":7,"total_tokens":20}});
+        let (url, rx, server) = fixture(vec![
+            Reply::sse(sse_frame(&tool)),
+            Reply::sse(sse_frame(&partial)),
+            Reply::sse(sse_frame(&answer) + &sse_frame(&usage)),
+        ]);
+
+        let out = chat_eof_cli(dir.path(), &url, &mcp, format);
+        assert!(
+            out.status.success(),
+            "{format}: {} {}",
+            stderr(&out),
+            stdout(&out)
+        );
+        if format == "text" {
+            assert_eq!(stdout(&out).trim(), "complete answer");
+        } else {
+            let events: Vec<Value> = stdout(&out)
+                .lines()
+                .map(|s| serde_json::from_str(s).unwrap())
+                .collect();
+            let results: Vec<_> = events
+                .iter()
+                .filter(|event| event["type"] == "result")
+                .collect();
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0]["result"], "complete answer");
+            assert_eq!(results[0]["stop_reason"], "end_turn");
+            assert_eq!(results[0]["usage"]["output_tokens"], 7);
+        }
+        let requests = received(rx, server);
+        assert_eq!(requests.len(), 3);
+        assert!(
+            requests
+                .iter()
+                .all(|req| request_body(req)["stream"] == true)
+        );
+        assert!(
+            request_texts(&requests[1])
+                .iter()
+                .any(|text| text.contains("mcp-echo"))
+        );
+        assert!(
+            request_texts(&requests[2])
+                .iter()
+                .any(|text| text == "partial answer")
+        );
+        let frames = mcp.frames.lock().unwrap();
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame["method"] == "tools/call")
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn chat_eof_with_an_unfinished_or_damaged_tool_stream_never_calls_the_tool() {
+    let mut call = chat_tool_chunk("call-1", "mcp__remote__echo", json!({"text":"once"}));
+    let unfinished_usage_frame = sse_frame(&call) + "data: {\"usage\":";
+    call["choices"][0]["finish_reason"] = Value::Null;
+    for body in [sse_frame(&call), unfinished_usage_frame] {
+        let dir = tempfile::tempdir().unwrap();
+        let mcp = mcp_http_fixture(&["echo"]);
+        let (url, rx, server) = fixture(vec![Reply::sse(body)]);
+        let out = chat_eof_cli(dir.path(), &url, &mcp, "stream-json");
+        assert!(!out.status.success(), "{}", stdout(&out));
+        assert_eq!(received(rx, server).len(), 1);
+        let frames = mcp.frames.lock().unwrap();
+        assert!(frames.iter().any(|frame| frame["method"] == "tools/list"));
+        assert!(!frames.iter().any(|frame| frame["method"] == "tools/call"));
+    }
 }
 
 fn stderr(output: &std::process::Output) -> String {
@@ -1451,6 +1580,114 @@ fn cli_output_limit(
 
 fn cut_off(text: &str) -> String {
     json!({"choices":[{"message":{"content":text},"finish_reason":"length"}]}).to_string()
+}
+
+#[test]
+fn max_effort_recovers_a_reasoning_only_chat_response_without_saving_an_empty_reply() {
+    const SESSION: &str = "a1b2c3d4-1111-4aaa-8bbb-0123456789ab";
+    let dir = tempfile::tempdir().unwrap();
+    let (url, rx, server) = fixture(vec![
+        Reply::ok(json!({"choices":[{"message":{"content":null,"reasoning_content":"private draft marker"},"finish_reason":"stop"}]}).to_string()),
+        Reply::ok(response("Hello!")),
+    ]);
+    let out = cli_raw(
+        dir.path(),
+        &[
+            "--api-format",
+            "openai",
+            "--base-url",
+            &url,
+            "--model",
+            "custom-gateway-model",
+            "--effort",
+            "max",
+            "--thinking",
+            "adaptive",
+            "--max-turns",
+            "1",
+            "--tools",
+            "Read",
+            "--session-id",
+            SESSION,
+            "-p",
+            "hi",
+        ],
+        &[
+            ("CLAUDEX_CHAT_EFFORT_MODE", "auto"),
+            ("CLAUDE_CODE_EFFORT_LEVEL", "max"),
+            ("CLAUDE_CODE_DISABLE_THINKING", "0"),
+            ("CLAUDE_CODE_EXTRA_BODY", "{}"),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out).trim(), "Hello!");
+    let requests = received(rx, server);
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request_body(request)["reasoning_effort"], "max");
+    }
+    let retry = request_body(&requests[1]);
+    assert!(retry.get("tools").is_none());
+    assert!(
+        retry
+            .to_string()
+            .contains("give the user your final answer")
+    );
+    assert!(!retry.to_string().contains("private draft marker"));
+    let session = dir
+        .path()
+        .join("config/data/sessions")
+        .join(format!("{SESSION}.json"));
+    let saved: Value = serde_json::from_slice(&std::fs::read(session).unwrap()).unwrap();
+    let messages = saved["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["content"], "hi");
+    assert_eq!(messages[1]["content"], "Hello!");
+    let history = saved["rich_history"].to_string();
+    assert!(
+        !history.contains("private draft marker")
+            && !history.contains("give the user your final answer")
+    );
+}
+
+#[test]
+fn a_responses_reasoning_token_cut_prompts_for_an_answer_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let reasoning_cut = json!({
+        "status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"},
+        "output":[], "usage":{"output_tokens":128,"output_tokens_details":{"reasoning_tokens":128}}
+    });
+    let (url, rx, server) = fixture(vec![
+        Reply::ok(reasoning_cut.to_string()),
+        Reply::ok(json!({"status":"completed","output":[]}).to_string()),
+    ]);
+    let out = cli_raw(
+        dir.path(),
+        &[
+            "--api-format",
+            "openai-responses",
+            "--base-url",
+            &url,
+            "--model",
+            "fixture",
+            "-p",
+            "hi",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("no final answer after a follow-up"),
+        "{}",
+        stderr(&out)
+    );
+    let requests = received(rx, server);
+    assert_eq!(requests.len(), 2);
+    assert!(
+        request_body(&requests[1])["input"]
+            .to_string()
+            .contains("give the user your final answer")
+    );
 }
 
 /// Legacy withholds an output-limit stop and resumes (`src/query.ts:1223-1252`):

@@ -1467,6 +1467,7 @@ impl SubagentRunnerImpl {
 
         let mut turns: u32 = 0;
         let mut output_limit_recoveries: usize = 0;
+        let mut final_answer = crate::query_helpers::FinalAnswerRecovery::default();
         let mut total_tool_use_count: u64 = 0;
         let mut usage = SubagentUsage::default();
         let mut assistant_texts: Vec<Vec<SubagentTextBlock>> = Vec::new();
@@ -1501,6 +1502,7 @@ impl SubagentRunnerImpl {
             );
             let mut request_messages =
                 crate::tool_discovery::request_history(&messages, search_enabled);
+            final_answer.prepare(&mut request_messages, &mut options);
             // `query.ts:381-392` for the child: apply the per-message budget to
             // the REQUEST copy. Never to `messages` (and therefore never to the
             // transcript), because legacy keeps the original bytes on disk and
@@ -1571,6 +1573,27 @@ impl SubagentRunnerImpl {
                 .as_ref()
                 .map(usage_from_value)
                 .unwrap_or_default();
+            match final_answer.observe(&turn, &options) {
+                Ok(false) => {}
+                disposition => {
+                    usage.add_assign(&turn_usage);
+                    if let Some(parent) = &parent_tool_use_id {
+                        crate::tty::note_agent_tokens(parent, usage.total_tokens());
+                    }
+                    monitor.complete_turn(
+                        turn_usage.input_tokens,
+                        turn_usage.output_tokens,
+                        turn_duration,
+                        false,
+                    )?;
+                    disposition?;
+                    if max_turns.is_some_and(|max| turns >= max) {
+                        truncated = true;
+                        break;
+                    }
+                    continue;
+                }
+            }
             // Same withheld-output-limit recovery as the parent's turn loop: a
             // subagent runs legacy's `query()` too, so an output cut is resumed
             // rather than reported as a failure. See `api::is_output_limit_stop`
@@ -3028,8 +3051,8 @@ fn usage_from_value(usage: &Value) -> SubagentUsage {
     let count = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
     let optional = |name: &str| usage.get(name).and_then(Value::as_u64);
     SubagentUsage {
-        input_tokens: count("input_tokens"),
-        output_tokens: count("output_tokens"),
+        input_tokens: optional("input_tokens").unwrap_or_else(|| count("prompt_tokens")),
+        output_tokens: optional("output_tokens").unwrap_or_else(|| count("completion_tokens")),
         cache_creation_input_tokens: optional("cache_creation_input_tokens"),
         cache_read_input_tokens: optional("cache_read_input_tokens"),
         web_search_requests: usage
@@ -5643,6 +5666,35 @@ mod tests {
             requests[1].contains("Output token limit hit. Resume directly"),
             "legacy's resume instruction is in the second request"
         );
+    }
+
+    #[test]
+    fn subagent_recovers_a_thought_only_chat_turn_and_accounts_for_both_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, server) = scripted_server(vec![
+            json!({
+                "choices":[{"message":{"content":null,"reasoning_content":"private calculation"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":7,"completion_tokens":12}
+            }),
+            json!({
+                "choices":[{"message":{"content":"finished"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":18,"completion_tokens":2}
+            }),
+        ]);
+        let mut settings = settings_for(url, dir.path().to_path_buf());
+        settings.api_format = ApiFormat::Openai;
+        let host = Arc::new(RecordingHost::new("unexpected tool"));
+        let runner = SubagentRunnerImpl::new(settings, host.clone(), dir.path().to_path_buf());
+        let outcome = runner.run(&request("return your result")).unwrap();
+        assert_eq!(outcome.last_assistant_message.as_deref(), Some("finished"));
+        assert_eq!(outcome.usage.input_tokens, 25);
+        assert_eq!(outcome.usage.output_tokens, 14);
+        assert_eq!(outcome.total_tool_use_count, 0);
+        assert!(host.calls.lock().unwrap().is_empty());
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("give the user your final answer"));
+        assert!(!requests[1].contains("private calculation"));
     }
 
     #[test]

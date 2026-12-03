@@ -1240,6 +1240,37 @@ pub fn model_supports_max_effort_for_provider(model: &str, kind: ProviderKind) -
     supports_max_effort(model, kind, &ThinkingGates::from_env())
 }
 
+/// Whether a `Max` selection survives verbatim on the wire this deployment
+/// uses — the capability the picker's `Max` label must advertise.
+///
+/// The wire and the picker read one rule each, and they have to agree:
+///
+/// * a **standard OpenAI wire** maps `max` to `high` before sending it
+///   (`chat_effort::standard_level`), because both OpenAI enums stop at
+///   `high`. That is every Responses client and a Chat client on
+///   `api.openai.com` (or one forced onto the contract with
+///   `CLAUDEX_CHAT_EFFORT_MODE=standard`); [`super::chat_effort::chat_effort_wire`]
+///   is the single split.
+/// * an **Anthropic-family** model that does not declare `max_effort` receives
+///   `high` instead ([`supports_max_effort`]).
+///
+/// A non-standard Chat gateway keeps `max` (its `thinking_parameters` path
+/// passes the level through), so the picker keeps offering it there.
+pub fn max_effort_reaches_the_wire(model: &str, kind: ProviderKind, base_url: &str) -> bool {
+    let parsed = reqwest::Url::parse(base_url).ok();
+    let host = parsed.as_ref().and_then(reqwest::Url::host_str);
+    let (standard, switch_only) = super::chat_effort::chat_effort_wire(kind, host)
+        // An invalid `CLAUDEX_CHAT_EFFORT_MODE` already fails client
+        // construction (`GatewaySupport::for_client`), so this fallback is
+        // unreachable in a running session; treating it as a gateway keeps the
+        // picker from hiding a level on a settings typo.
+        .unwrap_or_default();
+    !standard
+        && !switch_only
+        && kind != ProviderKind::Gemini
+        && model_supports_max_effort_for_provider(model, kind)
+}
+
 /// The budget actually sent after the provider cap is known.
 ///
 /// This is the shared seam for both the adapter and the retry loop. It applies
@@ -1262,6 +1293,15 @@ pub(super) fn effective_thinking_budget(
     let Some(thinking) = thinking_parameters(model, kind, max_tokens, intent, &gates)? else {
         return Ok(None);
     };
+    if kind == ProviderKind::Gemini {
+        return match validated_effort(options)? {
+            Some(level) => Ok(
+                gemini_thinking_budget(model, level, gemini_max_tokens(model, max_tokens))?
+                    .map(u64::from),
+            ),
+            None => Ok(None),
+        };
+    }
     Ok(thinking.get("budget_tokens").and_then(Value::as_u64))
 }
 
@@ -1588,7 +1628,10 @@ pub(super) fn effort_report(
         }
         ProviderKind::OpenAiResponses => E::Requested(responses_level(effort).into()),
         ProviderKind::Gemini => match effort {
-            Some(level) => E::Budget(gemini_thinking_budget(level)?.into()),
+            Some(level) => {
+                gemini_thinking_budget(model, level, gemini_max_tokens(model, max_tokens))?
+                    .map_or(E::Unavailable, |budget| E::Budget(budget.into()))
+            }
             None => E::Auto,
         },
         _ if matches!(intent, Some(ThinkingIntent::Disabled)) => E::Off,
@@ -2732,6 +2775,11 @@ impl ProviderAdapter for Responses {
             None if turn.status != TurnStatus::Completed => &[],
             None => bail!("missing Responses output"),
         };
+        if matches!(&turn.status, TurnStatus::Incomplete(reason) if reason == "max_output_tokens")
+            && output.iter().any(|item| item["type"] == "function_call")
+        {
+            turn.status = TurnStatus::TruncatedToolBatch;
+        }
         for item in output {
             match item["type"].as_str().unwrap_or("") {
                 "message" => {
@@ -2750,6 +2798,7 @@ impl ProviderAdapter for Responses {
                         }
                     }
                 }
+                "function_call" if turn.status == TurnStatus::TruncatedToolBatch => continue,
                 "function_call" => {
                     let raw = item["arguments"]
                         .as_str()
@@ -2774,26 +2823,17 @@ impl ProviderAdapter for Responses {
                     )?;
                 }
                 "reasoning" => {
-                    // Mirror the streaming path, which carries reasoning
-                    // summaries as one unsigned thinking block
-                    // (`openaiResponsesCompat.ts:301-329` via
-                    // `getEventThinkingDelta`, opened at `:412-437`): extract
-                    // the summary text the same way `responses_thinking_delta`
-                    // does for stream events. The non-streaming item is the
-                    // only place that text exists, so dropping or refusing
-                    // it loses the trace the stream would have kept. An item
-                    // with no summary text opens nothing — matching the
-                    // stream's `added`/`done` reasoning frames, which legacy
-                    // also yields no delta for — rather than failing the turn.
-                    // Replay stays safe on every wire: Responses and Chat
-                    // drop thinking blocks (`response_items`/`chat_messages`),
-                    // and Anthropic replays it unsigned with `signature: ""`
-                    // exactly as the streaming parser already produces.
-                    if let Some(text) = responses_thinking_delta(item) {
-                        turn.content.push(ContentBlock::Thinking {
-                            thinking: text,
-                            signature: String::new(),
-                        });
+                    if let Some(parts) = item["summary"].as_array() {
+                        let thinking: String = parts
+                            .iter()
+                            .filter_map(|part| part["text"].as_str())
+                            .collect();
+                        if !thinking.is_empty() {
+                            turn.content.push(ContentBlock::Thinking {
+                                thinking,
+                                signature: String::new(),
+                            });
+                        }
                     }
                 }
                 other => bail!("unsupported Responses output item: {other}"),
@@ -2889,24 +2929,40 @@ fn gemini_parts(message: &RichMessage, names: &BTreeMap<String, String>) -> Resu
     Ok(parts)
 }
 
-/// Legacy `mapEffortToGeminiThinkingBudget` (`src/services/api/geminiCompat.ts:144-151`)
-/// and `mapEffortToResponsesReasoning` (`src/services/api/openaiResponsesCompat.ts:82-102`):
-/// `EffortValue` is `EffortLevel | number` (`src/utils/effort.ts:22`), so a numeric
-/// value — any integer, e.g. `87` from `CLAUDE_CODE_EFFORT_LEVEL` via
-/// `parseEffortValue` (`:85-101`) — takes the `typeof effort === 'number'` branch on
-/// both wires: Gemini budget 8192, Responses `{"effort":"high","summary":"auto"}`.
-/// The previous `gemini_thinking_budget` only accepted the five named levels and
-/// bailed on a numeric string, so a legacy-valid numeric effort died here.
-fn gemini_thinking_budget(effort: &str) -> Result<u32> {
-    match effort {
-        "none" => Ok(0),
-        "low" => Ok(1024),
-        "medium" => Ok(4096),
-        "high" | "max" => Ok(8192),
-        // `typeof effort === 'number'` arm (`:149`): any valid integer maps to 8192.
-        number if number.parse::<i64>().is_ok() => Ok(8192),
-        other => bail!("unsupported Gemini reasoning_effort: {other}"),
+/// Gemini 2.5 Pro and Flash accept 65,536 output tokens. The 8192-token
+/// fallback is for older models and gateways with an opaque deployment id.
+pub(super) fn gemini_max_tokens(model: &str, max_tokens: u32) -> u32 {
+    if ["gemini-2.5-pro", "gemini-2.5-flash"].iter().any(|prefix| {
+        model
+            .strip_prefix(*prefix)
+            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('-'))
+    }) {
+        max_tokens.min(65_536)
+    } else {
+        compat_max_tokens(max_tokens)
     }
+}
+
+/// Both thoughts and the final answer consume `maxOutputTokens`. For small
+/// caps, reserve half the available output (up to 1024 tokens) for the answer.
+fn gemini_thinking_budget(model: &str, effort: &str, output_cap: u32) -> Result<Option<u32>> {
+    let wanted = match effort {
+        "none" => return Ok(None),
+        "low" => 1024,
+        "medium" => 4096,
+        "high" | "max" => 8192,
+        level if level.parse::<i64>().is_ok() => 8192,
+        other => bail!("unsupported Gemini reasoning_effort: {other}"),
+    };
+    let available = output_cap - output_cap.div_ceil(2).min(1024);
+    let minimum = if model.starts_with("gemini-2.5-pro") {
+        128
+    } else if model.starts_with("gemini-2.5-flash-lite") {
+        512
+    } else {
+        1
+    };
+    Ok((available >= minimum).then(|| wanted.min(available)))
 }
 
 fn gemini_usage(usage: Option<&Value>) -> Option<Value> {
@@ -2931,15 +2987,10 @@ fn gemini_usage(usage: Option<&Value>) -> Option<Value> {
 /// (`src/services/api/claude.ts:1840`, whose comment reads: "OpenAI-compatible
 /// APIs (DeepSeek, etc.) have max_tokens limits (typically 8192). Cap max_tokens
 /// to prevent "max_tokens value out of range" errors."). That one value is then
-/// handed to all three compat converters — Gemini (`:1850`), Responses (`:1896`)
-/// and Chat (`:1924`) — so the clamp is a property of the OpenAI-family wire
-/// body, never of the Anthropic one, which posts `params` untouched (`:1944`).
+/// handed to the legacy compat converters. Gemini 2.5 applies its known
+/// model limit in [`gemini_max_tokens`].
 /// That is also why it lives here rather than in the shared caller: `send_rich`
 /// and `send` both pass one configured budget to every adapter.
-///
-/// Applied at all six body sites of the three compat adapters — `body` and
-/// `rich_body` for Chat, Responses and Gemini — because each writes its own
-/// request field (`max_tokens`, `max_output_tokens`, `maxOutputTokens`).
 ///
 /// The `?? CAPPED_DEFAULT_MAX_TOKENS` half is deliberately not modelled here:
 /// this port resolves a missing budget before the body is built —
@@ -2973,6 +3024,38 @@ pub fn chat_finish_reason(reason: &str) -> &'static str {
     }
 }
 
+/// A Chat choice may finish on the same frame as its final delta. After that,
+/// gateways can still send usage or repeat the finish reason before closing.
+pub(super) fn chat_stream_finish<'a>(
+    seen: &mut Option<String>,
+    choice: &'a Value,
+) -> Result<Option<&'a str>> {
+    let reason = choice["finish_reason"].as_str().filter(|s| !s.trim().is_empty());
+    if let Some(previous) = seen.as_deref() {
+        if let Some(delta) = choice["delta"].as_object() {
+            for (field, value) in delta {
+                if field == "role" || value.is_null() || value.as_str() == Some("")
+                    || value.as_array().is_some_and(Vec::is_empty)
+                {
+                    continue;
+                }
+                if field == "tool_calls" {
+                    bail!("Chat tool delta after finish_reason");
+                }
+                bail!("Chat {field} delta after finish_reason");
+            }
+        }
+        if reason.is_some_and(|reason| reason != previous) {
+            bail!("Chat stream sent conflicting finish reasons");
+        }
+        return Ok(None);
+    }
+    if let Some(reason) = reason {
+        *seen = Some(reason.to_owned());
+    }
+    Ok(reason)
+}
+
 /// The Anthropic-shaped stop reason for a Responses terminal, which is the
 /// legacy adapter's `stopReason` variable — a two-value flag, not a mapping of
 /// the provider's status. It starts at `'end_turn'`
@@ -2993,64 +3076,6 @@ fn responses_stop_reason(saw_tool_call: bool) -> &'static str {
     } else {
         "end_turn"
     }
-}
-
-/// Legacy `getEventThinkingDelta`
-/// (`src/services/api/openaiResponsesCompat.ts:301-329`): a top-level `summary`
-/// array wins, then `part.summary`, then `part.text` or `delta` — the last two
-/// only on an event whose type contains "reasoning". The caller applies the
-/// same "reasoning" gate to the event as a whole (`:412`). Summary entries that
-/// are not strings fold in as `''`, exactly like legacy's
-/// `.map(part => typeof part?.text === 'string' ? part.text : '')`.
-fn responses_thinking_delta(value: &Value) -> Option<String> {
-    fn join_summary(summary: &Value) -> Option<String> {
-        let text: String = summary
-            .as_array()?
-            .iter()
-            .map(|part| part.get("text").and_then(Value::as_str).unwrap_or(""))
-            .collect();
-        (!text.is_empty()).then_some(text)
-    }
-    if let Some(text) = join_summary(&value["summary"]) {
-        return Some(text);
-    }
-    if let Some(text) = join_summary(&value["part"]["summary"]) {
-        return Some(text);
-    }
-    if value["type"]
-        .as_str()
-        .is_some_and(|kind| kind.contains("reasoning"))
-    {
-        if let Some(text) = value
-            .pointer("/part/text")
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-        {
-            return Some(text.to_owned());
-        }
-        if let Some(text) = value["delta"].as_str().filter(|text| !text.is_empty()) {
-            return Some(text.to_owned());
-        }
-    }
-    None
-}
-
-/// Legacy `getEventTextDelta` (`openaiResponsesCompat.ts:295-299`): any
-/// non-empty `delta`, else `part.text`. The Responses arm only consults it for
-/// reasoning event types, where legacy gates it on `type.includes('text')`
-/// (`:438`) — which is why a `response.reasoning_summary_text.delta` reaches the
-/// visible answer as well as the thinking block (probed, see
-/// `docs/rust-rewrite/ROUND34_LANE6_EVIDENCE.md`).
-fn responses_text_delta(value: &Value) -> Option<&str> {
-    value["delta"]
-        .as_str()
-        .filter(|text| !text.is_empty())
-        .or_else(|| {
-            value
-                .pointer("/part/text")
-                .and_then(Value::as_str)
-                .filter(|text| !text.is_empty())
-        })
 }
 
 /// Legacy `mapGeminiFinishReason`: only MAX_TOKENS is distinguished, every other
@@ -3136,7 +3161,7 @@ impl ProviderAdapter for Gemini {
         if contents.is_empty() {
             bail!("Gemini request requires at least one non-system message");
         }
-        let wire_max = compat_max_tokens(max_tokens);
+        let wire_max = gemini_max_tokens(model, max_tokens);
         let mut body = json!({"contents":contents,"generationConfig":{"maxOutputTokens":wire_max}});
         if !system.is_empty() {
             body["systemInstruction"] = json!({"parts":[{"text":system}]});
@@ -3234,7 +3259,8 @@ impl ProviderAdapter for Gemini {
         if let Some(config) = choice(options, ProviderKind::Gemini)? {
             body["toolConfig"] = config;
         }
-        let mut generation = json!({"maxOutputTokens":compat_max_tokens(max_tokens)});
+        let output_cap = gemini_max_tokens(model, max_tokens);
+        let mut generation = json!({"maxOutputTokens":output_cap});
         let effort = validated_effort(options)?;
         let gates = ThinkingGates::from_env();
         let intent = thinking_intent(options, &gates)?;
@@ -3250,9 +3276,13 @@ impl ProviderAdapter for Gemini {
         {
             let mut thinking = json!({"includeThoughts":true});
             if let Some(effort) = effort {
-                thinking["thinkingBudget"] = json!(gemini_thinking_budget(effort)?);
+                if let Some(budget) = gemini_thinking_budget(model, effort, output_cap)? {
+                    thinking["thinkingBudget"] = json!(budget);
+                    generation["thinkingConfig"] = thinking;
+                }
+            } else {
+                generation["thinkingConfig"] = thinking;
             }
-            generation["thinkingConfig"] = thinking;
         }
         body["generationConfig"] = generation;
         Ok(body)
@@ -3520,17 +3550,16 @@ pub struct RichStream {
     /// (`src/services/api/openaiCompat.ts:388-401`), so later text deltas
     /// append to the same block instead of opening a second one.
     text_slot: Option<usize>,
-    /// The single non-Anthropic thinking block. Legacy's Responses adapter keeps
-    /// a `thinkingStarted`/`thinkingContentIndex` pair
-    /// (`src/services/api/openaiResponsesCompat.ts:413-426`), so every reasoning
-    /// delta after the first appends to the block opened by the first one.
-    thinking_slot: Option<usize>,
+    /// Responses sends the same part in delta, part-done, item-done and final
+    /// response events. Each part owns one block across all of those frames.
+    responses_parts: BTreeMap<(u64, ResponsesTextKind, u64), usize>,
     /// Next free content-block key. Chat and Responses have no block index of
     /// their own that can be trusted (Chat's `tool_calls[].index` restarts at
     /// 0, Responses reuses `output_index` for text and calls), so blocks are
     /// numbered in arrival order from here.
     next_block_key: usize,
-    saw_stop: bool,
+    saw_anthropic_stop: bool,
+    chat_finish: Option<String>,
     /// Tool-use ids already emitted at `content_block_stop`. The turn is still
     /// assembled by [`Self::finish`], and its caller skips these ids when it
     /// emits the completed turn so each call reaches the executor exactly once.
@@ -3551,6 +3580,19 @@ struct PartialThinking {
     thinking: String,
     signature: String,
 }
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum ResponsesTextKind {
+    Answer,
+    Summary,
+    Reasoning,
+}
+
+enum ResponsesTextUpdate<'a> {
+    Delta(&'a str),
+    Snapshot(&'a str),
+}
+
 impl RichStream {
     pub fn new(format: ApiFormat) -> Self {
         Self::for_kind(ProviderKind::from_format(format))
@@ -3570,9 +3612,10 @@ impl RichStream {
             anthropic_block_types: Default::default(),
             tool_slots: Default::default(),
             text_slot: None,
-            thinking_slot: None,
+            responses_parts: BTreeMap::new(),
             next_block_key: 0,
-            saw_stop: false,
+            saw_anthropic_stop: false,
+            chat_finish: None,
             streamed_tool_ids: Default::default(),
         }
     }
@@ -3586,10 +3629,7 @@ impl RichStream {
         self.tool_slots.insert(provider_index, key);
         key
     }
-    /// Block key of the single text block. Chat and Responses carry no per-block
-    /// text index, so all `delta.content` belongs to one block, exactly like
-    /// legacy's memoized `textContentIndex` behind the `textStarted` guard
-    /// (`src/services/api/openaiCompat.ts:388-401`).
+    /// Chat's `delta.content` has no part index and belongs to one text block.
     fn text_key(&mut self) -> usize {
         if let Some(key) = self.text_slot {
             return key;
@@ -3598,46 +3638,155 @@ impl RichStream {
         self.text_slot = Some(key);
         key
     }
-    /// Block key of the single unsigned thinking block, allocated on the first
-    /// reasoning delta. Legacy's Responses adapter opens one block behind
-    /// `thinkingStarted` (`openaiResponsesCompat.ts:413-426`) and appends every
-    /// later delta to it; arrival order is the same shared counter text and
-    /// calls use.
-    fn thinking_key(&mut self) -> usize {
-        if let Some(key) = self.thinking_slot {
-            return key;
+    fn responses_text_part(
+        &mut self,
+        output_index: u64,
+        kind: ResponsesTextKind,
+        part_index: u64,
+        update: ResponsesTextUpdate<'_>,
+        emit: &mut impl FnMut(RichEvent),
+    ) -> Result<()> {
+        use ResponsesTextUpdate::{Delta, Snapshot};
+
+        if matches!(update, Delta("") | Snapshot("")) {
+            return Ok(());
         }
-        let key = self.take_block_key();
-        self.thinking_slot = Some(key);
-        key
-    }
-    /// Legacy's Responses adapter extracts reasoning BEFORE its per-type event
-    /// handling (`src/services/api/openaiResponsesCompat.ts:409-437`): a
-    /// thinking delta belongs to one unsigned block, and the same event's
-    /// `getEventTextDelta` also feeds the visible text block whenever its type
-    /// contains "text" (`:438`). That is why a
-    /// `response.reasoning_summary_text.delta` reaches both; the probe in
-    /// `docs/rust-rewrite/ROUND34_LANE6_EVIDENCE.md` shows the exact order.
-    fn responses_reasoning(&mut self, value: &Value, emit: &mut impl FnMut(RichEvent)) {
-        let event_type = value["type"].as_str().unwrap_or("");
-        if !event_type.contains("reasoning") {
-            return;
-        }
-        if let Some(delta) = responses_thinking_delta(value) {
-            let key = self.thinking_key();
-            self.thinking_parts
-                .entry(key)
-                .or_default()
-                .thinking
-                .push_str(&delta);
-            self.reasoning_event(&delta, emit);
-        }
-        if event_type.contains("text") || event_type.contains("content_part") {
-            if let Some(delta) = responses_text_delta(value) {
-                let key = self.text_key();
-                self.text(key, delta, emit);
+        let part = (output_index, kind, part_index);
+        let key = match self.responses_parts.get(&part) {
+            Some(&key) => key,
+            None => {
+                let key = self.take_block_key();
+                self.responses_parts.insert(part, key);
+                key
+            }
+        };
+        let delta = match update {
+            Delta(delta) => delta,
+            Snapshot(text) => {
+                let seen = match kind {
+                    ResponsesTextKind::Answer => self.text_parts.get(&key),
+                    _ => self.thinking_parts.get(&key).map(|part| &part.thinking),
+                };
+                let seen = seen.map(String::as_str).unwrap_or_default();
+                text.strip_prefix(seen)
+                    .context("Responses text snapshot differs from streamed deltas")?
+            }
+        };
+        if !delta.is_empty() {
+            match kind {
+                ResponsesTextKind::Answer => self.text(key, delta, emit),
+                _ => {
+                    self.thinking_parts
+                        .entry(key)
+                        .or_default()
+                        .thinking
+                        .push_str(delta);
+                    self.reasoning_event(delta, emit);
+                }
             }
         }
+        Ok(())
+    }
+
+    fn responses_item_snapshot(
+        &mut self,
+        output_index: u64,
+        item: &Value,
+        emit: &mut impl FnMut(RichEvent),
+    ) -> Result<()> {
+        for field in ["summary", "content"] {
+            let Some(parts) = item[field].as_array() else {
+                continue;
+            };
+            for (index, part) in parts.iter().enumerate() {
+                let kind = match (item["type"].as_str(), field, part["type"].as_str()) {
+                    (Some("message"), "content", Some("output_text")) => ResponsesTextKind::Answer,
+                    (Some("reasoning"), "summary", Some("summary_text") | None) => {
+                        ResponsesTextKind::Summary
+                    }
+                    (Some("reasoning"), "content", Some("reasoning_text")) => {
+                        ResponsesTextKind::Reasoning
+                    }
+                    _ => continue,
+                };
+                if let Some(text) = part["text"].as_str() {
+                    self.responses_text_part(
+                        output_index,
+                        kind,
+                        index as u64,
+                        ResponsesTextUpdate::Snapshot(text),
+                        emit,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn responses_text_event(
+        &mut self,
+        event: &str,
+        value: &Value,
+        emit: &mut impl FnMut(RichEvent),
+    ) -> Result<()> {
+        use ResponsesTextKind::{Answer, Reasoning, Summary};
+        use ResponsesTextUpdate::{Delta, Snapshot};
+
+        let content_index = value["content_index"].as_u64().unwrap_or(0);
+        let summary_index = value["summary_index"].as_u64().unwrap_or(0);
+        // Some gateways use an empty done marker and only provide the full
+        // text on the subsequent item or response snapshot.
+        let snapshot = || Snapshot(value["text"].as_str().unwrap_or_default());
+        let part_snapshot = || Snapshot(value["part"]["text"].as_str().unwrap_or_default());
+        let (kind, index, update) = match event {
+            "response.output_text.delta" => (
+                Answer,
+                content_index,
+                Delta(
+                    value["delta"]
+                        .as_str()
+                        .context("missing Responses text delta")?,
+                ),
+            ),
+            "response.output_text.done" => (Answer, content_index, snapshot()),
+            "response.content_part.added" | "response.output_content_part.added" => {
+                if value["part"]["type"] != "output_text" {
+                    bail!("unsupported Responses stream content part");
+                }
+                // The added frame opens a part. The provider may repeat its
+                // initial contents in the following delta or done event.
+                return Ok(());
+            }
+            "response.content_part.done" | "response.output_content_part.done" => {
+                if value["part"]["type"] != "output_text" {
+                    return Ok(());
+                }
+                (Answer, content_index, part_snapshot())
+            }
+            "response.reasoning_summary_text.delta" => (
+                Summary,
+                summary_index,
+                Delta(value["delta"].as_str().unwrap_or_default()),
+            ),
+            "response.reasoning_summary_text.done" => (Summary, summary_index, snapshot()),
+            "response.reasoning_summary_part.done" => (Summary, summary_index, part_snapshot()),
+            "response.reasoning_text.delta" => (
+                Reasoning,
+                content_index,
+                Delta(value["delta"].as_str().unwrap_or_default()),
+            ),
+            "response.reasoning_text.done" => (Reasoning, content_index, snapshot()),
+            // Reasoning metadata such as reasoning_summary_part.added opens an empty part.
+            other if other.contains("reasoning") => return Ok(()),
+            other => bail!("unsupported Responses SSE event: {other}"),
+        };
+        self.responses_text_part(
+            value["output_index"].as_u64().unwrap_or(0),
+            kind,
+            index,
+            update,
+            emit,
+        )
     }
     fn take_block_key(&mut self) -> usize {
         let key = self.next_block_key;
@@ -3650,9 +3799,11 @@ impl RichStream {
     pub fn emitted_any_content(&self) -> bool {
         self.emitted
     }
-    /// Whether the provider's own completion event was seen.
+    /// At EOF, Chat's choice-level finish reason is sufficient. Some gateways
+    /// close after that frame and an optional usage frame without a `[DONE]`
+    /// trailer. Keep reading those frames until the transport actually ends.
     pub fn is_complete(&self) -> bool {
-        self.finished
+        self.finished || self.chat_finish.is_some()
     }
     fn text(&mut self, index: usize, text: &str, emit: &mut impl FnMut(RichEvent)) {
         if !self.first_token {
@@ -3745,9 +3896,8 @@ impl RichStream {
         // `openaiResponsesCompat.ts:377` open their data loop with
         // `if (!data || data === '[DONE]') continue`, so on those two it must be
         // skipped even after the provider's own completion event has already
-        // set `finished`. Only Chat makes `[DONE]` load-bearing, and there a
-        // preceding `finish_reason` is required (`openaiCompat.ts:484` emits
-        // `message_stop` off `finish_reason` first).
+        // set `finished`. On Chat, `[DONE]` closes the stream early only after
+        // the choice finished. A clean EOF can follow that choice directly.
         if frame.data == "[DONE]" {
             if self.kind != ProviderKind::OpenAiChat {
                 return Ok(());
@@ -3755,7 +3905,7 @@ impl RichStream {
             if self.finished {
                 bail!("provider sent an event after stream completion");
             }
-            if !self.saw_stop {
+            if self.chat_finish.is_none() {
                 bail!("unexpected [DONE]: missing Chat finish_reason");
             }
             self.finished = true;
@@ -3799,9 +3949,6 @@ impl RichStream {
                     .and_then(Value::as_str)
                     .unwrap_or("provider error")
             );
-        }
-        if self.kind == ProviderKind::OpenAiResponses {
-            self.responses_reasoning(&value, emit);
         }
         match self.kind {
             // Bedrock's event-stream `response` payload is an Anthropic Messages
@@ -3900,7 +4047,7 @@ impl RichStream {
                         if let Some(reason) =
                             value.pointer("/delta/stop_reason").and_then(Value::as_str)
                         {
-                            self.saw_stop = true;
+                            self.saw_anthropic_stop = true;
                             self.turn.stop_reason = Some(reason.into());
                             emit(RichEvent::StopReason(reason.into()));
                             if reason == "max_tokens" {
@@ -3925,7 +4072,7 @@ impl RichStream {
                         }
                     }
                     "message_stop" => {
-                        if !self.saw_stop {
+                        if !self.saw_anthropic_stop {
                             bail!("Anthropic stream missing stop_reason");
                         }
                         self.finished = true;
@@ -4004,7 +4151,6 @@ impl RichStream {
                         }
                     }
                     if let Some(reason) = candidate["finishReason"].as_str() {
-                        self.saw_stop = true;
                         // Legacy latches `tool_use` once a functionCall arrives
                         // (`geminiCompat.ts:501`) and never overwrites it with the
                         // mapped finish reason (`:506` ternary), so a call +
@@ -4036,6 +4182,7 @@ impl RichStream {
                     bail!("unsupported Chat stream: multiple choices");
                 }
                 if let Some(c) = choices.first() {
+                    let finish_reason = chat_stream_finish(&mut self.chat_finish, c)?;
                     if let Some(t) = c.pointer("/delta/content").and_then(Value::as_str) {
                         let key = self.text_key();
                         self.text(key, t, emit);
@@ -4050,9 +4197,6 @@ impl RichStream {
                     }
                     if let Some(calls) = c.pointer("/delta/tool_calls").filter(|v| !v.is_null()) {
                         for call in calls.as_array().context("invalid Chat tool_calls delta")? {
-                            if self.saw_stop {
-                                bail!("Chat tool delta after finish_reason");
-                            }
                             let i =
                                 call["index"].as_u64().context("missing Chat tool index")? as usize;
                             if call
@@ -4077,8 +4221,7 @@ impl RichStream {
                             self.tool_delta(key, id, name, args.unwrap_or(""), emit)?;
                         }
                     }
-                    if let Some(reason) = c["finish_reason"].as_str() {
-                        self.saw_stop = true;
+                    if let Some(reason) = finish_reason {
                         // Legacy emits the mapped value in `message_delta`
                         // (`openaiCompat.ts:521-530`), so the mapped token is
                         // what a stream-json consumer and `result.stop_reason`
@@ -4095,16 +4238,7 @@ impl RichStream {
             ProviderKind::OpenAiResponses => match value["type"].as_str().unwrap_or("") {
                 "response.created"
                 | "response.in_progress"
-                | "response.content_part.done"
-                | "response.output_text.done"
-                | "response.function_call_arguments.done"
-                | "response.reasoning_summary_part.added"
-                | "response.reasoning_summary_part.done" => {}
-                "response.content_part.added" | "response.output_content_part.added" => {
-                    if value.pointer("/part/type").and_then(Value::as_str) != Some("output_text") {
-                        bail!("unsupported Responses stream content part");
-                    }
-                }
+                | "response.function_call_arguments.done" => {}
                 "response.output_item.done" => {
                     let item = &value["item"];
                     if item["type"] == "function_call" {
@@ -4130,32 +4264,15 @@ impl RichStream {
                                 bail!("Responses tool arguments differ from streamed deltas");
                             }
                         }
-                    } else if item["type"] == "reasoning" {
-                        // Legacy never reads an item's `summary` (its
-                        // `getEventThinkingDelta` looks at the event's own
-                        // `summary`/`part`/`delta`), so a completed reasoning
-                        // item carries nothing to keep and must not fail the
-                        // turn.
-                    } else if item["type"] != "message" {
+                    } else if item["type"] == "reasoning" || item["type"] == "message" {
+                        self.responses_item_snapshot(
+                            value["output_index"].as_u64().unwrap_or(0),
+                            item,
+                            emit,
+                        )?;
+                    } else {
                         bail!("unsupported Responses stream output item");
                     }
-                }
-                "response.output_text.delta" => {
-                    // Legacy ignores `output_index` for block numbering here and
-                    // memoizes one text block behind a `textStarted` guard off a
-                    // shared counter (`openaiResponsesCompat.ts:438-460`), so text
-                    // and calls get disjoint keys. Reusing the raw provider index
-                    // aliased it with a function call at the same `output_index`
-                    // (and with one at 0 whenever the field was absent, which
-                    // `.unwrap_or(0)` silently accepted).
-                    let key = self.text_key();
-                    self.text(
-                        key,
-                        value["delta"]
-                            .as_str()
-                            .context("missing Responses text delta")?,
-                        emit,
-                    );
                 }
                 "response.output_item.added" => {
                     let i = value["output_index"]
@@ -4199,15 +4316,6 @@ impl RichStream {
                             .context("missing function arguments delta")?,
                         emit,
                     )?;
-                }
-                "response.reasoning_summary_text.delta" => {
-                    // The delta itself was folded into the thinking/text blocks
-                    // above, exactly like legacy's pre-branch extraction. The
-                    // type is kept here so the event is documented as known.
-                }
-                "response.reasoning_summary_text.done" => {
-                    // Legacy reads neither this event's top-level `text` nor a
-                    // part, so it contributes nothing (probed).
                 }
                 "response.completed" | "response.failed" | "response.incomplete" => {
                     let response = &value["response"];
@@ -4256,14 +4364,19 @@ impl RichStream {
                                 .into(),
                         );
                     }
+                    if let Some(output) = response["output"].as_array() {
+                        if matches!(&self.turn.status, TurnStatus::Incomplete(reason) if reason == "max_output_tokens")
+                            && output.iter().any(|item| item["type"] == "function_call")
+                        {
+                            self.turn.status = TurnStatus::TruncatedToolBatch;
+                        }
+                        for (index, item) in output.iter().enumerate() {
+                            self.responses_item_snapshot(index as u64, item, emit)?;
+                        }
+                    }
                     self.finished = true;
                 }
-                // Legacy ignores every event type its `includes(...)` checks
-                // do not recognise, so a reasoning event with no delta to keep
-                // (e.g. `response.reasoning_summary_text.done`, whose text sits
-                // in a field legacy never reads) is not an error.
-                other if other.contains("reasoning") => {}
-                other => bail!("unsupported Responses SSE event: {other}"),
+                event => self.responses_text_event(event, &value, emit)?,
             },
         }
         Ok(())
@@ -4314,8 +4427,17 @@ impl RichStream {
     }
 
     pub fn finish(mut self) -> Result<ProviderTurn> {
-        if !self.finished {
-            bail!("incomplete provider stream: missing completion marker");
+        if !self.is_complete() {
+            return Err(super::IncompleteProviderStream.into());
+        }
+        if self.kind == ProviderKind::OpenAiResponses && !self.tool_parts.is_empty()
+            && (matches!(&self.turn.status, TurnStatus::Incomplete(reason) if reason == "max_output_tokens")
+                || self.turn.status == TurnStatus::TruncatedToolBatch)
+        {
+            // The response ended mid-batch. Never turn an unclosed argument
+            // document into an empty object and dispatch it to the executor.
+            self.tool_parts.clear();
+            self.turn.status = TurnStatus::TruncatedToolBatch;
         }
         let mut blocks = std::collections::BTreeMap::new();
         for (index, text) in self.text_parts {
@@ -5890,7 +6012,7 @@ mod tests {
         for effort in [None, Some("none"), Some("max")] {
             let body = GEMINI
                 .rich_body(
-                    "gemini-fake-model",
+                    "gemini-2.5-pro",
                     32_000,
                     &[RichMessage::user("hi")],
                     &RichOptions {
@@ -6031,7 +6153,7 @@ mod tests {
             );
             let gemini_body = GEMINI
                 .rich_body(
-                    "gemini-fake-model",
+                    "gemini-2.5-pro",
                     32_000,
                     &[RichMessage::user("hi")],
                     &RichOptions {
@@ -6140,16 +6262,7 @@ mod tests {
         );
     }
 
-    /// Non-streaming Responses `reasoning` items must be carried like the
-    /// streaming path carries them (unsigned thinking block), not refused:
-    /// legacy's `getEventThinkingDelta` (`openaiResponsesCompat.ts:301-329`)
-    /// extracts the same summary text from stream events, and the stream
-    /// parser keeps it (`responses_reasoning_stream_matches_legacy_thinking_
-    /// and_text_deltas`). The old arm bailed on ANY reasoning item — even a
-    /// text-only turn with no tool call to replay — so a completed response
-    /// with a summary and a usable answer failed outright. Also pins that an
-    /// empty-summary item opens nothing (the stream's `added`/`done` frames)
-    /// and that the plain-text reader skips the sidecar like Chat/Gemini do.
+    /// Reasoning summaries stay in unsigned thinking blocks on both transports.
     #[test]
     fn responses_reasoning_item_is_carried_like_streaming() {
         let adapter = adapter(ApiFormat::OpenaiResponses);
@@ -6324,7 +6437,7 @@ mod tests {
     ///   Responses reasoning item, by contrast, now parses into the same
     ///   unsigned thinking block the streaming path keeps — see
     ///   [`responses_reasoning_item_is_carried_like_streaming`] and
-    ///   [`responses_reasoning_stream_matches_legacy_thinking_and_text_deltas`].
+    ///   [`responses_reasoning_summary_is_emitted_once_and_excluded_from_the_answer`].
     #[test]
     fn unsigned_anthropic_thinking_parses_while_opaque_reasoning_still_fails() {
         // Signed thinking parses and the tool call after it survives.
@@ -6387,16 +6500,8 @@ mod tests {
             .unwrap();
     }
 
-    /// Probed legacy behaviour of `createAnthropicStreamFromOpenAIResponses`
-    /// (`src/services/api/openaiResponsesCompat.ts:344-560`) for one reasoning
-    /// summary: the summaries become one unsigned `thinking` block, and a
-    /// `_text.delta` reasoning event ALSO feeds the visible text block because
-    /// legacy's text gate is `eventType.includes('text')` (`:438`). The probe
-    /// (`ROUND34_LANE6_EVIDENCE.md`) emitted, in order: thinking_delta "step
-    /// one", text_delta "step one", thinking_delta "step one" (from
-    /// `reasoning_summary_part.done`'s `part.text`), then the answer text.
     #[test]
-    fn responses_reasoning_stream_matches_legacy_thinking_and_text_deltas() {
+    fn responses_reasoning_summary_is_emitted_once_and_excluded_from_the_answer() {
         let mut state = RichStream::new(ApiFormat::OpenaiResponses);
         let mut events = Vec::new();
         for frame in [
@@ -6421,15 +6526,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            observed,
-            [
-                "thinking:step one",
-                "text:step one",
-                "thinking:step one",
-                "text:answer",
-            ]
-        );
+        assert_eq!(observed, ["thinking:step one", "text:answer"]);
         let turn = state.finish().unwrap();
         assert_eq!(turn.status, TurnStatus::Completed);
         match turn.content.as_slice() {
@@ -6440,18 +6537,14 @@ mod tests {
                 },
                 ContentBlock::Text(text),
             ] => {
-                assert_eq!(thinking, "step onestep one");
+                assert_eq!(thinking, "step one");
                 assert_eq!(signature, "", "the Responses wire never signs reasoning");
-                assert_eq!(text, "step oneanswer");
+                assert_eq!(text, "answer");
             }
             other => panic!("unexpected turn content: {other:?}"),
         }
         assert!(turn.tool_calls.is_empty());
-        // The unsigned thinking block is dropped on the Responses wire exactly
-        // like any other thinking block (`openaiResponsesCompat.ts:206-229`),
-        // so keeping it in history cannot poison the follow-up request. (The
-        // leaked summary text does survive — it is part of the visible text
-        // block, which legacy replays too.)
+        // The next request must only replay the visible answer.
         let body = adapter(ApiFormat::OpenaiResponses)
             .rich_body(
                 "m",
@@ -6469,6 +6562,55 @@ mod tests {
             "the thinking block must not be replayed: {inputs:?}"
         );
         assert!(body.to_string().contains("answer"));
+        assert!(!body.to_string().contains("step one"));
+    }
+
+    #[test]
+    fn responses_done_snapshots_supply_only_missing_text_for_each_part() {
+        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
+        let mut answer = Vec::new();
+        let mut reasoning = Vec::new();
+        for frame in [
+            r#"{"type":"response.reasoning_summary_part.done","output_index":0,"summary_index":0,"part":{"type":"summary_text","text":"考虑"}}"#,
+            r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"哈"}"#,
+            r#"{"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"哈"}"#,
+            r#"{"type":"response.output_text.done","output_index":1,"content_index":0,"text":"哈哈！"}"#,
+            r#"{"type":"response.content_part.done","output_index":1,"content_index":0,"part":{"type":"output_text","text":"哈哈！"}}"#,
+            r#"{"type":"response.output_item.done","output_index":1,"item":{"type":"message","content":[{"type":"output_text","text":"哈哈！"},{"type":"output_text","text":"嗨。"}]}}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"考虑"},{"type":"summary_text","text":"好了"}]},{"type":"message","content":[{"type":"output_text","text":"哈哈！"},{"type":"output_text","text":"嗨。"}]},{"type":"message","content":[{"type":"output_text","text":"嗨。"}]}]}}"#,
+        ] {
+            state
+                .accept(frame, &mut |event| match event {
+                    RichEvent::Text(delta) => answer.push(delta),
+                    RichEvent::Reasoning(delta) => reasoning.push(delta),
+                    _ => {}
+                })
+                .unwrap();
+        }
+        assert_eq!(answer, ["哈", "哈", "！", "嗨。", "嗨。"]);
+        assert_eq!(reasoning, ["考虑", "好了"]);
+        assert_eq!(state.finish().unwrap().text(), answer.concat());
+    }
+
+    #[test]
+    fn responses_terminal_snapshot_recovers_the_answer_after_reasoning_only_deltas() {
+        let mut state = RichStream::new(ApiFormat::OpenaiResponses);
+        let mut answer = String::new();
+        for frame in [
+            r#"{"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"checking"}"#,
+            r#"{"type":"response.output_text.done","output_index":1,"content_index":0}"#,
+            r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"reasoning","summary":[{"type":"summary_text","text":"checking"}]},{"type":"message","content":[{"type":"output_text","text":"Hello!"}]}]}}"#,
+        ] {
+            state
+                .accept(frame, &mut |event| {
+                    if let RichEvent::Text(delta) = event {
+                        answer.push_str(&delta);
+                    }
+                })
+                .unwrap();
+        }
+        assert_eq!(answer, "Hello!");
+        assert_eq!(state.finish().unwrap().text(), answer);
     }
 
     #[test]
@@ -7592,6 +7734,32 @@ mod tests {
     }
 
     #[test]
+    fn a_responses_output_limit_discards_the_entire_incomplete_tool_batch() {
+        let full = json!({"type":"function_call","name":"Read","call_id":"first","arguments":"{}"});
+        let partial = json!({"type":"function_call","name":"Read","call_id":"cut","arguments":"{\"file_path\":"});
+        let terminal = json!({
+            "status":"incomplete", "incomplete_details":{"reason":"max_output_tokens"},
+            "output":[full, partial]
+        });
+        let turn = Responses.turn(&terminal).unwrap();
+        assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
+        assert!(turn.tool_calls.is_empty() && turn.content.is_empty());
+
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        let mut events = Vec::new();
+        for (i, item) in terminal["output"].as_array().unwrap().iter().enumerate() {
+            let frame = json!({"type":"response.output_item.added","output_index":i,"item":item});
+            stream.accept(frame.to_string().as_str(), &mut |e| events.push(e)).unwrap();
+        }
+        let frame = json!({"type":"response.incomplete","response":terminal});
+        stream.accept(frame.to_string().as_str(), &mut |e| events.push(e)).unwrap();
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
+        assert!(turn.tool_calls.is_empty() && turn.content.is_empty());
+        assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_))));
+    }
+
+    #[test]
     fn responses_stream_parses_tool_call_and_reports_incomplete() {
         let mut state = RichStream::new(ApiFormat::OpenaiResponses);
         for frame in [
@@ -7825,7 +7993,7 @@ mod tests {
         assert_eq!(body["generationConfig"]["maxOutputTokens"], 2048);
         assert_eq!(
             body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-            8192
+            1024
         );
         assert_eq!(
             body["generationConfig"]["thinkingConfig"]["includeThoughts"],
@@ -8295,15 +8463,8 @@ mod tests {
         assert_eq!(turn.status, TurnStatus::Completed);
     }
 
-    /// Legacy clamps the OpenAI-family request budget once and feeds that single
-    /// value to all three converters:
-    /// `const maxTokensForCompat = Math.min(params.max_tokens ?? CAPPED_DEFAULT_MAX_TOKENS, 8192)`
-    /// (`src/services/api/claude.ts:1840`), consumed by Gemini at `:1850`,
-    /// Responses at `:1896` and Chat at `:1924`. The Anthropic path never sees it
-    /// — `:1944` posts `params` untouched — so a large configured budget must
-    /// still reach an Anthropic body verbatim.
     #[test]
-    fn compat_bodies_clamp_max_tokens_to_8192() {
+    fn compat_bodies_use_the_output_cap_for_the_model() {
         let oversized = 32_000u32;
         // The field name differs per wire format: `max_tokens` for Chat
         // (`openaiCompat.ts:56`), `max_output_tokens` for Responses
@@ -8338,7 +8499,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert_eq!(gemini["generationConfig"]["maxOutputTokens"], 8192);
+        assert_eq!(gemini["generationConfig"]["maxOutputTokens"], oversized);
         // The plain (non-rich) bodies are the same wire and clamp identically.
         assert_eq!(
             CHAT.body("m", oversized, &[Message::user("hi")], false)
@@ -8355,8 +8516,16 @@ mod tests {
             GEMINI
                 .body("gemini-2.5-pro", oversized, &[Message::user("hi")], false)
                 .unwrap()["generationConfig"]["maxOutputTokens"],
-            8192
+            oversized
         );
+        for (model, cap) in [
+            ("gemini-2.5-pro", 65_536),
+            ("gemini-2.5-flash-preview-05-20", 65_536),
+            ("gemini-2.5-flash-lite", 65_536),
+            ("custom-gemini", 8192),
+        ] {
+            assert_eq!(gemini_max_tokens(model, 100_000), cap, "{model}");
+        }
         // At or below the limit the value is forwarded untouched — the clamp is
         // an upper bound, not a rounding of every request to 8192.
         assert_eq!(

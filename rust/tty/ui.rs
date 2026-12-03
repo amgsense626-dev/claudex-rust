@@ -882,8 +882,16 @@ fn transcript_preview_rows(
 fn transcript_preview_source_rows(state: &InteractiveState, width: u16) -> Vec<TranscriptRow> {
     let mut rows = Vec::new();
     let room = usize::from(width.max(1));
-    let entries = transcript_entries_with(state, false);
-    for entry in entries.iter().rev().take(12).rev() {
+    // Show the newest transcript-only rows after the last scrollback write.
+    // Restored history starts with no scrollback marks in this terminal.
+    let entries = &state.transcript;
+    let start = entries.len().saturating_sub(12);
+    let entries = &entries[start..];
+    let after_scrollback = entries
+        .iter()
+        .rposition(|entry| entry.in_scrollback)
+        .map_or(0, |index| index + 1);
+    for entry in &entries[after_scrollback..] {
         let mut text = entry.display_text();
         if entry.kind == TranscriptKind::Thinking {
             text = text.lines().next().unwrap_or_default().to_owned();

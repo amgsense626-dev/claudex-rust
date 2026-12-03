@@ -1051,6 +1051,44 @@ fn effort_wire_gateway_retries_only_the_level_and_standard_retries_once() {
 }
 
 #[test]
+fn gateway_max_retries_at_the_highest_advertised_effort_and_returns_text() {
+    let rejection = || Reply {
+        status: 400,
+        ..Reply::json(
+            json!({"error":{
+                "type":"invalid_request_error", "param":"reasoning_effort", "code":"unsupported_value",
+                "message":"Unsupported value 'max'. Supported values are: 'low', 'medium' and 'high'."
+            }})
+            .to_string(),
+        )
+    };
+    let (output, requests) = effort_exchange(
+        Protocol::OpenAi,
+        &["--effort", "max", "--max-thinking-tokens", "2048"],
+        &[("CLAUDEX_MAX_RETRIES", "0")],
+        vec![rejection(), Reply::json(ok_chat("visible answer after max").to_string())],
+    );
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(result_text(&output), "visible answer after max");
+    assert_eq!(requests.len(), 2);
+    let mut expected = requests[0].body.clone();
+    assert_eq!(expected["reasoning_effort"], "max");
+    assert_eq!(expected["thinking_budget"], 2048);
+    expected["reasoning_effort"] = json!("high");
+    assert_eq!(requests[1].body, expected);
+
+    // An operator-supplied value remains in control when the gateway rejects it.
+    let (output, requests) = effort_exchange(
+        Protocol::OpenAi,
+        &["--effort", "max"],
+        &[("CLAUDE_CODE_EXTRA_BODY", r#"{"reasoning_effort":"max"}"#)],
+        vec![rejection()],
+    );
+    assert!(!output.status.success(), "{}", describe(&output));
+    assert_eq!(requests.len(), 1);
+}
+
+#[test]
 fn effort_wire_degrades_an_impossible_cap_and_respects_an_operator_budget() {
     // `max_tokens` cannot hold a budget at all: degrade to thinking-on with no
     // budget instead of failing the round before dispatch.

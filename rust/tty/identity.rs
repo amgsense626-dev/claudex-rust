@@ -33,7 +33,7 @@ impl CredentialStatus {
         }
     }
 
-    fn available(self) -> bool {
+    pub(super) fn available(self) -> bool {
         !matches!(self, Self::NotChecked | Self::NotConfigured)
     }
 }

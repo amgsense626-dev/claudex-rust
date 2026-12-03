@@ -574,7 +574,11 @@ fn run_action(
     }
 }
 
-fn interactive_failure_text(error: &anyhow::Error, is_turn: bool) -> String {
+fn interactive_failure_text(
+    error: &anyhow::Error,
+    is_turn: bool,
+    had_tool_activity: bool,
+) -> String {
     let label = if is_turn {
         "Request failed"
     } else {
@@ -587,6 +591,13 @@ fn interactive_failure_text(error: &anyhow::Error, is_turn: bool) -> String {
         Some(401 | 403) => "Check the provider credentials and model access before retrying.",
         Some(429) => "Check your provider quota and wait before retrying.",
         Some(500..=599) => "Check the provider status and try again later.",
+        _ if is_turn && crate::api::IncompleteProviderStream::is(error) => {
+            if had_tool_activity {
+                "The connection closed before the reply finished. Check this turn's tool activity before resending."
+            } else {
+                "The connection closed before the reply finished. Resend your prompt to try again."
+            }
+        }
         _ if error
             .downcast_ref::<crate::api::ProviderTransportFailure>()
             .is_some() =>
@@ -602,14 +613,16 @@ fn interactive_failure_text(error: &anyhow::Error, is_turn: bool) -> String {
         {
             "Check the connection and provider status before resending."
         }
-        _ if is_turn => "Review any completed tool actions before resending.",
+        _ if is_turn && had_tool_activity => "Review this turn's tool activity before resending.",
+        _ if is_turn => "",
         _ => "Check the command and its arguments. Use /help for available commands.",
     };
     let summary = safe_feedback_text(&summary);
-    let mut message = format!(
-        "{label}: {}\n{hint}",
-        summary.trim_start_matches("API Error: ")
-    );
+    let mut message = format!("{label}: {}", summary.trim_start_matches("API Error: "));
+    if !hint.is_empty() {
+        message.push('\n');
+        message.push_str(hint);
+    }
     if let Some(provider) = provider {
         message.push_str(&format!("\nHTTP {}", provider.status));
         if let Some(id) = &provider.request_id {
@@ -10985,6 +10998,8 @@ fn transcript_no_select_prefix(row: &str) -> usize {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranscriptEntry {
     pub kind: TranscriptKind,
+    /// This entry already has a permanent row in the current terminal's scrollback.
+    in_scrollback: bool,
     /// The message body. For [`TranscriptKind::ToolUse`] this is the compact
     /// input summary (`ls -la`), not the whole JSON argument blob.
     pub text: String,
@@ -11053,6 +11068,7 @@ impl TranscriptEntry {
     pub fn new(kind: TranscriptKind, text: impl Into<String>) -> Self {
         Self {
             kind,
+            in_scrollback: false,
             text: text.into(),
             tool: None,
             error: false,
@@ -18189,12 +18205,20 @@ struct TranscriptSink {
     /// Bumped by every write so the reader can tell "nothing new" from a
     /// replacement without cloning the vector each frame.
     revision: u64,
+    /// Includes only calls or results reported since the current prompt began.
+    turn_had_tool_activity: bool,
 }
 
 fn transcript_sink() -> &'static std::sync::Mutex<TranscriptSink> {
     static TRANSCRIPT_SINK: std::sync::OnceLock<std::sync::Mutex<TranscriptSink>> =
         std::sync::OnceLock::new();
     TRANSCRIPT_SINK.get_or_init(|| std::sync::Mutex::new(TranscriptSink::default()))
+}
+
+fn reset_turn_tool_activity() {
+    if let Ok(mut sink) = transcript_sink().lock() {
+        sink.turn_had_tool_activity = false;
+    }
 }
 
 pub(crate) fn restore_transcript(session: &crate::session::Session) {
@@ -19064,6 +19088,12 @@ fn group_agent_tool_uses(entries: Vec<TranscriptEntry>) -> Vec<TranscriptEntry> 
     out
 }
 
+/// Keep an already printed entry in Ctrl+O without echoing it in the composer.
+pub(crate) fn record_scrollback_entry(mut entry: TranscriptEntry) {
+    entry.in_scrollback = true;
+    record_transcript(entry);
+}
+
 pub fn record_transcript(entry: TranscriptEntry) {
     // Keep the per-agent record in step with the rows themselves: the call row
     // carries the input `AgentProgressLine` renders, and the result row is what
@@ -19077,10 +19107,11 @@ pub fn record_transcript(entry: TranscriptEntry) {
     // ctrl+O transcript. The band is armed only for a live turn, so every other
     // path (a `-p` run, piped stdout, the line frontend) still writes zero
     // bytes here.
-    if matches!(
+    let is_tool_activity = matches!(
         entry.kind,
         TranscriptKind::ToolUse | TranscriptKind::ToolResult
-    ) {
+    );
+    if is_tool_activity {
         let committed = commit_tool_entry_to_band(&mut io::stdout(), &entry).unwrap_or(false);
         // A tool commit erases the whole band block — answer rows *and* the
         // busy draft it printed under them. The pump only repaints on its own
@@ -19095,6 +19126,7 @@ pub fn record_transcript(entry: TranscriptEntry) {
         // view, never a correctness gate, so the entry is dropped.
         return;
     };
+    sink.turn_had_tool_activity |= is_tool_activity;
     if entry.display_text().trim().is_empty() && entry.kind != TranscriptKind::System {
         return;
     }
@@ -21159,6 +21191,8 @@ fn publish_busy_tail(rows: Vec<String>, chrome: turn_chrome::TurnChrome) {
 
 /// A queued prompt runs in the host loop without returning to the idle TUI.
 pub(crate) fn start_queued_prompt(text: Option<&str>) -> io::Result<()> {
+    // A queued prompt starts its own provider turn without a fresh TUI submit.
+    reset_turn_tool_activity();
     let Ok(mut slot) = band_slot().lock() else {
         return Ok(());
     };
@@ -21763,13 +21797,12 @@ fn run_tui(
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
     let (width, height) = size().unwrap_or((80, 24));
-    // First-run onboarding (`src/interactiveHelpers.tsx:166-178`): when the
-    // config has not completed onboarding, legacy runs ThemePicker ->
-    // "Select Model API Format" -> "Configure compatible interfaces" before
-    // the REPL frame. The wizard model lives in
-    // `rust/tty/console_oauth_flow.rs`; this host paints it, persists its
-    // answer and exports the runtime env it names.
-    if let Ok(paths) = crate::bootstrap::LifecyclePaths::resolve() {
+    // Local commands and the composer work before a provider is configured.
+    if initial_client
+        .as_ref()
+        .is_some_and(|client| client.credential.available())
+        && let Ok(paths) = crate::bootstrap::LifecyclePaths::resolve()
+    {
         run_onboarding(&paths.config_dir, false)?;
     }
     let mut state = InteractiveState::open(
@@ -22289,6 +22322,7 @@ fn run_tui(
                             }
                             let starts_turn = submit_starts_turn(&state.project, text.as_str());
                             if starts_turn {
+                                reset_turn_tool_activity();
                                 // Mark the busy period: tips and the busy footer now show.
                                 // Cleared at turn end (below, after `pick_for_next_turn`).
                                 state.busy = true;
@@ -22656,8 +22690,10 @@ fn run_tui(
                             }
                             if let Err(error) = handled && !cancelled {
                                 report_turn_event(TurnEvent::TurnFinished);
-                                let message = interactive_failure_text(&error, starts_turn);
-                                record_transcript(TranscriptEntry {
+                                let had_tool_activity = starts_turn && transcript_sink().lock()
+                                    .is_ok_and(|sink| sink.turn_had_tool_activity);
+                                let message = interactive_failure_text(&error, starts_turn, had_tool_activity);
+                                record_scrollback_entry(TranscriptEntry {
                                     error: true,
                                     ..TranscriptEntry::system(message.clone())
                                 });
@@ -31256,7 +31292,7 @@ mod interactive_tests {
             "connection reset".into(),
             Some("ECONNRESET".into()),
         ));
-        let text = interactive_failure_text(&error, true);
+        let text = interactive_failure_text(&error, true, false);
         assert!(text.contains("ECONNRESET") && text.contains("Check the connection"));
         let now = Instant::now();
         let mut band = LiveBand::with_rows(80, STREAM_BAND_ROWS);
@@ -31264,6 +31300,20 @@ mod interactive_tests {
         assert!(!block_text(&band).contains("elapsed"));
         band.refresh_footer(now + Duration::from_secs(5));
         assert!(block_text(&band).contains("5s elapsed"));
+    }
+
+    #[test]
+    fn interrupted_reply_only_mentions_tools_used_in_this_turn() {
+        let error = anyhow::Error::new(crate::api::IncompleteProviderStream)
+            .context("reading the provider reply");
+        let greeting = interactive_failure_text(&error, true, false);
+        assert!(greeting.contains("before the reply finished"));
+        assert!(greeting.contains("Resend your prompt"));
+        assert!(!greeting.contains("tool"));
+
+        let after_tool = interactive_failure_text(&error, true, true);
+        assert!(after_tool.contains("this turn's tool activity"));
+        assert!(!after_tool.contains("Resend your prompt"));
     }
 
     #[test]
@@ -31437,6 +31487,9 @@ mod interactive_tests {
         let text = strip_ansi(&ui::lines(&ui::render(&state, 80, now).buffer).join("\n"));
         assert!(text.contains("Bash(cargo test)"), "{text}");
         assert!(text.contains("  \u{23bf}  test result: ok"), "{text}");
+        assert!(transcript_sink().lock().unwrap().turn_had_tool_activity);
+        start_queued_prompt(Some("hi")).unwrap();
+        assert!(!transcript_sink().lock().unwrap().turn_had_tool_activity);
         clear_transcript();
     }
 
@@ -34877,6 +34930,75 @@ mod interactive_tests {
 
     /// Serialises the tests that touch the process-wide transcript sink.
     static TRANSCRIPT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn completed_turns_appear_once_in_scrollback_and_once_in_ctrl_o() {
+        let _guard = TRANSCRIPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_transcript();
+        let mut state = state();
+        state.chrome = true;
+        let now = Instant::now();
+        let mut scrollback = Vec::new();
+        let reply = "Hi! What can I help you with today?";
+        for turns in 1..=2 {
+            write_submitted_prompt("hi", 80, &state.theme, 0, &mut scrollback).unwrap();
+            record_scrollback_entry(TranscriptEntry::user("hi"));
+            write_interactive_answer_at(reply, 80, 0, &mut scrollback).unwrap();
+            record_scrollback_entry(TranscriptEntry::assistant(reply));
+            assert!(state.pull_transcript_from_sink());
+
+            let idle = ui::plain_rows(&ui::render(&state, 80, now).buffer).join("\n");
+            let screen = format!("{}{idle}", std::str::from_utf8(&scrollback).unwrap());
+            assert_eq!(screen.matches("❯ hi").count(), turns, "{screen}");
+            assert_eq!(screen.matches(reply).count(), turns, "{screen}");
+        }
+        state.set_screen(Screen::Transcript);
+        let history = ui::plain_rows(&ui::render(&state, 80, now).buffer).join("\n");
+        assert_eq!(history.matches(reply).count(), 2, "{history}");
+        clear_transcript();
+    }
+
+    #[test]
+    fn the_composer_previews_restored_history_and_unprinted_notices() {
+        use crate::{api::Message, session::Session};
+
+        let _guard = TRANSCRIPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let session = Session {
+            messages: vec![
+                Message::user("old prompt"),
+                Message::assistant("old answer".into()),
+            ],
+            ..Session::default()
+        };
+        let mut state = state();
+        state.chrome = true;
+        let now = Instant::now();
+        let idle = |state: &InteractiveState| {
+            ui::plain_rows(&ui::render(state, 80, now).buffer).join("\n")
+        };
+        restore_transcript(&session);
+        assert!(state.pull_transcript_from_sink());
+        assert!(idle(&state).contains("old answer"));
+
+        record_scrollback_entry(TranscriptEntry::user("hi"));
+        record_transcript(TranscriptEntry::assistant("Please run /login"));
+        assert!(state.pull_transcript_from_sink());
+        let screen = idle(&state);
+        assert!(
+            !screen.contains("old answer") && !screen.contains("❯ hi"),
+            "{screen}"
+        );
+        assert_eq!(screen.matches("Please run /login").count(), 1, "{screen}");
+
+        restore_transcript(&session);
+        assert!(state.pull_transcript_from_sink());
+        assert!(idle(&state).contains("old answer"));
+        clear_transcript();
+    }
 
     #[test]
     fn set_transcript_dominates_the_sink_until_the_host_reports_again() {

@@ -828,14 +828,10 @@ pub const OUTPUT_TOKEN_LIMIT_RECOVERY_MESSAGE: &str = "Output token limit hit. R
 /// legacy withholds and recovers from instead of failing. `max_tokens` is the
 /// Anthropic, Bedrock, Vertex and Gemini spelling; `length` is the Chat finish
 /// reason that legacy's `mapFinishReason` turns into `max_tokens`
-/// (`src/services/api/openaiCompat.ts:313-317`). A Responses `max_output_tokens`
-/// is deliberately NOT included: legacy's Responses compat only ever sets
-/// `stopReason` to `end_turn` (`openaiResponsesCompat.ts:360`) or `tool_use`
-/// (`:510`) and never inspects `response.incomplete` — the string `incomplete`
-/// does not occur in that file — so a cut Responses reply cannot reach legacy's
-/// recovery either. Excluding it keeps the two loops at parity.
+/// (`src/services/api/openaiCompat.ts:313-317`). Responses reports the same
+/// cut in `incomplete_details.reason` as `max_output_tokens`.
 pub fn is_output_limit_stop(reason: &str) -> bool {
-    matches!(reason, "max_tokens" | "length")
+    matches!(reason, "max_tokens" | "length" | "max_output_tokens")
 }
 
 /// The error legacy surfaces once recovery is exhausted
@@ -1076,7 +1072,7 @@ pub(crate) use chat_effort::EffortReport;
 #[path = "providers.rs"]
 mod providers;
 pub(crate) use providers::model_supports_effort_for_provider;
-pub(crate) use providers::model_supports_max_effort_for_provider;
+pub(crate) use providers::max_effort_reaches_the_wire;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Message {
@@ -4169,7 +4165,10 @@ fn apply_max_tokens_override(wire_body: &mut Value, client: &ApiClient, max_toke
             body.remove("max_tokens");
             body.remove("max_output_tokens");
             body.remove("max_completion_tokens");
-            let ceiling = json!(providers::compat_max_tokens(max_tokens));
+            let ceiling = json!(providers::gemini_max_tokens(
+                &client.model_owned(),
+                max_tokens
+            ));
             match body.get_mut("generationConfig") {
                 Some(Value::Object(generation)) => {
                     generation.insert("maxOutputTokens".to_owned(), ceiling);
@@ -4404,8 +4403,15 @@ impl ApiClient {
             &extra,
             self.minimum_thinking_budget(),
         )?;
-        if custom || chat_effort::operator_controls(self.kind, &extra) {
+        if custom {
             return Ok(EffortReport::CustomBody);
+        }
+        if self.kind == ProviderKind::OpenAiChat
+            && let Some(rejection) = wire["model"]
+                .as_str()
+                .and_then(|model| self.chat_effort.rejection(model))
+        {
+            rejection.apply(&mut wire, "reasoning_effort");
         }
         Ok(self.report_from_wire(options, &wire))
     }
@@ -4528,6 +4534,10 @@ impl ApiClient {
 
     pub(crate) fn chat_switch_only(&self, model: &str) -> bool {
         self.kind == ProviderKind::OpenAiChat && self.chat_effort.switch_only(model)
+    }
+
+    pub(crate) fn chat_accepts_max(&self, model: &str) -> bool {
+        self.chat_effort.rejection(model).is_none()
     }
 
     /// Forget the gateway's remembered `reasoning_effort` rejection. An
@@ -5271,15 +5281,31 @@ impl ApiClient {
                 return Ok(Attempt::Retry(reason));
             }
             cancel.check()?;
+            // A `data: [DONE]` tail without its final newline is the one
+            // unterminated line that still completes a stream (see
+            // `SseDecoder::flush_terminator`). Dispatch it before the
+            // completion tests, or a gateway that closes the body right after
+            // the terminator turns a complete answer into an error.
+            if let Some(frame) = decoder.flush_terminator() {
+                self.accept_stream_frame(frame, state.emitted_any_content(), true, |frame| {
+                    state.accept(&frame, emit)
+                })?;
+            }
             // A stream that died before its completion marker and produced no
             // output can be replayed safely.
-            if !state.complete && !state.emitted_any_content() {
+            if !state.is_complete_at_eof() && !state.emitted_any_content() {
                 return Ok(Attempt::Retry(
                     "provider stream closed before completion".into(),
                 ));
             }
             // A trailing frame without an empty line is not a committed SSE event.
-            if !decoder.is_clean() || !state.complete || state.text.is_empty() {
+            if !decoder.is_clean() {
+                bail!("incomplete provider SSE frame");
+            }
+            if !state.is_complete_at_eof() {
+                return Err(IncompleteProviderStream.into());
+            }
+            if state.text.is_empty() {
                 bail!(
                     "incomplete or unsupported provider stream: missing completion or text (tool-only/reasoning-only responses are unavailable)"
                 );
@@ -5312,29 +5338,36 @@ impl ApiClient {
         {
             return None;
         }
-        Some((|| {
-            let messages = crate::instruction_context::request_history(messages)?;
-            // The same normalization `send_rich` applies (see its note); the
-            // fallback wire must be byte-identical to a direct send.
-            let mut messages = crate::messages::normalize_history_for_api(&messages);
-            normalize_tool_inputs_for_api(&mut messages);
-            let messages = crate::tool_pairing::repair_history(&messages);
-            let body = self.rich_request_body(&messages, options, false)?;
-            self.send_with_retries(
-                &body,
-                false,
-                cancel,
-                true,
-                Some(options),
-                |response, cancel| {
-                    let text = String::from_utf8(read_response_cancelable(response, cancel)?)
-                        .context("provider response body is not UTF-8")?;
-                    let value: Value =
-                        serde_json::from_str(&text).context("provider returned invalid JSON")?;
-                    Ok(Attempt::Done(adapter_for(self.kind).turn(&value)?))
-                },
-            )
-        })())
+        Some(self.send_rich_nonstreaming(messages, options, cancel))
+    }
+
+    fn send_rich_nonstreaming(
+        &self,
+        messages: &[RichMessage],
+        options: &RichOptions,
+        cancel: &CancellationToken,
+    ) -> Result<ProviderTurn> {
+        let messages = crate::instruction_context::request_history(messages)?;
+        let mut messages = crate::messages::normalize_history_for_api(&messages);
+        normalize_tool_inputs_for_api(&mut messages);
+        let messages = crate::tool_pairing::repair_history(&messages);
+        let body = self.rich_request_body(&messages, options, false)?;
+        self.send_with_retries(
+            &body,
+            false,
+            cancel,
+            true,
+            Some(options),
+            |response, cancel| {
+                let text = String::from_utf8(read_response_cancelable(response, cancel)?)
+                    .context("provider response body is not UTF-8")?;
+                let value: Value =
+                    serde_json::from_str(&text).context("provider returned invalid JSON")?;
+                let turn = adapter_for(self.kind).turn(&value)?;
+                cancel.check()?;
+                Ok(Attempt::Done(turn))
+            },
+        )
     }
 
     /// Request one normalized provider turn. Tool calls are returned, never executed here.
@@ -5347,8 +5380,9 @@ impl ApiClient {
         self.send_rich_inner(messages, options, cancel, None)
     }
 
-    /// [`Self::send_rich`] with a transient observer for SSE text and reasoning.
-    /// Tools are still returned only in the completed, authoritative turn.
+    /// Observe SSE text and reasoning until the authoritative turn arrives.
+    /// `StreamingFallback` invalidates a transient Chat preview after an early EOF.
+    /// Tool calls are only returned in the completed turn.
     pub(crate) fn send_rich_observing(
         &self,
         messages: &[RichMessage],
@@ -5356,7 +5390,34 @@ impl ApiClient {
         cancel: &CancellationToken,
         mut observe: impl FnMut(RichEvent),
     ) -> Result<ProviderTurn> {
-        self.send_rich_inner(messages, options, cancel, Some(&mut observe))
+        let mut saw_tool = false;
+        let result = self.send_rich_inner(
+            messages,
+            options,
+            cancel,
+            Some(&mut |event| match event {
+                RichEvent::ToolUseDelta { .. } => saw_tool = true,
+                RichEvent::Text(_) | RichEvent::Reasoning(_) => observe(event),
+                _ => {}
+            }),
+        );
+        let Err(error) = result else { return result };
+        cancel.check()?;
+        if self.kind != ProviderKind::OpenAiChat
+            || !IncompleteProviderStream::is(&error)
+            || saw_tool
+            || !self.nonstreaming_fallback()
+            || !stream_idle_replay_enabled()
+        {
+            return Err(error);
+        }
+
+        // Text and reasoning are still transient. Replace this request's preview
+        // once, using the original history, before reading an authoritative JSON reply.
+        observe(RichEvent::StreamingFallback);
+        cancel.check()?;
+        self.send_rich_nonstreaming(messages, options, cancel)
+            .with_context(|| format!("non-streaming fallback failed after stream error: {error}"))
     }
 
     fn send_rich_inner(
@@ -5429,7 +5490,7 @@ impl ApiClient {
         &self,
         response: Response,
         cancel: &CancellationToken,
-        observe: Option<&mut dyn FnMut(RichEvent)>,
+        mut observe: Option<&mut dyn FnMut(RichEvent)>,
     ) -> Result<Attempt<ProviderTurn>> {
         let content_type = response
             .headers()
@@ -5441,20 +5502,24 @@ impl ApiClient {
             || content_type.contains("application/vnd.amazon.eventstream");
         let mut decoder = FrameSource::for_kind(self.kind);
         let mut state = providers::RichStream::for_kind(self.kind);
-        if let (true, Some(observe)) = (declared_stream, observe) {
-            // Preserve send_rich's return/retry contract; this callback is display
-            // only, not the SDK stream consumer or the streaming tool executor.
+        let live_preview = declared_stream && observe.is_some();
+        let mut emit = |event| {
+            // Also track tool deltas in buffered SSE from gateways that sent no
+            // stream content type. Those requests must never be replayed on EOF.
+            if let Some(observer) = observe.as_mut()
+                && (live_preview || matches!(event, RichEvent::ToolUseDelta { .. }))
+            {
+                observer(event);
+            }
+        };
+        if live_preview {
             let idle = self.stream_idle_guard();
             for_each_response_chunk_cancelable(response, cancel, idle.clone(), |chunk| {
                 for frame in decoder.push(chunk)? {
                     cancel.check()?;
                     idle.touch();
                     self.accept_stream_frame(frame, state.emitted_any_content(), false, |frame| {
-                        state.accept(frame, &mut |event| {
-                            if matches!(&event, RichEvent::Text(_) | RichEvent::Reasoning(_)) {
-                                observe(event);
-                            }
-                        })
+                        state.accept(frame, &mut emit)
                     })?;
                 }
                 Ok(ChunkFlow::Continue)
@@ -5468,14 +5533,26 @@ impl ApiClient {
                     String::from_utf8(bytes).context("provider response body is not UTF-8")?;
                 let value: Value =
                     serde_json::from_str(&text).context("provider returned invalid JSON")?;
-                return Ok(Attempt::Done(adapter_for(self.kind).turn(&value)?));
+                let turn = adapter_for(self.kind).turn(&value)?;
+                cancel.check()?;
+                return Ok(Attempt::Done(turn));
             }
             for frame in decoder.push(&bytes)? {
                 cancel.check()?;
                 self.accept_stream_frame(frame, state.emitted_any_content(), false, |frame| {
-                    state.accept(frame, &mut |_| {})
+                    state.accept(frame, &mut emit)
                 })?;
             }
+        }
+        cancel.check()?;
+        if let Some(frame) = decoder.flush_terminator() {
+            // Same EOF rule as `try_stream`: an unterminated `[DONE]` is the
+            // only trailing line that is dispatched instead of being treated as
+            // a truncated event.
+            cancel.check()?;
+            self.accept_stream_frame(frame, state.emitted_any_content(), false, |frame| {
+                state.accept(frame, &mut emit)
+            })?;
         }
         if !decoder.is_clean() {
             bail!("incomplete provider SSE frame");
@@ -5487,7 +5564,9 @@ impl ApiClient {
                 "provider stream closed before completion".into(),
             ));
         }
-        Ok(Attempt::Done(state.finish()?))
+        let turn = state.finish()?;
+        cancel.check()?;
+        Ok(Attempt::Done(turn))
     }
 
     /// Emits normalized incremental events. An error after partial output emits `Error`,
@@ -5638,6 +5717,12 @@ impl ApiClient {
                     return Ok(Attempt::Retry(reason));
                 }
                 cancel.check()?;
+                if let Some(frame) = decoder.flush_terminator() {
+                    // Same EOF rule as `try_stream`/`send_rich_inner`.
+                    self.accept_stream_frame(frame, state.emitted_any_content(), true, |frame| {
+                        state.accept(frame, emit)
+                    })?;
+                }
                 if !state.is_complete() && !state.emitted_any_content() {
                     return Ok(Attempt::Retry(
                         "provider stream closed before completion".into(),
@@ -5798,13 +5883,13 @@ impl ApiClient {
             });
         while let Some(attempt) = same_attempt.take().or_else(|| attempts.next()) {
             cancel.check()?;
-            if downgraded.is_none() && chat_model.is_some_and(|m| self.chat_effort.switch_only(m)) {
+            if downgraded.is_none()
+                && let Some(rejection) = chat_model.and_then(|m| self.chat_effort.rejection(m))
+            {
                 let mut compatible = body.clone();
-                compatible
-                    .as_object_mut()
-                    .expect("provider request object")
-                    .remove("reasoning_effort");
-                downgraded = Some(compatible);
+                if rejection.apply(&mut compatible, "reasoning_effort") {
+                    downgraded = Some(compatible);
+                }
             }
             let was_fast_mode_active = self.is_fast_mode_active();
             let request = self.request(
@@ -5914,43 +5999,32 @@ impl ApiClient {
                 // (`withRetry.ts:384-427`) sits ABOVE the `shouldRetry` verdict
                 // at `:379`, so it fires on a 400 that `shouldRetry` would
                 // otherwise reject.
-                let (error, overflow, rejects_effort) =
+                let (error, overflow, effort_rejection) =
                     self.error_with_context_overflow(response, cancel)?;
-                if rejects_effort && downgraded.is_none() {
-                    if let Some(model) = chat_model {
-                        // Non-standard Chat gateway: remember the rejection and
-                        // retry this same attempt without the level (the
-                        // existing switch-only negotiation).
-                        self.chat_effort.record_rejection(model);
-                        if !std::io::stdout().is_terminal() {
-                            eprintln!(
-                                "claudex: gateway rejected reasoning_effort; retrying without the level (other request fields are unchanged)"
-                            );
+                if let Some(rejection) = effort_rejection
+                    && downgraded.is_none()
+                    && (chat_model.is_some() || self.standard_effort())
+                {
+                    let field = if self.kind == ProviderKind::OpenAiResponses {
+                        "reasoning"
+                    } else {
+                        "reasoning_effort"
+                    };
+                    let mut compatible = body.clone();
+                    if !extra.contains_key(field) && rejection.apply(&mut compatible, field) {
+                        if let Some(model) = chat_model {
+                            self.chat_effort.record_rejection(model, rejection);
                         }
-                        same_attempt = Some(attempt);
-                        continue;
-                    }
-                    if self.standard_effort() {
-                        // Standard Chat/Responses: one transient retry without
-                        // the rejected effort field. Nothing is cached, so a
-                        // later request tries the level again. Standard wires
-                        // never send a budget, so the toggle/level is the only
-                        // thing this changes.
-                        let field = if self.kind == ProviderKind::OpenAiResponses {
-                            "reasoning"
-                        } else {
-                            "reasoning_effort"
-                        };
-                        let mut compatible = body.clone();
-                        compatible
-                            .as_object_mut()
-                            .expect("provider request object")
-                            .remove(field);
                         downgraded = Some(compatible);
                         if !std::io::stdout().is_terminal() {
-                            eprintln!(
-                                "claudex: provider rejected the effort field; retrying once without it"
-                            );
+                            match rejection {
+                                chat_effort::EffortRejection::Field => eprintln!(
+                                    "claudex: provider rejected {field}; retrying without the level"
+                                ),
+                                chat_effort::EffortRejection::MaxAs(level) => eprintln!(
+                                    "claudex: provider rejected max effort; retrying with {level}"
+                                ),
+                            }
                         }
                         same_attempt = Some(attempt);
                         continue;
@@ -6326,7 +6400,11 @@ impl ApiClient {
         &self,
         response: Response,
         cancel: &CancellationToken,
-    ) -> Result<(ProviderError, Option<ContextOverflow>, bool)> {
+    ) -> Result<(
+        ProviderError,
+        Option<ContextOverflow>,
+        Option<chat_effort::EffortRejection>,
+    )> {
         let status = response.status().as_u16();
         let request_id = response_request_id(response.headers());
         let body = String::from_utf8(read_response_cancelable(response, cancel)?)
@@ -6347,11 +6425,19 @@ impl ApiClient {
             },
             overflow,
             match self.kind {
-                ProviderKind::OpenAiChat => chat_effort::field_rejected(status, &body),
-                ProviderKind::OpenAiResponses => {
-                    chat_effort::field_rejected_for(status, &body, "reasoning")
+                ProviderKind::OpenAiChat if chat_effort::field_rejected(status, &body) => {
+                    Some(chat_effort::EffortRejection::Field)
                 }
-                _ => false,
+                ProviderKind::OpenAiChat if !self.standard_effort() => {
+                    chat_effort::max_alternative(status, &body)
+                        .map(chat_effort::EffortRejection::MaxAs)
+                }
+                ProviderKind::OpenAiResponses
+                    if chat_effort::field_rejected_for(status, &body, "reasoning") =>
+                {
+                    Some(chat_effort::EffortRejection::Field)
+                }
+                _ => None,
             },
         ))
     }
@@ -8034,6 +8120,25 @@ impl std::fmt::Display for StreamIdleTimeout {
 
 impl std::error::Error for StreamIdleTimeout {}
 
+/// The transport ended before the provider signalled that this turn was final.
+#[derive(Debug)]
+pub(crate) struct IncompleteProviderStream;
+
+impl IncompleteProviderStream {
+    pub(crate) fn is(error: &anyhow::Error) -> bool {
+        find_typed::<Self>(error).is_some()
+            || find_typed::<StreamIterationFailure>(error).is_some_and(|err| Self::is(&err.0))
+    }
+}
+
+impl std::fmt::Display for IncompleteProviderStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("incomplete provider stream: missing completion marker")
+    }
+}
+
+impl std::error::Error for IncompleteProviderStream {}
+
 /// A rich-stream failure raised AFTER the HTTP response was acquired — a
 /// malformed frame, a body read that died mid-stream, or retries exhausted by
 /// one of those. It exists only to carry that provenance to
@@ -9224,6 +9329,53 @@ impl SseDecoder {
     fn is_clean(&self) -> bool {
         self.pending.is_empty() && self.event.is_none() && self.data.is_empty()
     }
+
+    /// Dispatch a final `data: [DONE]` that arrived without its closing blank
+    /// line.
+    ///
+    /// An unterminated trailing line is discarded by SSE and must keep being
+    /// discarded here for every other payload: a frame cut off inside `data:`
+    /// is a truncated event, and [`Self::is_clean`] reports it so no caller can
+    /// commit a half-read answer. `[DONE]` is the one line where discarding
+    /// loses information instead of protecting against it - it carries no
+    /// payload and only ends the stream - so a gateway that closes the body
+    /// right after it would otherwise turn a complete answer into
+    /// "incomplete provider SSE frame".
+    ///
+    /// Two shapes are accepted, both under the same narrow rules - no `event:`
+    /// name collected, and nothing but the terminator in the frame:
+    ///
+    /// * the line arrived complete but the frame's blank line never did
+    ///   (`data: [DONE]\n` or `...\r\n` at EOF);
+    /// * the line itself was cut off (`data: [DONE]`, optionally with the
+    ///   trailing `\r` of a split CRLF).
+    ///
+    /// Anything else - a partial JSON payload, a second `data:` line, a named
+    /// event - leaves the decoder dirty, so truncation detection is unchanged.
+    fn flush_terminator(&mut self) -> Option<SseFrame> {
+        if self.event.is_some() {
+            return None;
+        }
+        if self.data.is_empty() {
+            let line = std::str::from_utf8(&self.pending)
+                .ok()?
+                .trim_end_matches('\r');
+            let value = line.strip_prefix("data:")?;
+            if value.strip_prefix(' ').unwrap_or(value) != "[DONE]" {
+                return None;
+            }
+            self.pending.clear();
+            return Some(SseFrame::unnamed("[DONE]"));
+        }
+        // A complete `data: [DONE]` line whose frame-closing blank line never
+        // arrived. Any additional `data:` line means this is not the whole
+        // frame, so it is not a terminator.
+        if self.pending.is_empty() && self.data.len() == 1 && self.data[0] == "[DONE]" {
+            self.data.clear();
+            return Some(SseFrame::unnamed("[DONE]"));
+        }
+        None
+    }
 }
 
 #[path = "event_stream.rs"]
@@ -9278,23 +9430,37 @@ impl FrameSource {
             Self::EventStream(decoder) => decoder.is_clean(),
         }
     }
+
+    /// EOF flush for a trailing `data: [DONE]` without its blank line; `None`
+    /// for every other unterminated tail, which stays "not clean". The AWS
+    /// framing is length-prefixed, so it has no unterminated-line form.
+    fn flush_terminator(&mut self) -> Option<SseFrame> {
+        match self {
+            Self::Sse(decoder) => decoder.flush_terminator(),
+            Self::EventStream(_) => None,
+        }
+    }
 }
 
 struct StreamState {
     kind: ProviderKind,
     text: String,
     complete: bool,
-    saw_stop_reason: bool,
+    chat_finish: Option<String>,
     emitted: bool,
 }
 
 impl StreamState {
+    fn is_complete_at_eof(&self) -> bool {
+        self.complete || self.chat_finish.is_some()
+    }
+
     fn new(kind: ProviderKind) -> Self {
         Self {
             kind,
             text: String::new(),
             complete: false,
-            saw_stop_reason: false,
+            chat_finish: None,
             emitted: false,
         }
     }
@@ -9326,7 +9492,7 @@ impl StreamState {
             if self.complete {
                 bail!("provider sent an event after stream completion");
             }
-            if !self.saw_stop_reason {
+            if self.chat_finish.is_none() {
                 bail!("unexpected [DONE]: OpenAI Chat stream has no finish_reason");
             }
             self.complete = true;
@@ -9450,11 +9616,9 @@ impl StreamState {
                 {
                     bail!("unsupported provider stream: OpenAI tool/reasoning delta");
                 }
-                if let Some(reason) = value
-                    .pointer("/choices/0/finish_reason")
-                    .and_then(Value::as_str)
+                if let Some(reason) =
+                    providers::chat_stream_finish(&mut self.chat_finish, &value["choices"][0])?
                 {
-                    self.saw_stop_reason = true;
                     emit(StreamEvent::StopReason(reason.to_owned()));
                     if reason == "tool_calls" {
                         bail!("unsupported provider stream: OpenAI tool calls");
@@ -9480,7 +9644,6 @@ impl StreamState {
                     .pointer("/candidates/0/finishReason")
                     .and_then(Value::as_str)
                 {
-                    self.saw_stop_reason = true;
                     emit(StreamEvent::StopReason(reason.to_owned()));
                     self.complete = true;
                 }
@@ -11293,6 +11456,117 @@ mod tests {
         let frames = decoder.push(b"data: {\"a\":\ndata: 1}\n\n").unwrap();
         assert_eq!(frames, vec![unnamed("{\"a\":\n1}")]);
         assert!(decoder.is_clean());
+    }
+
+    /// Round-2 audit fixtures for the shapes a gateway can actually emit: a
+    /// multi-byte character split across two network reads, a frame spread over
+    /// several `data:` lines, CRLF terminators (and a stream that mixes LF and
+    /// CRLF), and an unknown `event:` name.
+    ///
+    /// The split-character case is the one that used to be impossible to get
+    /// wrong by accident and easy to get wrong by design: any line-oriented
+    /// decoder that decodes each read independently would replace U+1F680 with
+    /// two U+FFFD here. This one buffers bytes until the line ends, so it must
+    /// reassemble the character exactly.
+    #[test]
+    fn sse_decoder_fixtures_split_utf8_multiline_crlf_and_unknown_events() {
+        // 1. Four-byte character split in the middle of its sequence. The
+        //    terminating `\r\n\r\n` arrives in the second chunk, so no line is
+        //    available to the first `push` at all.
+        let wire = "data: {\"text\":\"héllo 🚀\"}\r\n\r\n".as_bytes();
+        let rocket = "🚀".as_bytes();
+        let split = wire
+            .windows(rocket.len())
+            .position(|window| window == rocket)
+            .expect("rocket present")
+            + 2;
+        let mut decoder = SseDecoder::default();
+        assert!(
+            decoder.push(&wire[..split]).unwrap().is_empty(),
+            "a chunk with no line terminator cannot commit a frame"
+        );
+        let frames = decoder.push(&wire[split..]).unwrap();
+        assert_eq!(frames, vec![unnamed("{\"text\":\"héllo 🚀\"}")]);
+        assert!(decoder.is_clean());
+
+        // 2. Multi-line `data:` joins with `\n`, and an LF-delimited frame in
+        //    the same buffer as a CRLF-delimited one still parses.
+        let mut decoder = SseDecoder::default();
+        let frames = decoder
+            .push(b"data: {\"a\":\n\ndata: one\ndata: two\n\n")
+            .unwrap();
+        assert_eq!(frames, vec![unnamed("{\"a\":"), unnamed("one\ntwo")]);
+        assert!(decoder.is_clean());
+
+        // 3. An unknown event name with data is parsed rather than dropped
+        //    (the documented leniency on `SseFrame::classify`), and an unknown
+        //    name with no data is a keep-alive frame the classifier skips -
+        //    neither is an error.
+        let mut decoder = SseDecoder::default();
+        let frames = decoder
+            .push(b"event: proxy_notice\ndata: {\"type\":\"ping\"}\n\nevent: proxy_keepalive\n\n")
+            .unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].event.as_deref(), Some("proxy_notice"));
+        assert_eq!(frames[0].data, "{\"type\":\"ping\"}");
+        assert_eq!(frames[1].event.as_deref(), Some("proxy_keepalive"));
+        assert!(frames[1].data.is_empty());
+        assert!(decoder.is_clean());
+        assert!(matches!(
+            SseFrame::named("proxy_keepalive", "").classify(ProviderKind::Anthropic),
+            Ok(SseFrameAction::Skip)
+        ));
+        assert!(matches!(
+            frames[0].classify(ProviderKind::Anthropic),
+            Ok(SseFrameAction::Parse)
+        ));
+    }
+
+    /// The EOF rule for an unterminated `[DONE]`, and the truncation rule it
+    /// must not weaken.
+    #[test]
+    fn sse_decoder_flushes_only_an_unterminated_done_at_eof() {
+        // Cut off mid-line: `data: [DONE]` with no newline at all.
+        let mut decoder = SseDecoder::default();
+        assert_eq!(decoder.push(b"data: {\"a\":1}\n\ndata: [DONE]").unwrap().len(), 1);
+        assert!(!decoder.is_clean(), "the tail is undecoded until EOF");
+        assert_eq!(
+            decoder.flush_terminator(),
+            Some(unnamed("[DONE]")),
+            "an unterminated terminator is still a terminator"
+        );
+        assert!(decoder.is_clean());
+
+        // Cut off after the newline of the last line but before the blank line.
+        let mut decoder = SseDecoder::default();
+        assert!(decoder.push(b"data: [DONE]\r\n").unwrap().is_empty());
+        assert!(!decoder.is_clean());
+        assert_eq!(decoder.flush_terminator(), Some(unnamed("[DONE]")));
+        assert!(decoder.is_clean());
+
+        // Everything else stays a truncated event.
+        for tail in [
+            &b"data: {\"partial"[..],
+            b"data: [DONE]x",
+            b"data: [DONE]\ndata: x",
+            b"event: message_stop\ndata: [DONE]",
+            b"event: message_stop\ndata: [DONE]\n",
+        ] {
+            let mut decoder = SseDecoder::default();
+            decoder.push(tail).unwrap();
+            assert!(
+                decoder.flush_terminator().is_none(),
+                "must not flush {:?}",
+                String::from_utf8_lossy(tail)
+            );
+            assert!(!decoder.is_clean(), "{:?}", String::from_utf8_lossy(tail));
+        }
+
+        // The flush is not repeatable: a consumed tail cannot be replayed.
+        let mut decoder = SseDecoder::default();
+        decoder.push(b"data: [DONE]").unwrap();
+        assert!(decoder.flush_terminator().is_some());
+        assert!(decoder.flush_terminator().is_none());
     }
 
     /// Regression for the decoder's old per-line `drain`: it moved the whole
@@ -15261,6 +15535,123 @@ mod tests {
         assert_eq!(server.join().unwrap().len(), 1, "partial reply was retried");
     }
 
+    fn interrupted_chat_reply(delta: Value) -> (u16, Vec<(String, String)>, String) {
+        let chunk = json!({"choices":[{"delta":delta,"finish_reason":null}]});
+        (
+            200,
+            vec![("Content-Type".into(), "text/event-stream".into())],
+            format!("data: {chunk}\n\n"),
+        )
+    }
+
+    #[test]
+    fn rich_tui_observer_replaces_each_interrupted_chat_preview_once() {
+        let _env =
+            crate::env_guard::EnvGuard::set("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "0");
+        let answer = (
+            200,
+            Vec::new(),
+            json!({"choices":[{"message":{"content":"hello"},"finish_reason":"stop"}]}).to_string(),
+        );
+        let (url, server) = recorded_loopback_server(vec![
+            interrupted_chat_reply(json!({"content":"draft"})),
+            answer.clone(),
+            interrupted_chat_reply(json!({"reasoning_content":"draft"})),
+            answer,
+        ]);
+        let client = local_client(ApiFormat::Openai, url).with_nonstreaming_fallback(true);
+        for _ in 0..2 {
+            let mut seen = Vec::new();
+            let turn = client
+                .send_rich_observing(
+                    &[RichMessage::user("hi")],
+                    &RichOptions::default(),
+                    &CancellationToken::new(),
+                    |event| match event {
+                        RichEvent::Text(text) | RichEvent::Reasoning(text) => seen.push(text),
+                        RichEvent::StreamingFallback => seen.push("reset".into()),
+                        other => panic!("unexpected TUI event: {other:?}"),
+                    },
+                )
+                .unwrap();
+            assert_eq!(seen, ["draft", "reset"]);
+            assert_eq!(turn.text(), "hello");
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        for pair in requests.chunks_exact(2) {
+            let primary = captured_body(&pair[0]);
+            let fallback = captured_body(&pair[1]);
+            assert_eq!(primary["stream"], true);
+            assert_ne!(fallback["stream"], true);
+            assert_eq!(primary["messages"], fallback["messages"]);
+        }
+    }
+
+    #[test]
+    fn rich_tui_observer_never_replays_an_interrupted_chat_tool_call() {
+        let _env =
+            crate::env_guard::EnvGuard::set("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "0");
+        let tool = json!({"content":"draft", "tool_calls":[{"index":0,"type":"function","id":"c",
+            "function":{"name":"Write","arguments":"{}"}}]});
+        for declared_sse in [true, false] {
+            let mut partial = interrupted_chat_reply(tool.clone());
+            if !declared_sse {
+                partial.1.clear();
+            }
+            let (url, server) =
+                recorded_loopback_server(vec![partial, (400, Vec::new(), "{}".into())]);
+            let client = local_client(ApiFormat::Openai, url).with_nonstreaming_fallback(true);
+            let mut preview = String::new();
+            let error = client
+                .send_rich_observing(
+                    &[RichMessage::user("hi")],
+                    &RichOptions::default(),
+                    &CancellationToken::new(),
+                    |event| match event {
+                        RichEvent::Text(text) => preview.push_str(&text),
+                        other => panic!("unexpected TUI event: {other:?}"),
+                    },
+                )
+                .unwrap_err();
+            assert!(IncompleteProviderStream::is(&error), "{error:#}");
+            assert_eq!(preview, if declared_sse { "draft" } else { "" });
+            assert_eq!(server.join().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn rich_tui_observer_honours_cancellation_before_the_chat_fallback() {
+        let _env =
+            crate::env_guard::EnvGuard::set("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "0");
+        let (url, server) = recorded_loopback_server(vec![
+            interrupted_chat_reply(json!({"content":"draft"})),
+            (400, Vec::new(), "{}".into()),
+        ]);
+        let client = local_client(ApiFormat::Openai, url).with_nonstreaming_fallback(true);
+        let cancel = CancellationToken::new();
+        let mut reset = false;
+        let error = client
+            .send_rich_observing(
+                &[RichMessage::user("hi")],
+                &RichOptions::default(),
+                &cancel,
+                |event| {
+                    if matches!(event, RichEvent::StreamingFallback) {
+                        reset = true;
+                        cancel.cancel();
+                    }
+                },
+            )
+            .unwrap_err();
+        assert!(reset);
+        assert!(
+            error.downcast_ref::<ProviderCancelled>().is_some(),
+            "{error:#}"
+        );
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
     /// The tolerance half of the rule above: a provider that answers a
     /// `stream:true` request with a JSON message still yields a turn, so the
     /// compat gateways this fork exists for are not broken by the streaming
@@ -16052,6 +16443,44 @@ mod tests {
             ),
             "a pre-cancelled turn must not open a connection at all"
         );
+    }
+
+    #[test]
+    fn chat_stream_readers_preserve_a_finished_choice_and_reject_late_deltas() {
+        let finish = json!({"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]});
+        let repeated = json!({"choices":[{"delta":{},"finish_reason":"stop"}]});
+        let usage = json!({"choices":[],"usage":{"completion_tokens":1}});
+        for invalid in [
+            json!({"delta":{"content":"hi again"}}),
+            json!({"delta":{"reasoning_content":"more"}}),
+            json!({"delta":{"tool_calls":[{}]}}),
+            json!({"delta":{},"finish_reason":"length"}),
+        ] {
+            let mut plain = StreamState::new(ProviderKind::OpenAiChat);
+            let mut rich = providers::RichStream::new(ApiFormat::Openai);
+            let mut text_events = Vec::new();
+            for frame in [&finish, &repeated, &usage] {
+                let data = frame.to_string();
+                plain.accept(&unnamed(&data), &mut |e| text_events.push(e)).unwrap();
+                rich.accept(data.as_str(), &mut |_| {}).unwrap();
+            }
+            assert!(plain.is_complete_at_eof() && rich.is_complete());
+            assert_eq!(plain.text, "hi");
+            assert_eq!(text_events.iter().filter(|e| matches!(e, StreamEvent::StopReason(_))).count(), 1);
+            assert_eq!(rich.turn.usage.as_ref(), usage.get("usage"));
+            let data = json!({"choices":[invalid]}).to_string();
+            assert!(plain.accept(&unnamed(&data), &mut |_| {}).is_err());
+            assert!(rich.accept(data.as_str(), &mut |_| {}).is_err());
+        }
+        for reason in [Value::Null, json!(""), json!(" ")] {
+            let frame = json!({"choices":[{"delta":{"content":"partial"},"finish_reason":reason}]}).to_string();
+            let mut plain = StreamState::new(ProviderKind::OpenAiChat);
+            let mut rich = providers::RichStream::new(ApiFormat::Openai);
+            plain.accept(&unnamed(&frame), &mut |_| {}).unwrap();
+            rich.accept(frame.as_str(), &mut |_| {}).unwrap();
+            assert!(!plain.is_complete_at_eof());
+            assert!(IncompleteProviderStream::is(&rich.finish().unwrap_err()));
+        }
     }
 
     #[test]
@@ -18490,6 +18919,53 @@ mod tests {
                 assert!(!events.iter().any(|e| matches!(e, RichEvent::Complete(_))));
             }
             assert!(server.join().unwrap().contains("\"stream\":true"));
+        }
+    }
+
+    /// A gateway that closes the body immediately after `data: [DONE]` - no
+    /// trailing newline, no blank line - used to fail the entire turn with
+    /// "incomplete or unsupported provider stream" even though the answer was
+    /// complete. The terminator is the only trailing line the decoder flushes
+    /// (`SseDecoder::flush_terminator`); a frame cut off mid-JSON must still
+    /// fail, which is the second case here.
+    #[test]
+    fn stream_accepts_an_unterminated_done_but_rejects_a_truncated_frame() {
+        for (body, accepted) in [
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]",
+                true,
+            ),
+            (
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"delta\":",
+                false,
+            ),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                read_request(&mut socket);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                socket.write_all(head.as_bytes()).unwrap();
+                socket.write_all(body.as_bytes()).unwrap();
+            });
+            let client = local_client(ApiFormat::Openai, base_url);
+            let mut events = Vec::new();
+            let result = client.stream(&[Message::user("hi")], &CancellationToken::new(), |event| {
+                events.push(event)
+            });
+            if accepted {
+                assert_eq!(result.unwrap(), "ok");
+                assert!(events.contains(&StreamEvent::Complete));
+            } else {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("incomplete"), "{error}");
+                assert!(!events.contains(&StreamEvent::Complete));
+            }
+            server.join().unwrap();
         }
     }
 
