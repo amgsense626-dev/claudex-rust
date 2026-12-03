@@ -1106,24 +1106,6 @@ fn parse_model_fields(
                 )
         })
         .transpose()?;
-    if let Some(model) = model.as_deref()
-        && crate::model_tiers::is_reserved_legacy_family_name(model)
-    {
-        if !crate::model_tiers::legacy_model_migration_enabled() {
-            bail!(
-                "Agent model '{model}' is a retired model-family name; use modelTier: fast|balance|quality, a configured modelAliases key, or an exact deployment ID"
-            );
-        }
-        // Explicit migration only: translate the retired name to the
-        // capability it used to imply. The switch is read in one place so the
-        // normal parser never depends on the old vocabulary.
-        let migrated = crate::model_tiers::legacy_capability_explicit(model)
-            .with_context(|| format!("Agent model '{model}' has no legacy capability"))?;
-        if tier.is_some() {
-            bail!("Agent model and model tier are mutually exclusive");
-        }
-        return Ok((None, Some(migrated)));
-    }
     let parse_tier = |value: &Value| {
         value
             .as_str()
@@ -1414,9 +1396,8 @@ fn markdown_agent_field_names(text: &str) -> Vec<String> {
 /// Reads frontmatter metadata and body content from a markdown file and constructs
 /// an AgentDefinition. File size is limited to 64 KiB. The optional `modelTier`
 /// (`model_tier` is equivalent) selects a configured tier instead of `model`.
-/// `model` is an opaque deployment reference: legacy vendor family names are
-/// kept literally and resolved only through user-configured aliases at routing
-/// time.
+/// `model` is kept as written until routing can resolve configured aliases
+/// and apply the optional legacy migration mode.
 ///
 /// # Arguments
 ///
@@ -3094,6 +3075,9 @@ pub struct SubagentRequest {
     pub prompt: String,
     pub tools: Vec<String>,
     pub model: Option<String>,
+    /// Definitions and tool arguments can select a legacy tier. Runtime model
+    /// overrides use the literal deployment even when migration is enabled.
+    pub(crate) model_from_agent_selector: bool,
     /// A selected tier is resolved by the runner; `model` is then `None`.
     pub model_tier: Option<ModelTier>,
     pub effort: Option<String>,
@@ -3285,20 +3269,22 @@ pub fn build_subagent_request(
 ) -> SubagentRequest {
     let is_async = options.background || definition.background || input.run_in_background;
     let resolved = resolve_agent_tools(definition, &options.available_tools, is_async);
-    let (model, model_tier) = if input.model.is_some() || input.model_tier.is_some() {
-        (input.model.clone(), input.model_tier)
-    } else if let Some(model) = &options.model_override {
-        (Some(model.clone()), None)
-    } else if definition.model.is_some() || definition.model_tier.is_some() {
-        (definition.model.clone(), definition.model_tier)
-    } else {
-        (
-            env::var("CLAUDE_CODE_SUBAGENT_MODEL")
-                .ok()
-                .filter(|id| !id.trim().is_empty()),
-            None,
-        )
-    };
+    let (model, model_tier, model_from_agent_selector) =
+        if input.model.is_some() || input.model_tier.is_some() {
+            (input.model.clone(), input.model_tier, true)
+        } else if let Some(model) = &options.model_override {
+            (Some(model.clone()), None, false)
+        } else if definition.model.is_some() || definition.model_tier.is_some() {
+            (definition.model.clone(), definition.model_tier, true)
+        } else {
+            (
+                env::var("CLAUDE_CODE_SUBAGENT_MODEL")
+                    .ok()
+                    .filter(|id| !id.trim().is_empty()),
+                None,
+                false,
+            )
+        };
     let model = model.filter(|id| !id.eq_ignore_ascii_case("inherit"));
     let cwd = input.cwd.clone().unwrap_or_else(|| options.cwd.clone());
     SubagentRequest {
@@ -3317,6 +3303,7 @@ pub fn build_subagent_request(
         tools: resolved.resolved_tools,
         model,
         model_tier,
+        model_from_agent_selector,
         effort: input
             .effort
             .map(|level| level.as_str().to_owned())
@@ -5096,6 +5083,7 @@ pub fn run_forked_agent(params: &ForkedAgentParams<'_>) -> Result<ForkedAgentRes
     request.model = context.model.clone();
     if request.model.is_some() {
         request.model_tier = None;
+        request.model_from_agent_selector = false;
     }
     request.max_turns = params.max_turns.or(request.max_turns);
     // `createSubagentContext` (`forkedAgent.ts:458-459`) takes the reminder from
@@ -9263,18 +9251,17 @@ mod tests {
             let input = parse(json!({"model_tier":raw})).unwrap();
             assert_eq!((input.model, input.model_tier), (None, Some(tier)));
         }
-        for id in ["fast", "quality", "Lab/FAST:V2", "inherit"] {
+        for id in [
+            "fast",
+            "quality",
+            "Lab/FAST:V2",
+            "inherit",
+            "haiku",
+            "sonnet",
+            "fable",
+        ] {
             let input = parse(json!({"model":id})).unwrap();
             assert_eq!((input.model.as_deref(), input.model_tier), (Some(id), None));
-        }
-        // Retired family names are refused with a migration hint instead of
-        // silently becoming deployment IDs.
-        for id in ["haiku", "sonnet", "fable"] {
-            let error = parse(json!({"model":id})).unwrap_err();
-            assert!(
-                error.to_string().contains("retired model-family"),
-                "{error}"
-            );
         }
         for value in [
             json!(false),
@@ -9330,13 +9317,15 @@ mod tests {
                 );
             }
         }
-        // A retired family name is rejected; an exact deployment ID and a
-        // user alias remain opaque.
-        for model in ["haiku", "sonnet", "opus", "fable"] {
-            assert!(markdown(&format!("model: {model}")).is_err(), "{model}");
-            assert!(json_def(json!({"model": model})).is_err(), "{model}");
-        }
-        for model in ["claude-opus-4-1-20250805", "Lab/custom", "0007"] {
+        for model in [
+            "haiku",
+            "sonnet",
+            "opus",
+            "fable",
+            "claude-opus-4-1-20250805",
+            "Lab/custom",
+            "0007",
+        ] {
             for agent in [
                 markdown(&format!("model: {model}")).unwrap(),
                 json_def(json!({"model": model})).unwrap(),
@@ -9377,6 +9366,10 @@ mod tests {
                 assert_eq!((agent.model.as_deref(), agent.model_tier), (Some(id), None));
             }
         }
+        drop(_migration);
+        let _migration = crate::env_guard::EnvGuard::set("CLAUDEX_LEGACY_MODEL_MIGRATION", "1");
+        assert!(markdown("model: sonnet\nmodel_tier: fast").is_err());
+        assert!(json_def(json!({"model":"sonnet", "model_tier":"fast"})).is_err());
     }
 
     #[test]
@@ -9427,6 +9420,7 @@ mod tests {
                     Some("deep-review"),
                     "Lab/Parent.v1",
                     ProviderKind::Anthropic,
+                    false
                 )
                 .unwrap(),
             "Lab/Reviewer.v3"
@@ -11717,6 +11711,7 @@ mod tests {
             agent_type: "general-purpose".into(),
             system_prompt: "definition-system".into(),
             builtin_identity: None,
+            model_from_agent_selector: false,
             prompt: "old prompt".into(),
             tools: vec!["Bash".into()],
             model: Some("haiku".into()),

@@ -2407,6 +2407,26 @@ fn agents_create_edit_and_delete_round_trip_through_agent_files() {
         raw.contains("model: fast\n") && !raw.contains("modelTier:"),
         "{raw}"
     );
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(
+        config.join("settings.json"),
+        json!({
+            "modelAliases": {"sonnet": {"model":"Lab/Review:V3"}}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let aliased = run(&["agents", "edit", "parity-reviewer", "--model", "SoNnEt"]);
+    assert!(
+        aliased.status.success(),
+        "{}",
+        String::from_utf8_lossy(&aliased.stderr)
+    );
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("model: SoNnEt\n")
+    );
     let refused = run(&["agents", "delete", "parity-reviewer"]);
     assert!(!refused.status.success());
     let deleted = run(&["agents", "delete", "parity-reviewer", "--yes"]);

@@ -253,9 +253,21 @@ fn validate_selector(model: Option<&str>, tier: Option<ModelTier>) -> Result<()>
     if let Some(model) = model
         && crate::model_tiers::is_reserved_legacy_family_name(model)
     {
-        bail!(
-            "Agent model '{model}' is a retired model-family name; use --model-tier fast|balance|quality, a configured modelAliases key, or an exact deployment ID"
+        // A reserved name may be an explicitly configured alias. Keep its
+        // reference in the file so subsequent setting changes take effect.
+        let paths = crate::config::SettingsPaths::resolve()?;
+        let effective = crate::config::load_settings_with_errors(
+            &paths,
+            &crate::config::enabled_setting_sources(),
+            &crate::config::local_policy_sources(&paths),
+            crate::plugins::plugin_settings_base().as_ref(),
         );
+        let (name, _) = crate::model_tiers::split_context_suffix(model);
+        if crate::model_tiers::configured_alias(&effective.settings, name).is_none() {
+            bail!(
+                "Agent model '{model}' is a retired model-family name; use --model-tier fast|balance|quality, a configured modelAliases key, or an exact deployment ID"
+            );
+        }
     }
     Ok(())
 }

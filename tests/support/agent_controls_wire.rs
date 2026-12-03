@@ -358,18 +358,68 @@ fn agent_controls_parent_off_beats_explicit_child_effort() {
 
 #[test]
 fn agent_model_ids_are_literal_and_do_not_follow_tier_mappings() {
-    // Every word is a deployment ID on the current provider; tier mappings are
-    // irrelevant to `model`, and no name is rewritten into a vendor model.
     let settings = json!({"modelSelection": {
         "fast": "Lab/Fast", "balance": "Lab/Balance", "quality": "Lab/Quality"
     }});
-    for id in ["OpUs", "sonnet", "haiku", "fable"] {
+    for id in ["fast", "Lab/sonnet-V3", "claude-opus-4-1-20250805"] {
         let mut input = args("general-purpose");
         input["model"] = json!(id);
         let requests =
             chat_exchange_with_settings(&["--effort", "medium"], &[], input, settings.clone());
         assert_chat(&requests[1], id, true, Some("medium"));
     }
+}
+
+#[test]
+fn explicit_agent_aliases_outrank_family_migration_and_keep_policy_checks() {
+    let settings = json!({
+        "modelSelection":{"balance":{"providerId":"lab", "model":"Lab/Balance"},"quality":"Lab/Quality"},
+        "modelAliases":{"sonnet":{"model":"Lab/Explicit:V3"}, "haiku":"quality", "literal":{"model":"OpUs"}},
+        "availableModels":[PARENT,"Lab/Balance","Lab/Quality","Lab/Explicit:V3","OpUs"]
+    });
+    for (reference, migration, expected) in [
+        ("SoNnEt", "0", "Lab/Explicit:V3"),
+        ("sonnet", "1", "Lab/Explicit:V3"),
+        ("haiku", "1", "Lab/Quality"),
+        ("literal", "0", "OpUs"),
+        ("fable", "1", "Lab/Quality"),
+    ] {
+        let mut input = args("general-purpose");
+        input["model"] = json!(reference);
+        let requests = chat_exchange_with_settings(
+            &[],
+            &[("CLAUDEX_LEGACY_MODEL_MIGRATION", migration)],
+            input,
+            settings.clone(),
+        );
+        assert_chat(&requests[1], expected, true, None);
+    }
+    for (reference, allowed, reason) in [
+        ("fable", json!([PARENT, "fable"]), "retired model-family"),
+        ("sonnet", json!([PARENT, "sonnet"]), "not allowed"),
+    ] {
+        let mut input = args("general-purpose");
+        input["model"] = json!(reference);
+        let mut policy = settings.clone();
+        policy["availableModels"] = allowed;
+        chat_exchange_expect(&[], &[], input, policy, Some(reason));
+    }
+    let definition =
+        r#"{"reviewer":{"description":"Reviews changes", "prompt":"Review", "model":"sonnet"}}"#;
+    let requests =
+        chat_exchange_with_settings(&["--agents", definition], &[], args("reviewer"), settings);
+    assert_eq!(requests[1]["model"], "Lab/Explicit:V3");
+
+    let direct = chat_exchange_with_settings(
+        &[],
+        &[
+            ("CLAUDEX_LEGACY_MODEL_MIGRATION", "1"),
+            ("CLAUDE_CODE_SUBAGENT_MODEL", "sonnet"),
+        ],
+        args("general-purpose"),
+        json!({"modelSelection":{"balance":"Lab/ShouldNotOverrideDeployment"}}),
+    );
+    assert_eq!(direct[1]["model"], "sonnet");
 }
 
 #[test]

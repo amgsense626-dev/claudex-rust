@@ -91,9 +91,8 @@ pub(crate) fn legacy_model_migration_enabled() -> bool {
 }
 
 /// Whether a reference is one of the reserved pre-capability family names.
-/// This is deliberately independent of the migration switch: it lets the
-/// Agent parser reject a stale family name with a migration hint instead of
-/// silently treating it as a deployment ID.
+/// The route resolves configured aliases before using this check to offer a
+/// migration hint for otherwise ambiguous references.
 pub(crate) fn is_reserved_legacy_family_name(reference: &str) -> bool {
     matches!(
         split_context_suffix(reference)

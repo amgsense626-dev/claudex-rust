@@ -9443,7 +9443,8 @@ mod tests {
                 .resolve(
                     Some("anthropic.child-deployment"),
                     parent,
-                    ProviderKind::Bedrock
+                    ProviderKind::Bedrock,
+                    false,
                 )
                 .unwrap(),
             "eu.anthropic.child-deployment"
@@ -9453,7 +9454,8 @@ mod tests {
                 .resolve(
                     Some("us.anthropic.own-region"),
                     parent,
-                    ProviderKind::Bedrock
+                    ProviderKind::Bedrock,
+                    false,
                 )
                 .unwrap(),
             "us.anthropic.own-region"

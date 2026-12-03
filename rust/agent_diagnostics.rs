@@ -957,6 +957,7 @@ mod tests {
             agent_type: "general-purpose".to_owned(),
             system_prompt: String::new(),
             builtin_identity: None,
+            model_from_agent_selector: false,
             prompt: "p".to_owned(),
             tools: Vec::new(),
             model: None,

@@ -1018,6 +1018,7 @@ impl SubagentRunnerImpl {
         let model = self.model_routes.select(
             request.model_tier,
             request.model.as_deref(),
+            request.model_from_agent_selector,
             &parent_model,
             client.provider(),
             &self.settings.config_dir,
@@ -3026,6 +3027,7 @@ pub(crate) fn resolve_main_agent_model(
     AgentModelRoutes::from_settings(settings, &active).select(
         tier,
         id,
+        true,
         &active.model,
         client.provider(),
         &active.config_dir,
@@ -3957,6 +3959,7 @@ mod tests {
             agent_type: "general-purpose".to_owned(),
             system_prompt: "You are a subagent.".to_owned(),
             builtin_identity: None,
+            model_from_agent_selector: false,
             prompt: prompt.to_owned(),
             tools: vec!["Read".to_owned()],
             model: None,
@@ -5832,7 +5835,7 @@ mod tests {
         assert!(routes.resolve_tier(ModelTier::Quality, "main").is_err());
         assert_eq!(
             routes
-                .resolve(Some("fast"), "main", ProviderKind::OpenAiChat)
+                .resolve(Some("fast"), "main", ProviderKind::OpenAiChat, false)
                 .unwrap(),
             "fast",
             "a model value is an opaque id; capability selection uses model_tier"
@@ -5878,7 +5881,7 @@ mod tests {
             }),
             &active,
         );
-        let resolve = |id| routes.resolve(Some(id), "current-actual", kind);
+        let resolve = |id| routes.resolve(Some(id), "current-actual", kind, false);
         assert_eq!(
             resolve("Lab/Opaque:V2").unwrap(),
             "Lab/Opaque:V2",
@@ -5894,7 +5897,9 @@ mod tests {
             &active,
         );
         assert_eq!(
-            aliased.resolve(Some("review"), "parent", kind).unwrap(),
+            aliased
+                .resolve(Some("review"), "parent", kind, false)
+                .unwrap(),
             "Deploy/Opaque:V2",
             "an explicit modelAliases entry still selects a capability"
         );
@@ -5908,10 +5913,12 @@ mod tests {
             ProviderKind::Gemini,
         ] {
             for id in ["Lab/Opus-Alt", "Lab/Sonnet-Alt", "Lab/Haiku-Alt"] {
-                assert_eq!(routes.resolve(Some(id), "real", kind).unwrap(), id);
+                assert_eq!(routes.resolve(Some(id), "real", kind, false).unwrap(), id);
             }
             assert_eq!(
-                routes.resolve(Some("inherit"), "real", kind).unwrap(),
+                routes
+                    .resolve(Some("inherit"), "real", kind, false)
+                    .unwrap(),
                 "real"
             );
         }
