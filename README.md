@@ -42,7 +42,13 @@ A Rust CLI for Anthropic Messages and OpenAI-compatible Chat Completions endpoin
 
 ## Quick Start (Windows)
 
-From the repository root in PowerShell, replace the example URL and deployment ID with values from your provider. Use `openai` for Chat Completions or `anthropic` for Messages, including private gateways. Enter the key for that endpoint at the masked prompt:
+To open the TUI from a source checkout, run the following command in PowerShell. On first launch, confirm the project directory. You can enter the editor with an empty provider configuration and use `/login` when you are ready to send a model request.
+
+```powershell
+cargo run --locked --bin claudex
+```
+
+For a one-off model request from PowerShell, replace the example URL and deployment ID with values from your provider. Use `openai` for Chat Completions or `anthropic` for Messages, including private gateways. Enter the endpoint key at the masked prompt.
 
 ```powershell
 $apiFormat = 'openai'

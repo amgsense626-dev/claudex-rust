@@ -441,7 +441,8 @@ fn gemini_provider_is_reachable_through_the_cli_in_both_modes() {
     );
     assert!(body.get("stream").is_none(), "Gemini streams via `alt=sse`");
 
-    // Non-streaming: `-p` text mode uses `:generateContent` and no `alt` query.
+    // Print mode still asks the tool-capable endpoint to stream. Gateways can
+    // also reply with a complete JSON turn, which is printed as plain text.
     let (url, rx, handle) = fixture(vec![Reply::ok(GEMINI_JSON)]);
     let out = cli_raw(
         dir.path(),
@@ -460,10 +461,10 @@ fn gemini_provider_is_reachable_through_the_cli_in_both_modes() {
     assert!(out.status.success(), "{}", stderr(&out));
     assert_eq!(stdout(&out).trim(), "hi");
     let requests = received(rx, handle);
-    assert!(
-        requests[0].starts_with("POST /models/gemini-2.5-pro:generateContent HTTP/1.1"),
-        "{}",
-        requests[0]
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].lines().next(),
+        Some("POST /models/gemini-2.5-pro:streamGenerateContent?alt=sse HTTP/1.1")
     );
 }
 
