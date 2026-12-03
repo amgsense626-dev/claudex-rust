@@ -943,21 +943,11 @@ fn emit_snapshot_lines(script: &mut String, content: &str) {
 
 /// `getUserSnapshotContent`'s function capture (`ShellSnapshot.ts:202-232`).
 ///
-/// Legacy keeps both plain names and double-underscore helpers but drops
-/// single-underscore completion functions with `grep -vE '^_[^_]'`. Zsh appends
-/// `typeset -f` output directly; bash base64-evals each definition so arbitrary
-/// quoting survives the trip through `echo`. The base64 line is the exact
-/// command legacy writes to the snapshot file — the inner `$encoded_func`
-/// expands while the line is *written*, so the snapshot carries the encoded
-/// definition and decodes it again when sourced.
-///
-/// `base64` is resolved once, here, into the variable of the same name: the
-/// snapshot is sourced with whatever `PATH` the tool call carries, including
-/// an empty one, and legacy's bare `base64` then fails with `base64: command
-/// not found`, silently dropping every captured function. `type -P` searches
-/// `PATH` only (no alias or function can answer), and the fallback keeps the
-/// bare spelling when the generating shell has no base64 at all, so the line
-/// stays byte-identical to legacy on those hosts.
+/// Keep plain names and double-underscore helpers. For Bash, NUL separates
+/// complete function definitions (including here-docs) and `printf %q` quotes
+/// each as one word for `eval` when sourced. Git Bash can load hundreds of
+/// functions from its login profile, so both passes use builtins in a single
+/// pipeline rather than starting an encoder and decoder for every function.
 fn function_capture_lines(zsh: bool) -> Vec<String> {
     if zsh {
         vec![
@@ -968,12 +958,13 @@ fn function_capture_lines(zsh: bool) -> Vec<String> {
         ]
     } else {
         vec![
-            "base64=$(type -P base64 2>/dev/null || printf '%s' base64)".to_owned(),
-            "declare -f > /dev/null 2>&1".to_owned(),
-            "declare -F | cut -d' ' -f3 | grep -vE '^_[^_]' | while read func; do".to_owned(),
-            "  encoded_func=$(declare -f \"$func\" | base64)".to_owned(),
-            r#"  echo "eval \"\$(echo '$encoded_func' | $base64 -d)\" > /dev/null 2>&1""#
-                .to_owned(),
+            "builtin shopt -p extglob || :".to_owned(),
+            "builtin declare -F | while IFS=' ' builtin read -r _ attrs func; do".to_owned(),
+            "  [[ $func == _[!_]* ]] && continue".to_owned(),
+            r#"  builtin declare -f -- "$func" && builtin printf '\0'"#.to_owned(),
+            r#"  if [[ $attrs == *x* ]]; then builtin printf 'builtin export -f -- %q\0' "$func"; fi"#.to_owned(),
+            "done | while IFS= builtin read -r -d '' definition; do".to_owned(),
+            r#"  builtin printf 'builtin eval %q >/dev/null 2>&1\n' "$definition""#.to_owned(),
             "done".to_owned(),
         ]
     }
@@ -1066,7 +1057,7 @@ fn snapshot_script(
     script
 }
 
-fn create_shell_snapshot_for(shell: &Path) -> Option<ShellSnapshot> {
+fn create_shell_snapshot_for(shell: &Path, cancelled: &impl Fn() -> bool) -> Option<ShellSnapshot> {
     let directory = snapshot_directory()?;
     if fs::create_dir_all(&directory).is_err() {
         return None;
@@ -1097,11 +1088,12 @@ fn create_shell_snapshot_for(shell: &Path) -> Option<ShellSnapshot> {
     command.env("GIT_EDITOR", "true");
     command.env("CLAUDECODE", "1");
     scrub_subprocess_environment(&mut command);
-    let result = run_bounded(command, &|| false, SNAPSHOT_TIMEOUT).ok()?;
+    let finished = run_snapshot_command(command, SNAPSHOT_TIMEOUT, cancelled)
+        .is_ok_and(|status| status.success());
     let snapshot_size = fs::metadata(&destination)
         .map(|metadata| metadata.len())
         .unwrap_or(0);
-    if !result.status.success() || snapshot_size == 0 || snapshot_size > SNAPSHOT_MAX_BYTES {
+    if !finished || snapshot_size == 0 || snapshot_size > SNAPSHOT_MAX_BYTES {
         let _ = fs::remove_file(&destination);
         return None;
     }
@@ -1111,29 +1103,67 @@ fn create_shell_snapshot_for(shell: &Path) -> Option<ShellSnapshot> {
     })
 }
 
+/// The snapshot script writes directly to its destination. Login scripts can
+/// start background services, so waiting for EOF on inherited output pipes
+/// would add a full timeout even after the snapshot shell has finished.
+fn run_snapshot_command(
+    mut command: Command,
+    timeout: Duration,
+    cancelled: &impl Fn() -> bool,
+) -> std::io::Result<std::process::ExitStatus> {
+    use crate::lifecycle::windows_process::JobHandle;
+    use std::io::{Error, ErrorKind};
+    if cancelled() {
+        return Err(ErrorKind::Interrupted.into());
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let started = Instant::now();
+    let job = JobHandle::create()?;
+    let mut child = job.spawn_helper(&mut command)?;
+    loop {
+        let error = match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(status),
+            Ok(Some(status)) => {
+                let _ = job.terminate(1);
+                return Ok(status);
+            }
+            Ok(None) if cancelled() => ErrorKind::Interrupted.into(),
+            Ok(None) if started.elapsed() < timeout => {
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            Ok(None) => Error::new(ErrorKind::TimedOut, "shell snapshot timed out"),
+            Err(error) => error,
+        };
+        let _ = job.terminate(1);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(error);
+    }
+}
+
 /// `getShellConfig` (`src/utils/Shell.ts:139-146`): resolve the POSIX shell
 /// once and create its snapshot eagerly, exactly as
 /// `createBashShellProvider` does when the memoized `getShellConfigImpl` runs.
 /// The `OnceLock` is legacy's `memoize`: the first answer — including "no
 /// shell" and "snapshot failed" — is the session's answer.
-pub(crate) fn get_shell_config() -> Option<ShellConfig> {
+pub(crate) fn get_shell_config(cancelled: &impl Fn() -> bool) -> Option<ShellConfig> {
     let state = SHELL_CONFIG.get_or_init(|| Mutex::new(None));
     let mut guard = state.lock().ok()?;
     if let Some(cached) = guard.as_ref() {
         return cached.clone();
     }
     let config = find_suitable_shell().map(|shell| ShellConfig {
-        snapshot: create_shell_snapshot_for(&shell),
+        snapshot: create_shell_snapshot_for(&shell, cancelled),
         shell,
     });
-    *guard = Some(config.clone());
+    if !cancelled() {
+        *guard = Some(config.clone());
+    }
     config
-}
-
-/// The snapshot half, for callers that only need the file. It resolves through
-/// [`get_shell_config`] so there is one memoized answer per process.
-fn shell_snapshot() -> Option<ShellSnapshot> {
-    get_shell_config().and_then(|config| config.snapshot)
 }
 
 fn env_script_path() -> Option<PathBuf> {
@@ -2373,6 +2403,7 @@ pub(crate) fn execute_with_background_data(
         input,
         requested_timeout,
         run_in_background,
+        cancelled,
     )?;
     if run_in_background {
         let Some(background) = background else {
@@ -2466,7 +2497,7 @@ fn run_bash_mode_as(
         "description": "Bash mode",
         "dangerouslyDisableSandbox": true
     });
-    let prepared = prepare_shell(workspace, name, command, &input, None, false)?;
+    let prepared = prepare_shell(workspace, name, command, &input, None, false, cancelled)?;
     let task_output_dir = task_output_directory();
     let sink_dir = task_output_dir.as_deref().or(tool_results_dir);
     run_prepared_shell(
@@ -2490,7 +2521,11 @@ fn prepare_shell(
     input: &serde_json::Value,
     requested_timeout: Option<usize>,
     run_in_background: bool,
+    cancelled: &impl Fn() -> bool,
 ) -> Result<PreparedShell> {
+    if cancelled() {
+        bail!("tool execution cancelled");
+    }
     // Legacy's `BashTool.tsx:896` computes `shouldUseSandbox(input)` at exactly
     // this point and `utils/Shell.ts:213` turns it into `useSandbox`, which
     // decides whether `SandboxManager.wrapWithSandbox` ever sees the command.
@@ -2502,10 +2537,13 @@ fn prepare_shell(
     // below remains byte-compatible. PowerShell has no shell config; its
     // provider is the invocation [`build_child_with_environment`] builds.
     let config = if name == "Bash" {
-        get_shell_config()
+        get_shell_config(cancelled)
     } else {
         None
     };
+    if cancelled() {
+        bail!("tool execution cancelled");
+    }
     // Legacy's `Shell.exec` creates a cwd tracking file for EVERY foreground
     // provider call and adopts the directory the provider reports
     // (`Shell.ts:385-421`). Both providers write one:
@@ -3935,8 +3973,8 @@ mod tests {
         assert!(script.contains(". '/home/me/.bashrc' >/dev/null 2>&1 || true"));
         assert!(script.contains("# Snapshot file"));
         assert!(script.contains("# Unset all aliases to avoid conflicts with functions"));
-        assert!(script.contains("declare -f > /dev/null 2>&1"));
-        assert!(script.contains("declare -F | cut -d' ' -f3 | grep -vE '^_[^_]'"));
+        assert!(script.contains("builtin declare -F |"));
+        assert!(script.contains("[[ $func == _[!_]* ]]"));
         assert!(script.contains("shopt -p | head -n 1000"));
         assert!(script.contains("alias | sed 's/^alias //g'"));
         assert!(script.contains("shopt -s expand_aliases"));
@@ -3991,9 +4029,6 @@ mod tests {
             &integrations,
         );
         for expected in [
-            "declare -F | cut -d' ' -f3 | grep -vE '^_[^_]'",
-            "encoded_func=$(declare -f \"$func\" | base64)",
-            "base64 -d)",
             "shopt -p | head -n 1000",
             "set -o | grep \"on\" | awk '{print \"set -o \" $1}' | head -n 1000",
             "echo 'shopt -s expand_aliases'",
@@ -4038,9 +4073,20 @@ mod tests {
         let config = root.path().join(".bashrc");
         fs::write(
             &config,
-            "kept_plain() { printf 'plain-ok\\n'; }\n\
-             _completion_helper() { printf 'filtered\\n'; }\n\
-             __kept_helper() { printf 'double-ok\\n'; }\n",
+            r#"kept_plain() { printf 'plain-ok\n'; }
+_completion_helper() { printf 'filtered\n'; }
+__kept_helper() { printf 'double-ok\n'; }
+export -f __kept_helper
+literal_body() {
+    cat <<'TEXT'
+quotes ' " and $dollars stay literal
+} ) continued
+TEXT
+}
+shopt -s extglob
+extended_pattern() { case "$1" in +(z)) printf 'extglob-ok\n';; esac; }
+for ((i=0; i<150; i++)); do eval "batch_func_$i() { printf '%s\\n' '$i'; }"; done
+"#,
         )
         .unwrap();
         let destination = root.path().join("snapshot.sh");
@@ -4060,8 +4106,8 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let snapshot = fs::read_to_string(&destination).unwrap();
-        assert!(snapshot.contains("eval \"$(echo '"), "{snapshot}");
-        assert!(snapshot.contains("base64 -d)"), "{snapshot}");
+        assert!(snapshot.contains("builtin eval "), "{snapshot}");
+        assert!(!snapshot.contains("base64 -d)"), "{snapshot}");
 
         let probe = r#"
             source "$1" || exit 9
@@ -4070,6 +4116,10 @@ mod tests {
             if declare -F _completion_helper >/dev/null 2>&1; then exit 5; fi
             kept_plain
             __kept_helper
+            literal_body
+            "$BASH" --noprofile --norc -c '__kept_helper' || exit 12
+            extended_pattern zzz || exit 13
+            for ((i=0; i<150; i++)); do [[ "$(batch_func_$i)" == "$i" ]] || exit 6; done
         "#;
         let output = Command::new(&bash)
             .args(["-c", probe, "--"])
@@ -4087,7 +4137,78 @@ mod tests {
         );
         assert!(stdout.contains("plain-ok"), "{stdout}");
         assert!(stdout.contains("double-ok"), "{stdout}");
+        assert!(stdout.contains("extglob-ok"), "{stdout}");
+        assert!(
+            stdout.contains("quotes ' \" and $dollars stay literal"),
+            "{stdout}"
+        );
+        assert!(stdout.contains("} ) continued"), "{stdout}");
         assert!(!stdout.contains("filtered"), "{stdout}");
+    }
+
+    #[test]
+    fn successful_snapshot_finishes_while_a_profile_service_keeps_its_streams() {
+        let root = crate::test_support::tempdir();
+        let holder = r#"import ctypes, pathlib, time
+p = pathlib.Path('ready')
+k = ctypes.windll.kernel32
+p.write_text(str(k.GetFileType(k.GetStdHandle(-11))))
+for _ in range(200):
+    if pathlib.Path('release').exists(): break
+    time.sleep(0.025)
+pathlib.Path('finished').write_text('yes')"#;
+        let spawn = r#"import subprocess, sys
+subprocess.Popen([sys.executable, '-I', '-B', '-c', sys.argv[1]])"#;
+        let mut command = Command::new("python.exe");
+        command
+            .current_dir(root.path())
+            .args(["-I", "-B", "-c", spawn, holder]);
+        let result = run_snapshot_command(command, Duration::from_secs(3), &|| false);
+        let started = wait_for(
+            || root.path().join("ready").is_file(),
+            Duration::from_secs(2),
+        );
+        // Release only the service started by this fixture, even if a check failed.
+        fs::write(root.path().join("release"), "yes").unwrap();
+        assert!(result.unwrap().success());
+        assert!(started);
+        // GetFileType(NUL) is FILE_TYPE_CHAR (2); anonymous pipes are 3.
+        assert_eq!(fs::read_to_string(root.path().join("ready")).unwrap(), "2");
+        assert!(wait_for(
+            || root.path().join("finished").is_file(),
+            Duration::from_secs(2)
+        ));
+    }
+
+    #[test]
+    fn snapshot_timeout_and_cancel_stop_the_owned_shell_and_its_descendant() {
+        let spawn = r#"import pathlib, subprocess, sys
+child = subprocess.Popen([sys.executable, '-I', '-B', '-c', 'import time; time.sleep(12)'])
+pathlib.Path('pid.tmp').write_text(str(child.pid))
+pathlib.Path('pid.tmp').rename('pid')
+child.wait()"#;
+        for cancel in [true, false] {
+            let root = crate::test_support::tempdir();
+            let pid = root.path().join("pid");
+            let mut command = Command::new("python.exe");
+            command
+                .current_dir(root.path())
+                .args(["-I", "-B", "-c", spawn]);
+            let error =
+                run_snapshot_command(command, Duration::from_secs(2), &|| cancel && pid.is_file())
+                    .unwrap_err();
+            let expected = if cancel {
+                std::io::ErrorKind::Interrupted
+            } else {
+                std::io::ErrorKind::TimedOut
+            };
+            assert_eq!(error.kind(), expected);
+            let child: u32 = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+            assert!(wait_for(
+                || !crate::lifecycle::windows_process::presence(child).unwrap(),
+                Duration::from_secs(2)
+            ));
+        }
     }
 
     /// `head -n 1000` is a silent truncation in legacy: the snapshot file has
@@ -4567,10 +4688,10 @@ mod tests {
         let Some(shell) = find_suitable_shell() else {
             return;
         };
-        let config = get_shell_config().expect("a shell resolved, so the config does too");
+        let config = get_shell_config(&|| false).expect("a shell resolved, so the config does too");
         assert_eq!(config.shell, shell);
         assert_eq!(
-            get_shell_config().as_ref(),
+            get_shell_config(&|| false).as_ref(),
             Some(&config),
             "the OnceLock hands back the first answer"
         );
@@ -4655,11 +4776,7 @@ mod tests {
             "# Snapshot file",
             "# Unset all aliases to avoid conflicts with functions",
             "# Functions",
-            // Bash stores each kept function as a base64 `eval` line; zsh
-            // writes `typeset -f` output directly. Both are covered by the
-            // dedicated function-filter test; here only the bash writer runs.
-            "eval \"$(echo '",
-            "base64 -d)",
+            "builtin eval ",
             "# Shell Options",
             "shopt -s nullglob",
             "# Aliases",
@@ -6645,8 +6762,16 @@ mod tests {
         let command = format!(
             "ls {tasks_glob}/*.output > sink-seen.txt 2>/dev/null; i=0; while [ $i -lt 1000 ]; do printf '0123456789012345678901234567890123456789'; i=$((i+1)); done"
         );
-        let prepared = prepare_shell(&mut workspace, "Bash", &command, &json!({}), None, false)
-            .expect("prepare shell");
+        let prepared = prepare_shell(
+            &mut workspace,
+            "Bash",
+            &command,
+            &json!({}),
+            None,
+            false,
+            &|| false,
+        )
+        .expect("prepare shell");
         let run = run_prepared_shell(
             &mut workspace,
             "Bash",
@@ -6694,8 +6819,16 @@ mod tests {
         let command = format!(
             "ls {results_glob}/*.output > sink-seen.txt 2>/dev/null; printf 'small-marker\\n'"
         );
-        let prepared = prepare_shell(&mut workspace, "Bash", &command, &json!({}), None, false)
-            .expect("prepare shell");
+        let prepared = prepare_shell(
+            &mut workspace,
+            "Bash",
+            &command,
+            &json!({}),
+            None,
+            false,
+            &|| false,
+        )
+        .expect("prepare shell");
         let run = run_prepared_shell(
             &mut workspace,
             "Bash",

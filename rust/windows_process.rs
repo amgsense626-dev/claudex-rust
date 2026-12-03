@@ -44,6 +44,7 @@ unsafe extern "system" {
         length: u32,
     ) -> i32;
     fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    fn ResumeThread(thread: *mut c_void) -> u32;
     fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
 }
 
@@ -113,19 +114,23 @@ struct JobObjectExtendedLimitInformation {
     peak_job_memory_used: usize,
 }
 
-/// A kill-on-close job object. Children a process starts after assignment join
-/// the job by default, so closing or terminating it reclaims the whole tree.
+/// A Windows job object. Children a process starts after assignment join the
+/// job by default. A kill-on-close job also reaps members on handle close.
 pub(crate) struct JobHandle(*mut c_void);
 
 impl JobHandle {
-    pub(crate) fn kill_on_close() -> io::Result<Self> {
+    pub(crate) fn create() -> io::Result<Self> {
         // SAFETY: null attributes/name ask for an unnamed job with default
         // security. A non-null return is one owned handle.
         let raw = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
         if raw.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let job = Self(raw);
+        Ok(Self(raw))
+    }
+
+    pub(crate) fn kill_on_close() -> io::Result<Self> {
+        let job = Self::create()?;
         let information = JobObjectExtendedLimitInformation {
             basic_limit_information: JobObjectBasicLimitInformation {
                 limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
@@ -147,6 +152,38 @@ impl JobHandle {
             return Err(io::Error::last_os_error());
         }
         Ok(job)
+    }
+
+    /// Assign a helper before its first instruction, so a short-lived wrapper
+    /// cannot spawn a child outside the job. A normal job lets services from a
+    /// successful login profile survive. Its owner can terminate it on timeout.
+    pub(crate) fn spawn_helper(
+        &self,
+        command: &mut std::process::Command,
+    ) -> io::Result<std::process::Child> {
+        use std::os::windows::{
+            io::AsRawHandle,
+            process::{ChildExt, CommandExt},
+        };
+        const CREATE_SUSPENDED: u32 = 0x0000_0004;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut child = command
+            .creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW)
+            .spawn()?;
+        let resumed = self.assign(child.as_raw_handle()).and_then(|()| {
+            // SAFETY: Child owns the handle to the suspended main thread.
+            if unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } == u32::MAX {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = resumed {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+        Ok(child)
     }
 
     pub(crate) fn assign(&self, process: *mut c_void) -> io::Result<()> {
@@ -175,8 +212,8 @@ impl JobHandle {
 
 impl Drop for JobHandle {
     fn drop(&mut self) {
-        // SAFETY: owns exactly one job handle. KILL_ON_JOB_CLOSE is what makes
-        // this drop reclaim any remaining members.
+        // SAFETY: owns one job handle. Jobs configured with KILL_ON_JOB_CLOSE
+        // reclaim remaining members when their last handle closes.
         unsafe {
             CloseHandle(self.0);
         }
@@ -347,5 +384,45 @@ mod tests {
         job.terminate(1).unwrap();
         let status = child.wait().unwrap();
         assert!(!status.success());
+    }
+
+    #[test]
+    fn a_rejected_snapshot_helper_is_reaped_before_its_image_is_released() {
+        let root = tempfile::tempdir().unwrap();
+        let exe = root.path().join("snapshot-probe.exe");
+        let cmd = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        std::fs::copy(cmd, &exe).unwrap();
+        let job = JobHandle::create().unwrap();
+        const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: u32 = 8;
+        let limit = JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation {
+                limit_flags: JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+                active_process_limit: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // SAFETY: this test configures only its own unnamed job.
+        assert_ne!(
+            unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    (&raw const limit).cast(),
+                    std::mem::size_of_val(&limit) as u32,
+                )
+            },
+            0
+        );
+        let mut command = Command::new(&exe);
+        command
+            .args(["/D", "/C", "echo ran>unexpected"])
+            .current_dir(root.path());
+        assert!(job.spawn_helper(&mut command).is_err());
+        assert!(!root.path().join("unexpected").exists());
+        // Windows refuses to delete the image of a surviving suspended process.
+        std::fs::remove_file(exe).unwrap();
     }
 }
