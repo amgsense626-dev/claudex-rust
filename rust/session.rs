@@ -3582,15 +3582,23 @@ fn is_internal_trailing_entry(message: &RichMessage) -> bool {
         return false;
     }
     match message.role.as_str() {
-        "assistant" => message.content.iter().all(|block| {
-            matches!(
-                block,
+        "assistant" => {
+            // The model may describe a tool call in the same message. The text
+            // track records only the final answer, so the description travels
+            // with the call when an interruption leaves it at the tail.
+            let has_tool = message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolUse(_)));
+            message.content.iter().all(|block| match block {
+                ContentBlock::Text(_) => has_tool,
                 ContentBlock::ToolUse(_)
-                    | ContentBlock::Thinking { .. }
-                    | ContentBlock::RedactedThinking { .. }
-                    | ContentBlock::Reasoning(_)
-            )
-        }),
+                | ContentBlock::Thinking { .. }
+                | ContentBlock::RedactedThinking { .. }
+                | ContentBlock::Reasoning(_) => true,
+                _ => false,
+            })
+        }
         "user" => message.content.iter().all(|block| {
             matches!(
                 block,

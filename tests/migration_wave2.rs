@@ -1772,6 +1772,117 @@ fn chat_cut_reply(mut calls: Vec<Value>, finish: &str, stream: bool) -> Reply {
 }
 
 #[test]
+fn a_completed_write_survives_a_failed_followup_and_resume() {
+    const SESSION: &str = "0b2df55b-b145-4f8e-ae78-9170c0de7aa2";
+    let dir = tempfile::tempdir().unwrap();
+    let write = chat_cut_write(
+        "write-receipt",
+        &json!({
+            "file_path":"receipt.txt", "content":"recorded once\n"
+        })
+        .to_string(),
+    );
+    let (url, rx, server) = fixture(vec![
+        Reply::ok(response("Original answer.")),
+        Reply::ok(
+            json!({"choices":[{"message":{"content":"Creating the requested file.", "tool_calls":[write]}, "finish_reason":"tool_calls"}]})
+            .to_string(),
+        ),
+        Reply::with_status(
+            502,
+            vec![("x-should-retry", "false".into())],
+            json!({"error":{"message":"gateway unavailable after Write"}}).to_string(),
+        ),
+        Reply::ok(response("The earlier write succeeded.")),
+    ]);
+    let legacy = dir.path().join("legacy");
+    let env = [
+        ("CLAUDEX_MAX_RETRIES", "0"),
+        ("CLAUDE_CODE_MAX_RETRIES", "0"),
+        ("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK", "1"),
+        ("CLAUDE_CONFIG_DIR", legacy.to_str().unwrap()),
+    ];
+    let run = |session_arg, prompt| {
+        cli_raw(
+            dir.path(),
+            &[
+                "--api-format",
+                "openai",
+                "--base-url",
+                &url,
+                "--model",
+                "fixture",
+                session_arg,
+                SESSION,
+                "--tools",
+                "Write",
+                "--allowed-tools",
+                "Write",
+                "-p",
+                "--",
+                prompt,
+            ],
+            &env,
+        )
+    };
+    let first = run("--session-id", "Original question");
+    assert!(first.status.success(), "{}", stderr(&first));
+    let failed = run("--resume", "Create receipt.txt");
+    assert!((stdout(&failed) + &stderr(&failed)).contains("gateway unavailable after Write"));
+    let file = dir.path().join("receipt.txt");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "recorded once\n");
+
+    let persisted = dir
+        .path()
+        .join("config/data/sessions")
+        .join(format!("{SESSION}.json"));
+    let saved: Value = serde_json::from_slice(&std::fs::read(persisted).unwrap()).unwrap();
+    assert!(
+        saved["rich_history"].as_array().is_some_and(|history| {
+            history.iter().any(|turn| {
+                turn["content"].as_array().unwrap().iter().any(|block| {
+                    block.pointer("/ToolResult/id").and_then(Value::as_str) == Some("write-receipt")
+                })
+            })
+        }),
+        "the local write succeeded, but its result was lost"
+    );
+
+    std::fs::write(&file, "change made after the failure\n").unwrap();
+    let resumed = run("--resume", "Was the earlier write completed?");
+    assert!(resumed.status.success(), "{}", stderr(&resumed));
+    assert_eq!(stdout(&resumed).trim(), "The earlier write succeeded.");
+    let requests = received(rx, server);
+    assert_eq!(requests.len(), 4);
+    assert!(
+        request_texts(&requests[3])
+            .iter()
+            .any(|text| text == "Original answer.")
+    );
+    let replay = request_body(&requests[3]);
+    let rows = replay["messages"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .filter(
+                |row| row.pointer("/tool_calls/0/id").and_then(Value::as_str)
+                    == Some("write-receipt")
+            )
+            .count(),
+        1
+    );
+    assert_eq!(
+        rows.iter()
+            .filter(|row| row["role"] == "tool" && row["tool_call_id"] == "write-receipt")
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(file).unwrap(),
+        "change made after the failure\n"
+    );
+}
+
+#[test]
 fn chat_cutoff_reissues_whole_tool_batches_without_replaying_side_effects() {
     for stream in [false, true] {
         let dir = tempfile::tempdir().unwrap();

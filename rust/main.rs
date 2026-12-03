@@ -12453,13 +12453,13 @@ fn ask_with_cancel_and_sdk_permission(
         if let Ok(cwd) = std::env::current_dir() {
             registry.refresh_turn_prompt(&cwd);
         }
-        let initial_len = messages.len();
+        let mut rollback_len = messages.len();
         // Capture the pre-turn filesystem state before the user request can cause
         // any Write/Edit/NotebookEdit calls. The visible message count is stable
         // across restarts and lets `/rewind N` address the same snapshot without
         // requiring UUIDs on the Rust-native Message type.
         if let Some(history) = registry.file_history.as_mut() {
-            let _ = history.snapshot(format!("message-count-{initial_len}"));
+            let _ = history.snapshot(format!("message-count-{rollback_len}"));
         }
         // Transcript sink for the TUI's Ctrl+O screen. With no TUI attached this
         // only appends to a capped global sink that nothing reads, so stdout is
@@ -12492,6 +12492,7 @@ fn ask_with_cancel_and_sdk_permission(
                 queue,
                 sdk_permission,
                 api_error_owner,
+                &mut rollback_len,
             )
         } else {
             client
@@ -12529,7 +12530,7 @@ fn ask_with_cancel_and_sdk_permission(
                 *messages = session.messages.clone();
                 registry.history = session.rich_history.clone();
             } else {
-                messages.truncate(initial_len);
+                messages.truncate(rollback_len);
             }
             // A cancelled turn still leaves legacy's interruption marker in the
             // conversation, so the next request's context shows the user stopped
@@ -20920,6 +20921,7 @@ fn ask_rich(
     queue: &TurnQueue,
     sdk_permission: Option<&print_io::SharedSdkRemoteIo>,
     api_error_owner: Option<&HeadlessPromptApiError>,
+    rollback_len: &mut usize,
 ) -> Result<()> {
     let prompt = messages.last().context("missing latest user message")?;
     // `onQueryImpl`'s IDE preparation (`REPL.tsx:2695-2704`), in legacy's
@@ -20939,6 +20941,7 @@ fn ask_rich(
         session::reconcile_rich_history(&messages[..messages.len() - 1], &registry.history)
     };
     let mut prior_history_len = conversation.len();
+    let mut last_completed_tool = None;
     // `provisionContentReplacementState(initialMessages, initialContentReplacements)`
     // (`toolResultStorage.ts:447-461`, called by `REPL.tsx:1535-1537`):
     // provision the per-thread budget state ONCE, before this turn's tool
@@ -22428,6 +22431,7 @@ fn ask_rich(
                 content: results,
                 is_meta: None,
             });
+            last_completed_tool = turn.tool_calls.last().map(|call| call.id.clone());
             // Legacy `SkillTool` returns `newMessages`: the expanded skill body is
             // injected as a user turn right after the tool result, so the model
             // actually sees the skill's instructions.
@@ -22508,6 +22512,40 @@ fn ask_rich(
         // Outside an armed TUI this is a no-op.
         tty::report_turn_event(tty::TurnEvent::TurnFinished);
     }
+    // A failed follow-up cannot undo a completed tool's side effects. Recover
+    // the paired history through the last result, excluding later failed
+    // attempts, just as when loading a session interrupted after tool use.
+    let outcome = outcome.map_err(|error| {
+        if let Some(id) = last_completed_tool.as_deref()
+            && messages.last().is_some_and(|message| message.role == "user")
+            && let Some(index) = conversation[prior_history_len..].iter().rposition(|message| {
+                message.content.iter().any(|block| match block {
+                    api::ContentBlock::ToolResult(result) => result.id == id,
+                    api::ContentBlock::ToolReferences { id: call_id, .. } => call_id == id,
+                    _ => false,
+                })
+            })
+        {
+            let recovered = session::deserialize_messages_for_resume(
+                messages,
+                &conversation[..=prior_history_len + index],
+            );
+            if let Err(save_error) = state.update_with_provider(
+                &recovered.messages,
+                &recovered.rich_history,
+                Some(client.api_format()),
+                registry.last_usage.clone(),
+            ) {
+                return error.context(format!(
+                    "could not save completed tool results: {save_error:#}"
+                ));
+            }
+            *messages = recovered.messages;
+            *rollback_len = messages.len();
+            registry.history = recovered.rich_history;
+        }
+        error
+    });
     match outcome {
         Ok(()) => Ok(()),
         Err(error)

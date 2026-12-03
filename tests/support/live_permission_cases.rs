@@ -124,7 +124,9 @@ impl Fixture {
             pty,
             cap: ResizeCapture::new(size),
         };
-        ui.expect_mode('❯', "", initial_mode);
+        ui.wait("initial permission mode", |view| {
+            mode_frame(view, '❯', "", initial_mode, false)
+        });
         ui
     }
 }
@@ -230,11 +232,8 @@ fn has_write(body: &Value) -> bool {
         .any(|tool| tool["name"] == "Write")
 }
 
-// The test owns the open response socket. Until release_write is called, the child
-// has real streamed text but no tool id, name, arguments or stop_reason to dispatch.
-fn opening_socket(ui: &mut Console, listener: &TcpListener, prompt: &str) -> TcpStream {
+fn next_model_post(ui: &mut Console, listener: &TcpListener) -> (TcpStream, Vec<u8>) {
     listener.set_nonblocking(true).unwrap();
-    ui.command(prompt);
     let mut post = None;
     let received = pump_until(
         &mut ui.pty,
@@ -252,17 +251,24 @@ fn opening_socket(ui: &mut Console, listener: &TcpListener, prompt: &str) -> Tcp
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => panic!("accepting the opening Messages request: {e}"),
+                Err(e) => panic!("accepting the Messages request: {e}"),
             }
             post.is_some()
         },
     );
     assert!(
         received,
-        "no opening POST:\n{}",
+        "no model POST:\n{}",
         screen_view_at(&ui.cap.bytes, ui.pty.size())
     );
-    let (mut socket, body) = post.unwrap();
+    post.unwrap()
+}
+
+// Until release_write is called, the child has real streamed text but no tool
+// arguments or stop reason to dispatch.
+fn opening_socket(ui: &mut Console, listener: &TcpListener, prompt: &str) -> TcpStream {
+    ui.command(prompt);
+    let (mut socket, body) = next_model_post(ui, listener);
     assert_wire_user_turns(&body, &[prompt]);
     let request: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(request["stream"], true);
@@ -305,6 +311,78 @@ fn post(provider: &ScriptedProvider) -> Value {
         .recv_timeout(Duration::from_secs(3))
         .expect("captured Messages POST");
     serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn cancelling_the_confirmation_keeps_the_completed_write_in_memory() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fixture = Fixture::new(&format!("http://{}", listener.local_addr().unwrap()));
+    let mut ui = fixture.start(&[
+        "--base-url",
+        &fixture.address,
+        "--settings",
+        r#"{"cleanupPeriodDays":0}"#,
+        "--allowed-tools",
+        "Write",
+    ]);
+    let opening = opening_socket(&mut ui, &listener, "Write a note once");
+    release_write(opening, "write-before-cancel", "note.txt");
+    let (confirm, posted) = next_model_post(&mut ui, &listener);
+    let posted: Value = serde_json::from_slice(&posted).unwrap();
+    assert!(
+        posted["messages"]
+            .to_string()
+            .contains("write-before-cancel")
+    );
+    let note = fixture.cwd.join("note.txt");
+    assert_eq!(fs::read_to_string(&note).unwrap(), NOTE);
+
+    ui.keys(b"\x03");
+    ui.wait("cancel after the completed Write", |view| {
+        view.contains("Request cancelled by user") && composer_row(view, '❯', "")
+    });
+    drop(confirm);
+    fs::write(&note, "after cancel").unwrap();
+    let next = ScriptedProvider::on_listener(listener, vec![assistant_text(DONE)]);
+    ui.command("What happened on the previous turn?");
+    let replay: Value = serde_json::from_slice(&next.next_request(
+        &mut ui.pty,
+        &mut ui.cap.bytes,
+        "user follow-up after cancelling the confirmation",
+    ))
+    .unwrap();
+    let blocks: Vec<_> = replay["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["content"].as_array())
+        .flatten()
+        .collect();
+    assert_eq!(
+        blocks
+            .iter()
+            .filter(|b| b["type"] == "tool_use" && b["id"] == "write-before-cancel")
+            .count(),
+        1
+    );
+    assert_eq!(
+        blocks
+            .iter()
+            .filter(|b| b["type"] == "tool_result" && b["tool_use_id"] == "write-before-cancel")
+            .count(),
+        1
+    );
+    assert!(
+        replay["messages"]
+            .to_string()
+            .contains("[Request interrupted by user]")
+    );
+    assert_eq!(fs::read_to_string(note).unwrap(), "after cancel");
+    ui.wait("returned to idle after the follow-up", |view| {
+        view.contains(DONE) && composer_row(view, '❯', "")
+    });
+    ui.exit();
+    assert_no_prompt_request(&next, "after a single explicit follow-up");
 }
 
 fn assert_receipt(provider: &ScriptedProvider, id: &str, error: bool, message: &str) {
