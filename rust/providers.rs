@@ -3048,20 +3048,37 @@ fn gemini_thinking_budget(model: &str, effort: &str, output_cap: u32) -> Result<
 }
 
 fn gemini_usage(usage: Option<&Value>) -> Option<Value> {
-    let usage = usage?;
-    let input = usage
-        .get("promptTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = usage
-        .get("candidatesTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let total = usage
-        .get("totalTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(input.saturating_add(output));
-    Some(json!({"input_tokens":input,"output_tokens":output,"total_tokens":total}))
+    let usage = usage?.as_object()?;
+    let count = |key| usage.get(key).and_then(Value::as_u64);
+    let prompt = count("promptTokenCount");
+    let tools = count("toolUsePromptTokenCount");
+    let candidates = count("candidatesTokenCount");
+    let thoughts = count("thoughtsTokenCount");
+    // GenerateContent reports prompts, tool prompts, generated candidates
+    // and thoughts as separate terms of totalTokenCount. Thinking shares the
+    // output allowance with visible text and generated tool calls.
+    let reported_sum = |left: Option<u64>, right: Option<u64>| match (left, right) {
+        (Some(left), Some(right)) => Some(left.saturating_add(right)),
+        _ => left.or(right),
+    };
+    let input = reported_sum(prompt, tools);
+    let output = reported_sum(candidates, thoughts);
+    let total = count("totalTokenCount")
+        .or_else(|| input.zip(output).map(|(input, output)| input.saturating_add(output)));
+    let mut normalized = json!({});
+    for (key, value) in [
+        ("input_tokens", input),
+        ("output_tokens", output),
+        ("total_tokens", total),
+    ] {
+        if let Some(n) = value {
+            normalized[key] = json!(n);
+        }
+    }
+    if let Some(n) = thoughts {
+        normalized["output_tokens_details"] = json!({"reasoning_tokens":n});
+    }
+    Some(normalized)
 }
 
 /// Published output ceilings on api.openai.com. Gateways can use these model
@@ -8506,7 +8523,7 @@ mod tests {
             r#"{"candidates":[{"content":{"parts":[{"text":"think","thought":true}]}}]}"#,
             r#"{"candidates":[{"content":{"parts":[{"text":"hi"}]}}]}"#,
             r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"Read","args":{"file_path":"a"}}}]}}]}"#,
-            r#"{"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":4,"totalTokenCount":7}}"#,
+            r#"{"candidates":[{"content":{"parts":[{"text":"done"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":4,"thoughtsTokenCount":51,"totalTokenCount":58}}"#,
         ] {
             stream
                 .accept(frame, &mut |event| events.push(event))
@@ -8525,7 +8542,10 @@ mod tests {
         assert_eq!(turn.tool_calls[0].id, "toolu_gemini_1");
         assert_eq!(turn.tool_calls[0].name, "Read");
         assert_eq!(turn.tool_calls[0].input["file_path"], "a");
-        assert_eq!(turn.usage.unwrap()["output_tokens"], 4);
+        let usage = turn.usage.unwrap();
+        assert_eq!(usage["output_tokens"], 55);
+        assert_eq!(usage["output_tokens_details"]["reasoning_tokens"], 51);
+        assert_eq!(usage["total_tokens"], 58);
         assert!(
             events
                 .iter()
@@ -8569,6 +8589,27 @@ mod tests {
             capped.finish().unwrap().status,
             TurnStatus::Incomplete("max_tokens".into())
         );
+    }
+
+    #[test]
+    fn gemini_json_preserves_reasoning_counts_and_missing_usage_fields() {
+        let response = |metadata: Value| {
+            let turn = adapter_for(ProviderKind::Gemini)
+                .turn(&json!({
+                    "candidates": [{"content":{"parts":[{"text":"answer"}]},"finishReason":"STOP"}],
+                    "usageMetadata":metadata
+                }))
+                .unwrap();
+            turn.usage.unwrap()
+        };
+        let full = response(json!({"promptTokenCount":2,"toolUsePromptTokenCount":3,
+            "candidatesTokenCount":4,"thoughtsTokenCount":51}));
+        assert_eq!(full, json!({"input_tokens":5,"output_tokens":55,"total_tokens":60,
+            "output_tokens_details":{"reasoning_tokens":51}}));
+        assert_eq!(response(json!({"thoughtsTokenCount":0})), json!({"output_tokens":0,
+            "output_tokens_details":{"reasoning_tokens":0}}));
+        assert_eq!(response(json!({"totalTokenCount":6})), json!({"total_tokens":6}));
+        assert_eq!(response(json!({"candidatesTokenCount":4})), json!({"output_tokens":4}));
     }
 
     #[test]

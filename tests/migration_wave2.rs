@@ -380,7 +380,7 @@ fn stdout(output: &std::process::Output) -> String {
 // provider selection
 // ---------------------------------------------------------------------------
 
-const GEMINI_SSE: &str = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":1}}\n\n";
+const GEMINI_SSE: &str = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":2,\"toolUsePromptTokenCount\":3,\"candidatesTokenCount\":1,\"thoughtsTokenCount\":11,\"totalTokenCount\":17}}\n\n";
 const GEMINI_JSON: &str =
     "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]},\"finishReason\":\"STOP\"}]}";
 
@@ -417,6 +417,9 @@ fn gemini_provider_is_reachable_through_the_cli_in_both_modes() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(lines.last().unwrap()["result"], "hi", "{lines:?}");
+    let usage = &lines.last().unwrap()["usage"];
+    assert_eq!(usage["input_tokens"], 5);
+    assert_eq!(usage["output_tokens"], 12);
     let requests = received(rx, handle);
     assert_eq!(requests.len(), 1);
     assert!(
