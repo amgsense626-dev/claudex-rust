@@ -617,32 +617,29 @@ fn models_lines(
     let total_tokens = report::total_tokens(&stats.model_usage);
     let scroll = scroll.min(models.len().saturating_sub(4));
     let visible = models.len().saturating_sub(scroll).min(4);
-    let midpoint = visible.div_ceil(2);
-    let window = &models[scroll..scroll + visible];
-    let left: Vec<_> = window[..midpoint]
+    let entries: Vec<_> = models[scroll..scroll + visible]
         .iter()
         .map(|(model, usage)| model_entry_lines(model, usage, total_tokens, claude, dim))
         .collect();
-    let right: Vec<_> = window[midpoint..]
-        .iter()
-        .map(|(model, usage)| model_entry_lines(model, usage, total_tokens, claude, dim))
-        .collect();
-    for pair in 0..left.len().max(right.len()) {
-        for row in 0..2 {
-            let mut spans = vec![Span::raw("  ")];
-            for (column, entries) in [&left, &right].iter().enumerate() {
-                if column > 0 {
-                    spans.push(Span::raw("    "));
+    let (left, right) = entries.split_at(visible.div_ceil(2));
+    let widest = |entries: &[[Line<'static>; 2]]| entries.iter().flatten().map(Line::width).max().unwrap_or(0);
+    let left_width = widest(left).max(36);
+    if !right.is_empty() && 2 + left_width + 4 + widest(right) <= width {
+        for (index, entry) in left.iter().enumerate() {
+            for (row, line) in entry.iter().enumerate() {
+                let mut spans = vec![Span::raw("  ")];
+                spans.extend(line.spans.iter().cloned());
+                if let Some(other) = right.get(index) {
+                    spans.push(Span::raw(" ".repeat(left_width - line.width() + 4)));
+                    spans.extend(other[row].spans.iter().cloned());
                 }
-                if let Some(entry) = entries.get(pair).and_then(|entry| entry.get(row)) {
-                    let used = entry.width();
-                    spans.extend(entry.spans.clone());
-                    spans.push(Span::raw(" ".repeat(36usize.saturating_sub(used))));
-                } else {
-                    spans.push(Span::raw(" ".repeat(36)));
-                }
+                lines.push(Line::from(spans));
             }
-            lines.push(Line::from(spans));
+        }
+    } else {
+        for mut line in entries.into_iter().flatten() {
+            line.spans.insert(0, Span::raw("  "));
+            lines.extend(ui::wrap_dialog_lines(line, width as u16));
         }
     }
     if models.len() > 4 {
@@ -1041,7 +1038,10 @@ fn two_column(
                 spans.push(Span::raw(label.to_owned()));
                 spans.push(Span::raw(" "));
                 spans.push(Span::styled(value.to_owned(), value_style));
-                used += label.chars().count() + 1 + value.chars().count();
+                // Cells, not chars: a CJK model name (the value) paints two
+                // columns per character, and counting characters here shifted
+                // the right-hand pair left of the column every other row uses.
+                used += Span::raw(label).width() + 1 + Span::raw(value).width();
             }
             None => spans.push(Span::raw("  ")),
         }
@@ -1534,6 +1534,21 @@ mod tests {
     }
 
     #[test]
+    fn narrow_models_tab_keeps_every_model_and_its_token_counts_visible() {
+        let mut stats = chart_fixture();
+        stats.daily_model_tokens.clear();
+        for width in [28, 40, 100] {
+            let rendered = render(&stats, StatsTab::Models, "All time", width, &Theme::default());
+            let text = rows(&rendered).join("\n");
+            for name in ["alpha", "beta", "gamma", "delta"] {
+                assert_eq!(text.matches(name).count(), 1, "{width} columns:\n{text}");
+            }
+            assert_eq!(text.matches("Out: 0").count(), 4, "{width} columns:\n{text}");
+            assert_eq!(text.lines().any(|line| line.contains("alpha") && line.contains("gamma")), width == 100);
+        }
+    }
+
+    #[test]
     fn models_tab_scrolls_four_row_window_by_two() {
         let mut stats = fixture();
         for index in 0..5 {
@@ -1683,6 +1698,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn two_column_rows_align_by_cells_for_wide_glyph_values() {
+        let style = Style::default();
+        let column = |line: &Line<'static>, needle: &str| {
+            let text = line_text(line);
+            let at = text.find(needle).expect("right-hand label");
+            Span::raw(&text[..at]).width()
+        };
+        let ascii = two_column(
+            Some(("Favorite model:", "ab")),
+            ("Total tokens:", "12"),
+            120,
+            style,
+            style,
+        );
+        let cjk = two_column(
+            Some(("Favorite model:", "\u{6a21}\u{578b}")),
+            ("Total tokens:", "12"),
+            120,
+            style,
+            style,
+        );
+        assert_eq!(
+            column(&ascii[0], "Total tokens:"),
+            column(&cjk[0], "Total tokens:"),
+            "a wide-glyph value must not move the right-hand column: {:?}",
+            line_text(&cjk[0])
+        );
     }
 
     #[test]
