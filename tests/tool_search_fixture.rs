@@ -1349,15 +1349,17 @@ fn search_reference_mcp_call_and_new_process_resume() {
     assert!(names(&requests[0].1).contains(&"ToolSearch"));
     assert!(!names(&requests[0].1).contains(&"mcp__one__fixture_echo"));
     assert!(requests[0].0.contains("advanced-tool-use-2025-11-20"));
-    assert_eq!(
-        requests[0].1["messages"][0]["content"][0]["text"],
-        "<available-deferred-tools>\nmcp__one__fixture_echo\n</available-deferred-tools>"
-    );
-    assert!(
-        requests[0].1["messages"]
-            .to_string()
-            .contains("available-deferred-tools")
-    );
+    let catalog = requests[0].1["messages"][0]["content"][0]["text"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("<available-deferred-tools>\n"))
+        .and_then(|s| s.strip_suffix("\n</available-deferred-tools>"))
+        .expect("the first Anthropic message must advertise the deferred tool catalog");
+    let deferred: Vec<_> = catalog.lines().collect();
+    assert!(deferred.contains(&"mcp__one__fixture_echo"));
+    assert!(deferred.contains(&"WebFetch"));
+    assert!(deferred.windows(2).all(|pair| pair[0] < pair[1]));
+    let inline = names(&requests[0].1);
+    assert!(deferred.iter().all(|name| !inline.contains(name)));
     for index in [1, 2, 3] {
         let body = &requests[index].1;
         let selected = body["tools"]
