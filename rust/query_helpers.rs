@@ -16,19 +16,9 @@ fn has_reasoning(turn: &ProviderTurn) -> bool {
         }
         ContentBlock::RedactedThinking { data } => !data.is_empty(),
         _ => false,
-    }) || turn.usage.as_ref().is_some_and(|usage| {
-        [
-            "/completion_tokens_details/reasoning_tokens",
-            "/output_tokens_details/reasoning_tokens",
-        ]
-        .iter()
-        .any(|path| {
-            usage
-                .pointer(path)
-                .and_then(serde_json::Value::as_u64)
-                .is_some_and(|n| n > 0)
-        })
-    })
+    }) || crate::tokens::ReportedOutputUsage::from_usage(turn.usage.as_ref())
+        .reasoning
+        .is_some_and(|n| n > 0)
 }
 
 /// One attempt per user prompt to turn a reasoning-only response into an answer.

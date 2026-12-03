@@ -57,10 +57,19 @@ fn reply(text: &str) -> ScriptedReply {
     )
 }
 
+fn effort_in_footer(view: &str, label: &str) -> bool {
+    view.lines()
+        .rev()
+        .take_while(|row| !row.trim_start().starts_with('❯'))
+        .any(|row| {
+            row.rsplit_once(['○', '◐', '●', '◉'])
+                .is_some_and(|(_, text)| text.trim() == label)
+        })
+}
+
 fn footer(session: &mut PtySession, cap: &mut ResizeCapture, label: &str) {
-    let want = format!("{label} · /effort");
-    cap.wait(session, &want, |v| {
-        v.lines().any(|s| s.trim_end().ends_with(&want)) && composer_row(v, '❯', "")
+    cap.wait(session, &format!("effort footer: {label}"), |v| {
+        effort_in_footer(v, label) && composer_row(v, '❯', "")
     });
 }
 
@@ -198,7 +207,7 @@ fn chat_effort_tracks_real_requests_restarts_and_disabled_mode() {
                 format!("Set effort level to {tag}")
             };
             cap.wait(&mut session, "applied command and effective footer", |v| {
-                v.contains(&notice) && v.contains(&format!("{label} · /effort"))
+                v.contains(&notice) && effort_in_footer(v, &label)
             });
         }
         session
@@ -206,7 +215,7 @@ fn chat_effort_tracks_real_requests_restarts_and_disabled_mode() {
             .unwrap();
         fields(&request(&server), level, enabled);
         cap.wait(&mut session, "idle after answer", |v| {
-            v.contains(&format!("REPLY-{tag}-END")) && v.contains(&format!("{label} · /effort"))
+            v.contains(&format!("REPLY-{tag}-END")) && effort_in_footer(v, &label)
         });
     }
     exit(&mut session, cap);
@@ -251,7 +260,7 @@ fn chat_effort_rejection_retries_before_output_and_remembers_the_model() {
     session.write_input(b"second check\r").unwrap();
     fields(&request(&server), None, true);
     cap.wait(&mut session, "second success", |v| {
-        v.contains("SECOND-FINISHED") && v.contains("on (provider-set effort) · /effort")
+        v.contains("SECOND-FINISHED") && effort_in_footer(v, "on (provider-set effort)")
     });
     exit(&mut session, cap);
     let (mut session, mut cap) = start(&cwd, &config, &["--effort", "medium"], "toggle-only");
@@ -438,17 +447,16 @@ fn wait_for_chat_reply(
     answer: &str,
     label: &str,
 ) -> String {
-    let footer = format!("{label} · /effort");
     let size = session.size();
     assert!(
         pump_until(session, &mut cap.bytes, Duration::from_secs(15), |bytes| {
             let view = screen_view_at(bytes, size);
             view.contains(answer)
                 && !view.contains("to interrupt")
-                && view.lines().any(|row| row.trim_end().ends_with(&footer))
+                && effort_in_footer(&view, label)
                 && composer_row(&view, '❯', "")
         }),
-        "waiting for {answer} with {footer}:\n{}",
+        "waiting for {answer} with effort {label}:\n{}",
         screen_view_at(&cap.bytes, size)
     );
     screen_view_at(&cap.bytes, size)
@@ -630,7 +638,7 @@ fn busy_effort_tool_continuation(disabled: bool, env_auto: bool) {
         |v| {
             v.contains(&format!("Effort setting: {setting}"))
                 && v.contains(effective)
-                && v.contains(&format!("{footer_after} · /effort"))
+                && effort_in_footer(v, footer_after)
                 && composer_row(v, '❯', "")
         },
     );
@@ -761,11 +769,7 @@ fn effort_env_status_edits_and_headless_requests_agree_on_the_wire() {
         let notice_view = cap.wait(
             &mut session,
             "session preference saved without overriding the environment",
-            |v| {
-                v.contains(notice)
-                    && v.contains(&format!("{next_label} · /effort"))
-                    && composer_row(v, '❯', "")
-            },
+            |v| v.contains(notice) && effort_in_footer(v, next_label) && composer_row(v, '❯', ""),
         );
         if let Some(env) = env {
             let notice = notice_view.split(notice).last().unwrap();
@@ -793,9 +797,7 @@ fn effort_env_status_edits_and_headless_requests_agree_on_the_wire() {
             ("Effort level set to auto", "auto", None)
         };
         let view = cap.wait(&mut session, "clearing the app preference", |v| {
-            v.contains(cleared)
-                && v.contains(&format!("{clear_label} · /effort"))
-                && composer_row(v, '❯', "")
+            v.contains(cleared) && effort_in_footer(v, clear_label) && composer_row(v, '❯', "")
         });
         if let Some(env) = env {
             let receipt = view.rsplit_once(cleared).unwrap().1;
@@ -845,7 +847,7 @@ fn model_confirmation_keeps_cli_effort_high_without_persisting_it() {
         |v| {
             !v.contains("Enter to confirm")
                 && composer_row(v, '❯', "")
-                && v.contains("high requested · /effort")
+                && effort_in_footer(v, "high requested")
         },
     );
     submit(&mut session, &mut cap, "check unedited model");
@@ -955,6 +957,40 @@ fn busy_effort_reaches_an_agent_launched_after_the_keypress() {
     );
     exit(&mut session, cap);
     assert_no_prompt_request(&server, "after one delegated turn");
+}
+
+#[test]
+fn effort_status_shows_the_last_response_usage_without_sending_a_query() {
+    let server = ScriptedProvider::with_responses(
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        vec![ScriptedReply::ok(serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "RECEIPT-READY"}, "finish_reason": "stop"}],
+            "usage": {"completion_tokens": 112, "completion_tokens_details": {"reasoning_tokens": 0}}
+        }))],
+    );
+    let (cwd, config) = fixture("effort-response-usage", &server.address);
+    let (mut session, mut cap) = start(&cwd, &config, &["--effort", "high"], "auto");
+    cap.wait(&mut session, "initial composer", |view| {
+        view.contains(PROMPT_FOOTER)
+    });
+    submit(&mut session, &mut cap, "Hello");
+    let body = live_request(&server, &mut session, &mut cap, "high-effort query");
+    fields(&body, Some("high"), true);
+    cap.wait(&mut session, "provider reply", |view| {
+        view.contains("RECEIPT-READY") && composer_row(view, '❯', "")
+    });
+    submit(&mut session, &mut cap, "/effort status");
+    cap.wait(
+        &mut session,
+        "requested effort and reported usage",
+        |view| {
+            view.contains("Request effort: high")
+                && view.contains("0 reasoning tokens out of 112 output tokens")
+                && composer_row(view, '❯', "")
+        },
+    );
+    exit(&mut session, cap);
+    assert_no_prompt_request(&server, "after reading the reported reasoning usage");
 }
 
 #[test]
@@ -1098,7 +1134,7 @@ fn model_selection_fast_tier_applies_to_the_next_agent_in_the_same_session() {
             |v| {
                 v.lines()
                     .any(|r| r.contains("Updated model mappings:") && r.contains(&fast))
-                    && v.contains("high requested · /effort")
+                    && effort_in_footer(v, "high requested")
                     && composer_row(v, '❯', "")
             },
         );

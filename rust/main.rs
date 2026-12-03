@@ -369,6 +369,7 @@ fn busy_effort_mirror(
 fn refresh_busy_effort(client: &ApiClient, registry: &ToolRegistry) {
     if let Some(live) = &registry.live_controls {
         live.effort.refresh(busy_effort_mirror(client, registry));
+        live.effort.record_usage(registry.last_usage.as_ref());
     }
 }
 
@@ -7074,7 +7075,7 @@ fn handle_action(
         }
         slash::Action::Effort(argument) => {
             let argument = argument.trim();
-            const USAGE: &str = "Usage: /effort [none|low|medium|high|max|auto]\nUse /effort status to see the request setting for the active model and protocol. max is sent unchanged; auto omits the level.";
+            const USAGE: &str = "Usage: /effort [none|low|medium|high|max|auto|status]\nUse /effort status to see the active request setting and the last reported response usage. With auto, the provider chooses the level.";
             let lower = argument.to_ascii_lowercase();
             let env = model_runtime::EffortEnv::from_env();
             let describe = |registry: &ToolRegistry| {
@@ -7090,9 +7091,10 @@ fn handle_action(
             match lower.as_str() {
                 "help" | "-h" | "--help" => println!("{USAGE}"),
                 "" | "current" | "status" => println!(
-                    "Effort setting: {} (session preference).\n{}",
+                    "Effort setting: {} (session preference).\n{}\n{}",
                     models.app_effort_level().as_deref().unwrap_or("auto"),
-                    describe(registry)
+                    describe(registry),
+                    tokens::ReportedOutputUsage::from_usage(registry.last_usage.as_ref())
                 ),
                 "auto" | "unset" => {
                     models.set_effort_level(options, None)?;
@@ -10492,10 +10494,8 @@ fn apply_restored_session_state(registry: &mut ToolRegistry, session: Option<&Se
     // same two process values a live turn leaves behind. Without this a resume
     // reports `Token usage: 0/N` and its first compaction boundary records
     // `preTokens: 0` even though the transcript carries the last response.
-    if let Some(usage) = &session.metadata.last_usage {
-        registry.last_input_tokens = input_tokens_from_usage(Some(usage));
-        registry.last_usage = Some(usage.clone());
-    }
+    registry.last_input_tokens = input_tokens_from_usage(session.metadata.last_usage.as_ref());
+    registry.last_usage.clone_from(&session.metadata.last_usage);
     registry.restored_cost = session.restored_cost_state().cloned();
 }
 
@@ -21611,6 +21611,7 @@ fn ask_rich(
             // is reconciled against this set once the request returns.
             let mut streamed_calls = std::collections::HashSet::new();
             if let Some(live) = &registry.live_controls {
+                live.effort.record_usage(registry.last_usage.as_ref());
                 live.effort
                     .begin_request(busy_effort_mirror(client, registry), &mut options);
             }
@@ -21964,6 +21965,9 @@ fn ask_rich(
             }
             registry.last_input_tokens = input_tokens_from_usage(turn.usage.as_ref());
             registry.last_usage = turn.usage.clone();
+            if let Some(live) = &registry.live_controls {
+                live.effort.record_usage(registry.last_usage.as_ref());
+            }
             // `src/query.ts:1001-1008` — the post-sampling hook point. The
             // assistant turn exists and its usage is recorded, but no tool has
             // run and the message is not yet committed to the transcript: the
@@ -25524,6 +25528,9 @@ mod coststatus_lane_r132_tests {
 
         assert_eq!(registry.last_input_tokens, Some(500));
         assert_eq!(registry.last_usage.as_ref().unwrap()["output_tokens"], 20);
+        apply_restored_session_state(&mut registry, Some(&Session::new(None)));
+        assert!(registry.last_usage.is_none());
+        assert!(registry.last_input_tokens.is_none());
     }
 
     #[test]

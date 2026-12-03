@@ -50,6 +50,54 @@ use crate::bridge_init::{
     REJECT_MESSAGE,
 };
 
+/// Counts reported for one model response. A missing field differs from zero.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ReportedOutputUsage {
+    pub(crate) reasoning: Option<u64>,
+    output: Option<u64>,
+}
+
+impl ReportedOutputUsage {
+    pub(crate) fn from_usage(usage: Option<&Value>) -> Self {
+        let Some(usage) = usage else {
+            return Self::default();
+        };
+        let reasoning = [
+            "/completion_tokens_details/reasoning_tokens",
+            "/output_tokens_details/reasoning_tokens",
+        ]
+        .iter()
+        .filter_map(|path| usage.pointer(path).and_then(Value::as_u64))
+        .max();
+        let output = ["output_tokens", "completion_tokens"]
+            .iter()
+            .find_map(|key| usage.get(*key).and_then(Value::as_u64));
+        Self { reasoning, output }
+    }
+}
+
+impl std::fmt::Display for ReportedOutputUsage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.reasoning, self.output) {
+            (Some(reasoning), Some(output)) => write!(
+                f,
+                "Last reported response used {reasoning} reasoning tokens out of {output} output tokens."
+            ),
+            (None, Some(output)) => write!(
+                f,
+                "Last reported response used {output} output tokens. Reasoning usage was not reported."
+            ),
+            (Some(reasoning), None) => write!(
+                f,
+                "Last reported response used {reasoning} reasoning tokens. Total output usage was not reported."
+            ),
+            (None, None) => {
+                f.write_str("No provider-reported output or reasoning usage is available.")
+            }
+        }
+    }
+}
+
 /// `SYNTHETIC_MODEL` (`src/utils/messages.ts:300`).
 pub const SYNTHETIC_MODEL: &str = "<synthetic>";
 
@@ -420,6 +468,41 @@ pub fn token_count_with_estimation_with(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn reported_output_usage_keeps_zero_and_missing_counts_distinct() {
+        for (usage, expected) in [
+            (
+                Some(
+                    json!({"completion_tokens":112,"completion_tokens_details":{"reasoning_tokens":0}}),
+                ),
+                "Last reported response used 0 reasoning tokens out of 112 output tokens.",
+            ),
+            (
+                Some(
+                    json!({"output_tokens":8047,"output_tokens_details":{"reasoning_tokens":4550}}),
+                ),
+                "Last reported response used 4550 reasoning tokens out of 8047 output tokens.",
+            ),
+            (
+                Some(json!({"completion_tokens":22,"completion_tokens_details":{}})),
+                "Last reported response used 22 output tokens. Reasoning usage was not reported.",
+            ),
+            (
+                Some(json!({"output_tokens_details":{"reasoning_tokens":3}})),
+                "Last reported response used 3 reasoning tokens. Total output usage was not reported.",
+            ),
+            (
+                None,
+                "No provider-reported output or reasoning usage is available.",
+            ),
+        ] {
+            assert_eq!(
+                ReportedOutputUsage::from_usage(usage.as_ref()).to_string(),
+                expected
+            );
+        }
+    }
 
     fn usage() -> Value {
         json!({

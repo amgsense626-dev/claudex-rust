@@ -116,6 +116,7 @@ struct State {
     levels: VecDeque<&'static str>,
     enabled: Option<bool>,
     sent: Option<EffortReport>,
+    last_usage: crate::tokens::ReportedOutputUsage,
 }
 
 impl State {
@@ -160,6 +161,10 @@ impl PendingEffort {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub(crate) fn record_usage(&self, usage: Option<&serde_json::Value>) {
+        self.state().last_usage = crate::tokens::ReportedOutputUsage::from_usage(usage);
+    }
+
     pub(crate) fn refresh(&self, mirror: EffortMirror) {
         let mut state = self.state();
         state.sent = None;
@@ -175,6 +180,7 @@ impl PendingEffort {
                 if let Some(sent) = &state.sent {
                     text.push_str(&format!(" · last sent at check: {}", sent.label()));
                 }
+                text.push_str(&format!("\n{}", state.last_usage));
                 return text;
             }
             "unset" => state.levels.push_back("auto"),
@@ -357,6 +363,25 @@ mod tests {
         let mut child = RichOptions::default();
         host.apply_to_new_child(&mut child);
         assert_eq!(child.reasoning_effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn busy_effort_status_reports_only_the_latest_available_usage() {
+        let host = PendingEffort::default();
+        host.refresh(mirror("enabled", None, false));
+        host.record_usage(Some(&serde_json::json!({
+            "completion_tokens":11,"completion_tokens_details":{"reasoning_tokens":7}
+        })));
+        assert!(
+            host.command("status")
+                .contains("7 reasoning tokens out of 11 output tokens")
+        );
+        host.record_usage(None);
+        assert!(
+            host.command("status")
+                .contains("No provider-reported output or reasoning usage")
+        );
+        assert!(!host.command("low").contains("usage"));
     }
 
     #[test]
