@@ -403,7 +403,12 @@ pub fn store_token(token: &AccessToken) -> Result<()> {
 fn store_token_at(path: &Path, token: &AccessToken) -> Result<()> {
     validate_access_token(&token.access_token, "access_token")?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).context("Failed to create the claudex config directory")?;
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Failed to create the claudex config directory {}",
+                parent.display()
+            )
+        })?;
     }
 
     let stored = StoredToken {

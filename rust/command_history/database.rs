@@ -44,8 +44,12 @@ pub struct Database {
 impl Database {
     /// Open or create database at the given path.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let conn =
-            Connection::open(path.as_ref()).context("Failed to open command history database")?;
+        let conn = Connection::open(path.as_ref()).with_context(|| {
+            format!(
+                "Failed to open command history database at {}",
+                path.as_ref().display()
+            )
+        })?;
         // Concurrent CLI processes write this file. SQLite's default busy
         // timeout is zero, so a writer that merely overlaps another commit
         // surfaces SQLITE_BUSY as a failed history write instead of waiting.

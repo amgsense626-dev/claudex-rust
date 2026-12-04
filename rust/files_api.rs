@@ -185,7 +185,7 @@ where
         match attempt_fn(attempt)? {
             RetryOutcome::Done(value) => return Ok(value),
             RetryOutcome::Retry(error) => {
-                last_error = error.unwrap_or_else(|| format!("{operation} failed"));
+                last_error = error.unwrap_or_else(|| "the request did not succeed".to_owned());
             }
         }
 
@@ -195,7 +195,7 @@ where
     }
 
     Err(FilesApiError::new(format!(
-        "{last_error} after {} attempts",
+        "{operation} failed: {last_error} (after {} attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)",
         policy.max_retries
     )))
 }
@@ -324,7 +324,7 @@ fn download_file_with_policy(
                 Err(FilesApiError::new(format!("File not found: {file_id}")))
             }
             Ok(outcome) if outcome.status == 401 => Err(FilesApiError::new(
-                "Authentication failed: invalid or missing API key",
+                "Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable.",
             )),
             Ok(outcome) if outcome.status == 403 => Err(FilesApiError::new(format!(
                 "Access denied to file: {file_id}"
@@ -333,11 +333,11 @@ fn download_file_with_policy(
             // reject 5xx with its own message; 4xx below 500 resolves and takes
             // the `status ${status}` branch (`filesApi.ts:172`).
             Ok(outcome) if outcome.status >= 500 => Ok(RetryOutcome::Retry(Some(format!(
-                "Request failed with status code {}",
+                "server error (HTTP {}): the API is temporarily unavailable",
                 outcome.status
             )))),
             Ok(outcome) => Ok(RetryOutcome::Retry(Some(format!(
-                "status {}",
+                "unexpected response (HTTP {})",
                 outcome.status
             )))),
             Err(error) => Ok(RetryOutcome::Retry(Some(error))),
@@ -498,7 +498,7 @@ fn upload_file_with_policy(
             // Non-retriable — legacy throws `UploadNonRetriableError` and
             // returns a failure result without retrying.
             Ok(outcome) if outcome.status == 401 => Err(FilesApiError::new(
-                "Authentication failed: invalid or missing API key",
+                "Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable.",
             )),
             Ok(outcome) if outcome.status == 403 => {
                 Err(FilesApiError::new("Access denied for upload"))
@@ -507,11 +507,11 @@ fn upload_file_with_policy(
                 Err(FilesApiError::new("File too large for upload"))
             }
             Ok(outcome) if outcome.status >= 500 => Ok(RetryOutcome::Retry(Some(format!(
-                "Request failed with status code {}",
+                "server error (HTTP {}): the API is temporarily unavailable",
                 outcome.status
             )))),
             Ok(outcome) => Ok(RetryOutcome::Retry(Some(format!(
-                "status {}",
+                "unexpected response (HTTP {})",
                 outcome.status
             )))),
             Err(error) => Ok(RetryOutcome::Retry(Some(error))),
@@ -1372,7 +1372,7 @@ mod tests {
         let error = download_file("file_1", &config(&server)).unwrap_err();
         assert_eq!(
             error.message,
-            "Authentication failed: invalid or missing API key"
+            "Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable."
         );
         assert_eq!(server.request_count(), 1, "401 must not be retried");
     }
@@ -1404,7 +1404,7 @@ mod tests {
             download_file_with_policy("file_1", &config(&server), &fast_policy()).unwrap_err();
         assert_eq!(
             error.message,
-            "Request failed with status code 500 after 3 attempts"
+            "Download file file_1 failed: server error (HTTP 500): the API is temporarily unavailable (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"
         );
         assert_eq!(server.request_count(), 3);
     }
@@ -1418,7 +1418,7 @@ mod tests {
         ]);
         let error =
             download_file_with_policy("file_1", &config(&server), &fast_policy()).unwrap_err();
-        assert_eq!(error.message, "status 400 after 3 attempts");
+        assert_eq!(error.message, "Download file file_1 failed: unexpected response (HTTP 400) (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)");
         assert_eq!(server.request_count(), 3);
     }
 
@@ -1470,7 +1470,7 @@ mod tests {
         );
         assert_eq!(
             result.unwrap_err().message,
-            "Download file file_1 failed after 3 attempts"
+            "Download file file_1 failed: the request did not succeed (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"
         );
         assert_eq!(attempts, 3);
         assert_eq!(
@@ -2020,7 +2020,7 @@ mod tests {
                 assert_eq!(path, "d.txt");
                 assert_eq!(
                     error,
-                    "Upload succeeded but no file ID returned after 3 attempts"
+                    "Upload file d.txt failed: Upload succeeded but no file ID returned (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"
                 );
             }
             other => panic!("expected failure, got {other:?}"),
@@ -2036,7 +2036,7 @@ mod tests {
         let result = upload_file(&source, "e.txt", &upload_config(&server));
         match result {
             UploadResult::Failure { error, .. } => {
-                assert_eq!(error, "Authentication failed: invalid or missing API key")
+                assert_eq!(error, "Authentication failed: invalid or missing API key. Run 'claudex auth login' to authenticate, or set the ANTHROPIC_API_KEY environment variable.")
             }
             other => panic!("expected failure, got {other:?}"),
         }
@@ -2103,7 +2103,7 @@ mod tests {
             UploadResult::Failure { error, .. } => {
                 assert_eq!(
                     error,
-                    "Request failed with status code 500 after 3 attempts"
+                    "Upload file i.txt failed: server error (HTTP 500): the API is temporarily unavailable (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"
                 )
             }
             other => panic!("expected failure, got {other:?}"),
@@ -2123,7 +2123,7 @@ mod tests {
         let result =
             upload_file_with_policy(&source, "j.txt", &upload_config(&server), &fast_policy());
         match result {
-            UploadResult::Failure { error, .. } => assert_eq!(error, "status 400 after 3 attempts"),
+            UploadResult::Failure { error, .. } => assert_eq!(error, "Upload file j.txt failed: unexpected response (HTTP 400) (after 3 attempts; check your network connection and API base URL, or run 'claudex auth status' to verify credentials)"),
             other => panic!("expected failure, got {other:?}"),
         }
         assert_eq!(server.request_count(), 3);
