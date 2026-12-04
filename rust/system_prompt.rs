@@ -513,6 +513,8 @@ mod tests {
             additional_working_directories: Vec::new(),
             is_git: true,
             is_worktree: false,
+            git_branch: None,
+            git_status_summary: None,
             platform: "linux".into(),
             shell: Some("/bin/bash".into()),
             os: PromptOsInfo {
@@ -520,7 +522,7 @@ mod tests {
                 version: String::new(),
                 release: "6.6.4".into(),
             },
-            model_id: "claude-sonnet-4-6".into(),
+            model_id: "[REDACTED]".into(),
             model: PromptModelInfo::default(),
         }
     }
