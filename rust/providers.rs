@@ -3669,6 +3669,16 @@ struct PartialTool {
     name: String,
     args: String,
 }
+
+impl PartialTool {
+    fn merge_responses_arguments(&mut self, arguments: &str) -> Result<()> {
+        let suffix = arguments
+            .strip_prefix(&self.args)
+            .context("Responses tool arguments differ from streamed deltas")?;
+        self.args.push_str(suffix);
+        Ok(())
+    }
+}
 /// Legacy opens a thinking block with both fields empty "to ensure field
 /// exists even if signature_delta never arrives"
 /// (`src/services/api/claude.ts:2168-2176`), so an empty signature is a valid
@@ -3817,6 +3827,28 @@ impl RichStream {
                     )?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn responses_tool_item_snapshot(&mut self, output_index: usize, item: &Value) -> Result<()> {
+        let id = item["call_id"]
+            .as_str()
+            .context("missing Responses call_id")?;
+        let name = item["name"]
+            .as_str()
+            .context("missing Responses function name")?;
+        let key = self.tool_key(output_index);
+        let part = self.tool_parts.entry(key).or_default();
+        if (!part.id.is_empty() && part.id != id) || (!part.name.is_empty() && part.name != name) {
+            bail!("Responses tool call identity changed");
+        }
+        part.id = id.to_owned();
+        part.name = name.to_owned();
+        if let Some(arguments) = item.get("arguments") {
+            part.merge_responses_arguments(
+                arguments.as_str().context("invalid Responses arguments")?,
+            )?;
         }
         Ok(())
     }
@@ -4334,9 +4366,20 @@ impl RichStream {
                 }
             }
             ProviderKind::OpenAiResponses => match value["type"].as_str().unwrap_or("") {
-                "response.created"
-                | "response.in_progress"
-                | "response.function_call_arguments.done" => {}
+                "response.created" | "response.in_progress" => {}
+                "response.function_call_arguments.done" => {
+                    let index = value["output_index"]
+                        .as_u64()
+                        .context("missing Responses output_index")?;
+                    let key = self.tool_key(index as usize);
+                    let arguments = value["arguments"]
+                        .as_str()
+                        .context("missing Responses arguments")?;
+                    self.tool_parts
+                        .entry(key)
+                        .or_default()
+                        .merge_responses_arguments(arguments)?;
+                }
                 "response.output_item.done" => {
                     let item = &value["item"];
                     if item["type"] == "function_call" {
@@ -4347,21 +4390,7 @@ impl RichStream {
                             .as_u64()
                             .context("missing Responses output_index")?
                             as usize;
-                        let index = self.tool_key(i);
-                        let part = self
-                            .tool_parts
-                            .get_mut(&index)
-                            .context("completed Responses call without added event")?;
-                        if part.id != item["call_id"] || part.name != item["name"] {
-                            bail!("Responses tool call identity changed");
-                        }
-                        if let Some(final_args) = item["arguments"].as_str() {
-                            if part.args.is_empty() {
-                                part.args = final_args.into();
-                            } else if part.args != final_args {
-                                bail!("Responses tool arguments differ from streamed deltas");
-                            }
-                        }
+                        self.responses_tool_item_snapshot(i, item)?;
                     } else if item["type"] == "reasoning" || item["type"] == "message" {
                         self.responses_item_snapshot(
                             value["output_index"].as_u64().unwrap_or(0),
@@ -4422,18 +4451,6 @@ impl RichStream {
                         emit(RichEvent::Usage(usage.clone()));
                     }
                     let status = value["type"].as_str().unwrap_or("");
-                    // Legacy reports its own `stopReason` flag — true only once
-                    // function-call *arguments* arrived
-                    // (`openaiResponsesCompat.ts:360`, set at `:500-511`) — and
-                    // never the event type or `response.status` (`:570-579`).
-                    // Rust additionally accepts arguments on the `added`/`done`
-                    // frames that legacy's event-type gate ignores, so the flag
-                    // is derived from accumulated argument text rather than from
-                    // one arm.
-                    let saw_call = self.tool_parts.values().any(|part| !part.args.is_empty());
-                    let stop = responses_stop_reason(saw_call);
-                    self.turn.stop_reason = Some(stop.into());
-                    emit(RichEvent::StopReason(stop.into()));
                     if status == "response.completed"
                         && response.get("status").is_some_and(|s| s != "completed")
                     {
@@ -4469,9 +4486,17 @@ impl RichStream {
                             self.turn.status = TurnStatus::TruncatedToolBatch;
                         }
                         for (index, item) in output.iter().enumerate() {
-                            self.responses_item_snapshot(index as u64, item, emit)?;
+                            if status == "response.completed" && item["type"] == "function_call" {
+                                self.responses_tool_item_snapshot(index, item)?;
+                            } else {
+                                self.responses_item_snapshot(index as u64, item, emit)?;
+                            }
                         }
                     }
+                    let saw_call = self.tool_parts.values().any(|part| !part.args.is_empty());
+                    let stop = responses_stop_reason(saw_call);
+                    self.turn.stop_reason = Some(stop.into());
+                    emit(RichEvent::StopReason(stop.into()));
                     self.finished = true;
                 }
                 event => self.responses_text_event(event, &value, emit)?,
@@ -4528,14 +4553,15 @@ impl RichStream {
         if !self.is_complete() {
             return Err(super::IncompleteProviderStream.into());
         }
-        if self.kind == ProviderKind::OpenAiResponses && !self.tool_parts.is_empty()
-            && (matches!(&self.turn.status, TurnStatus::Incomplete(reason) if reason == "max_output_tokens")
-                || self.turn.status == TurnStatus::TruncatedToolBatch)
+        if self.kind == ProviderKind::OpenAiResponses
+            && self.turn.status != TurnStatus::Completed
+            && !self.tool_parts.is_empty()
         {
-            // The response ended mid-batch. Never turn an unclosed argument
-            // document into an empty object and dispatch it to the executor.
+            if matches!(&self.turn.status, TurnStatus::Incomplete(reason) if reason == "max_output_tokens")
+            {
+                self.turn.status = TurnStatus::TruncatedToolBatch;
+            }
             self.tool_parts.clear();
-            self.turn.status = TurnStatus::TruncatedToolBatch;
         }
         let mut blocks = std::collections::BTreeMap::new();
         for (index, text) in self.text_parts {
@@ -4601,12 +4627,11 @@ impl RichStream {
             // turn loop's recovery depends on the call surviving to be
             // reported. A non-object that DID parse still fails the check
             // below, as before.
-            let args: Value = match serde_json::from_str(if part.args.is_empty() {
-                "{}"
-            } else {
-                &part.args
-            }) {
+            let args: Value = match serde_json::from_str(&part.args) {
                 Ok(parsed) => parsed,
+                Err(error) if self.kind == ProviderKind::OpenAiResponses => {
+                    return Err(error).context("invalid Responses arguments");
+                }
                 Err(_) => Value::Object(serde_json::Map::new()),
             };
             if part.id.is_empty()
@@ -8082,6 +8107,193 @@ mod tests {
         );
         let mut unsupported = RichStream::new(ApiFormat::OpenaiResponses);
         assert!(unsupported.accept(r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"unknown"}}"#, &mut |_| {}).is_err());
+    }
+
+    #[test]
+    fn responses_completed_snapshot_can_supply_a_tool_without_prior_tool_frames() {
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        let mut events = Vec::new();
+        stream
+            .accept(
+                r#"{"type":"response.output_text.delta","output_index":0,"delta":"Saved page."}"#,
+                &mut |event| events.push(event),
+            )
+            .unwrap();
+        stream
+            .accept(
+                r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Saved page."}]},{"type":"function_call","call_id":"write-page","name":"Write","arguments":"{\"file_path\":\"index.html\",\"content\":\"<h1>ok</h1>\"}"}]}}"#,
+                &mut |event| events.push(event),
+            )
+            .unwrap();
+
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.status, TurnStatus::Completed);
+        assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
+        assert_eq!(turn.text(), "Saved page.");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "write-page");
+        assert_eq!(turn.tool_calls[0].name, "Write");
+        assert_eq!(turn.tool_calls[0].input["file_path"], "index.html");
+        assert_eq!(turn.tool_calls[0].input["content"], "<h1>ok</h1>");
+        assert!(
+            turn.content.iter().any(
+                |block| matches!(block, ContentBlock::ToolUse(call) if call.id == "write-page")
+            )
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, RichEvent::ToolUse(_)))
+        );
+    }
+
+    #[test]
+    fn responses_terminal_tool_snapshot_must_match_streamed_arguments() {
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        stream
+            .accept(
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"write-page","name":"Write","arguments":""}}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        stream
+            .accept(
+                r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"file_path\":\"first.html\"}"}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        assert!(
+            stream
+                .accept(
+                    r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"function_call","call_id":"write-page","name":"Write","arguments":"{\"file_path\":\"second.html\"}"}]}}"#,
+                    &mut |_| {},
+                )
+                .is_err(),
+            "the terminal snapshot cannot silently replace arguments already streamed"
+        );
+    }
+
+    #[test]
+    fn responses_final_argument_snapshots_complete_only_the_missing_suffix() {
+        for completion in ["arguments", "item", "response"] {
+            let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+            let item = json!({
+                "type": "function_call", "call_id": "write-page", "name": "Write",
+                "arguments": r#"{"file_path":"index.html","content":"ok"}"#
+            });
+            for frame in [
+                json!({"type":"response.output_item.added", "output_index":0,
+                    "item":{"type":"function_call", "call_id":"write-page", "name":"Write", "arguments":""}}),
+                json!({"type":"response.function_call_arguments.delta", "output_index":0,
+                    "delta": r#"{"file_path":"index.html","content":"#}),
+            ] {
+                stream.accept(frame.to_string().as_str(), &mut |_| {}).unwrap();
+            }
+            let snapshot = match completion {
+                "arguments" => json!({"type":"response.function_call_arguments.done",
+                    "output_index":0, "arguments":item["arguments"]}),
+                "item" => json!({"type":"response.output_item.done", "output_index":0, "item":item}),
+                _ => json!({"type":"response.completed", "response":{"status":"completed", "output":[item]}}),
+            };
+            stream.accept(snapshot.to_string().as_str(), &mut |_| {}).unwrap();
+            if completion != "response" {
+                stream.accept(snapshot.to_string().as_str(), &mut |_| {}).unwrap();
+                stream.accept(
+                    r#"{"type":"response.completed","response":{"status":"completed"}}"#,
+                    &mut |_| {},
+                ).unwrap();
+            }
+            let turn = stream.finish().unwrap();
+            assert_eq!(turn.tool_calls.len(), 1, "{completion}");
+            assert_eq!(turn.tool_calls[0].input, json!({"file_path":"index.html", "content":"ok"}));
+            assert_eq!(turn.stop_reason.as_deref(), Some("tool_use"));
+        }
+    }
+
+    #[test]
+    fn responses_done_item_can_supply_a_call_without_an_added_frame() {
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        let item = json!({"type":"function_call", "call_id":"write-page", "name":"Write",
+            "arguments":r#"{"file_path":"index.html","content":"ok"}"#});
+        for frame in [
+            json!({"type":"response.output_item.done", "output_index":0, "item":item}),
+            json!({"type":"response.completed", "response":{"status":"completed", "output":[item]}}),
+        ] {
+            stream.accept(frame.to_string().as_str(), &mut |_| {}).unwrap();
+        }
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "write-page");
+        assert_eq!(turn.tool_calls[0].input["content"], "ok");
+    }
+
+    #[test]
+    fn responses_terminal_snapshot_rejects_invalid_arguments_and_conflicting_identity() {
+        for arguments in ["", "{", "[]", "null"] {
+            let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+            let terminal = json!({"type":"response.completed", "response":{"status":"completed",
+                "output":[{"type":"function_call", "call_id":"write-page", "name":"Write", "arguments":arguments}]}});
+            stream.accept(terminal.to_string().as_str(), &mut |_| {}).unwrap();
+            assert!(stream.finish().is_err(), "{arguments:?}");
+        }
+        for (id, name) in [("other-id", "Write"), ("write-page", "Edit")] {
+            let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+            stream.accept(
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"write-page","name":"Write","arguments":"{}"}}"#,
+                &mut |_| {},
+            ).unwrap();
+            let terminal = json!({"type":"response.completed", "response":{"status":"completed",
+                "output":[{"type":"function_call", "call_id":id, "name":name, "arguments":"{}"}]}});
+            assert!(stream.accept(terminal.to_string().as_str(), &mut |_| {}).is_err());
+        }
+    }
+
+    #[test]
+    fn incomplete_responses_turn_discards_streamed_calls_for_any_reason() {
+        for reason in ["max_output_tokens", "content_filter"] {
+            let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+            stream.accept(
+                r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"write-page","name":"Write","arguments":"{}"}}"#,
+                &mut |_| {},
+            ).unwrap();
+            let terminal = json!({"type":"response.incomplete", "response":{"status":"incomplete",
+                "incomplete_details":{"reason":reason}}});
+            stream.accept(terminal.to_string().as_str(), &mut |_| {}).unwrap();
+            let turn = stream.finish().unwrap();
+            assert!(turn.tool_calls.is_empty(), "{reason}");
+            assert!(!turn.content.iter().any(|block| matches!(block, ContentBlock::ToolUse(_))));
+            assert_ne!(turn.status, TurnStatus::Completed);
+        }
+    }
+
+    #[test]
+    fn incomplete_responses_terminal_snapshot_does_not_create_tool_calls() {
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        stream
+            .accept(
+                r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"function_call","call_id":"write-page","name":"Write","arguments":"{\"file_path\":\"index.html\"}"}]}}"#,
+                &mut |_| {},
+            )
+            .unwrap();
+        let turn = stream.finish().unwrap();
+        assert_eq!(turn.status, TurnStatus::TruncatedToolBatch);
+        assert!(turn.tool_calls.is_empty());
+        assert!(turn.content.is_empty());
+    }
+
+    #[test]
+    fn failed_responses_terminal_snapshot_does_not_create_tool_calls() {
+        let mut stream = RichStream::new(ApiFormat::OpenaiResponses);
+        let mut events = Vec::new();
+        assert!(
+            stream
+                .accept(
+                    r#"{"type":"response.failed","response":{"status":"failed","error":{"message":"provider failure"},"output":[{"type":"function_call","call_id":"write-page","name":"Write","arguments":"{\"file_path\":\"index.html\"}"}]}}"#,
+                    &mut |event| events.push(event),
+                )
+                .is_err()
+        );
+        assert!(!events.iter().any(|event| matches!(event, RichEvent::ToolUse(_))));
     }
 
     #[test]
