@@ -2337,7 +2337,7 @@ struct StoredCredentialEnvelope {
 }
 
 #[cfg(windows)]
-mod dpapi {
+pub mod dpapi {
     use super::DPAPI_CREDENTIAL_ENTROPY;
     use anyhow::{Context, Result, bail};
     use std::ffi::c_void;
@@ -2409,7 +2409,7 @@ mod dpapi {
         bytes
     }
 
-    pub(super) fn protect(plaintext: &[u8]) -> Result<Vec<u8>> {
+    pub fn protect(plaintext: &[u8]) -> Result<Vec<u8>> {
         let input = blob(plaintext)?;
         let entropy = blob(DPAPI_CREDENTIAL_ENTROPY)?;
         let mut output = DataBlob {
@@ -2438,7 +2438,7 @@ mod dpapi {
         Ok(copy_output(output))
     }
 
-    pub(super) fn unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
+    pub fn unprotect(ciphertext: &[u8]) -> Result<Vec<u8>> {
         let input = blob(ciphertext)?;
         let entropy = blob(DPAPI_CREDENTIAL_ENTROPY)?;
         let mut output = DataBlob {
