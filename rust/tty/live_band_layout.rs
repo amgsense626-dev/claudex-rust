@@ -12,6 +12,7 @@ use super::{
 struct Slots<'a> {
     live_room: usize,
     mode_below: bool,
+    metrics: Vec<Line<'static>>,
     footer: &'a [String],
     draft: &'a [String],
     tail: &'a [String],
@@ -78,14 +79,36 @@ impl LiveBand {
             let below = tail_prompt_at.map_or(self.tail.len(), |at| at + 1);
             &self.tail[below..]
         };
-        let mode_below = self
-            .turn_chrome
-            .as_ref()
-            .is_some_and(|c| !self.draft_multiline || c.mode.is_some())
-            && self.frame.is_some()
+        let mode_below = self.turn_chrome.as_ref().is_some_and(|c| {
+            c.mode.is_some()
+                || (!self.draft_multiline
+                    && self.can_review()
+                    && self.live_text().total > self.budget)
+        }) && self.frame.is_some()
             && self.budget >= 5
             && self.budget - draft_rows - prose_reserve >= 3;
-        let chrome_room = self.budget - draft_rows - prose_reserve - usize::from(mode_below);
+        let remaining = self.budget - draft_rows - prose_reserve - usize::from(mode_below);
+        let metrics = self
+            .turn_chrome
+            .as_ref()
+            .zip(self.frame.as_ref())
+            .map_or_else(Vec::new, |(chrome, frame)| {
+                // Keep space for the composer and in-flight status before spending
+                // spare rows on telemetry. Multiline and review have their own footer.
+                let budget = if self.draft_multiline || self.review.is_some() {
+                    0
+                } else {
+                    remaining.saturating_sub(2).min(2)
+                };
+                chrome.footer.rows(
+                    &chrome.effort,
+                    frame.ticked_at,
+                    self.width,
+                    budget,
+                    &self.theme,
+                )
+            });
+        let chrome_room = remaining - metrics.len();
         // The published tail ends at the editor, plus at most its bottom rule. At
         // <5 columns the prompt has no marker, so its plain row is empty.
         let prompt_at = idle
@@ -119,8 +142,10 @@ impl LiveBand {
                 - draft_rows
                 - footer.len()
                 - tail.len()
-                - usize::from(mode_below),
+                - usize::from(mode_below)
+                - metrics.len(),
             mode_below,
+            metrics,
             footer,
             draft,
             tail,
@@ -314,19 +339,14 @@ impl LiveBand {
         let controls = if slots.mode_below {
             self.turn_chrome
                 .as_ref()
-                .zip(self.frame.as_ref())
-                .map(|(chrome, frame)| {
-                    chrome.controls(frame, width, self.draft_multiline, &self.theme)
-                })
+                .map(|chrome| chrome.controls(width))
         } else {
             None
         };
         for (i, text) in slots.footer.iter().enumerate() {
             let line = match (&self.turn_chrome, &self.frame) {
                 (Some(chrome), Some(f)) if i == 0 && f.show_status => {
-                    let hide_key = self.draft_multiline
-                        || controls.as_ref().is_some_and(|(_, has_key)| *has_key);
-                    chrome.status(f, f.ticked_at, width, hide_key, &self.theme)
+                    chrome.status(f, f.ticked_at, width, &self.theme)
                 }
                 (Some(_), _) if text.starts_with("Tip:") => Line::styled(
                     truncate_to_width(&format!("  ⎿  {text}"), width),
@@ -351,8 +371,12 @@ impl LiveBand {
             &slots,
             slots.tail_prompt.map(|at| tail_start + at),
         );
-        if let Some((mut line, _)) = controls {
-            let hint = " · PgUp to review";
+        if let Some(mut line) = controls {
+            let hint = if line.to_string().trim().is_empty() {
+                "PgUp to review"
+            } else {
+                " · PgUp to review"
+            };
             if cfg!(windows)
                 && self.can_review()
                 && slots.live_room != 0
@@ -369,6 +393,7 @@ impl LiveBand {
             }
             rows.push(line);
         }
+        rows.extend(slots.metrics);
         BandFrame {
             answer_rows,
             rows,
@@ -392,7 +417,6 @@ mod tests {
             tip: None,
             spinner: 0,
             verb: "Writing".into(),
-            interrupt_key: "esc".into(),
             started_at: now,
             ticked_at: now,
         });
@@ -438,7 +462,6 @@ mod tests {
             tip: None,
             spinner: 0,
             verb: "Working".into(),
-            interrupt_key: "esc".into(),
             started_at: now,
             ticked_at: now,
         });
@@ -546,14 +569,13 @@ mod tests {
 
         band.set_editor(&mut Vec::new(), vec![], false, None)
             .unwrap();
-        band.frame.as_mut().unwrap().interrupt_key = "F8".into();
         band.frame.as_mut().unwrap().verb = "long custom spinner verb".repeat(3);
         band.resize_for(&mut Vec::new(), 14, 4).unwrap();
         let mut bytes = Vec::new();
         band.repaint_at(&mut bytes, colour::LEVEL_NONE).unwrap();
         let plain = String::from_utf8(bytes).unwrap();
         assert!(
-            plain.contains("F8 stop") && !plain.contains("esc"),
+            plain.contains("long cust") && !plain.contains("to interrupt"),
             "{plain}"
         );
         assert!(band.block_rows().iter().all(|row| band_width(row) <= 14));

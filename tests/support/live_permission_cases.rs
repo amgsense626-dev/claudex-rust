@@ -152,7 +152,7 @@ fn mode_frame(view: &str, marker: char, draft: &str, mode: &str, busy: bool) -> 
     let footer = &rows[at + 1..];
     if mode == DEFAULT {
         let hint = if busy {
-            "to interrupt"
+            "Input (10s)"
         } else if draft.is_empty() {
             PROMPT_FOOTER
         } else {

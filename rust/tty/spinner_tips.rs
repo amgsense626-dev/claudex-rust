@@ -852,6 +852,7 @@ mod tests {
         let mut state =
             InteractiveState::with_history(HistoryStore::in_memory("fixture", None), (80, 24));
         state.busy = true;
+        state.spinner_verb = "Working".into();
         let now = std::time::Instant::now();
 
         // Before: no tip, the frame ends at the busy row.

@@ -41,6 +41,7 @@ impl CredentialStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientIdentity {
     pub model: String,
+    pub(crate) usage: Option<Value>,
     pub wire: crate::api::ProviderKind,
     pub profile: Option<String>,
     pub credential: CredentialStatus,
@@ -51,6 +52,7 @@ pub struct ClientIdentity {
 #[derive(Clone, Debug)]
 pub struct Identity {
     pub model: String,
+    footer: Option<super::request_footer::RequestFooter>,
     /// An interactive account login; an environment API key alone is not one.
     pub logged_in: bool,
     /// An API key or bearer credential is available for requests.
@@ -69,6 +71,7 @@ impl Default for Identity {
     fn default() -> Self {
         Self {
             model: "Balance".to_owned(),
+            footer: None,
             logged_in: false,
             can_authenticate: false,
             effort: EffortReport::Auto,
@@ -221,6 +224,7 @@ impl Identity {
             .and_then(|_| stored_account_identity());
         Self {
             model,
+            footer: None,
             logged_in: status.is_some_and(footer_logged_in),
             can_authenticate: status.is_some_and(|status| status.logged_in),
             effort: EffortReport::Auto,
@@ -238,6 +242,11 @@ impl Identity {
     }
 
     pub(super) fn apply_client(&mut self, client: ClientIdentity) {
+        let footer = self.footer.get_or_insert_with(|| {
+            super::request_footer::RequestFooter::new(&client.model, client.wire)
+        });
+        footer.set_model(&client.model, client.wire);
+        footer.usage.restore(client.usage.as_ref(), client.wire);
         self.model = crate::model_tiers::render_capability_label(&client.model);
         self.credential_status = client.credential;
         self.can_authenticate = client.credential.available();
@@ -248,6 +257,21 @@ impl Identity {
             None if client.account_route => self.subscription.clone().unwrap_or_default(),
             None => String::new(),
         };
+    }
+
+    pub(super) fn request_footer(
+        &self,
+    ) -> std::borrow::Cow<'_, super::request_footer::RequestFooter> {
+        self.footer.as_ref().map_or_else(
+            || {
+                std::borrow::Cow::Owned(super::request_footer::RequestFooter::new(
+                    &self.model,
+                    self.wire_provider
+                        .unwrap_or(crate::api::ProviderKind::Anthropic),
+                ))
+            },
+            std::borrow::Cow::Borrowed,
+        )
     }
 
     fn effort_suffix(&self) -> String {
@@ -381,6 +405,7 @@ impl ClientIdentity {
     pub(super) fn fixture(model: &str) -> Self {
         Self {
             model: model.to_owned(),
+            usage: None,
             wire: crate::api::ProviderKind::Anthropic,
             profile: None,
             credential: CredentialStatus::NotConfigured,

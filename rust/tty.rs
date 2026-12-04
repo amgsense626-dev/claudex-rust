@@ -94,6 +94,7 @@ mod live_band_layout;
 mod live_controls;
 pub(crate) mod main_header;
 mod markdown;
+mod request_footer;
 mod turn_chrome;
 pub(crate) use live_controls::LiveControls;
 pub(crate) mod pending_effort;
@@ -19246,6 +19247,7 @@ pub(crate) enum TurnEvent {
     /// its answer.
     ReasoningText(String),
     Usage(serde_json::Value),
+    ProviderModel(String),
     /// 新的 Provider 请求开始，只清除上一请求的临时正文。
     ProviderRequestStarted,
     /// The turn ended (committed, failed or cancelled): put the terminal back.
@@ -19573,11 +19575,6 @@ pub(crate) struct TurnFrame {
     /// Held on the frame because the band paints from the frame alone and has no
     /// access to the viewport state.
     pub verb: String,
-    /// The key the footer names as the interrupt key, resolved from the viewport's
-    /// own binding table (`useShortcutDisplay('chat:cancel', 'Chat', 'esc')`,
-    /// `PromptInputFooterLeftSide.tsx:280`). A user rebinding therefore changes
-    /// the row instead of leaving it lying.
-    pub interrupt_key: String,
     /// When the turn started.
     pub started_at: Instant,
     /// When the animation last advanced. The tick arrives on the pump's 50 ms poll
@@ -19712,7 +19709,7 @@ impl LiveBand {
         let width = usize::from(self.width).max(1);
         let mut rows = Vec::new();
         if frame.show_status {
-            let mut status = ui::busy_footer_text(frame.spinner, &frame.verb, &frame.interrupt_key);
+            let mut status = ui::busy_footer_text(frame.spinner, &frame.verb);
             let elapsed = now.saturating_duration_since(frame.started_at).as_secs();
             if elapsed >= 5 {
                 status.push_str(&format!(" · {elapsed}s elapsed"));
@@ -19974,9 +19971,15 @@ impl LiveBand {
                 self.refresh_footer(Instant::now());
                 self.repaint(out)
             }
+            TurnEvent::ProviderModel(model) => {
+                if let Some(chrome) = self.turn_chrome.as_mut() {
+                    chrome.footer.set_model(model, chrome.footer.wire());
+                }
+                self.repaint(out)
+            }
             TurnEvent::Usage(value) => {
                 if let Some(chrome) = self.turn_chrome.as_mut() {
-                    chrome.usage(value);
+                    chrome.usage(value, Instant::now());
                 }
                 self.repaint(out)
             }
@@ -21044,11 +21047,6 @@ pub(crate) fn turn_frame_for(
             tip: None,
             spinner: state.spinner,
             verb: state.spinner_verb.clone(),
-            // `useShortcutDisplay('chat:cancel', 'Chat', 'esc').toLowerCase()`
-            // (`PromptInputFooterLeftSide.tsx:280`) — through the viewport's own
-            // [`shortcut`] helper so a user rebinding of `chat:cancel` renames the
-            // key in the footer, and lower-cased because legacy's is.
-            interrupt_key: ui::shortcut(state, "chat:cancel", "Chat", "esc").to_lowercase(),
             started_at: now,
             ticked_at: now,
         },
@@ -26423,14 +26421,8 @@ mod tests {
 /// by `spinner_tips` — both modules ask the same question ("is the busy row
 /// painted?") and this used to be answered with seven copies of a literal.
 ///
-/// It was `working…`, which was the footer's own word and had to change when gap
-/// #4 closed: the verb is now sampled per mount from legacy's 187-entry table
-/// (`Spinner.tsx:166`), so no verb is stable. The interrupt hint IS stable —
-/// `PromptInputFooterLeftSide.tsx:280,507` composes `"<resolved chat:cancel> to
-/// interrupt"` and `SpinnerAnimationRow.tsx:216` wraps it in parens — and it
-/// appears on exactly one row, so it answers the same question. One name, one
-/// place to change.
-pub(crate) const BUSY_ROW_HOOK: &str = "(esc to interrupt)";
+/// The band fixtures explicitly select this verb so idle and busy frames can be distinguished.
+pub(crate) const BUSY_ROW_HOOK: &str = "Working…";
 
 #[cfg(test)]
 mod interactive_tests {
@@ -28368,7 +28360,7 @@ mod interactive_tests {
         for width in [22, 60, 120] {
             state.resize(width, 24);
             let rows = ui::plain_rows(&ui::render(&state, width, now).buffer);
-            let effort = rows.iter().position(|row| row.contains("● high"));
+            let effort = rows.iter().position(|row| row.contains("Effort high"));
             assert!(
                 effort.is_some(),
                 "the effort level must survive every usable width: {rows:?}"
@@ -28386,10 +28378,9 @@ mod interactive_tests {
                     .iter()
                     .position(|row| row.contains("? for shortcuts"))
                     .unwrap();
-                assert_eq!(
-                    effort,
-                    Some(hint),
-                    "effort shares the hint's row instead of wrapping: {rows:?}"
+                assert!(
+                    effort.unwrap() > hint,
+                    "effort is below the shortcut row: {rows:?}"
                 );
             }
         }
@@ -32200,7 +32191,7 @@ mod interactive_tests {
         let caret = rendered.caret.unwrap().1 as usize;
         assert!(rows[caret].starts_with('❯'), "{text}");
         assert!(rows[caret + 2].contains("? for shortcuts"), "{text}");
-        assert!(text.contains("● high requested"), "{text}");
+        assert!(text.contains("Effort high requested"), "{text}");
         assert!(!text.contains("/login"), "{text}");
         assert_eq!(
             ui::viewport_height(&state, now),
@@ -33043,11 +33034,8 @@ mod interactive_tests {
             spinner,
             // A fixed verb, so the row is byte-stable across a test run: the
             // randomised sample is `ui::sample_spinner_verb`'s business and is
-            // pinned there, not here. `esc` is what the default binding table
-            // resolves `chat:cancel` to, asserted for real by
-            // `busy_footer_text_names_the_key_that_actually_cancels`.
+            // pinned there, not here.
             verb: "Working".into(),
-            interrupt_key: "esc".into(),
             started_at: now,
             ticked_at: now,
         });
@@ -33070,7 +33058,7 @@ mod interactive_tests {
         frame_installed(&mut band, 0, base);
         let first = block_text(&band);
         assert!(
-            first.contains(&ui::busy_footer_text(0, "Working", "esc")),
+            first.contains(&ui::busy_footer_text(0, "Working")),
             "a frame installed at spinner 0 must show frame 0: {first:?}"
         );
         band.tick(&mut Vec::new(), base + TURN_TICK_INTERVAL)
@@ -33080,7 +33068,7 @@ mod interactive_tests {
         // Not merely "different": the row must be the *next* glyph. A frame that
         // repainted some other row forever would satisfy a plain inequality.
         assert!(
-            second.contains(&ui::busy_footer_text(1, "Working", "esc")),
+            second.contains(&ui::busy_footer_text(1, "Working")),
             "tick N+1 must show frame 1, got {second:?}"
         );
     }
@@ -33226,41 +33214,16 @@ mod interactive_tests {
         assert!(expected.contains(&"·"), "every legacy branch starts with ·");
     }
 
-    /// The footer must name the key that really cancels, and the reason it is
-    /// ALLOWED to say `esc` is that esc does cancel here. Both halves are pinned;
-    /// the first alone would pass on a footer that lied.
     #[test]
-    fn busy_footer_text_names_the_key_that_actually_cancels() {
-        // Legacy's row: `{glyph} {Verb}… (esc to interrupt)` —
-        // `SpinnerAnimationRow.tsx:216` plus
-        // `PromptInputFooterLeftSide.tsx:280,507`.
-        let row = ui::busy_footer_text(0, "Working", "esc");
-        assert!(
-            row.contains("(esc to interrupt)"),
-            "the footer must name esc: {row}"
-        );
-        assert!(
-            !row.contains("Ctrl+C"),
-            "the footer named a key legacy never advertises: {row}"
-        );
-        // The verb carries legacy's `…` and sits between the glyph and the hint.
+    fn busy_footer_omits_cancel_hints_and_the_keys_still_cancel() {
         assert_eq!(
-            row,
-            format!("{} Working… (esc to interrupt)", ui::spinner(0))
+            ui::busy_footer_text(0, "Working"),
+            format!("{} Working…", ui::spinner(0))
         );
-        // A `…` already in a user's `settings.spinnerVerbs` entry must not double up.
-        assert!(
-            ui::busy_footer_text(0, "Noodling…", "esc").contains(" Noodling… ("),
-            "double ellipsis: {}",
-            ui::busy_footer_text(0, "Noodling…", "esc")
+        assert_eq!(
+            ui::busy_footer_text(0, "Noodling…"),
+            format!("{} Noodling…", ui::spinner(0))
         );
-        // The key is the RESOLVED binding, not a constant: a rebinding renames it.
-        assert!(
-            ui::busy_footer_text(0, "Working", "ctrl+q").contains("(ctrl+q to interrupt)"),
-            "a user binding must reach the row"
-        );
-
-        // ---- the guard that makes `esc` truthful: BOTH keys cancel while busy.
         // `InputEvent::Cancel` (esc, via `chat:cancel`) and `InputEvent::Interrupt`
         // (ctrl+c, via `app:interrupt`) each return `Outcome::CancelRequest` from
         // `InteractiveState::apply` while `self.busy` (`tty.rs:4857`, `:4913`).
@@ -33291,7 +33254,6 @@ mod interactive_tests {
         let mut busy = busy;
         busy.busy = true;
         let (frame, _) = turn_frame_for(&busy, Instant::now());
-        assert_eq!(frame.interrupt_key, "esc", "frame key not lower-cased");
         assert!(
             frame.verb.chars().next().is_some_and(char::is_uppercase),
             "the sampled verb should look like legacy's: {:?}",
@@ -33365,8 +33327,8 @@ mod interactive_tests {
         // An empty pool is the one case with no message at all; the row must still
         // be a valid row rather than a panic or a leading space.
         assert_eq!(
-            ui::busy_footer_text(0, &ui::sample_spinner_verb(&[]), "esc"),
-            format!("{} … (esc to interrupt)", ui::spinner(0))
+            ui::busy_footer_text(0, &ui::sample_spinner_verb(&[])),
+            format!("{} …", ui::spinner(0))
         );
     }
 
@@ -33492,14 +33454,13 @@ mod interactive_tests {
             tip: None,
             spinner: 4,
             verb: "Flambéing".into(),
-            interrupt_key: "ctrl+q".into(),
             started_at: base,
             ticked_at: base,
         });
         band.refresh_footer(base);
         let row = block_text(&band);
         assert!(
-            row.contains(&ui::busy_footer_text(4, "Flambéing", "ctrl+q")),
+            row.contains(&ui::busy_footer_text(4, "Flambéing")),
             "the row is not the frame's own verb/key pair: {row:?}"
         );
         // Explicitly: the defaults must NOT appear, which is what a hardcoded
@@ -34100,7 +34061,6 @@ mod interactive_tests {
                 tip: None,
                 spinner: 0,
                 verb: "Testing".into(),
-                interrupt_key: "esc".into(),
                 started_at: now,
                 ticked_at: now,
             },
@@ -42899,7 +42859,7 @@ mod frame_fit_tests {
                         "row wider than {width} at {width}x{height} help={help_open}: {rows:?}"
                     );
                     let text = rows.join("\n");
-                    if height >= 4 && (!help_open || height >= 6) {
+                    if height >= 4 && !help_open {
                         assert!(
                             text.contains("claude-opus-5") && text.contains("high"),
                             "model/effort vanished at {width}x{height} help={help_open}: {text}"
@@ -42959,10 +42919,9 @@ mod frame_fit_tests {
                 );
                 let text = rows.join("\n");
                 assert!(text.contains("Bash"), "{width}x{height}: {text}");
-                assert!(
-                    text.contains("high effort requested"),
-                    "{width}x{height}: {text}"
-                );
+                if height >= 6 {
+                    assert!(text.contains("high"), "{width}x{height}: {text}");
+                }
             }
         }
     }

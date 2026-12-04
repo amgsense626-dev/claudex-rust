@@ -5637,7 +5637,9 @@ impl ApiClient {
             cancel,
             Some(&mut |event| match event {
                 RichEvent::ToolUseDelta { .. } => saw_tool = true,
-                RichEvent::Text(_) | RichEvent::Reasoning(_) => observe(event),
+                RichEvent::Text(_) | RichEvent::Reasoning(_) | RichEvent::Usage(_) => {
+                    observe(event)
+                }
                 _ => {}
             }),
         );

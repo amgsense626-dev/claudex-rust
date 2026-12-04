@@ -5718,6 +5718,7 @@ fn tui_client_identity(
     tty::ClientIdentity {
         model: settings.model,
         effort: session_effort_report(client, registry),
+        usage: registry.last_usage.clone(),
         wire,
         credential,
         profile,
@@ -21887,6 +21888,9 @@ fn ask_rich(
                                 .context("No fallback model is configured for this session")?
                                 .check_switch(client, &switch.fallback_model)?;
                             client.set_model(switch.fallback_model.clone())?;
+                            tty::report_turn_event(tty::TurnEvent::ProviderModel(
+                                switch.fallback_model.clone(),
+                            ));
                             registry.refresh_prompt_model(client);
                             registry.sync_model_hooks(client);
                             let notice = api::render_model_fallback_notice(&switch);
@@ -21905,6 +21909,9 @@ fn ask_rich(
                 }
             };
             let mut turn = turn;
+            if let Some(usage) = &turn.usage {
+                tty::report_turn_event(tty::TurnEvent::Usage(usage.clone()));
+            }
             prompt_usage.record(turn.usage.as_ref());
             registry.prompt_usage = prompt_usage;
             if let Some(live) = &registry.live_controls {
