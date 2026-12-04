@@ -1,9 +1,10 @@
-//! Command execution statistics and analytics.
+﻿//! Command execution statistics and analytics.
 
 use serde::{Deserialize, Serialize};
 
 /// Statistics for a command pattern.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CommandStats {
     pub command_pattern: String,
     pub total_runs: i64,
@@ -16,6 +17,7 @@ pub struct CommandStats {
 
 impl CommandStats {
     /// Percentage of known exit codes that were zero; 0.0 if none were recorded.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn success_rate(&self) -> f64 {
         let known_outcomes = self.success_runs + self.failed_runs;
         if known_outcomes == 0 {
@@ -45,6 +47,7 @@ impl CommandStats {
 }
 
 /// Get top commands sorted by frequency.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_top_commands(stats: Vec<CommandStats>, limit: usize) -> Vec<CommandStats> {
     let mut sorted = stats;
     sorted.sort_by(|a, b| {

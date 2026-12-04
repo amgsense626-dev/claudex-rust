@@ -1,4 +1,4 @@
-
+﻿
 //! Host platform, system-directory and cwd-override tables from
 //! `src/utils/platform.ts`, `src/utils/systemDirectories.ts` and
 //! `src/utils/cwd.ts`.
@@ -21,6 +21,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum Platform {
     Macos,
     Windows,
@@ -30,6 +31,7 @@ pub enum Platform {
 }
 
 impl Platform {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Macos => "macos",
@@ -75,10 +77,12 @@ impl Platform {
 }
 
 /// `SUPPORTED_PLATFORMS` (`src/utils/platform.ts:11`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SUPPORTED_PLATFORMS: [Platform; 2] = [Platform::Macos, Platform::Wsl];
 
 /// `getPlatform`'s WSL probe: lowercased `/proc/version` contains `microsoft`
 /// or `wsl`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_wsl_proc_version(proc_version: &str) -> bool {
     let lower = proc_version.to_ascii_lowercase();
     lower.contains("microsoft") || lower.contains("wsl")
@@ -86,6 +90,7 @@ fn is_wsl_proc_version(proc_version: &str) -> bool {
 
 /// `getWslVersion` (`src/utils/platform.ts:51-81`): `/WSL(\d+)/i` first, then
 /// `1` for the original `microsoft`-only format, then `None`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn wsl_version_from_proc_version(proc_version: &str) -> Option<String> {
     let bytes = proc_version.as_bytes();
     let mut index = 0;
@@ -110,6 +115,7 @@ pub fn wsl_version_from_proc_version(proc_version: &str) -> Option<String> {
 
 /// The host probe for [`wsl_version_from_proc_version`]; `process.platform`
 /// must be `linux`, so a Windows host answers `None`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn current_wsl_version() -> Option<String> {
     if !cfg!(target_os = "linux") {
         return None;
@@ -121,6 +127,7 @@ pub fn current_wsl_version() -> Option<String> {
 
 /// `LinuxDistroInfo` (`src/utils/platform.ts:83-87`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LinuxDistroInfo {
     pub linux_distro_id: Option<String>,
     pub linux_distro_version: Option<String>,
@@ -130,6 +137,7 @@ pub struct LinuxDistroInfo {
 /// `getLinuxDistroInfo` (`src/utils/platform.ts:89-117`). The legacy guard is
 /// `process.platform !== 'linux'`, so WSL qualifies even though
 /// [`Platform::from_node_platform`] reports `wsl` for the same process.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn linux_distro_info_from(
     platform: Platform,
     os_release: Option<&str>,
@@ -160,6 +168,7 @@ pub fn linux_distro_info_from(
     Some(info)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn current_linux_distro_info() -> Option<LinuxDistroInfo> {
     if !cfg!(target_os = "linux") {
         return None;
@@ -173,6 +182,7 @@ pub fn current_linux_distro_info() -> Option<LinuxDistroInfo> {
 
 /// The four keys of `SystemDirectories` (`src/utils/systemDirectories.ts:5-11`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SystemDirectories {
     pub home: PathBuf,
     pub desktop: PathBuf,
@@ -184,6 +194,7 @@ pub struct SystemDirectories {
 /// stays the home directory on every platform; Windows hangs the three folders
 /// off `USERPROFILE || homedir()` and Linux/WSL read the three `XDG_*`
 /// variables, where an empty value is falsy and falls back.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn system_directories_from(
     platform: Platform,
     home: &Path,
@@ -218,18 +229,21 @@ pub fn system_directories_from(
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn non_empty_env(env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<PathBuf> {
     env(key)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn system_directories_current() -> SystemDirectories {
     let home = crate::config::home_dir().unwrap_or_default();
     system_directories_from(Platform::current(), &home, |key| std::env::var(key).ok())
 }
 
 /// `VCS_MARKERS` (`src/utils/platform.ts:119-128`), in table order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const VCS_MARKERS: [(&str, &str); 8] = [
     (".git", "git"),
     (".hg", "mercurial"),
@@ -244,6 +258,7 @@ pub const VCS_MARKERS: [(&str, &str); 8] = [
 /// `detectVcs` (`src/utils/platform.ts:129-152`). `P4PORT` inserts `perforce`
 /// before the directory scan; the scan is case-sensitive and deduped in
 /// `VCS_MARKERS` order, matching the legacy insertion-ordered `Set`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn detect_vcs_from(p4_port: Option<&str>, entries: Option<&[String]>) -> Vec<String> {
     let mut detected: Vec<String> = Vec::new();
     if p4_port.is_some_and(|value| !value.is_empty()) {
@@ -261,6 +276,7 @@ pub fn detect_vcs_from(p4_port: Option<&str>, entries: Option<&[String]>) -> Vec
     detected
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn detect_vcs(dir: Option<&Path>) -> Vec<String> {
     let p4_port = std::env::var("P4PORT").ok();
     let entries = dir
@@ -281,6 +297,7 @@ thread_local! {
 }
 
 /// `runWithCwdOverride` (`src/utils/cwd.ts:12-14`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_with_cwd_override<T>(cwd: &Path, f: impl FnOnce() -> T) -> T {
     struct PopOnDrop;
     impl Drop for PopOnDrop {
@@ -297,6 +314,7 @@ pub fn run_with_cwd_override<T>(cwd: &Path, f: impl FnOnce() -> T) -> T {
 
 /// `pwd` (`src/utils/cwd.ts:19-21`): the override, else the process cwd,
 /// whose `Err` is the analogue of `getCwdState()` throwing.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn pwd() -> std::io::Result<PathBuf> {
     if let Some(cwd) = CWD_OVERRIDES.with(|stack| stack.borrow().last().cloned()) {
         return Ok(cwd);
@@ -306,10 +324,12 @@ pub fn pwd() -> std::io::Result<PathBuf> {
 
 /// `getCwd` (`src/utils/cwd.ts:26-32`): any `pwd` failure falls back to the
 /// original working directory captured at startup.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_cwd(original_cwd: &Path) -> PathBuf {
     get_cwd_from(pwd(), original_cwd)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn get_cwd_from(pwd: std::io::Result<PathBuf>, original_cwd: &Path) -> PathBuf {
     pwd.unwrap_or_else(|_| original_cwd.to_path_buf())
 }

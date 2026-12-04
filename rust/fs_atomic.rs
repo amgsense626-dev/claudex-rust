@@ -1,4 +1,4 @@
-
+﻿
 //! One atomic writer for the crate's persistent documents.
 //!
 //! Before this module there were six near-identical implementations
@@ -30,6 +30,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 /// How [`write_atomic`] should commit one document.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) struct WriteOptions<'a> {
     /// `false` skips `sync_all`. Default `true`: a crash must leave either the
     /// old document or the new one, never a torn one.
@@ -60,6 +61,7 @@ impl<'a> Default for WriteOptions<'a> {
 /// `persist` is a same-volume replace and never an EXDEV copy. Every error
 /// carries a path: either the destination (`could not commit …`) or the temp
 /// file that failed (`could not write …`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], options: &WriteOptions<'_>) -> Result<()> {
     let parent = destination_parent(path);
     let mut temporary = tempfile::NamedTempFile::new_in(&parent).with_context(|| {
@@ -113,6 +115,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], options: &WriteOptions<'_>
 
 /// The directory a sibling temp file belongs in. An empty parent (a bare file
 /// name) means the current directory, mirroring `Path::new(".")`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn destination_parent(path: &Path) -> PathBuf {
     match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),

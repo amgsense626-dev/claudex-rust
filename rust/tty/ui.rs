@@ -1,4 +1,4 @@
-use std::{ops::Range, time::Instant};
+﻿use std::{ops::Range, time::Instant};
 
 use ratatui::{
     buffer::Buffer,
@@ -1395,6 +1395,7 @@ fn format_timestamp(epoch_ms: i64) -> Option<String> {
 /// the collapsed view: the renderer wraps what it returns on every frame,
 /// so an uncapped source would make scrolling cost the size of the whole
 /// session.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn transcript_entries(state: &InteractiveState) -> Vec<TranscriptEntry> {
     transcript_entries_with(state, false)
 }
@@ -2540,6 +2541,7 @@ pub fn toggle_hint(state: &InteractiveState) -> Option<String> {
 
 /// The `toggleAction` word `getSpinnerHintParts` computes
 /// (`PromptInputFooterLeftSide.tsx:484-497`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn toggle_action(view: super::ExpandedView, has_teammates: bool) -> &'static str {
     super::toggle_action(view, has_teammates)
 }
@@ -2942,6 +2944,7 @@ fn status_style(state: &InteractiveState, status: &str) -> Style {
     state.theme.style(role).unwrap_or_default()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn status_line(state: &InteractiveState, input: &str, room: usize, right: usize) -> Line<'static> {
     status_line_with_hint(state, input, room, right, true)
 }
@@ -3214,6 +3217,7 @@ pub(super) fn mode_segment(
 /// reported terminal would otherwise get a different row count from
 /// [`viewport_height`] than from [`render`], which is precisely the
 /// one-computation-per-caller shape that breaks the erase.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn help_menu_lines(state: &InteractiveState, rows_above: usize) -> Vec<Line<'static>> {
     shortcut_menu_lines(
         state,
@@ -3333,6 +3337,7 @@ pub fn plain_rows(buffer: &Buffer) -> Vec<String> {
 
 /// Encode the style subset this viewport uses as an SGR sequence, assuming the
 /// deepest palette. See [`ansi_at`] for the level-aware form.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn ansi(style: Style) -> Option<String> {
     ansi_at(crate::tty::colour::LEVEL_TRUECOLOR, style)
 }
@@ -3348,6 +3353,7 @@ pub fn ansi_at(level: i8, style: Style) -> Option<String> {
 
 /// Rows the viewport occupies for the current state.
 ///
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn viewport_height(state: &InteractiveState, now: Instant) -> u16 {
     if let Some(dialog) = render_dialog(state, state.size.0) {
         return dialog

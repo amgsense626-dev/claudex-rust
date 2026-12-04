@@ -1,4 +1,4 @@
-/// The `claudex plugin` verb grammar, help text, and error bytes.
+﻿/// The `claudex plugin` verb grammar, help text, and error bytes.
 ///
 /// This is the presentation/dispatch layer for the plugin CLI: it decides what
 /// `plugin`, `plugin <verb>`, `plugin --help`, `plugin bogus`, and the whole
@@ -1029,6 +1029,7 @@ pub mod plugin_verb {
     }
 
     impl Invocation {
+        #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
         pub fn value(&self, long: &str) -> Option<&str> {
             self.values.get(long)?.as_deref()
         }

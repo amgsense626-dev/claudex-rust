@@ -1,4 +1,4 @@
-//! Session identity display: model, auth status, effort level.
+﻿//! Session identity display: model, auth status, effort level.
 
 use std::path::Path;
 
@@ -52,6 +52,7 @@ pub struct ClientIdentity {
 pub struct Identity {
     pub model: String,
     /// An interactive account login; an environment API key alone is not one.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub logged_in: bool,
     /// An API key or bearer credential is available for requests.
     pub can_authenticate: bool,
@@ -178,6 +179,7 @@ pub fn current_provider_name() -> Option<String> {
     StartupConfig::load(None).provider_name
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn full_logo_visible(project: &str) -> bool {
     StartupConfig::load(Some(project)).full_logo_visible(project)
 }
@@ -187,6 +189,7 @@ pub(super) fn footer_logged_in(status: &AuthStatus) -> bool {
 }
 
 impl Identity {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn resolve() -> Self {
         Self::from_sources(
             StartupConfig::load(None),

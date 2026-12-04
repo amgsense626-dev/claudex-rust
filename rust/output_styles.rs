@@ -1,4 +1,4 @@
-
+﻿
 //! Output-style selection. The caller supplies effective settings and active
 //! plugin paths; this loader never changes either store.
 use std::{
@@ -144,6 +144,7 @@ pub fn available_names(
 /// `hasCustomOutputStyle` (`outputStyles.ts:213-216`): an explicit settings
 /// value that is not the default name. `None` (no setting) is not custom; any
 /// other string — including one this loader cannot find — is.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_custom_output_style(selected: Option<&str>) -> bool {
     selected.is_some_and(|name| name != "default")
 }

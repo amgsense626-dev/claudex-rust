@@ -1,4 +1,4 @@
-
+﻿
 //! The desktop-safety contract for this subsystem.
 //!
 //! Legacy reaches the machine through two native NAPI modules
@@ -45,6 +45,7 @@ pub enum KeyAction {
 }
 
 impl KeyAction {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Press => "press",
@@ -63,6 +64,7 @@ pub enum MouseButton {
 }
 
 impl MouseButton {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Left => "left",
@@ -81,6 +83,7 @@ pub enum ButtonAction {
 }
 
 impl ButtonAction {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Click => "click",
@@ -98,6 +101,7 @@ pub enum ScrollDirection {
 }
 
 impl ScrollDirection {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Vertical => "vertical",
@@ -145,6 +149,7 @@ pub struct ScreenshotResult {
 
 /// `ResolvePrepareCaptureResult` (`.../executor.ts:39-43`).
 #[derive(Clone, Debug, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ResolvePrepareCaptureResult {
     pub shot: ScreenshotResult,
     pub hidden: Vec<String>,
@@ -171,6 +176,7 @@ pub struct RunningApp {
 
 /// The result of Swift's `apps.prepareDisplay` (`executor.ts:426-436`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PrepareDisplayResult {
     pub activated: String,
     pub hidden: Vec<String>,
@@ -185,6 +191,7 @@ pub struct AppIdentity {
 
 /// `apps.findWindowDisplays` entry (`executor.ts:467-471`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct WindowDisplays {
     pub bundle_id: String,
     pub display_ids: Vec<i64>,
@@ -322,6 +329,7 @@ pub trait ScreenCapture: Send + Sync {
 
     /// `resolvePrepareCapture(allowed, host, quality, targetW, targetH, displayId,
     /// autoResolve, doHide)` — `executor.ts:485-496`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn resolve_prepare_capture(
         &self,
         allowed_bundle_ids: &[String],
@@ -344,6 +352,7 @@ pub trait NativeSurface: Send + Sync {
     /// `display.getSize(displayId)` — `executor.ts:460`, `:479`, `:516`, `:538`.
     fn display_size(&self, display_id: Option<i64>) -> Result<DisplayGeometry, String>;
     /// `display.listAll()` — `executor.ts:464`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn list_displays(&self) -> Result<Vec<DisplayGeometry>, String>;
 
     /// `apps.prepareDisplay(allowed, host, displayId)` — `executor.ts:426-430`.
@@ -443,6 +452,7 @@ pub struct ExecOutput {
 }
 
 impl ExecOutput {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn ok(stdout: impl Into<String>) -> Self {
         Self {
             code: 0,
@@ -497,6 +507,7 @@ impl Sleep for RealSleep {
 }
 
 /// `Date.now()` + `process.pid`, injectable for the same reason as the rest.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait Clock: Send + Sync {
     fn now_ms(&self) -> u64;
     fn pid(&self) -> i64 {
@@ -517,6 +528,7 @@ pub trait Clock: Send + Sync {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SystemClock;
 
 impl Clock for SystemClock {
@@ -532,6 +544,7 @@ impl Clock for SystemClock {
 /// One recorded call: the legacy-visible name plus its arguments rendered to
 /// text, so an assertion reads like the call chain it describes.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Call {
     pub name: String,
     pub args: Vec<String>,
@@ -547,6 +560,7 @@ pub struct Call {
 }
 
 impl Call {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(name: &str, args: Vec<String>) -> Self {
         Self {
             name: name.to_owned(),
@@ -572,6 +586,7 @@ impl Call {
 /// shell + sleep surfaces at once. Tests build one, script the return values they
 /// need, run the code under test, then assert on [`Recorder::calls`].
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Recorder {
     calls: Mutex<Vec<Call>>,
     scripted: Mutex<std::collections::HashMap<String, serde_json::Value>>,
@@ -583,6 +598,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
     }
@@ -662,6 +678,7 @@ impl Recorder {
 }
 
 /// Shared error extraction for the scripted-return helpers.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn scripted_error(value: &Option<serde_json::Value>) -> Option<String> {
     value
         .as_ref()
@@ -680,14 +697,17 @@ pub fn js_number(value: f64) -> String {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_string(value: &str) -> String {
     format!("\"{value}\"")
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_bool(value: bool) -> String {
     if value { "true" } else { "false" }.to_owned()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_opt_i64(value: Option<i64>) -> String {
     match value {
         Some(v) => v.to_string(),
@@ -695,6 +715,7 @@ pub fn js_opt_i64(value: Option<i64>) -> String {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_opt_f64(value: Option<f64>) -> String {
     match value {
         Some(v) => js_number(v),
@@ -702,6 +723,7 @@ pub fn js_opt_f64(value: Option<f64>) -> String {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_list(values: &[String]) -> String {
     format!("[{}]", values.join(", "))
 }
@@ -915,6 +937,7 @@ impl ScreenCapture for Recorder {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn string_vec(value: Option<&serde_json::Value>) -> Vec<String> {
     value
         .and_then(|v| v.as_array())
@@ -926,6 +949,7 @@ fn string_vec(value: Option<&serde_json::Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn scripted_shot(name: &str, rec: &Recorder) -> Result<ScreenshotResult, String> {
     if let Some(err) = scripted_error(&rec.scripted(name)) {
         return Err(err);
@@ -1247,6 +1271,7 @@ impl NativeSurface for Recorder {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn scripted_apps(rec: &Recorder, name: &str) -> Result<Vec<AppIdentity>, String> {
     if let Some(err) = scripted_error(&rec.scripted(name)) {
         return Err(err);

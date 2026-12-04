@@ -1,4 +1,4 @@
-//! Rust port of the LSP diagnostic pipeline from `src/services/lsp/`.
+﻿//! Rust port of the LSP diagnostic pipeline from `src/services/lsp/`.
 //!
 //! This module covers the offline-testable, zero-owner `lsp` subsystem slice:
 //! the `Diagnostic`/`DiagnosticFile` shape (`src/services/diagnosticTracking.ts`),
@@ -494,6 +494,7 @@ impl DeliveredLru {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn remove(&mut self, uri: &str) -> bool {
         self.map.remove(uri).is_some()
     }
@@ -563,6 +564,7 @@ impl LspDiagnosticRegistry {
     }
 
     /// `getPendingLSPDiagnosticCount()`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
@@ -824,6 +826,7 @@ pub enum NotificationCapability {
     /// The instance exists but has no `onNotification` method.
     NoOnNotificationMethod,
     /// `!serverInstance` — the JS `null`/`undefined` entry.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     MissingInstance,
 }
 

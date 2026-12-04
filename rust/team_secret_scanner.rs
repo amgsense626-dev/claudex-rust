@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/services/teamMemorySync/secretScanner.ts` — the client-side
 //! gitleaks-derived scanner that keeps credentials out of team memory
 //! (loop-owned `teamMemorySync` subsystem, PSR M22174).
@@ -92,6 +92,7 @@ pub struct SecretMatch {
 /// reason: the excluded-strings bundle check. The generated patterns embed the
 /// assembled prefix as `\xNN` byte escapes, so it never appears as a greppable
 /// ASCII string here — see `prefix_is_not_a_greppable_literal`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn ant_key_pfx() -> &'static str {
     static PFX: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     PFX.get_or_init(|| ["sk", "ant", "api"].join("-"))
@@ -288,6 +289,7 @@ pub fn secret_rules() -> &'static [Rule] {
 /// asserts the re-derived list equals exactly `slack-app-token`, `private-key` on every run
 /// (`baked_case_matches_js_i_flag` and `unicode_fold_partners_are_not_matches`
 /// pin the behaviour from both sides).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn rule_is_case_insensitive(rule: &Rule) -> bool {
     matches!(rule.id, "slack-app-token" | "private-key")
 }
@@ -372,6 +374,7 @@ pub fn scan_for_secrets(content: &str) -> Vec<SecretMatch> {
 
 /// Human-readable label for a gitleaks rule ID; unknown IDs fall back to
 /// kebab-to-Title. Mirrors `getSecretLabel`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_secret_label(rule_id: &str) -> String {
     rule_id_to_label(rule_id)
 }
@@ -393,6 +396,7 @@ pub fn team_mem_secret_error(matches: &[SecretMatch]) -> String {
 /// One team-memory file the sync walk refused to upload. Mirrors the
 /// `SkippedSecretFile` shape in `src/services/teamMemorySync/types.ts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SkippedSecretFile {
     pub path: String,
     pub rule_id: String,
@@ -405,6 +409,7 @@ pub struct SkippedSecretFile {
 /// FIRST (an oversized file is skipped without any secret report), then the
 /// secret scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum UploadChoice {
     /// Include the file's content in the upload payload.
     Include,
@@ -420,6 +425,7 @@ pub enum UploadChoice {
 /// Decide one file's fate. `name` is the directory entry's basename, `rel_path`
 /// is the forward-slashed path relative to the team-memory root (legacy does
 /// `relative(teamDir, fullPath).replaceAll('\\', '/')`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn team_mem_upload_choice(
     name: &str,
     rel_path: &str,
@@ -445,6 +451,7 @@ pub fn team_mem_upload_choice(
 
 /// The legacy debug line for a skipped file, verbatim, since log-grep parity
 /// depends on the exact text (`index.ts` `logForDebugging` calls).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn team_mem_skip_log_line(choice: &UploadChoice, max_file_size_bytes: u64) -> Option<String> {
     match choice {
         UploadChoice::Include => None,

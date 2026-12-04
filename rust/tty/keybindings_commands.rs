@@ -1,4 +1,4 @@
-//! Command handlers for keybindings management.
+﻿//! Command handlers for keybindings management.
 //!
 //! Integration points for `/keybindings` commands:
 //! - `/keybindings` or `/keybindings help` - Show help panel
@@ -18,6 +18,7 @@ use crate::tty::keybindings;
 use crate::tty::keybindings_presets::PresetScheme;
 
 /// Handle `/keybindings` command family.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn handle_keybindings_command(args: &str) -> Result<KeybindingsAction> {
     let trimmed = args.trim();
 
@@ -47,6 +48,7 @@ pub fn handle_keybindings_command(args: &str) -> Result<KeybindingsAction> {
 
 /// Action to take after parsing a keybindings command.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum KeybindingsAction {
     /// Show the keybindings help panel.
     ShowHelp,
@@ -57,6 +59,7 @@ pub enum KeybindingsAction {
 }
 
 /// Apply a preset by writing it to the user's keybindings.json file.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn apply_preset(preset: PresetScheme) -> Result<PathBuf> {
     let path = keybindings::keybindings_path()
         .ok_or_else(|| anyhow::anyhow!("Cannot determine keybindings.json path"))?;
@@ -68,6 +71,7 @@ pub fn apply_preset(preset: PresetScheme) -> Result<PathBuf> {
 }
 
 /// Reset keybindings by removing the user config file.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn reset_keybindings() -> Result<Option<PathBuf>> {
     let Some(path) = keybindings::keybindings_path() else {
         return Ok(None);

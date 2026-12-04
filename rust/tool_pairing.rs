@@ -1,4 +1,4 @@
-
+﻿
 //! Repair tool_use / tool_result pairing before a request goes to the provider.
 //!
 //! Port of `ensureToolResultPairing` (`src/utils/messages.ts:5138-5400`), which
@@ -101,6 +101,7 @@ pub struct PairingRepair {
 }
 
 impl PairingRepair {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn any(&self) -> bool {
         self.deduped_tool_uses > 0
             || self.synthesized_results > 0
@@ -138,6 +139,7 @@ fn answered_tool_use_id(block: &ContentBlock) -> Option<&str> {
 }
 
 /// The ids of the `tool_use` blocks this assistant message carries, in order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn tool_use_ids(message: &RichMessage) -> Vec<String> {
     message
         .content

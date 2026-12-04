@@ -1,4 +1,4 @@
-//! Session-list model and formatters, ported from `src/components/MessageSelector.tsx`
+﻿//! Session-list model and formatters, ported from `src/components/MessageSelector.tsx`
 //! (the `/rewind` message picker, 831 lines).
 //!
 //! This is the **non-interactive core**: the two exported pure helpers the
@@ -326,6 +326,7 @@ fn is_tool_use_result_message(message: &BridgeMessage) -> bool {
 /// a `text` block with `None` reads as empty, and `Blocks` with no
 /// `tool_use`/non-empty-`text` is skipped — including the empty-blocks case,
 /// where `some` is false and execution reaches `continue`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn messages_after_are_only_synthetic(messages: &[BridgeMessage], from_index: usize) -> bool {
     // `from_index + 1` would overflow for `usize::MAX`; the scan past the end
     // must read as "nothing follows", so saturate instead of panicking.

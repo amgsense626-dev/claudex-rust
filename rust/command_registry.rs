@@ -1,4 +1,4 @@
-
+﻿
 //! Built-in and project-local slash command discovery. Markdown commands and
 //! skills render prompts; neither executes Markdown or shell substitutions.
 use crate::commands::{BUILTIN_COMMANDS, CommandSpec, CommandType, SlashGates, find_command};
@@ -128,6 +128,7 @@ impl CommandContext {
     /// An API key pointed at a gateway / OpenAI-compatible / Gemini endpoint:
     /// `console` availability is false, so `/fast` and `/install-github-app`
     /// disappear exactly as legacy's `isFirstPartyAnthropicBaseUrl()` arm does.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn external_custom_endpoint() -> Self {
         Self {
             console_available: false,
@@ -720,6 +721,7 @@ impl McpPromptCommand {
 
     /// Legacy `getPromptForCommand` only ever maps argument words onto declared
     /// names, so a prompt with no declared arguments takes none.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn accepts_arguments(&self) -> bool {
         !self.arg_names.is_empty()
     }
@@ -837,6 +839,7 @@ pub fn lookup(name: &str) -> Option<(&'static CommandSpec, Availability)> {
     Some((command, Availability::Ready))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn available_names() -> impl Iterator<Item = &'static str> {
     let context = CommandContext::current();
     BUILTIN_COMMANDS
@@ -854,11 +857,13 @@ pub fn available_names() -> impl Iterator<Item = &'static str> {
 /// (`src/commands.ts:356-359`) enumerates — names *and* aliases — for the
 /// current gating state, so a missing alias or a command that should have been
 /// filtered out both show up here rather than only at dispatch time.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn advertised_names_and_aliases() -> Vec<&'static str> {
     advertised_names_for(&CommandContext::current())
 }
 
 /// [`advertised_names_and_aliases`] against an explicit runtime context.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn advertised_names_for(context: &CommandContext) -> Vec<&'static str> {
     let mut names = BUILTIN_COMMANDS
         .iter()
@@ -964,6 +969,7 @@ Do not create verifiers for ordinary unit tests or typechecking. Do not install 
 
 /// The legacy `/init` command is a model prompt, not a local file-write
 /// success path. The interactive questionnaire variant remains separate.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn init_prompt() -> &'static str {
     r#"Please analyze this codebase and create or improve a CLAUDE.md file for future Claude Code sessions.
 
@@ -1101,6 +1107,7 @@ fn format_release_notes(notes: &[(String, Vec<String>)]) -> String {
 
 /// Return fresh slash suggestions for a partially typed command. Matching is
 /// case-sensitive, consistent with dispatch, and aliases are included once.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn suggestions(project: &Path, prefix: &str) -> Vec<DiscoveredCommand> {
     suggestions_with_plugins(project, prefix, &[])
 }
@@ -1150,6 +1157,7 @@ pub fn suggestions_in(
 /// exact-name escape hatch for a hidden command, the shorter-prefix
 /// preference, the usage tiebreak and the grouped bare-`/` order come from the
 /// generator below.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn suggestions_from_catalog(
     commands: &[DiscoveredCommand],
     prefix: &str,
@@ -1157,6 +1165,7 @@ pub(crate) fn suggestions_from_catalog(
     suggestions_from_catalog_for(&CommandContext::current(), commands, prefix)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn suggestions_from_catalog_for(
     context: &CommandContext,
     commands: &[DiscoveredCommand],
@@ -1174,6 +1183,7 @@ fn suggestions_from_catalog_for(
 /// includes the `(alias)` spelling when the query matched an alias, `tag` is
 /// reserved for legacy's workflow source, and `description` already carries
 /// `formatDescriptionWithSource`'s `(bundled)` / `(plugin)` suffix.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn suggestion_rows_from_catalog(
     commands: &[DiscoveredCommand],
     prefix: &str,
@@ -1201,6 +1211,7 @@ fn suggestion_rows_from_catalog_for(
 }
 
 /// Build the typeahead rows for a project under the live runtime context.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn suggestion_rows(
     project: &Path,
     prefix: &str,
@@ -1210,6 +1221,7 @@ pub fn suggestion_rows(
 }
 
 /// Build the typeahead rows under an explicit runtime context.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn suggestion_rows_in(
     context: &CommandContext,
     project: &Path,
@@ -2031,6 +2043,7 @@ pub fn generate_command_suggestions(
 
 /// `getBestCommandMatch` (`commandSuggestions.ts:164`): the first prefix match
 /// in ranked order, as `(suffix, full_command)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_best_command_match(
     partial_command: &str,
     commands: &[DiscoveredCommand],
@@ -2099,6 +2112,7 @@ pub fn catalog(project: &Path) -> Vec<DiscoveredCommand> {
 }
 
 /// [`catalog`] against an explicit runtime context.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn catalog_in(context: &CommandContext, project: &Path) -> Vec<DiscoveredCommand> {
     catalog_with_plugins_in(context, project, &[])
 }
@@ -2160,6 +2174,7 @@ pub fn catalog_with_plugins_in(
 /// caller and only the project command ancestors, so a test can point the
 /// catalog at throwaway homes and still see the real precedence without reading
 /// the operator's config directories.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn catalog_from(
     project: &Path,
     plugin_dirs: &[PathBuf],
@@ -2173,6 +2188,7 @@ pub(crate) fn catalog_from(
     )
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn catalog_from_in(
     context: &CommandContext,
     project: &Path,
@@ -2315,6 +2331,7 @@ fn claim_command(claimed: &mut HashSet<String>, command: &mut DiscoveredCommand)
 /// Built-in local commands are intentionally excluded. This keeps `/skills`
 /// focused on the markdown and plugin prompt components that the legacy
 /// command exposes, while retaining the same deterministic catalog ordering.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn skill_listing(project: &Path) -> String {
     skill_listing_with_plugins(project, &[])
 }
@@ -2387,6 +2404,7 @@ pub(crate) fn lookup_in_with_plugins_from(
 
 /// Expand a user-invocable project skill through the shared skill loader.
 /// `allowed-tools` remains metadata for the integration permission layer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn expand_skill(project: &Path, name: &str, args: &str) -> Result<Option<String>> {
     expand_skill_with_plugins(project, name, args, &[])
 }
@@ -2396,6 +2414,7 @@ pub fn expand_skill(project: &Path, name: &str, args: &str) -> Result<Option<Str
 /// The root list comes from [`crate::skills::skill_roots`] so this path, the
 /// `/` dispatcher and the model-facing `Skill` tool cannot disagree about where
 /// a skill lives. [`expand_skill_from_roots`] is the injectable half.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn expand_skill_with_plugins(
     project: &Path,
     name: &str,
@@ -2407,6 +2426,7 @@ pub fn expand_skill_with_plugins(
 }
 
 /// [`expand_skill_with_plugins`] with the discovery roots supplied by the caller.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn expand_skill_from_roots(
     roots: &[PathBuf],
     project: &Path,
@@ -2477,6 +2497,7 @@ pub fn discover_commands(project: &Path) -> Vec<DiscoveredCommand> {
 /// every non-project root withheld, so a test does not depend on the operator's
 /// real home or config directories. The walk itself is
 /// [`crate::markdown_config::project_dirs_with_subdir`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn discover_commands_in(project: &Path, home: Option<&Path>) -> Vec<DiscoveredCommand> {
     // Legacy's walk is bounded by home as the user root and by the git
     // boundary above the repository (`markdownConfigLoader.ts:244-285`); the
@@ -2536,6 +2557,7 @@ const PLUGIN_COMMAND_FALLBACK: &str = "Plugin command";
 /// Prompt-only Markdown commands declared by installed project-local plugins.
 /// A plugin component is scanned only inside its canonical plugin root, with
 /// the same bounded parser as project commands; activation never runs code.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn discover_plugin_commands(project: &Path) -> Vec<DiscoveredCommand> {
     discover_plugin_commands_with_dirs(project, &[])
 }
@@ -2740,6 +2762,7 @@ fn is_markdown_file(path: &Path) -> bool {
 
 /// Re-discover and re-read the file on every invocation, rather than trusting
 /// cached metadata or accepting an unverified path from the user.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn expand_command(project: &Path, name: &str, args: &str) -> Result<Option<String>> {
     expand_command_with_plugins(project, name, args, &[], None)
 }
@@ -2918,6 +2941,7 @@ fn read_markdown(
     ))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn discover_plugin_skills(project: &Path) -> Vec<DiscoveredCommand> {
     discover_plugin_skills_with_dirs(project, &[])
 }
@@ -2998,6 +3022,7 @@ pub(crate) fn discover_skills_from_roots(roots: &[PathBuf]) -> Vec<DiscoveredCom
     commands
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_bridge_safe(command: &CommandSpec) -> bool {
     match command.kind {
         CommandType::LocalJsx => false,
@@ -3006,6 +3031,7 @@ pub fn is_bridge_safe(command: &CommandSpec) -> bool {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_remote_safe(command: &CommandSpec) -> bool {
     matches!(command.name, "session" | "exit" | "clear" | "help")
 }
@@ -3202,6 +3228,7 @@ pub fn is_advertised_for(command: &CommandSpec, is_ant_user: bool) -> bool {
 /// registered for lookup. `USER_TYPE` is read per call, so an internal user sees
 /// exactly what legacy's ant branch sees; the build-time half has no runtime
 /// signal and stays hidden.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_advertised(command: &CommandSpec) -> bool {
     is_advertised_for(command, crate::skills::is_ant_user())
 }
@@ -3279,16 +3306,19 @@ pub fn is_legacy_hidden(name: &str) -> bool {
 /// which is exactly the pair of filters the legacy consumers above apply. It
 /// never affects callability: dispatch resolves built-ins through [`lookup`],
 /// which reads the unfiltered registry.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_shown_to_user_for(command: &CommandSpec, is_ant_user: bool) -> bool {
     is_advertised_for(command, is_ant_user) && !is_legacy_hidden(command.name)
 }
 
 /// [`is_shown_to_user_for`] with the live `USER_TYPE`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_shown_to_user(command: &CommandSpec) -> bool {
     CommandContext::current().is_visible(command)
 }
 
 /// [`is_shown_to_user`] against an explicit runtime context.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_shown_to_user_in(command: &CommandSpec, context: &CommandContext) -> bool {
     context.is_visible(command)
 }

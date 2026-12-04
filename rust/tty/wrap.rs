@@ -1,4 +1,4 @@
-//! Ink's word-wrapping primitive: the port of `Bun.wrapAnsi`, which is what
+﻿//! Ink's word-wrapping primitive: the port of `Bun.wrapAnsi`, which is what
 //! `src/ink/wrapAnsi.ts` selects whenever Bun is the runtime (it is) and what
 //! `src/ink/wrap-text.ts` calls for `textWrap: 'wrap'` (`trim: false`) and
 //! `'wrap-trim'` (`trim: true`), always with `hard: true`.
@@ -85,6 +85,7 @@ pub(crate) fn wrap(text: &str, columns: usize) -> String {
 
 /// `wrapAnsi(text, maxWidth, {trim: true, hard: true})` — Ink's
 /// `textWrap: 'wrap-trim'`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn wrap_trim(text: &str, columns: usize) -> String {
     wrap_ansi(
         text,

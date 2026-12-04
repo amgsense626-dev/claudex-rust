@@ -1,4 +1,4 @@
-
+﻿
 use anyhow::{Result, bail};
 
 use crate::command_registry::{self, Availability};
@@ -70,11 +70,13 @@ pub fn headless_command_name(input: &str) -> Option<&str> {
 }
 
 /// Return dynamic slash suggestions without executing a command.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn suggestions(prefix: &str) -> Result<Vec<command_registry::DiscoveredCommand>> {
     suggestions_in(&std::env::current_dir()?, prefix)
 }
 
 /// Injectable suggestion lookup used by terminal frontends and tests.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn suggestions_in(
     project: &std::path::Path,
     prefix: &str,
@@ -230,6 +232,7 @@ pub enum Action {
     CommandStderr(String),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn dispatch(input: &str, session_id: Option<&str>) -> Result<Action> {
     let project = std::env::current_dir()?;
     dispatch_in_with_plugins(input, session_id, &project, &[])
@@ -254,6 +257,7 @@ pub(crate) fn wave_state(session_id: Option<&str>) -> Result<crate::commands::Sl
     Ok(state)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn dispatch_in(input: &str, session_id: Option<&str>, project: &std::path::Path) -> Result<Action> {
     dispatch_in_with_plugins(input, session_id, project, &[])
 }
@@ -758,6 +762,7 @@ fn dispatch_with_roots(
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn command_listing(project: &std::path::Path) -> Result<String> {
     command_listing_with_plugins(project, &[])
 }

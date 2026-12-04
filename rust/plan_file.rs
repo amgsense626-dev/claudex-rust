@@ -1,4 +1,4 @@
-//! The text-mode `/plan` command and its editor handoff.
+﻿//! The text-mode `/plan` command and its editor handoff.
 //!
 //! `rust/plans.rs` owns the plan-file store: directory resolution, slug
 //! spelling, read/write, resume restore and fork copy. This module is the
@@ -284,6 +284,7 @@ pub trait EditorHandoff {
 /// Records what would have been launched, exactly as `openFileInExternalEditor`
 /// would receive it.
 #[derive(Default, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RecordingHandoff {
     pub targets: Vec<PathBuf>,
 }

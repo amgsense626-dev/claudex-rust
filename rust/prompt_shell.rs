@@ -1,4 +1,4 @@
-
+﻿
 //! `executeShellCommandsInPrompt` (`src/utils/promptShellExecution.ts`): the
 //! `!` expansion a slash command, skill or plugin command body goes through
 //! before the text becomes a prompt.
@@ -97,6 +97,7 @@ impl ShellMatch {
 
 /// `executeShellCommandsInPrompt`'s selection half: PowerShell only when the
 /// frontmatter asked for it *and* the runtime gate allows it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn shell_for(frontmatter: Option<&str>, power_shell_enabled: bool) -> PromptShell {
     if frontmatter == Some("powershell") && power_shell_enabled {
         PromptShell::PowerShell
@@ -395,6 +396,7 @@ pub(crate) struct BashToolRunner {
 }
 
 impl BashToolRunner {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub(crate) fn new(root: &Path) -> Self {
         Self::new_with_shell(root, PromptShell::Bash, false)
     }

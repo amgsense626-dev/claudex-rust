@@ -1,4 +1,4 @@
-//! Ports of the legacy read-only / command-shape validators.
+﻿//! Ports of the legacy read-only / command-shape validators.
 //!
 //! Legacy sources (the TypeScript tree is the behavioural spec):
 //!
@@ -133,6 +133,7 @@ impl CommandConfig {
 /// Options bag of `validateFlags`.
 pub struct ValidateFlagsOptions<'a> {
     pub command_name: Option<&'a str>,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub raw_command: Option<&'a str>,
     pub xargs_target_commands: Option<&'a [&'a str]>,
 }
@@ -418,6 +419,7 @@ fn contains_forward_slash_unc(text: &str) -> bool {
 // Shared git flag groups.
 // ============================================================================
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GIT_REF_SELECTION_FLAGS: &[(&str, FlagArgType)] = &[
     ("--all", FlagArgType::None),
     ("--branches", FlagArgType::None),
@@ -425,6 +427,7 @@ const GIT_REF_SELECTION_FLAGS: &[(&str, FlagArgType)] = &[
     ("--remotes", FlagArgType::None),
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GIT_DATE_FILTER_FLAGS: &[(&str, FlagArgType)] = &[
     ("--since", FlagArgType::Str),
     ("--after", FlagArgType::Str),
@@ -432,6 +435,7 @@ const GIT_DATE_FILTER_FLAGS: &[(&str, FlagArgType)] = &[
     ("--before", FlagArgType::Str),
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GIT_LOG_DISPLAY_FLAGS: &[(&str, FlagArgType)] = &[
     ("--oneline", FlagArgType::None),
     ("--graph", FlagArgType::None),
@@ -441,11 +445,13 @@ const GIT_LOG_DISPLAY_FLAGS: &[(&str, FlagArgType)] = &[
     ("--relative-date", FlagArgType::None),
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GIT_COUNT_FLAGS: &[(&str, FlagArgType)] = &[
     ("--max-count", FlagArgType::Number),
     ("-n", FlagArgType::Number),
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GIT_STAT_FLAGS: &[(&str, FlagArgType)] = &[
     ("--stat", FlagArgType::None),
     ("--numstat", FlagArgType::None),
@@ -454,11 +460,13 @@ const GIT_STAT_FLAGS: &[(&str, FlagArgType)] = &[
     ("--name-status", FlagArgType::None),
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GIT_COLOR_FLAGS: &[(&str, FlagArgType)] = &[
     ("--color", FlagArgType::None),
     ("--no-color", FlagArgType::None),
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GIT_PATCH_FLAGS: &[(&str, FlagArgType)] = &[
     ("--patch", FlagArgType::None),
     ("-p", FlagArgType::None),
@@ -467,6 +475,7 @@ const GIT_PATCH_FLAGS: &[(&str, FlagArgType)] = &[
     ("-s", FlagArgType::None),
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GIT_AUTHOR_FILTER_FLAGS: &[(&str, FlagArgType)] = &[
     ("--author", FlagArgType::Str),
     ("--committer", FlagArgType::Str),

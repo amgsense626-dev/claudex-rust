@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/utils/computerUse/win32/` and the pure parts of
 //! `src/utils/computerUse/platforms/win32.ts`.
 //!
@@ -152,6 +152,7 @@ pub fn is_send_keys_modifier(lower_name: &str) -> bool {
 }
 
 /// `platforms/win32.ts` and `platforms/linux.ts` share this modifier set.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_modifier_key(lower_name: &str) -> bool {
     matches!(
         lower_name,
@@ -189,6 +190,7 @@ pub enum AppType {
 }
 
 impl AppType {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             AppType::Excel => "excel",
@@ -326,6 +328,7 @@ pub fn find_children_script(parent_hwnd: i64) -> String {
 
 /// `ScreenshotResult` (`platforms/types.ts:21-25`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ScreenshotResult {
     pub base64: String,
     pub width: i64,
@@ -335,6 +338,7 @@ pub struct ScreenshotResult {
 /// `platforms/win32.ts:parseCaptureOutput` — the `width,height,base64` line
 /// `windowCapture.ts` prints. `NOT_FOUND` and `INVALID_SIZE` are the two
 /// sentinel returns; a missing or empty component is also `None`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_capture_output(raw: &str) -> Option<ScreenshotResult> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "NOT_FOUND" || trimmed == "INVALID_SIZE" {
@@ -421,6 +425,7 @@ fn js_char_code_at(ch: char) -> i64 {
 }
 
 /// `windowMessage.ts:sendChar`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn send_char_script(hwnd: i64, ch: char) -> String {
     format!(
         "{WINMSG_TYPE}\n[WinMsg]::SendMessage([IntPtr]{hwnd}, [WinMsg]::WM_CHAR, [IntPtr]{}, [IntPtr]0)\n",
@@ -504,6 +509,7 @@ pub fn send_click_script(hwnd: i64, x: i64, y: i64, right: bool) -> String {
 }
 
 /// `windowMessage.ts:sendEnter`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn send_enter_script(hwnd: i64) -> String {
     format!(
         "{WINMSG_TYPE}\n[WinMsg]::SendMessage([IntPtr]{hwnd}, [WinMsg]::WM_CHAR, [IntPtr]13, [IntPtr]0)\n"
@@ -708,11 +714,13 @@ pub fn open_word_script(file_path: &str) -> String {
 }
 
 /// `comWord.ts:readText` — `Write-Output $doc.Content.Text`, nothing else.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_text_script(file_path: &str) -> String {
     wrap_word_script("\n    Write-Output $doc.Content.Text\n", Some(file_path))
 }
 
 /// `comWord.ts:insertText` — `Paragraphs.Item(index).Range.InsertBefore(text)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn insert_text_script(file_path: &str, para_index: i64, text: &str) -> String {
     let body = format!(
         "\n    $doc.Paragraphs.Item({para_index}).Range.InsertBefore('{}')\n",
@@ -725,6 +733,7 @@ pub fn insert_text_script(file_path: &str, para_index: i64, text: &str) -> Strin
 /// duplicate range first, then replaces every one; `wdReplaceOne=1` reports 1
 /// only when `Execute` found something. Both arms print `{"count":N}` and a
 /// failure prints `{"count":0}`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn find_replace_script(
     file_path: &str,
     find: &str,
@@ -792,6 +801,7 @@ try {{
 /// `comWord.ts:insertTable`'s PowerShell data literal: one `,@(...)` per row,
 /// every cell single-quoted and escaped, rows joined with the source's
 /// `\n    `.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn word_table_data_literal(data: &[Vec<String>]) -> String {
     data.iter()
         .map(|row| {
@@ -807,6 +817,7 @@ pub fn word_table_data_literal(data: &[Vec<String>]) -> String {
 
 /// `comWord.ts:insertTable` — a table appended after `EndKey(6)` and filled
 /// cell by cell from the data literal.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn insert_table_script(file_path: &str, rows: i64, cols: i64, data: &[Vec<String>]) -> String {
     let body = format!(
         r#"
@@ -828,6 +839,7 @@ pub fn insert_table_script(file_path: &str, rows: i64, cols: i64, data: &[Vec<St
 /// `comWord.ts:saveWord` — no destination (or the same one) is a plain
 /// open/save with the shared envelope; a different destination is
 /// `$doc.SaveAs(newPath)` and does not call `$doc.Save()`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn save_word_script(file_path: &str, save_path: Option<&str>) -> String {
     match save_path {
         Some(path) if path != file_path => wrap_word_script_with_ok(
@@ -839,6 +851,7 @@ pub fn save_word_script(file_path: &str, save_path: Option<&str>) -> String {
 }
 
 /// `comWord.ts:saveAsPdf` — `wdFormatPDF = 17`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn save_as_pdf_script(file_path: &str, pdf_path: &str) -> String {
     wrap_word_script_with_ok(
         &format!("$doc.SaveAs2('{}', 17)", ps_escape(pdf_path)),
@@ -928,6 +941,7 @@ pub fn parse_word_doc_info(raw: &str) -> WordDocInfo {
 
 /// `comWord.ts:findReplace`'s `parseJsonOutput<{count:number}>(raw,
 /// {count:0}).count`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_word_count(raw: &str) -> i64 {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -941,6 +955,7 @@ pub fn parse_word_count(raw: &str) -> i64 {
 
 /// `comWord.ts:openWord`, live over the [`Shell`] seam. The source has no error
 /// arm: `runPs` returns stdout and a failed parse is the empty document.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn open_word(shell: &dyn Shell, file_path: &str) -> WordDocInfo {
     parse_word_doc_info(&ps(shell, &open_word_script(file_path)))
 }
@@ -961,17 +976,20 @@ pub fn open_word_checked(shell: &dyn Shell, file_path: &str) -> Result<WordDocIn
 }
 
 /// `comWord.ts:readText`, live over the [`Shell`] seam.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_word_text(shell: &dyn Shell, file_path: &str) -> String {
     ps(shell, &read_text_script(file_path))
 }
 
 /// `comWord.ts:insertText`, live over the [`Shell`] seam.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn insert_text(shell: &dyn Shell, file_path: &str, para_index: i64, text: &str) -> bool {
     parse_word_ok(&ps(shell, &insert_text_script(file_path, para_index, text)))
 }
 
 /// `comWord.ts:findReplace`, live over the [`Shell`] seam. `replace_all`
 /// defaults to `true`, matching `replaceAll !== false ? 2 : 1`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn find_replace(
     shell: &dyn Shell,
     file_path: &str,
@@ -986,6 +1004,7 @@ pub fn find_replace(
 }
 
 /// `comWord.ts:insertTable`, live over the [`Shell`] seam.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn insert_table(
     shell: &dyn Shell,
     file_path: &str,
@@ -1000,11 +1019,13 @@ pub fn insert_table(
 }
 
 /// `comWord.ts:saveWord`, live over the [`Shell`] seam.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn save_word(shell: &dyn Shell, file_path: &str, save_path: Option<&str>) -> bool {
     parse_word_ok(&ps(shell, &save_word_script(file_path, save_path)))
 }
 
 /// `comWord.ts:saveAsPdf`, live over the [`Shell`] seam.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn save_as_pdf(shell: &dyn Shell, file_path: &str, pdf_path: &str) -> bool {
     parse_word_ok(&ps(shell, &save_as_pdf_script(file_path, pdf_path)))
 }
@@ -1047,12 +1068,14 @@ pub fn excel_cleanup_script(has_workbook: bool) -> String {
 /// `comExcel.ts:resolveSheet`'s `sheet: string | number` — a 1-based sheet
 /// index or an exact sheet name.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ExcelSheet {
     Index(i64),
     Name(String),
 }
 
 impl ExcelSheet {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn name(name: impl Into<String>) -> Self {
         Self::Name(name.into())
     }
@@ -1078,6 +1101,7 @@ impl From<String> for ExcelSheet {
 
 /// `comExcel.ts:resolveSheet` — `$wb.Sheets.Item(<index>)` or
 /// `$wb.Sheets.Item('<escaped name>')`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_sheet_script(var_name: &str, sheet: &ExcelSheet) -> String {
     match sheet {
         ExcelSheet::Index(index) => format!("${var_name} = $wb.Sheets.Item({index})"),
@@ -1151,6 +1175,7 @@ pub struct ExcelInfo {
 /// `JSON.stringify` and hands the literal to `ConvertFrom-Json`; `None` inside
 /// a range row is JSON `null`, which the write loop skips.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ExcelWriteValue {
     Bool(bool),
     Number(f64),
@@ -1160,6 +1185,7 @@ pub enum ExcelWriteValue {
 impl ExcelWriteValue {
     /// `JSON.stringify`'s scalar output. `NaN`/`±Infinity` stringify to `null`
     /// in JS, so they do too here.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> String {
         match self {
             Self::Bool(flag) => flag.to_string(),
@@ -1255,6 +1281,7 @@ try {{
 
 /// `comExcel.ts:readCell` — `Value2`, printed as `null` when empty, otherwise
 /// as one compact JSON scalar.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_cell_script(file_path: &str, sheet: &ExcelSheet, row: i64, col: i64) -> String {
     format!(
         r#"
@@ -1277,6 +1304,7 @@ try {{
 
 /// `comExcel.ts:readRange` — read a rectangle row by row, using `__NULL__` for
 /// an empty cell and `,@($row)` so `ConvertTo-Json` keeps the row boundaries.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_range_script(
     file_path: &str,
     sheet: &ExcelSheet,
@@ -1314,6 +1342,7 @@ try {{
 
 /// `comExcel.ts:writeCell` — one `Value2` assignment from a JSON literal, then
 /// `$wb.Save()`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_cell_script(
     file_path: &str,
     sheet: &ExcelSheet,
@@ -1343,6 +1372,7 @@ try {{
 }
 
 /// `JSON.stringify`-shaped `[[...],[...]]` for [`write_range_script`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn json_range_data(data: &[Vec<Option<ExcelWriteValue>>]) -> String {
     let rows: Vec<String> = data
         .iter()
@@ -1364,6 +1394,7 @@ fn json_range_data(data: &[Vec<Option<ExcelWriteValue>>]) -> String {
 /// `comExcel.ts:writeRange` — one JSON payload parsed into `$data`, then a
 /// double loop that writes numbers as `[double]` and everything else as
 /// `[string]`, skipping `null`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_range_script(
     file_path: &str,
     sheet: &ExcelSheet,
@@ -1406,6 +1437,7 @@ try {{
 }
 
 /// `comExcel.ts:setFormula` — assign `.Formula`, then save.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_formula_script(
     file_path: &str,
     sheet: &ExcelSheet,
@@ -1436,6 +1468,7 @@ try {{
 
 /// `comExcel.ts:saveExcel` — `SaveAs` when a destination is given, otherwise
 /// `Save` in place.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn save_excel_script(file_path: &str, save_path: Option<&str>) -> String {
     let save_command = match save_path {
         Some(path) => format!("$wb.SaveAs('{}')", ps_escape(path)),
@@ -1564,6 +1597,7 @@ fn json_i64(value: Option<&serde_json::Value>, default: i64) -> i64 {
 
 /// `comExcel.ts:readCell`'s `raw === 'null' || raw === '' ? null :
 /// JSON.parse(raw)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_cell_output(raw: &str) -> Result<Option<CellValue>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "null" {
@@ -1581,6 +1615,7 @@ pub fn parse_cell_output(raw: &str) -> Result<Option<CellValue>, String> {
 /// `comExcel.ts:readRange`'s parse: an empty stdout is `[]`; a flat array is
 /// PowerShell's unrolled single row, so it is wrapped back into a row; the
 /// `__NULL__` sentinel becomes `None`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_range_output(raw: &str) -> Result<Vec<Vec<Option<CellValue>>>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1632,6 +1667,7 @@ pub fn open_excel(shell: &dyn Shell, file_path: &str) -> Result<ExcelInfo, Strin
 }
 
 /// `comExcel.ts:readCell`, live over the [`Shell`] seam.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_cell(
     shell: &dyn Shell,
     file_path: &str,
@@ -1645,6 +1681,7 @@ pub fn read_cell(
 
 /// `comExcel.ts:readRange`, live over the [`Shell`] seam.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_range(
     shell: &dyn Shell,
     file_path: &str,
@@ -1662,6 +1699,7 @@ pub fn read_range(
 }
 
 /// `comExcel.ts:writeCell`, live over the [`Shell`] seam.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_cell(
     shell: &dyn Shell,
     file_path: &str,
@@ -1675,6 +1713,7 @@ pub fn write_cell(
 }
 
 /// `comExcel.ts:writeRange`, live over the [`Shell`] seam.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_range(
     shell: &dyn Shell,
     file_path: &str,
@@ -1691,6 +1730,7 @@ pub fn write_range(
 }
 
 /// `comExcel.ts:setFormula`, live over the [`Shell`] seam.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_formula(
     shell: &dyn Shell,
     file_path: &str,
@@ -1707,6 +1747,7 @@ pub fn set_formula(
 }
 
 /// `comExcel.ts:saveExcel`, live over the [`Shell`] seam.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn save_excel(
     shell: &dyn Shell,
     file_path: &str,
@@ -1740,6 +1781,7 @@ impl Win32Office {
         open_excel(&*self.shell, file_path)
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn read_cell(
         &self,
         file_path: &str,
@@ -1886,6 +1928,7 @@ impl Win32Office {
 /// `ocr.ts:OcrLine.bounds` — the union of the line's word rects, cast to `int`
 /// by the script.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct OcrBounds {
     pub x: i64,
     pub y: i64,
@@ -1895,6 +1938,7 @@ pub struct OcrBounds {
 
 /// `ocr.ts:OcrLine`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct OcrLine {
     pub text: String,
     pub bounds: OcrBounds,
@@ -1902,6 +1946,7 @@ pub struct OcrLine {
 
 /// `ocr.ts:OcrResult`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct OcrResult {
     pub text: String,
     pub lines: Vec<OcrLine>,
@@ -1910,6 +1955,7 @@ pub struct OcrResult {
 
 impl OcrResult {
     /// `ocr.ts:emptyResult`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn empty(language: &str) -> Self {
         Self {
             text: String::new(),
@@ -1929,6 +1975,7 @@ impl Default for OcrResult {
 /// WinRT decode -> `OcrEngine.RecognizeAsync` pipeline. Coordinate formatting
 /// matches JS template interpolation (`String(number)`); the language tag is
 /// PowerShell-single-quote-escaped, which the source does not do.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn ocr_region_script(x: f64, y: f64, w: f64, h: f64, lang: &str) -> String {
     let lang = ps_escape(lang);
     format!(
@@ -2037,6 +2084,7 @@ try {{
 
 /// `ocr.ts:buildGetWindowRectScript` — `FindWindow(null, title)` then
 /// `GetWindowRect`, printed as `x,y,w,h` or one of the two sentinels.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_window_rect_script(window_title: &str) -> String {
     let escaped = ps_escape(window_title);
     format!(
@@ -2069,6 +2117,7 @@ public class WinRect {{
 /// `ocr.ts:ocrWindow`'s rect parse — `NOT_FOUND`, `INVALID_SIZE`, an empty
 /// line, a non-four-part line, or a zero/NaN width or height all mean "no
 /// rectangle", exactly as the source's `if (!w || !h)` test.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_window_rect(raw: &str) -> Option<(f64, f64, f64, f64)> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed == "NOT_FOUND" || trimmed == "INVALID_SIZE" {
@@ -2088,6 +2137,7 @@ pub fn parse_window_rect(raw: &str) -> Option<(f64, f64, f64, f64)> {
 
 /// `ocr.ts:parseOcrOutput` — empty or malformed JSON is the empty result; a
 /// missing field takes the source's fallback.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_ocr_output(raw: &str, lang: &str) -> OcrResult {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2140,6 +2190,7 @@ pub fn parse_ocr_output(raw: &str, lang: &str) -> OcrResult {
 /// `en-US`; a non-positive width or height returns the empty result without
 /// running anything, exactly as the source's `if (w <= 0 || h <= 0) return
 /// emptyResult(language)` does.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn ocr_region(
     shell: &dyn Shell,
     x: f64,
@@ -2159,6 +2210,7 @@ pub fn ocr_region(
 /// `ocr.ts:ocrWindow`, live over the [`Shell`] seam: resolve the window rect
 /// first, then OCR that region. A missing/invalid window is the empty result
 /// with the requested language.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn ocr_window(shell: &dyn Shell, window_title: &str, lang: Option<&str>) -> OcrResult {
     let language = lang.unwrap_or("en-US");
     let raw = ps(shell, &get_window_rect_script(window_title));
@@ -2170,6 +2222,7 @@ pub fn ocr_window(shell: &dyn Shell, window_title: &str, lang: Option<&str>) -> 
 
 /// JS `String(number)` for the values a script interpolates: `NaN` and
 /// infinities keep their JS spelling and `-0` prints as `0`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_number_text(number: f64) -> String {
     if number.is_nan() {
         "NaN".to_owned()
@@ -2186,6 +2239,7 @@ fn js_number_text(number: f64) -> String {
 
 /// JS `Number(text)` for the window-rect fields: empty is `0`, an unparseable
 /// field is `NaN` (which the caller treats as "no rectangle" only for w/h).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_number(text: &str) -> f64 {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -2232,11 +2286,13 @@ pub fn unmark_bound_script(hwnd: i64) -> String {
 }
 
 /// `windowBorder.ts:setBorderColor`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_border_color_script(hwnd: i64, r: u8, g: u8, b: u8) -> String {
     format!("{DWM_TYPES}; [CuDwm]::SetBorderColor([IntPtr]{hwnd}, {r}, {g}, {b})")
 }
 
 /// `windowBorder.ts` success is the printed `0` (S_OK).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn dwm_ok(raw: &str) -> bool {
     raw.trim() == "0"
 }
@@ -2246,6 +2302,7 @@ pub fn dwm_ok(raw: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// `platforms/linux.ts` `KEY_MAP` — xdotool key names.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn linux_key_map(name: &str) -> String {
     match name.to_ascii_lowercase().as_str() {
         "return" | "enter" => "Return".to_owned(),
@@ -2291,6 +2348,7 @@ pub fn linux_key_map(name: &str) -> String {
 /// `platforms/linux.ts` `input.keys()` — the combo string for
 /// `xdotool key`, or `None` when there is no final (non-modifier) key, in
 /// which case legacy returns early without running anything.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn linux_key_combo(parts: &[String]) -> Option<String> {
     let mut modifiers: Vec<String> = Vec::new();
     let mut final_key: Option<String> = None;
@@ -2309,6 +2367,7 @@ pub fn linux_key_combo(parts: &[String]) -> Option<String> {
 
 /// `platforms/linux.ts` `input.scroll()` — the xdotool button and repeat
 /// count, or `None` when the rounded amount is zero (legacy runs nothing).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn linux_scroll(amount: f64, vertical: bool) -> Option<(String, i64)> {
     let btn = if vertical {
         if amount >= 0.0 { "5" } else { "4" }
@@ -2326,6 +2385,7 @@ pub fn linux_scroll(amount: f64, vertical: bool) -> Option<(String, i64)> {
 }
 
 /// `platforms/linux.ts` `mouseButtonNum`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn linux_mouse_button(button: &str) -> &'static str {
     match button {
         "left" => "1",
@@ -2338,12 +2398,14 @@ pub fn linux_mouse_button(button: &str) -> &'static str {
 /// `NAME connected [primary] WxH+X+Y` line per display, or `None` for
 /// non-display lines. Indexing is the caller's `idx++`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LinuxDisplay {
     pub width: i64,
     pub height: i64,
 }
 
 /// Parse one `xrandr --query` line.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_xrandr_line(line: &str) -> Option<LinuxDisplay> {
     let mut parts = line.split_whitespace();
     let _name = parts.next()?;
@@ -2368,6 +2430,7 @@ pub fn parse_xrandr_line(line: &str) -> Option<LinuxDisplay> {
 }
 
 /// `platforms/linux.ts` — the fallback when xrandr parses to nothing.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const LINUX_FALLBACK_DISPLAY: LinuxDisplay = LinuxDisplay {
     width: 1920,
     height: 1080,
@@ -2375,6 +2438,7 @@ pub const LINUX_FALLBACK_DISPLAY: LinuxDisplay = LinuxDisplay {
 
 /// `platforms/linux.ts` `display.getSize()` selection: the matching display,
 /// else the first; the caller substitutes the fallback when the list is empty.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn linux_display_for<'a>(
     displays: &'a [LinuxDisplay],
     display_id: Option<i64>,
@@ -2393,6 +2457,7 @@ pub fn linux_display_for<'a>(
 
 /// One installed app (`.desktop` file).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LinuxInstalledApp {
     pub id: String,
     pub display_name: String,
@@ -2402,6 +2467,7 @@ pub struct LinuxInstalledApp {
 /// Parse one `.desktop` file's content. `None` when it is hidden
 /// (`NoDisplay=true`) or has no `Name=`. The `Exec=` first token is the path,
 /// as in the source's `exec.split(/\s+/)[0]`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_desktop_file(filepath: &str, content: &str) -> Option<LinuxInstalledApp> {
     let mut name: Option<String> = None;
     let mut exec: Option<String> = None;
@@ -2449,6 +2515,7 @@ pub fn parse_desktop_file(filepath: &str, content: &str) -> Option<LinuxInstalle
 
 /// `platforms/darwin.ts` `apps.listRunning()` mapping — the Swift API has no
 /// PID, so the platform shim reports 0.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn darwin_running_handle(
     bundle_id: Option<&str>,
     display_name: Option<&str>,
@@ -2462,6 +2529,7 @@ pub fn darwin_running_handle(
 
 /// `platforms/darwin.ts` `findWindowByTitle` — first running window whose
 /// title *contains* the needle (the Swift API has no direct search).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn find_window_by_title<'a>(
     windows: &'a [(String, i64, String)],
     title: &str,
@@ -2791,6 +2859,7 @@ impl Win32Backend {
     /// back-end would have on a machine where Office is not installed. `apps.open`
     /// reports [`OFFICE_UNAVAILABLE`] for Excel/Word instead of binding a file
     /// nothing can read.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn without_office(shell: Arc<dyn Shell>) -> Self {
         Self {
             shell,
@@ -3356,6 +3425,7 @@ pub fn bind_file(file_path: &str, app_type: AppType) {
 }
 
 /// `platforms/win32.ts:unbindWindow`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn unbind_window(shell: &dyn Shell) {
     if let Some(prev) = get_bound_hwnd() {
         let _ = ps(shell, &unmark_bound_script(prev));

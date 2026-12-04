@@ -1,4 +1,4 @@
-
+﻿
 //! Shell execution tools (Bash, PowerShell) and the bounded process runner they
 //! share with the search tools.
 
@@ -48,7 +48,9 @@ const BASH_MAX_OUTPUT_UPPER_LIMIT: usize = 150_000;
 /// `search_tools`, `lsp_tool`), which pass their own explicit timeouts to
 /// `run_bounded`. Tool calls take the legacy budgets from
 /// [`effective_timeout_ms`], not these.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) const BASH_TIMEOUT: Duration = Duration::from_secs(15);
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) const POWERSHELL_TIMEOUT: Duration = Duration::from_secs(30);
 const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `head -n 1000` in `getUserSnapshotContent` (`ShellSnapshot.ts:238,243-244,
@@ -803,6 +805,7 @@ fn snapshot_integrations_with_ripgrep(
 /// Resolve the integrations from an injected config, so the alias arm and the
 /// already-resolved `argv0` arm are both reachable without touching the
 /// process environment.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn snapshot_integrations_from(
     config: &crate::ripgrep::Config,
     rg_argv0: Option<&str>,
@@ -1534,6 +1537,7 @@ pub fn clear_sandbox_gate() {
 
 /// Hand the gate a wrapper for the sandbox runtime. Without one the decision
 /// is only observed, never acted on.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_sandbox_wrapper(wrapper: fn(&str) -> Result<Command>) {
     if let Ok(mut state) = SANDBOX_GATE.lock() {
         state.wrapper = Some(wrapper);
@@ -1933,6 +1937,7 @@ pub(crate) fn run_bounded_progress(
 /// [`run_bounded`] that also tees both streams into `output_path` — the
 /// foreground shell tool's task output file. The in-memory prefix stays capped
 /// at [`STREAM_LIMIT`]; the file receives everything up to the 5 GiB task cap.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn run_bounded_with_output_file(
     command: Command,
     cancelled: &impl Fn() -> bool,
@@ -2275,6 +2280,7 @@ fn session_data_dir() -> Option<std::path::PathBuf> {
 /// `interpretCommandResult` exempts `grep`/`rg`/`find`/`diff`/`test`/`[` exit 1.
 /// A failed result is returned as an error so the dispatcher marks the tool
 /// result as failed.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn execute(
     workspace: &mut Workspace,
     name: &str,
@@ -2299,6 +2305,7 @@ struct PreparedShell {
 /// spawned into, and the directory a foreground over-threshold output is
 /// copied into. A call that asks for the background without a registry is an
 /// error rather than a silent foreground run.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn execute_with_background(
     workspace: &mut Workspace,
     name: &str,
@@ -2331,6 +2338,7 @@ pub(crate) fn execute_with_background(
 /// use, while `LocalTools::try_execute` (`rust/tools/mod.rs`) calls the data
 /// variant so legacy's `Out` can ride on `ToolResult::data`.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn execute_with_background_progress(
     workspace: &mut Workspace,
     name: &str,
@@ -3577,13 +3585,16 @@ fn trim_shell_output(text: &str) -> String {
 
 /// `MAX_SHELL_COMPLETIONS` (`shellCompletion.ts:12`): the number of rows the
 /// typeahead receives (bash pipes through `head`, zsh uses `[1,15]`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_SHELL_COMPLETIONS: usize = 15;
 
 /// `SHELL_COMPLETION_TIMEOUT_MS` (`shellCompletion.ts:13`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const SHELL_COMPLETION_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// `ShellCompletionType` (`shellCompletion.ts:17`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ShellCompletionType {
     Command,
     Variable,
@@ -3592,6 +3603,7 @@ pub enum ShellCompletionType {
 
 /// `InputContext` (`shellCompletion.ts:19-22`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ShellCompletionContext {
     pub prefix: String,
     pub completion_type: ShellCompletionType,
@@ -3600,6 +3612,7 @@ pub struct ShellCompletionContext {
 /// `SuggestionItem` after `getShellCompletions` adds the input snapshot
 /// (`shellCompletion.ts:243-250`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ShellCompletionSuggestion {
     pub id: String,
     pub display_text: String,
@@ -3608,11 +3621,13 @@ pub struct ShellCompletionSuggestion {
 }
 
 /// `COMMAND_OPERATORS` + `isCommandOperator` (`shellCompletion.ts:14,26-35`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_completion_command_operator(token: &ShellToken) -> bool {
     matches!(token, ShellToken::Op(op) if matches!(op.as_str(), "|" | "||" | "&&" | ";"))
 }
 
 /// `getCompletionTypeFromPrefix` (`shellCompletion.ts:40-52`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn completion_type_from_prefix(prefix: &str) -> ShellCompletionType {
     if prefix.starts_with('$') {
         return ShellCompletionType::Variable;
@@ -3626,6 +3641,7 @@ fn completion_type_from_prefix(prefix: &str) -> ShellCompletionType {
 /// `/\$[a-zA-Z_][a-zA-Z0-9_]*$/` (`shellCompletion.ts:110`): the trailing
 /// variable reference, checked before shell parsing so a `$` never reaches the
 /// tokenizer as an unterminated quote.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn trailing_variable_prefix(text: &str) -> Option<String> {
     let trailing: String = text
         .chars()
@@ -3644,6 +3660,7 @@ fn trailing_variable_prefix(text: &str) -> Option<String> {
 }
 
 /// `parseInputContext` (`shellCompletion.ts:105-181`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_input_context(input: &str, cursor_offset: usize) -> ShellCompletionContext {
     let before_cursor: String = input.chars().take(cursor_offset).collect();
 
@@ -3721,6 +3738,7 @@ pub fn parse_input_context(input: &str, cursor_offset: usize) -> ShellCompletion
 }
 
 /// `getBashCompletionCommand` (`shellCompletion.ts:186-203`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn bash_completion_command(prefix: &str, completion_type: ShellCompletionType) -> String {
     match completion_type {
         ShellCompletionType::Variable => format!(
@@ -3738,6 +3756,7 @@ fn bash_completion_command(prefix: &str, completion_type: ShellCompletionType) -
 }
 
 /// `getZshCompletionCommand` (`shellCompletion.ts:208-225`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn zsh_completion_command(prefix: &str, completion_type: ShellCompletionType) -> String {
     match completion_type {
         ShellCompletionType::Variable => format!(
@@ -3757,6 +3776,7 @@ fn zsh_completion_command(prefix: &str, completion_type: ShellCompletionType) ->
 
 /// `getCompletionsForShell`'s command selection (`shellCompletion.ts:229-252`):
 /// `None` for every shell type outside bash/zsh.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn shell_completion_command(
     shell_type: &str,
     prefix: &str,
@@ -3771,6 +3791,7 @@ pub fn shell_completion_command(
 
 /// `getShellType` (`localInstaller.ts:156-162`): `$SHELL` naming decides the
 /// dialect; anything else is `unknown` and yields no completions.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn shell_type_from_shell_path(shell: Option<&str>) -> &'static str {
     let shell = shell.unwrap_or("");
     if shell.contains("zsh") {
@@ -3786,6 +3807,7 @@ pub fn shell_type_from_shell_path(shell: Option<&str>) -> &'static str {
 
 /// Run one completion command through the configured POSIX shell with legacy's
 /// one-second budget. Failures are silent (`shellCompletion.ts:253-255`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn run_completion_command(command: &str) -> Option<String> {
     let shell = find_suitable_shell()?;
     let mut process = Command::new(&shell);
@@ -3801,6 +3823,7 @@ fn run_completion_command(command: &str) -> Option<String> {
 
 /// [`shell_completions_with`]'s runner seam: production execs the shell, tests
 /// hand back fixed output so no compgen call leaves the process.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn shell_completions_with(
     input: &str,
     cursor_offset: usize,
@@ -3835,6 +3858,7 @@ pub fn shell_completions_with(
 /// `getShellCompletions` (`shellCompletion.ts:260-275`), the TUI typeahead's
 /// entry point: dialect from `$SHELL`, execution through the resolved shell,
 /// and every failure swallowed into an empty list.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn shell_completions(input: &str, cursor_offset: usize) -> Vec<ShellCompletionSuggestion> {
     let shell_type = shell_type_from_shell_path(env::var("SHELL").ok().as_deref());
     if shell_type != "bash" && shell_type != "zsh" {

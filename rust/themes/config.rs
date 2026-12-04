@@ -1,9 +1,10 @@
-//! Theme configuration structures
+﻿//! Theme configuration structures
 
 use serde::{Deserialize, Serialize};
 
 /// Complete theme configuration including colors, fonts, and spacing
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ThemeConfig {
     /// Theme name (e.g., "dark", "solarized-dark", "nord")
     pub name: String,
@@ -20,6 +21,7 @@ pub struct ThemeConfig {
 
 /// Font configuration
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FontConfig {
     /// Font family (terminal default if empty)
     pub family: String,
@@ -47,6 +49,7 @@ impl Default for FontConfig {
 
 /// Spacing and layout configuration
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SpacingConfig {
     /// Padding around main content (rows)
     pub padding: u16,
@@ -74,6 +77,7 @@ impl Default for SpacingConfig {
 
 impl ThemeConfig {
     /// Load theme from settings
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn from_settings() -> Self {
         // Try to load from config file, fall back to default
         Self::load_from_config().unwrap_or_else(|_| Self::default())

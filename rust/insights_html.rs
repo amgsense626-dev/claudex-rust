@@ -1,4 +1,4 @@
-
+﻿
 //! The provider-free HTML half of `/insights`.
 //!
 //! Legacy's `generateHtmlReport` (`src/commands/insights.ts:1947-2646`) renders
@@ -340,6 +340,7 @@ const CSS: &str = "\
 
 /// The provider-free page: the aggregate only, with every narrative and facet
 /// section named as not generated. [`render_html_with_insights`] adds them.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn render_html(data: &AggregatedData) -> String {
     render_html_with_insights(data, None, &[])
 }

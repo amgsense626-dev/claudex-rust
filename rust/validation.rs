@@ -1,4 +1,4 @@
-
+﻿
 use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
 
@@ -498,6 +498,7 @@ fn resolved_lexical_path(path: &Path) -> PathBuf {
 /// legacy's raw `startsWith('--sdk-url')` scan even for an empty value. The
 /// caller-visible seam stays the `Options` struct plus the real stdout
 /// tty-ness, matching `main.rs::session_is_non_interactive`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_non_interactive_session(options: &Options) -> bool {
     is_non_interactive_session_with_stdout(options, std::io::stdout().is_terminal())
 }

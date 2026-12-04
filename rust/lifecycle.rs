@@ -1,4 +1,4 @@
-
+﻿
 //! Process, daemon, background-session, and shutdown lifecycle primitives.
 //!
 //! The module deliberately keeps orchestration out of signal handlers and out of
@@ -213,6 +213,7 @@ fn process_is_alive(pid: u32) -> bool {
 /// - terminal title: `ESC]0; BEL` (legacy `CLEAR_TERMINAL_TITLE`,
 ///   `osc.ts:450`; suppressed when `CLAUDE_CODE_DISABLE_TERMINAL_TITLE`
 ///   is truthy, per `gracefulShutdown.ts:123-131`)
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn graceful_terminal_restore_sequence() -> &'static [u8] {
     b"\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1049l\x1b[?2004l\x1b[?25h\x1b]9;4;0\x07\x1b]0;\x07"
 }
@@ -260,6 +261,7 @@ pub fn graceful_terminal_restore_sequence() -> &'static [u8] {
 ///    `process.title = ''` on win32 at `:127`, gated by
 ///    `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` at `:125`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum GracefulTerminalStep {
     DisableMouse,
     InkUnmount,
@@ -275,6 +277,7 @@ pub enum GracefulTerminalStep {
 
 /// The steps the graceful-shutdown terminal restore performs, in order.
 /// See [`GracefulTerminalStep`] for the per-step legacy provenance.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn graceful_terminal_restore_plan() -> [GracefulTerminalStep; 10] {
     use GracefulTerminalStep::*;
     [
@@ -296,6 +299,7 @@ pub fn graceful_terminal_restore_plan() -> [GracefulTerminalStep; 10] {
 /// if the user opted out of title changes, the exit path does not clear
 /// their existing title either (`gracefulShutdown.ts:123-131`). Pure so
 /// the gate is assertable without an env-mutating test.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn should_clear_terminal_title(disable_value: Option<&str>) -> bool {
     !disable_value.is_some_and(env_flag_truthy)
 }
@@ -303,6 +307,7 @@ fn should_clear_terminal_title(disable_value: Option<&str>) -> bool {
 /// Legacy's `isEnvTruthy` (`src/utils/envUtils.ts`): `1`, `true`, `yes`,
 /// `on` (case-insensitive) are truthy; everything else, including empty,
 /// `0`, and `false`, is falsy. Matches `env_flag_debug`'s list above.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn env_flag_truthy(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -317,6 +322,7 @@ fn env_flag_truthy(value: &str) -> bool {
 /// (`gracefulShutdown.ts:132-135` swallows write errors the same way, and
 /// `forceExit` at `:193-232` falls back to SIGKILL when `process.exit()`
 /// throws `EIO` on a dead TTY).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_graceful_terminal_restore(out: &mut impl Write, armed: bool, is_terminal: bool) {
     if !armed || !is_terminal {
         return;
@@ -417,6 +423,7 @@ impl ShutdownController {
         CancellationToken::from_shutdown_state(Arc::clone(&self.state))
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn token(&self) -> CancellationToken {
         self.cancellation_token()
     }
@@ -430,6 +437,7 @@ pub struct CancellationToken {
 }
 
 impl CancellationToken {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -652,6 +660,7 @@ impl DaemonLease {
         &self.info
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -717,6 +726,7 @@ impl ManagedChild {
         self.child.id()
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn label(&self) -> &str {
         &self.label
     }
@@ -1080,6 +1090,7 @@ impl BackgroundSessionRegistry {
         unreachable!("worker registry update retry loop always returns")
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn remove(&self, id: &str) -> Result<()> {
         validate_lifecycle_id(id)?;
         let _lock = RegistryLock::acquire(self.lock_path(id))?;
@@ -1895,6 +1906,7 @@ fn force_terminate(pid: u32) -> Result<()> {
 /// `null`, and integer-like object keys are not hoisted ahead of insertion
 /// order. Measured against live V8 in
 /// `.tmp-vim-probe/chromeq2/ORACLE.md` (cases D1-D9).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_chrome_frame(input: &mut impl Read) -> Result<Option<crate::chrome::JsValue>> {
     match crate::chrome::read_chrome_frame_bytes(input) {
         Ok(body) => {
@@ -1921,6 +1933,7 @@ pub fn read_chrome_frame(input: &mut impl Read) -> Result<Option<crate::chrome::
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_chrome_frame(output: &mut impl Write, value: &crate::chrome::JsValue) -> Result<()> {
     if !matches!(value, crate::chrome::JsValue::Object(_)) {
         bail!("Chrome native message must be a JSON object");
@@ -2449,6 +2462,7 @@ pub fn remove_git_worktree_forced(
 /// `--tmux` is POSIX-only in legacy; the Windows port never probes for tmux.
 /// The user-facing refusal (colour, `Error:` prefix) is rendered by the
 /// `TmuxRefusal` path in `main.rs`; this helper only carries the message.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn ensure_tmux_supported() -> Result<()> {
     bail!("--tmux is not supported on Windows")
 }
@@ -2512,29 +2526,35 @@ pub fn requested_reason() -> Option<ShutdownReason> {
 // ---------------------------------------------------------------------------
 
 /// `backgroundHousekeeping.ts:26` -- recurring cleanup every 24 hours.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const RECURRING_CLEANUP_INTERVAL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// `backgroundHousekeeping.ts:29` -- very slow operations start ten minutes
 /// after startup.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const VERY_SLOW_OPS_DELAY_MS: u64 = 10 * 60 * 1000;
 
 /// `backgroundHousekeeping.ts:46-48` -- an interaction in the last minute
 /// defers the slow operations again.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INTERACTION_QUIET_WINDOW_MS: i64 = 60 * 1000;
 
 /// `backgroundHousekeeping.ts:44-75`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum HousekeepingOp {
     CleanupOldMessageFiles,
     CleanupOldVersions,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SlowOpDecision {
     Defer,
     Run(HousekeepingOp),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_defer_very_slow_ops(
     is_interactive: bool,
     last_interaction_ms: i64,
@@ -2546,6 +2566,7 @@ pub fn should_defer_very_slow_ops(
 /// The two slow operations run in order, with the message sweep once per
 /// session (`needsCleanup` in legacy).
 #[derive(Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BackgroundHousekeeping {
     needs_cleanup: bool,
 }
@@ -2557,6 +2578,7 @@ impl Default for BackgroundHousekeeping {
 }
 
 impl BackgroundHousekeeping {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self {
             needs_cleanup: true,
@@ -2585,14 +2607,17 @@ impl BackgroundHousekeeping {
 }
 
 /// `backgroundHousekeeping.ts:85` -- recurring cleanup is ant-only.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn recurring_cleanup_enabled(user_type: Option<&str>) -> bool {
     user_type == Some("ant")
 }
 
 /// `cleanup.ts:22` -- the default retention window.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_CLEANUP_PERIOD_DAYS: u64 = 30;
 
 /// `cleanup.ts:25-30` -- `Date.now() - cleanupPeriodDays * 86_400_000`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn cleanup_cutoff_ms(now_ms: i64, cleanup_period_days: Option<u64>) -> i64 {
     let days = cleanup_period_days.unwrap_or(DEFAULT_CLEANUP_PERIOD_DAYS);
     now_ms - (days as i64) * 24 * 60 * 60 * 1000
@@ -2600,9 +2625,12 @@ pub fn cleanup_cutoff_ms(now_ms: i64, cleanup_period_days: Option<u64>) -> i64 {
 
 /// `gracefulShutdown.ts:418-429` -- the failsafe scales with the SessionEnd
 /// hook budget but never drops below five seconds.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SHUTDOWN_FAILSAFE_MIN_MS: u64 = 5000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SHUTDOWN_FAILSAFE_HEADROOM_MS: u64 = 3500;
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn shutdown_failsafe_timeout_ms(session_end_timeout_ms: u64) -> u64 {
     (session_end_timeout_ms + SHUTDOWN_FAILSAFE_HEADROOM_MS).max(SHUTDOWN_FAILSAFE_MIN_MS)
 }
@@ -2612,9 +2640,11 @@ pub fn shutdown_failsafe_timeout_ms(session_end_timeout_ms: u64) -> u64 {
 // ---------------------------------------------------------------------------
 
 /// `sdkEventQueue.ts:74` -- drop-oldest cap.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SDK_EVENT_QUEUE_CAPACITY: usize = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SdkTaskStatus {
     Completed,
     Failed,
@@ -2622,6 +2652,7 @@ pub enum SdkTaskStatus {
 }
 
 impl SdkTaskStatus {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Completed => "completed",
@@ -2632,6 +2663,7 @@ impl SdkTaskStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SdkSessionState {
     Idle,
     Running,
@@ -2639,6 +2671,7 @@ pub enum SdkSessionState {
 }
 
 impl SdkSessionState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Idle => "idle",
@@ -2649,6 +2682,7 @@ impl SdkSessionState {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SdkUsage {
     pub total_tokens: u64,
     pub tool_uses: u64,
@@ -2657,6 +2691,7 @@ pub struct SdkUsage {
 
 /// One legacy `SdkEvent`; the optional fields mirror the per-variant shapes.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SdkEvent {
     pub subtype: String,
     pub task_id: Option<String>,
@@ -2674,6 +2709,7 @@ pub struct SdkEvent {
 }
 
 impl SdkEvent {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn task_started(task_id: impl Into<String>, description: impl Into<String>) -> Self {
         Self {
             subtype: "task_started".to_string(),
@@ -2766,6 +2802,7 @@ impl SdkEvent {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SdkEventEnvelope {
     pub event: SdkEvent,
     pub uuid: String,
@@ -2775,12 +2812,14 @@ pub struct SdkEventEnvelope {
 /// `sdkEventQueue.ts:75-101` -- only headless sessions enqueue; the TUI never
 /// drains, so it must never accumulate.
 #[derive(Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SdkEventQueue {
     non_interactive: bool,
     events: VecDeque<SdkEvent>,
 }
 
 impl SdkEventQueue {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(non_interactive: bool) -> Self {
         Self {
             non_interactive,
@@ -2884,6 +2923,7 @@ impl LifecycleExitCode {
         self as i32
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn is_ok(self) -> bool {
         matches!(self, Self::Ok)
     }
@@ -2914,6 +2954,7 @@ impl LifecycleCommandOutcome {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_ok(&self) -> bool {
         self.exit_code.is_ok()
     }
@@ -2947,6 +2988,7 @@ pub enum DaemonStatus {
 }
 
 impl DaemonStatus {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn lease(&self) -> Option<&DaemonLeaseInfo> {
         match self {
             Self::Running(info) => Some(info),
@@ -3457,6 +3499,7 @@ pub fn worktree_status(repository: &Path) -> Result<Vec<String>> {
 /// `status`, `add`, and `remove` are implemented; `--tmux` is reported as
 /// unsupported rather than silently ignored. The `commands.rs` slash-command
 /// handler delegates here for the same semantics.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn worktree_subcommand(repository: &Path, argv: &[String]) -> Result<LifecycleCommandOutcome> {
     if argv
         .iter()
@@ -3571,6 +3614,7 @@ pub const SESSION_INGRESS_SECRET_PREFIX: &str = "sk-ant-si-";
 /// `decodeWorkSecret` — base64url JSON with a version, a non-empty ingress
 /// token, and an API base URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct WorkSecret {
     pub session_ingress_token: String,
     pub api_base_url: String,
@@ -3580,6 +3624,7 @@ pub struct WorkSecret {
     pub claims: serde_json::Value,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn decode_work_secret(secret: &str) -> Result<WorkSecret> {
     // The secret is the base64url payload itself (types.ts:29); the
     // `sk-ant-si-` prefix belongs to bearer-token strings and is NOT stripped
@@ -3622,6 +3667,7 @@ pub fn decode_work_secret(secret: &str) -> Result<WorkSecret> {
 
 /// JS `parsed.version === 1`: any JSON number whose float value is exactly 1
 /// (`1`, `1.0`, `1e0` are the same number after `JSON.parse`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn work_secret_version_is_one(object: &serde_json::Map<String, serde_json::Value>) -> bool {
     object.get("version").and_then(serde_json::Value::as_f64) == Some(1.0)
 }
@@ -3629,6 +3675,7 @@ fn work_secret_version_is_one(object: &serde_json::Map<String, serde_json::Value
 /// The value leg of `` `Unsupported work secret version: ${parsed.version}` ``:
 /// the version when an object carries the key, else the literal `unknown`
 /// (which is also what a payload that is not an object reports).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn work_secret_version_text(parsed: &serde_json::Value) -> String {
     match parsed.as_object().and_then(|object| object.get("version")) {
         Some(version) => js_display(version),
@@ -3638,6 +3685,7 @@ fn work_secret_version_text(parsed: &serde_json::Value) -> String {
 
 /// JS `String(value)` over the JSON subset, for the one authored error message
 /// whose interpolated value the legacy template literal stringifies.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_display(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::Null => "null".to_owned(),
@@ -3661,6 +3709,7 @@ fn js_display(value: &serde_json::Value) -> String {
 /// JS number-to-string: integral values print without a decimal point (and
 /// `-0` prints as `0`). Magnitudes at or above 1e21 use exponent notation in
 /// JS (`1e+21`) but print in full here; no real version value reaches that.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn number_to_js_string(number: &serde_json::Number) -> String {
     let Some(float) = number.as_f64() else {
         return number.to_string();
@@ -3674,6 +3723,7 @@ fn number_to_js_string(number: &serde_json::Number) -> String {
 
 /// `buildSdkUrl` — localhost talks straight to session-ingress over `ws://` and
 /// `/v2/`; production goes through Envoy over `wss://` with `/v1/`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_sdk_url(api_base_url: &str, session_id: &str) -> String {
     let localhost = api_base_url.contains("localhost") || api_base_url.contains("127.0.0.1");
     let protocol = if localhost { "ws" } else { "wss" };
@@ -3691,6 +3741,7 @@ pub fn build_sdk_url(api_base_url: &str, session_id: &str) -> String {
 }
 
 /// `buildCCRv2SdkUrl` — an HTTP(S) base the child derives SSE and worker paths from.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_ccr_v2_sdk_url(api_base_url: &str, session_id: &str) -> String {
     format!(
         "{}/v1/code/sessions/{session_id}",
@@ -3701,6 +3752,7 @@ pub fn build_ccr_v2_sdk_url(api_base_url: &str, session_id: &str) -> String {
 /// `sameSessionId` — tagged IDs carry the same UUID under a different prefix
 /// (`session_*` for the compat layer, `cse_*` for the work queue), so a bridge
 /// must not reject its own session as foreign.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn same_session_id(a: &str, b: &str) -> bool {
     if a == b {
         return true;
@@ -3715,11 +3767,14 @@ pub fn same_session_id(a: &str, b: &str) -> bool {
     a_body.encode_utf16().count() >= 4 && a_body == b_body
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const COMPAT_SESSION_TAG: &str = "session_";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INFRA_SESSION_TAG: &str = "cse_";
 
 /// `toCompatSessionId` — re-tag `cse_*` to `session_*` for the v1 compat
 /// endpoints. A no-op for other IDs, and a no-op when the shim gate is off.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_compat_session_id(id: &str, shim_enabled: bool) -> String {
     let Some(body) = id.strip_prefix(INFRA_SESSION_TAG) else {
         return id.to_owned();
@@ -3731,6 +3786,7 @@ pub fn to_compat_session_id(id: &str, shim_enabled: bool) -> String {
 }
 
 /// `toInfraSessionId` — the inverse, for calls below the compat layer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_infra_session_id(id: &str) -> String {
     match id.strip_prefix(COMPAT_SESSION_TAG) {
         Some(body) => format!("{INFRA_SESSION_TAG}{body}"),
@@ -3768,17 +3824,23 @@ pub fn decode_jwt_expiry(token: &str) -> Option<f64> {
 }
 
 /// Token refresh timings from `jwtUtils.ts`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TOKEN_REFRESH_BUFFER_MS: u64 = 5 * 60 * 1000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FALLBACK_REFRESH_INTERVAL_MS: u64 = 30 * 60 * 1000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_REFRESH_FAILURES: u32 = 3;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const REFRESH_RETRY_DELAY_MS: u64 = 60_000;
 /// Floor so a server-supplied `expires_in` smaller than the refresh buffer
 /// cannot turn the poll loop into a tight spin.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MIN_REFRESH_DELAY_MS: u64 = 30_000;
 
 /// What the caller's timer should do next. The bridge owns the real timer and
 /// the network call; this module owns the arithmetic and the failure policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum RefreshDecision {
     /// The token is not a decodable JWT: keep whatever timer is already armed.
     KeepExisting,
@@ -3791,6 +3853,7 @@ pub enum RefreshDecision {
 /// `schedule()` — delay from a JWT's absolute `exp` claim. A non-decodable
 /// token keeps the existing timer, and so does a falsy `exp` of 0 (legacy
 /// `if (!expiry)`); an expiry at or inside the buffer window fires immediately.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn refresh_decision_for_token(token: &str, now_ms: u64, buffer_ms: u64) -> RefreshDecision {
     let Some(expiry_s) = decode_jwt_expiry(token) else {
         return RefreshDecision::KeepExisting;
@@ -3810,6 +3873,7 @@ pub fn refresh_decision_for_token(token: &str, now_ms: u64, buffer_ms: u64) -> R
 }
 
 /// `scheduleFromExpiresIn()` — delay from a relative TTL, with the 30 s floor.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn refresh_decision_for_expires_in(
     expires_in_s: u64,
     now_ms: u64,
@@ -3823,12 +3887,14 @@ pub fn refresh_decision_for_expires_in(
 /// Per-session refresh bookkeeping: one generation per session (so an in-flight
 /// async refresh can detect that it was superseded) and a capped failure count.
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TokenRefreshState {
     generations: std::collections::BTreeMap<String, u64>,
     failures: std::collections::BTreeMap<String, u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum RefreshAttempt {
     /// Run the refresh: the token is still current and we have (or will get) one.
     Proceed,
@@ -3840,6 +3906,7 @@ pub enum RefreshAttempt {
 
 impl TokenRefreshState {
     /// `nextGeneration` — invalidates any in-flight refresh for the session.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn bump_generation(&mut self, session_id: &str) -> u64 {
         let next = self.generations.get(session_id).copied().unwrap_or(0) + 1;
         self.generations.insert(session_id.to_owned(), next);
@@ -3905,6 +3972,7 @@ impl TokenRefreshState {
 
 /// `DEFAULT_POLL_CONFIG` plus the GrowthBook schema bounds from `pollConfig.ts`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PollIntervalConfig {
     pub poll_interval_ms_not_at_capacity: u64,
     pub poll_interval_ms_at_capacity: u64,
@@ -3939,6 +4007,7 @@ impl Default for PollIntervalConfig {
 /// trusted config is worse than the default: one bad field disables the
 /// fat-finger floor for every field, and the at-capacity liveness refinements
 /// exist to stop a tight poll loop against the server's auth path.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_poll_config(raw: Option<&serde_json::Value>) -> PollIntervalConfig {
     let Some(object) = raw.and_then(serde_json::Value::as_object) else {
         return PollIntervalConfig::default();
@@ -4030,6 +4099,7 @@ pub fn parse_poll_config(raw: Option<&serde_json::Value>) -> PollIntervalConfig 
     config
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 enum PollSlot<'a> {
     Seek(&'a mut u64),
     ZeroOrFloor(&'a mut u64),
@@ -4037,6 +4107,7 @@ enum PollSlot<'a> {
     Positive(&'a mut u64),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn log_poll_config_rejected(field: &str, value: u64) {
     // The legacy path logs through GrowthBook analytics; keeping the reason on
     // stderr under CLAUDE_DEBUG matches how the rest of this build reports
@@ -4058,6 +4129,7 @@ fn env_flag_debug() -> bool {
 /// `FlushGate` — queue message writes while the initial history flush is in
 /// flight, so new messages cannot interleave with the replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FlushGate<T> {
     active: bool,
     pending: Vec<T>,
@@ -4075,6 +4147,7 @@ impl<T> Default for FlushGate<T> {
 }
 
 impl<T> FlushGate<T> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -4139,6 +4212,7 @@ impl<T> FlushGate<T> {
 
 /// JS truthiness over the JSON subset: absent, `null`, `false`, `0`/`-0` and
 /// `""` are falsy; empty arrays and objects are truthy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn json_truthy(value: Option<&serde_json::Value>) -> bool {
     match value {
         None | Some(serde_json::Value::Null) => false,
@@ -4153,6 +4227,7 @@ fn json_truthy(value: Option<&serde_json::Value>) -> bool {
 /// truthy content that is neither a string nor an array is carried verbatim
 /// (probe: `content: 5` and `content: {x:1}` come back unchanged).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum InboundContent {
     Text(String),
     Blocks(Vec<serde_json::Value>),
@@ -4161,6 +4236,7 @@ pub enum InboundContent {
 
 /// Result of `extractInboundMessageFields` (inboundMessages.ts:21-40).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct InboundMessageFields {
     pub content: InboundContent,
     pub uuid: Option<String>,
@@ -4170,6 +4246,7 @@ pub struct InboundMessageFields {
 /// legacy `undefined`: non-user type, or missing/falsy content — the empty
 /// string is falsy and skipped, the empty array is skipped by its own check
 /// (probe). `uuid` qualifies only as a string; the empty string is kept.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_inbound_message_fields(msg: &serde_json::Value) -> Option<InboundMessageFields> {
     if msg.get("type").and_then(serde_json::Value::as_str) != Some("user") {
         return None;
@@ -4197,6 +4274,7 @@ pub fn extract_inbound_message_fields(msg: &serde_json::Value) -> Option<Inbound
 /// base64 source has a FALSY `media_type` — absent, `null`, `""`, `0` or
 /// `false` all count, while a truthy non-string such as `42` leaves the block
 /// alone (probe).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_malformed_base64_image(block: &serde_json::Value) -> bool {
     if block.get("type").and_then(serde_json::Value::as_str) != Some("image") {
         return false;
@@ -4216,6 +4294,7 @@ fn is_malformed_base64_image(block: &serde_json::Value) -> bool {
 /// `{type, media_type, data}` (camelCase `mediaType` and any other source keys
 /// are dropped, the payload data is preserved verbatim), every other element is
 /// carried over unchanged.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn normalize_image_blocks(blocks: &[serde_json::Value]) -> Option<Vec<serde_json::Value>> {
     if !blocks.iter().any(is_malformed_base64_image) {
         return None;
@@ -4264,6 +4343,7 @@ pub fn normalize_image_blocks(blocks: &[serde_json::Value]) -> Option<Vec<serde_
 /// (each element ToNumber, then `& 255` — probe: `[255,216,255,224]` detects
 /// jpeg); anything else makes `Buffer.from` throw, which legacy catches and
 /// turns into `image/png` (probe: number, boolean, and object data).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn detect_image_media_type(data: Option<&serde_json::Value>) -> &'static str {
     match data {
         Some(serde_json::Value::String(text)) => {
@@ -4291,6 +4371,7 @@ fn detect_image_media_type(data: Option<&serde_json::Value>) -> &'static str {
 /// schema keeps; unknown keys are stripped and one invalid element fails the
 /// whole array (probe: `[{good}, {missing file_name}]` -> `[]`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct InboundAttachment {
     pub file_uuid: String,
     pub file_name: String,
@@ -4300,6 +4381,7 @@ pub struct InboundAttachment {
 /// and `[]` for anything that is not `{file_attachments: [{file_uuid,
 /// file_name}]}` — a non-object message, a missing/null/non-array field, or a
 /// single bad element.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_inbound_attachments(msg: &serde_json::Value) -> Vec<InboundAttachment> {
     let Some(items) = msg
         .get("file_attachments")
@@ -4326,6 +4408,7 @@ pub fn extract_inbound_attachments(msg: &serde_json::Value) -> Vec<InboundAttach
 /// The basename step of `sanitizeFileName` (inboundAttachments.ts:56):
 /// `path.basename`, which is the win32 flavor on Windows — both separators
 /// split, trailing separators strip, and `..` survives as `..` (probe).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn file_name_component(path: &str) -> String {
     let is_separator = |character: char| character == '/' || character == '\\';
     let trimmed = path.trim_end_matches(is_separator);
@@ -4340,6 +4423,7 @@ fn file_name_component(path: &str) -> String {
 /// The replacement regex runs per UTF-16 code unit, so an astral emoji
 /// contributes two underscores (probe: `émoji😀.png` -> `_moji__.png`). The
 /// name comes from the network, so this is the untrusted-input boundary.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sanitize_attachment_file_name(name: &str) -> String {
     let base = file_name_component(name);
     let mut sanitized = String::with_capacity(base.len());
@@ -4363,6 +4447,7 @@ pub fn sanitize_attachment_file_name(name: &str) -> String {
 /// `randomUUID().slice(0, 8)` (inboundAttachments.ts:101-103) — only reached
 /// when `file_uuid` is empty. Not security-sensitive; a failing OS RNG must not
 /// fail the best-effort attachment path.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn random_hex_8() -> String {
     let mut bytes = [0_u8; 4];
     if getrandom::fill(&mut bytes).is_err() {
@@ -4376,6 +4461,7 @@ fn random_hex_8() -> String {
 /// whole id when shorter — probe: `ab` stays `ab`) or eight random hex chars
 /// when it is empty, then `[^a-zA-Z0-9_-]` replaced with `_`. The prefix makes
 /// same-name collisions impossible across messages and within one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn attachment_disk_name(file_uuid: &str, file_name: &str) -> String {
     let sliced: String = file_uuid.chars().take(8).collect();
     let prefix = if sliced.is_empty() {
@@ -4399,6 +4485,7 @@ pub fn attachment_disk_name(file_uuid: &str, file_name: &str) -> String {
 /// `<config home>/uploads/<session id>` (inboundAttachments.ts:60-62). The
 /// config home and the session id are the caller's seam — legacy defaults to
 /// `getClaudeConfigHomeDir()` plus the live id from bootstrap state.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn inbound_uploads_dir(config_home: &Path, session_id: &str) -> PathBuf {
     config_home.join("uploads").join(session_id)
 }
@@ -4407,6 +4494,7 @@ pub fn inbound_uploads_dir(config_home: &Path, session_id: &str) -> PathBuf {
 /// quoted `@"path"` form — `extractAtMentionedFiles` truncates unquoted refs at
 /// the first space, which breaks a home dir like `/Users/John Smith/` — joined
 /// with spaces, followed by one trailing space. Empty when nothing resolved.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_attachment_path_refs(paths: &[String]) -> String {
     if paths.is_empty() {
         return String::new();
@@ -4425,6 +4513,7 @@ pub fn format_attachment_path_refs(paths: &[String]) -> String {
 /// (the live caller does an oauth-authed GET with a 30 s timeout) or `None` on
 /// any failure — no token, non-2xx, network, disk. Best-effort: a failed
 /// attachment is skipped, never a batch failure.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_inbound_attachments(
     uploads_dir: &Path,
     attachments: &[InboundAttachment],
@@ -4475,6 +4564,7 @@ pub fn resolve_inbound_attachments(
 /// refs in block 0 are silently ignored for `[text, image]` content. With no
 /// text block it appends `{type: "text", text: prefix.trimEnd()}`. Legacy would
 /// throw for a non-string/non-array content here; `Other` is left unchanged.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn prepend_path_refs(content: &InboundContent, prefix: &str) -> InboundContent {
     if prefix.is_empty() {
         return content.clone();
@@ -4516,6 +4606,7 @@ pub fn prepend_path_refs(content: &InboundContent, prefix: &str) -> InboundConte
 /// `resolveAndPrepend` (inboundAttachments.ts:167-175): extract, resolve,
 /// prepend. A message without `file_attachments` — the common case — touches no
 /// disk and returns the content unchanged.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_and_prepend(
     msg: &serde_json::Value,
     content: &InboundContent,
@@ -4547,15 +4638,18 @@ pub fn resolve_and_prepend(
 // ---------------------------------------------------------------------------
 
 /// `BRIDGE_POINTER_TTL_MS` (bridgePointer.ts:40).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const BRIDGE_POINTER_TTL_MS: u64 = 4 * 60 * 60 * 1000;
 
 /// `MAX_WORKTREE_FANOUT` (bridgePointer.ts:19): above this the `--continue`
 /// fallback is current-dir-only rather than a parallel stat burst.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_WORKTREE_FANOUT: usize = 50;
 
 /// `BridgePointer.source` (bridgePointer.ts:46).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum BridgePointerSource {
     Standalone,
     Repl,
@@ -4565,6 +4659,7 @@ pub enum BridgePointerSource {
 /// (`sessionId`, `environmentId`, `source`; no trailing newline).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgePointer {
     pub session_id: String,
     pub environment_id: String,
@@ -4573,6 +4668,7 @@ pub struct BridgePointer {
 
 /// `BridgePointer & { ageMs }` (bridgePointer.ts:85).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgePointerReading {
     pub pointer: BridgePointer,
     pub age_ms: u64,
@@ -4582,6 +4678,7 @@ pub struct BridgePointerReading {
 /// the transcript dirs, `projects/<sanitizePath(dir)>/bridge-pointer.json`.
 /// Uses the ported `sanitizePath`; for paths over 200 characters its hash
 /// suffix differs from Bun's (session.rs:143-160 documents the tolerance).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_bridge_pointer_path(projects_dir: &Path, dir: &str) -> PathBuf {
     projects_dir
         .join(crate::session::sanitize_path(dir))
@@ -4591,6 +4688,7 @@ pub fn get_bridge_pointer_path(projects_dir: &Path, dir: &str) -> PathBuf {
 /// `writeBridgePointer` (bridgePointer.ts:62-74). Best-effort by contract:
 /// failures log and return without touching the caller. Re-calling with the
 /// same values is the hourly refresh — same bytes, new mtime.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_bridge_pointer(projects_dir: &Path, dir: &str, pointer: &BridgePointer) {
     let path = get_bridge_pointer_path(projects_dir, dir);
     let result = (|| -> Result<()> {
@@ -4612,6 +4710,7 @@ pub fn write_bridge_pointer(projects_dir: &Path, dir: &str, pointer: &BridgePoin
 /// file so it cannot re-prompt after the backend has GC'd the environment. A
 /// stat/read failure returns `None` without clearing (the legacy try/catch
 /// wraps both syscalls before the schema check).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_bridge_pointer(
     projects_dir: &Path,
     dir: &str,
@@ -4658,6 +4757,7 @@ pub fn read_bridge_pointer(
 
 /// `clearBridgePointer` (bridgePointer.ts:190-202): idempotent — ENOENT is the
 /// expected state after a clean shutdown.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_bridge_pointer(projects_dir: &Path, dir: &str) {
     let path = get_bridge_pointer_path(projects_dir, dir);
     match fs::remove_file(&path) {
@@ -4670,6 +4770,7 @@ pub fn clear_bridge_pointer(projects_dir: &Path, dir: &str) {
 /// The pointer plus the directory it was found in (bridgePointer.ts:129-131),
 /// so the caller can clear the right file on resume failure.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BridgePointerHit {
     pub pointer: BridgePointerReading,
     pub dir: PathBuf,
@@ -4680,6 +4781,7 @@ pub struct BridgePointerHit {
 /// have mutated, while `--continue` runs in the shell cwd — so this checks the
 /// launch dir first (one stat, zero exec) and only then fans out across git
 /// worktree siblings for the freshest pointer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_bridge_pointer_across_worktrees(
     projects_dir: &Path,
     dir: &Path,
@@ -4695,6 +4797,7 @@ pub fn read_bridge_pointer_across_worktrees(
 
 /// The fanout with the worktree listing injected, so the dedupe/cap/freshness
 /// rules are testable without git.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn read_bridge_pointer_across_worktrees_with(
     projects_dir: &Path,
     dir: &Path,
@@ -4757,6 +4860,7 @@ fn read_bridge_pointer_across_worktrees_with(
 /// repo, git missing, non-zero exit, timeout. The legacy NFC normalization is
 /// not reproduced: paths are only compared after `sanitizePath`, which keeps
 /// ASCII alone, so normalization cannot change the comparison.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_worktree_paths_portable(cwd: &Path) -> Vec<PathBuf> {
     let Ok(mut child) = Command::new("git")
         .args(["worktree", "list", "--porcelain"])
@@ -4803,6 +4907,7 @@ pub fn get_worktree_paths_portable(cwd: &Path) -> Vec<PathBuf> {
 
 /// The stdout half of `getWorktreePathsPortable`: keep `worktree <path>` lines
 /// only (HEAD/branch/blank lines are dropped).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_worktree_porcelain(stdout: &str) -> Vec<PathBuf> {
     stdout
         .lines()
@@ -4814,6 +4919,7 @@ fn parse_worktree_porcelain(stdout: &str) -> Vec<PathBuf> {
 /// `logForDebugging` for the bridge slices: this build has no debug-log sink,
 /// so lines surface on stderr under `CLAUDE_DEBUG` (the same convention as
 /// `log_poll_config_rejected`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn bridge_debug(message: &str) {
     if env_flag_debug() {
         eprintln!("claudex: {message}");

@@ -1,4 +1,4 @@
-//! Structured SDK stdio I/O - port of `src/cli/structuredIO.ts` (859 lines).
+﻿//! Structured SDK stdio I/O - port of `src/cli/structuredIO.ts` (859 lines).
 //!
 //! # What is ported here
 //!
@@ -226,6 +226,7 @@ use crate::bridge_repl::{
 // ---------------------------------------------------------------------------
 
 /// `structuredIO.ts:62` - synthetic tool name for sandbox network prompts.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SANDBOX_NETWORK_ACCESS_TOOL_NAME: &str = "SandboxNetworkAccess";
 
 /// `structuredIO.ts:133` - bound on the duplicate-suppression history.
@@ -286,6 +287,7 @@ pub trait IoTransport {
     fn write_line(&mut self, line: &str) -> io::Result<()>;
 
     /// Close the underlying pipe. Called only by [`StructuredIo::close`].
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn close(&mut self) -> io::Result<()>;
 }
 
@@ -379,6 +381,7 @@ pub enum RequestFailure {
     /// `control_response` with `subtype: "error"` (`:411-414`).
     Rejected(String),
     /// Cancelled locally before the host answered (`:490-504`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Aborted,
     /// EOF arrived first (`:255-260`).
     StreamClosed(String),
@@ -426,6 +429,7 @@ fn send_failure(error: RequestError) -> RequestFailure {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Expectation {
     /// No schema: legacy resolves `{}` (`:305-307`, `:422-424`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Any,
     /// `permissionToolOutputSchema()` (`:603`, `:745`) - the allow/deny union.
     Permission,
@@ -544,6 +548,7 @@ pub struct RequiresActionDetails {
 }
 
 impl RequiresActionDetails {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_value(&self) -> Value {
         json!({
             "tool_name": self.tool_name,
@@ -592,6 +597,7 @@ impl CanUseToolRequest {
 /// [`StructuredIo`] answers it by pumping its own transport;
 /// [`RemoteIo`] answers it by draining the `set_on_data` queue, which is the
 /// only place its transport delivers blocks.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait CanUseToolRoundTrip {
     fn request_can_use_tool(
         &mut self,
@@ -694,6 +700,7 @@ impl ResolvedToolUseIds {
         self.set.contains(id)
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn len(&self) -> usize {
         self.set.len()
     }
@@ -844,6 +851,7 @@ impl<T: IoTransport> StructuredIo<T> {
 
     // -- Observability / seams ---------------------------------------------
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn debug_log(&self) -> &[String] {
         &self.debug_log
     }
@@ -1883,6 +1891,7 @@ impl RemoteUrl {
         &self.scheme
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn host(&self) -> &str {
         &self.host
     }
@@ -1970,6 +1979,7 @@ pub trait RemoteIoEnvironment: Send + Sync {
 /// Plain-data [`RemoteIoEnvironment`], for callers and tests that already
 /// resolved the process environment.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct StaticRemoteIoEnvironment {
     pub session_ingress_token: Option<String>,
     pub environment_runner_version: Option<String>,
@@ -2027,6 +2037,7 @@ impl TransportSelection {
         self.kind
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn url(&self) -> &RemoteUrl {
         &self.url
     }
@@ -2170,6 +2181,7 @@ pub struct CcrInitError {
 }
 
 impl CcrInitError {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
@@ -2193,6 +2205,7 @@ impl std::error::Error for CcrInitError {}
 /// `{ isCompaction?, agentId? }` for `writeInternalEvent`
 /// (`ccrClient.ts:793-806`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct InternalEventOptions {
     pub is_compaction: bool,
     pub agent_id: Option<String>,
@@ -2200,6 +2213,7 @@ pub struct InternalEventOptions {
 
 /// `'received' | 'processing' | 'processed'` (`ccrClient.ts:964-969`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum DeliveryStatus {
     Received,
     Processing,
@@ -2207,6 +2221,7 @@ pub enum DeliveryStatus {
 }
 
 impl DeliveryStatus {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             DeliveryStatus::Received => "received",
@@ -2226,6 +2241,7 @@ pub trait CcrClient: Send {
     /// `writeEvent` (`ccrClient.ts:735-750`).
     fn write_event(&mut self, message: &Value) -> Result<(), String>;
     /// `writeInternalEvent` (`ccrClient.ts:793-814`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn write_internal_event(
         &mut self,
         event_type: &str,
@@ -2371,6 +2387,7 @@ pub struct RemoteRouteTransport<T: RemoteTransport> {
 }
 
 impl<T: RemoteTransport> RemoteRouteTransport<T> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn inner(&self) -> &T {
         &self.transport
     }
@@ -2415,12 +2432,14 @@ impl<T: RemoteTransport> IoTransport for RemoteRouteTransport<T> {
 
 /// `LIFECYCLE_TO_DELIVERY` (`remoteIO.ts:155-158`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum CommandLifecycleState {
     Started,
     Completed,
 }
 
 impl CommandLifecycleState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn delivery_status(self) -> DeliveryStatus {
         match self {
             CommandLifecycleState::Started => DeliveryStatus::Processing,
@@ -2439,6 +2458,7 @@ impl CommandLifecycleState {
 /// process-global side effects.
 pub struct RemoteIo<T: RemoteTransport> {
     structured: StructuredIo<RemoteRouteTransport<T>>,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     url: RemoteUrl,
     selection: TransportSelection,
     is_bridge: bool,
@@ -2673,6 +2693,7 @@ impl<T: RemoteTransport> RemoteIo<T> {
         &mut self.structured
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn structured_ref(&self) -> &StructuredIo<RemoteRouteTransport<T>> {
         &self.structured
     }
@@ -3228,6 +3249,7 @@ impl SdkModelInfo {
     /// Carry the `modelSupportsAdaptiveThinking` answer into the SDK row. The
     /// picker option itself records effort only, so the caller resolves the
     /// model capability separately (see [`model_supports_adaptive_thinking`]).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_adaptive_thinking(mut self, supported: bool) -> Self {
         self.supports_adaptive_thinking = supported;
         self
@@ -3385,6 +3407,7 @@ fn sdk_account_body(account: &crate::auth::SdkAccountInformation) -> Value {
 /// (`src/commands/context/index.ts:10-18`), and `/compact` declares a hint
 /// (`src/commands/compact/index.ts:11`). Probed against
 /// `.loop/parity-loop/probes/proto/legacy-control-out.jsonl`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sdk_headless_commands(
     catalog: &[crate::command_registry::DiscoveredCommand],
 ) -> Vec<SdkCommandInfo> {
@@ -3394,6 +3417,7 @@ pub fn sdk_headless_commands(
         .collect()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn headless_sdk_command(
     name: &str,
     catalog: &[crate::command_registry::DiscoveredCommand],
@@ -3431,6 +3455,7 @@ fn headless_sdk_command(
 /// unknown-model default are the parts the SDK row needs, and they match
 /// legacy's first-party/foundry arm (default true) versus Bedrock/Vertex
 /// (default false).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn model_supports_adaptive_thinking(model: &str, kind: crate::api::ProviderKind) -> bool {
     if let Some(descriptor) = crate::model_catalog::catalog().lookup_known(model, kind) {
         return descriptor.capabilities.adaptive_thinking;
@@ -3440,6 +3465,7 @@ pub fn model_supports_adaptive_thinking(model: &str, kind: crate::api::ProviderK
 
 /// Pre-catalog `modelSupportsAdaptiveThinking`, retained as the unknown-id
 /// fallback and the differential-test oracle.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn legacy_model_supports_adaptive_thinking(model: &str, kind: crate::api::ProviderKind) -> bool {
     let canonical = crate::api::canonical_model_name(model);
     if canonical.contains("opus-4-6") || canonical.contains("sonnet-4-6") {

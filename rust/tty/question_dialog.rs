@@ -1,4 +1,4 @@
-//! The interactive `AskUserQuestion` prompt.
+﻿//! The interactive `AskUserQuestion` prompt.
 //!
 //! Ported from `src/components/permissions/AskUserQuestionPermissionRequest/`
 //! (`AskUserQuestionPermissionRequest.tsx`, `QuestionView.tsx`,
@@ -122,6 +122,7 @@ const CHAT_ABOUT_THIS: &str = "Chat about this";
 /// plain-cancelling (`REJECT_MESSAGE_WITH_REASON_PREFIX`, `messages.ts:214-215`;
 /// `cancelAndAbort`, `PermissionContext.ts:154-175`). `ask` puts this in the
 /// error the tool reports, which is the port's `is_error: true` result.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const REJECT_MESSAGE_WITH_REASON_PREFIX: &str = "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\n";
 
 /// Preview rows shown before truncation. Legacy's `PreviewBox` defaults to 20
@@ -134,6 +135,7 @@ const MAX_PREVIEW_WIDTH: usize = 72;
 
 /// Narrowest box interior: `PreviewBox`'s `minWidth` is 40 columns including
 /// the two borders and the space on each side.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MIN_PREVIEW_INNER_WIDTH: usize = 36;
 
 /// One question's editable state.
@@ -190,6 +192,7 @@ impl QuestionDialog {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn index(&self) -> usize {
         self.index
     }
@@ -1077,6 +1080,7 @@ pub(super) fn editable_spans(
 /// Paint the dialog over `out`, drive it from `events`, and take its rows back
 /// on the way out. The event source is a parameter so a test can feed known
 /// keys to the real painter and still check the row accounting.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn drive<W: Write, I: Iterator<Item = Event>>(
     out: &mut W,
     dialog: &mut QuestionDialog,

@@ -1,4 +1,4 @@
-//! Time-series storage for performance metrics with retention policies
+﻿//! Time-series storage for performance metrics with retention policies
 
 use crate::perf::{PerformanceMetrics, PerformanceSnapshot};
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -14,6 +14,7 @@ pub struct StorageConfig {
     /// Retention period in seconds
     pub retention_seconds: u64,
     /// Sample interval in seconds
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub sample_interval_seconds: u64,
 }
 
@@ -115,6 +116,7 @@ impl MetricsStore {
     }
 
     /// Get retained snapshots in the inclusive time range (milliseconds since epoch)
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn range(&self, start: u64, end: u64) -> Vec<PerformanceSnapshot> {
         if start > end {
             return Vec::new();

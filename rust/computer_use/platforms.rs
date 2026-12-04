@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/utils/computerUse/platforms/` — the cross-platform back-end
 //! contract (`types.ts`, `index.ts`) and the two adapter objects
 //! `executor.ts:317-379` builds on top of it.
@@ -64,6 +64,7 @@ pub trait InputPlatform: Send + Sync {
 
     /// Mode B. `platforms/types.ts:70-73` — all four are optional in the
     /// interface, so the default is "this backend cannot do window-bound input".
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn send_char(&self, _hwnd: &str, _char: &str) -> Result<(), String> {
         Err(WINDOW_BOUND_UNSUPPORTED.to_owned())
     }
@@ -93,6 +94,7 @@ pub trait ScreenshotPlatform: Send + Sync {
     fn capture_screen(&self, display_id: Option<i64>) -> Result<ScreenshotResult, String>;
     fn capture_region(&self, x: f64, y: f64, w: f64, h: f64) -> Result<ScreenshotResult, String>;
     /// `captureWindow?` — `None` models "this backend has no window capture".
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn capture_window(&self, _hwnd: &str) -> Result<Option<ScreenshotResult>, String> {
         Ok(None)
     }
@@ -100,6 +102,7 @@ pub trait ScreenshotPlatform: Send + Sync {
 
 /// `platforms/types.ts:93-96`.
 pub trait DisplayPlatform: Send + Sync {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn list_all(&self) -> Vec<PlatformDisplayInfo>;
     fn get_size(&self, display_id: Option<i64>) -> PlatformDisplayInfo;
 }
@@ -110,6 +113,7 @@ pub trait AppsPlatform: Send + Sync {
     fn list_installed(&self) -> Result<Vec<crate::computer_use::seams::InstalledApp>, String>;
     fn open(&self, name: &str) -> Result<(), String>;
     fn get_frontmost_app(&self) -> Option<FrontmostApp>;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn find_window_by_title(&self, title: &str) -> Option<WindowHandle>;
 }
 
@@ -129,6 +133,7 @@ pub struct Platform {
     /// `platforms/win32.ts:144` — `getBoundHwnd()`. Present as a field so the
     /// executor's frontmost branch is uniform; the win32 back-end supplies
     /// [`crate::computer_use::win32::get_bound_hwnd`].
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub bound_hwnd: fn() -> Option<i64>,
     /// `platforms/index.ts:33` — the unsupported-platform error text needs the
     /// raw platform string.

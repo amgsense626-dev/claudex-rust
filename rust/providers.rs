@@ -1,4 +1,4 @@
-//! Provider-specific JSON encoding and normalization. The HTTP layer never interprets rich frames.
+﻿//! Provider-specific JSON encoding and normalization. The HTTP layer never interprets rich frames.
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -24,6 +24,7 @@ pub enum AuthScheme {
     /// `x-api-key: <key>` plus `anthropic-version`.
     AnthropicApiKey,
     /// `authorization: Bearer <key>` plus the Anthropic OAuth beta header.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     AnthropicBearer,
     /// `authorization: Bearer <key>`.
     Bearer,
@@ -35,6 +36,7 @@ pub enum AuthScheme {
 
 /// Everything a signer needs to authorize one provider request.
 pub struct SigningRequest<'a> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub method: &'a str,
     pub host: &'a str,
     pub path: &'a str,
@@ -47,6 +49,7 @@ pub struct SigningRequest<'a> {
 /// request; a signer supplies only the `authorization` header value.
 pub trait RequestSigner: Sync + Send {
     /// Short name used in errors, e.g. `bearer-token`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn name(&self) -> &'static str;
     /// `authorization` header value for one request. `payload` is the exact
     /// serialized JSON body that will be sent.
@@ -130,6 +133,7 @@ pub trait ProviderAdapter: Sync {
     /// marker. Provided so the transport's existing `rich_body` callers keep
     /// compiling; every production request site should call
     /// [`Self::rich_body_with_source`] with the source it actually has.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn rich_body(
         &self,
         model: &str,
@@ -187,6 +191,7 @@ pub fn adapter_for(kind: ProviderKind) -> &'static dyn ProviderAdapter {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn adapter(format: ApiFormat) -> &'static dyn ProviderAdapter {
     adapter_for(ProviderKind::from_format(format))
 }
@@ -1608,6 +1613,7 @@ impl ChatThinking {
         })
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn report(&self, switch_only: bool) -> super::EffortReport {
         use super::EffortReport as E;
         if !self.enabled {
@@ -1635,6 +1641,7 @@ fn responses_level(effort: Option<&str>) -> &str {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(super) fn effort_report(
     kind: ProviderKind,
     model: &str,
@@ -1847,6 +1854,7 @@ impl PromptCacheGates {
     /// the SAME TTL decision. This constant is what the source-less seam —
     /// [`ProviderAdapter::rich_body`], which the transport called before the
     /// source was threaded — and the "no source" tests pass.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     const NO_QUERY_SOURCE: Option<&'static str> = None;
 
     /// `src/services/api/claude.ts:364-380`: `{ type: 'ephemeral' }`, plus
@@ -3646,6 +3654,7 @@ enum ResponsesTextUpdate<'a> {
 }
 
 impl RichStream {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(format: ApiFormat) -> Self {
         Self::for_kind(ProviderKind::from_format(format))
     }

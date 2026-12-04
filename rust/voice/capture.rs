@@ -1,4 +1,4 @@
-
+﻿
 //! Windows microphone capture for `/voice` push-to-talk.
 //!
 //! Legacy (`src/services/voice.ts:335-500`) records through the
@@ -50,6 +50,7 @@ pub const POLL_INTERVAL: Duration = Duration::from_millis(5);
 /// The backend [`Recorder::open`] uses. Named so a caller can log which
 /// capture implementation a session got; [`SyntheticCapture`] is the other
 /// implementation of [`CaptureSource`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_BACKEND: &str = "winmm";
 
 // ---------------------------------------------------------------------------
@@ -220,6 +221,7 @@ impl std::error::Error for CaptureError {}
 pub trait CaptureSource {
     fn poll_chunk(&mut self, timeout: Duration) -> Option<Vec<u8>>;
     fn stop(&mut self);
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn is_active(&self) -> bool;
 }
 
@@ -302,6 +304,7 @@ impl Recorder {
     }
 
     /// Bytes per queued buffer.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn buffer_length(&self) -> usize {
         self.buffers.first().map_or(0, Vec::len)
     }
@@ -438,12 +441,14 @@ pub fn device_count() -> u32 {
 /// timeout: chunks are already available, exactly like a driver that always
 /// has a completed buffer queued.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SyntheticCapture {
     chunks: VecDeque<Vec<u8>>,
     stopped: bool,
 }
 
 impl SyntheticCapture {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(chunks: Vec<Vec<u8>>) -> Self {
         Self {
             chunks: chunks.into(),

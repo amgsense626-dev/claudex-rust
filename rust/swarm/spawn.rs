@@ -1,4 +1,4 @@
-
+﻿
 //! Multi-agent teammate spawning: `src/tools/shared/spawnMultiAgent.ts` (982).
 //!
 //! Three spawn handlers and the mode decision that picks between them:
@@ -45,6 +45,7 @@ use std::{
 /// `spawn` operation and `AgentTool` both funnel into
 /// `spawnTeammate(config, context)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SpawnInput {
     pub name: String,
     pub prompt: String,
@@ -66,6 +67,7 @@ pub struct SpawnInput {
 /// literal is representable; `None` fields are dropped when the output is
 /// serialized because `JSON.stringify` drops `undefined`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SpawnOutput {
     pub teammate_id: String,
     pub agent_id: String,
@@ -84,6 +86,7 @@ pub struct SpawnOutput {
 impl SpawnOutput {
     /// `mapToolResultToToolResultBlockParam` JSON-stringifies this object, so
     /// key order is the literal's order at `spawnMultiAgent.ts:523-538`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> super::Json {
         let mut object = super::Object::new()
             .set("teammate_id", self.teammate_id.as_str())
@@ -109,6 +112,7 @@ impl SpawnOutput {
 /// One `teamContext.teammates[id]` entry
 /// (`spawnMultiAgent.ts:459-470`, `:971-983`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeammateRecord {
     pub name: String,
     pub agent_type: Option<String>,
@@ -123,6 +127,7 @@ pub struct TeammateRecord {
 /// `team_file_path` are the fields the three handlers preserve with `??`
 /// fallbacks, so they must be optional and not reset by a spawn.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeamContextState {
     pub team_name: Option<String>,
     pub team_file_path: Option<String>,
@@ -136,6 +141,7 @@ pub struct TeamContextState {
 
 /// `CreatePaneResult` (`backends/types.ts:29-37`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CreatePaneResult {
     pub pane_id: String,
     pub is_first_teammate: bool,
@@ -143,6 +149,7 @@ pub struct CreatePaneResult {
 
 /// A recorded command line, so a test can assert what would have run.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RecordedCall {
     /// Program name, e.g. `tmux`.
     pub program: String,
@@ -151,6 +158,7 @@ pub struct RecordedCall {
 
 /// `PaneBackend` (`backends/types.ts:45+`), narrowed to the operations the spawn
 /// path performs. Object-safe so callers hold `Arc<dyn PaneBackend>`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait PaneBackend: Send + Sync {
     /// `backend.type` — `'tmux'` or `'iterm2'`.
     fn backend_type(&self) -> String;
@@ -210,6 +218,7 @@ pub trait PaneBackend: Send + Sync {
 /// The [`PaneBackend`] every test in this lane uses: records each call and hands
 /// out deterministic pane ids.
 #[derive(Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RecordingBackend {
     backend: String,
     inside_tmux: bool,
@@ -222,6 +231,7 @@ pub struct RecordingBackend {
 }
 
 impl RecordingBackend {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(backend: &str, inside_tmux: bool) -> Self {
         Self {
             backend: backend.to_owned(),
@@ -415,6 +425,7 @@ impl PaneBackend for RecordingBackend {
 /// The `ToolUseContext` slice these handlers read: identity, environment, the
 /// team context, and the injected backend. Kept as one struct so the three
 /// handlers are pure functions of `(input, context)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SpawnContext {
     pub store: SwarmStore,
     pub backend: Arc<dyn PaneBackend>,
@@ -452,6 +463,7 @@ pub struct SpawnContext {
 impl SpawnContext {
     /// The context production uses: the process-global colour pool. See
     /// [`SpawnContext::with_colors`] to own one.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(
         store: SwarmStore,
         backend: Arc<dyn PaneBackend>,
@@ -544,6 +556,7 @@ impl SpawnContext {
 /// `handleSpawn`'s mode decision inputs, resolved by the caller from
 /// `backends/registry.ts` (which is not ported — see the module doc).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BackendAvailability {
     /// `getIsNonInteractiveSession()`.
     pub is_non_interactive: bool,
@@ -563,6 +576,7 @@ pub struct BackendAvailability {
 
 /// `isInProcessEnabled()` (`registry.ts:351-389`), as a pure function of the
 /// environment facts the real one reads.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_in_process_enabled(availability: &BackendAvailability) -> bool {
     if availability.is_non_interactive {
         return true;
@@ -581,6 +595,7 @@ pub fn is_in_process_enabled(availability: &BackendAvailability) -> bool {
 }
 
 /// `getResolvedTeammateMode()` (`registry.ts:396-398`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_resolved_teammate_mode(availability: &BackendAvailability) -> &'static str {
     if is_in_process_enabled(availability) {
         "in-process"
@@ -592,6 +607,7 @@ pub fn get_resolved_teammate_mode(availability: &BackendAvailability) -> &'stati
 /// `detectAndGetBackend()`'s decision as far as the spawn path depends on it
 /// (`registry.ts:136-260`): which backend, whether it2 setup must be prompted,
 /// and the one hard error. `Err` carries legacy's message verbatim.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn detect_backend(
     availability: &BackendAvailability,
     prefer_tmux_over_iterm2: bool,
@@ -651,6 +667,7 @@ pub fn detect_backend(
 
 /// `BackendDetectionResult` (`backends/types.ts`), narrowed.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct DetectionResult {
     pub backend_type: String,
     pub is_native: bool,
@@ -663,6 +680,7 @@ pub struct DetectionResult {
 
 /// `generateUniqueTeammateName` (`spawnMultiAgent.ts:267-294`): a duplicate gets
 /// `-2`, then `-3`, … compared case-insensitively against the team's members.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn generate_unique_teammate_name(
     base_name: &str,
     team_name: Option<&str>,
@@ -695,6 +713,7 @@ pub fn generate_unique_teammate_name(
 
 /// Errors the spawn path produces, with legacy's message text.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SpawnError(pub String);
 
 impl std::fmt::Display for SpawnError {
@@ -709,6 +728,7 @@ impl std::error::Error for SpawnError {}
 /// updated in-memory team context plus (for the in-process mode) the runner
 /// config that must be started.
 #[derive(Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SpawnOutcome {
     pub output: SpawnOutput,
     pub context: TeamContextState,
@@ -727,6 +747,7 @@ pub struct SpawnOutcome {
 /// legacy's `teamName`. There is deliberately no third fallback: legacy has none,
 /// and a "store knows the current team" lookup would let a spawn silently join a
 /// team the leader's app state never named.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn validate_common(input: &SpawnInput, team_name: Option<String>) -> Result<String, SpawnError> {
     if input.name.is_empty() || input.prompt.is_empty() {
         // `spawnMultiAgent.ts:315-317`, checked AFTER model resolution.
@@ -744,6 +765,7 @@ fn validate_common(input: &SpawnInput, team_name: Option<String>) -> Result<Stri
 }
 
 /// `handleSpawnSplitPane` (`spawnMultiAgent.ts:305-539`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn handle_spawn_splitpane(
     input: &SpawnInput,
     context: &SpawnContext,
@@ -906,6 +928,7 @@ pub fn handle_spawn_splitpane(
 }
 
 /// Command shared by split-pane and separate-window launches.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn build_teammate_command(
     input: &SpawnInput,
     context: &SpawnContext,
@@ -950,11 +973,13 @@ impl TeamContextState {
     /// `appState.toolPermissionContext.mode`, which the pane handlers propagate.
     /// The Rust session keeps that in `permissions.rs`, not here, so the value
     /// rides in `inheritance.permission_mode` — see [`SpawnInheritance`].
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn permission_mode(&self) -> Option<String> {
         None
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn build_member(
     input: &SpawnInput,
     model: Option<&str>,
@@ -987,6 +1012,7 @@ fn build_member(
 }
 
 /// `handleSpawnSeparateWindow` (`spawnMultiAgent.ts:545-753`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn handle_spawn_separate_window(
     input: &SpawnInput,
     context: &SpawnContext,
@@ -1127,6 +1153,7 @@ pub fn handle_spawn_separate_window(
 }
 
 /// `ensureSession` (`spawnMultiAgent.ts:171-186`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn ensure_session(context: &SpawnContext, session_name: &str) -> Result<(), SpawnError> {
     if context
         .backend
@@ -1152,6 +1179,7 @@ fn ensure_session(context: &SpawnContext, session_name: &str) -> Result<(), Spaw
 }
 
 /// `handleSpawnInProcess` (`spawnMultiAgent.ts:840-1032`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn handle_spawn_in_process(
     input: &SpawnInput,
     context: &SpawnContext,
@@ -1303,6 +1331,7 @@ pub fn handle_spawn_in_process(
 /// not ported): `None` behaves like "no UI available" — legacy only prompts when
 /// `context.setToolJSX` exists (`:343`), so the spawn proceeds on the detected
 /// backend. `Some('cancelled')` reproduces the cancellation error.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn handle_spawn(
     input: &SpawnInput,
     context: &SpawnContext,
@@ -1361,6 +1390,7 @@ pub fn handle_spawn(
 
 /// `It2SetupPrompt`'s three outcomes (`spawnMultiAgent.ts:347-349`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum It2Choice {
     Installed,
     UseTmux,
@@ -1369,6 +1399,7 @@ pub enum It2Choice {
 
 /// `spawnTeammate` (`spawnMultiAgent.ts:1088-1093`) — the shared entry point for
 /// the Teammate tool and AgentTool.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn spawn_teammate(
     input: &SpawnInput,
     context: &SpawnContext,
@@ -1405,6 +1436,7 @@ pub fn spawn_teammate(
 //    in-process exactly as legacy's `detectAndGetBackend()` miss does.
 
 /// `AgentTool.tsx:263` — the plan gate's refusal, byte for byte.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAMS_NOT_AVAILABLE: &str = "Agent Teams is not yet available on your plan.";
 
 /// Refusal for a name that is non-empty but entirely whitespace.
@@ -1416,6 +1448,7 @@ pub const TEAMS_NOT_AVAILABLE: &str = "Agent Teams is not yet available on your 
 /// `teammate_window_name` (whose `sanitizeName` maps every character of it to
 /// `-`) — and it is not something the model can produce deliberately. Refusing
 /// it costs no legacy behaviour and stops a spawn that no one could address.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INVALID_TEAMMATE_NAME: &str =
     "invalid teammate name: it must contain at least one non-whitespace character";
 
@@ -1425,6 +1458,7 @@ pub const INVALID_TEAMMATE_NAME: &str =
 /// `team_name` here is the value [`crate::tools::agent_tool::resolve_team_name`]
 /// produced, i.e. already `undefined` when swarms are off, so the two arguments
 /// are exactly the two `&&` operands in legacy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_teammate_spawn(team_name: Option<&str>, name: Option<&str>) -> bool {
     team_name.is_some_and(|team| !team.is_empty()) && name.is_some_and(|name| !name.is_empty())
 }
@@ -1437,6 +1471,7 @@ pub fn is_teammate_spawn(team_name: Option<&str>, name: Option<&str>) -> bool {
 /// [`AgentTeammateSpawnRequest::to_spawn_input`] rather than being fields, so a
 /// caller cannot hand this entry point a shape the tool could not produce.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AgentTeammateSpawnRequest {
     pub name: String,
     pub prompt: String,
@@ -1458,6 +1493,7 @@ pub struct AgentTeammateSpawnRequest {
 
 impl AgentTeammateSpawnRequest {
     /// `AgentTool.tsx:290-300`'s literal, as a [`SpawnInput`].
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_spawn_input(&self) -> SpawnInput {
         SpawnInput {
             name: self.name.clone(),
@@ -1483,6 +1519,7 @@ impl AgentTeammateSpawnRequest {
 /// `Output` for dead-code elimination too — so it lives here rather than in the
 /// tool's result model.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeammateSpawnedOutput {
     pub prompt: String,
     pub spawn: SpawnOutput,
@@ -1490,6 +1527,7 @@ pub struct TeammateSpawnedOutput {
 
 impl TeammateSpawnedOutput {
     /// `status: 'teammate_spawned'`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const STATUS: &'static str = "teammate_spawned";
 
     /// `{status: 'teammate_spawned', prompt, ...result.data}` — key order is the
@@ -1531,6 +1569,7 @@ impl TeammateSpawnedOutput {
 /// everything the caller must fold into its own state, in one place so the tool
 /// cannot persist half of it and drop the rest.
 #[derive(Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AgentTeammateSpawn {
     pub output: TeammateSpawnedOutput,
     /// `setAppState(prev => ({...prev, teamContext: …}))` — the tool writes this
@@ -1554,6 +1593,7 @@ pub struct AgentTeammateSpawn {
 /// Split from [`availability_from_env`] so the decision is testable without
 /// writing process-global environment variables — the same reason
 /// [`is_in_process_enabled`] takes a struct instead of reading the process.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn availability_from_facts(
     teammate_mode: Option<&str>,
     is_non_interactive: bool,
@@ -1586,6 +1626,7 @@ pub fn availability_from_facts(
 /// with none passes `None`, which is exactly the state `detect_backend` already
 /// models — auto mode then falls back to in-process, explicit `tmux` mode
 /// surfaces the install instructions.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn availability_from_env(
     teammate_mode: Option<&str>,
     is_non_interactive: bool,
@@ -1613,6 +1654,7 @@ pub fn availability_from_env(
 ///
 /// Errors are legacy's own strings ([`SpawnError`]); the caller reports them as
 /// the tool result, exactly as legacy's `throw` becomes one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn spawn_teammate_for_agent_tool(
     request: &AgentTeammateSpawnRequest,
     context: &SpawnContext,
@@ -1650,6 +1692,7 @@ pub fn spawn_teammate_for_agent_tool(
 /// this trait, and the session layer decides what backs it. Object-safe and
 /// `Sync` because a forked tool executor holds it in an `Arc`, the same way
 /// [`crate::agents::SubagentRunner`] is held.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait TeammateSpawner: Send + Sync {
     /// `spawnTeammate(config, context)` (`spawnMultiAgent.ts:1088-1093`).
     ///
@@ -1677,6 +1720,7 @@ pub trait TeammateSpawner: Send + Sync {
 /// backend is whatever the session detected, and with no ported pane backend
 /// that is [`UnavailablePaneBackend`], on which auto mode falls back to
 /// in-process exactly as legacy's `detectAndGetBackend()` miss does.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionTeammateSpawner {
     pub store: SwarmStore,
     pub backend: Arc<dyn PaneBackend>,
@@ -1707,6 +1751,7 @@ impl SessionTeammateSpawner {
     /// pool is the process-global one on purpose — legacy keeps
     /// `teammateColorAssignments` at module scope, and two spawns from one
     /// session must keep drawing different colours.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn spawn_context(&self) -> SpawnContext {
         SpawnContext {
             store: self.store.clone(),
@@ -1767,9 +1812,11 @@ impl TeammateSpawner for SessionTeammateSpawner {
 /// failing assertion is still readable, and equality is pointer identity, which
 /// is the only meaningful comparison for an installed service.
 #[derive(Clone, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SpawnerHandle(Option<Arc<dyn TeammateSpawner>>);
 
 impl SpawnerHandle {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(spawner: Arc<dyn TeammateSpawner>) -> Self {
         Self(Some(spawner))
     }
@@ -1825,11 +1872,13 @@ impl Eq for SpawnerHandle {}
 /// of these, so a session can hold this value and still spawn teammates: that is
 /// exactly what legacy's auto mode does when `detectAndGetBackend()` finds
 /// nothing.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct UnavailablePaneBackend {
     reason: String,
 }
 
 impl UnavailablePaneBackend {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(reason: impl Into<String>) -> Self {
         Self {
             reason: reason.into(),
@@ -1912,22 +1961,26 @@ impl PaneBackend for UnavailablePaneBackend {
 /// holding a context whose pool was injected (a test) must use
 /// [`SpawnContext::assigned_color`] instead, or it will read a pool the spawn
 /// never wrote to.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn teammate_color(teammate_id: &str) -> Option<String> {
     get_assigned_teammate_color(teammate_id)
 }
 
 /// `resetBackendDetection()`'s colour half, used by team teardown paths.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn reset_spawn_state() {
     clear_teammate_colors()
 }
 
 /// `buildInheritedEnvVars` re-exported where a caller assembling a command
 /// needs it, so `shell_quote_arg` does not leak as the only way to reach it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn inherited_env_vars() -> String {
     super::teammate::build_inherited_env_vars()
 }
 
 /// The identity-args builder, public for the orchestrator's own spawn wiring.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn identity_args(
     teammate_id: &str,
     name: &str,
@@ -1949,11 +2002,13 @@ pub fn identity_args(
 }
 
 /// `quote([value])`, re-exported for command assembly at the call site.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn quote_arg(value: &str) -> String {
     shell_quote_arg(value)
 }
 
 /// Kept for the `Arc` in the struct fields above; also used by the runner.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type SharedBackend = Arc<Mutex<dyn PaneBackend>>;
 
 #[cfg(test)]

@@ -1,4 +1,4 @@
-//! Permission policy primitives for tool calls.
+﻿//! Permission policy primitives for tool calls.
 //!
 //! CLI parsing and interactive prompting stay outside this module.  Callers get
 //! a structured outcome and can decide whether an Ask outcome is interactive,
@@ -185,6 +185,7 @@ pub enum PathSafetyPattern {
     /// `.claudex/{commands,agents,skills}` directory (`isClaudeConfigFilePath`,
     /// `:225-241`), caught by the middle loop of `checkPathSafetyForAutoEdit`
     /// (`:641-650`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     ClaudeConfig,
     /// A leading `\\` or `//` on a WRITE subject, caught by
     /// `isDangerousFilePathToAutoEdit` (`filesystem.ts:440-444`, reported by the
@@ -273,6 +274,7 @@ impl PermissionDecision {
     };
     // Aliases for updated call sites
     #[allow(non_upper_case_globals)]
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const NEEDS_APPROVAL: Self = Self {
         outcome: PermissionOutcome::NeedsApproval,
         reason: None,
@@ -943,12 +945,14 @@ pub enum PermissionRuleSource {
     LocalSettings,
     FlagSettings,
     PolicySettings,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     CliArg,
     Command,
     Session,
 }
 
 impl PermissionRuleSource {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const ALL: [Self; 8] = [
         Self::UserSettings,
         Self::ProjectSettings,
@@ -1115,6 +1119,7 @@ pub enum ShadowType {
 }
 
 impl ShadowType {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ask => "ask",
@@ -1244,6 +1249,7 @@ pub enum PermissionRequestReason<'a> {
     /// A rule (already parsed into tool name + optional content) requires
     /// approval. Serialised with `permissionRuleValueToString`, so parentheses
     /// in the content are escaped in the message (`permissions.ts:157-163`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Rule {
         tool_name: &'a str,
         rule_content: Option<&'a str>,
@@ -1296,11 +1302,13 @@ pub fn create_permission_request_message(
 }
 
 /// `WebFetchTool.checkPermissions` deny message (`WebFetchTool.ts:134`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn webfetch_deny_message(rule_content: &str) -> String {
     format!("WebFetch denied access to {rule_content}.")
 }
 
 /// `SkillTool.checkPermissions` deny message (`SkillTool.ts:479`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SKILL_DENY_MESSAGE: &str = "Skill execution blocked by permission rules";
 
 /// `SkillTool.checkPermissions` ask message (`SkillTool.ts:572`).
@@ -3419,6 +3427,7 @@ fn pattern_root(pattern: &str, roots: &FilePathRoots) -> Option<(String, String)
 /// silently *grant* back paths users had denied. The accepted set is therefore
 /// a superset of legacy's on the tool-name axis only; the deny-beats-grant axis
 /// is untouched, since every bucket runs the same matcher.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FILE_PATH_RULE_TOOLS: &[&str] = &["Read", "Edit", "Write", "NotebookEdit"];
 
 /// The rule-tool names whose path rules govern `name`, or `None` when `name`
@@ -3933,6 +3942,7 @@ impl Permissions {
 
     /// Leave plan mode: drop the mode's automatic denials and restore the base
     /// decisions for `restored`. User deny rules are untouched.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn exit_plan_mode(&mut self, restored: PermissionMode) {
         self.plan_mode = false;
         self.plan_denials.clear();
@@ -5706,6 +5716,7 @@ impl PlanModeState {
         self.mode
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn pre_plan_mode(&self) -> Option<PermissionMode> {
         self.pre_plan_mode
     }

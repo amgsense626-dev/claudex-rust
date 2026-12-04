@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `packages/@ant/computer-use-mcp/src/tools.ts` — the
 //! `buildComputerUseTools` surface that produces the MCP `tools/list` array for
 //! the `computer-use` server.
@@ -61,11 +61,14 @@ use crate::tools::ToolDefinition;
 use serde_json::{Value, json};
 
 /// `tools.ts:159-570` — the array length with teach mode off.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TOOL_COUNT: usize = 24;
 /// `tools.ts:569` + `tools.ts:619-704` — the array length with teach mode on.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEACH_TOOL_COUNT: usize = 27;
 
 /// The 24 names in declaration order (teach mode off), `tools.ts:159-570`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TOOL_NAMES: [&str; TOOL_COUNT] = [
     "request_access",
     "screenshot",
@@ -95,6 +98,7 @@ pub const TOOL_NAMES: [&str; TOOL_COUNT] = [
 
 /// `buildTeachTools`'s declaration order, `tools.ts:619-704`. Appended after
 /// [`TOOL_NAMES`] when `teach_mode` is set.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEACH_TOOL_NAMES: [&str; 3] = ["request_teach_access", "teach_step", "teach_batch"];
 
 /// `COORD_DESC.pixels.x` (`tools.ts:22`).
@@ -116,6 +120,7 @@ const COORD_NORM_Y: &str = "Vertical position as a percentage of screen height, 
 const FRONTMOST_GATE_DESC: &str = "The frontmost application must be in the session allowlist at the time of this call, or this tool returns an error and does nothing.";
 
 /// The `caps.screenshotFiltering === "native"` arm (`tools.ts:156`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const SCREENSHOT_DESC_NATIVE: &str = "Take a screenshot of the primary display. Applications not in the session allowlist are excluded at the compositor level — only granted apps and the desktop are visible.";
 /// The else arm (`tools.ts:157`). "On this platform" is literal text.
 const SCREENSHOT_DESC_UNFILTERED: &str = "Take a screenshot of the primary display. On this platform, screenshots are NOT filtered — all open windows are visible. Input actions targeting apps not in the session allowlist are rejected.";
@@ -784,6 +789,7 @@ pub fn to_mcp_json(tools: &[ToolDefinition]) -> Value {
 /// rebuilds each object with its keys sorted before serializing; array order is
 /// preserved. All keys in these schemas are ASCII, so Rust's byte order and
 /// JS's UTF-16 code-unit order agree.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn canonical(value: &Value) -> String {
     fn sorted(value: &Value) -> Value {
         match value {
@@ -803,6 +809,7 @@ fn canonical(value: &Value) -> String {
     serde_json::to_string(&sorted(value)).expect("a Value always serializes")
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn sha256_hex(text: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();

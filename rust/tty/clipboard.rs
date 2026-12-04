@@ -1,4 +1,4 @@
-//! Port of the selection clipboard write in
+﻿//! Port of the selection clipboard write in
 //! `src/ink/termio/osc.ts:62-158` (`getClipboardPath`, `setClipboard`).
 //!
 //! Windows-only paths, in priority order: a tmux paste buffer
@@ -34,6 +34,7 @@ const ST: &str = "\u{1b}\\";
 /// branch, and the Win32 clipboard write is a fire-and-forget safety net in
 /// `set_clipboard`, not a `getClipboardPath` result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ClipboardPath {
     TmuxBuffer,
     Osc52,
@@ -41,6 +42,7 @@ pub enum ClipboardPath {
 
 /// Which Windows clipboard path applies from the two environment signals
 /// (`TMUX` and the terminal environment).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clipboard_path(ssh_connection: bool, in_tmux: bool) -> ClipboardPath {
     let _ = ssh_connection;
     if in_tmux {

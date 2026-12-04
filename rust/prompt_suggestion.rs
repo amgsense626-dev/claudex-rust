@@ -1,4 +1,4 @@
-
+﻿
 //! Offline-testable core of `src/services/PromptSuggestion/` -- the whole of
 //! `promptSuggestion.ts` plus the pure decision layer of `speculation.ts`.
 //!
@@ -186,22 +186,27 @@ pub fn js_ws_split_count(s: &str) -> usize {
 // build on. Same probe-pinned port shape as `rust/sandbox.rs`; this module
 // stays self-contained so the peer integrates it with one `mod` line.
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn chars_of(s: &str) -> Vec<char> {
     s.chars().collect()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_path_separator(c: char) -> bool {
     c == '/' || c == '\\'
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_posix_path_separator(c: char) -> bool {
     c == '/'
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_windows_device_root(c: char) -> bool {
     c.is_ascii_alphabetic()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const WINDOWS_RESERVED_NAMES: [&str; 28] = [
     "CON",
     "PRN",
@@ -236,6 +241,7 @@ const WINDOWS_RESERVED_NAMES: [&str; 28] = [
 /// `isWindowsReservedName(path, colonIndex)` -- `slice(path, 0, colonIndex)`
 /// with JS slice semantics (a negative `colonIndex`, i.e. "no colon", means
 /// "all but the last char").
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_windows_reserved_name(s: &str, colon_index: isize) -> bool {
     let count = s.chars().count() as isize;
     let end = if colon_index < 0 {
@@ -248,6 +254,7 @@ fn is_windows_reserved_name(s: &str, colon_index: isize) -> bool {
 }
 
 /// JS `str.slice(start)` / `str.slice(start, end)` with negative-is-from-end.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_slice_chars(s: &[char], start: isize, end: Option<isize>) -> String {
     let len = s.len() as isize;
     let norm = |i: isize| -> isize { if i < 0 { (len + i).max(0) } else { i.min(len) } };
@@ -260,6 +267,7 @@ fn js_slice_chars(s: &[char], start: isize, end: Option<isize>) -> String {
 }
 
 /// `normalizeString` from lib/path.js -- resolves `.`/`..` segments.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn normalize_string(
     path: &[char],
     allow_above_root: bool,
@@ -346,6 +354,7 @@ fn normalize_string(
 pub mod path_posix {
     use super::*;
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn normalize(path: &str) -> String {
         if path.is_empty() {
             return ".".to_string();
@@ -371,6 +380,7 @@ pub mod path_posix {
     }
 
     /// `posix.resolve(...)`. `cwd_posix` is `process.cwd()`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn resolve(args: &[&str], cwd_posix: &str) -> String {
         if args.is_empty() || (args.len() == 1 && (args[0].is_empty() || args[0] == ".")) {
             if cwd_posix.starts_with('/') {
@@ -408,10 +418,12 @@ pub mod path_posix {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_absolute(path: &str) -> bool {
         path.starts_with('/')
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn join(args: &[&str]) -> String {
         let parts: Vec<&str> = args.iter().copied().filter(|a| !a.is_empty()).collect();
         if parts.is_empty() {
@@ -422,6 +434,7 @@ pub mod path_posix {
 
     /// `posix.relative(from, to)`. Relative args resolve against `cwd_posix`
     /// exactly as `posix.resolve` does with `process.cwd()`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn relative(from: &str, to: &str, cwd_posix: &str) -> String {
         if from == to {
             return String::new();
@@ -489,6 +502,7 @@ pub mod path_posix {
 pub mod path_win32 {
     use super::*;
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_absolute(path: &str) -> bool {
         let p = chars_of(path);
         let len = p.len();
@@ -499,6 +513,7 @@ pub mod path_win32 {
             || (len > 2 && is_windows_device_root(p[0]) && p[1] == ':' && is_path_separator(p[2]))
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn normalize(path: &str) -> String {
         let p = chars_of(path);
         let len = p.len();
@@ -641,6 +656,7 @@ pub mod path_win32 {
 
     /// `win32.resolve(...args)`. `cwd` is `process.cwd()`;
     /// `drive_cwd_lookup` is `process.env['=' + device]`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn resolve(
         args: &[&str],
         cwd: &str,
@@ -788,6 +804,7 @@ pub mod path_win32 {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn join(args: &[&str]) -> String {
         let parts: Vec<&str> = args.iter().copied().filter(|a| !a.is_empty()).collect();
         if parts.is_empty() {
@@ -854,6 +871,7 @@ pub mod path_win32 {
     /// `win32.relative(from, to)`, including the lowercasing-length-mismatch
     /// branch (`fromOrig.length !== from.length`) that lib/path.js takes for
     /// case folds like U+0130.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn relative(
         from: &str,
         to: &str,
@@ -1016,6 +1034,7 @@ pub mod path_win32 {
 
 /// Host `path` semantics (Node's default `path` module on the host the binary
 /// runs on).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn host_join(args: &[&str], host_windows: bool) -> String {
     if host_windows {
         path_win32::join(args)
@@ -1024,6 +1043,7 @@ pub fn host_join(args: &[&str], host_windows: bool) -> String {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn host_is_absolute(path: &str, host_windows: bool) -> bool {
     if host_windows {
         path_win32::is_absolute(path)
@@ -1037,6 +1057,7 @@ pub fn host_is_absolute(path: &str, host_windows: bool) -> bool {
 /// drive prefix truncated (`E:\agent\x` -> `/agent/x`); on POSIX hosts the cwd
 /// is unchanged. `path_posix::relative` resolves relative arguments against
 /// this value (probe-pinned).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn posix_cwd(cwd: &str, host_windows: bool) -> String {
     if !host_windows {
         return cwd.to_string();
@@ -1050,6 +1071,7 @@ pub fn posix_cwd(cwd: &str, host_windows: bool) -> String {
 
 /// Host `path.relative`. `cwd` is `process.cwd()` (used when an argument is
 /// relative).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn host_relative(from: &str, to: &str, cwd: &str, host_windows: bool) -> String {
     if host_windows {
         path_win32::relative(from, to, cwd, true, None)
@@ -1065,6 +1087,7 @@ pub fn host_relative(from: &str, to: &str, cwd: &str, host_windows: bool) -> Str
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptVariant {
     UserIntent,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     StatedIntent,
 }
 
@@ -1135,6 +1158,7 @@ pub enum SuggestionEnableSource {
 }
 
 impl SuggestionEnableSource {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             SuggestionEnableSource::Env => "env",
@@ -1396,6 +1420,7 @@ pub fn suggestion_filter_reason(suggestion: Option<&str>) -> Option<&'static str
 
 /// `shouldFilterSuggestion(suggestion, ...)` -- the bool the legacy caller
 /// uses (it logs the reason internally; we return it separately).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_filter_suggestion(suggestion: Option<&str>) -> bool {
     suggestion_filter_reason(suggestion).is_some()
 }
@@ -1613,6 +1638,7 @@ pub fn log_suggestion_outcome(
 
 /// `formatDuration(ms)` (no options at the legacy call site). The `0` and
 /// `<1` special cases and the 60/60/24 rounding carry-over are all kept.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_format_duration(ms: f64) -> String {
     if ms < 60_000.0 {
         // Special case for 0
@@ -1662,6 +1688,7 @@ pub fn js_format_duration(ms: f64) -> String {
 /// JS `Number.prototype.toFixed(digits)` for the reachable non-negative range
 /// (round half away from zero on the scaled value -- equal to the spec's
 /// "pick the larger n" for positives).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_to_fixed(x: f64, digits: u32) -> String {
     let scale = 10f64.powi(digits as i32);
     let scaled = (x * scale).round();
@@ -1789,21 +1816,27 @@ fn group_thousands(n: u64) -> String {
 // speculation.ts
 // ============================================================================
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_SPECULATION_TURNS: u32 = 20;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_SPECULATION_MESSAGES: usize = 100;
 
 /// `INTERRUPT_MESSAGE` / `INTERRUPT_MESSAGE_FOR_TOOL_USE` from
 /// `src/utils/messages.ts`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INTERRUPT_MESSAGE: &str = "[Request interrupted by user]";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INTERRUPT_MESSAGE_FOR_TOOL_USE: &str = "[Request interrupted by user for tool use]";
 
 /// `WRITE_TOOLS` (note: `MultiEdit` is deliberately absent -- legacy exact).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_write_tool(name: &str) -> bool {
     matches!(name, "Edit" | "Write" | "NotebookEdit")
 }
 
 /// `SAFE_READ_ONLY_TOOLS` (legacy exact: `Bash` and the notebook reader are
 /// not in the set; they take the Bash / default-deny paths).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_safe_read_only_tool(name: &str) -> bool {
     matches!(
         name,
@@ -1812,6 +1845,7 @@ pub fn is_safe_read_only_tool(name: &str) -> bool {
 }
 
 /// `isSpeculationEnabled()` -- ANT-only, on by default.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_speculation_enabled(
     user_type: Option<&str>,
     config_speculation_enabled: Option<bool>,
@@ -1821,6 +1855,7 @@ pub fn is_speculation_enabled(
 
 /// `CompletionBoundary` from `AppStateStore.ts`.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum CompletionBoundary {
     Complete {
         completed_at_ms: i64,
@@ -1843,6 +1878,7 @@ pub enum CompletionBoundary {
 }
 
 /// `getBoundaryTool(boundary)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_boundary_tool(boundary: Option<&CompletionBoundary>) -> Option<String> {
     match boundary {
         None => None,
@@ -1854,6 +1890,7 @@ pub fn get_boundary_tool(boundary: Option<&CompletionBoundary>) -> Option<String
 }
 
 /// `getBoundaryDetail(boundary)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_boundary_detail(boundary: Option<&CompletionBoundary>) -> Option<String> {
     match boundary {
         None => None,
@@ -1866,18 +1903,21 @@ pub fn get_boundary_detail(boundary: Option<&CompletionBoundary>) -> Option<Stri
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn content_array_of(msg: &Value) -> Option<&Vec<Value>> {
     msg.get("message")
         .and_then(|m| m.get("content"))
         .and_then(|c| c.as_array())
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_user_message_with_array_content(msg: &Value) -> bool {
     msg.get("type").and_then(Value::as_str) == Some("user") && content_array_of(msg).is_some()
 }
 
 /// `countToolsInMessages(messages)` -- successful (`!is_error`) tool_result
 /// blocks inside user messages with array content.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn count_tools_in_messages(messages: &[Value]) -> usize {
     let mut n = 0usize;
     for msg in messages
@@ -1900,12 +1940,14 @@ pub fn count_tools_in_messages(messages: &[Value]) -> usize {
     n
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_tool_result_block(block: &Value) -> bool {
     block.is_object()
         && block.get("type").and_then(Value::as_str) == Some("tool_result")
         && block.get("tool_use_id").and_then(Value::as_str).is_some()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_successful_tool_result(block: &Value) -> bool {
     let is_error = block.get("is_error").map(js_truthy).unwrap_or(false);
     if is_error {
@@ -1919,6 +1961,7 @@ fn is_successful_tool_result(block: &Value) -> bool {
     true
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn keep_block(block: &Value, successful_tool_ids: &BTreeSet<String>) -> bool {
     let block_type = block.get("type").and_then(Value::as_str);
     if block_type == Some("thinking") || block_type == Some("redacted_thinking") {
@@ -1948,6 +1991,7 @@ fn keep_block(block: &Value, successful_tool_ids: &BTreeSet<String>) -> bool {
     true
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn block_has_non_whitespace_content(block: &Value) -> bool {
     if block.get("type").and_then(Value::as_str) != Some("text") {
         return true;
@@ -1962,6 +2006,7 @@ fn block_has_non_whitespace_content(block: &Value) -> bool {
 
 /// `prepareMessagesForInjection(messages)` -- the pure transform applied to
 /// speculated messages before they are injected into the main conversation.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn prepare_messages_for_injection(messages: &[Value]) -> Vec<Value> {
     let mut successful_tool_ids: BTreeSet<String> = BTreeSet::new();
     for msg in messages
@@ -2019,6 +2064,7 @@ pub fn prepare_messages_for_injection(messages: &[Value]) -> Vec<Value> {
 /// plus the Bash read-only verdict the caller computes with
 /// `checkReadOnlyConstraints({command}, commandHasAnyCd(command)).behavior ===
 /// 'allow'` (only consulted for a non-empty command).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SpeculationToolContext<'a> {
     pub mode: &'a str,
     pub is_bypass_permissions_mode_available: bool,
@@ -2039,6 +2085,7 @@ pub struct SpeculationToolContext<'a> {
 /// boundary -- [`SpeculationToolDecision::boundary_stamp`] is `Some` exactly
 /// for those (the caller stamps `completedAt`).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SpeculationToolDecision {
     Allow {
         updated_input: Value,
@@ -2068,6 +2115,7 @@ pub enum SpeculationToolDecision {
 
 /// The boundary recorded by a boundary deny (the caller adds `completedAt`).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SpeculationBoundaryStamp {
     Bash { command: String },
     Edit { tool_name: String, file_path: Value },
@@ -2075,6 +2123,7 @@ pub enum SpeculationBoundaryStamp {
 }
 
 impl SpeculationToolDecision {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_deny(&self) -> bool {
         !matches!(self, SpeculationToolDecision::Allow { .. })
     }
@@ -2135,12 +2184,14 @@ impl SpeculationToolDecision {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn with_key(input: &Value, key: &str, value: Value) -> Value {
     let mut obj = input.as_object().cloned().unwrap_or_default();
     obj.insert(key.to_string(), value);
     Value::Object(obj)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn deny_detail(input: &Value) -> String {
     for key in ["url", "file_path", "path", "command"] {
         if let Some(v) = input.get(key) {
@@ -2155,6 +2206,7 @@ fn deny_detail(input: &Value) -> String {
 /// The whole `canUseTool` decision tree of `startSpeculation`. Mutates
 /// `written_paths` exactly like `writtenPathsRef.current` (insert-before-copy,
 /// per relative path, once).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn decide_speculation_tool(
     ctx: &SpeculationToolContext<'_>,
     tool_name: &str,
@@ -2281,6 +2333,7 @@ pub fn decide_speculation_tool(
 /// `createSpeculationFeedbackMessage(messages, boundary, timeSavedMs,
 /// sessionTotalMs)` -- the ANT-ONLY system text (`createSystemMessage` is the
 /// caller's job).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_speculation_feedback_message(
     messages: &[Value],
     boundary: Option<&CompletionBoundary>,
@@ -2336,6 +2389,7 @@ pub fn create_speculation_feedback_message(
 
 /// `getOverlayPath(id)` -- `join(getClaudeTempDir(), 'speculation',
 /// String(process.pid), id)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_overlay_path(claude_temp_dir: &str, pid: u32, id: &str, host_windows: bool) -> String {
     host_join(
         &[claude_temp_dir, "speculation", &pid.to_string(), id],
@@ -2346,6 +2400,7 @@ pub fn get_overlay_path(claude_temp_dir: &str, pid: u32, id: &str, host_windows:
 /// `handleSpeculationAccept`'s trailing-assistant drop for incomplete
 /// speculations: `slice(0, findLastIndex(m => m.type !== 'assistant') + 1)`
 /// -- no non-assistant message means an empty result.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn truncate_to_last_non_assistant(messages: &[Value]) -> Vec<Value> {
     let last_non_assistant = messages
         .iter()
@@ -2358,6 +2413,7 @@ pub fn truncate_to_last_non_assistant(messages: &[Value]) -> Vec<Value> {
 
 /// The `setAppState` no-op predicate in `handleSpeculationAccept`: legacy
 /// returns `prev` unchanged only when both fields are exactly `null`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn prompt_suggestion_reset_needed(text_is_null: bool, prompt_id_is_null: bool) -> bool {
     !(text_is_null && prompt_id_is_null)
 }
@@ -2389,10 +2445,12 @@ pub fn prompt_suggestion_reset_needed(text_is_null: bool, prompt_id_is_null: boo
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SuggestionSource {
     Cli,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Sdk,
 }
 
 impl SuggestionSource {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             SuggestionSource::Cli => "cli",
@@ -2457,6 +2515,7 @@ pub struct SuggestionGuardInputs<'a> {
     /// `appState.promptSuggestionEnabled` and the rest of the suppress state.
     pub suppress: &'a SuggestionSuppressState<'a>,
     /// `'cli'` for the TUI/stop-hook path, `'sdk'` for the push path.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub source: SuggestionSource,
 }
 
@@ -2491,6 +2550,7 @@ pub fn is_api_error_message(message: &Value) -> bool {
 /// straight from the process environment plus the two flags legacy looks at.
 /// Exposed so the startup call site (`main.tsx:3001` / `AppStateStore.ts:540`)
 /// does not reimplement the precedence.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn enable_inputs_from_env(
     growthbook_chomp_inflection: bool,
     is_non_interactive_session: bool,
@@ -2553,6 +2613,7 @@ pub fn plan_suggestion_generation(inputs: &SuggestionGuardInputs<'_>) -> Suggest
 /// across ALL reply messages (legacy's comment: "model may loop (try tool ->
 /// denied -> text in next message)"), plus the requestId of the first
 /// assistant message for the RL dataset join.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_suggestion(messages: &[Value]) -> (Option<String>, Option<String>) {
     let generation_request_id = messages
         .iter()
@@ -2586,6 +2647,7 @@ pub fn extract_suggestion(messages: &[Value]) -> (Option<String>, Option<String>
 pub enum SuggestionGeneration {
     /// Aborted while the fork was in flight (legacy checks the signal again
     /// after the await).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Aborted,
     /// No text block, or a text block every filter rejected. `reason` is
     /// "aborted" | "empty" | the filter name.
@@ -2625,12 +2687,14 @@ pub fn finish_suggestion_generation(
 
 /// `executePromptSuggestion`'s first line: the hook returns unless
 /// `context.querySource === 'repl_main_thread'`. Shared by both callers.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn suggestion_query_source_allows(query_source: &str) -> bool {
     query_source == "repl_main_thread"
 }
 
 /// `!isEnvDefinedFalsy(process.env.CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION)` --
 /// the inline gate `stopHooks.ts:137` applies before it fires the hook at all.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn stop_hook_allows_suggestion(env_override: Option<&str>) -> bool {
     !env_defined_falsy(env_override)
 }
@@ -2638,6 +2702,7 @@ pub fn stop_hook_allows_suggestion(env_override: Option<&str>) -> bool {
 /// `PromptInput.tsx:1135` -- a suggestion that was generated but never shown
 /// (`shownAt === 0`) is discarded as `"timing"` and the app state is reset.
 /// Returns true when the caller must clear the stored suggestion.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn suggestion_timing_discard(text_present: bool, shown_at: u64, is_null: bool) -> bool {
     text_present && !is_null && shown_at == 0
 }

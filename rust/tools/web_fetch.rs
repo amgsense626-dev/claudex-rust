@@ -1,4 +1,4 @@
-
+﻿
 //! WebFetch: fetch a URL, convert HTML to Markdown, and answer a prompt about
 //! the content.
 //!
@@ -175,6 +175,7 @@ pub fn is_preapproved_url(url: &str) -> bool {
 }
 
 /// `validateURL` from `utils.ts`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn validate_url(url: &str) -> bool {
     validate_url_with(url, false)
 }
@@ -465,6 +466,7 @@ pub trait DomainGate: Send + Sync {
     /// Drop any internal cache. [`WebFetcher::clear_cache`] calls this so it
     /// matches legacy `clearWebFetchCache()`, which clears the URL cache and
     /// the hostname cache together.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn clear(&self) {}
 }
 
@@ -623,6 +625,7 @@ impl CachingDomainGate {
     }
 
     /// Replace the clock (test seam for the 5-minute TTL).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_clock(mut self, clock: Clock) -> Self {
         self.clock = clock;
         self
@@ -687,6 +690,7 @@ pub trait PromptProcessor: Send + Sync {
 /// `applyPromptToMarkdown`'s fallback literal (`utils.ts:529`), returned when
 /// the secondary model answers with no content block (or a first block that
 /// carries no `text`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const NO_RESPONSE_FROM_MODEL: &str = "No response from model";
 
 /// Maps the `content` array of the secondary model's assistant message to the
@@ -694,6 +698,7 @@ pub const NO_RESPONSE_FROM_MODEL: &str = "No response from model";
 /// the first block is inspected, and it must carry a `text` field. An empty
 /// `text` string is returned as-is — the fallback is only for a missing
 /// (non-text) first block.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn model_reply_text(content: &Value) -> String {
     if let Some(Value::Object(block)) = content.as_array().and_then(|blocks| blocks.first()) {
         if let Some(Value::String(text)) = block.get("text") {
@@ -720,6 +725,7 @@ pub fn make_secondary_model_prompt(
 /// Degradation used when no model-backed processor is installed: return the
 /// (truncated) Markdown verbatim.
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PassthroughProcessor;
 
 impl PromptProcessor for PassthroughProcessor {
@@ -853,6 +859,7 @@ pub struct WebConfig {
     pub user_agent: String,
     pub fetch_timeout: Duration,
     pub max_content_bytes: usize,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub max_url_length: usize,
     pub max_markdown_length: usize,
     pub max_redirects: usize,
@@ -1024,6 +1031,7 @@ impl WebFetcher {
         Self::new(config, gate)
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn config(&self) -> &WebConfig {
         &self.config
     }

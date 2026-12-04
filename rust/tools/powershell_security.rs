@@ -1,4 +1,4 @@
-//! Port of `src/tools/PowerShellTool/powershellSecurity.ts` (1038 lines) — the
+﻿//! Port of `src/tools/PowerShellTool/powershellSecurity.ts` (1038 lines) — the
 //! 24-validator security battery behind `powershellCommandIsSafe`, the entry
 //! point the PowerShell permission engine calls for every command.
 //!
@@ -111,6 +111,7 @@ fn char_first(text: &str) -> Option<char> {
 /// Astral characters make JS see a lone surrogate (never in these sets), and
 /// `chars().next()` sees the whole char (also never in these sets), so the two
 /// agree for every input.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn starts_with_any(text: &str, set: &[char]) -> bool {
     char_first(text).is_some_and(|c| set.contains(&c))
 }
@@ -1025,6 +1026,7 @@ pub fn powershell_command_is_safe(_command: &str, parsed: &PsParsed) -> PsSecuri
 /// Which validator fires for `parsed` (its legacy function name), or `None`
 /// when the chain passes. Debug/test aid: it is how a corpus mismatch gets
 /// attributed without re-reading 24 functions.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn first_firing_validator(parsed: &PsParsed) -> Option<&'static str> {
     if !parsed.valid {
         return Some("parse-failure");

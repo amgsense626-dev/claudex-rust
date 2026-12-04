@@ -1,4 +1,4 @@
-//! Port of `src/utils/contextAnalysis.ts` — the compaction token breakdown.
+﻿//! Port of `src/utils/contextAnalysis.ts` — the compaction token breakdown.
 //!
 //! `analyzeContext(messages)` (`:27`) walks the normalized conversation and
 //! buckets its estimated tokens into human/assistant text, per-tool request and
@@ -50,6 +50,7 @@ use crate::compact::{compact_json_stringify, rough_token_count};
 /// One normalized message's content: legacy's `typeof content === 'string'`
 /// branch (`:59`) or its block array (`:69`).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum AnalysisContent {
     Text(String),
     Blocks(Vec<Value>),
@@ -58,18 +59,21 @@ pub enum AnalysisContent {
 /// The message roles the analysis distinguishes. Attachments are counted before
 /// normalization and therefore have no role of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum AnalysisRole {
     User,
     Assistant,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AnalysisMessage {
     pub role: AnalysisRole,
     pub content: AnalysisContent,
 }
 
 impl AnalysisMessage {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn user_text(text: impl Into<String>) -> Self {
         Self {
             role: AnalysisRole::User,
@@ -102,6 +106,7 @@ impl AnalysisMessage {
 /// One duplicate-file-read row (`:84-94`): how many times the file was read and
 /// the tokens attributable to the repeats.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct DuplicateRead {
     pub count: i64,
     pub tokens: i64,
@@ -110,6 +115,7 @@ pub struct DuplicateRead {
 /// `TokenStats` (`:15-25`). Maps are ordered vectors so first encounter order
 /// is preserved, exactly like the JS `Map`s.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TokenStats {
     pub tool_requests: Vec<(String, i64)>,
     pub tool_results: Vec<(String, i64)>,
@@ -127,6 +133,7 @@ pub struct TokenStats {
 /// `index` maps a key to its slot in the ordered vector, so a repeated key is
 /// an O(1) hash lookup instead of a linear scan. The vector is still appended
 /// in first-encounter order, which is the JS `Map` order the output preserves.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn increment(
     map: &mut Vec<(String, i64)>,
     index: &mut HashMap<String, usize>,
@@ -146,6 +153,7 @@ fn increment(
 /// long session that turned each `tool_result` into an O(tool_uses) lookup. The
 /// `*_index` maps keep the output vectors in first-encounter order.
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct WalkState {
     tool_ids: HashMap<String, String>,
     read_tool_paths: HashMap<String, String>,
@@ -159,6 +167,7 @@ struct WalkState {
 /// `String(value)` for the one place legacy calls it (`:140-142`, the `Read`
 /// tool's `file_path`). The Read tool always sends a string, so the other arms
 /// only have to avoid panicking; the object form is JS's `[object Object]`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_string(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
@@ -172,6 +181,7 @@ fn js_string(value: &Value) -> String {
 /// The block types `processBlock` (`:169-187`) puts in the `other` bucket.
 /// Everything NOT in this list and not handled above reaches no bucket in
 /// legacy either — only `stats.total` sees it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const OTHER_BLOCK_TYPES: [&str; 16] = [
     "image",
     "server_tool_use",
@@ -192,6 +202,7 @@ const OTHER_BLOCK_TYPES: [&str; 16] = [
 ];
 
 /// `processBlock` (`:99-189`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn process_block(block: &Value, role: AnalysisRole, stats: &mut TokenStats, state: &mut WalkState) {
     let tokens = rough_token_count(&compact_json_stringify(block));
     stats.total = stats.total.saturating_add(tokens);
@@ -284,6 +295,7 @@ fn process_block(block: &Value, role: AnalysisRole, stats: &mut TokenStats, stat
 /// `attachment_types` is the pre-normalization list of
 /// `attachment.type || 'unknown'` values; `messages` is the normalized view
 /// legacy builds with `normalizeMessagesForAPI`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn analyze_context(attachment_types: &[&str], messages: &[AnalysisMessage]) -> TokenStats {
     let mut stats = TokenStats::default();
     let mut state = WalkState::default();
@@ -339,6 +351,7 @@ pub fn analyze_context(attachment_types: &[&str], messages: &[AnalysisMessage]) 
 }
 
 /// ECMAScript `Math.round`, which is `floor(x + 0.5)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_round(value: f64) -> i64 {
     if value.is_nan() || value.is_infinite() {
         return 0;
@@ -346,6 +359,7 @@ fn js_round(value: f64) -> i64 {
     (value + 0.5).floor() as i64
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn percent(part: i64, total: i64) -> i64 {
     if total <= 0 {
         return 0;
@@ -358,6 +372,7 @@ fn percent(part: i64, total: i64) -> i64 {
 /// The returned pairs are the event fields in legacy's insertion order; the
 /// names (including the raw tool names inside the key) are exactly the ones
 /// the Statsig event carries.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn token_stats_to_statsig_metrics(stats: &TokenStats) -> Vec<(String, i64)> {
     let mut metrics: Vec<(String, i64)> = vec![
         ("total_tokens".into(), stats.total),

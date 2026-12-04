@@ -1,4 +1,4 @@
-use ratatui::{
+﻿use ratatui::{
     style::Style,
     text::{Line, Span},
 };
@@ -142,6 +142,7 @@ impl<'a> MessageRows<'a> {
 }
 
 impl MessageRow {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub(in crate::tty) fn plain_assistant(text: &str, room: usize, marker: &str) -> Vec<Self> {
         if text.trim().is_empty() {
             return Vec::new();
@@ -403,6 +404,7 @@ fn first_markdown_block(text: &str) -> Option<usize> {
     None
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(in crate::tty) fn markdown_message_rows(
     text: &str,
     room: usize,

@@ -1,4 +1,4 @@
-//! Typed instruction attachments remain distinct in saved history. Only the
+﻿//! Typed instruction attachments remain distinct in saved history. Only the
 //! provider-bound copy uses the legacy user-message merge/smoosh rules.
 use anyhow::{Result, bail};
 
@@ -142,6 +142,7 @@ pub struct LazyBatch {
     /// `InstructionsLoaded` audit events, one per entry in `reads`, same order.
     /// Only a file that is really injected is an event — merely matching a rule
     /// is not a load.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub loaded: Vec<InstructionsLoaded>,
     /// The Read that triggered each entry, same order and same length.
     pub triggers: Vec<PathBuf>,

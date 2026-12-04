@@ -1,4 +1,4 @@
-
+﻿
 //! `RemoteTrigger` — legacy `src/tools/RemoteTriggerTool/` (3 files, 181 lines).
 //!
 //! ## Gate status (this is why the matrix row reads `no`)
@@ -72,6 +72,7 @@ pub const DESCRIPTION: &str = "Manage scheduled remote Claude Code agents (trigg
 /// `PROMPT` (`prompt.ts:6-15`), the model-facing text. Legacy advertises a tool
 /// with `prompt()` as its API `description` and `description()` only for UI, so
 /// [`definition`] uses this one — the same choice `cron.rs` makes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PROMPT: &str = "Call the claude.ai remote-trigger API. Use this instead of curl — the OAuth token is added automatically in-process and never exposed.\n\nActions:\n- list: GET /v1/code/triggers\n- get: GET /v1/code/triggers/{trigger_id}\n- create: POST /v1/code/triggers (requires body)\n- update: POST /v1/code/triggers/{trigger_id} (requires body, partial update)\n- run: POST /v1/code/triggers/{trigger_id}/run\n\nThe response is the raw JSON from the API.";
 
 /// `searchHint` (`RemoteTriggerTool.ts:48`). No `ToolDefinition` field exists
@@ -86,38 +87,49 @@ pub const SEARCH_HINT: &str = "manage scheduled remote agent triggers";
 pub const MAX_RESULT_SIZE_CHARS: usize = 100_000;
 
 /// `TRIGGERS_BETA` (`RemoteTriggerTool.ts:44`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TRIGGERS_BETA: &str = "ccr-triggers-2026-01-30";
 
 /// `${getOauthConfig().BASE_API_URL}/v1/code/triggers` (`:91`). The base is
 /// `https://api.anthropic.com` in production (`src/constants/oauth.ts:85`);
 /// [`CallContext::production`] carries it, and a caller can point the same
 /// builder at a loopback fixture.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TRIGGERS_PATH: &str = "/v1/code/triggers";
 
 /// `timeout: 20_000` (`:140`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const REQUEST_TIMEOUT: Duration = Duration::from_millis(20_000);
 
 /// axios' default `Accept`, which the tool never sets but every recorded
 /// request carried (`accept: application/json, text/plain, */*`). It is sent
 /// here because content negotiation is observable on the wire.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const AXIOS_DEFAULT_ACCEPT: &str = "application/json, text/plain, */*";
 
 // --- verbatim error texts ---------------------------------------------------
 
 /// `RemoteTriggerTool.ts:82-84`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const NOT_AUTHENTICATED_ERROR: &str =
     "Not authenticated with a claude.ai account. Run /login and try again.";
 /// `:88`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const NO_ORGANIZATION_ERROR: &str = "Unable to resolve organization UUID.";
 /// `:110`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const GET_REQUIRES_TRIGGER_ID: &str = "get requires trigger_id";
 /// `:115`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CREATE_REQUIRES_BODY: &str = "create requires body";
 /// `:121`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const UPDATE_REQUIRES_TRIGGER_ID: &str = "update requires trigger_id";
 /// `:122`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const UPDATE_REQUIRES_BODY: &str = "update requires body";
 /// `:128`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const RUN_REQUIRES_TRIGGER_ID: &str = "run requires trigger_id";
 
 // ---------------------------------------------------------------------------
@@ -126,6 +138,7 @@ pub const RUN_REQUIRES_TRIGGER_ID: &str = "run requires trigger_id";
 
 /// `z.enum(['list','get','create','update','run'])` (`:20`), in enum order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum Action {
     List,
     Get,
@@ -135,6 +148,7 @@ pub enum Action {
 }
 
 impl Action {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::List => "list",
@@ -169,6 +183,7 @@ impl Action {
 
 /// `z.string().regex(/^[\w-]+$/)` (`:21-25`). Without the `u` flag JS `\w` is
 /// exactly `[A-Za-z0-9_]`, and `+` rejects the empty string.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_valid_trigger_id(value: &str) -> bool {
     !value.is_empty()
         && value
@@ -178,6 +193,7 @@ pub fn is_valid_trigger_id(value: &str) -> bool {
 
 /// zod's pattern text, verbatim including the leading slash (`Invalid string:
 /// must match pattern /^[\w-]+$/`, measured by the same oracle).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TRIGGER_ID_PATTERN_MESSAGE: &str = "Invalid string: must match pattern /^[\\w-]+$/";
 
 /// Parsed and validated `input`. The dispatcher's `Workspace::validate_input`
@@ -192,6 +208,7 @@ pub const TRIGGER_ID_PATTERN_MESSAGE: &str = "Invalid string: must match pattern
 /// is, and JSON cannot express it), so `"trigger_id": null` is an
 /// `invalid_type` failure, not an absent field; and a non-string `action`
 /// reports the *enum* message (`invalid_value`), never a type message.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_input(input: &Value) -> Result<(Action, Option<String>, Option<&Value>)> {
     let Some(map) = input.as_object() else {
         bail!(
@@ -233,6 +250,7 @@ fn parse_input(input: &Value) -> Result<(Action, Option<String>, Option<&Value>)
 
 /// zod's `received` vocabulary for its `invalid_type` messages. zod reports
 /// `typeof`-shaped names; `null` is its own name rather than "object".
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn received_kind(value: &Value) -> &'static str {
     match value {
         Value::Null => "null",
@@ -252,6 +270,7 @@ fn received_kind(value: &Value) -> &'static str {
 /// `zodToJsonSchema` output of `inputSchema` measured byte-for-byte by
 /// `.tmp-vim-probe/rt-shape-oracle.ts` (`$schema` dropped — every other
 /// definition in this registry omits it).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn definition() -> ToolDefinition {
     let mut definition = ToolDefinition::new(
         REMOTE_TRIGGER_TOOL_NAME,
@@ -286,6 +305,7 @@ pub fn definition() -> ToolDefinition {
 
 /// The `(required, optional)` key sets for the dispatcher's `input_fields`
 /// table (`RemoteTriggerTool.ts:18-31`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn input_fields(name: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
     match name {
         REMOTE_TRIGGER_TOOL_NAME => Some((&["action"], &["trigger_id", "body"])),
@@ -294,6 +314,7 @@ pub fn input_fields(name: &str) -> Option<(&'static [&'static str], &'static [&'
 }
 
 /// `isConcurrencySafe() { return true }` (`:63-65`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_concurrency_safe() -> bool {
     true
 }
@@ -301,6 +322,7 @@ pub fn is_concurrency_safe() -> bool {
 /// `isReadOnly(input)` (`:66-68`): only `list` and `get` read. An unparsable
 /// action reports `false` — legacy would have thrown before reaching this, and
 /// failing closed (asks for permission) is the safe reading of that.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_read_only(input: &Value) -> bool {
     matches!(
         input.get("action").and_then(Value::as_str),
@@ -335,6 +357,7 @@ pub fn render_tool_use_message(input: &Value) -> String {
 
 /// `isEnabled()` — see the module doc. `false` in this build because neither
 /// growthbook nor the policy service exists here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_enabled() -> bool {
     false
 }
@@ -347,6 +370,7 @@ pub fn is_enabled() -> bool {
 /// building a request. Injected rather than reached for so a test never touches
 /// a real credential store or the network.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CallContext {
     /// `getOauthConfig().BASE_API_URL`.
     pub base_api_url: String,
@@ -365,6 +389,7 @@ impl CallContext {
     /// legacy's lookup chains; the orchestrator's auth wiring owns where the
     /// JSON documents come from (`~/.claudex/oauth.json` for the token record,
     /// the global config for `oauthAccount`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn production() -> Self {
         Self {
             base_api_url: crate::teleport::PROD_BASE_API_URL.to_owned(),
@@ -474,6 +499,7 @@ pub fn resolve_organization_uuid(
 /// One outbound request: method, absolute URL, the five headers in legacy's
 /// literal order (`:92-98`), and the body text when there is one.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TriggerRequest {
     pub method: &'static str,
     pub url: String,
@@ -496,6 +522,7 @@ pub struct TriggerRequest {
 ///
 /// The body is serialised with `serde_json` (compact), matching axios'
 /// `JSON.stringify(data)`; see the module doc for the key-order caveat.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_request(context: &CallContext, input: &Value) -> Result<TriggerRequest> {
     let (action, trigger_id, body) = parse_input(input)?;
     let access_token = context
@@ -558,12 +585,14 @@ pub fn build_request(context: &CallContext, input: &Value) -> Result<TriggerRequ
 /// (`:142`) means *every* status is a value, never an axios error, so a 4xx/5xx
 /// is reported here rather than as an `Err`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TriggerResponse {
     pub status: u16,
     pub body: String,
 }
 
 /// The single network side effect of this tool.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait TriggerTransport: Send + Sync {
     fn send(&self, request: &TriggerRequest) -> Result<TriggerResponse>;
 }
@@ -571,11 +600,13 @@ pub trait TriggerTransport: Send + Sync {
 /// The production transport: `reqwest::blocking`, 20s timeout
 /// (`RemoteTriggerTool.ts:140`), redirects followed (axios' default), and no
 /// status validation (`:142`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HttpTransport {
     client: reqwest::blocking::Client,
 }
 
 impl HttpTransport {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(timeout: Duration) -> Result<Self> {
         let client = reqwest::blocking::Client::builder()
             .timeout(timeout)
@@ -631,6 +662,7 @@ impl TriggerTransport for HttpTransport {
 /// re-serialised compactly (key order and number literals preserved via
 /// [`Json`]); anything else — including the empty body — is the string itself,
 /// which `JSON.stringify` then quotes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn json_field(body: &str) -> String {
     if body.is_empty() {
         // JSON.stringify("") === `""`.
@@ -655,6 +687,7 @@ pub fn json_field(body: &str) -> String {
 /// `150000000000000000000`, `1e21` → `1e+21`, `1e-6` → `0.000001`, `1e-7` →
 /// `1e-7`. Precedent for the same reading: `crate::ide::js_number_string`,
 /// which stops short of the exponent forms this adds.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn rewrite_numbers(value: &mut Json) {
     match value {
         Json::Array(items) => {
@@ -683,6 +716,7 @@ fn rewrite_numbers(value: &mut Json) {
 /// as `1000000000000000000000`, and never emits the `e+21` form JS requires.
 /// Precedent for the same reading is `crate::ide::js_number_string`, which
 /// stops short of the exponential branches this adds.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn json_number_literal(value: f64) -> String {
     if value == 0.0 {
         // Covers `-0`, which JS prints as `0`.
@@ -742,6 +776,7 @@ pub fn tool_result_content(response: &TriggerResponse) -> String {
 
 /// The whole call: gate-free here (`is_enabled` decides advertisement), build →
 /// send → format. Returns the tool content, or the error text legacy threw.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn try_execute(
     transport: &dyn TriggerTransport,
     context: &CallContext,
@@ -754,6 +789,7 @@ pub fn try_execute(
 
 /// Convenience for the dispatcher arm: the no-context (unauthenticated) path
 /// still has to produce legacy's error rather than an empty success.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn try_execute_production(input: &Value) -> Result<String> {
     let context = CallContext::production();
     let transport = HttpTransport::new(REQUEST_TIMEOUT)?;

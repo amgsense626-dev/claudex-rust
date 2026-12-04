@@ -1,4 +1,4 @@
-//! The read-only `/hooks` browser, following doge's
+﻿//! The read-only `/hooks` browser, following doge's
 //! `HooksConfigMenu.tsx` / `SelectEventMode.tsx` / `SelectMatcherMode.tsx` /
 //! `SelectHookMode.tsx` / `ViewHookMode.tsx`.
 //!
@@ -345,6 +345,7 @@ impl HooksDialogState {
         picker_frame(lines, width)
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn len(&self) -> usize {
         self.entries.len()
     }

@@ -1,4 +1,4 @@
-//! Controlled same-process ConPTY lifecycle (Windows-only).
+﻿//! Controlled same-process ConPTY lifecycle (Windows-only).
 //!
 //! This module owns the narrow acceptance from MIGRATION_PLAN P2:
 //! "controlled same-process PTY lifecycle".  It creates exactly one
@@ -34,6 +34,7 @@ use crate::lifecycle::windows_process::JobHandle;
 /// answers `mode con` with real geometry — which is why the failure looked like
 /// "the console attaches but the relay is dead". Measured: 0x0001_0000 → 0
 /// relayed bytes, 0x0008_0000 → the child's output arrives.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 /// `STARTF_USESTDHANDLES` with all three `hStd*` left NULL.
 ///
@@ -45,47 +46,65 @@ const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
 /// initialisation then binds ConIn/ConOut to the attached pseudo-console.
 /// This is the shape Microsoft Terminal's `ConptyConnection` uses and the one
 /// `winpty-rs` documents at `src/pty/conpty/pty_impl.rs`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
 /// Required whenever `environment` is a UTF-16 block, which is the only form
 /// [`build_env_block`] produces. Omitting it makes `CreateProcessW` read the
 /// block as ANSI and fail the whole call with ERROR_INVALID_PARAMETER (87),
 /// measured on this host.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_PIPE_BYTES: usize = 64 * 1024;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const IO_CHUNK_BYTES: usize = 4 * 1024;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_CAPTURED_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 /// A caller that writes to a child which is not reading must not park this
 /// thread forever on a full ConPTY input pipe.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_INPUT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const DEFAULT_COLUMNS: u16 = 120;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const DEFAULT_ROWS: u16 = 30;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MIN_COLUMNS: u16 = 2;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MIN_ROWS: u16 = 2;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_COLUMNS: u16 = 10_000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_ROWS: u16 = 10_000;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct Coord {
     x: i16,
     y: i16,
 }
 
 #[repr(C)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct HandleInheritability {
     size: u32,
     value: u32,
 }
 
 #[repr(C)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct StartupInfoExW {
     startup_info: StartupInfoW,
     attribute_list: *mut c_void,
 }
 
 #[repr(C)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct StartupInfoW {
     cb: u32,
     lp_reserved: *mut u16,
@@ -108,6 +127,7 @@ struct StartupInfoW {
 }
 
 #[repr(C)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct SecurityAttributes {
     length: u32,
     descriptor: *mut c_void,
@@ -115,6 +135,7 @@ struct SecurityAttributes {
 }
 
 #[repr(C)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct ProcessInformation {
     process: *mut c_void,
     thread: *mut c_void,
@@ -123,6 +144,7 @@ struct ProcessInformation {
 }
 
 #[repr(C)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct Overlapped {
     internal: usize,
     internal_high: usize,
@@ -132,12 +154,14 @@ struct Overlapped {
 }
 
 #[repr(C)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct PipeHandle {
     handle: *mut c_void,
 }
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn CreatePseudoConsole(
         size: Coord,
         input: *mut c_void,
@@ -145,18 +169,25 @@ unsafe extern "system" {
         flags: u32,
         handle: *mut *mut c_void,
     ) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn ClosePseudoConsole(console: *mut c_void);
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn ResizePseudoConsole(console: *mut c_void, size: Coord) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn CreatePipe(
         read_end: *mut *mut c_void,
         write_end: *mut *mut c_void,
         security: *const SecurityAttributes,
         size: u32,
     ) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn GetHandleInformation(handle: *mut c_void, flags: *mut u32) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn SetHandleInformation(handle: *mut c_void, mask: u32, flags: u32) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn CloseHandle(handle: *mut c_void) -> i32;
     #[allow(clashing_extern_declarations)]
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn CreateFileW(
         name: *const u16,
         access: u32,
@@ -166,12 +197,14 @@ unsafe extern "system" {
         flags: u32,
         template: *mut c_void,
     ) -> *mut c_void;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn InitializeProcThreadAttributeList(
         attributes: *mut c_void,
         count: u32,
         reserved: usize,
         size: *mut usize,
     ) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn UpdateProcThreadAttribute(
         attributes: *mut c_void,
         flags: u32,
@@ -181,7 +214,9 @@ unsafe extern "system" {
         previous: *mut c_void,
         return_size: *mut usize,
     ) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn DeleteProcThreadAttributeList(attributes: *mut c_void);
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn CreateProcessW(
         app_name: *const u16,
         command_line: *mut u16,
@@ -194,9 +229,13 @@ unsafe extern "system" {
         startup: *const StartupInfoExW,
         process: *mut ProcessInformation,
     ) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn WaitForSingleObject(handle: *mut c_void, timeout: u32) -> u32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn ReadFile(
         handle: *mut c_void,
         buffer: *mut c_void,
@@ -204,6 +243,7 @@ unsafe extern "system" {
         read: *mut u32,
         overlapped: *mut c_void,
     ) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn WriteFile(
         handle: *mut c_void,
         buffer: *const c_void,
@@ -211,7 +251,9 @@ unsafe extern "system" {
         written: *mut u32,
         overlapped: *mut c_void,
     ) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn CancelSynchronousIo(thread: *mut c_void) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn PeekNamedPipe(
         handle: *mut c_void,
         buffer: *mut c_void,
@@ -220,8 +262,11 @@ unsafe extern "system" {
         available: *mut u32,
         left: *mut u32,
     ) -> i32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn GetLastError() -> u32;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn GetCurrentProcess() -> *mut c_void;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn DuplicateHandle(
         source_process: *mut c_void,
         source_handle: *mut c_void,
@@ -232,22 +277,36 @@ unsafe extern "system" {
         options: u32,
     ) -> i32;
     #[allow(clashing_extern_declarations)]
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn GetStdHandle(which: i32) -> *mut c_void;
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const STD_OUTPUT_HANDLE: i32 = -11;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const STD_ERROR_HANDLE: i32 = -12;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GENERIC_READ: u32 = 0x8000_0000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GENERIC_WRITE: u32 = 0x4000_0000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const FILE_SHARE_READ: u32 = 0x0000_0001;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const OPEN_EXISTING: u32 = 3;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const ERROR_NOT_FOUND: i32 = 1168;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const INVALID_HANDLE_VALUE: isize = -1;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn stdout_is_console() -> bool {
     // `GetConsoleMode` is in kernel32, but `GetStdHandle` already links it
     // through `isatty` on Windows; use `IsConsoleHandle`-free probe: a
@@ -266,21 +325,25 @@ pub fn stdout_is_console() -> bool {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn GetConsoleMode(handle: *mut c_void, mode: *mut u32) -> i32;
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 unsafe fn console_mode(handle: *mut c_void, mode: *mut u32) -> i32 {
     unsafe { GetConsoleMode(handle, mode) }
 }
 
 /// Size of a pseudo-console in character cells.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PtySize {
     pub columns: u16,
     pub rows: u16,
 }
 
 impl PtySize {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(columns: u16, rows: u16) -> Result<Self> {
         if !(MIN_COLUMNS..=MAX_COLUMNS).contains(&columns) {
             bail!("pty columns must be {MIN_COLUMNS}..={MAX_COLUMNS}, got {columns}");
@@ -306,6 +369,7 @@ impl PtySize {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct ConsoleCloser(*mut c_void);
 
 // SAFETY: HPCON may be closed on another thread. After a successful handoff
@@ -313,6 +377,7 @@ struct ConsoleCloser(*mut c_void);
 unsafe impl Send for ConsoleCloser {}
 
 impl ConsoleCloser {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn close(self) {
         // SAFETY: begin_final_flush transferred the sole right to close the console.
         unsafe { ClosePseudoConsole(self.0) };
@@ -320,6 +385,7 @@ impl ConsoleCloser {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 enum ChildState {
     Running,
     Terminating,
@@ -327,6 +393,7 @@ enum ChildState {
 }
 
 /// One controlled pseudo-console session: one console, one child, owned pipes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PtySession {
     console: *mut c_void,
     process: *mut c_void,
@@ -351,6 +418,7 @@ impl PtySession {
     /// application name is null — the command line names the program, which
     /// is how git-bash / cmd / powershell are spawned elsewhere in this
     /// crate).  `cwd` is the child's working directory; empty means inherit.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn spawn(command_line: &str, cwd: &Path, size: PtySize) -> Result<Self> {
         Self::spawn_with_env(command_line, cwd, size, None)
     }
@@ -977,6 +1045,7 @@ impl Drop for PtySession {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 unsafe fn close_if_live(handle: *mut c_void) {
     if !handle.is_null() {
         // SAFETY: the caller owns a live handle; closing it is the documented
@@ -988,6 +1057,7 @@ unsafe fn close_if_live(handle: *mut c_void) {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn write_all(handle: *mut c_void, bytes: &[u8]) -> io::Result<usize> {
     let mut offset = 0usize;
     while offset < bytes.len() {
@@ -1018,14 +1088,17 @@ fn write_all(handle: *mut c_void, bytes: &[u8]) -> io::Result<usize> {
     Ok(offset)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct OwnedInputHandle(OwnedHandle);
 
 impl OwnedInputHandle {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<usize> {
         write_all(self.0.as_raw_handle().cast(), bytes)
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn duplicate_input_handle(handle: *mut c_void) -> io::Result<OwnedInputHandle> {
     let mut duplicate: *mut c_void = std::ptr::null_mut();
     // SAFETY: both process handles are the current-process pseudo-handle;
@@ -1049,6 +1122,7 @@ fn duplicate_input_handle(handle: *mut c_void) -> io::Result<OwnedInputHandle> {
 
 /// Result of one `spawn_and_collect` run.
 #[derive(Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PtyOutput {
     pub bytes: Vec<u8>,
     pub exit_code: u32,
@@ -1060,6 +1134,7 @@ pub struct PtyOutput {
 /// Spawn `command_line` under a pseudo-console, optionally write `input`,
 /// collect output until exit (bounded by `timeout`), and tear the console
 /// down.  This is the controlled lifecycle the acceptance test exercises.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn spawn_and_collect(
     command_line: &str,
     cwd: &Path,
@@ -1096,6 +1171,7 @@ pub fn spawn_and_collect(
 
 /// Build the environment block `CreateProcessW` wants: double-NUL-terminated
 /// `NAME=VALUE` UTF-16 pairs.  `None` inherits the parent environment.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_env_block(pairs: &[(String, String)]) -> Option<Vec<u16>> {
     if pairs.is_empty() {
         return None;
@@ -1118,6 +1194,7 @@ pub fn build_env_block(pairs: &[(String, String)]) -> Option<Vec<u16>> {
 /// The default interactive shell command line for this host (git-bash if
 /// present, else cmd).  Kept next to the pty so the lifecycle owner and the
 /// shell resolver stay in one place.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn default_shell_command() -> String {
     // The resolver in tools::shell_tools is crate-private; mirror its
     // Windows resolution here (CLAUDE_CODE_SHELL / SHELL, then git-bash)
@@ -1136,6 +1213,7 @@ pub fn default_shell_command() -> String {
     "cmd.exe /D /S /C".to_string()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn find_windows_posix_shell() -> Option<String> {
     let mut candidates = Vec::new();
     if let Some(program_files) = std::env::var_os("ProgramFiles") {

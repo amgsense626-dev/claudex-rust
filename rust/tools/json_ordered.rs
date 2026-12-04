@@ -1,4 +1,4 @@
-//! A small order-preserving JSON document model.
+﻿//! A small order-preserving JSON document model.
 //!
 //! `serde_json::Value` stores objects in a `BTreeMap` unless the
 //! `preserve_order` feature is enabled, which would silently reorder every key
@@ -71,6 +71,7 @@ impl Json {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(value) => Some(*value),

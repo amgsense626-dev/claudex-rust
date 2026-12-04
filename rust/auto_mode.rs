@@ -1,4 +1,4 @@
-
+﻿
 //! Auto-mode rule inspection and gate reporting.
 //!
 //! Ports the legacy `claude auto-mode` command group (`src/cli/handlers/autoMode.ts`)
@@ -81,6 +81,7 @@ pub const EXTERNAL_ENVIRONMENT_RULES: [&str; 3] = [
 
 /// The whole external classifier template, as `buildDefaultExternalSystemPrompt`
 /// renders it with the default rules substituted in.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn default_external_classifier_prompt() -> String {
     let bullets = |rules: &[&str]| {
         rules
@@ -182,6 +183,7 @@ pub fn get_auto_mode_rules(
 /// `disabledBySettings` boolean is a single merged-settings read, so settings —
 /// wherever they came from — are one reason, not two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum AutoModeGate {
     /// Nothing disables auto mode.
     Enabled,
@@ -195,6 +197,7 @@ pub enum AutoModeGate {
 }
 
 impl AutoModeGate {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn is_available(self) -> bool {
         matches!(self, Self::Enabled)
     }
@@ -235,6 +238,7 @@ impl AutoModeGate {
 /// reads `disableAutoMode === 'disable'` from the **merged** settings, in either
 /// the top-level or the `permissions` position, so any enabled source — project
 /// included — can take auto mode away.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn auto_mode_disabled_by_settings(
     paths: &SettingsPaths,
     enabled: &[SettingSource],
@@ -249,6 +253,7 @@ pub fn auto_mode_disabled_by_settings(
 /// circuit breaker, then the model. `circuit_broken` and `model_supports_auto`
 /// are injected because both come from GrowthBook, which is not this module's
 /// domain.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_auto_mode_gate(
     paths: &SettingsPaths,
     enabled: &[SettingSource],
@@ -269,6 +274,7 @@ pub fn resolve_auto_mode_gate(
 }
 
 /// `settings.disableAutoMode === 'disable' || settings.permissions?.disableAutoMode === 'disable'`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_disable_value(settings: &serde_json::Value) -> bool {
     let disabled = |value: Option<&serde_json::Value>| {
         value.and_then(serde_json::Value::as_str) == Some("disable")
@@ -283,6 +289,7 @@ fn is_disable_value(settings: &serde_json::Value) -> bool {
 
 /// The most specific place a `disableAutoMode` value can be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum AutoModeDisablePlacement {
     /// Top level, for the user's own settings file.
     TopLevel,
@@ -290,6 +297,7 @@ pub enum AutoModeDisablePlacement {
     InPermissions,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const fn disable_placement_for(source: SettingSource) -> AutoModeDisablePlacement {
     match source {
         SettingSource::Policy => AutoModeDisablePlacement::InPermissions,
@@ -298,6 +306,7 @@ pub const fn disable_placement_for(source: SettingSource) -> AutoModeDisablePlac
 }
 
 /// The JSON patch that records the opt-in dialog answer for one source.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn skip_auto_permission_prompt_update(accepted: bool) -> serde_json::Value {
     if accepted {
         serde_json::json!({"skipAutoPermissionPrompt": true})
@@ -308,6 +317,7 @@ pub fn skip_auto_permission_prompt_update(accepted: bool) -> serde_json::Value {
 }
 
 /// The JSON patch that records the bypass-permissions dialog answer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn skip_dangerous_mode_prompt_update(accepted: bool) -> serde_json::Value {
     if accepted {
         serde_json::json!({"skipDangerousModePermissionPrompt": true})
@@ -327,6 +337,7 @@ pub struct AutoModeDenial {
 }
 
 /// The most recent auto-mode denials, newest first, capped at 20 entries.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AutoModeDenialLog {
     denials: Vec<AutoModeDenial>,
     max: usize,
@@ -339,6 +350,7 @@ impl Default for AutoModeDenialLog {
 }
 
 impl AutoModeDenialLog {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const MAX_DENIALS: usize = 20;
 
     pub fn new() -> Self {
@@ -372,6 +384,7 @@ impl AutoModeDenialLog {
 }
 
 /// `hasAutoModeOptIn` against the settings chain.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_auto_mode_opt_in(
     paths: &SettingsPaths,
     enabled: &[SettingSource],
@@ -381,6 +394,7 @@ pub fn has_auto_mode_opt_in(
 }
 
 /// `getUseAutoModeDuringPlan` against the settings chain.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn use_auto_mode_during_plan(
     paths: &SettingsPaths,
     enabled: &[SettingSource],
@@ -578,6 +592,7 @@ fn write_rules(out: &mut AutoModeOutcome, rules: &AutoModeRules) -> Result<()> {
 /// `CRITIQUE_SYSTEM_PROMPT` — the classifier-rule reviewer prompt. Exported so
 /// the provider-facing critique handler can send the identical system prompt
 /// once the API call is wired.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CRITIQUE_SYSTEM_PROMPT: &str = "You are an expert reviewer of auto mode classifier rules for Claude Code.\n\
 \n\
 Claude Code has an \"auto mode\" that uses an AI classifier to decide whether tool calls should be auto-approved or require user confirmation. Users can write custom rules in three categories:\n\
@@ -597,6 +612,7 @@ For each rule, evaluate:\n\
 Be concise and constructive. Only comment on rules that could be improved. If all rules look good, say so.";
 
 /// The "no custom rules" notice from `autoModeCritiqueHandler`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const fn critique_no_rules_message() -> &'static str {
     "No custom auto mode rules found.\n\n\
      Add rules to your settings file under autoMode.{allow, soft_deny, environment}.\n\
@@ -605,6 +621,7 @@ pub const fn critique_no_rules_message() -> &'static str {
 
 /// `formatRulesForCritique` — the custom-versus-defaults section for one
 /// category. An empty user section contributes nothing.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_rules_for_critique(
     section: &str,
     user_rules: &[String],
@@ -629,6 +646,7 @@ pub fn format_rules_for_critique(
 }
 
 /// The user-rule summary block `autoModeCritiqueHandler` sends to the model.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn critique_user_rules_summary(configured: Option<&AutoModeRules>) -> String {
     let defaults = default_rules();
     let empty = AutoModeRules::default();

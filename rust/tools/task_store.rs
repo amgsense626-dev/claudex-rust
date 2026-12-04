@@ -1,4 +1,4 @@
-
+﻿
 //! The file-backed task list behind `TaskCreate`, `TaskGet`, `TaskList` and
 //! `TaskUpdate`.
 //!
@@ -53,6 +53,7 @@ pub const TASK_LIST_TOOL_NAME: &str = "TaskList";
 pub const TASK_UPDATE_TOOL_NAME: &str = "TaskUpdate";
 
 /// The legacy status enum (`TASK_STATUSES`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TASK_STATUSES: [&str; 3] = ["pending", "in_progress", "completed"];
 /// `DEFAULT_TASKS_MODE_TASK_LIST_ID`.
 pub const DEFAULT_TASKS_MODE_TASK_LIST_ID: &str = "tasklist";
@@ -679,6 +680,7 @@ impl TaskStore {
 
 /// `ClaimTaskResult` (`src/utils/tasks.ts:488-499`).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ClaimTaskResult {
     pub success: bool,
     /// `'task_not_found' | 'already_claimed' | 'already_resolved' | 'blocked' |
@@ -695,6 +697,7 @@ pub struct ClaimTaskResult {
 
 /// `UnassignTasksResult` (`src/utils/tasks.ts:803-807`).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct UnassignTasksResult {
     /// `{ id, subject }` of every task the call cleared, in list order.
     pub unassigned_tasks: Vec<UnassignedTask>,
@@ -704,6 +707,7 @@ pub struct UnassignTasksResult {
 
 /// The `Array<{ id, subject }>` element of [`UnassignTasksResult`].
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct UnassignedTask {
     pub id: String,
     pub subject: String,
@@ -712,12 +716,14 @@ pub struct UnassignedTask {
 /// `reason` of `unassignTeammateTasks` (`src/utils/tasks.ts:816`):
 /// `'terminated' | 'shutdown'`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum UnassignReason {
     Terminated,
     Shutdown,
 }
 
 impl UnassignReason {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn action_verb(self) -> &'static str {
         match self {
             // tasks.ts:832-833.
@@ -733,6 +739,7 @@ impl UnassignReason {
 /// carries `undefined` through, and this port models that instead of
 /// inventing a validation legacy does not perform.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AgentStatus {
     pub agent_id: Option<String>,
     pub name: Option<String>,
@@ -760,6 +767,7 @@ impl TaskStore {
     /// Every failure carries legacy's `reason`; a lock error lands in
     /// `task_not_found` because legacy's catch-all does (`tasks.ts:601-606`,
     /// `:681-686` — `logError` then that reason, whatever threw).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn claim_task(
         &self,
         task_id: &str,
@@ -1078,6 +1086,7 @@ impl TaskStore {
 }
 
 /// The failure shape `claimTask` returns for its `reason`s (`tasks.ts:488-499`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn claim_failed(
     reason: &'static str,
     task: Option<TaskData>,
@@ -1095,6 +1104,7 @@ fn claim_failed(
 
 /// One member field as `readTeamMembers`' untyped cast sees it: present-string,
 /// absent, or null all become `Option<String>` (legacy would carry `undefined`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn string_field(member: &Value, key: &str) -> Option<String> {
     member.get(key).and_then(Value::as_str).map(str::to_owned)
 }
@@ -1271,6 +1281,7 @@ fn write_task_assignment(
 ///
 /// The plain entry point: no session services, so no hooks fire. `TaskCreate`
 /// always has them, which is what [`create_with_context`] is for.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create(store: &TaskStore, input: &Value) -> Result<String> {
     create_with_context(store, input, &TaskToolsContext::default())
 }

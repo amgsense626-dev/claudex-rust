@@ -1,4 +1,4 @@
-//! First-run welcome panel with the active model, working directory and project tips.
+﻿//! First-run welcome panel with the active model, working directory and project tips.
 
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -29,6 +29,7 @@ pub struct FullLogoData {
 }
 
 impl FullLogoData {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(version: impl Into<String>, cwd: impl Into<String>) -> Self {
         Self {
             version: version.into(),

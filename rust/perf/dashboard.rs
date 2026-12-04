@@ -1,10 +1,11 @@
-//! Unicode-based TUI dashboard for performance visualization
+﻿//! Unicode-based TUI dashboard for performance visualization
 
 use crate::perf::{MetricsStore, PerformanceMetrics, PerformanceSnapshot};
 use std::io::{self, Write};
 
 /// Dashboard for visualizing performance metrics
 pub struct Dashboard {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     width: usize,
     height: usize,
 }
@@ -19,6 +20,7 @@ impl Dashboard {
     }
 
     /// Create a dashboard with custom dimensions
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_dimensions(width: usize, height: usize) -> Self {
         Self { width, height }
     }

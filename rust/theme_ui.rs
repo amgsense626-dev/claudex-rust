@@ -1,4 +1,4 @@
-//! UI component integration for theme system
+﻿//! UI component integration for theme system
 //!
 //! Adapts the theme system to work with existing UI components and renderers
 
@@ -7,6 +7,7 @@ use crate::tty::theme::Theme;
 use ratatui::style::{Color, Style};
 
 /// Apply theme to a UI component's rendering
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn apply_theme_style(theme: &Theme, token: &str) -> Style {
     if let Some(color_str) = theme.token(token) {
         parse_color(color_str)
@@ -16,6 +17,7 @@ pub fn apply_theme_style(theme: &Theme, token: &str) -> Style {
 }
 
 /// Parse color string from theme palette
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_color(color_str: &str) -> Style {
     // Handle "rgb(...)" format
     if let Some(rgb_part) = color_str.strip_prefix("rgb(") {
@@ -44,6 +46,7 @@ fn parse_color(color_str: &str) -> Style {
 }
 
 /// Parse ANSI color name to ratatui Color
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_ansi_color(name: &str) -> Option<Color> {
     match name {
         "black" => Some(Color::Black),
@@ -68,6 +71,7 @@ fn parse_ansi_color(name: &str) -> Option<Color> {
 }
 
 /// Get spacing from current theme
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_spacing() -> (u16, u16, u16) {
     let config = current();
     (
@@ -78,6 +82,7 @@ pub fn get_spacing() -> (u16, u16, u16) {
 }
 
 /// Apply theme colors to entire UI state
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sync_ui_colors() -> Result<(), String> {
     // This would be called after theme switch to update all UI components
     // Implementation depends on how UI components are structured

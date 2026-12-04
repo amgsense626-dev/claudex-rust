@@ -1,4 +1,4 @@
-//! CCR upstreamproxy — `src/upstreamproxy/upstreamproxy.ts` (285 lines) plus the
+﻿//! CCR upstreamproxy — `src/upstreamproxy/upstreamproxy.ts` (285 lines) plus the
 //! CONNECT-over-WebSocket relay `src/upstreamproxy/relay.ts` (455 lines).
 //!
 //! What legacy does, and therefore what this ports:
@@ -498,6 +498,7 @@ pub fn get_upstream_proxy_env() -> BTreeMap<String, String> {
 }
 
 /// `resetUpstreamProxyForTests` (`upstreamproxy.ts:202-204`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn reset_for_tests() {
     *state_lock() = UpstreamProxyState::default();
     stop_relay();
@@ -505,6 +506,7 @@ pub fn reset_for_tests() {
 
 /// `registerCleanup(async () => relay.stop())` (`upstreamproxy.ts:135`): the
 /// shutdown hook. Idempotent; a no-op when no relay ever started.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn stop_relay() {
     let mut guard = RELAY
         .lock()

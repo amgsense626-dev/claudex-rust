@@ -1,4 +1,4 @@
-//! Global Search dialog core (`src/components/GlobalSearchDialog.tsx`).
+﻿//! Global Search dialog core (`src/components/GlobalSearchDialog.tsx`).
 //!
 //! The legacy QUICK_SEARCH surface is feature-gated off on the upstream build,
 //! but this module pins the pure behavior the proposed dialog uses: bounded
@@ -382,6 +382,7 @@ pub enum SearchInput {
     Cancel,
     Mention,
     InsertPath,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Ignore,
 }
 
@@ -617,6 +618,7 @@ pub fn highlight_spans(text: &str, query: &str) -> Vec<(String, bool)> {
 /// (`readFileInRange` in legacy), and the `openFileInExternalEditor` spawn.
 #[derive(Clone, Debug, Default)]
 pub struct GlobalSearchState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub origin: GlobalSearchOrigin,
     pub query: String,
     /// Flat char offset of the search-box cursor (`cursorOffset` in

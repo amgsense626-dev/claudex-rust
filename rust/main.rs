@@ -1,4 +1,4 @@
-
+﻿
 #[cfg(not(target_os = "windows"))]
 compile_error!("Claudex is Windows-only; macOS/Linux builds are unsupported.");
 
@@ -14758,6 +14758,7 @@ impl ToolRegistry {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn execute(&mut self, call: &tools::ToolCall, cancel: &api::CancellationToken) -> ToolResult {
         self.execute_with_progress(call, cancel, None)
     }
@@ -19959,6 +19960,7 @@ fn resolve_session_thinking(
     ))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn resolve_session_thinking_mode(
     explicit: Option<&str>,
     max_thinking_tokens: Option<&str>,

@@ -1,4 +1,4 @@
-//! `/memory`'s LocalJSX dialog.
+﻿//! `/memory`'s LocalJSX dialog.
 //!
 //! Port of `src/commands/memory/memory.tsx` and
 //! `src/components/memory/MemoryFileSelector.tsx`. The dialog owns two
@@ -25,6 +25,7 @@ const AUTO_MEMORY_KEY: &str = "autoMemoryEnabled";
 const AUTO_DREAM_KEY: &str = "autoDreamEnabled";
 const PROJECT_MEMORY_LABEL: &str = "Project memory";
 const USER_MEMORY_LABEL: &str = "User memory";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const PROJECT_MEMORY_DISPLAY: &str = "./CLAUDE.md";
 const USER_MEMORY_DISPLAY: &str = "~/.claude/CLAUDE.md";
 
@@ -130,6 +131,7 @@ impl MemoryDialogState {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn auto_memory_enabled(&self) -> bool {
         self.auto_memory_enabled
     }

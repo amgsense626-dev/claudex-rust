@@ -1,9 +1,10 @@
-use crate::i18n::locale::Locale;
+﻿use crate::i18n::locale::Locale;
 use chrono::{DateTime, Local, Utc};
 use std::sync::{Arc, RwLock};
 
 /// Options for formatting operations
 #[derive(Debug, Clone, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FormatOptions {
     pub use_24h: bool,
     pub include_seconds: bool,
@@ -26,6 +27,7 @@ impl LocaleFormatter {
         *self.locale.write().unwrap() = locale;
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn get_locale(&self) -> Locale {
         *self.locale.read().unwrap()
     }

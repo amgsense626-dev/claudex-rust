@@ -1,4 +1,4 @@
-
+﻿
 //! Port of the PURE core of `src/utils/commitAttribution.ts`.
 //!
 //! This is the file-modification *accounting* module — it counts characters
@@ -45,6 +45,7 @@ use sha2::{Digest, Sha256};
 /// `INTERNAL_MODEL_REPOS` (`src/utils/commitAttribution.ts:30-75`) — 44
 /// entries, 22 repos each listed in SSH (`github.com:org/repo`) and HTTPS
 /// (`github.com/org/repo`) form, in the literal's order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INTERNAL_MODEL_REPOS: [&str; 44] = [
     "github.com:anthropics/claude-cli-internal",
     "github.com/anthropics/claude-cli-internal",
@@ -101,6 +102,7 @@ pub const INTERNAL_MODEL_REPOS: [&str; 44] = [
 /// `allowlist_membership_matches_legacy_substring_semantics`). That is why the
 /// comment at `:24-28` calls this a leak-risk control and not a security
 /// boundary. The memoized async wrapper at `:114-129` is a gap; see [`gaps`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remote_url_matches_allowlist(remote_url: &str) -> bool {
     // :126
     INTERNAL_MODEL_REPOS
@@ -110,6 +112,7 @@ pub fn remote_url_matches_allowlist(remote_url: &str) -> bool {
 
 /// Repo classification (`src/utils/commitAttribution.ts:89-92`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum RepoClass {
     /// `'internal'` — remote matched the allowlist (`:127`).
     Internal,
@@ -124,6 +127,7 @@ pub enum RepoClass {
 /// `getRepoClassCached()` (`src/utils/commitAttribution.ts:98-100`). Legacy
 /// reads the module-level `repoClassCache`; here that cache belongs to the
 /// caller and is passed in.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_repo_class_cached(cached: RepoClass) -> Option<RepoClass> {
     // :99
     match cached {
@@ -136,6 +140,7 @@ pub fn get_repo_class_cached(cached: RepoClass) -> Option<RepoClass> {
 ///
 /// Only `'internal'` is true; every other state — including not-yet-run — is
 /// false, the "safe default: don't leak" the doc comment at `:104` describes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_internal_model_repo_cached(cached: RepoClass) -> bool {
     // :107
     cached == RepoClass::Internal
@@ -148,6 +153,7 @@ pub fn is_internal_model_repo_cached(cached: RepoClass) -> bool {
 /// `"x/opus-4-6/claude-haiku-3-5"`. No `/` returns the input unchanged
 /// (`:138-140`). The model-name mapping itself is
 /// `crate::attribution::sanitize_model_name` (`:154-168`), already ported.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sanitize_surface_key(surface_key: &str) -> String {
     let slash_index = match surface_key.rfind('/') {
         Some(i) => i,
@@ -167,6 +173,7 @@ pub fn sanitize_surface_key(surface_key: &str) -> String {
 /// (`src/utils/model/model.ts:339-343`, `resolveOverriddenModel` +
 /// `firstPartyNameToCanonical`) is unported, so the canonical short name is a
 /// parameter — the same handling `attribution.rs:477` uses for it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_surface_key(surface: &str, canonical_model: &str) -> String {
     // :238
     format!("{surface}/{canonical_model}")
@@ -185,6 +192,7 @@ pub fn compute_content_hash(content: &str) -> String {
     hex
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_absolute_path_string(path: &str) -> bool {
     let bytes = path.as_bytes();
     path.starts_with('/')
@@ -196,6 +204,7 @@ fn is_absolute_path_string(path: &str) -> bool {
 /// in-repo paths relative. An absolute key therefore means a file outside the
 /// repository, i.e. a user path. Keep the entry's identity stable for restore
 /// without persisting the path itself.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn snapshot_path_key(path: &str) -> String {
     if !is_absolute_path_string(path) {
         return path.to_owned();
@@ -376,6 +385,7 @@ pub fn normalize_file_path(
 /// preserve the root prefix's spelling, and preserve a single trailing
 /// separator if the input had one. A `..` that would escape a root is dropped
 /// (`E:\repo\..\..\x` -> `E:\x`), which is what the oracle returns.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn node_normalize(p: &str, sep: char) -> String {
     let (prefix, segs) = split_root(p, sep);
     let trailing = {
@@ -404,6 +414,7 @@ fn node_normalize(p: &str, sep: char) -> String {
 /// `'deep/../b.ts'` -> `<ROOT>\b.ts`, `'../../out.ts'` -> `E:\out.ts`, `'a/'`
 /// -> `<ROOT>\a\` (trailing separator kept), `''` -> `<ROOT>`. All four are
 /// pinned in `expand_file_path_vectors`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn expand_file_path(file_path: &str, cwd: &str, sep: char) -> String {
     // :297-299
     if is_absolute(file_path, sep) {
@@ -527,6 +538,7 @@ impl AttributionState {
 ///
 /// Every other field is the literal at `:307-318`: two empty `Map`s (empty
 /// `BTreeMap`s here), `startingHeadSha: null`, and six `0` counters.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_empty_attribution_state() -> AttributionState {
     AttributionState::create_empty(&client_surface_from_env())
 }
@@ -693,6 +705,7 @@ pub fn track_file_creation(
 /// Signature widening, disclosed: legacy takes **no** mtime parameter and calls
 /// `Date.now()` itself (`:466`), so it cannot be driven deterministically. The
 /// port accepts the caller's clock rather than fake it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn track_file_deletion(
     state: &AttributionState,
     ctx: &TrackContext<'_>,
@@ -729,6 +742,7 @@ pub fn track_file_deletion(
 /// One entry of `trackBulkFileChanges()`'s `changes` array
 /// (`src/utils/commitAttribution.ts:491-497`).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BulkChange<'a> {
     /// `path` (`:492`).
     pub path: &'a str,
@@ -747,6 +761,7 @@ pub struct BulkChange<'a> {
 /// `'modified'` share the same branch (`:519`); only `'deleted'` diverges
 /// (`:504`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum BulkChangeKind {
     /// `'modified'`
     Modified,
@@ -767,6 +782,7 @@ pub enum BulkChangeKind {
 /// `bulk_changes_match_the_oracle_batches`).
 ///
 /// `now` replaces `Date.now()` for entries whose `mtime` is absent (`:503`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn track_bulk_file_changes(
     state: &AttributionState,
     ctx: &TrackContext<'_>,
@@ -862,6 +878,7 @@ pub struct AttributionSnapshotMessage {
 /// (`src/utils/commitAttribution.ts:882-893`), recorded so a serializer that
 /// writes map order can be checked against `JSON.stringify` output and not
 /// merely against parsed equality. Oracle-confirmed list.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SNAPSHOT_FIELD_ORDER: [&str; 10] = [
     "type",
     "messageId",
@@ -884,6 +901,7 @@ pub const SNAPSHOT_FIELD_ORDER: [&str; 10] = [
 /// `startingHeadSha` appears in the snapshot (`:882-893` lists neither), so
 /// save/restore loses them — pinned by
 /// `snapshot_round_trip_drops_baselines_and_head_sha`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn state_to_snapshot_message(
     state: &AttributionState,
     message_id: &str,
@@ -978,6 +996,7 @@ pub fn attribution_restore_state_from_log(
 /// Ordering worth knowing: the snapshot is built from the ALREADY incremented
 /// state (`:954-957` then `:958`), so a restored `promptCount` counts the prompt
 /// that is just starting.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn increment_prompt_count(
     attribution: &AttributionState,
     message_id: &str,
@@ -1078,6 +1097,7 @@ pub mod gaps {}
 ///   keeps its first answer; there is no cache here.
 /// - legacy returns `current.normalize('NFC')` (`src/utils/git.ts:48`, `:71`);
 ///   `find_git_root` does not NFC-normalize.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_attribution_repo_root(current_dir: &str, original_cwd: &str) -> String {
     // :85
     match crate::teleport::find_git_root(std::path::Path::new(current_dir)) {
@@ -1093,6 +1113,7 @@ pub fn get_attribution_repo_root(current_dir: &str, original_cwd: &str) -> Strin
 /// (`preserveOutputOnError` defaults to `true`, `:95`, and none of the callers
 /// below override it). So `code` is the only failure signal, and there is no
 /// error channel to model.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct GitOutput {
     stdout: String,
     code: i32,
@@ -1112,6 +1133,7 @@ struct GitOutput {
 /// legacy's memoized `gitExe()` (`src/utils/git.ts:212-216`,
 /// `whichSync('git') || 'git'`); the env is inherited, as it is when legacy
 /// passes `env: undefined`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn git_in_cwd(cwd: &str, args: &[&str], timeout: std::time::Duration) -> GitOutput {
     let child = std::process::Command::new("git")
         .current_dir(cwd)
@@ -1194,6 +1216,7 @@ fn git_in_cwd(cwd: &str, args: &[&str], timeout: std::time::Duration) -> GitOutp
 
 /// The 5s limit every function in this file passes to git (`:759`, `:800`,
 /// `:824`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5000);
 
 /// `getStagedFiles()` (`src/utils/commitAttribution.ts:817-835`) —
@@ -1209,6 +1232,7 @@ const GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5000);
 /// any blank line, so git's CRLF-free path listing maps one entry per line. The
 /// quirk that a *filename containing a newline* is split into two bogus entries
 /// is legacy's and is preserved rather than fixed.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_staged_files(cwd: &str) -> Vec<String> {
     // :821-825
     let result = git_in_cwd(cwd, &["diff", "--cached", "--name-only"], GIT_TIMEOUT);
@@ -1235,6 +1259,7 @@ pub fn get_staged_files(cwd: &str) -> Vec<String> {
 /// line is anything else. Every failure path (`:803` non-zero or empty, `:807`
 /// the swallowed `catch`) returns `false` — `false` is the default, not an
 /// error.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_file_deleted(cwd: &str, file_path: &str) -> bool {
     // :797-801 — argv is exactly legacy's, with the path after `--`.
     let result = git_in_cwd(
@@ -1264,6 +1289,7 @@ pub fn is_file_deleted(cwd: &str, file_path: &str) -> bool {
 /// non-zero exit, empty stdout, the swallowed `catch` — is `0` (`:762-764`,
 /// `:785-787`), which is why callers distinguish "no diff" from "diff of size N"
 /// themselves.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_git_diff_size(cwd: &str, file_path: &str) -> i64 {
     // :756-760
     let result = git_in_cwd(
@@ -1305,6 +1331,7 @@ pub fn get_git_diff_size(cwd: &str, file_path: &str) -> i64 {
 /// consumes the whole run to its end, a shorter backtrack can only be followed
 /// by a digit rather than the required space, so testing the full run at each
 /// start position is the whole rule.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_match_digits_space_word(line: &str, word: &str) -> Option<i64> {
     let bytes = line.as_bytes();
     let mut i = 0usize;
@@ -1339,6 +1366,7 @@ fn js_match_digits_space_word(line: &str, word: &str) -> Option<i64> {
 /// un-collapsed (`C:\a\\.git`) usually works but is precisely the path-spelling
 /// class that has silently changed behaviour in this repo, so the collapse is
 /// done here rather than trusted to the OS.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn join_under(dir: &str, sep: char, name: &str) -> String {
     let trimmed = dir.trim_end_matches([sep, if sep == '\\' { '/' } else { '\\' }]);
     if trimmed.is_empty() {
@@ -1361,6 +1389,7 @@ fn join_under(dir: &str, sep: char, name: &str) -> String {
 /// is load-bearing: `.git` being a FILE whose content does not start with
 /// `gitdir:` returns `<root>/.git` ITSELF (`:70`), not `null` — legacy only
 /// bails to `null` when the stat throws (`:72-75`) or there is no git root.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn resolve_git_dir(start_path: &str, sep: char) -> Option<String> {
     // :49 — findGitRoot already resolves lexically; teleport's
     // `lexical_absolute` covers `resolve(startPath)` at `:43`.
@@ -1415,6 +1444,7 @@ fn resolve_git_dir(start_path: &str, sep: char) -> Option<String> {
 /// does under legacy. `resolveGitDir` returning `null` short-circuits to `false`
 /// (`:845`), and every `stat` failure is swallowed to `false` (`:859-862`);
 /// there is no error path at all.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_git_transient_state(cwd: &str, sep: char) -> bool {
     // :844-845
     let Some(git_dir) = resolve_git_dir(cwd, sep) else {
@@ -1675,6 +1705,7 @@ pub fn lock_tracker_for_tests() -> std::sync::MutexGuard<'static, ()> {
 /// legacy leaves alone, so the seams stay lazy and the aggregator decides when
 /// to pull them.
 #[derive(Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FactReader<'a> {
     /// `isGeneratedFile(file)` (`src/utils/generatedFiles.ts:85`), consulted
     /// first (`:620`) — before the `states[0]!` read at `:629`, which is why an
@@ -1693,6 +1724,7 @@ pub struct FactReader<'a> {
 /// `FileAttribution` (`src/utils/commitAttribution.ts:207-212`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FileAttribution {
     pub claude_chars: i64,
     pub human_chars: i64,
@@ -1707,6 +1739,7 @@ pub struct FileAttribution {
 /// `AttributionSummary` (`src/utils/commitAttribution.ts:197-202`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AttributionSummary {
     pub claude_percent: u32,
     pub claude_chars: i64,
@@ -1721,6 +1754,7 @@ pub struct AttributionSummary {
 /// One entry of `surfaceBreakdown` (`src/utils/commitAttribution.ts:720-723`).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SurfaceCount {
     pub claude_chars: i64,
     pub percent: u32,
@@ -1731,6 +1765,7 @@ pub struct SurfaceCount {
 /// `summary.claudePercent` from.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AttributionData {
     /// `version`, literal `1` (`:731`).
     pub version: u32,
@@ -1756,6 +1791,7 @@ pub struct AttributionData {
 /// emits. Measured from the live export (`.lane/probe/cattr.mjs`: identical on
 /// all 18 runs). Recorded for the reason [`SNAPSHOT_FIELD_ORDER`] is — so a
 /// serializer can be checked for order and not merely for parsed equality.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const ATTRIBUTION_DATA_FIELD_ORDER: [&str; 6] = [
     "version",
     "summary",
@@ -1777,6 +1813,7 @@ pub const ATTRIBUTION_DATA_FIELD_ORDER: [&str; 6] = [
 /// reaches its caller, where `getPRAttributionData` swallows it into `null`
 /// (`attribution.ts:207-210`) and the PR text falls back to the default.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum AttributionError {
     /// `states` is empty while at least one staged file is not generated.
     NoAttributionStates,
@@ -1786,6 +1823,7 @@ pub enum AttributionError {
 /// toward +infinity, pinned at `auto_dream.rs:1696-1705`), and every percentage
 /// in the aggregator goes through it — so 12.5 becomes 13, which the live legacy
 /// confirmed (`claudeChars: 1` against `humanChars: 7` → `claudePercent: 13`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_round_percent(value: f64) -> u32 {
     let rounded = crate::auto_dream::math_round(value);
     // Inputs are clamped non-negative and the caller guards the zero total, so
@@ -1828,6 +1866,7 @@ fn js_round_percent(value: f64) -> u32 {
 ///   `claudeChars: 20` with a single 10-char file entry;
 /// - `surfaceCounts` accumulates `claudeChars` only, never human chars
 ///   (`:711-712`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn aggregate_commit_attribution(
     states: &[AttributionState],
     staged_files: &[String],
@@ -2039,6 +2078,7 @@ pub fn aggregate_commit_attribution(
 /// `sanity-escape-path`). A DIRECTORY stats successfully with size 0 on this box,
 /// which is why a staged directory yields an all-zero entry rather than being
 /// dropped (measured: `sanity-staged-dir-sub`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn calculate_commit_attribution(
     states: &[AttributionState],
     staged_files: &[String],
@@ -2075,6 +2115,7 @@ pub fn calculate_commit_attribution(
 ///   so `a/auto.js` is false while `x.auto.js` is true;
 /// - `[a-z]+` under `/i` is still ASCII-only: `a.min.ä` is FALSE, `x.min.AA` TRUE.
 ///   `char::is_alphabetic()` would flip the first.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_generated_file(file_path: &str, sep: char) -> bool {
     // :87-88 — `posix.sep + filePath.split(sep).join(posix.sep).replace(/^\/+/, '')`.
     // On win32 `sep` is one backslash, so forward slashes already pass through
@@ -2119,6 +2160,7 @@ pub fn is_generated_file(file_path: &str, sep: char) -> bool {
 }
 
 /// `EXCLUDED_FILENAMES` (`src/utils/generatedFiles.ts:9-22`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const EXCLUDED_FILENAMES: [&str; 12] = [
     "package-lock.json",
     "yarn.lock",
@@ -2135,6 +2177,7 @@ const EXCLUDED_FILENAMES: [&str; 12] = [
 ];
 
 /// `EXCLUDED_EXTENSIONS` (`src/utils/generatedFiles.ts:25-35`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const EXCLUDED_EXTENSIONS: [&str; 9] = [
     ".lock",
     ".min.js",
@@ -2151,6 +2194,7 @@ const EXCLUDED_EXTENSIONS: [&str; 9] = [
 /// matches on the slash-normalized, leading-slash-prefixed path, so each
 /// entry's own delimiters are load-bearing: `/target/release/` cannot match a
 /// path that merely starts with `target/`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const EXCLUDED_DIRECTORIES: [&str; 20] = [
     "/dist/",
     "/build/",
@@ -2176,6 +2220,7 @@ const EXCLUDED_DIRECTORIES: [&str; 20] = [
 
 /// The eleven `EXCLUDED_FILENAME_PATTERNS` (`src/utils/generatedFiles.ts:63-76`)
 /// of the shape `^.*<literal>[a-z]+$`, as their literal middles.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const EXCLUDED_PATTERN_MIDDLES: [&str; 11] = [
     ".min.",
     "-min.",
@@ -2192,6 +2237,7 @@ const EXCLUDED_PATTERN_MIDDLES: [&str; 11] = [
 
 /// The three patterns whose tail is not `[a-z]+$`:
 /// `^.*\.pb\.(go|js|ts|rb)$`, `^.*_pb2?\.py$`, `^.*\.pb\.h$` (`:72-74`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn matches_generated_filename_pattern(file_name: &str) -> bool {
     // `^.*M[a-z]+$`: the literal must appear, with at least one ASCII letter
     // after it, running to the end. Testing the LAST occurrence is equivalent to
@@ -2223,6 +2269,7 @@ fn matches_generated_filename_pattern(file_name: &str) -> bool {
 /// Node's `path.basename` for the separators this platform treats as such: on
 /// win32 both `/` and `\` split, on posix only `/`. A trailing separator yields
 /// the last real segment (`'a/b/'` -> `'b'`), as Node does.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_basename(file_path: &str, sep: char) -> &str {
     let is_sep = |c: char| c == sep || (sep == SEP_WIN && (c == '/' || c == '\\'));
     let trimmed = file_path.trim_end_matches(is_sep);
@@ -2237,6 +2284,7 @@ fn js_basename(file_path: &str, sep: char) -> &str {
 /// extension (`'index.'` -> `'.'`), which Node reports as `''` for the degenerate
 /// input `'..'`. Unobservable from here: neither `'.'` nor `''` is ever in
 /// `EXCLUDED_EXTENSIONS`, and both fall through to the same `false`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_extname(file_path: &str, sep: char) -> &str {
     let base = js_basename(file_path, sep);
     match base.rfind('.') {

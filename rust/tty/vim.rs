@@ -1,4 +1,4 @@
-use super::InteractiveOutcome;
+﻿use super::InteractiveOutcome;
 
 /// `MAX_VIM_COUNT` from `types.ts`.
 pub const MAX_VIM_COUNT: usize = 10_000;
@@ -91,6 +91,7 @@ pub enum FindType {
 }
 
 impl FindType {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn key(self) -> char {
         match self {
             Self::Forward => 'f',
@@ -136,6 +137,7 @@ pub fn is_simple_motion(key: char) -> bool {
 }
 
 /// `FIND_KEYS`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_find_key(key: char) -> bool {
     matches!(key, 'f' | 'F' | 't' | 'T')
 }
@@ -853,6 +855,7 @@ pub struct VimBuffer {
 }
 
 impl VimBuffer {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(text: &str) -> Self {
         Self {
             text: text.chars().collect(),
@@ -1875,6 +1878,7 @@ pub enum VimResponse {
 }
 
 impl VimResponse {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn outcome(self) -> InteractiveOutcome {
         match self {
             Self::Handled => InteractiveOutcome::Redraw,
@@ -1892,6 +1896,7 @@ impl VimController {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn command_state(&self) -> &CommandState {
         &self.command
     }

@@ -1,4 +1,4 @@
-
+﻿
 //! `nativeInstaller` subsystem -- offline-testable core, ported from
 //! `src/utils/nativeInstaller/pidLock.ts` (434 legacy lines) and
 //! `packageManagers.ts` (336 legacy lines), plus `getBinaryName` /
@@ -552,6 +552,7 @@ pub struct PidLockGuard {
 }
 
 impl PidLockGuard {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn lock_file_path(&self) -> &Path {
         &self.lock_file_path
     }
@@ -842,6 +843,7 @@ impl ProcessLifetimeLocks {
     }
 
     /// Locks currently held for this process's lifetime.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn held_count(&self) -> usize {
         self.held.borrow().len()
     }
@@ -886,6 +888,7 @@ pub fn get_binary_name(platform: &str) -> String {
 pub const ORPHAN_AGE_MS: i64 = 60 * 60 * 1000;
 
 /// `installer.ts:80` -- mtime-based stale window for version locks.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const LOCK_STALE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// `installer.ts:1197` -- `^claude\.exe\.old\.\d+$`.
@@ -1163,6 +1166,7 @@ pub fn is_possible_claude_binary(file_path: &Path) -> bool {
 
 /// `installer.ts:490` -- `versionIsAvailable` is the same check on the version
 /// file, which exists as a 0-byte placeholder before the download lands.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn version_is_available(install_path: &Path) -> bool {
     is_possible_claude_binary(install_path)
 }
@@ -1171,6 +1175,7 @@ pub fn version_is_available(install_path: &Path) -> bool {
 /// directory (ENOTEMPTY) and a missing path (ENOENT) are the normal outcomes
 /// and stay silent; anything else is a debug line. Windows reports a plain file
 /// as `ERROR_DIRECTORY` (267).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remove_directory_if_empty(path: &Path, log: &dyn Fn(&str)) {
     match fs::remove_dir(path) {
         Ok(()) => log(&format!("Removed empty directory at {}", path.display())),
@@ -1384,12 +1389,14 @@ pub fn version_cleanup_protected(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupMessageType {
     Path,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Alias,
     Info,
     Error,
 }
 
 impl SetupMessageType {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(&self) -> &'static str {
         match self {
             SetupMessageType::Path => "path",
@@ -1611,6 +1618,7 @@ pub fn lock_current_version(
 
 /// `installer.ts:1171` -- `--force` bypasses a stale lock by unlinking it. Any
 /// failure is a debug line: the caller tries to acquire the lock regardless.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn force_remove_lock(lock_file_path: &Path, log: &dyn Fn(&str)) {
     match fs::remove_file(lock_file_path) {
         Ok(()) => log(&format!(
@@ -1627,6 +1635,7 @@ pub fn force_remove_lock(lock_file_path: &Path, log: &dyn Fn(&str)) {
 /// `installer.ts:1446` -- an npm-managed target is a `.js` file or lives under
 /// `node_modules`. A symlink is resolved first; a broken link or a missing path
 /// is "not npm-managed" (legacy's caller catches the lstat throw and returns).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_npm_symlink(executable_path: &Path) -> bool {
     let metadata = match fs::symlink_metadata(executable_path) {
         Ok(metadata) => metadata,
@@ -1644,6 +1653,7 @@ pub fn is_npm_symlink(executable_path: &Path) -> bool {
 /// `installer.ts:1465` -- remove the native executable copy/link when switching
 /// away from a native install, never an npm-managed one. A missing file is a
 /// no-op.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn remove_installed_symlink(executable: &Path, log: &dyn Fn(&str), log_error: &dyn Fn(&str)) {
     if is_npm_symlink(executable) {
         log(&format!(
@@ -1818,6 +1828,7 @@ pub enum PackageManager {
 }
 
 impl PackageManager {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(&self) -> &'static str {
         match self {
             PackageManager::Homebrew => "homebrew",
@@ -1958,6 +1969,7 @@ fn winget_path_matches(exec_path: &str) -> bool {
 
 /// `packageManagers.ts:133` -- Windows only; `microsoft[/\\]winget[/\\]`
 /// followed by `packages` or `links`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn detect_winget(platform: Platform, exec_path: &str) -> bool {
     platform == Platform::Windows && winget_path_matches(exec_path)
 }
@@ -2141,12 +2153,14 @@ pub fn get_package_manager(env: &DetectionEnv) -> PackageManager {
 /// `lodash memoize` equivalent for the final answer: one detection per
 /// instance, however many calls arrive. Legacy's cache is per-process; the CLI
 /// should own one detector.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PackageManagerDetector<'a> {
     env: &'a DetectionEnv<'a>,
     cached: std::cell::RefCell<Option<PackageManager>>,
 }
 
 impl<'a> PackageManagerDetector<'a> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(env: &'a DetectionEnv<'a>) -> Self {
         PackageManagerDetector {
             env,

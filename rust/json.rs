@@ -1,4 +1,4 @@
-
+﻿
 //! `src/utils/json.ts` + `src/utils/jsonRead.ts`: JSONC parsing, JSONL
 //! scanning and comment-preserving array insertion.
 //!
@@ -86,6 +86,7 @@ pub fn safe_parse_jsonc(json: &str) -> Option<Value> {
 
 /// `parseJSONL` (`src/utils/json.ts:182-190`): one JSON value per line,
 /// skipping blank and malformed lines.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_jsonl<T: DeserializeOwned>(data: &str) -> Vec<T> {
     strip_bom(data)
         .lines()
@@ -109,6 +110,7 @@ pub fn parse_jsonl<T: DeserializeOwned>(data: &str) -> Vec<T> {
 /// element ends up after the new item: legacy's `jsonc-parser` edits the tree
 /// and keeps the two on their original sides. The output is still valid JSONC
 /// and the comment text is unchanged.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn add_item_to_jsonc_array(content: &str, new_item: Value) -> String {
     let fresh_array = || pretty_json_4(&Value::Array(vec![new_item.clone()]));
     if content.trim().is_empty() {
@@ -149,10 +151,12 @@ pub fn add_item_to_jsonc_array(content: &str, new_item: Value) -> String {
 
 /// `jsonStringify(value, null, 4)`: the JS serializer with a four-space
 /// indent, so number spelling and key order match `JSON.stringify` too.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn pretty_json_4(value: &Value) -> String {
     stringify_js_pretty(value, 4)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn indent_lines(text: &str, spaces: usize) -> String {
     let padding = " ".repeat(spaces);
     text.lines()
@@ -163,6 +167,7 @@ fn indent_lines(text: &str, spaces: usize) -> String {
 
 /// Index of the `]` that closes the top-level array, skipping strings and
 /// comments. The input has already parsed as JSONC, so every opener closes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn array_closing(input: &str) -> Option<usize> {
     let bytes = input.as_bytes();
     let mut index = 0;
@@ -195,6 +200,7 @@ fn array_closing(input: &str) -> Option<usize> {
 
 /// Index just past the last non-whitespace token before `limit`, skipping
 /// comments. A trailing comment is trivia, so it does not move the position.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn last_non_trivia_end(input: &str, limit: usize) -> Option<usize> {
     let bytes = input.as_bytes();
     let mut index = 0;

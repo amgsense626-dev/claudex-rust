@@ -1,4 +1,4 @@
-//! Threshold-based alerting system for performance anomalies
+﻿//! Threshold-based alerting system for performance anomalies
 
 use crate::perf::PerformanceMetrics;
 use serde::{Deserialize, Serialize};
@@ -194,6 +194,7 @@ impl AlertingSystem {
     }
 
     /// Get all alerts
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn alerts(&self) -> Vec<Alert> {
         self.alerts.lock().clone()
     }

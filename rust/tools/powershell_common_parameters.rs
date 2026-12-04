@@ -1,4 +1,4 @@
-//! Port of `src/tools/PowerShellTool/commonParameters.ts` (27 lines) — the
+﻿//! Port of `src/tools/PowerShellTool/commonParameters.ts` (27 lines) — the
 //! PowerShell Common Parameters available on every `[CmdletBinding()]` cmdlet.
 //!
 //! Legacy stores them lowercase WITH the leading dash and expects callers to
@@ -30,6 +30,7 @@ pub const COMMON_VALUE_PARAMS: &[&str] = &[
 /// `COMMON_PARAMETERS` (`commonParameters.ts:27`) — the union as a set. A
 /// `Set` iteration order is insertion order in JS, but the legacy consumers
 /// only test membership, so the lookup order here is irrelevant.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn common_parameters() -> Vec<&'static str> {
     COMMON_SWITCHES
         .iter()

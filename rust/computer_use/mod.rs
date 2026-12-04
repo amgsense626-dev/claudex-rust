@@ -1,4 +1,4 @@
-
+﻿
 //! Computer-use subsystem — port of `src/utils/computerUse/`.
 //!
 //! ## What this is
@@ -141,6 +141,7 @@ pub fn session_id() -> String {
 static SESSION_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Install the real session id. Wiring point for `main.rs`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_session_id(id: impl Into<String>) -> bool {
     SESSION_ID.set(id.into()).is_ok()
 }

@@ -1,4 +1,4 @@
-
+﻿
 //! Token-target parsing — the math behind the prompt input's `+500k` budget
 //! shorthand and the continuation nudge.
 //!
@@ -39,9 +39,11 @@ use regex::Regex;
 use std::sync::OnceLock;
 
 /// ECMAScript `\s` (WhiteSpace ∪ LineTerminator), including U+FEFF.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const JS_WS: &str = r"[\t\n\u{000b}\u{000c}\r \u{00a0}\u{1680}\u{2000}-\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}]";
 
 /// `SHORTHAND_START_RE` (`tokenBudget.ts:3`) — `+500k` anchored at the start.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn shorthand_start_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -56,6 +58,7 @@ fn shorthand_start_re() -> &'static Regex {
 ///
 /// The leading `\s` is captured as part of the match so callers can offset the
 /// position by one whitespace character, exactly like legacy.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn shorthand_end_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -67,6 +70,7 @@ fn shorthand_end_re() -> &'static Regex {
 }
 
 /// `VERBOSE_RE` (`tokenBudget.ts:9`) — `use 2M tokens` anywhere.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn verbose_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -78,6 +82,7 @@ fn verbose_re() -> &'static Regex {
 }
 
 /// `MULTIPLIERS` (`tokenBudget.ts:12-16`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn multiplier(suffix: &str) -> f64 {
     match suffix.to_ascii_lowercase().as_str() {
         "k" => 1_000.0,
@@ -93,6 +98,7 @@ fn multiplier(suffix: &str) -> f64 {
 /// infinity in JavaScript. There is no useful budget above `f64::MAX`, and
 /// letting infinity reach comparisons/multiplications only creates more
 /// non-finite state, so this hardened wrapper reports "no usable budget".
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_budget_match(value: &str, suffix: &str) -> Option<f64> {
     let parsed = value.parse::<f64>().ok()?;
     let budget = parsed * multiplier(suffix);
@@ -102,6 +108,7 @@ fn parse_budget_match(value: &str, suffix: &str) -> Option<f64> {
 /// `parseTokenBudget` (`tokenBudget.ts:23-30`).
 ///
 /// Precedence is legacy's: start shorthand, then end shorthand, then verbose.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_token_budget(text: &str) -> Option<f64> {
     if let Some(captures) = shorthand_start_re().captures(text) {
         return parse_budget_match(
@@ -125,15 +132,18 @@ pub fn parse_token_budget(text: &str) -> Option<f64> {
 
 /// One `{start, end}` span, in **UTF-16 code units** (`match.index` units).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TokenBudgetPosition {
     pub start: usize,
     pub end: usize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn utf16_len(text: &str) -> usize {
     text.encode_utf16().count()
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn utf16_offset(text: &str, byte_offset: usize) -> usize {
     utf16_len(&text[..byte_offset])
 }
@@ -143,6 +153,7 @@ fn utf16_offset(text: &str, byte_offset: usize) -> usize {
 /// The order is legacy's (start match, end match unless already covered,
 /// verbose matches left-to-right), and so is the double-count rule: an end
 /// shorthand whose `+` starts inside the start match is skipped.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn find_token_budget_positions(text: &str) -> Vec<TokenBudgetPosition> {
     let mut positions = Vec::new();
 
@@ -189,6 +200,7 @@ pub fn find_token_budget_positions(text: &str) -> Vec<TokenBudgetPosition> {
 }
 
 /// ECMAScript whitespace, the set `trimStart` removes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_js_whitespace(character: char) -> bool {
     matches!(
         character,
@@ -210,6 +222,7 @@ fn is_js_whitespace(character: char) -> bool {
 /// Values are token counts, so negative input is not reachable in production;
 /// the sign handling is present so the formatter is not silently wrong if a
 /// caller passes one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn format_en_us(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_owned();
@@ -259,12 +272,14 @@ fn format_en_us(value: f64) -> String {
 /// `Number.prototype.toString` for every non-exponential value. A percentage is
 /// bounded well below 1e21 in practice; the exponent form is left as the one
 /// documented divergence.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn format_js_number(value: f64) -> String {
     value.to_string()
 }
 
 /// `getBudgetContinuationMessage` (`tokenBudget.ts:66-73`), verbatim including
 /// the U+2014 em dash.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_budget_continuation_message(pct: f64, turn_tokens: f64, budget: f64) -> String {
     format!(
         "Stopped at {}% of token target ({} / {}). Keep working \u{2014} do not summarize.",

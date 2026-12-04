@@ -1,4 +1,4 @@
-
+﻿
 //! Remote-control bridge HTTP/API surface.
 //!
 //! Port of the two legacy wire layers:
@@ -66,6 +66,7 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const BRIDGE_LOGIN_INSTRUCTION: &str = "Remote Control is only available with claude.ai subscriptions. Please use `/login` to sign in with your claude.ai account.";
 
 /// `DEFAULT_SESSION_TIMEOUT_MS` (`types.ts:2`) — 24 hours.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_SESSION_TIMEOUT_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// `timeout: 15_000` on registration (`bridgeApi.ts:181`).
@@ -163,6 +164,7 @@ impl BridgeApiError {
     }
 
     /// The axios-style `err.code`, when the legacy error would carry one.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Fatal(_) => None,
@@ -200,6 +202,7 @@ impl std::error::Error for BridgeApiError {}
 // ---------------------------------------------------------------------------
 
 /// `SECRET_FIELD_NAMES` (`debugUtils.ts:11-17`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const SECRET_FIELD_NAMES: [&str; 5] = [
     "session_ingress_token",
     "environment_secret",
@@ -264,6 +267,7 @@ pub fn debug_body_value<T: Serialize>(data: &T) -> String {
 }
 
 /// `debugBody` for an already-serialized string (`debugUtils.ts:47-52`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn debug_body_str(data: &str) -> String {
     debug_truncate(&redact_secrets(data))
 }
@@ -293,6 +297,7 @@ fn extract_error_type_from_data(data: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn env_flag_debug() -> bool {
     std::env::var("CLAUDE_DEBUG").is_ok_and(|value| {
         matches!(
@@ -316,6 +321,7 @@ pub enum SpawnMode {
 }
 
 impl SpawnMode {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SingleSession => "single-session",
@@ -407,6 +413,7 @@ pub struct RegisteredEnvironment {
 
 /// `PermissionResponseEvent` (`types.ts:124-131`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PermissionResponseEvent {
     #[serde(rename = "type")]
     pub kind: String,
@@ -415,6 +422,7 @@ pub struct PermissionResponseEvent {
 
 /// Inner `response` of [`PermissionResponseEvent`] (`types.ts:126-130`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PermissionResponseBody {
     pub subtype: String,
     pub request_id: String,
@@ -424,6 +432,7 @@ pub struct PermissionResponseBody {
 impl PermissionResponseEvent {
     /// Build the `control_response` event the SDK protocol expects
     /// (`types.ts:119-131`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn success(request_id: impl Into<String>, response: Value) -> Self {
         Self {
             kind: "control_response".to_owned(),
@@ -446,6 +455,7 @@ pub struct WorkHeartbeat {
 /// `RemoteCredentials` (`codeSessionApi.ts:86-91`). The JWT is opaque — do not
 /// decode it.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RemoteCredentials {
     pub worker_jwt: String,
     pub api_base_url: String,
@@ -484,6 +494,7 @@ pub fn is_expired_error_type(error_type: Option<&str>) -> bool {
 }
 
 /// `isSuppressible403` (`bridgeApi.ts:516-524`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_suppressible_403(error: &BridgeFatalError) -> bool {
     if error.status != 403 {
         return false;
@@ -564,6 +575,7 @@ fn handle_error_status(status: u16, data: &Value, context: &str) -> Result<(), B
 pub struct CancelHandle(Arc<AtomicBool>);
 
 impl CancelHandle {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -1173,6 +1185,7 @@ impl BridgeApiClient {
 
     /// `archiveSession` (`bridgeApi.ts:325-356`). 409 means "already archived"
     /// and is not an error.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn archive_session(&self, session_id: &str) -> Result<(), BridgeApiError> {
         validate_bridge_id(session_id, "sessionId")?;
 
@@ -1368,6 +1381,7 @@ struct ReconnectBody<'a> {
 }
 
 #[derive(Serialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct EventsBody<'a> {
     events: &'a [PermissionResponseEvent],
 }
@@ -1416,6 +1430,7 @@ thread_local! {
 /// Install a diagnostic sink for [`create_code_session`] and
 /// [`fetch_remote_credentials`] for the duration of `run`. Thread-local, so
 /// parallel tests do not observe each other's messages.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn with_code_session_debug_sink<T>(
     sink: std::rc::Rc<dyn Fn(&str)>,
     run: impl FnOnce() -> T,
@@ -1426,6 +1441,7 @@ pub fn with_code_session_debug_sink<T>(
     result
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn log_for_debugging(message: &str) {
     let sink = CODE_SESSION_DEBUG_SINK.with(|slot| slot.borrow().clone());
     if let Some(sink) = sink {
@@ -1448,6 +1464,7 @@ fn json_head(value: &Value) -> String {
 ///
 /// Returns `None` on every failure path (`null` in legacy): transport errors,
 /// non-200/201 statuses, and a body without a `cse_*` `session.id`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_code_session(
     base_url: &str,
     access_token: &str,
@@ -1521,6 +1538,7 @@ pub fn create_code_session(
 /// Returns `None` on every failure path (`null` in legacy). `worker_epoch` is
 /// accepted as a JSON number or a string (protojson serializes int64 as a
 /// string) and must be a safe integer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fetch_remote_credentials(
     session_id: &str,
     base_url: &str,
@@ -1658,9 +1676,11 @@ pub fn register_worker(session_url: &str, access_token: &str) -> Result<u64, Str
 }
 
 #[derive(Serialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct BridgeOptions {}
 
 #[derive(Serialize)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct CreateSessionBody<'a> {
     title: &'a str,
     // `bridge: {}` is the positive signal for the oneof runner; omitting it

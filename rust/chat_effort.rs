@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+﻿use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use super::{ProviderKind, RichOptions};
@@ -293,6 +293,7 @@ pub(super) fn requested_budget(
 }
 
 /// Resolve the budget below the output ceiling selected for this request.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(super) fn effective_request_budget(
     options: &RichOptions,
     max_thinking_tokens: Option<i64>,

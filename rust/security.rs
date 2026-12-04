@@ -1,4 +1,4 @@
-//! Security utilities for credential handling and constant-time operations.
+﻿//! Security utilities for credential handling and constant-time operations.
 
 use subtle::ConstantTimeEq;
 
@@ -44,6 +44,7 @@ pub fn constant_time_string_eq(provided: &str, expected: &str) -> bool {
 /// Compares two byte slices using constant-time comparison.
 ///
 /// Same security guarantees as [`constant_time_string_eq`] but for byte slices.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn constant_time_eq(provided: &[u8], expected: &[u8]) -> bool {
     if provided.len() != expected.len() {
         let _ = provided.ct_eq(b"");

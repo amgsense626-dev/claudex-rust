@@ -1,4 +1,4 @@
-
+﻿
 //! A shared ordered-JSON writer so the files these tools persist are byte-identical
 //! to what the legacy `JSON.stringify(value, null, 2)` calls write.
 //!
@@ -60,6 +60,7 @@ impl Object {
 }
 
 /// `JSON.stringify(value)` for an already-built [`Json`] document.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_compact_string(value: &Json) -> String {
     value.to_string_indent(0)
 }
@@ -142,6 +143,7 @@ pub fn from_value(value: &Value) -> Json {
 
 /// `Some(json)` for a present value, `None` for `Value::Null`, so a caller can
 /// use [`Object::set_some`] the way legacy uses an optional field.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn optional(value: Option<&Value>) -> Option<Json> {
     match value {
         Some(Value::Null) | None => None,

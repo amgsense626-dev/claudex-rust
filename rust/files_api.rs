@@ -1,4 +1,4 @@
-#[allow(dead_code)]
+﻿#[allow(dead_code)]
 // Port of `src/services/api/filesApi.ts` (download + upload halves) plus the
 // `--file` startup consumer from `src/main.tsx:1311-1335`.
 //
@@ -23,6 +23,7 @@ pub const DEFAULT_API_BASE_URL: &str = "https://api.anthropic.com";
 // `filesApi.ts:80-82`
 pub const MAX_RETRIES: u32 = 3;
 pub const BASE_DELAY_MS: u64 = 500;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_FILE_SIZE_BYTES: u64 = 500 * 1024 * 1024;
 
 // `filesApi.ts:270`
@@ -32,6 +33,7 @@ pub const DEFAULT_CONCURRENCY: usize = 5;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Per-request timeout (`filesApi.ts:466`, 120s for uploads).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 // `main.tsx:1318`
@@ -71,6 +73,7 @@ pub struct DownloadResult {
 /// arm carries the API file id and byte size; the failure arm carries the
 /// legacy error message.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum UploadResult {
     Success {
         path: String,
@@ -85,6 +88,7 @@ pub enum UploadResult {
 
 impl UploadResult {
     /// The relative path this result reports, mirroring legacy `UploadResult.path`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn path(&self) -> &str {
         match self {
             UploadResult::Success { path, .. } => path,
@@ -101,6 +105,7 @@ impl UploadResult {
 /// is the local absolute path to read; `relative_path` is the name sent as
 /// the multipart filename (`path.basename(relativePath)`, `filesApi.ts:427`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct UploadSpec {
     pub path: String,
     pub relative_path: String,
@@ -277,6 +282,7 @@ fn http_get(
     Ok(HttpOutcome { status, bytes })
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn http_post(
     url: &str,
     headers: &[(String, String)],
@@ -347,6 +353,7 @@ pub fn download_file(file_id: &str, config: &FilesApiConfig) -> Result<Vec<u8>, 
 /// `randomUUID()` boundary for the multipart body (`filesApi.ts:425-426`):
 /// `----FormBoundary<uuid>`. Node v4 UUID text uses `getrandom::fill` here,
 /// the same seam `bridge_repl.rs` uses for its UUIDs.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn upload_boundary() -> String {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).expect("getrandom");
@@ -375,6 +382,7 @@ fn upload_boundary() -> String {
 
 /// Human-readable size in `fileSize > MAX_FILE_SIZE_BYTES` errors
 /// (`filesApi.ts:420`): the byte counts are exact integers, never rounded.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn file_too_large_message(actual: usize) -> String {
     format!(
         "File exceeds maximum size of {} bytes (actual: {})",
@@ -385,6 +393,7 @@ fn file_too_large_message(actual: usize) -> String {
 /// Basename following `path.basename(relativePath)` (`filesApi.ts:427`): the
 /// trailing run after the last platform separator. `relativePath` uses `/`
 /// in legacy specs on every platform, so split on both separators.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn basename(relative_path: &str) -> &str {
     relative_path
         .rsplit(|c: char| c == '/' || c == '\\')
@@ -395,6 +404,7 @@ fn basename(relative_path: &str) -> &str {
 /// Multipart body builder mirroring `filesApi.ts:425-455` byte-for-byte, so
 /// the wire shape (part order, header order, CRLF placement) is pinned by
 /// the loopback mock. Returns `(body, boundary)` for the Content-Type header.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn build_multipart_body(content: &[u8], relative_path: &str, boundary: &str) -> Vec<u8> {
     let mut body: Vec<u8> = Vec::new();
     let filename = basename(relative_path);
@@ -416,6 +426,7 @@ fn build_multipart_body(content: &[u8], relative_path: &str, boundary: &str) -> 
     body
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn upload_file_with_policy(
     file_path: &str,
     relative_path: &str,
@@ -518,6 +529,7 @@ fn upload_file_with_policy(
 /// `UploadResult::Failure`, never thrown; only a `getrandom` failure panics
 /// on boundary generation, matching legacy `crypto.randomUUID()` always
 /// succeeding.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn upload_file(file_path: &str, relative_path: &str, config: &FilesApiConfig) -> UploadResult {
     upload_file_with_policy(
         file_path,
@@ -529,6 +541,7 @@ pub fn upload_file(file_path: &str, relative_path: &str, config: &FilesApiConfig
 
 /// `uploadSessionFiles` (`filesApi.ts:570-593`): parallel upload reusing the
 /// `filesApi.ts:280-307` worker pool; results in input order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn upload_session_files(
     files: &[UploadSpec],
     config: &FilesApiConfig,
@@ -767,6 +780,7 @@ pub fn download_and_save_file_with_base(
 }
 
 /// `downloadAndSaveFile`'s production entry: legacy uses `getCwd()`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn download_and_save_file(attachment: &FileSpec, config: &FilesApiConfig) -> DownloadResult {
     let base_path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     download_and_save_file_with_base(attachment, config, &base_path)

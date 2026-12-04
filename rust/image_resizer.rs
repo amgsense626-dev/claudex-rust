@@ -1,4 +1,4 @@
-
+﻿
 //! Image analysis and the resize/re-encode policy for the
 //! `src/utils/imageResizer.ts` subsystem.
 //!
@@ -202,6 +202,7 @@ pub(crate) fn decode_base64_lenient(data: &str) -> Option<Vec<u8>> {
 /// metadata without dimensions in some cases, and legacy branches on exactly
 /// that (`if (!metadata.width || !metadata.height)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ImageHeaderDimensions {
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -214,6 +215,7 @@ pub struct ImageHeaderDimensions {
 /// header (its oversized-image guard is PNG-only), and guessing here would put
 /// untested arithmetic on the resize path. Callers fall through to the same
 /// "no dimensions" branch legacy takes when metadata lacks them.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_image_header_dimensions(buffer: &[u8]) -> ImageHeaderDimensions {
     let detected = detect_image_format_from_buffer(buffer);
     match detected {
@@ -227,6 +229,7 @@ pub fn read_image_header_dimensions(buffer: &[u8]) -> ImageHeaderDimensions {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn png_dimensions(buffer: &[u8]) -> ImageHeaderDimensions {
     // PNG signature is 8 bytes; IHDR width/height are BE u32 at 16..20/20..24.
     if buffer.len() < 24 {
@@ -241,6 +244,7 @@ fn png_dimensions(buffer: &[u8]) -> ImageHeaderDimensions {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn gif_dimensions(buffer: &[u8]) -> ImageHeaderDimensions {
     // Logical Screen Descriptor: two LE u16 at 6..8 and 8..10.
     if buffer.len() < 10 {
@@ -255,6 +259,7 @@ fn gif_dimensions(buffer: &[u8]) -> ImageHeaderDimensions {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn jpeg_dimensions(buffer: &[u8]) -> ImageHeaderDimensions {
     let missing = ImageHeaderDimensions {
         width: None,
@@ -1022,6 +1027,7 @@ pub fn maybe_resize_and_downsample_image_buffer_native(
 }
 
 /// Production form of [`maybe_resize_and_downsample_image_block`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn maybe_resize_and_downsample_image_block_native(
     block: &Base64ImageBlock,
 ) -> Result<ImageBlockWithDimensions, ResizeFailure> {
@@ -1031,6 +1037,7 @@ pub fn maybe_resize_and_downsample_image_block_native(
 }
 
 /// Production form of [`compress_image_buffer`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn compress_image_buffer_native(
     image_buffer: &[u8],
     max_bytes: usize,
@@ -1041,6 +1048,7 @@ pub fn compress_image_buffer_native(
 }
 
 /// Production form of [`compress_image_buffer_with_token_limit`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn compress_image_buffer_with_token_limit_native(
     image_buffer: &[u8],
     max_tokens: usize,
@@ -1519,6 +1527,7 @@ pub fn compress_image_buffer_with_token_limit(
 
 /// A base64 image block, the subset of `ImageBlockParam` the resizer reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Base64ImageBlock {
     pub media_type: String,
     pub data: String,
@@ -1528,6 +1537,7 @@ pub struct Base64ImageBlock {
 /// buffer path, re-encode. A fallback (`ResizeFailureKind::Fallback`) still
 /// produces a block, exactly as legacy's catch block returns one; only
 /// `ResizeFailureKind::Error` propagates.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn maybe_resize_and_downsample_image_block(
     codec: &mut dyn ImageCodec,
     block: &Base64ImageBlock,
@@ -1562,6 +1572,7 @@ pub fn maybe_resize_and_downsample_image_block(
 
 /// `ImageBlockWithDimensions` from the TypeScript.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ImageBlockWithDimensions {
     pub block: Base64ImageBlock,
     pub dimensions: Option<ImageDimensions>,

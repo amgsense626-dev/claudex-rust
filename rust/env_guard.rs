@@ -1,4 +1,4 @@
-//! Change and restore test environment variables under one lock. Use a single
+﻿//! Change and restore test environment variables under one lock. Use a single
 //! guard for every variable a test needs to change together.
 
 use std::ffi::OsString;
@@ -6,6 +6,7 @@ use std::sync::MutexGuard;
 
 /// The one process-wide lock every test that reads or writes the environment
 /// must hold for the duration of its observation.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn lock_test_env() -> MutexGuard<'static, ()> {
     #[cfg(test)]
     {
@@ -22,6 +23,7 @@ pub fn lock_test_env() -> MutexGuard<'static, ()> {
 
 /// Restores the original values before releasing the process-wide test lock.
 /// The lock is not reentrant: use `set_multiple` instead of nesting guards.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EnvGuard {
     vars: Vec<(String, Option<OsString>)>,
     _lock: MutexGuard<'static, ()>,
@@ -32,6 +34,7 @@ impl EnvGuard {
     ///
     /// The variable will be set to `value` while the guard is held, and restored
     /// to its previous value (or removed if it didn't exist) when dropped.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set(name: &str, value: &str) -> Self {
         let lock = lock_test_env();
 

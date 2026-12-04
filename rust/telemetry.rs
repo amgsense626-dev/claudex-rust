@@ -1,4 +1,4 @@
-
+﻿
 //! Telemetry — local capture, enablement gates, and the OTLP export seam.
 //!
 //! Port of the dependency-free parts of `src/utils/telemetry/`:
@@ -153,6 +153,7 @@ pub fn is_env_defined_falsy(raw: Option<&str>) -> bool {
 /// scalar values, which differ from code units for anything outside the BMP —
 /// hence the explicit UTF-16 encoding here. Getting this wrong changes the
 /// Perfetto thread ids, so the non-BMP case is asserted in the tests.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn djb2_hash(s: &str) -> i32 {
     let mut hash: i32 = 0;
     for unit in s.encode_utf16() {
@@ -171,6 +172,7 @@ pub fn djb2_hash(s: &str) -> i32 {
 /// `Math.abs` operates on doubles, so `Math.abs(-2147483648)` is the positive
 /// `2147483648` — an i32 cannot hold that, which is why the widening to i64
 /// happens before the absolute value.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn string_to_numeric_hash(s: &str) -> i64 {
     let wide = i64::from(djb2_hash(s));
     let abs = wide.abs();
@@ -178,6 +180,7 @@ pub fn string_to_numeric_hash(s: &str) -> i64 {
 }
 
 /// SHA-256 hex of `content`, lowercase.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn sha256_hex(content: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -192,6 +195,7 @@ fn sha256_hex(content: &str) -> String {
 
 /// Reads an environment variable as a lossy string, matching the JS
 /// `process.env.X` shape (present-or-undefined, never an error).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn process_env() -> impl Fn(&str) -> Option<String> {
     |name: &str| std::env::var(name).ok()
 }
@@ -202,6 +206,7 @@ pub fn process_env() -> impl Fn(&str) -> Option<String> {
 /// Measured against Node: `"12abc"` -> 12, `"  30 "` -> 30, `"-5"` -> -5,
 /// `"+7"` -> 7, and `"0x10"` -> **0** (radix 10 stops after the leading `0`; it
 /// is not read as hex). A sign is only accepted when a digit follows it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_int_radix10(input: &str) -> Option<i64> {
     let trimmed = input.trim_start();
     let (sign, digits) = match trimmed.as_bytes().first() {
@@ -227,6 +232,7 @@ fn parse_int_radix10(input: &str) -> Option<i64> {
 /// knob uses (`instrumentation.ts:122-125`, `:508-510`, `:569-572`,
 /// `:615-618`, `:635-637`). The difference from radix-10 is observable on one
 /// input class: a `0x`/`0X` prefix is read as hexadecimal.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_int_auto(input: &str) -> Option<i64> {
     let trimmed = input.trim_start();
     let (sign, rest) = match trimmed.as_bytes().first() {
@@ -264,6 +270,7 @@ fn parse_int_auto(input: &str) -> Option<i64> {
 /// the emptiness filter and is dropped only by the later `!== 'none'` compare
 /// after trimming — which is why `"none"` and `" none , x "` both resolve the
 /// same way.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_exporter_types(value: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     for segment in value.unwrap_or("").trim().split(',') {
@@ -280,6 +287,7 @@ pub fn parse_exporter_types(value: Option<&str>) -> Vec<String> {
 
 /// The exporter-selection env vars, in the order `initializeTelemetry`
 /// consults them (`instrumentation.ts:121`, `:208`, `:264`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const EXPORTER_SELECTION_VARS: [&str; 3] = [
     "OTEL_METRICS_EXPORTER",
     "OTEL_LOGS_EXPORTER",
@@ -294,6 +302,7 @@ pub const EXPORTER_SELECTION_VARS: [&str; 3] = [
 /// CLAUDE_CODE_ENABLE_TELEMETRY switches. Returning the operations keeps this
 /// testable and lets `main.rs` decide whether to apply them to the real
 /// process (legacy does, and only for ant users on startup).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn bootstrap_telemetry_ops(user_type: Option<&str>) -> Vec<EnvOp> {
     let mut ops = Vec::new();
     if user_type == Some("ant") {
@@ -328,6 +337,7 @@ pub fn bootstrap_telemetry_ops(user_type: Option<&str>) -> Vec<EnvOp> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum EnvOp {
     Set(String, String),
     Unset(String),
@@ -339,6 +349,7 @@ pub enum EnvOp {
 /// first `=` in the value (`valueParts.join('=')`), and entries with no `=`
 /// (or an empty key) skipped. Insertion order is not preserved — legacy
 /// returns a JS object, and the only consumer merges it as headers.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_otel_headers_env_var(value: Option<&str>) -> HashMap<String, String> {
     let mut headers = HashMap::new();
     let Some(raw) = value else { return headers };
@@ -357,8 +368,11 @@ pub fn parse_otel_headers_env_var(value: Option<&str>) -> HashMap<String, String
 }
 
 /// `DEFAULT_*_EXPORT_INTERVAL_MS` (`instrumentation.ts:69-71`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_METRICS_EXPORT_INTERVAL_MS: i64 = 60_000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_LOGS_EXPORT_INTERVAL_MS: i64 = 5_000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_TRACES_EXPORT_INTERVAL_MS: i64 = 5_000;
 
 /// `parseInt(process.env.X || DEFAULT)` for the three interval knobs.
@@ -368,6 +382,7 @@ pub const DEFAULT_TRACES_EXPORT_INTERVAL_MS: i64 = 5_000;
 /// broken timer. That NaN is surfaced as `Err` here so the caller can decide,
 /// and the default is only used when the var is unset **or** empty. No-radix
 /// `parseInt`, matching every call site in `instrumentation.ts`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_export_interval(
     value: Option<&str>,
     default_ms: i64,
@@ -387,6 +402,7 @@ pub fn parse_export_interval(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum IntervalParseError {
     /// `parseInt('abc')` -> `NaN`; legacy hands that to the SDK reader options.
     NotANumber(String),
@@ -401,6 +417,7 @@ pub enum IntervalParseError {
 /// and passing it to `setTimeout` (which treats it as 1ms). `None` models that
 /// NaN so the caller can reproduce the behaviour rather than silently
 /// defaulting it away.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn otel_shutdown_timeout_ms(value: Option<&str>) -> Option<i64> {
     let raw = value.unwrap_or("");
     if raw.is_empty() {
@@ -415,6 +432,7 @@ pub fn otel_shutdown_timeout_ms(value: Option<&str>) -> Option<i64> {
 /// whether they report the protocol or the type, so each string is carried
 /// verbatim.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ExporterConfigError {
     pub message: String,
 }
@@ -434,6 +452,7 @@ impl std::error::Error for ExporterConfigError {}
 /// signal-specific var set to `""` (or `"  "`) is falsy and the generic var
 /// still wins — and if both are empty/absent the result is `undefined`, which
 /// the throw site prints as the empty string.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn protocol_chain(signal: Option<&str>, generic: Option<&str>) -> Option<String> {
     if let Some(value) = signal {
         let trimmed = value.trim();
@@ -452,6 +471,7 @@ fn protocol_chain(signal: Option<&str>, generic: Option<&str>) -> Option<String>
 /// Metrics is the only signal that accepts `prometheus` (`:184-188`), and the
 /// only one whose unknown-TYPE message blames the PROTOCOL variables
 /// (`:190-192`). Both quirks are in the source and are reproduced here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_metrics_exporters(
     exporter_value: Option<&str>,
     generic_protocol: Option<&str>,
@@ -470,6 +490,7 @@ pub fn resolve_metrics_exporters(
 /// logs exporter, so `prometheus` is an unknown *type* here, and that message
 /// correctly names `OTEL_LOGS_EXPORTER` (`:254-256`). The protocol is read
 /// once, outside the loop, at `:210-212`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_log_exporters(
     exporter_value: Option<&str>,
     generic_protocol: Option<&str>,
@@ -488,6 +509,7 @@ pub fn resolve_log_exporters(
 /// read the protocol *inside* the loop at `:271-273`, which is invisible
 /// through this pure signature but explains why upstream the two differ in
 /// shape.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_trace_exporters(
     exporter_value: Option<&str>,
     generic_protocol: Option<&str>,
@@ -503,6 +525,7 @@ pub fn resolve_trace_exporters(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ResolvedExporter {
     Console,
     Otlp(OtlpProtocol),
@@ -510,6 +533,7 @@ pub enum ResolvedExporter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum OtlpProtocol {
     Grpc,
     HttpJson,
@@ -520,6 +544,7 @@ pub enum OtlpProtocol {
 /// `instrumentation.ts` share the template `Unknown {protocol|exporter type}
 /// set in {LIST} env var: {value}`, so only the variable LIST and whether
 /// `prometheus` is legal differ per signal.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn resolve_exporters(
     exporter_value: Option<&str>,
     protocol: Option<&str>,
@@ -566,20 +591,27 @@ fn resolve_exporters(
 /// (`instrumentation.ts:347-353`): `{endpoint}/v1/traces` and
 /// `{endpoint}/v1/logs`. Kept here so the seam and the tests agree on the
 /// path suffixes instead of each inventing one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn beta_traces_url(endpoint: &str) -> String {
     format!("{endpoint}/v1/traces")
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn beta_logs_url(endpoint: &str) -> String {
     format!("{endpoint}/v1/logs")
 }
 
 /// The `MeterProvider`/`LoggerProvider` identity strings legacy registers
 /// (`instrumentation.ts:385`, `:543`, `:582-586`, `sessionTracing.ts:153`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const METER_NAME: &str = "com.anthropic.claude_code";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const EVENT_LOGGER_NAME: &str = "com.anthropic.claude_code.events";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TRACER_NAME: &str = "com.anthropic.claude_code.tracing";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TRACER_VERSION: &str = "1.0.0";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SERVICE_NAME: &str = "claude-code";
 
 // ---------------------------------------------------------------------------
@@ -589,12 +621,14 @@ pub const SERVICE_NAME: &str = "claude-code";
 /// One batch of telemetry records, already serialised to the OTLP-ish JSON
 /// legacy would POST. Held as `Value` so this module needs no protobuf.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TelemetryBatch {
     pub signal: TelemetrySignal,
     pub payload: Value,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TelemetrySignal {
     Metrics,
     Logs,
@@ -602,6 +636,7 @@ pub enum TelemetrySignal {
 }
 
 impl TelemetrySignal {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Metrics => "metrics",
@@ -615,6 +650,7 @@ impl TelemetrySignal {
 /// use records in memory; the production implementation lives with the
 /// transport lane, not here, so a telemetry change can never add an upload by
 /// accident.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait OtlpTransport: Send + Sync {
     fn export(&self, batch: TelemetryBatch) -> Result<(), String>;
     fn flush(&self) -> Result<(), String> {
@@ -627,12 +663,14 @@ pub trait OtlpTransport: Send + Sync {
 
 /// Test/demo transport: keeps every batch it is handed.
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RecordingTransport {
     batches: std::sync::Mutex<Vec<TelemetryBatch>>,
     fail_with: Option<String>,
 }
 
 impl RecordingTransport {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -675,17 +713,20 @@ impl OtlpTransport for RecordingTransport {
 /// The OTLP queue keeps the newest batches when a caller outruns the exit
 /// flush. Bound it so a disabled or temporarily unavailable transport cannot
 /// turn a long-lived process into an unbounded buffer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_PENDING_TELEMETRY_BATCHES: usize = 256;
 
 /// Batches a caller may want to hand to a transport at shutdown. Drains in
 /// insertion order and evicts the oldest batch at the cap, counting the loss.
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PendingExport {
     batches: VecDeque<TelemetryBatch>,
     dropped: usize,
 }
 
 impl PendingExport {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn push(&mut self, batch: TelemetryBatch) {
         self.batches.push_back(batch);
         if self.batches.len() > MAX_PENDING_TELEMETRY_BATCHES {
@@ -732,6 +773,7 @@ impl PendingExport {
 /// layer that legacy closes, so a caller can tell *which* protection fired
 /// instead of getting a bare `false`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum InertReason {
     /// `isTelemetryEnabled()` is a literal `return false`
     /// (`instrumentation.ts:314-316`) and `initializeTelemetry()` opens with a
@@ -754,6 +796,7 @@ pub enum InertReason {
 
 /// The outcome of asking the export path to drain a queue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ExportReport {
     /// Batches handed to a transport. `export_gate` is closed in every
     /// reachable configuration of this fork, so this is always `0` — and
@@ -771,6 +814,7 @@ pub struct ExportReport {
 /// The three env vars `initializeTelemetry` reads to decide whether to build
 /// any exporter at all (`instrumentation.ts:121`, `:208`, `:264` — the same
 /// names as [`EXPORTER_SELECTION_VARS`]).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn any_exporter_requested(env: &dyn Fn(&str) -> Option<String>) -> bool {
     EXPORTER_SELECTION_VARS
         .iter()
@@ -781,6 +825,7 @@ fn any_exporter_requested(env: &dyn Fn(&str) -> Option<String>) -> bool {
 /// the first layer of the real gate is a constant and would otherwise make them
 /// untestable. A lane that un-guts the emitter must not also re-derive the
 /// opt-out: it gets both checks by calling [`export_gate`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn privacy_and_exporter_gate(
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<(), InertReason> {
@@ -805,6 +850,7 @@ pub(crate) fn privacy_and_exporter_gate(
 /// [`is_telemetry_enabled`] to a real implementation cannot silently ship a
 /// telemetry sender that ignores `DISABLE_TELEMETRY`; they are pinned directly
 /// by [`privacy_and_exporter_gate`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn export_gate(env: &dyn Fn(&str) -> Option<String>) -> Result<(), InertReason> {
     if !is_telemetry_enabled(env("CLAUDE_CODE_ENABLE_TELEMETRY").as_deref()) {
         return Err(InertReason::LegacyEmitterIsGutted);
@@ -820,6 +866,7 @@ pub fn export_gate(env: &dyn Fn(&str) -> Option<String>) -> Result<(), InertReas
 /// drop everything, never re-queue". The two must not diverge, because the
 /// safety property belongs to this body, not to whichever entry point reached
 /// it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn drain_pending(
     pending: &mut PendingExport,
     transport: &dyn OtlpTransport,
@@ -863,6 +910,7 @@ fn drain_pending(
 /// tests, but production code reaching for a telemetry send has to come through
 /// here, where the gate is checked. `pub(crate)` so the orchestrator's insert
 /// into `main.rs` (if any lane ever gets one) is one line.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn export_pending(
     pending: &mut PendingExport,
     transport: &dyn OtlpTransport,
@@ -918,6 +966,7 @@ pub(crate) fn export_pending(
 /// this seam a report rather than an action — see the module-level wiring
 /// verdict and the note above `mod telemetry;` in `main.rs` for why no call site
 /// is being added.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct InstalledTelemetry {
     /// The install-time gate decision, kept so `queue` and the exit path can
     /// report *why* they refused without re-reading the environment.
@@ -942,6 +991,7 @@ pub struct InstalledTelemetry {
 /// ownership is `Mutex<PerfettoTracer>` owned by `main.rs` (see
 /// [`PerfettoTracer`]). The caller moves this into that mutex and gives it
 /// back at exit; the enable decision is already made, so it happens once.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Installation {
     pub telemetry: InstalledTelemetry,
     /// `initializePerfettoTracing`'s effect (`perfettoTracing.ts:253-283`):
@@ -969,6 +1019,7 @@ pub struct Installation {
 /// * `config_home` / `session_id` / `now_ms` — the same three inputs
 ///   [`PerfettoTracer::initialize`] takes, for the same reasons (no ambient
 ///   process state in this module).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn install(
     env: &dyn Fn(&str) -> Option<String>,
     feature_perfetto_tracing: bool,
@@ -1034,6 +1085,7 @@ impl InstalledTelemetry {
     }
 
     /// The install-time gate decision.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn gate(&self) -> Result<(), InertReason> {
         self.gate
     }
@@ -1163,6 +1215,7 @@ impl InstalledTelemetry {
 /// What the exit path did. The field set exists so a caller can log
 /// "pending events were not silently dropped" as a checked statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TelemetryExitReport {
     /// Batches attempted/sent and dropped by the gate.
     pub export: ExportReport,
@@ -1186,6 +1239,7 @@ pub struct TelemetryExitReport {
 /// (`logger.ts:17-25`); only error and warn produce output, and each produces
 /// two lines (one to the error log, one to the debug log).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum DiagLevel {
     Error,
     Warn,
@@ -1196,6 +1250,7 @@ pub enum DiagLevel {
 
 /// The debug-line text `ClaudeCodeDiagLogger` emits (`logger.ts:7`, `:13`),
 /// or `None` for the three levels legacy swallows.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn diag_logger_debug_line(level: DiagLevel, message: &str) -> Option<String> {
     match level {
         DiagLevel::Error => Some(format!("[3P telemetry] OTEL diag error: {message}")),
@@ -1206,6 +1261,7 @@ pub fn diag_logger_debug_line(level: DiagLevel, message: &str) -> Option<String>
 
 /// The error-log line: legacy calls `logError(new Error(message))` for error
 /// and warn only, so the message is the `Error`'s own message.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn diag_logger_error_line(level: DiagLevel, message: &str) -> Option<String> {
     match level {
         DiagLevel::Error | DiagLevel::Warn => Some(message.to_string()),
@@ -1222,6 +1278,7 @@ pub fn diag_logger_error_line(level: DiagLevel, message: &str) -> Option<String>
 ///
 /// Same rule `startInteractionSpan` applies to `user_prompt`
 /// (`sessionTracing.ts:203-206`), so the two agree by sharing this function.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn redact_if_disabled(content: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
     if is_env_truthy(env("OTEL_LOG_USER_PROMPTS").as_deref()) {
         content.to_string()
@@ -1238,6 +1295,7 @@ pub fn redact_if_disabled(content: &str, env: &dyn Fn(&str) -> Option<String>) -
 /// `betaSessionTracing.ts:275`/`:319` and seven survey/hook call sites route
 /// through it and the shape of `metadata` (all-string values) is part of the
 /// contract the seam tests pin.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_otel_event(
     event_name: &str,
     metadata: &Map<String, Value>,
@@ -1268,6 +1326,7 @@ pub fn log_otel_event(event_name: &str, metadata: &Map<String, Value>) {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct OtelEvent {
     pub event_name: String,
     pub attributes: Map<String, Value>,
@@ -1287,6 +1346,7 @@ pub struct OtelEvent {
 /// `String(2.0)`="2", `String(-0)`="0". Known shared limitation: JS renders
 /// 1e21 as `"1e+21"` where both modules render the digits out — unreachable for
 /// OTLP attributes, which carry token counts and durations.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn value_to_js_string(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -1313,6 +1373,7 @@ fn value_to_js_string(value: &Value) -> String {
 /// Scrub one telemetry field using its key (so private-content keys become a
 /// marker) and the shared textual scrub (so embedded credentials, home paths,
 /// and terminal controls do not survive a frame).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn redact_trace_field(key: &str, value: &Value) -> Value {
     let mut one = Map::new();
     one.insert(key.to_owned(), value.clone());
@@ -1333,6 +1394,7 @@ fn redact_trace_field(key: &str, value: &Value) -> Value {
 /// regardless of `CLAUDE_CODE_ENABLE_TELEMETRY`. Ported as a constant function
 /// taking the env value so the gate's *input* is still visible to callers and
 /// tests.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_telemetry_enabled(_env_value: Option<&str>) -> bool {
     false
 }
@@ -1340,6 +1402,7 @@ pub fn is_telemetry_enabled(_env_value: Option<&str>) -> bool {
 /// `isBigQueryMetricsEnabled` (`instrumentation.ts:326-328`) — also hardcoded
 /// false, and its only consumer (`:447`) is below the `initializeTelemetry`
 /// early return.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_bigquery_metrics_enabled() -> bool {
     false
 }
@@ -1357,6 +1420,7 @@ pub fn is_bigquery_metrics_enabled() -> bool {
 ///
 /// The GrowthBook value is a parameter rather than a call: this module must not
 /// reach into the transport lane's cache.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_enhanced_telemetry_enabled(
     feature_enhanced_telemetry_beta: bool,
     env: &dyn Fn(&str) -> Option<String>,
@@ -1388,6 +1452,7 @@ pub fn is_enhanced_telemetry_enabled(
 /// `BETA_TRACING_ENDPOINT` (`Boolean('')` is false, so an empty endpoint does
 /// not count). External users additionally need a non-interactive session OR
 /// the `tengu_trace_lantern` gate; ant users skip that second check.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_beta_tracing_enabled(
     env: &dyn Fn(&str) -> Option<String>,
     is_non_interactive_session: bool,
@@ -1407,6 +1472,7 @@ pub fn is_beta_tracing_enabled(
 }
 
 /// `isAnyTracingEnabled` (`sessionTracing.ts:148-150`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_any_tracing_enabled(enhanced: bool, beta: bool) -> bool {
     enhanced || beta
 }
@@ -1418,10 +1484,12 @@ pub fn is_any_tracing_enabled(enhanced: bool, beta: bool) -> bool {
 /// `PLUGIN_ID_HASH_SALT` (`pluginTelemetry.ts:39`). Fixed, not per-org, never
 /// rotated — a rotation would break historical trend lines, and a per-org salt
 /// would break cross-org distinct counts.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PLUGIN_ID_HASH_SALT: &str = "claude-plugin-telemetry-v1";
 
 /// `BUILTIN_MARKETPLACE_NAME` (`pluginTelemetry.ts:33`, mirroring
 /// `builtinPlugins.ts:BUILTIN_MARKETPLACE_NAME`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const BUILTIN_MARKETPLACE_NAME: &str = "builtin";
 
 /// `hashPluginId` (`pluginTelemetry.ts:48-54`).
@@ -1434,6 +1502,7 @@ pub const BUILTIN_MARKETPLACE_NAME: &str = "builtin";
 /// marketplace for JS **truthiness**, so `Some("")` takes the no-marketplace
 /// branch and hashes the bare name — measured, `hashPluginId("demo","")`
 /// equals `hashPluginId("demo", undefined)` equals `a28192c8ab0ea75e`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn hash_plugin_id(name: &str, marketplace: Option<&str>) -> String {
     let key = match marketplace {
         Some(marketplace) if !marketplace.is_empty() => {
@@ -1448,6 +1517,7 @@ pub fn hash_plugin_id(name: &str, marketplace: Option<&str>) -> String {
 /// install-target `PluginScope` (managed/user/project/local) — this is
 /// marketplace-origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TelemetryPluginScope {
     Official,
     Org,
@@ -1456,6 +1526,7 @@ pub enum TelemetryPluginScope {
 }
 
 impl TelemetryPluginScope {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Official => "official",
@@ -1472,6 +1543,7 @@ impl TelemetryPluginScope {
 /// `isOfficialMarketplaceName` lives in the plugin lane
 /// (`src/utils/plugins/pluginIdentifier.ts`); it is taken as a predicate here
 /// so this module does not reach into another lane's registry.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_telemetry_plugin_scope(
     name: &str,
     marketplace: Option<&str>,
@@ -1496,6 +1568,7 @@ pub fn get_telemetry_plugin_scope(
 /// redacted twin that only carries the real name for Anthropic-controlled
 /// plugins.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PluginTelemetryFields {
     pub plugin_id_hash: String,
     pub plugin_scope: TelemetryPluginScope,
@@ -1507,6 +1580,7 @@ pub struct PluginTelemetryFields {
 /// `managedNames` is `Set<string> | null` upstream; the official-marketplace
 /// predicate is injected for the same reason as in
 /// [`get_telemetry_plugin_scope`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_plugin_telemetry_fields(
     name: &str,
     marketplace: Option<&str>,
@@ -1546,6 +1620,7 @@ pub fn build_plugin_telemetry_fields(
 /// How a plugin arrived in the session (`pluginTelemetry.ts:88-93`), splitting
 // self-selected from org-pushed — which `plugin_scope` alone cannot do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum EnabledVia {
     UserInstall,
     OrgPolicy,
@@ -1554,6 +1629,7 @@ pub enum EnabledVia {
 }
 
 impl EnabledVia {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::UserInstall => "user-install",
@@ -1571,6 +1647,7 @@ impl EnabledVia {
 /// `/opt/plugins` must not match `/opt/plugins-extra`. `path` and `is_builtin`
 /// are taken as arguments rather than a `LoadedPlugin` because that type lives
 /// in the plugin lane.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_enabled_via(
     plugin_path: &str,
     is_builtin: bool,
@@ -1604,6 +1681,7 @@ pub fn get_enabled_via(
 /// network is checked FIRST, so a message saying "connection refused: invalid
 /// URL" is a `network`, not a `validation`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PluginCommandErrorCategory {
     Network,
     NotFound,
@@ -1613,6 +1691,7 @@ pub enum PluginCommandErrorCategory {
 }
 
 impl PluginCommandErrorCategory {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Network => "network",
@@ -1624,19 +1703,24 @@ impl PluginCommandErrorCategory {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 static NETWORK_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"(?i)ENOTFOUND|ECONNREFUSED|EAI_AGAIN|ETIMEDOUT|ECONNRESET|network|Could not resolve|Connection refused|timed out").unwrap()
 });
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 static NOT_FOUND_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"(?i)\b404\b|not found|does not exist|no such plugin").unwrap()
 });
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 static PERMISSION_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"(?i)\b40[13]\b|EACCES|EPERM|permission denied|unauthorized").unwrap()
 });
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 static VALIDATION_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"(?i)invalid|malformed|schema|validation|parse error").unwrap()
 });
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_plugin_command_error(message: &str) -> PluginCommandErrorCategory {
     if NETWORK_RE.is_match(message) {
         return PluginCommandErrorCategory::Network;
@@ -1658,6 +1742,7 @@ pub fn classify_plugin_command_error(message: &str) -> PluginCommandErrorCategor
 /// adds with the PII marker type. Built as a map so the analytics sink in
 /// `analytics.rs` can route it unchanged.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plugin_enabled_for_session_fields(
     name: &str,
     marketplace: Option<&str>,
@@ -1717,6 +1802,7 @@ pub fn plugin_enabled_for_session_fields(
 /// already a bounded enum, so it is used *directly* as `error_category` — this
 /// is NOT the `classify_plugin_command_error` bucketing, which is only for free
 /// CLI error text. Conflating them would collapse seven types into five.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn plugin_load_failed_fields(
     error_type: &str,
     fields: &PluginTelemetryFields,
@@ -1760,6 +1846,7 @@ pub fn plugin_load_failed_fields(
 ///
 /// The `_PROTO_skill_name` column is added by the caller for the same
 /// marker-type reason as the plugin twin columns.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn skill_loaded_fields(
     skill_source: &str,
     skill_loaded_from: &str,
@@ -1788,12 +1875,14 @@ pub fn skill_loaded_fields(
 
 /// `MAX_CONTENT_SIZE` (`betaSessionTracing.ts:70`): 60 KiB, under Honeycomb's
 /// 64 KiB attribute ceiling.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_CONTENT_SIZE: usize = 60 * 1024;
 
 /// The truncation marker, verbatim from `betaSessionTracing.ts:112-115`. The
 /// message says "60KB" unconditionally — it does NOT interpolate `maxSize`, so
 /// a caller that passes a smaller limit still sees the 60KB text. That is
 /// legacy behaviour and is kept.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TRUNCATION_MARKER: &str = "\n\n[TRUNCATED - Content exceeds 60KB limit]";
 
 /// `truncateContent` (`betaSessionTracing.ts:103-117`).
@@ -1804,11 +1893,13 @@ pub const TRUNCATION_MARKER: &str = "\n\n[TRUNCATED - Content exceeds 60KB limit
 /// this uses. Measured with the probe: 61440 units passes through untouched,
 /// 61441 yields 61440 units plus the 42-unit marker (61482 total).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Truncated {
     pub content: String,
     pub truncated: bool,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn truncate_content(content: &str, max_size: usize) -> Truncated {
     let units: Vec<u16> = content.encode_utf16().collect();
     if units.len() <= max_size {
@@ -1825,16 +1916,19 @@ pub fn truncate_content(content: &str, max_size: usize) -> Truncated {
 }
 
 /// JS `.length` — the UTF-16 code-unit count the truncation gate uses.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_length(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
 /// `shortHash` (`betaSessionTracing.ts:122-124`): first 12 hex chars of SHA-256.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn short_hash(content: &str) -> String {
     sha256_hex(content)[..12].to_string()
 }
 
 /// `hashSystemPrompt` (`betaSessionTracing.ts:129-131`): `sp_` + short hash.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn hash_system_prompt(system_prompt: &str) -> String {
     format!("sp_{}", short_hash(system_prompt))
 }
@@ -1848,6 +1942,7 @@ pub fn hash_system_prompt(system_prompt: &str) -> String {
 /// rather than a full transcript every turn. `clear_beta_tracing_state` is what
 /// compaction calls, because old messages stop existing at that point.
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct BetaTracingState {
     seen_hashes: HashSet<String>,
     seen_order: VecDeque<String>,
@@ -1857,9 +1952,11 @@ pub struct BetaTracingState {
 
 /// The dedup ledger only needs to cover a session's distinct prompts/schemas.
 /// Bound it so a long-lived process cannot accumulate hashes forever.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_BETA_TRACING_HASHES: usize = 4096;
 
 impl BetaTracingState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -1919,6 +2016,7 @@ impl BetaTracingState {
 /// the full content is emitted once per unique hash.
 ///
 /// The preview uses JS `.slice(0, 500)` — code units again.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn beta_system_prompt_attributes(
     state: &mut BetaTracingState,
     system_prompt: &str,
@@ -1970,6 +2068,7 @@ pub fn beta_system_prompt_attributes(
 /// `tools_json` is the serialized `tools` array legacy parses with `jsonParse`;
 /// a parse failure yields `tools_parse_error: true` and nothing else, matching
 /// the `catch` at `:327-330`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn beta_tools_attributes(
     state: &mut BetaTracingState,
     tools_json: &str,
@@ -2019,6 +2118,7 @@ pub fn beta_tools_attributes(
 /// `model_output` is visible to everyone; `thinking_output` is **ant-only**,
 /// gated on `USER_TYPE === 'ant'` at `:431`. Both add the `_truncated` /
 /// `_original_length` pair only when truncation actually happened.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn beta_llm_response_attributes(
     is_ant: bool,
     model_output: Option<&str>,
@@ -2055,6 +2155,7 @@ pub fn beta_llm_response_attributes(
 
 /// `addBetaInteractionAttributes` (`betaSessionTracing.ts:223-241`) — the whole
 /// function is a truncated `[USER PROMPT]` block.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn beta_interaction_attributes(user_prompt: &str) -> Map<String, Value> {
     let prefixed = format!("[USER PROMPT]\n{user_prompt}");
     let Truncated { content, truncated } = truncate_content(&prefixed, MAX_CONTENT_SIZE);
@@ -2072,6 +2173,7 @@ pub fn beta_interaction_attributes(user_prompt: &str) -> Map<String, Value> {
 }
 
 /// `addBetaToolInputAttributes` (`betaSessionTracing.ts:449-468`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn beta_tool_input_attributes(tool_name: &str, tool_input: &str) -> Map<String, Value> {
     let prefixed = format!("[TOOL INPUT: {tool_name}]\n{tool_input}");
     let Truncated { content, truncated } = truncate_content(&prefixed, MAX_CONTENT_SIZE);
@@ -2089,6 +2191,7 @@ pub fn beta_tool_input_attributes(tool_name: &str, tool_input: &str) -> Map<Stri
 }
 
 /// `addBetaToolResultAttributes` (`betaSessionTracing.ts:474-491`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn beta_tool_result_attributes(tool_name: &str, tool_result: &str) -> Map<String, Value> {
     let prefixed = format!("[TOOL RESULT: {tool_name}]\n{tool_result}");
     let Truncated { content, truncated } = truncate_content(&prefixed, MAX_CONTENT_SIZE);
@@ -2121,6 +2224,7 @@ pub fn beta_tool_result_attributes(tool_name: &str, tool_result: &str) -> Map<St
 /// outcomes follow, both measured: a capture of `""` yields `None`, while a
 /// capture of `"   \n  "` yields `Some("")`. Collapsing those would silently
 /// drop whitespace-only reminders instead of counting them.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_system_reminder_content(text: &str) -> Option<String> {
     let trimmed = js_trim(text);
     let body = trimmed
@@ -2139,6 +2243,7 @@ pub fn extract_system_reminder_content(text: &str) -> Option<String> {
 }
 
 /// JS `String.prototype.trim` over the same whitespace set `analytics.rs` uses.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_trim(value: &str) -> &str {
     value.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
 }
@@ -2151,6 +2256,7 @@ fn js_trim(value: &str) -> &str {
 /// regular parts and the system reminders separately — that split is the whole
 /// point of the function, since the two become different span attributes.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ContextBlock {
     Text(String),
     ToolResult {
@@ -2160,16 +2266,19 @@ pub enum ContextBlock {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ContextMessage {
     pub blocks: Vec<ContextBlock>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FormattedMessages {
     pub context_parts: Vec<String>,
     pub system_reminders: Vec<String>,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_messages_for_context(messages: &[ContextMessage]) -> FormattedMessages {
     let mut context_parts = Vec::new();
     let mut system_reminders = Vec::new();
@@ -2210,6 +2319,7 @@ pub fn format_messages_for_context(messages: &[ContextMessage]) -> FormattedMess
 /// `:394` reads `messagesForAPI[messagesForAPI.length - 1]`, which is why an
 /// assistant-only tail still advances the cursor). When the stored hash is not
 /// found in the array, `startIndex` stays 0 and everything is resent.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn beta_new_context(
     state: &mut BetaTracingState,
     query_source: &str,
@@ -2283,6 +2393,7 @@ pub fn beta_new_context(
 
 /// `span.type` values (`sessionTracing.ts:49-55`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SpanType {
     Interaction,
     LlmRequest,
@@ -2294,6 +2405,7 @@ pub enum SpanType {
 
 impl SpanType {
     /// The literal attribute value, verbatim from the union.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Interaction => "interaction",
@@ -2312,6 +2424,7 @@ impl SpanType {
 /// base keys. `base_attributes` is passed in rather than computed because
 /// `getTelemetryAttributes()` reads config/auth/session state owned by other
 /// lanes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_span_attributes(
     base_attributes: Map<String, Value>,
     span_type: SpanType,
@@ -2330,6 +2443,7 @@ pub fn create_span_attributes(
 
 /// `startInteractionSpan`'s attribute set (`sessionTracing.ts:210-214`), with
 /// the redaction decision applied by the caller's env gate.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn interaction_span_attributes(
     base_attributes: Map<String, Value>,
     user_prompt: &str,
@@ -2359,6 +2473,7 @@ pub fn interaction_span_attributes(
 }
 
 /// `startLLMRequestSpan`'s attribute set (`sessionTracing.ts:310-314`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn llm_request_span_attributes(
     base_attributes: Map<String, Value>,
     model: &str,
@@ -2386,6 +2501,7 @@ pub fn llm_request_span_attributes(
 /// field is optional and only written when `!== undefined`, which is why the
 /// input is `Option`s rather than a defaulted struct.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn llm_request_end_attributes(metadata: &LLMRequestEnd) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("duration_ms".into(), Value::from(metadata.duration_ms));
@@ -2423,6 +2539,7 @@ pub fn llm_request_end_attributes(metadata: &LLMRequestEnd) -> Map<String, Value
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LLMRequestEnd {
     pub duration_ms: i64,
     pub input_tokens: Option<i64>,
@@ -2438,6 +2555,7 @@ pub struct LLMRequestEnd {
 }
 
 /// `endToolBlockedOnUserSpan`'s attributes (`sessionTracing.ts:606-613`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn tool_blocked_on_user_end_attributes(
     duration_ms: i64,
     decision: Option<&str>,
@@ -2455,6 +2573,7 @@ pub fn tool_blocked_on_user_end_attributes(
 }
 
 /// `startHookSpan`'s attributes (`sessionTracing.ts:857-862`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn hook_span_attributes(
     base_attributes: Map<String, Value>,
     hook_event: &str,
@@ -2474,6 +2593,7 @@ pub fn hook_span_attributes(
 }
 
 /// `endHookSpan`'s attributes (`sessionTracing.ts:908-921`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn hook_end_attributes(
     duration_ms: i64,
     num_success: Option<i64>,
@@ -2499,6 +2619,7 @@ pub fn hook_end_attributes(
 }
 
 /// `endToolSpan`'s attributes (`sessionTracing.ts:715-728`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn tool_end_attributes(duration_ms: i64, result_tokens: Option<i64>) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("duration_ms".into(), Value::from(duration_ms));
@@ -2509,16 +2630,24 @@ pub fn tool_end_attributes(duration_ms: i64, result_tokens: Option<i64>) -> Map<
 }
 
 /// The span names legacy passes to `tracer.startSpan`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SPAN_INTERACTION: &str = "claude_code.interaction";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SPAN_LLM_REQUEST: &str = "claude_code.llm_request";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SPAN_TOOL: &str = "claude_code.tool";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SPAN_TOOL_BLOCKED_ON_USER: &str = "claude_code.tool.blocked_on_user";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SPAN_TOOL_EXECUTION: &str = "claude_code.tool.execution";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SPAN_HOOK: &str = "claude_code.hook";
 
 /// `SPAN_TTL_MS` / the 60s sweep interval (`sessionTracing.ts:79`, `:103-116`)
 /// and the matching pair in `perfettoTracing.ts:121-122`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SPAN_TTL_MS: i64 = 30 * 60 * 1000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SPAN_CLEANUP_INTERVAL_MS: i64 = 60_000;
 
 /// The orphan-span sweep (`sessionTracing.ts:103-116`). Legacy walks
@@ -2529,12 +2658,14 @@ pub const SPAN_CLEANUP_INTERVAL_MS: i64 = 60_000;
 /// `stale_dropped` counter exists because the legacy loop deletes those entries
 /// too and the observable effect (a smaller map) is the same.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SweepReport {
     pub ended: Vec<String>,
     pub stale_dropped: usize,
     pub kept: usize,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sweep_orphan_spans(active: &mut HashMap<String, (i64, bool)>, now_ms: i64) -> SweepReport {
     let cutoff = now_ms - SPAN_TTL_MS;
     let mut report = SweepReport::default();
@@ -2560,6 +2691,7 @@ pub fn sweep_orphan_spans(active: &mut HashMap<String, (i64, bool)>, now_ms: i64
 
 /// The Chrome Trace Event phases (`perfettoTracing.ts:47-56`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TraceEventPhase {
     /// Begin duration event
     Begin,
@@ -2584,6 +2716,7 @@ pub enum TraceEventPhase {
 impl TraceEventPhase {
     /// The single-character wire value. Perfetto's parser keys on these exact
     /// bytes, so a wrong letter silently produces an empty trace.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Begin => "B",
@@ -2607,6 +2740,7 @@ impl TraceEventPhase {
 /// `{a:1,b:undefined,c:2}`) — a trace file full of `"dur":null` would not be
 /// parity, and Perfetto renders `null` duration as a real value.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TraceEvent {
     pub name: String,
     pub cat: String,
@@ -2622,6 +2756,7 @@ pub struct TraceEvent {
 }
 
 impl TraceEvent {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new(name: &str, cat: &str, ph: TraceEventPhase, ts: i64, pid: i64, tid: i64) -> Self {
         TraceEvent {
             name: name.to_string(),
@@ -2706,6 +2841,7 @@ impl TraceEvent {
 /// Build the args map from `(key, Option<Value>)` pairs, dropping the `None`s —
 /// the Rust expression of JS object spread with `undefined` values. Insertion
 /// order is preserved, which is what `JSON.stringify` serializes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn trace_args(pairs: Vec<(&str, Option<Value>)>) -> Args {
     let mut out = Args::new();
     for (key, value) in pairs {
@@ -2717,12 +2853,15 @@ pub fn trace_args(pairs: Vec<(&str, Option<Value>)>) -> Args {
 }
 
 /// `MAX_EVENTS` (`perfettoTracing.ts:106`): 100k events, ~30MB at ~300B/event.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_EVENTS: usize = 100_000;
 
 /// The default trace filename shape (`:273-274`):
 /// `{config_home}/traces/trace-{session_id}.json`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TRACES_SUBDIR: &str = "traces";
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn default_trace_path(config_home: &std::path::Path, session_id: &str) -> std::path::PathBuf {
     config_home
         .join(TRACES_SUBDIR)
@@ -2738,6 +2877,7 @@ pub fn default_trace_path(config_home: &std::path::Path, session_id: &str) -> st
 /// named `disabled`. That asymmetry is `isEnvDefinedFalsy`'s allowlist, and it
 /// is preserved.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PerfettoEnable {
     Disabled,
     /// Value was truthy (`1`/`true`/`yes`/`on`) -> default traces directory.
@@ -2746,6 +2886,7 @@ pub enum PerfettoEnable {
     Path(String),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn perfetto_enable_decision(
     env_value: Option<&str>,
     feature_perfetto_tracing: bool,
@@ -2770,6 +2911,7 @@ pub fn perfetto_enable_decision(
 /// `parseInt(process.env.CLAUDE_CODE_PERFETTO_WRITE_INTERVAL_S ?? '', 10)`
 /// gated on `> 0` (`:285-298`). The `??` (not `||`) means an empty var reaches
 /// `parseInt` and yields NaN, which fails `> 0` — so periodic writes stay off.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn perfetto_write_interval_seconds(env_value: Option<&str>) -> Option<i64> {
     let parsed = parse_int_radix10(env_value.unwrap_or(""))?;
     (parsed > 0).then_some(parsed)
@@ -2777,6 +2919,7 @@ pub fn perfetto_write_interval_seconds(env_value: Option<&str>) -> Option<i64> {
 
 /// The pending begin/end pair (`perfettoTracing.ts:85-91`).
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PendingSpan {
     pub name: String,
     pub category: String,
@@ -2788,6 +2931,7 @@ pub struct PendingSpan {
 
 /// An agent's identity within the trace (`:74-80`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct AgentInfo {
     pub agent_id: String,
     pub agent_name: String,
@@ -2802,6 +2946,7 @@ pub struct AgentInfo {
 ///
 /// `now_ms` is injected (legacy: `Date.now()`) and `session_id` is a field
 /// (legacy: `getSessionId()`), because both are process state owned elsewhere.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PerfettoTracer {
     pub enabled: bool,
     pub trace_path: Option<std::path::PathBuf>,
@@ -2824,6 +2969,7 @@ pub struct PerfettoTracer {
 }
 
 impl PerfettoTracer {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(start_time_ms: i64) -> Self {
         PerfettoTracer {
             enabled: false,
@@ -3820,6 +3966,7 @@ impl PerfettoTracer {
 /// Create the parent directory and write the file, mirroring
 /// `mkdir(dirname, {recursive:true})` + `writeFile(path, json)` at `:994-995`
 /// and `:1058-1062`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_trace_file(path: &std::path::Path, document: &TraceDocument) -> std::io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -3838,12 +3985,14 @@ pub(crate) use crate::timestamps::iso_millis as to_iso8601;
 /// exact multiple of 1000us and therefore renders as an integer — but the
 /// eviction and close paths divide a *computed* difference, so the fractional
 /// form is kept for correctness.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn ms_from_micros(micros: i64) -> Value {
     js_number(micros as f64 / 1000.0)
 }
 
 /// `Math.round(x * 100) / 100` — the 2-decimal rounding used for ITPS/OTPS and
 /// (scaled by 10000) the cache-hit percentage.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn round2(x: f64) -> f64 {
     js_round(x * 100.0) / 100.0
 }
@@ -3851,6 +4000,7 @@ fn round2(x: f64) -> f64 {
 /// JS `Math.round`: halves round TOWARD +Infinity, unlike Rust's
 /// `f64::round`. Only the `.5` cases differ, and `itps`/`otps` land on `.5`
 /// often enough to matter.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_round(x: f64) -> f64 {
     x.floor() + if x - x.floor() >= 0.5 { 1.0 } else { 0.0 }
 }
@@ -3861,6 +4011,7 @@ fn js_round(x: f64) -> f64 {
 /// `.0`, hence the integral fast path. The 2^53 bound is where an f64 stops
 /// being an exact integer; above it the float formatting is used, matching
 /// JS's switch to exponent notation.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn js_number(x: f64) -> Value {
     const EXACT_INT_MAX: f64 = 9_007_199_254_740_992.0; // 2^53
     if x.is_finite() && x == x.trunc() && x.abs() <= EXACT_INT_MAX {
@@ -3874,6 +4025,7 @@ fn js_number(x: f64) -> Value {
 
 /// Inputs of `startLLMRequestPerfettoSpan` (`:425-431`).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LLMRequestStart {
     pub model: String,
     pub prompt_tokens: Option<u64>,
@@ -3884,6 +4036,7 @@ pub struct LLMRequestStart {
 
 /// Inputs of `endLLMRequestPerfettoSpan`'s metadata (`:469-484`).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LLMRequestEndTrace {
     pub ttft_ms: Option<i64>,
     pub ttlt_ms: Option<i64>,
@@ -3899,6 +4052,7 @@ pub struct LLMRequestEndTrace {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ToolEnd {
     pub success: Option<bool>,
     pub error: Option<String>,
@@ -3906,6 +4060,7 @@ pub struct ToolEnd {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct UserInputEnd {
     pub decision: Option<String>,
     pub source: Option<String>,
@@ -3940,9 +4095,11 @@ pub struct UserInputEnd {
 /// (`{...a, x: 1}` keeps `x`'s original position if `a` had one) — the
 /// `Object.assign`-style merge in the end-span args relies on it.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Args(Vec<(String, Value)>);
 
 impl Args {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self(Vec::new())
     }
@@ -4013,6 +4170,7 @@ impl Args {
 /// `JSON.stringify` for a string: `"` and `\` escaped, plus the control
 /// characters JS escapes by name. serde_json escapes `/` never and uses `\u00XX`
 /// for the rest, which is the same output for every value these fields hold.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn json_string(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -4036,6 +4194,7 @@ fn json_string(value: &str) -> String {
 /// Write one JSON scalar. `Value::Number` is serialized by serde_json, whose
 /// float form differs from JS for integral values — those are normalized by
 /// [`js_number`] at the point of construction, so no reformatting happens here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn write_scalar(out: &mut String, value: &Value) {
     match value {
         Value::String(s) => out.push_str(&json_string(s)),
@@ -4074,6 +4233,7 @@ fn write_scalar(out: &mut String, value: &Value) {
 ///
 /// Replacing an existing key keeps its original position, matching `Map.set`.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct IdMap<V> {
     entries: Vec<(String, V)>,
 }
@@ -4087,6 +4247,7 @@ impl<V: Clone> Default for IdMap<V> {
 }
 
 impl<V: Clone> IdMap<V> {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -4137,12 +4298,14 @@ impl<V: Clone> IdMap<V> {
 /// The trace document, assembled as ordered key/value pairs so the byte output
 /// matches `jsonStringify` of the legacy object literal.
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TraceDocument {
     pub trace_events: Vec<TraceEvent>,
     pub metadata: Args,
 }
 
 impl TraceDocument {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn render(&self) -> String {
         let mut out = String::from("{\"traceEvents\":[");
         for (i, event) in self.trace_events.iter().enumerate() {

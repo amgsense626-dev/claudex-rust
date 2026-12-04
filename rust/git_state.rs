@@ -1,4 +1,4 @@
-//! `src/utils/git.ts` (837 L): all 28 named exports.
+﻿//! `src/utils/git.ts` (837 L): all 28 named exports.
 //!
 //! The ported surface is [`find_git_root`], [`find_canonical_git_root`],
 //! [`git_exe`], [`is_at_git_root`], [`dir_is_in_git_repo`], [`get_is_git`],
@@ -125,17 +125,23 @@ use time::OffsetDateTime;
 use crate::settings_sync::normalize_git_remote_url;
 
 /// `MAX_FILE_SIZE_BYTES` (`src/utils/git.ts:548`): 500 MB per untracked file.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_FILE_SIZE_BYTES: u64 = 500 * 1024 * 1024;
 /// `MAX_TOTAL_SIZE_BYTES` (`:549`): 5 GB across untracked files.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_TOTAL_SIZE_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// `MAX_FILE_COUNT` (`:550`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const MAX_FILE_COUNT: usize = 20_000;
 /// `SNIFF_BUFFER_SIZE` (`:556`): binary sniff / small-file read window.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const SNIFF_BUFFER_SIZE: usize = 64 * 1024;
 /// `BINARY_CHECK_SIZE` (`src/constants/files.ts:125`): sniffed prefix.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const BINARY_CHECK_SIZE: usize = 8192;
 
 /// `BINARY_EXTENSIONS` (`src/constants/files.ts:5-112`), lowercased.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const BINARY_EXTENSIONS: &[&str] = &[
     // Images
     ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".ico", ".webp", ".tiff", ".tif", // Videos
@@ -169,6 +175,7 @@ pub enum GitHead {
 
 /// `GitFileStatus` (`src/utils/git.ts:384-387`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct GitFileStatus {
     pub tracked: Vec<String>,
     pub untracked: Vec<String>,
@@ -176,6 +183,7 @@ pub struct GitFileStatus {
 
 /// `GitRepoState` (`src/utils/git.ts:463-470`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct GitRepoState {
     pub commit_hash: String,
     pub branch_name: String,
@@ -187,6 +195,7 @@ pub struct GitRepoState {
 
 /// One captured untracked file (`PreservedGitState.untracked_files`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct UntrackedFile {
     pub path: String,
     pub content: String,
@@ -195,6 +204,7 @@ pub struct UntrackedFile {
 /// `PreservedGitState` (`src/utils/git.ts:528-545`). Field names are the
 /// legacy wire keys; the issue payload serializes this shape.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PreservedGitState {
     pub remote_base_sha: Option<String>,
     pub remote_base: Option<String>,
@@ -219,6 +229,7 @@ pub fn get_is_git(cwd: &Path) -> bool {
 /// `getGitDir` (`src/utils/git.ts:231-233`) = `resolveGitDir(cwd)`
 /// (`gitFilesystem.ts:40-76`): the actual git directory, following a
 /// worktree/submodule `.git` file's `gitdir:` pointer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_git_dir(cwd: &Path) -> Option<PathBuf> {
     resolve_git_dir(cwd)
 }
@@ -291,6 +302,7 @@ pub(crate) fn linked_worktree_main_root(git_root: &Path) -> Option<PathBuf> {
 /// `isAtGitRoot` (`src/utils/git.ts:235-251`): the directory is the repository
 /// root. Realpath comparison first, lexical paths when either canonicalization
 /// fails — the legacy `try`/`catch`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_at_git_root(cwd: &Path) -> bool {
     let absolute = lexically_absolute(cwd);
     let Some(root) = find_git_root(&absolute) else {
@@ -543,6 +555,7 @@ fn parse_config_string_all(
 }
 
 /// Every matching value from `<git dir>/config`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn git_config_values(
     git_dir: &Path,
     section: &str,
@@ -748,6 +761,7 @@ impl Gitignore {
         Self { rules }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn rules(&self) -> &[GitignoreRule] {
         &self.rules
     }
@@ -768,6 +782,7 @@ impl Gitignore {
 
 /// `<git dir>/.gitignore` plus `<git dir>/info/exclude`, the two ignore files
 /// that live outside the worktree.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_gitignore(git_dir: &Path) -> Gitignore {
     let mut rules = Vec::new();
     for path in [git_dir.join("info/exclude"), git_dir.join(".gitignore")] {
@@ -896,6 +911,7 @@ fn glob_path_matches(pattern: &str, path: &str) -> bool {
 
 /// `getHead` (`src/utils/git.ts:257-259`): `''` when not a repo, on an unborn
 /// branch, or when the ref cannot be resolved.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_head(cwd: &Path) -> String {
     let Some(git_dir) = resolve_git_dir(cwd) else {
         return String::new();
@@ -962,6 +978,7 @@ pub fn get_remote_url(cwd: &Path) -> Option<String> {
 
 /// `getRepoRemoteHash` (`src/utils/git.ts:329-338`): the first 16 hex chars of
 /// SHA-256 over [`normalize_git_remote_url`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_repo_remote_hash(cwd: &Path) -> Option<String> {
     let remote_url = get_remote_url(cwd)?;
     let normalized = normalize_git_remote_url(&remote_url)?;
@@ -977,6 +994,7 @@ pub fn get_repo_remote_hash(cwd: &Path) -> Option<String> {
 /// `getWorktreeCountFromFs` (`gitFilesystem.ts:686-699`): entries under
 /// `<commonDir>/worktrees` plus the main worktree. `0` outside a repository,
 /// `1` when there is no `worktrees` directory.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_worktree_count(cwd: &Path) -> usize {
     let Some(git_dir) = resolve_git_dir(cwd) else {
         return 0;
@@ -1018,6 +1036,7 @@ fn which_sync(command: &str) -> Option<String> {
 /// or signal death reads as `1` (`execFileNoThrow.ts:132-140`).
 struct GitRun {
     stdout: String,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     stderr: String,
     code: i32,
 }
@@ -1050,6 +1069,7 @@ fn run_git(cwd: &Path, args: &[&str]) -> GitRun {
 
 /// Another process holding `index.lock` is transient. Never remove the lock
 /// file: the holder may still be writing through it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_transient_lock_error(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("index.lock")
@@ -1057,6 +1077,7 @@ fn is_transient_lock_error(stderr: &str) -> bool {
         || lower.contains("could not lock")
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn run_git_with_lock_retry(cwd: &Path, args: &[&str]) -> GitRun {
     let mut last = None;
     for attempt in 0..4u32 {
@@ -1071,12 +1092,14 @@ fn run_git_with_lock_retry(cwd: &Path, args: &[&str]) -> GitRun {
 }
 
 /// `getIsHeadOnRemote` (`src/utils/git.ts:340-345`): `git rev-parse @{u}`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_is_head_on_remote(cwd: &Path) -> bool {
     run_git(cwd, &["rev-parse", "@{u}"]).code == 0
 }
 
 /// `hasUnpushedCommits` (`src/utils/git.ts:347-354`):
 /// `git rev-list --count @{u}..HEAD`, true only on exit 0 and a positive count.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_unpushed_commits(cwd: &Path) -> bool {
     let run = run_git(cwd, &["rev-list", "--count", "@{u}..HEAD"]);
     run.code == 0 && parse_int_prefix(run.stdout.trim()) > 0
@@ -1084,6 +1107,7 @@ pub fn has_unpushed_commits(cwd: &Path) -> bool {
 
 /// `parseInt(value, 10)` (`src/utils/git.ts:353`): leading decimal digits, no
 /// error on trailing text, `0` when no digits (JS `NaN > 0` is false).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_int_prefix(value: &str) -> i64 {
     let mut chars = value.trim_start().chars().peekable();
     let mut sign = 1i64;
@@ -1112,6 +1136,7 @@ fn parse_int_prefix(value: &str) -> i64 {
 /// `getIsClean` (`src/utils/git.ts:356-367`). `ignore_untracked` maps to the
 /// legacy `-uno` option. **A failed git run counts as clean**, exactly like
 /// legacy (empty stdout, exit code ignored).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_is_clean(cwd: &Path, ignore_untracked: bool) -> bool {
     let mut args = vec!["--no-optional-locks", "status", "--porcelain"];
     if ignore_untracked {
@@ -1164,6 +1189,7 @@ pub fn get_changed_files(cwd: &Path) -> Vec<String> {
 
 /// `getFileStatus` (`src/utils/git.ts:389-417`): porcelain lines split into
 /// `tracked` (everything except `??`) and `untracked`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_file_status(cwd: &Path) -> GitFileStatus {
     let run = run_git(cwd, &["--no-optional-locks", "status", "--porcelain"]);
     let mut status = GitFileStatus::default();
@@ -1185,6 +1211,7 @@ pub fn get_file_status(cwd: &Path) -> GitFileStatus {
 /// `stashToCleanState` (`src/utils/git.ts:429-461`): stage untracked files so
 /// the stash cannot delete them, then `git stash push --message <message>`.
 /// Returns `false` when the add or the stash fails (legacy's `catch` too).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn stash_to_clean_state(cwd: &Path, message: Option<&str>) -> bool {
     let stash_message = message
         .filter(|message| !message.is_empty())
@@ -1219,6 +1246,7 @@ pub fn stash_to_clean_state(cwd: &Path, message: Option<&str>) -> bool {
 /// the quoted form is not a path. `ls-files -z` emits the exact bytes git will
 /// accept, and `--`/`GIT_LITERAL_PATHSPECS` keep a name like `--force` or
 /// `:(exclude)…` from becoming an option or pathspec magic.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn untracked_paths(cwd: &Path) -> Vec<String> {
     let run = run_git(cwd, &["ls-files", "--others", "--exclude-standard", "-z"]);
     if run.code != 0 {
@@ -1233,6 +1261,7 @@ fn untracked_paths(cwd: &Path) -> Vec<String> {
 
 /// `getGitState` (`src/utils/git.ts:472-502`): the six reads combined. `None`
 /// mirrors the legacy `catch`, but every step here already swallows failure.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_git_state(cwd: &Path) -> Option<GitRepoState> {
     Some(GitRepoState {
         commit_hash: get_head(cwd),
@@ -1332,6 +1361,7 @@ fn looks_like_real_hostname(host: &str) -> bool {
 /// Priority: the current branch's upstream, then `origin`'s HEAD branch from
 /// `git remote show origin -- HEAD`, then `origin/main`, `origin/staging`,
 /// `origin/master`, then `None`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn find_remote_base(cwd: &Path) -> Option<String> {
     let tracking = run_git(
         cwd,
@@ -1365,6 +1395,7 @@ pub fn find_remote_base(cwd: &Path) -> Option<String> {
 /// A revision handed to a later `git` command must not look like an option or
 /// carry control/whitespace. Whatever git printed for the upstream is still
 /// repository-controlled data, not a reason to trust it as argv.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_argument_safe_revision(value: &str) -> bool {
     !value.is_empty()
         && !value.starts_with('-')
@@ -1374,6 +1405,7 @@ fn is_argument_safe_revision(value: &str) -> bool {
 }
 
 /// `/HEAD branch: (\S+)/` (`src/utils/git.ts:583`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_head_branch(output: &str) -> Option<String> {
     let marker = "HEAD branch: ";
     let start = output.find(marker)? + marker.len();
@@ -1391,6 +1423,7 @@ fn parse_head_branch(output: &str) -> Option<String> {
 /// `preserveGitStateForIssue` (`:724`). HEAD-only mode is used for a shallow
 /// clone, no remote base, or a failed merge-base; only "not a repository"
 /// returns `None`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn preserve_git_state_for_issue(cwd: &Path) -> Option<PreservedGitState> {
     if !get_is_git(cwd) {
         return None;
@@ -1449,6 +1482,7 @@ pub fn preserve_git_state_for_issue(cwd: &Path) -> Option<PreservedGitState> {
 
 /// The shared `remote_base_sha: null, remote_base: null, patch: git diff HEAD,
 /// …` record used by every fallback arm of `preserveGitStateForIssue`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn head_only_state(cwd: &Path) -> PreservedGitState {
     PreservedGitState {
         patch: run_git(cwd, &["diff", "HEAD"]).stdout,
@@ -1459,6 +1493,7 @@ fn head_only_state(cwd: &Path) -> PreservedGitState {
 
 /// `isShallowClone` (`src/utils/git.ts:608-610`) = `isShallowCloneFs`
 /// (`gitFilesystem.ts:667-679`): existence of `<commonDir>/shallow`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_shallow_clone(cwd: &Path) -> bool {
     let Some(git_dir) = resolve_git_dir(cwd) else {
         return false;
@@ -1471,6 +1506,7 @@ fn is_shallow_clone(cwd: &Path) -> bool {
 /// --exclude-standard`, then size/binary-filtered contents. Paths are resolved
 /// against `cwd`, the repository passed in (legacy resolves against
 /// `getCwd()`, which is the same directory on every call site).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn capture_untracked_files(cwd: &Path) -> Vec<UntrackedFile> {
     let listed = run_git(cwd, &["ls-files", "--others", "--exclude-standard"]);
     if listed.code != 0 {
@@ -1558,6 +1594,7 @@ fn capture_untracked_files(cwd: &Path) -> Vec<UntrackedFile> {
     result
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn join_within(base: &Path, relative: &str) -> Option<PathBuf> {
     let candidate = Path::new(relative);
     if candidate.is_absolute() {
@@ -1572,6 +1609,7 @@ fn join_within(base: &Path, relative: &str) -> Option<PathBuf> {
 /// `hasBinaryExtension` (`src/constants/files.ts:117-120`). The legacy
 /// `slice(lastIndexOf('.'))` returns the **last character** when the path has
 /// no dot; that quirk is kept.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn has_binary_extension(file_path: &str) -> bool {
     let extension = match file_path.rfind('.') {
         Some(index) => file_path[index..].to_ascii_lowercase(),
@@ -1586,6 +1624,7 @@ fn has_binary_extension(file_path: &str) -> bool {
 
 /// `isBinaryContent` (`src/constants/files.ts:131-156`): a NUL byte or more
 /// than 10 % non-printable bytes in the first 8 KiB.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_binary_content(buffer: &[u8]) -> bool {
     let check_size = buffer.len().min(BINARY_CHECK_SIZE);
     let mut non_printable = 0usize;

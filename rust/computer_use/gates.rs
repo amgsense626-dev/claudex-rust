@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/utils/computerUse/gates.ts`.
 //!
 //! The runtime switchboard for the computer-use surface: one GrowthBook JSON
@@ -44,6 +44,7 @@ pub enum CoordinateMode {
 
 impl CoordinateMode {
     /// The wire string the GrowthBook JSON uses.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pixels => "pixels",
@@ -105,6 +106,7 @@ impl CuSubGates {
     };
 
     /// `ALL_SUB_GATES_OFF` (`subGates.ts:12-19`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const ALL_OFF: CuSubGates = CuSubGates {
         pixel_validation: false,
         clipboard_paste_multiline: false,
@@ -157,6 +159,7 @@ fn provider_slot() -> &'static Mutex<Box<dyn ConfigProvider>> {
 }
 
 /// Install the GrowthBook-backed provider. Wiring point for `main.rs`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_config_provider(provider: impl ConfigProvider + 'static) {
     let mut slot = provider_slot()
         .lock()
@@ -166,6 +169,7 @@ pub fn set_config_provider(provider: impl ConfigProvider + 'static) {
 
 /// Drop the provider and un-freeze the coordinate mode. Test teardown only —
 /// legacy has no equivalent because its process is per-test.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn reset_for_tests() {
     set_config_provider(NoConfig);
     let mut frozen = frozen_slot()
@@ -230,6 +234,7 @@ fn merge_partial(base: ChicagoConfig, over: Option<&serde_json::Value>) -> Chica
 
 /// `gates.ts:39-41` — hardcoded `true`. The Max/Pro gate was replaced by the
 /// ant bypass; dogfooding continues regardless of subscription tier.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_required_subscription() -> bool {
     true
 }

@@ -1,4 +1,4 @@
-
+﻿
 //! Git diff parsers — port of the pure half of `src/utils/gitDiff.ts`.
 //!
 //! Legacy's module has three parsers plus three async fetchers:
@@ -94,6 +94,7 @@ impl<T> OrderedMap<T> {
         self.entries.len()
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -146,6 +147,7 @@ pub struct NumstatResult {
 /// `GitDiffResult` (`src/utils/gitDiff.ts:29-33`). The fetcher returns the same
 /// shape with empty maps when it only needs totals.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct GitDiffResult {
     pub stats: GitDiffStats,
     pub per_file_stats: OrderedMap<PerFileStats>,
@@ -154,12 +156,14 @@ pub struct GitDiffResult {
 
 /// `ToolUseDiff['status']` (`src/utils/gitDiff.ts:388`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ToolUseDiffStatus {
     Modified,
     Added,
 }
 
 impl ToolUseDiffStatus {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             ToolUseDiffStatus::Modified => "modified",
@@ -173,6 +177,7 @@ impl ToolUseDiffStatus {
 /// `repository` is the GitHub `owner/repo` from `getCachedRepository()`; the
 /// pure parsers leave it `None` and `fetchSingleFileGitDiff` fills it in.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ToolUseDiff {
     pub filename: String,
     pub status: ToolUseDiffStatus,
@@ -495,6 +500,7 @@ pub fn parse_shortstat(stdout: &str) -> Option<GitDiffStats> {
 /// Keeps only the hunk content (from the first `@@`) as `patch` and counts
 /// `+`/`-` lines, excluding the `+++`/`---` file headers. A diff without hunks
 /// yields an empty patch and zero counts.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_raw_diff_to_tool_use_diff(
     filename: &str,
     raw_diff: &str,
@@ -535,6 +541,7 @@ pub fn parse_raw_diff_to_tool_use_diff(
 /// dropped is the empty string a final newline produces; a genuinely blank last
 /// line is kept. `content` is assumed to have passed the caller's
 /// [`MAX_DIFF_SIZE_BYTES`] check.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn synthetic_diff_from_content(filename: &str, content: &str) -> ToolUseDiff {
     let mut lines: Vec<&str> = content.split('\n').collect();
     if lines.last() == Some(&"") {

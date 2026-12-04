@@ -1,4 +1,4 @@
-//! `--permission-prompt-tool`: routing a would-ask permission decision to a
+﻿//! `--permission-prompt-tool`: routing a would-ask permission decision to a
 //! connected MCP tool.
 //!
 //! This is the decision path of `src/cli/print.ts:4147-4330` plus the result
@@ -110,6 +110,7 @@ pub const INVALID_RESULT_MESSAGE: &str = "Permission prompt tool returned an inv
 pub const MAX_PERMISSION_PROMPT_REPLY_BYTES: usize = 256 * 1024;
 
 /// The sentinel that selects the SDK stdio round-trip (`print.ts:4273`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const STDIO_TOOL_NAME: &str = "stdio";
 
 // ---------------------------------------------------------------------------
@@ -129,6 +130,7 @@ pub fn tool_matches_name(name: &str, aliases: &[String], target: &str) -> bool {
 
 /// Which prompting strategy `--permission-prompt-tool` selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PermissionPromptStrategy<'a> {
     /// `permissionPromptToolName === 'stdio'`: delegate to the SDK host
     /// through [`crate::structured_io`] (`print.ts:4273-4275`).
@@ -146,6 +148,7 @@ pub enum PermissionPromptStrategy<'a> {
 /// `sdk_url` is `options.sdkUrl`: when set, legacy forces `'stdio'` before the
 /// three-way split. An empty string is treated as absent because legacy's
 /// second test is `if (!permissionPromptToolName)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn select_permission_prompt_tool<'a>(
     sdk_url: bool,
     permission_prompt_tool_name: Option<&'a str>,
@@ -188,6 +191,7 @@ impl PromptToolDescriptor {
 
     /// A built-in tool: reachable by [`tool_matches_name`], but the second
     /// validation at `print.ts:4317-4322` refuses it.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn builtin(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -236,6 +240,7 @@ impl CanUseToolError {
 
     /// `process.stderr.write(\`${error}\n\`)` (`print.ts:4313`, `:4319`).
     /// `None` for errors legacy never writes itself.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn stderr_line(&self) -> Option<String> {
         match self {
             Self::ToolNotFound(message) | Self::NotMcpTool(message) => Some(format!("{message}\n")),
@@ -315,12 +320,14 @@ pub fn resolve_permission_prompt_tool<'a>(
 /// as legacy leaves `resolved` null — but legacy then shuts the process down,
 /// so the retry is unreachable in practice.
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LazyMcpPromptTool {
     requested: String,
     resolved: Option<String>,
 }
 
 impl LazyMcpPromptTool {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(requested: impl Into<String>) -> Self {
         Self {
             requested: requested.into(),
@@ -361,6 +368,7 @@ impl LazyMcpPromptTool {
 /// Whether a tool must be removed from the advertised pool because it is the
 /// permission-prompt tool. Legacy only filters when the option is truthy, so
 /// `None`/`""` exclude nothing.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn excludes_permission_prompt_tool(
     name: &str,
     aliases: &[String],
@@ -413,6 +421,7 @@ impl PromptToolRequest {
     }
 
     /// Serialize to the object legacy passes to `call`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_value(&self) -> Value {
         let mut map = Map::new();
         map.insert(
@@ -453,6 +462,7 @@ impl DecisionClassification {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::UserTemporary => "user_temporary",
@@ -689,6 +699,7 @@ pub enum CanUseToolAnswer {
 impl CanUseToolAnswer {
     /// The decision to record. Prompt-tool denials use the host's message, so
     /// render [`Self::message`] instead of `PermissionDecision::message`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn decision(&self) -> PermissionDecision {
         match self {
             Self::Policy(decision) => *decision,
@@ -871,6 +882,7 @@ pub fn can_use_tool_with_permission_prompt(
 /// the allow/deny passthrough are identical to
 /// [`can_use_tool_with_permission_prompt`]; the hook-vs-SDK race stays in the
 /// caller, per `structured_io`'s documented seam.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn can_use_tool_via_structured_io(
     io: &mut dyn CanUseToolRoundTrip,
     request: &CanUseToolRequest,

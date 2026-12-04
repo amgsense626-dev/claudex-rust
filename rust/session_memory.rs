@@ -1,4 +1,4 @@
-
+﻿
 //! Session Memory — port of `src/services/SessionMemory/` (prompts.ts, the
 //! decision core of sessionMemory.ts, sessionMemoryUtils.ts) plus the pure
 //! helpers it imports (`count` from utils/array.ts, message predicates from
@@ -41,10 +41,13 @@ pub const MAX_SECTION_LENGTH: u64 = 2000;
 pub const MAX_TOTAL_SESSION_MEMORY_TOKENS: u64 = 12000;
 
 /// sessionMemoryUtils.ts `EXTRACTION_WAIT_TIMEOUT_MS`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const EXTRACTION_WAIT_TIMEOUT_MS: u64 = 15_000;
 /// sessionMemoryUtils.ts `EXTRACTION_STALE_THRESHOLD_MS`
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const EXTRACTION_STALE_THRESHOLD_MS: u64 = 60_000;
 /// sessionMemoryUtils.ts — the `sleep(1000)` between staleness polls.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const EXTRACTION_POLL_INTERVAL_MS: u64 = 1_000;
 
 /// FileEditTool/constants.ts `FILE_EDIT_TOOL_NAME`
@@ -183,6 +186,7 @@ pub fn session_memory_path(project_dir: &Path, session_id: &str) -> PathBuf {
 /// STRING prefix against the dir WITH its trailing separator (legacy built
 /// `startsWith(getSessionMemoryDir())` that way), which also means the
 /// directory itself is *not* inside itself.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_session_memory_path(absolute_path: &Path, project_dir: &Path, session_id: &str) -> bool {
     let dir = session_memory_dir(project_dir, session_id);
     let needle = format!(
@@ -206,6 +210,7 @@ pub fn is_session_memory_path(absolute_path: &Path, project_dir: &Path, session_
 /// and `..` with separator unification onto the platform separator. Legacy
 /// feeds this only absolute paths (the session-memory permission check), and
 /// node clamps `..` past the root the same way implemented here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn normalized_path(p: &Path) -> PathBuf {
     let s = p.to_string_lossy().into_owned();
     let bytes = s.as_bytes();
@@ -282,6 +287,7 @@ pub struct SessionMessage {
 }
 
 impl SessionMessage {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn user(uuid: &str) -> Self {
         Self {
             uuid: Some(uuid.to_string()),
@@ -351,6 +357,7 @@ pub fn has_tool_calls_in_last_assistant_turn(messages: &[SessionMessage]) -> boo
 /// produces. `updated_input` is the input passed through unchanged
 /// (`{ behavior: 'allow', updatedInput: input }`).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum CanUseToolDecision {
     Allow { updated_input: serde_json::Value },
     Deny { message: String },
@@ -360,6 +367,7 @@ pub enum CanUseToolDecision {
 /// only the Edit tool on exactly `memory_path`; deny everything else with
 /// legacy's verbatim message (legacy's deny `decisionReason` carries the same
 /// text as `{ type: 'other', reason: message }`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn memory_file_can_use_tool(
     memory_path: &str,
     tool_name: &str,
@@ -394,6 +402,7 @@ pub fn memory_file_can_use_tool(
 /// The 10 section headers of the default template, in document order. A
 /// golden test re-derives them from the shipped string so the two can never
 /// silently disagree.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_TEMPLATE_SECTION_HEADERS: [&str; 10] = [
     "# Session Title",
     "# Current State",
@@ -674,12 +683,14 @@ pub fn build_session_memory_update_prompt(
 /// Legacy `maxCharsPerSection = MAX_SECTION_LENGTH * 4` — the character
 /// (UTF-16 code-unit) budget matching MAX_SECTION_LENGTH tokens at the
 /// default 4 chars/token.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_SECTION_CHARS: usize = (MAX_SECTION_LENGTH as usize) * 4;
 
 /// prompts.ts `flushSessionSection` (private there). Length math is over
 /// UTF-16 code units (JS `.length`), not Rust bytes. The accumulator starts
 /// at 0 and adds `line.length + 1` per kept line, so the budget silently
 /// includes one phantom newline — ported exactly, off-by-one and all.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn flush_session_section(
     section_header: &str,
     section_lines: &[String],
@@ -710,6 +721,7 @@ fn flush_session_section(
 
 /// prompts.ts `truncateSessionMemoryForCompact`. Returns
 /// `(truncated_content, was_truncated)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn truncate_session_memory_for_compact(content: &str) -> (String, bool) {
     let lines: Vec<String> = content.split('\n').map(str::to_string).collect();
     let mut output_lines: Vec<String> = Vec::new();
@@ -856,6 +868,7 @@ impl SessionMemoryState {
     }
 
     /// `resetSessionMemoryState()`
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn reset(&mut self) {
         *self = Self::new();
     }
@@ -1044,6 +1057,7 @@ fn positive_or(remote: Option<u64>, default: u64) -> u64 {
 /// One iteration's decision from the legacy loop, given `now` (legacy
 /// re-reads `Date.now()` at each check; the caller injects the clock).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ExtractionWaitAction {
     /// No extraction in flight, or the in-flight one is older than the stale
     /// threshold: don't wait, proceed immediately.
@@ -1059,6 +1073,7 @@ pub enum ExtractionWaitAction {
 /// Legacy check order is preserved: extraction staleness is checked BEFORE
 /// the wait timeout, so a stale extraction reports DontWait even when the
 /// waiter has been looping.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extraction_wait_action(
     extraction_started_at: Option<u64>,
     now_ms: u64,
@@ -1204,6 +1219,7 @@ pub struct ForkRequest {
 impl ForkRequest {
     /// Legacy's `canUseTool` for this fork: `Edit` on exactly `memory_path`,
     /// deny everything else.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn can_use_tool(&self, tool_name: &str, input: &serde_json::Value) -> CanUseToolDecision {
         memory_file_can_use_tool(&self.memory_path, tool_name, input)
     }
@@ -1425,6 +1441,7 @@ impl SessionMemoryRuntime {
 
     /// The state a test double or a sessionless run starts from: the hook was
     /// never registered, so it can never run.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn disabled() -> Self {
         Self::new(false, false, SessionMemoryConfigPatch::default())
     }

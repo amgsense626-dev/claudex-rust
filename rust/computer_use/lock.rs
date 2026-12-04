@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/utils/computerUse/computerUseLock.ts`.
 //!
 //! A file-based, cross-session mutex so two Claude sessions never drive the
@@ -60,6 +60,7 @@ const REENTRANT: AcquireResult = AcquireResult::Acquired { fresh: false };
 
 impl AcquireResult {
     /// `kind === 'acquired'`, either flavour.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_acquired(&self) -> bool {
         matches!(self, Self::Acquired { .. })
     }
@@ -367,6 +368,7 @@ impl LockHandle {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn env(&self) -> &Arc<dyn LockEnv> {
         &self.env
     }
@@ -440,6 +442,7 @@ impl SystemLockEnv {
 
     /// `getSessionId()` is mutable across a resume/fork, so the owner refreshes
     /// it rather than rebuilding the handle.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set_session_id(&self, session_id: impl Into<String>) {
         let mut slot = self
             .session_id
@@ -556,6 +559,7 @@ pub fn claudex_config_home() -> PathBuf {
 /// Install the process-global handle. `main.rs` calls this once, after the
 /// session id is known, with a handle built over a [`SystemLockEnv`] (or over a
 /// test env when `CLAUDEX_CONFIG_DIR` points at a tempdir).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn set_process_handle(handle: LockHandle) {
     let mut slot = process_slot()
         .lock()
@@ -564,6 +568,7 @@ pub fn set_process_handle(handle: LockHandle) {
 }
 
 /// Drop the process-global handle without releasing. Test teardown.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_process_handle() {
     let mut slot = process_slot()
         .lock()
@@ -600,6 +605,7 @@ fn process_handle() -> LockHandle {
 }
 
 /// `isLockHeldLocally` against the process handle.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_lock_held_locally() -> bool {
     process_handle().is_lock_held_locally()
 }
@@ -624,6 +630,7 @@ pub fn try_acquire_computer_use_lock() -> Result<AcquireResult, String> {
 }
 
 /// `releaseComputerUseLock`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn release_computer_use_lock() -> bool {
     process_handle().release()
 }

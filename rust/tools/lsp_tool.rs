@@ -1,4 +1,4 @@
-
+﻿
 //! The `LSP` tool: JSON-RPC framing, the language-server client and pool, input
 //! validation and the dispatch path.
 //!
@@ -134,6 +134,7 @@ pub fn is_valid_lsp_operation(operation: &str) -> bool {
 pub const MAX_LSP_FILE_SIZE_BYTES: u64 = 10_000_000;
 
 /// `maxResultSizeChars: 100_000` (`LSPTool.ts:130`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_RESULT_SIZE_CHARS: usize = 100_000;
 
 /// `searchHint` (`LSPTool.ts:129`). `ToolSearch` copies it onto the searchable
@@ -142,9 +143,11 @@ pub const MAX_RESULT_SIZE_CHARS: usize = 100_000;
 pub const SEARCH_HINT: &str = "code intelligence (definitions, references, symbols, hover)";
 
 /// `isReadOnly()` (`LSPTool.ts:149-151`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const IS_READ_ONLY: bool = true;
 
 /// `isConcurrencySafe()` (`LSPTool.ts:146-148`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const IS_CONCURRENCY_SAFE: bool = true;
 
 /// `shouldDefer: true` (`LSPTool.ts:135`): legacy's `isDeferredTool` keeps the
@@ -633,6 +636,7 @@ pub fn validate_server_config(name: &str, config: &LspServerConfig) -> Result<()
 /// which `LSPServerManager.initialize` runs inside a per-server `try/catch`
 /// (`:136-144`) — so its valid siblings survive, and [`LspServerPool::new`]
 /// reproduces that split.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_lsp_server_configs(raw: &str) -> Result<Vec<(String, LspServerConfig)>> {
     let json = Json::parse(raw).context("LSP config is not valid JSON")?;
     let entries = match json.as_object() {
@@ -651,6 +655,7 @@ pub fn parse_lsp_server_configs(raw: &str) -> Result<Vec<(String, LspServerConfi
 }
 
 /// Read and parse a `.lsp.json` file.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn load_lsp_server_configs(path: &Path) -> Result<Vec<(String, LspServerConfig)>> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("could not read LSP config {}", path.display()))?;
@@ -908,6 +913,7 @@ fn resolve_drive_relative_folder(path: &Path) -> Option<PathBuf> {
 
 impl LspClient {
     /// `start()` followed by the `initialize`/`initialized` handshake.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn start(
         name: &str,
         config: &LspServerConfig,
@@ -1698,6 +1704,7 @@ impl LspServerInstance {
     }
 
     /// Bound the frame wait and collapse the retry backoff for tests.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_test_timing(mut self) -> Self {
         self.retry_delay = Some(Duration::from_millis(0));
         self.read_timeout = Some(Duration::from_secs(30));
@@ -2056,6 +2063,7 @@ impl LspServerPool {
     /// Test seam: bound the frame wait and collapse the ContentModified backoff
     /// on every registered instance, so a retry ladder is exercisable without
     /// sleeping 3.5 s.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_test_timing(mut self) -> Self {
         for instance in &mut self.servers {
             instance.retry_delay = Some(Duration::from_millis(0));
@@ -2377,6 +2385,7 @@ pub enum Validation {
 }
 
 impl Validation {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_accept(&self) -> bool {
         matches!(self, Validation::Accept)
     }
@@ -2776,6 +2785,7 @@ pub struct LspOutput {
 
 impl LspOutput {
     /// `JSON.stringify` of the output — what a structured-output caller wants.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         let mut map = serde_json::Map::new();
         map.insert("operation".into(), json!(self.operation));

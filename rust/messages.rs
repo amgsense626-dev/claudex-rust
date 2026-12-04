@@ -1,4 +1,4 @@
-
+﻿
 //! Rejection-message builders and request-turn normalization — port of the
 //! pure helpers in `src/utils/messages.ts`.
 //!
@@ -297,15 +297,19 @@ pub fn normalize_history_for_api(history: &[RichMessage]) -> Vec<RichMessage> {
 // `new Date().toISOString()` / `randomUUID()` inline.
 
 /// `EXIT_PLAN_MODE_V2_TOOL_NAME` (`src/tools/ExitPlanModeTool/constants.ts:2`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const EXIT_PLAN_MODE_V2_TOOL_NAME: &str = "ExitPlanMode";
 
 /// `LOCAL_COMMAND_STDOUT_TAG` (`src/constants/xml.ts:11`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const LOCAL_COMMAND_STDOUT_TAG: &str = "local-command-stdout";
 
 /// `LOCAL_COMMAND_STDERR_TAG` (`src/constants/xml.ts:12`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const LOCAL_COMMAND_STDERR_TAG: &str = "local-command-stderr";
 
 /// `SYNTHETIC_MODEL` (`src/utils/messages.ts:300`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const SYNTHETIC_MODEL: &str = "<synthetic>";
 
 /// JavaScript truthiness for the handful of values these mappers branch on.
@@ -423,6 +427,7 @@ pub fn to_internal_messages(
 /// when the internal segment is truthy (JS `seg && {…}`); a segment object with
 /// missing members keeps only the members it has, because `JSON.stringify`
 /// drops `undefined` properties.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_sdk_compact_metadata(meta: &Value) -> Value {
     let mut out = Map::new();
     insert_present(&mut out, "trigger", meta.get("trigger"));
@@ -474,6 +479,7 @@ pub fn from_sdk_compact_metadata(meta: &Value) -> Value {
 /// whitespace-only `text` and the two sentinels `NO_CONTENT_MESSAGE` /
 /// `INTERRUPT_MESSAGE_FOR_TOOL_USE`, compared verbatim (untrimmed) once the
 /// trim test passes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_not_empty_message(message: &Value) -> bool {
     // `progress`, `attachment` and `system` messages are never filtered.
     if matches!(
@@ -491,6 +497,7 @@ pub fn is_not_empty_message(message: &Value) -> bool {
 }
 
 /// The `message.message.content` half of [`is_not_empty_message`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn content_is_not_empty(content: Option<&Value>) -> bool {
     match content {
         Some(Value::String(text)) => !text.trim().is_empty(),
@@ -538,6 +545,7 @@ pub fn content_blocks_are_not_empty(blocks: &[Value]) -> bool {
 /// has no such filter — legacy gets it from the `normalizeMessage` generator
 /// that feeds every emit site — so the gate lives here, at the one Rust
 /// boundary that turns internal messages into SDK messages.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_sdk_messages(
     messages: &[Value],
     session_id: &str,
@@ -633,6 +641,7 @@ pub fn to_sdk_messages(
 /// The expression returns its *last* operand when both are falsy, so a missing
 /// `isVisibleInTranscriptOnly` after a false/missing `isMeta` yields
 /// `undefined` (the key is omitted), while an explicit `false` yields `false`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn synthetic_flag(message: &Value) -> Option<bool> {
     let is_meta = message.get("isMeta");
     if is_meta.is_some_and(js_truthy) {
@@ -647,6 +656,7 @@ fn synthetic_flag(message: &Value) -> Option<bool> {
 /// `plan` merged into its `input` (the V2 tool reads the plan from a file, but
 /// SDK consumers expect `tool_input.plan`). Legacy skips the injection when
 /// `getPlan()` returns `null`/`''`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn normalize_assistant_message_for_sdk(message: &Value, plan: Option<&str>) -> Value {
     let Some(inner) = message.get("message") else {
         return Value::Null;
@@ -680,6 +690,7 @@ fn normalize_assistant_message_for_sdk(message: &Value, plan: Option<&str>) -> V
     Value::Object(inner)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn stdout_wrapper_re() -> &'static Regex {
     static WRAPPER: OnceLock<Regex> = OnceLock::new();
     WRAPPER.get_or_init(|| {
@@ -688,6 +699,7 @@ fn stdout_wrapper_re() -> &'static Regex {
     })
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn stderr_wrapper_re() -> &'static Regex {
     static WRAPPER: OnceLock<Regex> = OnceLock::new();
     WRAPPER.get_or_init(|| {
@@ -706,6 +718,7 @@ fn stderr_wrapper_re() -> &'static Regex {
 /// to `NO_CONTENT_MESSAGE` for empty output. `message_id` is the
 /// `randomUUID()` legacy mints inside `createAssistantMessage`; `uuid` is the
 /// originating system message's uuid (`None` omits the key).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn local_command_output_to_sdk_assistant_message(
     raw_content: &str,
     uuid: Option<&str>,

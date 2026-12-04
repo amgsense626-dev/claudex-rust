@@ -1,4 +1,4 @@
-
+﻿
 //! Clipboard image paste — the missing exports of `src/utils/imagePaste.ts`.
 //!
 //! Ported here: `hasImageInClipboard`, `getImageFromClipboard`,
@@ -84,9 +84,11 @@ use crate::image_resizer::{self, ImageCodec, ImageDimensions, NativeImageCodec, 
 /// paste is treated as a paste rather than typing. JS `String.length` counts
 /// UTF-16 code units, so callers measuring Rust `chars()` undercount astral
 /// characters; keeping the constant here documents the unit.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PASTE_THRESHOLD: usize = 800;
 
 /// `IMAGE_EXTENSION_REGEX = /\.(png|jpe?g|gif|webp)$/i` (`imagePaste.ts:270`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
 
 /// `ImageWithDimensions` (`imagePaste.ts:87-91`). `media_type` is the full MIME
@@ -102,6 +104,7 @@ pub struct ImageWithDimensions {
 /// (`imagePaste.ts:351-353`). `path` is the CLEANED text the caller pasted, not
 /// the resolved clipboard path legacy swaps in for a bare filename.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ImageFromPath {
     pub path: String,
     pub base64: String,
@@ -117,6 +120,7 @@ pub struct ImageFromPath {
 /// promise. The Rust port makes that rejection explicit instead of silently
 /// returning `None`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ImagePasteError {
     /// The BMP→PNG re-encode failed (`sharp(buffer).png()` through)
     /// `getImageProcessor`, `imagePaste.ts:388-396`).
@@ -138,6 +142,7 @@ pub enum ImagePasteError {
 pub trait ClipboardReader {
     fn has_image(&self) -> bool;
     fn read_image_dib(&self) -> Option<Vec<u8>>;
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn read_file_paths(&self) -> Vec<PathBuf>;
     fn read_text(&self) -> Option<String>;
 }
@@ -149,6 +154,7 @@ pub trait ClipboardReader {
 /// `removeOuterQuotes` (`imagePaste.ts:277-285`): a matching pair of outer
 /// single or double quotes is dropped. Legacy's `slice(1, -1)` on a one-character
 /// string yields `""`; the length guard keeps the Rust slice in bounds.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn remove_outer_quotes(text: &str) -> &str {
     let quoted = text.len() >= 2
         && ((text.starts_with('"') && text.ends_with('"'))
@@ -165,6 +171,7 @@ fn remove_outer_quotes(text: &str) -> &str {
 /// Backslashes are path separators here, so legacy returns `path` verbatim
 /// before the shell-escape rewrite. That rewrite is unreachable in this crate
 /// (no POSIX build, `rust/main.rs:1-2`), so it is not copied.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn strip_backslash_escapes(path: &str) -> Cow<'_, str> {
     Cow::Borrowed(path)
 }
@@ -172,6 +179,7 @@ fn strip_backslash_escapes(path: &str) -> Cow<'_, str> {
 /// `IMAGE_EXTENSION_REGEX.test(path)` — the extension test alone, without the
 /// trim/quote/unescape normalisation. `src/tools/BriefTool/attachments.ts:80`
 /// applies exactly this to a full path for its `isImage` flag.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_image_extension(path: &str) -> bool {
     match path.rsplit_once('.') {
         Some((_, extension)) => IMAGE_EXTENSIONS
@@ -183,6 +191,7 @@ pub fn has_image_extension(path: &str) -> bool {
 
 /// `isImageFilePath` (`imagePaste.ts:324-328`): trim, drop outer quotes, strip
 /// shell escapes, then test the extension.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_image_file_path(text: &str) -> bool {
     let cleaned = remove_outer_quotes(text.trim());
     has_image_extension(&strip_backslash_escapes(cleaned))
@@ -190,6 +199,7 @@ pub fn is_image_file_path(text: &str) -> bool {
 
 /// `asImageFilePath` (`imagePaste.ts:335-344`): the cleaned path when it ends in
 /// a supported image extension, otherwise `None`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn as_image_file_path(text: &str) -> Option<String> {
     let cleaned = remove_outer_quotes(text.trim());
     let unescaped = strip_backslash_escapes(cleaned);
@@ -201,6 +211,7 @@ pub fn as_image_file_path(text: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// `hasImageInClipboard` (`imagePaste.ts:96-122`): the cheap presence check.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn has_image_in_clipboard(clipboard: &dyn ClipboardReader) -> bool {
     clipboard.has_image()
 }
@@ -208,6 +219,7 @@ pub fn has_image_in_clipboard(clipboard: &dyn ClipboardReader) -> bool {
 /// `getImageFromClipboard` (`imagePaste.ts:124-242`), reduced to the
 /// `check → save → read → resize → base64` arm. Every failure returns `None`,
 /// matching the `try`/`catch { return null }` that wraps legacy's whole body.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_image_from_clipboard(
     clipboard: &dyn ClipboardReader,
     codec: &mut dyn ImageCodec,
@@ -239,6 +251,7 @@ pub fn get_image_from_clipboard_with(
 }
 
 /// [`get_image_from_clipboard_with`] against the real clipboard.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_image_from_clipboard_native() -> Option<ImageWithDimensions> {
     get_image_from_clipboard_with(&Win32Clipboard::new())
 }
@@ -266,6 +279,7 @@ fn get_image_from_png(
 /// reference; text is the `Get-Clipboard` fallback. For a multi-file drop only
 /// the first entry is returned, which is the single-screenshot case the caller
 /// (`tryReadImageFromPath`'s bare-filename branch) is built for.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_image_path_from_clipboard(clipboard: &dyn ClipboardReader) -> Option<String> {
     if let Some(path) = clipboard.read_file_paths().into_iter().next() {
         return Some(path.to_string_lossy().into_owned());
@@ -285,6 +299,7 @@ pub fn get_image_path_from_clipboard(clipboard: &dyn ClipboardReader) -> Option<
 /// Legacy's `!imageBuffer` and `length === 0` guards both return `null`; the BMP
 /// re-encode and the downsampler are outside its `try`/`catch`, so their
 /// failures come back as [`ImagePasteError`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn try_read_image_from_path(
     text: &str,
     clipboard: &dyn ClipboardReader,
@@ -353,6 +368,7 @@ pub fn try_read_image_from_path(
 /// [`try_read_image_from_path`] against the real clipboard and the production
 /// pixel layer. A rejection is logged the way legacy's unhandled rejection is
 /// surfaced: the caller only gets `None`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn try_read_image_from_path_native(text: &str) -> Option<ImageFromPath> {
     let clipboard = Win32Clipboard::new();
     let cleaned = as_image_file_path(text)?;
@@ -463,11 +479,13 @@ fn dimensions_json(dimensions: ImageDimensions) -> serde_json::Value {
 // ---------------------------------------------------------------------------
 
 /// `imagePaste.ts:211-215`: the BMP magic legacy checks before re-encoding.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_bmp(buffer: &[u8]) -> bool {
     buffer.len() >= 2 && buffer[0] == 0x42 && buffer[1] == 0x4d
 }
 
 /// `sharp(buffer).png().toBuffer()` for a `.bmp`-magic buffer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn convert_bmp_to_png(buffer: &[u8]) -> Result<Vec<u8>, String> {
     let image = image::load_from_memory_with_format(buffer, ImageFormat::Bmp)
         .map_err(|error| error.to_string())?;
@@ -499,6 +517,7 @@ fn encode_png(image: &DynamicImage) -> Result<Vec<u8>, String> {
 const CF_BITMAP: u32 = 2;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 const CF_HDROP: u32 = 15;
 const CF_DIBV5: u32 = 17;
 const GMEM_MOVEABLE: u32 = 0x0002;
@@ -574,6 +593,7 @@ unsafe extern "system" {
 
 #[link(name = "shell32")]
 unsafe extern "system" {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn DragQueryFileW(drop: *mut c_void, index: u32, file: *mut u16, length: u32) -> u32;
 }
 
@@ -756,6 +776,7 @@ unsafe fn unicode_text(handle: *mut c_void) -> Option<String> {
 }
 
 /// `CF_HDROP` → the dropped paths, in clipboard order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 unsafe fn hdrop_paths(drop: *mut c_void) -> Vec<PathBuf> {
     let count = unsafe { DragQueryFileW(drop, u32::MAX, null_mut(), 0) };
     let mut paths = Vec::with_capacity(count as usize);

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+﻿use std::collections::HashSet;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use serde_json::Value;
@@ -323,6 +323,7 @@ pub fn resolve_key(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum ChordResult {
     Match(String),
     None,
@@ -331,6 +332,7 @@ pub enum ChordResult {
     ChordCancelled,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn chord_prefix_matches(prefix: &[Keystroke], binding: &Binding) -> bool {
     if prefix.len() >= binding.chord.len() {
         return false;
@@ -346,6 +348,7 @@ fn chord_prefix_matches(prefix: &[Keystroke], binding: &Binding) -> bool {
     true
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn chord_exactly_matches(chord: &[Keystroke], binding: &Binding) -> bool {
     if chord.len() != binding.chord.len() {
         return false;
@@ -359,6 +362,7 @@ fn chord_exactly_matches(chord: &[Keystroke], binding: &Binding) -> bool {
 /// `resolveKeyWithChordState`: chord prefixes win over exact matches, a
 /// later `null` override shadows the default it unbinds, and Escape
 /// cancels a pending chord.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_key_with_chord_state(
     actual: &Keystroke,
     active_contexts: &[&str],
@@ -462,6 +466,7 @@ pub enum Severity {
 }
 
 impl Severity {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Error => "error",
@@ -569,6 +574,7 @@ pub const VALID_CONTEXTS: &[&str] = &[
     "Plugin",
 ];
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const KEYBINDING_ACTIONS: &[&str] = &[
     "app:interrupt",
     "app:exit",
@@ -1231,6 +1237,7 @@ pub fn validate_bindings(
 }
 
 /// `formatWarning`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_warning(warning: &KeybindingWarning) -> String {
     let icon = if warning.severity == Severity::Error {
         '✗'
@@ -1248,6 +1255,7 @@ pub fn format_warning(warning: &KeybindingWarning) -> String {
     message
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn plural(count: usize, word: &str) -> String {
     if count == 1 {
         word.to_owned()
@@ -1257,6 +1265,7 @@ fn plural(count: usize, word: &str) -> String {
 }
 
 /// `formatWarnings`: errors block first, then warnings.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_warnings(warnings: &[KeybindingWarning]) -> String {
     if warnings.is_empty() {
         return String::new();

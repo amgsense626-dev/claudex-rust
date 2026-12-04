@@ -1,8 +1,9 @@
-//! Theme switching commands for runtime theme changes
+﻿//! Theme switching commands for runtime theme changes
 
 use anyhow::Result;
 
 /// Switch theme command - changes theme at runtime
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn switch_theme(theme_name: &str) -> Result<String> {
     crate::themes::switch_to(theme_name)
         .map_err(|e| anyhow::anyhow!("Failed to switch theme: {}", e))?;
@@ -11,11 +12,13 @@ pub fn switch_theme(theme_name: &str) -> Result<String> {
 }
 
 /// List available themes
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn list_themes() -> Vec<(&'static str, &'static str)> {
     crate::themes::ThemeSwitcher::available_themes()
 }
 
 /// Save current theme to config
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn save_theme() -> Result<String> {
     crate::themes::save_current().map_err(|e| anyhow::anyhow!("Failed to save theme: {}", e))?;
 
@@ -23,6 +26,7 @@ pub fn save_theme() -> Result<String> {
 }
 
 /// Get current theme info
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn current_theme_info() -> String {
     let config = crate::themes::current();
     format!(
@@ -46,6 +50,7 @@ pub fn current_theme_info() -> String {
 }
 
 /// Preview theme without saving
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn preview_theme(theme_name: &str) -> Result<String> {
     let mut switcher = crate::themes::ThemeSwitcher::new();
     switcher

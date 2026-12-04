@@ -1,4 +1,4 @@
-//! Fuzzy search implementation for command history.
+﻿//! Fuzzy search implementation for command history.
 
 use anyhow::Result;
 
@@ -6,6 +6,7 @@ use super::database::CommandEntry;
 
 /// Options for fuzzy search.
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SearchOptions {
     pub limit: usize,
     pub only_success: bool,
@@ -15,6 +16,7 @@ pub struct SearchOptions {
 
 impl SearchOptions {
     /// Create default search options with limit.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_limit(limit: usize) -> Self {
         Self {
             limit,
@@ -36,6 +38,7 @@ impl Default for SearchOptions {
 
 /// Filter by known exit status when requested. Empty queries keep input order;
 /// nonempty queries rank positive matches that meet the minimum score.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn filter_and_rank(
     entries: Vec<CommandEntry>,
     query: &str,
@@ -72,6 +75,7 @@ pub fn filter_and_rank(
 
 /// Compute fuzzy match score between command and query.
 /// Returns 0.0 for no match, higher values for better matches.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn fuzzy_match(command: &str, query: &str) -> f64 {
     let command_lower = command.to_lowercase();
     let query_lower = query.to_lowercase();
@@ -101,6 +105,7 @@ fn fuzzy_match(command: &str, query: &str) -> f64 {
 }
 
 /// Calculate fuzzy match score using sequential character matching.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn fuzzy_score(text: &str, pattern: &str) -> f64 {
     let text_chars: Vec<char> = text.chars().collect();
     let pattern_chars: Vec<char> = pattern.chars().collect();
@@ -149,6 +154,7 @@ fn fuzzy_score(text: &str, pattern: &str) -> f64 {
 }
 
 /// Public search function wrapper.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fuzzy_search(entries: Vec<CommandEntry>, query: &str) -> Vec<CommandEntry> {
     filter_and_rank(entries, query, SearchOptions::default()).unwrap_or_default()
 }

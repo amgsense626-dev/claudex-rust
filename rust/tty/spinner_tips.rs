@@ -1,4 +1,4 @@
-//! The spinner tip: the production caller of [`crate::tips`].
+﻿//! The spinner tip: the production caller of [`crate::tips`].
 //!
 //! `rust/tips.rs` ported the whole tip corpus, the relevance predicates and the
 //! rotation rule, but nothing in the built binary ever called into it. This
@@ -75,6 +75,7 @@ pub struct TipStore {
 impl TipStore {
     /// An in-memory store: the rotation state is what the caller says it is and
     /// nothing is ever written. This is the constructor tests use.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn in_memory(num_startups: u64, history: BTreeMap<String, u64>) -> Self {
         Self {
             dir: PathBuf::new(),
@@ -308,6 +309,7 @@ pub fn tip_row(tip: &str, max_width: usize) -> String {
 }
 
 /// Display columns of a row, the same measure `truncate_to_width` uses.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn columns(text: &str) -> usize {
     Span::raw(text).width()
 }
@@ -333,6 +335,7 @@ pub fn tip_line(tip: &str, max_width: usize) -> Line<'static> {
 /// Returns the row's text (`None` for "no tip this turn") and leaves `store`
 /// holding the post-record state, so the caller can keep it for the next turn
 /// without re-reading the file.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn tip_for_turn(
     inputs: TipInputs,
     store: &mut TipStore,
@@ -407,6 +410,7 @@ impl SpinnerTipState {
 
     /// Set the shown tip directly, bypassing selection. Used by the tests that
     /// assert on the rendered row and by a host that supplies its own tip.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set_tip(&mut self, tip: MaybeTip) {
         self.tip = tip;
     }

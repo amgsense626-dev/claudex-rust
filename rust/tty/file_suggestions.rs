@@ -1,4 +1,4 @@
-//! The `@`-file completion candidate list.
+﻿//! The `@`-file completion candidate list.
 //!
 //! ## What this is, and what it deliberately is not
 //!
@@ -87,6 +87,7 @@ pub struct FileCandidate {
 /// A case-sensitive prefix outranks a case-insensitive one inside bucket 1, so
 /// `src/T` prefers `src/Tty…` over `src/thing…`; that is the whole of the
 /// "ranking" here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn candidates(root: &Path, query: &str, limit: usize) -> Vec<FileCandidate> {
     FileIndex::scan(root, &[]).query(query, limit)
 }
@@ -101,6 +102,7 @@ pub fn candidates(root: &Path, query: &str, limit: usize) -> Vec<FileCandidate> 
 /// candidate. The config list is merged only for a non-empty query: legacy's
 /// empty-query branch lists the root's own entries (`:736-740`) and never
 /// consults the index, so a config file must not appear there.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn candidates_with_config_files(
     root: &Path,
     query: &str,
@@ -248,6 +250,7 @@ impl FileIndex {
 ///
 /// Synchronous lookup for callers without a live index. The TUI worker uses
 /// the same config-root resolver and caches the resulting project and config paths.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn candidates_with_config_roots(
     root: &Path,
     query: &str,

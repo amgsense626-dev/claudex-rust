@@ -1,4 +1,4 @@
-//! Diagnostic tools for identifying performance bottlenecks
+﻿//! Diagnostic tools for identifying performance bottlenecks
 
 use crate::perf::{MetricsStore, PerformanceMetrics, PerformanceSnapshot};
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,7 @@ impl DiagnosticEngine {
     }
 
     /// Analyze memory usage patterns for potential leaks
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn analyze_memory(store: &MetricsStore) -> MemoryAnalysis {
         Self::analyze_memory_samples(&store.all())
     }

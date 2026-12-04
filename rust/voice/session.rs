@@ -1,4 +1,4 @@
-//! Push-to-talk session: the worker thread behind `voice:pushToTalk`.
+﻿//! Push-to-talk session: the worker thread behind `voice:pushToTalk`.
 //!
 //! Legacy's `useVoice` hook pipes capture callbacks straight into
 //! `voiceStreamSTT.ts` on the React event loop. This port has no callback
@@ -151,6 +151,7 @@ impl ReplayBuffer {
     }
 
     /// Number of chunks held — legacy's `chunkCount` in its replay log.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn chunk_count(&self) -> usize {
         self.chunks.len()
     }

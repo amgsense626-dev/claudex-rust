@@ -1,4 +1,4 @@
-//! Preset keybinding schemes (Vim, Emacs, VS Code styles) for rapid onboarding.
+﻿//! Preset keybinding schemes (Vim, Emacs, VS Code styles) for rapid onboarding.
 //!
 //! Each preset is a full keybindings.json structure that users can apply with
 //! a single command, then customize further. Presets modify only the most
@@ -8,6 +8,7 @@ use crate::tty::keybindings::{Binding, parse_chord};
 
 /// Available preset schemes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PresetScheme {
     Default,
     Vim,
@@ -16,6 +17,7 @@ pub enum PresetScheme {
 }
 
 impl PresetScheme {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn all() -> &'static [PresetScheme] {
         &[
             PresetScheme::Default,
@@ -71,6 +73,7 @@ impl PresetScheme {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn binding(context: &str, keys: &str, action: &str) -> Binding {
     Binding {
         chord: parse_chord(keys),
@@ -80,6 +83,7 @@ fn binding(context: &str, keys: &str, action: &str) -> Binding {
 }
 
 /// Vim-style bindings: hjkl navigation, visual mode patterns.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn vim_bindings() -> Vec<Binding> {
     let mut out = Vec::new();
     macro_rules! bind {
@@ -236,6 +240,7 @@ fn vim_bindings() -> Vec<Binding> {
 }
 
 /// Emacs-style bindings: ctrl+p/n navigation, meta key usage.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn emacs_bindings() -> Vec<Binding> {
     let mut out = Vec::new();
     macro_rules! bind {
@@ -385,6 +390,7 @@ fn emacs_bindings() -> Vec<Binding> {
 }
 
 /// VS Code-style bindings: familiar ctrl+key patterns.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn vscode_bindings() -> Vec<Binding> {
     let mut out = Vec::new();
     macro_rules! bind {
@@ -544,6 +550,7 @@ fn vscode_bindings() -> Vec<Binding> {
 }
 
 /// Generate a keybindings.json template from a binding list.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn generate_preset_json(preset_name: &str, bindings: Vec<Binding>) -> String {
     use crate::tty::keybindings::{
         NON_REBINDABLE, chord_to_raw_string, normalize_key_for_comparison,

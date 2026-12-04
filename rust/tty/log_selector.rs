@@ -1,4 +1,4 @@
-
+﻿
 //! Session-list data core for the legacy `/resume` LogSelector
 //! (`src/components/LogSelector.tsx`) and the underlying log-list
 //! plumbing it renders (`src/types/logs.ts`, `src/utils/log.ts`,
@@ -83,12 +83,19 @@ use crate::session_jsonl::{LegacySessionFile, LiteSessionMetadata};
 /// arithmetic. `DEEP_SEARCH_ENABLED` is the value of
 /// `isDeepSearchEnabled` (`:172`) — `false` in the legacy tree — and
 /// `AGENTIC_SEARCH_ENABLED` is `isAgenticSearchEnabled` (`:192`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEEP_SEARCH_ENABLED: bool = false;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const AGENTIC_SEARCH_ENABLED: bool = false;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEEP_SEARCH_MAX_MESSAGES: usize = 2000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEEP_SEARCH_CROP_SIZE: usize = 1000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEEP_SEARCH_MAX_TEXT_LENGTH: usize = 50_000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DATE_TIE_THRESHOLD_MS: u64 = 60_000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SNIPPET_CONTEXT_CHARS: usize = 50;
 
 /// The title-search predicate, `LogSelector.tsx:428-434`.
@@ -386,6 +393,7 @@ fn utf16_prefix(text: &str, max_units: usize) -> &str {
 /// with the `"No prompt"` / `"(session)"` lite fallbacks applied
 /// by the caller where legacy applies them. Kept thin so a reader
 /// of the list builder does not have to tuple-unpack the metadata.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn display_title_for_lite(lite: &LiteSessionMetadata, session_id: &str) -> String {
     let raw_first = lite.first_prompt_or_placeholder();
     let stripped = if raw_first == "No prompt" {
@@ -414,6 +422,7 @@ pub fn display_title_for_lite(lite: &LiteSessionMetadata, session_id: &str) -> S
 /// because a `BTreeMap` would sort the ids. Each group's indices are sorted
 /// by `modified_ms` descending with a stable sort — the same tie behaviour
 /// as `Array.prototype.sort` on the legacy `Date` values.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn group_indices_by_session_id(sessions: &[LogSessionEntry]) -> Vec<(String, Vec<usize>)> {
     let mut order: Vec<String> = Vec::new();
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -488,6 +497,7 @@ pub fn tag_tabs(sessions: &[LogSessionEntry]) -> Vec<String> {
 /// block texts; this helper joins the string-block case and
 /// documents the array case so the interactive port does not
 /// accidentally include thinking blocks.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_searchable_text(block_texts: &[&str]) -> String {
     block_texts
         .iter()
@@ -504,6 +514,7 @@ pub fn extract_searchable_text(block_texts: &[&str]) -> String {
 /// `PR #N`, `prRepository` joined on `" "`). `message_texts` is
 /// the per-message searchable text (already `extract_searchable_text`
 /// per entry); the helper builds the cropped vector and joins.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_searchable_text(
     message_texts: &[String],
     custom_title: Option<&str>,
@@ -576,6 +587,7 @@ pub fn build_searchable_text(
 /// character boundary and the lowercase search's offsets are mapped back
 /// onto the original string, so CJK text or a character whose lowercase
 /// changes byte length cannot panic a mid-character slice.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_snippet(text: &str, query: &str, context_chars: usize) -> Option<Snippet> {
     if query.is_empty() || text.is_empty() {
         return None;
@@ -619,6 +631,7 @@ pub fn extract_snippet(text: &str, query: &str, context_chars: usize) -> Option<
 /// `str::to_lowercase` agree on byte lengths (they differ only in the
 /// Greek final-sigma character), so a byte found in the lowered string
 /// maps back to the character that produced it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn lowercase_boundaries(text: &str) -> Vec<(usize, usize)> {
     let mut boundaries = Vec::with_capacity(text.len() + 1);
     let mut lowered_len = 0;
@@ -630,6 +643,7 @@ fn lowercase_boundaries(text: &str) -> Vec<(usize, usize)> {
     boundaries
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn original_offset_at_or_before(boundaries: &[(usize, usize)], lowered_offset: usize) -> usize {
     let mut original = 0;
     for &(lowered, index) in boundaries {
@@ -641,6 +655,7 @@ fn original_offset_at_or_before(boundaries: &[(usize, usize)], lowered_offset: u
     original
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn original_offset_at_or_after(boundaries: &[(usize, usize)], lowered_offset: usize) -> usize {
     let mut original = boundaries.last().map_or(0, |&(_, index)| index);
     for &(lowered, index) in boundaries.iter().rev() {
@@ -652,6 +667,7 @@ fn original_offset_at_or_after(boundaries: &[(usize, usize)], lowered_offset: us
     original
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     index = index.min(text.len());
     while !text.is_char_boundary(index) {
@@ -660,6 +676,7 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index = index.min(text.len());
     while !text.is_char_boundary(index) {
@@ -668,12 +685,14 @@ fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn collapse_whitespace(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `Snippet` (`LogSelector.tsx:79-83`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct Snippet {
     pub before: String,
     pub match_text: String,
@@ -720,6 +739,7 @@ pub struct LogSessionEntry {
 /// (`rust/tty.rs:18758`), not legacy JSONL files. This builder stays as the
 /// pinned port of `loadLogList` (`src/utils/log.ts:279-282`) exercised by the
 /// legacy-parity tests below — not dead code to remove.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_session_list(
     files: &[(LegacySessionFile, LiteSessionMetadata)],
 ) -> Vec<LogSessionEntry> {
@@ -950,6 +970,7 @@ fn has_resume_title_or_prompt(summary: &crate::session::SessionSummary) -> bool 
 /// discovery set may contain duplicate forks of one session
 /// (legacy dedupes by file, the Rust path dedupes by id via
 /// [`deduplicate_by_session_id`]).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn deduplicate_entries(entries: Vec<LogSessionEntry>) -> Vec<LogSessionEntry> {
     let mut by_id: BTreeMap<String, LogSessionEntry> = BTreeMap::new();
     for entry in entries {

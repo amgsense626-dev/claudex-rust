@@ -1,4 +1,4 @@
-//! Interactive `/stats` panel.
+﻿//! Interactive `/stats` panel.
 //!
 //! Legacy's `/stats` is a JSX command (`src/commands/stats/stats.tsx`) that
 //! mounts `<Stats>` with Overview/Models tabs, a GitHub-style activity heatmap,
@@ -107,6 +107,7 @@ impl StatsDialogState {
         self.tab
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn range(&self) -> StatsDateRange {
         self.range
     }
@@ -295,6 +296,7 @@ fn next_range(range: StatsDateRange) -> StatsDateRange {
 ///
 /// The stats cache lives next to `projects/`, matching
 /// `src/utils/statsCache.ts:77-78`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn load_legacy_stats(range: StatsDateRange) -> ClaudeCodeStats {
     let Ok(home) = crate::session::legacy_config_home() else {
         return ClaudeCodeStats::default();

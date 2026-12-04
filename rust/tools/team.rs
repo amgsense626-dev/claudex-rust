@@ -1,4 +1,4 @@
-
+﻿
 //! Team and mailbox state for `TeamCreate`, `TeamDelete` and `SendMessage`.
 //!
 //! Ported from `src/utils/swarm/teamHelpers.ts`, `src/utils/teammateMailbox.ts`
@@ -101,6 +101,7 @@ impl TeamStore {
         Self { home: home.into() }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn home(&self) -> &Path {
         &self.home
     }
@@ -335,6 +336,7 @@ pub fn format_agent_id(agent_name: &str, team_name: &str) -> String {
 }
 
 /// `generateRequestId(type, agentId)` — `{type}-{Date.now()}@{agentId}`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn generate_request_id(request_type: &str, agent_id: &str) -> String {
     format!("{request_type}-{}@{agent_id}", now_millis())
 }
@@ -608,6 +610,7 @@ pub struct TeamDeleteOutcome {
 
 /// The output object `TeamDelete`'s `mapToolResultToToolResultBlockParam`
 /// serialises: `{success, message, team_name?}`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn delete_team_output(outcome: &TeamDeleteOutcome) -> Value {
     serde_json::from_str(&delete_team_message(outcome)).unwrap_or(Value::Null)
 }
@@ -1205,6 +1208,7 @@ pub fn check_team_mem_secrets(
 
 /// The gate read from the environment, for callers that have no config object to
 /// consult.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn team_mem_root_from_env() -> Option<PathBuf> {
     team_mem_root_from_raw(std::env::var(TEAM_MEMORY_DIR_ENV).ok())
 }
@@ -1213,6 +1217,7 @@ pub fn team_mem_root_from_env() -> Option<PathBuf> {
 /// rule is testable without mutating the process environment — every other test
 /// in this binary reads it concurrently. Empty or whitespace-only counts as
 /// unset, matching how [`TeamIdentity::from_env`] treats its variables.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn team_mem_root_from_raw(raw: Option<String>) -> Option<PathBuf> {
     raw.map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
@@ -1222,6 +1227,7 @@ fn team_mem_root_from_raw(raw: Option<String>) -> Option<PathBuf> {
 /// Legacy `isTeamMemorySearch` (`src/utils/teamMemoryOps.ts:10`): a search tool
 /// targets team memory when its `path` input sits inside the team directory.
 /// `team_mem_root` is the resolved opt-in; `None` keeps the flag-off behavior.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_team_memory_search_payload(input: &Value, team_mem_root: Option<&Path>) -> bool {
     let Some(root) = team_mem_root else {
         return false;
@@ -1235,6 +1241,7 @@ pub fn is_team_memory_search_payload(input: &Value, team_mem_root: Option<&Path>
 /// Legacy `isTeamMemoryWriteOrEdit` (`src/utils/teamMemoryOps.ts:26`): only the
 /// Write and Edit tools can write team memory, and the path comes from
 /// `file_path` with `path` as the fallback.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_team_memory_write_or_edit(
     tool_name: &str,
     input: &Value,
@@ -1258,6 +1265,7 @@ pub fn is_team_memory_write_or_edit(
 /// The counters `getSearchReadSummaryText` hands to
 /// `appendTeamMemorySummaryParts` (`src/utils/collapseReadSearch.ts:1018`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeamMemoryCounts {
     pub read: usize,
     pub search: usize,
@@ -1267,6 +1275,7 @@ pub struct TeamMemoryCounts {
 /// Legacy `appendTeamMemorySummaryParts` (`src/utils/teamMemoryOps.ts:42`): the
 /// verb is capitalized only when it opens the summary, and each count appends
 /// one part with legacy's singular/plural noun.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn append_team_memory_summary_parts(
     parts: &mut Vec<String>,
     counts: TeamMemoryCounts,

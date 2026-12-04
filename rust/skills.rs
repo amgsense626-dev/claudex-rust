@@ -1,4 +1,4 @@
-
+﻿
 //! Skill discovery, bundled skills, and safe prompt loading.
 //!
 //! Two sources feed the same [`SkillDocument`] shape:
@@ -346,6 +346,7 @@ impl SkillMetadata {
     /// `registerSkillHooks` → `load_hooks_settings`. Legacy ignores an invalid
     /// `hooks:` block (the skill still loads, the block is logged and dropped);
     /// callers that want that behavior should treat an `Err` as "no hooks".
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn hooks_settings(&self) -> Result<Option<crate::hooks::ProcessHooks>> {
         match &self.hooks {
             Some(value) => crate::hooks::load_hooks_settings(value).map(Some),
@@ -374,6 +375,7 @@ pub fn parse_argument_names(value: &str) -> Vec<String> {
 /// result as the command's live argument hint; the Rust typeahead has no
 /// argument-hint slot yet, so this is a unit-verified helper awaiting that
 /// call site (recorded in the inventory row).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn generate_progressive_argument_hint(
     arg_names: &[String],
     typed_args: &[String],
@@ -483,11 +485,13 @@ fn parse_leading_integer(value: &str) -> Option<i64> {
 
 /// Legacy `isOpenAICompatProvider` (`src/utils/effort.ts:30`): the selected
 /// custom-API provider is the literal `openai`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_openai_compat_provider(provider: Option<&str>) -> bool {
     provider == Some("openai")
 }
 
 /// Legacy `isGeminiCompatProvider` (`src/utils/effort.ts:34`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_gemini_compat_provider(provider: Option<&str>) -> bool {
     provider == Some("gemini")
 }
@@ -496,12 +500,14 @@ pub fn is_gemini_compat_provider(provider: Option<&str>) -> bool {
 /// accepts effort can be asked to skip thinking only on the OpenAI- or
 /// Gemini-compatible custom endpoints. `supports_effort` is the already-resolved
 /// `modelSupportsEffort(model)` answer.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn model_supports_no_thinking(supports_effort: bool, provider: Option<&str>) -> bool {
     supports_effort && (is_openai_compat_provider(provider) || is_gemini_compat_provider(provider))
 }
 
 /// Numeric values are model-default only and never persisted. Named levels,
 /// including `max`, are explicit user choices and remain persistable.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_persistable_effort(
     value: Option<SkillEffort>,
     _user_type_is_ant: bool,
@@ -519,6 +525,7 @@ pub fn to_persistable_effort(
 }
 
 /// Filter a persisted `effortLevel` through [`to_persistable_effort`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_initial_effort_setting(
     persisted: Option<&str>,
     user_type_is_ant: bool,
@@ -529,6 +536,7 @@ pub fn get_initial_effort_setting(
 /// Legacy `resolvePickerEffortPersistence` (`src/utils/effort.ts:140`): an
 /// explicit prior choice stays sticky; a pure model default falls through so a
 /// future model-default change is followed.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn resolve_picker_effort_persistence(
     picked: Option<EffortLevel>,
     model_default: EffortLevel,
@@ -548,12 +556,14 @@ pub fn resolve_picker_effort_persistence(
 /// source), `unset`/`auto` is [`Self::Disabled`] (send no effort at all), and
 /// anything parseable is [`Self::Value`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum EffortEnvOverride {
     Unset,
     Disabled,
     Value(SkillEffort),
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn effort_env_override(raw: Option<&str>) -> EffortEnvOverride {
     let Some(raw) = raw else {
         return EffortEnvOverride::Unset;
@@ -860,6 +870,7 @@ impl SkillInvocation {
     /// Return whether a tool is explicitly permitted by this skill's metadata.
     /// An empty list permits no tools. Matching is exact, except for a terminal
     /// `*` wildcard which is useful for a deliberately broad local skill.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn allows_tool(&self, tool_name: &str) -> bool {
         self.allowed_tools.iter().any(|rule| {
             rule == tool_name
@@ -1625,6 +1636,7 @@ fn valid_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn load_skill(path: &Path) -> Result<String> {
     Ok(load_document(path)?.prompt)
 }
@@ -1633,6 +1645,7 @@ pub fn load_skill(path: &Path) -> Result<String> {
 ///
 /// Leaves [`SkillMetadata::loaded_from`] and [`SkillMetadata::source`] unset; use
 /// [`load_document_with_provenance`] when the caller knows the root's scope.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn load_document(path: &Path) -> Result<SkillDocument> {
     load_document_with_provenance(path, None)
 }
@@ -1752,6 +1765,7 @@ pub fn invoke(directories: &[PathBuf], name: &str, arguments: &str) -> Result<Sk
 
 /// Workflow execution remains explicit: a loaded skill is data and must be
 /// dispatched through a future integration runner.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_workflow(_name: &str) -> Result<()> {
     bail!("workflow execution requires an integration runner")
 }
@@ -2474,9 +2488,11 @@ fn is_env_truthy(value: Option<&str>) -> bool {
 
 /// `FILE_STABILITY_THRESHOLD_MS` (`skillChangeDetector.ts:27`): how long a
 /// write must hold still before a reload counts.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FILE_STABILITY_THRESHOLD: Duration = Duration::from_millis(1000);
 
 /// `FILE_STABILITY_POLL_INTERVAL_MS` (`skillChangeDetector.ts:32`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const FILE_STABILITY_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 /// `RELOAD_DEBOUNCE_MS` (`skillChangeDetector.ts:42`): rapid changes collapse
@@ -2615,6 +2631,7 @@ impl SkillChangeDetector {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn roots(&self) -> &[PathBuf] {
         &self.roots
     }
@@ -2933,12 +2950,14 @@ fn diff_skill_tree(
 ///   even though this port's command walk is project-only, because legacy
 ///   watches it and a future user-command loader must not need a second
 ///   detector.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn skill_watch_paths(project: &Path) -> Vec<PathBuf> {
     with_root_context(project, |ctx| skill_watch_paths_for(ctx, &[]))
 }
 
 /// [`skill_watch_paths`] with the context and `--add-dir` roots supplied by the
 /// caller.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn skill_watch_paths_for(ctx: &SkillRootContext<'_>, additional: &[PathBuf]) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut push = |path: PathBuf| {
@@ -3008,6 +3027,7 @@ pub struct BundledSkill {
 
 impl BundledSkill {
     /// The invocation name, qualified like a slash command.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn invocation_name(&self) -> &'static str {
         self.name
     }
@@ -3160,6 +3180,7 @@ pub fn bundled_skill(name: &str) -> Option<BundledSkill> {
 }
 
 /// The display document for a bundled skill, if it exists.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn bundled_skill_document(name: &str) -> Option<SkillDocument> {
     bundled_skill(name).map(|skill| skill.document())
 }
@@ -3173,6 +3194,7 @@ pub fn invoke_bundled(name: &str, arguments: &str) -> Result<SkillInvocation> {
 
 /// Drop every registered bundled skill. Used by tests and by callers that want
 /// to install a different bundled set.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_bundled_skills() {
     with_registry(Vec::clear);
 }
@@ -3434,6 +3456,7 @@ pub struct SkillListingEntry {
 /// function. There is nothing to port until the flag is open. The keep-list
 /// below still treats an `mcp`-provenance command the way `:582-586` does, so an
 /// MCP skill that *did* arrive would list only on an explicit description.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn skill_tool_commands(project: &Path) -> Vec<SkillListingEntry> {
     skill_tool_commands_with_plugin_dirs(project, &[])
 }
@@ -3697,6 +3720,7 @@ fn listed_in_skill_tool(metadata: &SkillMetadata) -> bool {
 /// the source writes `Math.floor(...)` there. Truncating the override would
 /// quietly change `2.7` into `2` and could flip a listing from names-only to
 /// trimmed.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_char_budget(context_window_tokens: Option<u64>) -> f64 {
     get_char_budget_with_env(
         context_window_tokens,

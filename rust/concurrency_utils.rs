@@ -1,4 +1,4 @@
-//! Concurrency utilities and safe lock access patterns.
+﻿//! Concurrency utilities and safe lock access patterns.
 //!
 //! This module provides wrappers and helpers for safe concurrent access to shared state,
 //! addressing the lock poisoning risks from `.lock().unwrap()` patterns throughout the codebase.
@@ -75,6 +75,7 @@ impl From<LockError> for std::io::Error {
 /// let mut items = lock_or_err(&data, "message queue")?;
 /// items.push("item");
 /// ```
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn lock_or_err<'a, T>(
     mutex: &'a Mutex<T>,
     context: &str,
@@ -86,6 +87,7 @@ pub fn lock_or_err<'a, T>(
 }
 
 /// Safely acquire a read lock on `std::sync::RwLock`, converting poison errors to `LockError`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_or_err<'a, T>(
     rwlock: &'a RwLock<T>,
     context: &str,
@@ -97,6 +99,7 @@ pub fn read_or_err<'a, T>(
 }
 
 /// Safely acquire a write lock on `std::sync::RwLock`, converting poison errors to `LockError`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_or_err<'a, T>(
     rwlock: &'a RwLock<T>,
     context: &'a str,
@@ -112,6 +115,7 @@ pub fn write_or_err<'a, T>(
 /// **Warning**: Only use this when you're certain the data is in a consistent state.
 /// Poison indicates a panic occurred while the lock was held, which may have left
 /// the data corrupted.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn recover_poisoned<'a, T>(
     result: Result<std::sync::MutexGuard<'a, T>, PoisonError<std::sync::MutexGuard<'a, T>>>,
 ) -> std::sync::MutexGuard<'a, T> {
@@ -129,21 +133,25 @@ pub mod atomic_flags {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// Create a new shared atomic boolean flag.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new_flag(initial: bool) -> Arc<AtomicBool> {
         Arc::new(AtomicBool::new(initial))
     }
 
     /// Set a flag and return the previous value.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set(flag: &AtomicBool, value: bool) -> bool {
         flag.swap(value, Ordering::SeqCst)
     }
 
     /// Get the current value of a flag.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn get(flag: &AtomicBool) -> bool {
         flag.load(Ordering::SeqCst)
     }
 
     /// Set flag to true if it was false, returning whether the operation succeeded.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn try_set(flag: &AtomicBool) -> bool {
         flag.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()

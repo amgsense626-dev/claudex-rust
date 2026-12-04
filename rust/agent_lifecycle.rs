@@ -1,4 +1,4 @@
-//! Agent lifecycle management system
+﻿//! Agent lifecycle management system
 //!
 //! Provides state machine, transition management, and lifecycle event tracking
 //! for agent execution. Ensures proper cleanup and state consistency.
@@ -21,6 +21,7 @@ pub enum AgentLifecycleState {
     /// Suspended, can resume
     Paused,
     /// Blocked waiting for user/external input
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     WaitingForInput,
     /// Shutdown initiated
     Stopping,
@@ -44,6 +45,7 @@ impl AgentLifecycleState {
     }
 
     /// Whether the agent can be resumed from this state
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_resumable(self) -> bool {
         matches!(self, Self::Paused | Self::WaitingForInput)
     }
@@ -66,6 +68,7 @@ impl AgentLifecycleState {
 /// Lifecycle event record
 #[derive(Clone, Debug)]
 pub struct LifecycleEvent {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub agent_id: String,
     pub timestamp: Instant,
     pub from_state: Option<AgentLifecycleState>,
@@ -82,6 +85,7 @@ pub struct PauseToken {
 }
 
 impl PauseToken {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn new(agent_id: String, state: AgentLifecycleState) -> Self {
         Self {
             agent_id,
@@ -132,6 +136,7 @@ impl AgentLifecycle {
         self.state
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn agent_id(&self) -> &str {
         &self.agent_id
     }
@@ -372,6 +377,7 @@ impl AgentLifecycleManager {
     }
 
     /// Pause agent execution
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn pause_agent(&mut self, agent_id: &str) -> Result<PauseToken> {
         let lifecycle = self
             .agents
@@ -526,9 +532,11 @@ impl Default for AgentLifecycleManager {
 }
 
 /// Thread-safe lifecycle manager
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type SharedLifecycleManager = Arc<Mutex<AgentLifecycleManager>>;
 
 /// Create a shared lifecycle manager
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_shared_manager() -> SharedLifecycleManager {
     Arc::new(Mutex::new(AgentLifecycleManager::new()))
 }

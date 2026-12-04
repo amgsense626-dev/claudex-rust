@@ -1,4 +1,4 @@
-//! SQLite database layer for command history storage.
+﻿//! SQLite database layer for command history storage.
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -12,6 +12,7 @@ const SCHEMA_VERSION: i32 = 2;
 
 /// A single command entry in the history.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CommandEntry {
     pub id: i64,
     pub command: String,
@@ -25,6 +26,7 @@ pub struct CommandEntry {
 
 /// Command data for recording (without ID/timestamp).
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CommandRecord {
     pub command: String,
     pub duration_ms: Option<i64>,
@@ -217,6 +219,7 @@ impl Database {
     }
 
     /// Get recent commands.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn get_recent(&self, limit: usize) -> Result<Vec<CommandEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, command, timestamp, duration_ms, exit_code, output_preview, cwd, session_id

@@ -1,4 +1,4 @@
-
+﻿
 //! Read, Edit and Write: the UTF-8 file tools.
 use super::shell_tools::run_bounded;
 use super::workspace::{Workspace, file_mtime_ms, path_lock};
@@ -751,6 +751,7 @@ pub(crate) fn should_extract_pdf_pages(supported: bool, original_size: u64) -> b
 #[derive(Debug)]
 pub(crate) struct PdfExtraction {
     pub count: usize,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub output_dir: PathBuf,
     pub pages: Vec<PathBuf>,
     pub original_size: u64,
@@ -786,6 +787,7 @@ fn pdf_tool_results_dir() -> Result<PathBuf> {
 ///
 /// The program is a parameter so tests can exercise the real spawn and output
 /// scan with a stub; production always passes `"pdftoppm"`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn extract_pdf_pages(
     path: &Path,
     range: PdfPageRange,
@@ -1777,6 +1779,7 @@ fn verify_still_fresh(workspace: &Workspace, path: &Path, tool: &str) -> Result<
 }
 
 /// Execute a `Read`, `Edit` or `Write` call.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn execute(workspace: &mut Workspace, name: &str, input: &Value) -> Result<String> {
     execute_capturing_blocks(
         workspace,
@@ -1793,6 +1796,7 @@ pub(crate) fn execute(workspace: &mut Workspace, name: &str, input: &Value) -> R
 /// The image arm's blocks and metadata note are dropped here; callers that build
 /// a `ToolResult` must use [`execute_capturing_blocks`] instead, or pixels never
 /// reach the wire and the coordinate note never reaches the model.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn execute_with_cancel(
     workspace: &mut Workspace,
     name: &str,

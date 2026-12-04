@@ -1,4 +1,4 @@
-
+﻿
 //! Direct-connect session layer (`src/server/`).
 //!
 //! This is the client half of legacy's direct-connect protocol:
@@ -173,6 +173,7 @@ pub fn run_headless(
 /// refused with the message `commands.rs` already renders for `open` and
 /// `server connect`. Returning `None` on a Unix host keeps the naming in one
 /// place for the host that grows the socket arm.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn unix_transport_refusal(socket_path: &str) -> Option<DirectConnectError> {
     if cfg!(unix) {
         return None;
@@ -184,12 +185,14 @@ pub fn unix_transport_refusal(socket_path: &str) -> Option<DirectConnectError> {
 
 /// The terminal message of one interactive turn: the SDK's `result` object
 /// (`src/server/directConnectManager.ts:65-83` forwards it verbatim).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_result_message(message: &Value) -> bool {
     message.get("type").and_then(Value::as_str) == Some("result")
 }
 
 /// How one interactive turn ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TurnOutcome {
     /// A `result` message arrived; the REPL is ready for the next prompt.
     Complete,
@@ -199,6 +202,7 @@ pub enum TurnOutcome {
 
 /// The manager surface one interactive turn needs, so a test can drive the
 /// turn without a socket.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait DirectConnectTurnEndpoint {
     fn read_event(&mut self) -> Result<DirectConnectEvent, DirectConnectError>;
     fn respond_to_permission_request(
@@ -224,6 +228,7 @@ impl DirectConnectTurnEndpoint for DirectConnectSessionManager {
 
 /// One interactive turn: forward every SDK message to `output`, auto-answer
 /// permission requests, and stop at the `result` object that ends the turn.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn drain_interactive_turn(
     endpoint: &mut dyn DirectConnectTurnEndpoint,
     output: &mut dyn Write,
@@ -258,6 +263,7 @@ pub fn drain_interactive_turn(
 /// keeps running. Prompts come from `input`; `EOF` and `/exit` close the
 /// session. `rewrite_connect_argv` names the missing host with
 /// [`ConnectArgvRewrite::Interactive`]; this is that host.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_interactive(
     config: &DirectConnectConfig,
     input: &mut dyn std::io::BufRead,
@@ -856,6 +862,7 @@ impl DirectConnectSessionManager {
 
     /// Bound one blocking WebSocket read. A peer that sends nothing is failed
     /// instead of parking the session forever; tests lower this to milliseconds.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn set_read_timeout(&mut self, timeout: Duration) {
         self.read_timeout = timeout;
     }

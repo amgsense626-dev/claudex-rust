@@ -1,4 +1,4 @@
-//! `voice_stream` wire protocol (`src/services/voiceStreamSTT.ts:18-496`).
+﻿//! `voice_stream` wire protocol (`src/services/voiceStreamSTT.ts:18-496`).
 //!
 //! The endpoint takes a fixed query (`linear16` / 16 kHz / mono), a normalized
 //! language code, repeated `keyterms` and — when the Nova 3 rollout flag is on
@@ -214,6 +214,7 @@ impl TranscriptAccumulator {
     /// GrowthBook's `tengu_cobalt_frost`, which this CLI cannot read, so every
     /// production caller passes `false` (SCOPE_FROZEN 4.1). The parameter stays
     /// because the accumulator's interim-vs-cumulative behaviour depends on it.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(nova3: bool) -> Self {
         Self {
             pending_interim: String::new(),

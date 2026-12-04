@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/utils/computerUse/inputLoader.ts`.
 //!
 //! Legacy's module exports a discriminated union — `{isSupported: false}` or the
@@ -34,15 +34,18 @@ use std::sync::{Arc, OnceLock};
 use crate::computer_use::seams::InputSink;
 
 /// `inputLoader.ts:27` — verbatim.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INPUT_UNSUPPORTED: &str = "@ant/computer-use-input is not supported on this platform";
 
 /// Narrowed, memoized input handle.
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct InputLoader {
     inner: OnceLock<Result<Arc<dyn InputSink>, String>>,
 }
 
 impl InputLoader {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -80,12 +83,14 @@ impl InputLoader {
 /// Empty until a caller installs one, which is why [`input_loader`] returns the
 /// legacy error instead of panicking: a fresh [`InputLoader`] reports
 /// unsupported.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn process_slot() -> &'static OnceLock<Arc<InputLoader>> {
     static SLOT: OnceLock<OnceLock<Arc<InputLoader>>> = OnceLock::new();
     SLOT.get_or_init(OnceLock::new)
 }
 
 /// The installed handle, or a shared empty one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn input_loader() -> Arc<InputLoader> {
     static EMPTY: OnceLock<Arc<InputLoader>> = OnceLock::new();
     match process_slot().get() {
@@ -96,6 +101,7 @@ pub fn input_loader() -> Arc<InputLoader> {
 
 /// Install the process-wide input handle. Returns false if one is already set —
 /// legacy's `if (cached) return cached` semantics.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn install_input_loader(loader: Arc<InputLoader>) -> bool {
     process_slot().set(loader).is_ok()
 }

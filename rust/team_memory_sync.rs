@@ -1,4 +1,4 @@
-//! Team memory sync service — the `src/services/teamMemorySync/` port that
+﻿//! Team memory sync service — the `src/services/teamMemorySync/` port that
 //! `rust/team_secret_scanner.rs` did not already cover.
 //!
 //! Legacy: `index.ts` (1,164 L) + `types.ts` (146 L) + `watcher.ts` (365 L) +
@@ -80,23 +80,31 @@ use serde_json::Value;
 use crate::team_secret_scanner::SkippedSecretFile;
 
 /// `TEAM_MEMORY_SYNC_TIMEOUT_MS` (`index.ts:71`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAM_MEMORY_SYNC_TIMEOUT_MS: u64 = 30_000;
 /// `MAX_FILE_SIZE_BYTES` (`index.ts:75`): the server's per-entry default.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_FILE_SIZE_BYTES: u64 = 250_000;
 /// `MAX_PUT_BODY_BYTES` (`index.ts:89`): stays under the API gateway's
 /// unstructured HTML 413, which fires near 256-512KB (`index.ts:80-88`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_PUT_BODY_BYTES: usize = 200_000;
 /// `MAX_RETRIES` (`index.ts:90`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_RETRIES: usize = 3;
 /// `MAX_CONFLICT_RETRIES` (`index.ts:91`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_CONFLICT_RETRIES: usize = 2;
 /// `DEBOUNCE_MS` (`watcher.ts:35`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEBOUNCE_MS: u64 = 2_000;
 /// `getTeamMemorySyncEndpoint`'s env override (`index.ts:164-166`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAM_MEMORY_SYNC_URL_ENV: &str = "TEAM_MEMORY_SYNC_URL";
 /// `CLAUDE_AI_PROFILE_SCOPE` (`src/constants/oauth.ts:34`). Team memory needs
 /// the profile scope *and* the inference scope; `rust/settings_sync.rs:135`
 /// deliberately needs only the latter, so the two predicates differ on purpose.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLAUDE_AI_PROFILE_SCOPE: &str = "user:profile";
 
 // ─── Sync state (`index.ts:93-127`) ─────────────────────────
@@ -106,6 +114,7 @@ pub const CLAUDE_AI_PROFILE_SCOPE: &str = "user:profile";
 /// object created by the caller and threaded through every call. This avoids
 /// module-level mutable state and gives tests natural isolation."
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SyncState {
     /// Last known server checksum (ETag) for conditional requests.
     pub last_known_checksum: Option<String>,
@@ -119,6 +128,7 @@ pub struct SyncState {
 }
 
 /// `createSyncState()` (`index.ts:121-127`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_sync_state() -> SyncState {
     SyncState::default()
 }
@@ -126,6 +136,7 @@ pub fn create_sync_state() -> SyncState {
 /// `hashContent()` (`index.ts:129-136`): `sha256:` + hex over the **UTF-8
 /// bytes** of the content. The format matches the server's `entryChecksums`
 /// values so local-vs-server comparison is string equality.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn hash_content(content: &str) -> String {
     format!(
         "sha256:{}",
@@ -143,6 +154,7 @@ pub fn hash_content(content: &str) -> String {
 /// entry larger than [`MAX_PUT_BODY_BYTES`] gets its own solo batch, which is
 /// safe because [`MAX_FILE_SIZE_BYTES`] already caps a file at 250K and the
 /// gateway's real threshold is higher than our soft cap.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn batch_delta_by_bytes(delta: &BTreeMap<String, String>) -> Vec<BTreeMap<String, String>> {
     if delta.is_empty() {
         return Vec::new();
@@ -180,6 +192,7 @@ pub fn batch_delta_by_bytes(delta: &BTreeMap<String, String>) -> Vec<BTreeMap<St
 
 /// The inputs `isUsingOAuth()` reads (`index.ts:151-161`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeamMemoryEligibility {
     /// `getAPIProvider() === 'firstParty'`.
     pub api_provider_first_party: bool,
@@ -194,6 +207,7 @@ pub struct TeamMemoryEligibility {
 /// `isUsingOAuth()`: first-party provider **and** first-party base URL **and** a
 /// bearer carrying both `user:inference` and `user:profile`. There is no API-key
 /// path — team memory is OAuth-only.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_using_oauth(eligibility: &TeamMemoryEligibility) -> bool {
     if !eligibility.api_provider_first_party || !eligibility.base_url_first_party {
         return false;
@@ -209,12 +223,14 @@ pub fn is_using_oauth(eligibility: &TeamMemoryEligibility) -> bool {
 }
 
 /// `isTeamMemorySyncAvailable()` (`index.ts:759-764`) — the exported predicate.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_team_memory_sync_available(eligibility: &TeamMemoryEligibility) -> bool {
     is_using_oauth(eligibility)
 }
 
 /// `getTeamMemorySyncEndpoint()` (`index.ts:163-167`), minus the slug: the
 /// caller appends `&view=hashes` for the metadata probe.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn endpoint(base_api_url: &str, repo_slug: &str) -> String {
     format!(
         "{}/api/claude_code/team_memory?repo={}",
@@ -228,6 +244,7 @@ pub fn endpoint(base_api_url: &str, repo_slug: &str) -> String {
 
 /// `process.env.TEAM_MEMORY_SYNC_URL || getOauthConfig().BASE_API_URL`
 /// (`index.ts:164-165`). Empty or whitespace-only reads as unset.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn configured_sync_base_url(read: impl Fn(&str) -> Option<String>) -> Option<String> {
     read(TEAM_MEMORY_SYNC_URL_ENV)
         .map(|value| value.trim().to_owned())
@@ -237,6 +254,7 @@ pub fn configured_sync_base_url(read: impl Fn(&str) -> Option<String>) -> Option
 /// One sync request's fixed inputs. `repo_slug` and `access_token` are resolved
 /// by the caller because both are session facts, not service state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeamMemorySyncRequest {
     /// `TEAM_MEMORY_SYNC_URL` or `BASE_API_URL`, already trimmed.
     pub base_api_url: String,
@@ -248,6 +266,7 @@ pub struct TeamMemorySyncRequest {
 
 impl TeamMemorySyncRequest {
     /// `getTeamMemorySyncEndpoint(repoSlug)`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn url(&self) -> String {
         endpoint(&self.base_api_url, &self.repo_slug)
     }
@@ -281,6 +300,7 @@ impl TeamMemorySyncRequest {
 
 /// HTTP verb of one sync request. Legacy issues exactly these two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TeamMemoryHttpMethod {
     Get,
     Put,
@@ -290,6 +310,7 @@ pub enum TeamMemoryHttpMethod {
 /// default `Accept`, which the reqwest transport adds first (the convention
 /// `teleport.rs:407-418` documents for the same reason).
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeamMemoryHttpRequest {
     pub method: TeamMemoryHttpMethod,
     pub url: String,
@@ -300,6 +321,7 @@ pub struct TeamMemoryHttpRequest {
 /// One received response. `etag` is the raw header value; the quote-stripping
 /// happens in the caller, matching `index.ts:250`'s `replace(/^"|"$/g, '')`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeamMemoryHttpResponse {
     pub status: u16,
     pub etag: Option<String>,
@@ -314,6 +336,7 @@ pub struct TeamMemoryHttpResponse {
 /// PUT rejects anything outside `200|412`, so a 413 arrives as [`Self::Http`]
 /// with the structured body still attached to the transport error's response.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TeamMemoryTransportError {
     /// 401/403 — `classifyAxiosError`'s `auth` arm.
     Auth { status: u16, message: String },
@@ -335,6 +358,7 @@ pub enum TeamMemoryTransportError {
 impl TeamMemoryTransportError {
     /// The HTTP status, when the failure carried one. Mirrors
     /// `classifyAxiosError`'s optional `status`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn status(&self) -> Option<u16> {
         match self {
             Self::Auth { status, .. } => Some(*status),
@@ -373,6 +397,7 @@ impl TeamMemoryTransportError {
 
 /// The injectable HTTP seam. Production is [`ReqwestTeamMemoryTransport`];
 /// tests script responses so no test reaches a socket.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait TeamMemoryTransport {
     fn send(
         &self,
@@ -383,11 +408,13 @@ pub trait TeamMemoryTransport {
 /// Blocking `reqwest` transport, shaped like `teleport.rs`'s
 /// [`crate::teleport::TeleportClient`]: no status rejection at this layer, so
 /// every received status reaches the per-endpoint mapping.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ReqwestTeamMemoryTransport {
     client: reqwest::blocking::Client,
 }
 
 impl ReqwestTeamMemoryTransport {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Result<Self, reqwest::Error> {
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_millis(TEAM_MEMORY_SYNC_TIMEOUT_MS))
@@ -434,6 +461,7 @@ impl TeamMemoryTransport for ReqwestTeamMemoryTransport {
 
 /// `classifyAxiosError`'s no-response arms. `reqwest` splits the same way with
 /// `is_timeout` / `is_connect` (compare `teleport.rs:379-395`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn classify_reqwest_error(error: reqwest::Error) -> TeamMemoryTransportError {
     if error.is_timeout() {
         return TeamMemoryTransportError::Timeout {
@@ -452,6 +480,7 @@ fn classify_reqwest_error(error: reqwest::Error) -> TeamMemoryTransportError {
 
 /// `classifyAxiosError` for a received status: 401/403 is `auth`, everything
 /// else is an `http` failure whose message is axios' own text.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn classify_status(status: u16, body: &str) -> TeamMemoryTransportError {
     let message = format!("Request failed with status code {status}");
     if status == 401 || status == 403 {
@@ -470,6 +499,7 @@ fn classify_status(status: u16, body: &str) -> TeamMemoryTransportError {
 /// is optional for forward-compat with a pre-#283027 server, and empty when
 /// `entries` is empty.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeamMemoryData {
     pub organization_id: String,
     pub repo: String,
@@ -485,6 +515,7 @@ pub struct TeamMemoryData {
 /// `success` / `notModified` / `isEmpty` in that order; a state machine makes
 /// the same order structural.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum FetchOutcome {
     /// 200 with a parsed envelope.
     Data {
@@ -506,6 +537,7 @@ pub enum FetchOutcome {
 }
 
 impl FetchOutcome {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn success(&self) -> bool {
         !matches!(self, Self::Failed { .. })
     }
@@ -521,6 +553,7 @@ impl FetchOutcome {
 /// `errorType?: 'auth' | 'timeout' | 'network' | 'parse' | 'unknown'` — the
 /// fetch-side union from `types.ts:85`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum FetchErrorType {
     Auth,
     Timeout,
@@ -530,6 +563,7 @@ pub enum FetchErrorType {
 }
 
 impl FetchErrorType {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auth => "auth",
@@ -543,6 +577,7 @@ impl FetchErrorType {
 
 /// `TeamMemoryHashesResult` (`types.ts:94-102`): the `?view=hashes` probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HashesResult {
     pub version: Option<i64>,
     pub checksum: Option<String>,
@@ -553,6 +588,7 @@ pub struct HashesResult {
 /// 413 fields. `server_error_code` is the string legacy passes straight through
 /// to the Datadog facet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct UploadResult {
     pub success: bool,
     pub checksum: Option<String>,
@@ -569,6 +605,7 @@ pub struct UploadResult {
 
 /// `TeamMemorySyncPushResult`'s `errorType` union (`types.ts:115-123`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum PushErrorType {
     Auth,
     Timeout,
@@ -580,6 +617,7 @@ pub enum PushErrorType {
 }
 
 impl PushErrorType {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auth => "auth",
@@ -598,6 +636,7 @@ impl PushErrorType {
 /// `tengu_team_mem_sync_push`; they live here so the wiring lane can forward
 /// them without re-running the loop.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PushOutcome {
     pub success: bool,
     pub files_uploaded: usize,
@@ -616,6 +655,7 @@ pub struct PushOutcome {
 
 /// `pullTeamMemory`'s return (`index.ts:773-780`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PullOutcome {
     pub success: bool,
     pub files_written: usize,
@@ -627,6 +667,7 @@ pub struct PullOutcome {
 
 /// `syncTeamMemory`'s return (`index.ts:1153-1158`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SyncOutcome {
     pub success: bool,
     pub files_pulled: usize,
@@ -636,6 +677,7 @@ pub struct SyncOutcome {
 
 // ─── Envelope parsing (`types.ts:16-57`) ────────────────────
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn string_map(value: Option<&Value>, what: &str) -> Result<BTreeMap<String, String>, String> {
     let object = value
         .and_then(Value::as_object)
@@ -652,6 +694,7 @@ fn string_map(value: Option<&Value>, what: &str) -> Result<BTreeMap<String, Stri
 
 /// `TeamMemoryDataSchema().safeParse` (`types.ts:29-38`). Zod strips unknown
 /// keys, so this ignores them too.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_team_memory_data(value: &Value) -> Result<TeamMemoryData, String> {
     let object = value.as_object().ok_or("envelope is not an object")?;
     let required_str = |name: &str| -> Result<String, String> {
@@ -694,6 +737,7 @@ pub fn parse_team_memory_data(value: &Value) -> Result<TeamMemoryData, String> {
 /// `TeamMemoryTooManyEntriesSchema().safeParse` (`types.ts:47-57`). All three
 /// numbers are modelled as `usize`; the schema's `.positive()` is what the
 /// server guarantees, and a zero/negative value simply fails the parse here.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_too_many_entries(value: &Value) -> Option<(String, usize, usize)> {
     let details = value.get("error")?.get("details")?;
     let code = details.get("error_code")?.as_str()?;
@@ -714,6 +758,7 @@ pub fn parse_too_many_entries(value: &Value) -> Option<(String, usize, usize)> {
 
 /// `JSON.stringify(error.response?.data ?? '')` (`index.ts:268-270`). An empty
 /// body stands in for the `?? ''` fallback, which stringifies to `""`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn stringify_response_body(body: &str) -> String {
     if body.trim().is_empty() {
         return "\"\"".to_owned();
@@ -728,6 +773,7 @@ fn stringify_response_body(body: &str) -> String {
 /// `fetchTeamMemoryOnce`'s catch arms (`index.ts:266-305`). The pre-request
 /// `getAuthHeaders()` failure is constructed at its own call site, because
 /// legacy gives it a different sentence.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn map_fetch_transport_error(error: &TeamMemoryTransportError) -> FetchOutcome {
     let status = error.status();
     match error {
@@ -766,6 +812,7 @@ fn map_fetch_transport_error(error: &TeamMemoryTransportError) -> FetchOutcome {
 ///
 /// `etag` is the *unquoted* checksum; legacy strips quotes then re-wraps:
 /// `If-None-Match: "<etag>"` (`index.ts:207-209`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fetch_team_memory_once(
     state: &mut SyncState,
     request: &TeamMemorySyncRequest,
@@ -847,6 +894,7 @@ pub fn fetch_team_memory_once(
 
 /// `fetchTeamMemory` (`index.ts:387-410`): `MAX_RETRIES + 1` attempts; success
 /// (including 304/404) and `skip_retry` return immediately.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fetch_team_memory(
     state: &mut SyncState,
     request: &TeamMemorySyncRequest,
@@ -881,6 +929,7 @@ pub fn fetch_team_memory(
 /// legitimately has nothing yet. Missing `entryChecksums` on a 200 is a *parse*
 /// failure, not success: it means the deploy is pre-#283027, and legacy fails
 /// the push rather than silently uploading a full snapshot mid-conflict.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fetch_team_memory_hashes(
     state: &mut SyncState,
     request: &TeamMemorySyncRequest,
@@ -958,6 +1007,7 @@ pub fn fetch_team_memory_hashes(
 /// `If-Match: "<checksum>"` with the quotes stripped and re-applied
 /// (`index.ts:480-482`). A 412 comes back as `conflict: true`, which the push
 /// loop treats as "refetch hashes and retry", not as a failure to report.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn upload_team_memory(
     state: &mut SyncState,
     request: &TeamMemorySyncRequest,
@@ -1029,6 +1079,7 @@ pub fn upload_team_memory(
 
 /// The PUT catch block (`index.ts:516-552`): `errorType = kind === 'http' ||
 /// kind === 'other' ? 'unknown' : kind`, plus the structured 413 parse.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn upload_failure_from_transport(error: &TeamMemoryTransportError) -> UploadResult {
     let error_type = match error {
         TeamMemoryTransportError::Auth { .. } => PushErrorType::Auth,
@@ -1070,6 +1121,7 @@ fn upload_failure_from_transport(error: &TeamMemoryTransportError) -> UploadResu
 /// One walk's product: the uploadable entries and the files the secret scan
 /// refused.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LocalTeamMemory {
     pub entries: BTreeMap<String, String>,
     pub skipped_secrets: Vec<SkippedSecretFile>,
@@ -1087,6 +1139,7 @@ pub struct LocalTeamMemory {
 /// scan (an oversized file is skipped without a credential report), and only the
 /// first match of a secret-bearing file is reported — one secret is enough to
 /// skip a file, and logging more would spread credential locations around.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn read_local_team_memory(
     team_dir: &Path,
     max_entries: Option<usize>,
@@ -1113,6 +1166,7 @@ pub fn read_local_team_memory(
     result
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn walk_team_dir(root: &Path, dir: &Path, max_file_size_bytes: u64, result: &mut LocalTeamMemory) {
     let Ok(read_dir) = std::fs::read_dir(dir) else {
         // `ENOENT`/`EACCES`/`EPERM` were swallowed by legacy's walkDir
@@ -1168,6 +1222,7 @@ fn walk_team_dir(root: &Path, dir: &Path, max_file_size_bytes: u64, result: &mut
 
 /// `relative(teamDir, fullPath).replaceAll('\\', '/')` (`index.ts:594`): the
 /// wire key is always forward-slashed, on every platform.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn relative_forward_slashed(root: &Path, path: &Path) -> String {
     let relative = path.strip_prefix(root).unwrap_or(path);
     relative
@@ -1184,6 +1239,7 @@ fn relative_forward_slashed(root: &Path, path: &Path) -> String {
 /// `PathTraversalError` in legacy (`teamMemPaths.ts:22-64,265-284`) — the
 /// message text is what `logForDebugging` printed, so it is kept verbatim.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PathTraversalError {
     pub message: String,
 }
@@ -1196,6 +1252,7 @@ impl std::fmt::Display for PathTraversalError {
 
 impl std::error::Error for PathTraversalError {}
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn traversal(message: String) -> PathTraversalError {
     PathTraversalError { message }
 }
@@ -1203,6 +1260,7 @@ fn traversal(message: String) -> PathTraversalError {
 /// `decodeURIComponent` (`teamMemPaths.ts:28-35`). A malformed escape makes
 /// legacy's `try` fail and fall back to the raw key, which is what `None` means
 /// here — no URL-encoded traversal is then possible.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn decode_uri_component(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
@@ -1223,6 +1281,7 @@ fn decode_uri_component(input: &str) -> Option<String> {
 }
 
 /// `sanitizePathKey` (`teamMemPaths.ts:22-64`), rule for rule.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn sanitize_path_key(key: &str) -> Result<(), PathTraversalError> {
     if key.contains('\0') {
         return Err(traversal(format!("Null byte in path key: \"{key}\"")));
@@ -1263,6 +1322,7 @@ fn sanitize_path_key(key: &str) -> Result<(), PathTraversalError> {
 
 /// `path.resolve`-style lexical normalization: absolute against `base`, `.` and
 /// `..` folded without touching the filesystem.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn lexical_resolve(base: &Path, path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
@@ -1287,6 +1347,7 @@ fn lexical_resolve(base: &Path, path: &Path) -> PathBuf {
 /// Windows comparisons fold case, the way `rust/tools/team.rs`'s `component_eq`
 /// documents for the same containment question: a case mismatch must never
 /// *widen* a guard.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_within(candidate: &Path, root: &Path, allow_equal: bool) -> bool {
     let fold = |path: &Path| -> Vec<String> {
         path.components()
@@ -1317,6 +1378,7 @@ fn is_within(candidate: &Path, root: &Path, allow_equal: bool) -> bool {
 /// A dangling symlink is a real attack — `writeFile` would follow it and
 /// truncate a file outside the team directory — so it is refused rather than
 /// walked past. `lstat` is what distinguishes it from a truly absent path.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn realpath_deepest_existing(path: &Path) -> Result<PathBuf, PathTraversalError> {
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     let mut current = path.to_path_buf();
@@ -1384,6 +1446,7 @@ fn realpath_deepest_existing(path: &Path) -> Result<PathBuf, PathTraversalError>
 /// `isRealPathWithinTeamDir` (`teamMemPaths.ts:183-206`): a missing team
 /// directory cannot contain a symlink, so containment is vacuously true; any
 /// other `realpath` failure fails closed.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_real_path_within_team_dir(real_candidate: &Path, team_dir: &Path) -> bool {
     match std::fs::canonicalize(team_dir) {
         Ok(real_team_dir) => is_within(real_candidate, &real_team_dir, true),
@@ -1403,6 +1466,7 @@ fn is_real_path_within_team_dir(real_candidate: &Path, team_dir: &Path) -> bool 
 /// The lexical pass rejects `..` and prefix attacks (a sibling named
 /// `team-evil` does not start with `team/`); the realpath pass then rejects a
 /// pre-existing symlink inside the team directory pointing outward.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn validate_team_mem_key(
     team_dir: &Path,
     relative_key: &str,
@@ -1435,6 +1499,7 @@ pub fn validate_team_mem_key(
 /// mtime, so rewriting identical content would show up as an edit. Legacy
 /// parallelizes this (`Promise.all`); the port walks in sorted order, which
 /// produces the same set of writes with a deterministic report.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn write_remote_entries_to_local(
     team_dir: &Path,
     entries: &BTreeMap<String, String>,
@@ -1473,6 +1538,7 @@ pub fn write_remote_entries_to_local(
 ///
 /// `skip_etag_cache` is the full-sync flag `syncTeamMemory` passes — with it, the
 /// GET is unconditional regardless of `state.last_known_checksum`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn pull_team_memory(
     state: &mut SyncState,
     eligibility: &TeamMemoryEligibility,
@@ -1558,6 +1624,7 @@ pub fn pull_team_memory(
 /// `pushTeamMemory`'s inputs. Bundled so the signature stays readable — legacy
 /// reads these from module scope.
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PushContext<'a> {
     pub eligibility: &'a TeamMemoryEligibility,
     pub repo_slug: Option<&'a str>,
@@ -1582,6 +1649,7 @@ pub struct PushContext<'a> {
 ///    resumes from the uncommitted tail instead of re-uploading.
 /// 3. A 412 refetches hashes only (`?view=hashes`), so keys the teammate's push
 ///    made identical drop out of the next delta naturally.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn push_team_memory(
     state: &mut SyncState,
     context: &PushContext<'_>,
@@ -1764,6 +1832,7 @@ pub fn push_team_memory(
 /// the delta. The full-sync order is what makes "deletions do not propagate"
 /// visible — a pull restores the deleted file before the push can miss it.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn sync_team_memory(
     state: &mut SyncState,
     eligibility: &TeamMemoryEligibility,
@@ -1819,6 +1888,7 @@ pub fn sync_team_memory(
 /// * 4xx except 409/429 is a client error. 409 is a transient conflict — the
 ///   server state changed under us and a fresh push can succeed. 429 is a rate
 ///   limit, which the watcher's own backoff handles.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_permanent_failure(result: &PushOutcome) -> bool {
     if matches!(
         result.error_type,
@@ -1835,6 +1905,7 @@ pub fn is_permanent_failure(result: &PushOutcome) -> bool {
 /// (`watcher.ts:160-166`). A real Rust watcher would feed this; the state
 /// machine below is what this port owns.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum WatcherEvent {
     /// A create or modify anywhere under the team directory.
     Changed { path: String },
@@ -1849,6 +1920,7 @@ pub enum WatcherEvent {
 /// so the debounce timer stays the caller's (this crate has no task scheduler in
 /// the sync path) and tests can assert the decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum WatcherDecision {
     /// Nothing to do.
     Idle,
@@ -1869,6 +1941,7 @@ pub enum WatcherDecision {
 /// unlink — a file deletion is the user's recovery action for the
 /// too-many-entries case — or until the session restarts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TeamMemoryWatcher {
     /// The reason a permanent failure suppressed pushes, if any.
     pub suppressed_reason: Option<String>,
@@ -1880,6 +1953,7 @@ pub struct TeamMemoryWatcher {
 }
 
 impl TeamMemoryWatcher {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -1969,6 +2043,7 @@ impl TeamMemoryWatcher {
 /// `looksLikeRealHostname` (`detectRepository.ts`): a dot and an all-alphabetic
 /// last segment. That rejects SSH config aliases like `github.com-work`, whose
 /// last segment is `com-work`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn looks_like_real_hostname(host: &str) -> bool {
     if !host.contains('.') {
         return false;
@@ -1985,6 +2060,7 @@ fn looks_like_real_hostname(host: &str) -> bool {
 ///
 /// The port returns `(host, owner, name)` so a caller can decide about
 /// `github.com`; [`github_repo`] is the shipped predicate.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_git_remote(input: &str) -> Option<(String, String, String)> {
     let trimmed = input.trim();
     if let Some(rest) = trimmed.strip_prefix("git@") {
@@ -2028,6 +2104,7 @@ pub fn parse_git_remote(input: &str) -> Option<(String, String, String)> {
 /// `github.com`, because every caller assumes a GitHub repo. A GHE remote
 /// returns `None`, which is what makes the watcher skip sync rather than fail
 /// noisily with `no_repo` forever (`watcher.ts:240-243`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn github_repo(remote_url: &str) -> Option<String> {
     let (host, owner, name) = parse_git_remote(remote_url)?;
     if host != "github.com" {
@@ -2044,6 +2121,7 @@ pub fn github_repo(remote_url: &str) -> Option<String> {
 ///
 /// Every leg fails open (`None`), matching the service's catch-all arms — a
 /// session without team memory must never be blocked by its absence.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn process_team_memory_request()
 -> Option<(TeamMemorySyncRequest, TeamMemoryEligibility, String)> {
     let config_dir = crate::auth::config_dir().ok()?;
@@ -2072,6 +2150,7 @@ pub fn process_team_memory_request()
 /// flags is on. The same test `rust/settings_sync.rs`'s `process_context` uses —
 /// this crate has no single exported predicate for it, and a fourth copy of the
 /// flag list would be worse than the duplication.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn provider_is_first_party() -> bool {
     ![
         "CLAUDE_CODE_USE_BEDROCK",
@@ -2084,6 +2163,7 @@ fn provider_is_first_party() -> bool {
 
 /// `git config --get remote.origin.url` in the current directory. Legacy's
 /// `getRemoteUrl()` reads the same config key through its git wrapper.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn git_remote_url() -> Option<String> {
     let output = std::process::Command::new("git")
         .args(["config", "--get", "remote.origin.url"])

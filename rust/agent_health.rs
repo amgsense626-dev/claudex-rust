@@ -1,4 +1,4 @@
-//! Agent health monitoring system
+﻿//! Agent health monitoring system
 //!
 //! Provides health checks, status monitoring, and degradation detection
 //! for running agents. Enables proactive issue detection and intervention.
@@ -34,6 +34,7 @@ pub struct HealthCheckResult {
     pub passed: bool,
     pub message: String,
     pub severity: Severity,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub timestamp: Instant,
     pub metadata: std::collections::BTreeMap<String, String>,
 }
@@ -83,6 +84,7 @@ impl HealthCheckResult {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_metadata(mut self, key: &str, value: &str) -> Self {
         self.metadata.insert(key.to_string(), value.to_string());
         self
@@ -92,6 +94,7 @@ impl HealthCheckResult {
 /// Overall health status
 #[derive(Clone, Debug)]
 pub struct HealthStatus {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub healthy: bool,
     pub checks: Vec<HealthCheckResult>,
     pub overall_score: f64, // 0-100
@@ -138,6 +141,7 @@ impl HealthStatus {
             .any(|c| !c.passed && c.severity == Severity::Critical)
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn has_errors(&self) -> bool {
         self.checks
             .iter()
@@ -336,12 +340,14 @@ impl HealthCheck for ErrorRateHealthCheck {
 }
 
 /// Check response time degradation
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ResponseTimeHealthCheck {
     baseline: Option<Duration>,
     degradation_threshold: f64, // multiplier
 }
 
 impl ResponseTimeHealthCheck {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(degradation_threshold: f64) -> Self {
         Self {
             baseline: None,
@@ -518,6 +524,7 @@ impl HealthMonitor {
         status
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn latest_status(&self) -> Option<&HealthStatus> {
         self.history.last()
     }

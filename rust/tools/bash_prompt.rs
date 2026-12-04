@@ -1,4 +1,4 @@
-//! The Bash tool's model-facing description: a port of `getSimplePrompt()`
+﻿//! The Bash tool's model-facing description: a port of `getSimplePrompt()`
 //! (`src/tools/BashTool/prompt.ts:275-369`) and the git section it appends
 //! (`getCommitAndPRInstructions()`, `:42-161`).
 //!
@@ -70,6 +70,7 @@ pub fn session_model() -> Option<String> {
 
 /// Production path: the same attribution texts `/commit` and `/commit-push-pr`
 /// embed, substituted at both commit-trailer sites and the PR HEREDOC.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn description() -> String {
     let model = session_model();
     let texts = attribution_texts_for_prompt(model.as_deref());
@@ -125,6 +126,7 @@ fn function_description(
 /// The attribution-injecting renderer used by [`description`]. Tests use
 /// [`description_with_git_gate`] so the user's real settings cannot decide
 /// whether the git section exists.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn description_with_attribution(
     commit_attribution: &str,
     pr_attribution: &str,

@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/utils/computerUse/escHotkey.ts`.
 //!
 //! A global Escape-to-abort. While registered, Escape is consumed system-wide,
@@ -172,6 +172,7 @@ impl EscHotkey {
     /// Returns false when nothing is registered. Production never calls this;
     /// the tests use it to prove the abort callback is the one that was passed
     /// in, and that it survives registration.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn fire_escape(&self) -> bool {
         // Clone then drop the guard before calling: `std::sync::Mutex` is not
         // reentrant, and the callback is free to call back into this type (the

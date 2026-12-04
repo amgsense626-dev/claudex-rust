@@ -1,4 +1,4 @@
-
+﻿
 //! Streaming tool executor: the port of
 //! `src/services/tools/StreamingToolExecutor.ts` (530 lines).
 //!
@@ -583,6 +583,7 @@ impl<A> StreamingToolExecutor<A> {
     /// report progress either through [`ToolStart`]-time pushes like this one or
     /// through [`Completion::progress`]. Both land in the same queue and are
     /// yielded before results.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn push_progress(&mut self, message: ProgressMessage) {
         if let Some(tool) = self
             .tools

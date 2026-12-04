@@ -1,4 +1,4 @@
-//! Optional tool-use batch labels on the active provider's endpoint.
+﻿//! Optional tool-use batch labels on the active provider's endpoint.
 //!
 //! Spec: `src/services/toolUseSummary/toolUseSummaryGenerator.ts` (112 physical
 //! lines), called from `src/query.ts:1469`.
@@ -93,6 +93,7 @@ pub const JSON_PREVIEW_MAX_UNITS: usize = 300;
 pub const ASSISTANT_CONTEXT_MAX_UNITS: usize = 200;
 
 /// Legacy's advisory error ID, `src/constants/errorIds.ts:15`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const E_TOOL_USE_SUMMARY_GENERATION_FAILED: u32 = 344;
 
 /// The `querySource` tag legacy passes to `queryHaiku`,
@@ -109,6 +110,7 @@ pub enum Serialized<'a> {
     Value(&'a Value),
     /// Use these bytes verbatim, truncated as usual. Preserves legacy's
     /// insertion order; use it when the raw provider substring is at hand.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Preformatted(&'a str),
     /// Legacy `undefined`, whose `JSON.stringify` returns `undefined` and so
     /// makes the `str.length` read throw into `'[unable to serialize]'`

@@ -1,4 +1,4 @@
-//! Prompt-editor handoff from `src/utils/promptEditor.ts`.
+﻿//! Prompt-editor handoff from `src/utils/promptEditor.ts`.
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -340,6 +340,7 @@ fn create_prompt_file(temp_dir: &Path, content: &str) -> Result<tempfile::TempPa
 
 /// This is the production path called by the TUI, not a test-only launcher.
 /// Tests explicitly pass a fixture editor; they never inspect the user's env.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn edit_prompt(
     editor: Option<&Editor>,
     current: &str,

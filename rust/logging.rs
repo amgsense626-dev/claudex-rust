@@ -1,4 +1,4 @@
-
+﻿
 //! Comprehensive logging management system for claudex terminal.
 //!
 //! Features:
@@ -41,6 +41,7 @@ pub enum LogLevel {
 }
 
 impl LogLevel {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(&self) -> &'static str {
         match self {
             LogLevel::Trace => "TRACE",
@@ -107,6 +108,7 @@ impl LogEntry {
     }
 
     /// Check if entry matches filter criteria.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn matches_filter(&self, filter: &LogFilter) -> bool {
         // Level filter
         if let Some(min_level) = filter.min_level {
@@ -159,6 +161,7 @@ impl LogEntry {
 
 /// Filter criteria for log searching.
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct LogFilter {
     pub min_level: Option<LogLevel>,
     pub keyword: Option<String>,
@@ -224,6 +227,7 @@ impl LoggingSystem {
     }
 
     /// Initialize log file output.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn init_file_logging(&self, log_dir: &Path) -> io::Result<()> {
         let mut state = self.state.lock();
 

@@ -1,4 +1,4 @@
-
+﻿
 //! Analytics service — event metadata types, sink routing and gating.
 //!
 //! Port of the dependency-free parts of `src/services/analytics/`:
@@ -78,6 +78,7 @@ use std::collections::VecDeque;
 /// `AnalyticsMetadata_I_VERIFIED_THIS_IS_NOT_CODE_OR_FILEPATHS` is a
 /// type-level `never` upstream and carries no runtime meaning, so it is not
 /// ported — the contract it enforces is documented here instead.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type LogEventMetadata = Map<String, Value>;
 
 /// Strips the `_PROTO_*` keys a payload carries for the privileged 1P
@@ -88,6 +89,7 @@ pub type LogEventMetadata = Map<String, Value>;
 /// Rust signature takes by value, which makes that identity observable only
 /// through `Cow`. Taking and returning an owned `Value` keeps the call sites
 /// simple and is behaviourally identical for every caller in `sink.ts`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn strip_proto_fields(metadata: Value) -> Value {
     let Some(obj) = metadata.as_object() else {
         return metadata;
@@ -108,6 +110,7 @@ pub fn strip_proto_fields(metadata: Value) -> Value {
 /// excludes free-form content, but callers can still pass a string by mistake;
 /// this is the sink-side backstop that keeps credentials, prompts, file bodies,
 /// terminal controls, and home paths out of a queued record.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn redact_analytics_metadata(metadata: &LogEventMetadata) -> LogEventMetadata {
     match crate::error_log::redact_json_for_log(&Value::Object(metadata.clone())) {
         Value::Object(redacted) => redacted,
@@ -170,12 +173,14 @@ fn present(value: Option<String>) -> bool {
 }
 
 /// `isTelemetryDisabled` — true at *both* restricted levels.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_telemetry_disabled(env: &dyn Fn(&str) -> Option<String>) -> bool {
     get_privacy_level(env) != PrivacyLevel::Default
 }
 
 /// `isAnalyticsDisabled` from `config.ts`: test env, any third-party cloud
 /// provider, or a telemetry opt-out.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_analytics_disabled(env: &dyn Fn(&str) -> Option<String>) -> bool {
     if env("NODE_ENV").as_deref() == Some("test") {
         return true;
@@ -197,6 +202,7 @@ pub fn is_analytics_disabled(env: &dyn Fn(&str) -> Option<String>) -> bool {
 /// Deliberately **not** the same predicate as [`is_analytics_disabled`]: the
 /// survey is a local prompt with no transcript data, so Bedrock/Vertex/Foundry
 /// do not suppress it. Conflating the two was the tempting simplification.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_feedback_survey_disabled(env: &dyn Fn(&str) -> Option<String>) -> bool {
     env("NODE_ENV").as_deref() == Some("test") || is_telemetry_disabled(env)
 }
@@ -253,15 +259,18 @@ pub fn get_essential_traffic_only_reason(
 
 /// `local-agent` — the Cowork/agent entrypoint (`metadata.ts:106`). It has no
 /// ZDR concept, so every MCP name is loggable there.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const LOCAL_AGENT_ENTRYPOINT: &str = "local-agent";
 
 /// `claudeai-proxy` (`metadata.ts:109`): claude.ai-proxied connectors are
 /// official by construction because they come from claude.ai's own server list.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLAUDEAI_PROXY_MCP_SERVER_TYPE: &str = "claudeai-proxy";
 
 /// The process globals the two MCP-detail predicates read, injected as one
 /// value so the sink and its tests do not touch process globals.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ToolDetailsGate<'a> {
     /// `process.env.CLAUDE_CODE_ENTRYPOINT`.
     pub entrypoint: Option<&'a str>,
@@ -291,6 +300,7 @@ impl<'a> Default for ToolDetailsGate<'a> {
 /// `feature('CHICAGO_MCP')` for this build. One named source for the
 /// production value, so the reserved set below cannot disagree with the rest
 /// of the computer-use surface.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn chicago_mcp_feature_enabled() -> bool {
     crate::skills::build_feature_enabled("CHICAGO_MCP")
 }
@@ -298,6 +308,7 @@ pub fn chicago_mcp_feature_enabled() -> bool {
 /// `BUILTIN_MCP_SERVER_NAMES` contents for a `CHICAGO_MCP` build
 /// (`metadata.ts:129-137`). These are first-party servers whose names are
 /// fixed reserved strings, so logging them is not PII.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CHICAGO_MCP_BUILTIN_SERVER_NAMES: &[&str] =
     &[crate::computer_use::common::COMPUTER_USE_MCP_SERVER_NAME];
 
@@ -307,6 +318,7 @@ pub const CHICAGO_MCP_BUILTIN_SERVER_NAMES: &[&str] =
 /// `computer-use` name reservation (`main.tsx:1483`, `config.ts:641`) is
 /// itself gated: without the feature a user can configure a `computer-use`
 /// server of their own, and its name must stay sanitized.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn builtin_mcp_server_names(chicago_mcp_feature: bool) -> &'static [&'static str] {
     if chicago_mcp_feature {
         CHICAGO_MCP_BUILTIN_SERVER_NAMES
@@ -316,12 +328,14 @@ pub fn builtin_mcp_server_names(chicago_mcp_feature: bool) -> &'static [&'static
 }
 
 /// `BUILTIN_MCP_SERVER_NAMES.has(serverName)`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_builtin_mcp_server_name(server_name: &str, chicago_mcp_feature: bool) -> bool {
     builtin_mcp_server_names(chicago_mcp_feature).contains(&server_name)
 }
 
 /// `extractMcpToolDetails`' return shape (`metadata.ts:176-206`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct McpToolDetails {
     /// `parts[1]` — the server segment.
     pub server_name: String,
@@ -330,6 +344,7 @@ pub struct McpToolDetails {
 }
 
 /// `extractMcpToolDetails` (`metadata.ts:176-206`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn extract_mcp_tool_details(tool_name: &str) -> Option<McpToolDetails> {
     if !tool_name.starts_with("mcp__") {
         return None;
@@ -354,10 +369,12 @@ pub fn extract_mcp_tool_details(tool_name: &str) -> Option<McpToolDetails> {
 /// then the official-URL registry. The registry lookup is fail-closed by
 /// [`crate::mcp_registry::is_official_mcp_url`]; an empty base URL never
 /// reaches it, matching JS's falsy `mcpServerBaseUrl &&`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_analytics_tool_details_logging_enabled(gate: &ToolDetailsGate<'_>) -> bool {
     is_analytics_tool_details_logging_enabled_with(gate, crate::mcp_registry::is_official_mcp_url)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_analytics_tool_details_logging_enabled_with(
     gate: &ToolDetailsGate<'_>,
     is_official_url: impl FnOnce(&str) -> bool,
@@ -381,6 +398,7 @@ fn is_analytics_tool_details_logging_enabled_with(
 ///
 /// A reserved built-in server name passes without consulting the transport or
 /// URL gate; otherwise the gate must open.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn mcp_tool_details_for_analytics(
     tool_name: &str,
     gate: &ToolDetailsGate<'_>,
@@ -388,6 +406,7 @@ pub fn mcp_tool_details_for_analytics(
     mcp_tool_details_for_analytics_with(tool_name, gate, crate::mcp_registry::is_official_mcp_url)
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn mcp_tool_details_for_analytics_with(
     tool_name: &str,
     gate: &ToolDetailsGate<'_>,
@@ -416,6 +435,7 @@ fn mcp_tool_details_for_analytics_with(
 /// `undefined`; a failed/needs-auth server likewise reports neither. With no
 /// matching connection the gate's own values are kept, which is the r146 sink
 /// seam for a caller that has no live registry.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn tool_use_mcp_metadata(
     tool_name: &str,
     connections: &[crate::mcp::McpServerConnection<'_>],
@@ -429,6 +449,7 @@ pub fn tool_use_mcp_metadata(
     )
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn tool_use_mcp_metadata_with(
     tool_name: &str,
     connections: &[crate::mcp::McpServerConnection<'_>],
@@ -480,6 +501,7 @@ fn tool_use_mcp_metadata_with(
 
 /// The `tengu_event_sampling_config` shape: event name -> `{ sample_rate }`
 /// with the rate in 0..=1. Events absent from the map log at 100%.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type EventSamplingConfig = Map<String, Value>;
 
 /// Outcome of a sampling decision, mirroring the legacy `number | null | 0`
@@ -487,6 +509,7 @@ pub type EventSamplingConfig = Map<String, Value>;
 /// bearing: `sink.ts` drops the event on the former and logs it without a
 /// `sample_rate` key on the latter.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SampleDecision {
     /// Returned `0` — rate configured at zero, or the coin flip missed. Drop.
     NotSampled,
@@ -502,6 +525,7 @@ pub enum SampleDecision {
 /// `roll` is the stand-in for `Math.random()`. Passing it in rather than
 /// calling a global RNG is what makes the probabilistic arm testable without
 /// flakiness, and it keeps this module free of a `rand` dependency.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_sample_event(
     event_name: &str,
     config: &EventSamplingConfig,
@@ -540,12 +564,14 @@ pub fn should_sample_event(
 
 /// The two sinks that can be killed independently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum SinkName {
     Datadog,
     FirstParty,
 }
 
 impl SinkName {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             SinkName::Datadog => "datadog",
@@ -556,6 +582,7 @@ impl SinkName {
 
 /// The GrowthBook config name behind the per-sink killswitch. Mangled
 /// ("frond boric") upstream on purpose; the string is the wire key.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SINK_KILLSWITCH_CONFIG_NAME: &str = "tengu_frond_boric";
 
 /// `isSinkKilled`. Takes the cached config value as an argument because
@@ -568,6 +595,7 @@ pub const SINK_KILLSWITCH_CONFIG_NAME: &str = "tengu_frond_boric";
 /// accessor guards on `!== undefined`, so a cached JSON `null` reaches here
 /// rather than falling back to `{}`. `null` is not `true`, so the sink stays
 /// alive — fail-open, as specified.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_sink_killed(sink: SinkName, cached_config: Option<&Value>) -> bool {
     cached_config
         .and_then(Value::as_object)
@@ -581,11 +609,13 @@ pub fn is_sink_killed(sink: SinkName, cached_config: Option<&Value>) -> bool {
 // ---------------------------------------------------------------------------
 
 /// The `tengu_log_datadog_events` GrowthBook gate name.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DATADOG_GATE_NAME: &str = "tengu_log_datadog_events";
 
 /// `DATADOG_ALLOWED_EVENTS` — the allow-list that keeps arbitrary event names
 /// off the Datadog bill. Anything outside this set is dropped before it ever
 /// reaches the batch.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DATADOG_ALLOWED_EVENTS: &[&str] = &[
     "chrome_bridge_connection_succeeded",
     "chrome_bridge_connection_failed",
@@ -634,6 +664,7 @@ pub const DATADOG_ALLOWED_EVENTS: &[&str] = &[
 ];
 
 /// `DATADOG_ALLOWED_EVENTS.has` — an exact, case-sensitive membership test.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn datadog_event_allowed(event_name: &str) -> bool {
     DATADOG_ALLOWED_EVENTS.contains(&event_name)
 }
@@ -641,6 +672,7 @@ pub fn datadog_event_allowed(event_name: &str) -> bool {
 /// `TAG_FIELDS` — the fields promoted into `ddtags` for dashboard filtering.
 /// The order is the wire order: `ddtags` is a comma-joined string, and a
 /// reordered list changes the bytes Datadog indexes.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TAG_FIELDS: &[&str] = &[
     "arch",
     "clientType",
@@ -682,6 +714,7 @@ pub fn camel_to_snake_case(input: &str) -> String {
 /// The `^(\d+\.\d+\.\d+-dev\.\d{8})\.t\d+\.sha[a-f0-9]+$` dev-version
 /// truncation, as a `LazyLock` because `regex` is already a workspace dep and
 /// hand-rolling the matcher would be a second implementation to keep honest.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 static DEV_VERSION_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"^(\d+\.\d+\.\d+-dev\.\d{8})\.t\d+\.sha[a-f0-9]+$")
         .expect("dev version regex is valid")
@@ -694,6 +727,7 @@ static DEV_VERSION_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::
 /// the pattern is anchored, so a version that differs anywhere falls through
 /// untouched. `2.0.53-dev.20251124.t173302.sha526cc6a` becomes
 /// `2.0.53-dev.20251124`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn truncate_dev_version(version: &str) -> String {
     DEV_VERSION_RE.replace(version, "${1}").into_owned()
 }
@@ -704,6 +738,7 @@ pub fn truncate_dev_version(version: &str) -> String {
 /// accepts a leading sign and stops at the first non-digit, so `"2000ms"`
 /// yields `2000`; a parse failure or a literal `0` then falls through to the
 /// default, which means **the interval cannot be configured to zero**.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_flush_interval_ms(raw: Option<&str>) -> u64 {
     match parse_int_prefix(raw.unwrap_or("")) {
         // A literal 0 parses fine but is falsy, so the `||` chain treats it
@@ -714,14 +749,17 @@ pub fn get_flush_interval_ms(raw: Option<&str>) -> u64 {
 }
 
 /// The `DEFAULT_FLUSH_INTERVAL_MS` from `datadog.ts`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_FLUSH_INTERVAL_MS: u64 = 15000;
 
 /// Batch size that forces an immediate flush (`MAX_BATCH_SIZE`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_BATCH_SIZE: usize = 100;
 
 /// `getTimeoutMs`-style JS `parseInt(str, 10)` over a prefix of ASCII digits
 /// with an optional sign, skipping leading whitespace. Returns `None` where
 /// JS returns `NaN`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn parse_int_prefix(input: &str) -> Option<u64> {
     let trimmed = input.trim_start_matches(js_whitespace);
     let (sign, digits) = match trimmed.as_bytes().first() {
@@ -745,6 +783,7 @@ fn parse_int_prefix(input: &str) -> Option<u64> {
 }
 
 /// `NUM_USER_BUCKETS`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const NUM_USER_BUCKETS: u64 = 30;
 
 /// `getUserBucket`: `parseInt(sha256(userId).hex.slice(0, 8), 16) % 30`.
@@ -752,6 +791,7 @@ pub const NUM_USER_BUCKETS: u64 = 30;
 /// Buckets let alerting count *users* impacted rather than *events* emitted,
 /// since a few retrying clients can dominate an event count. Hashing keeps
 /// the raw user id out of the analytics backend.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn user_bucket(user_id: &str) -> u64 {
     let digest = Sha256::digest(user_id.as_bytes());
     let prefix = u32::from_be_bytes(digest[..4].try_into().expect("sha256 yields >= 4 bytes"));
@@ -760,6 +800,7 @@ pub fn user_bucket(user_id: &str) -> u64 {
 
 /// A single serialised Datadog log record.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct DatadogLog {
     pub ddsource: String,
     pub ddtags: String,
@@ -777,6 +818,7 @@ pub struct DatadogLog {
 impl DatadogLog {
     /// Serialise the way `axios` would: `JSON.stringify` drops `undefined`
     /// valued keys, so an unset `env` disappears rather than becoming `null`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         let mut out = Map::new();
         out.insert("ddsource".into(), Value::String(self.ddsource.clone()));
@@ -800,6 +842,7 @@ impl DatadogLog {
 /// `process.env`, `getUserBucket()`'s memoized config). Injecting it is what
 /// lets the record builder be tested with no config file, no credentials and
 /// no network.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct DatadogContext<'a> {
     /// `getAPIProvider()`. Datadog only ever receives first-party events.
     pub api_provider: &'a str,
@@ -831,6 +874,7 @@ pub struct DatadogContext<'a> {
 /// queued. Legacy returns `void` and the reason is invisible; distinguishing
 /// them here costs nothing and makes the drop paths testable.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum TrackOutcome {
     /// `NODE_ENV !== 'production'` — the very first guard, before anything
     /// else is even consulted.
@@ -850,6 +894,7 @@ pub enum TrackOutcome {
 /// `initialized` is the `datadogInitialized` flag; legacy would lazily await
 /// `initializeDatadog()` when it is `None`, which is a network-side-effect
 /// decision the caller owns.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_datadog_record(
     event_name: &str,
     properties: &LogEventMetadata,
@@ -994,6 +1039,7 @@ pub fn build_datadog_record(
 /// strings. JS and Rust format floats identically for integers; for a
 /// non-integer JS drops a trailing `.0` that `{}` would keep, so route
 /// through that rule.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn value_to_js_string(value: &Value) -> String {
     match value {
         Value::String(s) => s.clone(),
@@ -1027,6 +1073,7 @@ fn value_to_js_string(value: &Value) -> String {
 /// empty map, which legacy would still deliver as an event with no
 /// metadata fields.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct RoutedEvent {
     pub event_name: String,
     /// Payload sent to Datadog — `_PROTO_*`-stripped when delivered.
@@ -1044,6 +1091,7 @@ pub struct RoutedEvent {
 /// the sampling decision dropped the event; a fully-gated-off pair of sinks
 /// still reports a (delivered-nowhere) route so callers can distinguish
 /// sampling drops from sink gating.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn route_event(
     event_name: &str,
     metadata: &LogEventMetadata,
@@ -1094,6 +1142,7 @@ pub fn route_event(
 /// state. Then an explicit in-session gate value; only when that is still
 /// unset does the previous-session cache get consulted, and a throw there
 /// means false.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_track_datadog(
     killed: bool,
     gate_state: Option<bool>,
@@ -1114,6 +1163,7 @@ pub fn should_track_datadog(
 
 /// An event logged before the sink attached.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct QueuedEvent {
     pub event_name: String,
     pub metadata: LogEventMetadata,
@@ -1126,6 +1176,7 @@ pub struct QueuedEvent {
 /// out of the critical path; the drain is a synchronous loop here because
 /// there is no event loop to yield to, and the ordering contract still holds.
 #[derive(Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EventQueue {
     events: VecDeque<QueuedEvent>,
     dropped_events: u64,
@@ -1134,11 +1185,13 @@ pub struct EventQueue {
 /// The pre-sink queue is a startup buffer, not durable storage. Keep the newest
 /// events and count evictions so a failure storm before attachment cannot grow
 /// memory without bound.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_QUEUED_EVENTS: usize = 1024;
 
 impl EventQueue {
     /// Returns `true` when the event was retained. At the cap the oldest event
     /// is evicted, preserving drain order for everything still in the queue.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn push(&mut self, event: QueuedEvent) -> bool {
         self.events.push_back(event);
         if self.events.len() > MAX_QUEUED_EVENTS {
@@ -1201,6 +1254,7 @@ impl EventQueue {
 /// which is what lets legacy call it from both the `preAction` hook (for
 /// subcommands) and `setup()` (for the default command) with no coordination.
 #[derive(Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SinkSlot<T> {
     sink: Option<T>,
 }
@@ -1208,6 +1262,7 @@ pub struct SinkSlot<T> {
 impl<T> SinkSlot<T> {
     /// Attach `new_sink`. Returns `false` — without touching the slot — if a
     /// sink is already attached.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn attach(&mut self, new_sink: T) -> bool {
         if self.sink.is_some() {
             return false;
@@ -1241,6 +1296,7 @@ impl<T> SinkSlot<T> {
 ///
 /// [`crate::telemetry`]: crate::telemetry::InertReason
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum InertReason {
     /// The outer sever, and the one that actually binds: `index.ts::logEvent`
     /// and `logEventAsync` have bodies of literally `void eventName; void
@@ -1265,6 +1321,7 @@ pub enum InertReason {
 /// Split out so [`dispatch_gate`]'s ordering is inspectable: telemetry's
 /// parity rests on its env gate being closed, and analytics' does not, so the
 /// two gates must not be expressed as one predicate.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn analytics_env_gate(env: &dyn Fn(&str) -> Option<String>) -> Result<(), InertReason> {
     if is_analytics_disabled(env) {
         Err(InertReason::AnalyticsDisabledByEnv)
@@ -1280,6 +1337,7 @@ pub fn analytics_env_gate(env: &dyn Fn(&str) -> Option<String>) -> Result<(), In
 /// below reads as a chain instead of dead code after an unconditional return.
 /// The value is a fact about this fork's source, not about the environment —
 /// `index.ts` returns before touching `sink`, so no env var changes this.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn legacy_dispatch_is_live() -> bool {
     false
 }
@@ -1292,6 +1350,7 @@ fn legacy_dispatch_is_live() -> bool {
 /// have delivered" for the default environment — which the bun probe confirms
 /// is in fact reachable as far as the env gate goes — and so would misattribute
 /// the silence to a setting nobody changed.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn dispatch_gate(env: &dyn Fn(&str) -> Option<String>) -> Result<(), InertReason> {
     if !legacy_dispatch_is_live() {
         return Err(InertReason::LegacyDispatchIsGutted);
@@ -1301,6 +1360,7 @@ pub fn dispatch_gate(env: &dyn Fn(&str) -> Option<String>) -> Result<(), InertRe
 
 /// What an emit attempt did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct EmitReport {
     /// Events handed to an attached sink. `0` in every reachable
     /// configuration of this fork — [`emit_event`] is the only place that can
@@ -1327,6 +1387,7 @@ pub struct EmitReport {
 /// the early `return` too, so legacy retains nothing — an event logged here is
 /// dropped, not deferred. [`EventQueue`] is ported for the routing logic it
 /// feeds, not as a buffer this entry point writes to.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) fn emit_event<T>(
     event: &QueuedEvent,
     slot: &SinkSlot<T>,

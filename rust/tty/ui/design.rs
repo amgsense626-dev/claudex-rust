@@ -1,4 +1,4 @@
-//! Shared visual rules for the inline TUI.
+﻿//! Shared visual rules for the inline TUI.
 //!
 //! The renderer keeps its low-level wrapping and paint machinery separate from
 //! these decisions. This module owns the breakpoints, horizontal rhythm and
@@ -52,11 +52,13 @@ pub(super) enum MessageRole {
     Assistant,
     Tool,
     Thinking,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Error,
     System,
 }
 
 impl MessageRole {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::User => "You",

@@ -1,4 +1,4 @@
-//! The `/skills` dialog, following doge's `SkillsMenu.tsx`.
+﻿//! The `/skills` dialog, following doge's `SkillsMenu.tsx`.
 //!
 //! The data and grouping come from [`crate::skills::collect_skill_panel_rows`],
 //! the same core that owns the legacy admission filter, source buckets,
@@ -26,6 +26,7 @@ pub const DISMISS_MESSAGE: &str = "Skills dialog dismissed";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkillsDialogOutcome {
     Redraw,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Select(String),
     Close,
 }
@@ -61,6 +62,7 @@ impl SkillsDialogState {
         self.len() == 0
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn selected_index(&self) -> Option<usize> {
         None
     }

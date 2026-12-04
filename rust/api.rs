@@ -1,4 +1,4 @@
-use std::{
+﻿use std::{
     collections::BTreeMap,
     fmt::Write as _,
     io::{IsTerminal, Read},
@@ -803,6 +803,7 @@ pub enum TurnStatus {
     Failed(String),
     Incomplete(String),
     TruncatedToolBatch,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Cancelled,
 }
 
@@ -1246,6 +1247,7 @@ impl ProviderAccounting {
     }
 
     /// Legacy `getTotalAPIDuration()` (`src/bootstrap/state.ts:570`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn api_duration_ms() -> u64 {
         Self::global().api_duration_ms.load(Ordering::Relaxed)
     }
@@ -2059,6 +2061,7 @@ impl CancellationToken {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum StreamEvent {
     Start,
     Raw(Value),
@@ -2178,6 +2181,7 @@ impl ProviderErrorKind {
 
     /// 429/529: the capacity classes the persistent-retry and fast-mode
     /// branches distinguish.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_capacity(self) -> bool {
         matches!(
             self,
@@ -2304,6 +2308,7 @@ pub fn classify_failure_kind(
 /// Legacy status split. 401/403 are authentication failures, 408/409/429 and
 /// every 5xx (including 529) are retryable, everything else is not. This is
 /// now a projection of [`classify_status_kind`], so there is one status table.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn classify_status(status: u16) -> ErrorClass {
     classify_status_kind(status, "").class()
 }
@@ -2465,6 +2470,7 @@ impl ProviderError {
         classify_status_kind(self.status, &self.message)
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn retryable(&self) -> bool {
         self.kind().retryable()
     }
@@ -3687,6 +3693,7 @@ impl std::fmt::Display for ProviderCancelled {
 impl std::error::Error for ProviderCancelled {}
 
 impl ProviderCancelled {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn kind(self) -> ProviderErrorKind {
         ProviderErrorKind::Cancelled
     }
@@ -4832,6 +4839,7 @@ impl ApiClient {
     /// one. Legacy reads exactly this value when it decides which token to
     /// refresh (`src/services/api/withRetry.ts:245`:
     /// `getClaudeAIOAuthTokens()?.accessToken`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn oauth_access_token(&self) -> Option<String> {
         self.auth_refresh
             .as_ref()
@@ -9761,6 +9769,7 @@ impl FrameSource {
     }
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 struct StreamState {
     kind: ProviderKind,
     text: String,
@@ -9770,6 +9779,7 @@ struct StreamState {
 }
 
 impl StreamState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn is_complete_at_eof(&self) -> bool {
         self.complete || self.chat_finish.is_some()
     }
@@ -10043,17 +10053,22 @@ fn parse_response(kind: ProviderKind, text: &str) -> Result<String> {
 // session-ingress or teleport server exists in this environment.
 
 /// `MAX_RETRIES` (`sessionIngress.ts:25`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SESSION_INGRESS_MAX_RETRIES: usize = 10;
 /// `BASE_DELAY_MS` (`sessionIngress.ts:26`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SESSION_INGRESS_BASE_DELAY_MS: u64 = 500;
 /// `MAX_PAGES` (`sessionIngress.ts:311`): 1000 events/page × 100 pages.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TELEPORT_MAX_PAGES: usize = 100;
 /// `TELEPORT_PAGE_LIMIT` — `limit: 1000` (`sessionIngress.ts:314`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TELEPORT_PAGE_LIMIT: usize = 1000;
 
 /// The HTTP reply reduced to what the ingress logic reads. `body` is the
 /// parsed JSON when the payload is JSON, otherwise `Value::String(text)`.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct IngressResponse {
     pub status: u16,
     pub headers: BTreeMap<String, String>,
@@ -10063,6 +10078,7 @@ pub struct IngressResponse {
 impl IngressResponse {
     /// Header lookup is case-insensitive, matching axios's lowercased
     /// `response.headers`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -10074,6 +10090,7 @@ impl IngressResponse {
 /// The transport seam for the admission side of session persistence. Every
 /// method is synchronous like the rest of this port; the async runtime that
 /// legacy uses (`sequential`) is not needed because one append is one call.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait SessionIngressTransport: Send + Sync {
     fn put_json(
         &self,
@@ -10094,8 +10111,10 @@ pub trait SessionIngressTransport: Send + Sync {
 /// The production transport: blocking reqwest, 20 s timeout (legacy's
 /// `fetchSessionLogsFromUrl` timeout, `sessionIngress.ts:428`).
 #[derive(Clone, Copy, Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ReqwestIngressTransport;
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn ingress_client() -> &'static Client {
     static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -10108,6 +10127,7 @@ fn ingress_client() -> &'static Client {
     })
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn read_ingress_response(response: Response) -> std::result::Result<IngressResponse, String> {
     let status = response.status().as_u16();
     let headers = response
@@ -10189,6 +10209,7 @@ pub fn oauth_headers(access_token: &str) -> BTreeMap<String, String> {
 }
 
 /// `sessionIngress.ts:205-208` plus `x-organization-uuid`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn session_ingress_headers(session_token: &str) -> BTreeMap<String, String> {
     let mut headers = BTreeMap::new();
     headers.insert("Authorization".into(), format!("Bearer {session_token}"));
@@ -10196,6 +10217,7 @@ pub fn session_ingress_headers(session_token: &str) -> BTreeMap<String, String> 
     headers
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn teleport_headers(access_token: &str, org_uuid: &str) -> BTreeMap<String, String> {
     let mut headers = oauth_headers(access_token);
     headers.insert("x-organization-uuid".into(), org_uuid.to_owned());
@@ -10205,11 +10227,13 @@ fn teleport_headers(access_token: &str, org_uuid: &str) -> BTreeMap<String, Stri
 /// Module-level `lastUuidMap` (`sessionIngress.ts:23`), plus legacy's
 /// `clearSession`/`clearAllSessions` effects.
 #[derive(Debug, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionIngressState {
     last_uuid: BTreeMap<String, String>,
 }
 
 impl SessionIngressState {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self::default()
     }
@@ -10242,6 +10266,7 @@ impl SessionIngressState {
 
 /// `Math.min(BASE_DELAY_MS * Math.pow(2, attempt - 1), 8000)`
 /// (`sessionIngress.ts:178`). `attempt` is 1-based.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn session_ingress_retry_delay_ms(attempt: usize) -> u64 {
     let exponent = attempt.saturating_sub(1).min(10) as u32;
     (SESSION_INGRESS_BASE_DELAY_MS * 2u64.pow(exponent)).min(8000)
@@ -10249,6 +10274,7 @@ pub fn session_ingress_retry_delay_ms(attempt: usize) -> u64 {
 
 /// `findLastUuid` (`sessionIngress.ts:491-497`): walk backward for the last
 /// entry whose `uuid` is truthy (a non-empty string).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn find_last_uuid(logs: &[Value]) -> Option<String> {
     logs.iter()
         .rev()
@@ -10266,6 +10292,7 @@ pub fn find_last_uuid(logs: &[Value]) -> Option<String> {
 /// Returns `Ok(Some(entries))` for 200, `Ok(Some([]))` for a 404 (no logs yet),
 /// `Ok(None)` for an invalid shape or an operational failure, and `Err` with
 /// the login text for 401 (legacy throws, and its callers surface that).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn fetch_session_logs_from_url(
     transport: &dyn SessionIngressTransport,
     url: &str,
@@ -10298,6 +10325,7 @@ pub fn fetch_session_logs_from_url(
 ///
 /// `entry` must carry a `uuid`; legacy reads `entry.uuid` on every success
 /// path, so an entry without one cannot advance the chain.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn append_session_log_with(
     transport: &dyn SessionIngressTransport,
     state: &mut SessionIngressState,
@@ -10388,6 +10416,7 @@ pub fn append_session_log_with(
 /// caller's (legacy reads `getSessionIngressAuthToken()` here); a missing token
 /// means "do not call the API", which the caller expresses by not invoking
 /// this function.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn append_session_log(
     transport: &dyn SessionIngressTransport,
     state: &mut SessionIngressState,
@@ -10414,6 +10443,7 @@ pub fn append_session_log(
 
 /// `getSessionLogs` (`sessionIngress.ts:217-240`): on success, adopt the last
 /// entry's uuid so the next append continues the chain.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_session_logs(
     transport: &dyn SessionIngressTransport,
     state: &mut SessionIngressState,
@@ -10437,6 +10467,7 @@ pub fn get_session_logs(
 
 /// `getSessionLogsViaOAuth` (`sessionIngress.ts:246-259`): the Sessions API
 /// variant used for teleporting a session, with its own base URL.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_session_logs_via_oauth(
     transport: &dyn SessionIngressTransport,
     state: &mut SessionIngressState,
@@ -10463,6 +10494,7 @@ pub fn get_session_logs_via_oauth(
 /// transcript entry, and a null payload is skipped. 404 on page 0 is the
 /// ambiguous "not deployed / not backfilled" case and returns `Ok(None)`; a
 /// later 404 returns the pages already collected. 401 is the login error.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_teleport_events(
     transport: &dyn SessionIngressTransport,
     session_id: &str,
@@ -10533,11 +10565,13 @@ pub fn get_teleport_events(
 // interactive wiring lives in `commands.rs`, outside this lane.
 
 /// `CACHE_EXPIRATION_MS` (`referral.ts:21`): 24 hours.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const REFERRAL_CACHE_EXPIRATION_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// `shouldCheckForPasses` (`referral.ts:71-77`): an organization UUID, a
 /// Claude.ai subscription, and the **max** plan. `organizationUuid` is tested
 /// for JS truthiness, so an empty string does not qualify.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn should_check_for_passes(
     organization_uuid: Option<&str>,
     is_claude_ai_subscriber: bool,
@@ -10549,6 +10583,7 @@ pub fn should_check_for_passes(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct PassesCacheStatus {
     pub eligible: bool,
     pub needs_refresh: bool,
@@ -10560,6 +10595,7 @@ pub struct PassesCacheStatus {
 /// `cached` is the org's `{ eligible, timestamp }` entry. A missing entry means
 /// "eligible: false, needs refresh: true, no cache"; a stale entry still
 /// reports its cached `eligible` value while asking for a refresh.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn passes_cache_status(
     should_check: bool,
     cached: Option<(bool, u64)>,
@@ -10587,6 +10623,7 @@ pub fn passes_cache_status(
 }
 
 /// `CURRENCY_SYMBOLS` (`referral.ts:128-137`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CURRENCY_SYMBOLS: [(&str, &str); 8] = [
     ("USD", "$"),
     ("EUR", "\u{20ac}"),
@@ -10606,6 +10643,7 @@ pub const CURRENCY_SYMBOLS: [(&str, &str); 8] = [
 /// * a missing amount is `NaN` and prints as `NaN`, not `0`;
 /// * a whole amount prints without decimals (`$10`), anything else with two
 ///   (`$12.50`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn format_credit_amount(currency: Option<&str>, amount_minor_units: Option<f64>) -> String {
     let symbol = match currency {
         Some(currency) => CURRENCY_SYMBOLS
@@ -10635,6 +10673,7 @@ pub fn format_credit_amount(currency: Option<&str>, amount_minor_units: Option<f
 
 /// The org's `passesEligibilityCache[orgId]` entry (`referral.ts:105-106`,
 /// `:153-155`, `:164-166`), read from the legacy config document.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn cached_passes_entry<'a>(config: &'a Value, organization_uuid: &str) -> Option<&'a Value> {
     config.get("passesEligibilityCache")?.get(organization_uuid)
 }
@@ -21036,6 +21075,7 @@ mod mtls_tests {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdminRequestType {
     LimitIncrease,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     SeatUpgrade,
 }
 
@@ -21052,6 +21092,7 @@ impl AdminRequestType {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdminRequestStatus {
     Pending,
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Approved,
     Dismissed,
 }

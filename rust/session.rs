@@ -1,4 +1,4 @@
-use std::{
+﻿use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     fs,
@@ -52,16 +52,23 @@ pub const MAX_SESSION_ID_LENGTH: usize = 128;
 // --- legacy `src/services/compact/autoCompact.ts` thresholds (tokens) ------
 
 /// Reserved output budget for a compact summary (`MAX_OUTPUT_TOKENS_FOR_SUMMARY`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_OUTPUT_TOKENS_FOR_SUMMARY: u64 = 20_000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const AUTOCOMPACT_BUFFER_TOKENS: u64 = 13_000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const WARNING_THRESHOLD_BUFFER_TOKENS: u64 = 20_000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const ERROR_THRESHOLD_BUFFER_TOKENS: u64 = 20_000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MANUAL_COMPACT_BUFFER_TOKENS: u64 = 3_000;
 /// Stop retrying auto-compact after this many consecutive failures.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES: u32 = 3;
 /// Content of the legacy `createCompactBoundaryMessage` system marker.
 pub const COMPACT_BOUNDARY_CONTENT: &str = "Conversation compacted";
 /// Content of the legacy `createMicrocompactBoundaryMessage` system marker.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MICROCOMPACT_BOUNDARY_CONTENT: &str = "Context microcompacted";
 /// Legacy `ERROR_MESSAGE_NOT_ENOUGH_MESSAGES`
 /// (`src/services/compact/compact.ts:225`): the user-visible error when there
@@ -72,6 +79,7 @@ pub const ERROR_MESSAGE_NOT_ENOUGH_MESSAGES: &str = "Not enough messages to comp
 /// (`src/utils/sessionStart.ts:29-36`): the last truthy `initialUserMessage` a
 /// SessionStart hook emitted, consumed once by the first turn.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SessionStartInitialMessage {
     pending: Option<String>,
 }
@@ -79,6 +87,7 @@ pub struct SessionStartInitialMessage {
 impl SessionStartInitialMessage {
     /// The assignment in legacy's hook loop: an empty message is falsy there
     /// (`if (hookResult.initialUserMessage)`), so it does not overwrite.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn record(&mut self, message: impl Into<String>) {
         let message = message.into();
         if !message.is_empty() {
@@ -834,6 +843,7 @@ pub fn group_messages_by_api_round(messages: &[Message]) -> Vec<(usize, usize)> 
 
 /// Legacy `getEffectiveContextWindowSize`: context window minus the reserved
 /// summary output budget, optionally capped by an operator override.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn effective_context_window_size(
     context_window: u64,
     max_output_tokens: u64,
@@ -848,6 +858,7 @@ pub fn effective_context_window_size(
 }
 
 /// Legacy `getAutoCompactThreshold`, including the percentage override.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn auto_compact_threshold(
     context_window: u64,
     max_output_tokens: u64,
@@ -868,6 +879,7 @@ pub fn auto_compact_threshold(
 
 /// Legacy `calculateTokenWarningState` result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct TokenWarningState {
     pub percent_left: i64,
     pub is_above_warning_threshold: bool,
@@ -877,6 +889,7 @@ pub struct TokenWarningState {
 }
 
 /// Legacy `calculateTokenWarningState`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn calculate_token_warning_state(
     token_usage: u64,
     context_window: u64,
@@ -1071,6 +1084,7 @@ pub struct BranchFork {
     pub session: Session,
     /// Effective custom title (`<arg ?? firstPrompt> (Branch[ N])`), also
     /// stored as the branch session's `name`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub title: String,
     /// Legacy `firstPrompt` of the branch conversation: the first user turn,
     /// single-lined and cut to 100 units (`deriveFirstPrompt`).
@@ -1541,6 +1555,7 @@ impl Session {
     /// retaining the newest visible messages and any lossless rich blocks that
     /// belong to them. The prefix must leave at least one message after it and
     /// must not consume the leading system prompt.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn compact_to(&mut self, prefix_count: usize, summary: impl Into<String>) -> Result<()> {
         let summary = summary.into();
         if summary.trim().is_empty() {
@@ -2314,6 +2329,7 @@ pub fn transcript_stats_from_jsonl(
 /// No dedupe, no block parsing, no uuid synthesis — this is the raw array legacy's
 /// two count functions walk. The typed `session_jsonl::parse_transcript` is NOT a
 /// substitute for the reasons in [`transcript_stats`]'s reader note.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_transcript_jsonl(jsonl: &str) -> Vec<Value> {
     parse_transcript_jsonl_with_stats(jsonl).0
 }
@@ -2804,6 +2820,7 @@ pub fn boundary_entry(
 /// Build the legacy `isCompactSummary` user entry that carries the summary
 /// without a chain link. Prefer [`summary_entry_after`] for entries that follow
 /// a compact boundary.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn summary_entry(text: &str) -> TranscriptEntry {
     summary_entry_after(None, text)
 }
@@ -3360,6 +3377,7 @@ pub fn merge_assistant_siblings_for_resume(history: Vec<RichMessage>) -> Vec<Ric
 }
 
 /// The history legacy hands `normalizeMessagesForAPI` after a resume.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn legacy_resume_replay(history: Vec<RichMessage>) -> Vec<RichMessage> {
     let mut history = history;
     strip_resume_only_reminders(&mut history);
@@ -3367,6 +3385,7 @@ pub fn legacy_resume_replay(history: Vec<RichMessage>) -> Vec<RichMessage> {
 }
 
 /// `joinTextAtSeam` (`src/utils/messages.ts:2505-2515`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn join_text_at_seam(a: &[ContentBlock], b: &[ContentBlock]) -> Vec<ContentBlock> {
     let mut content = a.to_vec();
     if matches!(
@@ -3398,6 +3417,7 @@ fn hoist_tool_results_local(content: Vec<ContentBlock>) -> Vec<ContentBlock> {
 /// puts the skills reminder inside the tool_result content, ahead
 /// of the new prompt (PROTO-017). A non-reminder text block (the user's real
 /// prompt) stays a sibling.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn smoosh_system_reminder_siblings(message: &mut RichMessage) {
     if message.role != "user" {
         return;
@@ -3445,6 +3465,7 @@ fn smoosh_system_reminder_siblings(message: &mut RichMessage) {
 
 /// `normalizeMessagesForAPI`'s user-turn merge, including the reminder smoosh
 /// legacy applies after merging (`messages.ts:2187-2195`, `:2337`, `:1821`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn legacy_merge_user_turns(history: Vec<RichMessage>) -> Vec<RichMessage> {
     let mut out: Vec<RichMessage> = Vec::with_capacity(history.len());
     for message in history {
@@ -3469,6 +3490,7 @@ pub fn legacy_merge_user_turns(history: Vec<RichMessage>) -> Vec<RichMessage> {
 /// FIRST, then the human prompt (`normalizeMessagesForAPI`'s attachment arm
 /// merges each rendered attachment ahead of the message that triggered the
 /// turn; PROTO-016/017 captured `[skills, "second"]`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn legacy_resume_new_user_blocks(skills: Option<&str>, prompt: &str) -> Vec<ContentBlock> {
     let mut blocks = Vec::with_capacity(2);
     if let Some(text) = skills {
@@ -4373,6 +4395,7 @@ impl SessionLocator {
     /// Finds the newest Rust-native session owned by the current directory.
     /// Older records without cwd remain loadable by explicit ID, but do not
     /// silently cross project boundaries in --continue discovery.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn latest(&self) -> Result<Option<(bool, Session)>> {
         let cwd =
             std::env::current_dir().context("could not determine current project directory")?;
@@ -4683,6 +4706,7 @@ impl SessionStore {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn latest(&self) -> Result<Option<Session>> {
         self.latest_matching(None)
     }

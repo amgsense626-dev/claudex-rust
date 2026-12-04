@@ -1,4 +1,4 @@
-
+﻿
 //! Port of `src/utils/memoryFileDetection.ts` (289 L) plus
 //! `src/tools/BashTool/commentLabel.ts` (13 L).
 //!
@@ -380,11 +380,13 @@ pub fn is_auto_mem_file(env: &MemoryDetectionEnv, path: &str) -> bool {
 /// `memoryScopeForPath` (`memoryFileDetection.ts:106-114`). The team directory
 /// is a subdirectory of memdir, so team must be checked first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum MemoryScope {
     Personal,
     Team,
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn memory_scope_for_path(env: &MemoryDetectionEnv, path: &str) -> Option<MemoryScope> {
     if let Some(team) = &env.team {
         if team.contains(&to_comparable(path, env.windows), env.windows) {

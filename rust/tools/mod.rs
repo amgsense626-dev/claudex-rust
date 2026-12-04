@@ -1,4 +1,4 @@
-//! Protocol-neutral tool definitions, calls, results and the local executor.
+﻿//! Protocol-neutral tool definitions, calls, results and the local executor.
 //!
 //! This module deliberately does not know about CLI options, providers, hooks,
 //! or prompts. It owns:
@@ -292,6 +292,7 @@ impl ToolDefinition {
     }
 
     /// Provider adapters can encode this stable definition for their wire format.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_json(&self) -> Value {
         json!({
             "name": self.name,
@@ -418,6 +419,7 @@ impl ToolResult {
     /// Only `Read` of an image uses this today. `summary` is the truthful text
     /// kept in `content` for the readers that cannot render blocks (transcript,
     /// `--output-format json`, the TUI).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn blocks(id: impl Into<String>, summary: impl Into<String>, blocks: Vec<Value>) -> Self {
         Self {
             id: id.into(),
@@ -667,6 +669,7 @@ pub fn is_parallel_batchable(name: &str) -> bool {
 /// `true` with the comment "delegates permission checks to its underlying
 /// tools", and `checkPermissions` (`:1281-1297`) allows every spawn in a
 /// non-ant build.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_read_only(name: &str) -> bool {
     let name = canonical_tool_name(name);
     matches!(
@@ -699,6 +702,7 @@ pub fn is_read_only(name: &str) -> bool {
 /// Takes a canonical name. A call name from the model may be an alias
 /// ([`canonical_tool_name`]); the executor resolves it before dispatch, and a
 /// caller routing by raw name should resolve it here too.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_read_only_call(name: &str, input: &Value) -> bool {
     match canonical_tool_name(name) {
         CONFIG_TOOL_NAME => config_tool::is_read_only(input),
@@ -826,6 +830,7 @@ fn powershell_read_only_auto_allow_with_parsed(
 /// one turn. It is *not* in [`is_parallel_batchable`], because a run mutates
 /// this executor (the background-task registry, the roster memo) and a fork's
 /// child handle could not be reaped by the owner.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_concurrency_safe(name: &str) -> bool {
     let name = canonical_tool_name(name);
     matches!(
@@ -995,6 +1000,7 @@ impl<'a> BashPermissionSeams<'a> {
 pub enum AutoModeVerdict {
     /// `shouldBlock === false`: the action may proceed
     /// (`permissions.ts:914-926`). `reason` is the classifier's own reason.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Allow { reason: &'static str },
     /// `shouldBlock === true` with a reason (`permissions.ts:903-911`).
     Blocked { reason: &'static str },
@@ -1238,6 +1244,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
 /// off. The 28-entry contract this keeps is pinned by
 /// `advertised_set::definitions_advertises_exactly_the_full_built_in_table`;
 /// it is the ToolSearch-less projection above, not a session verdict.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn definitions_with_swarms(swarms_enabled: bool) -> Vec<ToolDefinition> {
     definitions_with_swarms_and_tool_search(swarms_enabled, false)
 }
@@ -2835,6 +2842,7 @@ pub fn definitions_for_tools() -> Vec<ToolDefinition> {
 }
 
 /// JSON definitions retained for callers of the original internal API.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn schemas() -> Vec<Value> {
     definitions().iter().map(ToolDefinition::as_json).collect()
 }
@@ -2963,6 +2971,7 @@ pub fn is_builtin_tool(name: &str) -> bool {
 
 /// `HOOK_TIMING_DISPLAY_THRESHOLD_MS` (`toolExecution.ts:134`): the total
 /// hook duration above which the inline timing summary is shown.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const HOOK_TIMING_DISPLAY_THRESHOLD_MS: u64 = 500;
 
 /// `classifyToolError` (`toolExecution.ts:150-171`): a telemetry-safe tag for a
@@ -2994,6 +3003,7 @@ pub fn classify_tool_error(error: Option<&anyhow::Error>) -> String {
 
 /// `getErrnoCode` (`errors.ts:128-133`) for [`std::io::ErrorKind`]: the Node
 /// `code` string of the errno families a tool can hit.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn errno_code(error: &std::io::Error) -> Option<&'static str> {
     use std::io::ErrorKind;
     Some(match error.kind() {
@@ -3030,6 +3040,7 @@ pub fn is_tool_search_tool_available<'a>(names: impl IntoIterator<Item = &'a str
 /// [`searchable_tool`] takes), `tool_search_enabled` is
 /// [`tool_search_enabled_for_session`] or an explicit session verdict, and
 /// `discovered` is `extractDiscoveredToolNames(messages)` (`toolSearch.ts:545`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn build_schema_not_sent_hint(
     tool_name: &str,
     deferred: bool,
@@ -3229,6 +3240,7 @@ impl LocalTools {
     /// An executor whose file-backed session state (task list, teams, `Config`)
     /// lives under an explicit home. Tests and any caller that wants an
     /// isolated state directory use this instead of the ambient home.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new_with_config_home(
         root: &Path,
         additional: &[PathBuf],
@@ -4769,10 +4781,12 @@ fn definition_named(name: &str) -> Option<ToolDefinition> {
 pub mod orphan_audit {
     /// Files present at HEAD with no `mod` declaration in `tools/mod.rs` and
     /// no non-marker caller, by classification.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const LEGACY_GATED_PARK: &[&str] = &["bash_sandbox_gate"];
     /// Registered via `#[path]` elsewhere; recorded, not re-registered.
     pub const WIRED_VIA_PATH: &[&str] = &["powershell_readonly_corpus"];
     /// No file in the tree at all; gated off in legacy (`src/tools.ts`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const NO_LEGACY_CONSUMER: &[&str] = &[
         "brief_tool",
         "discover_skills",

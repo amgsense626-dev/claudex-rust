@@ -1,4 +1,4 @@
-//! `/logs` — the read-only diagnostic log pane.
+﻿//! `/logs` — the read-only diagnostic log pane.
 //!
 //! The process keeps two log surfaces that until this module had no UI at all:
 //! [`crate::error_log`]'s in-memory ring (errors, MCP errors and MCP debug
@@ -68,6 +68,7 @@ pub(crate) enum LogPickerKey {
     Top,
     Bottom,
     /// `/` starts or ends filter typing.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Filter,
     Char(char),
     Backspace,
@@ -208,6 +209,7 @@ impl LogPickerState {
     /// The row under the cursor as plain text, for copy and for the footer.
     /// `focus` is an ordinal into `visible`, so it must be translated twice:
     /// ordinal → row index → row text.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub(crate) fn focused_text(&self) -> Option<&str> {
         let row = *self.visible.get(self.focus)?;
         self.texts.get(row).map(String::as_str)
@@ -342,6 +344,7 @@ fn fit(lines: Vec<Line<'static>>, width: usize, height: usize) -> Vec<Line<'stat
 
 /// `Widget` bridge so the modal shell can paint this with the same
 /// `render_area` helper every other dialog uses.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub(crate) struct LogTextView<'a> {
     pub(crate) lines: &'a [Line<'static>],
 }

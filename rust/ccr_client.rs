@@ -1,4 +1,4 @@
-//! CCR v2 worker client - port of `src/cli/transports/ccrClient.ts` (998 lines).
+﻿//! CCR v2 worker client - port of `src/cli/transports/ccrClient.ts` (998 lines).
 //!
 //! # What is ported here
 //!
@@ -129,49 +129,71 @@ use serde_json::{Map, Value, json};
 // ---------------------------------------------------------------------------
 
 /// `:33` - default interval between heartbeat events (server TTL is 60s).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 20_000;
 /// `:42` - `stream_event` delay-buffer window before enqueue.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const STREAM_EVENT_FLUSH_INTERVAL_MS: u64 = 100;
 /// `:68` - consecutive 401/403s with a valid-looking token before giving up.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_CONSECUTIVE_AUTH_FAILURES: u32 = 10;
 /// `:561` - default per-request timeout.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 10_000;
 /// `:715` - heartbeat timeout.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const HEARTBEAT_TIMEOUT_MS: u64 = 5_000;
 /// `:920` - GET timeout.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const GET_TIMEOUT_MS: u64 = 30_000;
 /// `:910` - `getWithRetry` attempt budget.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const GET_MAX_ATTEMPTS: u32 = 10;
 /// `:354` etc - uploader base delay.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const UPLOADER_BASE_DELAY_MS: u64 = 500;
 /// `:355` etc - uploader delay cap.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const UPLOADER_MAX_DELAY_MS: u64 = 30_000;
 /// `:356` etc - uploader jitter range.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const UPLOADER_JITTER_MS: u64 = 500;
 /// `:360` - client-event batch size.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLIENT_EVENT_MAX_BATCH_SIZE: usize = 100;
 /// `:361` - client-event batch byte cap.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLIENT_EVENT_MAX_BATCH_BYTES: usize = 10 * 1024 * 1024;
 /// `:366` - client-event queue bound.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const CLIENT_EVENT_MAX_QUEUE: usize = 100_000;
 /// `:389` - internal-event batch size.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INTERNAL_EVENT_MAX_BATCH_SIZE: usize = 100;
 /// `:390` - internal-event queue bound.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const INTERNAL_EVENT_MAX_QUEUE: usize = 200;
 /// `:414` - delivery batch size.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DELIVERY_MAX_BATCH_SIZE: usize = 64;
 /// `:415` - delivery queue bound.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DELIVERY_MAX_QUEUE: usize = 64;
 /// Bounded replacement for legacy's unbounded `flush()` drain loop.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DEFAULT_FLUSH_MAX_ROUNDS: u32 = 10;
 /// A CCR response is JSON state/events, not an attachment. Bound the adapter
 /// read so a hostile or broken gateway cannot exhaust memory.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_CCR_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 /// `readInternalEvents` paginates until the server stops returning a cursor.
 /// These caps also make a repeated/cyclic cursor terminate with a failure.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PAGINATED_GET_MAX_PAGES: usize = 1_000;
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PAGINATED_GET_MAX_EVENTS: usize = 100_000;
 /// `getClaudeCodeUserAgent` (`src/utils/userAgent.ts:8-10`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 // ---------------------------------------------------------------------------
@@ -180,6 +202,7 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 /// `CCRInitFailReason` (`ccrClient.ts:49-52`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum CcrInitFailReason {
     NoAuthHeaders,
     MissingEpoch,
@@ -188,6 +211,7 @@ pub enum CcrInitFailReason {
 
 impl CcrInitFailReason {
     /// The spelling interpolated into `CCRClient init failed: <reason>`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             CcrInitFailReason::NoAuthHeaders => "no_auth_headers",
@@ -200,11 +224,13 @@ impl CcrInitFailReason {
 /// `CCRInitError` (`ccrClient.ts:54-59`). `Display` is exactly legacy's
 /// `CCRClient init failed: ${reason}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CcrInitError {
     pub reason: CcrInitFailReason,
 }
 
 impl CcrInitError {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(reason: CcrInitFailReason) -> Self {
         Self { reason }
     }
@@ -224,6 +250,7 @@ impl std::error::Error for CcrInitError {}
 
 /// Constructor failures (`ccrClient.ts:336-340`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum CcrClientError {
     /// `new URL(...)` rejected the input.
     InvalidUrl(String),
@@ -246,11 +273,13 @@ impl std::error::Error for CcrClientError {}
 
 /// A local write failure: legacy's `randomUUID()` throw.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CcrError {
     pub message: String,
 }
 
 impl CcrError {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
@@ -268,6 +297,7 @@ impl std::error::Error for CcrError {}
 
 /// The 409 / expired-token / auth-threshold exits (`:586-613`, `:669-675`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum CcrFatalKind {
     /// `cli_worker_epoch_mismatch` - a newer worker epoch superseded ours.
     EpochMismatch,
@@ -279,12 +309,14 @@ pub enum CcrFatalKind {
 
 /// `RequestResult` (`ccrClient.ts:225`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum RequestResult {
     Ok,
     Failed { retry_after_ms: Option<u64> },
 }
 
 impl RequestResult {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_ok(self) -> bool {
         matches!(self, RequestResult::Ok)
     }
@@ -299,6 +331,7 @@ impl RequestResult {
 
 /// One `logForDebugging` line (`src/utils/debug.ts`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct DebugEntry {
     pub message: String,
     /// Legacy's second argument (`{level:'warn'|'error'}`); `None` for info.
@@ -307,6 +340,7 @@ pub struct DebugEntry {
 
 /// One `logForDiagnosticsNoPII` record.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CcrDiagnostic {
     pub level: &'static str,
     pub event: &'static str,
@@ -315,6 +349,7 @@ pub struct CcrDiagnostic {
 
 /// Result of [`CcrClient::flush`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct FlushReport {
     pub rounds: u32,
     /// Every queue drained before the bounded round budget ran out.
@@ -328,6 +363,7 @@ pub struct FlushReport {
 /// HTTP methods this client uses. Legacy calls `this.http[method]` with
 /// `'post' | 'put'` (`:557`) plus direct `axios.get` (`:913`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub enum HttpMethod {
     Get,
     Post,
@@ -336,6 +372,7 @@ pub enum HttpMethod {
 
 impl HttpMethod {
     /// Lowercase spelling used in diagnostics (`method` field, `:619`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn as_str(self) -> &'static str {
         match self {
             HttpMethod::Get => "get",
@@ -357,6 +394,7 @@ impl HttpMethod {
 /// One outbound request. `body` is already serialized so the adapter sends the
 /// exact bytes this module chose; the adapter must not re-serialize.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HttpRequest {
     pub method: HttpMethod,
     pub url: String,
@@ -369,6 +407,7 @@ pub struct HttpRequest {
 /// One response. Header names keep the server's spelling; lookup is
 /// case-insensitive.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
@@ -377,6 +416,7 @@ pub struct HttpResponse {
 
 impl HttpResponse {
     /// Case-insensitive lookup, like axios' normalised header object.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -388,12 +428,14 @@ impl HttpResponse {
 /// A transport-level failure (the axios `catch` arm, `:631-641`).
 /// `code` is `getErrnoCode(error)`'s value (`src/utils/errors.ts`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct HttpTransportError {
     pub code: Option<String>,
     pub message: String,
 }
 
 impl HttpTransportError {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(code: Option<String>, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -412,12 +454,14 @@ impl std::error::Error for HttpTransportError {}
 
 /// `createAxiosInstance({keepAlive:true})` (`ccrClient.ts:273`). See the
 /// module header for the adapter contract.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait CcrHttp {
     fn execute(&mut self, request: HttpRequest) -> Result<HttpResponse, HttpTransportError>;
 }
 
 /// `Date.now()` / `Math.random()` / `setTimeout` + `sleep` (`ccrClient.ts`
 /// throughout). See the module header for the contract.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait CcrClock {
     /// Wall-clock milliseconds.
     fn now_ms(&self) -> i64;
@@ -428,6 +472,7 @@ pub trait CcrClock {
 }
 
 /// The process globals `ccrClient.ts` reads. See the module header.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub trait CcrEnvironment {
     /// `getSessionIngressAuthToken()` (`:593`). Deliberately the
     /// process-global token, not the injected header set.
@@ -449,6 +494,7 @@ pub trait CcrEnvironment {
 /// Plain-data [`CcrEnvironment`] for callers/tests that already resolved the
 /// process values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct StaticEnvironment {
     pub headers: Vec<(String, String)>,
     pub token: Option<String>,
@@ -459,6 +505,7 @@ pub struct StaticEnvironment {
 impl StaticEnvironment {
     /// The `getSessionIngressAuthHeaders()` shape for a bearer token
     /// (`src/utils/sessionIngressAuth.ts:117-131`).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn bearer(token: &str) -> Self {
         Self {
             headers: vec![("Authorization".to_string(), format!("Bearer {token}"))],
@@ -488,6 +535,7 @@ impl CcrEnvironment for StaticEnvironment {
 
 /// Reads the real process environment (`sessionIngressAuth.ts:101-131`).
 #[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ProcessEnvironment;
 
 impl CcrEnvironment for ProcessEnvironment {
@@ -521,6 +569,7 @@ impl CcrEnvironment for ProcessEnvironment {
 
 /// Constructor options (`ccrClient.ts:310-324`).
 #[derive(Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CcrClientOptions {
     pub heartbeat_interval_ms: u64,
     pub heartbeat_jitter_fraction: f64,
@@ -534,6 +583,7 @@ pub struct CcrClientOptions {
 /// Wall-clock/thread `CcrClock` for production. `now_ms` is Unix
 /// milliseconds, mirroring `Date.now()`.
 #[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct SystemClock;
 
 impl CcrClock for SystemClock {
@@ -562,6 +612,7 @@ impl CcrClock for SystemClock {
 
 /// `StreamClientEvent` (`SSETransport.ts:136-144`) - only `event_id` is used.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct StreamClientEvent {
     pub event_id: String,
     pub sequence_num: u64,
@@ -577,6 +628,7 @@ pub struct StreamClientEvent {
 
 /// Accumulator state for `text_delta` coalescing.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct StreamAccumulatorState {
     /// API message ID (`msg_...`) -> blocks[blockIndex] -> chunks.
     pub by_message: HashMap<String, Vec<Vec<String>>>,
@@ -585,6 +637,7 @@ pub struct StreamAccumulatorState {
 }
 
 /// `createStreamAccumulator` (`:116-118`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn create_stream_accumulator() -> StreamAccumulatorState {
     StreamAccumulatorState {
         by_message: HashMap::new(),
@@ -593,6 +646,7 @@ pub fn create_stream_accumulator() -> StreamAccumulatorState {
 }
 
 /// `scopeKey` (`:120-125`): `${session_id}:${parent_tool_use_id ?? ''}`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn scope_key(message: &Value) -> String {
     let session_id = message
         .get("session_id")
@@ -608,6 +662,7 @@ pub fn scope_key(message: &Value) -> String {
 
 /// `accumulateStreamEvents` (`:141-203`). Each touched text block emits one
 /// event carrying the full-so-far text and reusing the first text-delta UUID.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn accumulate_stream_events(
     buffer: &[Value],
     state: &mut StreamAccumulatorState,
@@ -714,6 +769,7 @@ pub fn accumulate_stream_events(
 }
 
 /// `clearStreamAccumulatorForMessage` (`:210-223`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn clear_stream_accumulator_for_message(state: &mut StreamAccumulatorState, assistant: &Value) {
     let Some(message_id) = assistant
         .get("message")
@@ -737,6 +793,7 @@ pub fn clear_stream_accumulator_for_message(state: &mut StreamAccumulatorState, 
 /// `parseInt(raw, 10)` (`ccrClient.ts:466`): leading whitespace, optional
 /// sign, then a decimal prefix. Returns `None` where legacy gets `NaN`
 /// (`isNaN(epoch)` at `:468`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_parse_int(raw: &str) -> Option<i64> {
     let trimmed = raw.trim_start();
     let (sign, digits) = match trimmed.strip_prefix('-') {
@@ -762,6 +819,7 @@ pub fn js_parse_int(raw: &str) -> Option<i64> {
 /// `retry_after_ms` is the `Retry-After` hint from a 429. It is clamped to
 /// `[base, max]` before jitter; otherwise the delay is
 /// `min(base * 2^(failures-1), max)`. `random` is one `Math.random()` value.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn retry_delay(
     base_delay_ms: u64,
     max_delay_ms: u64,
@@ -781,6 +839,7 @@ pub fn retry_delay(
 
 /// `getWithRetry`'s sleep (`ccrClient.ts:928-931`, `:946-950`):
 /// `min(500 * 2^(attempt-1), 30000) + Math.random() * 500`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_retry_delay(attempt: u32, random: f64) -> u64 {
     let exponent = attempt.saturating_sub(1).min(30);
     let backoff = (500f64 * 2f64.powi(exponent as i32)).min(30_000f64);
@@ -790,6 +849,7 @@ pub fn get_retry_delay(attempt: u32, random: f64) -> u64 {
 /// `takeBatch` (`SerialBatchEventUploader.ts:213-237`): at most
 /// `max_batch_size` items, the first always taken, later items only while the
 /// cumulative serialized bytes stay within `max_batch_bytes`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn take_batch(
     queue: &mut VecDeque<Value>,
     max_batch_size: usize,
@@ -823,6 +883,7 @@ pub fn take_batch(
 /// `coalescePatches` (`WorkerStateUploader.ts:100-131`): top-level keys are
 /// last-wins; `external_metadata` / `internal_metadata` merge one level deep
 /// (RFC 7396, nulls preserved).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn coalesce_patches(
     base: Map<String, Value>,
     overlay: Map<String, Value>,
@@ -846,6 +907,7 @@ pub fn coalesce_patches(
 }
 
 /// `new Date(exp * 1000).toISOString()` (`ccrClient.ts:597`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn js_iso_string(exp_seconds: f64) -> String {
     crate::timestamps::checked_iso_millis((exp_seconds * 1000.0) as i64)
         .unwrap_or_else(|| exp_seconds.to_string())
@@ -853,6 +915,7 @@ pub fn js_iso_string(exp_seconds: f64) -> String {
 
 /// `URLSearchParams.set` / `toString` encoding: spaces become `+`, unreserved
 /// characters pass through, everything else is percent-encoded.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn form_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -873,11 +936,13 @@ fn form_encode(value: &str) -> String {
 
 /// Blocking `reqwest` adapter for [`CcrHttp`]. This is the production half of
 /// the seam; tests never point it at an external host.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ReqwestHttp {
     client: reqwest::blocking::Client,
 }
 
 impl ReqwestHttp {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Result<Self, HttpTransportError> {
         reqwest::blocking::Client::builder()
             // Legacy's axios instance does not consult a proxy for the CCR
@@ -951,6 +1016,7 @@ impl CcrHttp for ReqwestHttp {
 
 /// `getErrnoCode(error)` (`src/utils/errors.ts`): the closest `errno` spelling
 /// reqwest can give us, or `None` for protocol-level failures.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn reqwest_errno(error: &reqwest::Error) -> Option<String> {
     if error.is_timeout() {
         return Some("ETIMEDOUT".to_string());
@@ -986,6 +1052,7 @@ fn reqwest_errno(error: &reqwest::Error) -> Option<String> {
 /// `H` is the HTTP seam and `C` the timer/random seam. Everything else is
 /// owned state; the SSE transport is deliberately not owned (the adapter calls
 /// [`CcrClient::on_stream_client_event`]).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct CcrClient<H: CcrHttp, C: CcrClock> {
     http: H,
     clock: C,
@@ -1034,6 +1101,7 @@ pub struct CcrClient<H: CcrHttp, C: CcrClock> {
 impl<H: CcrHttp, C: CcrClock> CcrClient<H, C> {
     /// `new CCRClient(transport, sessionUrl, opts)` (`ccrClient.ts:310-446`),
     /// minus the transport (see [`CcrClient::on_stream_client_event`]).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new(
         http: H,
         clock: C,
@@ -2105,6 +2173,7 @@ impl<H: CcrHttp, C: CcrClock> CcrClient<H, C> {
 
 /// The tail of `getWithRetry` (`ccrClient.ts:953-957`), pulled out so the
 /// mutable borrows in the loop stay simple.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn log_get_retries_exhausted<H: CcrHttp, C: CcrClock>(client: &mut CcrClient<H, C>, context: &str) {
     client.debug_level("CCRClient: GET retries exhausted", "error");
     client.diagnose(

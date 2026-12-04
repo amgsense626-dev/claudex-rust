@@ -1,4 +1,4 @@
-
+﻿
 //! StructuredOutput: return the final response in a requested JSON Schema shape.
 //!
 //! Ported from `src/tools/SyntheticOutputTool/SyntheticOutputTool.ts` (163
@@ -61,6 +61,7 @@ use std::borrow::Cow;
 pub const SYNTHETIC_OUTPUT_TOOL_NAME: &str = "StructuredOutput";
 
 /// `description()` (`:47-49`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const DESCRIPTION: &str = "Return structured output in the requested format";
 
 /// `prompt()` (`:50-52`). This is the string that reaches the wire as the tool
@@ -71,6 +72,7 @@ pub const PROMPT: &str = "Use this tool to return your final response in the req
 pub const SEARCH_HINT: &str = "return the final response as structured JSON";
 
 /// `maxResultSizeChars: 100_000` (`:46`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const MAX_RESULT_SIZE_CHARS: usize = 100_000;
 
 /// The `data` field of a successful call (`:62`, `:154`).
@@ -83,8 +85,10 @@ pub const SCHEMA_MISMATCH_PREFIX: &str = "Output does not match required schema:
 pub const SCHEMA_MISMATCH_TELEMETRY_PREFIX: &str = "StructuredOutput schema mismatch: ";
 
 /// `renderToolUseRejectedMessage` / `renderToolUseErrorMessage` (`:82-87`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const REJECTED_MESSAGE: &str = "Structured output rejected";
 /// `:85-87`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const ERROR_MESSAGE: &str = "Structured output error";
 
 /// `isSyntheticOutputToolEnabled` (`:22-26`): this tool exists only in a
@@ -95,17 +99,20 @@ pub fn is_synthetic_output_tool_enabled(is_non_interactive_session: bool) -> boo
 
 /// The static tool's `inputSchema` (`:11`), as printed by the probe. An empty
 /// `properties` plus `additionalProperties: {}` — "any object, any extra keys".
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn base_input_schema() -> Value {
     json!({"type": "object", "properties": {}, "additionalProperties": {}})
 }
 
 /// The static tool's `outputSchema`: `z.string()` with a description
 /// (`:14-16`), which the probe prints as a bare string schema.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn base_output_schema() -> Value {
     json!({"type": "string", "description": "Structured output tool result"})
 }
 
 /// The static definition, i.e. what `buildTool({...})` at `:28` advertises.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn base_definition() -> crate::tools::ToolDefinition {
     crate::tools::ToolDefinition::new(SYNTHETIC_OUTPUT_TOOL_NAME, PROMPT, base_input_schema())
 }
@@ -145,6 +152,7 @@ pub fn render_tool_use_message(input: &Value) -> Option<String> {
 /// `JSON.stringify(value)` for the primitive shapes a tool input can hold.
 /// Objects and arrays use `serde_json`, whose escaping differs from JS only in
 /// never emitting `undefined`, which JSON input cannot contain anyway.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn json_stringify(value: &Value) -> String {
     match value {
         Value::Null => "null".to_owned(),
@@ -184,6 +192,7 @@ impl std::error::Error for CreateToolError {}
 
 impl CreateToolError {
     /// The legacy `CreateResult` shape: `{ error: <string> }`.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_legacy_json(&self) -> Value {
         json!({ "error": self.to_string() })
     }
@@ -198,6 +207,7 @@ pub struct SyntheticOutputResult {
 }
 
 impl SyntheticOutputResult {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         json!({"data": self.data, "structured_output": self.structured_output})
     }
@@ -266,6 +276,7 @@ impl SyntheticOutputTool {
     /// The schema advertised to the model. Identical to the factory input
     /// (`:141`), which is the point: the model must see exactly what it is
     /// asked to produce.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn input_json_schema(&self) -> &Value {
         &self.input_schema
     }
@@ -1390,6 +1401,7 @@ fn declared_type_names(schema: &Value, schema_path: &str) -> Option<Vec<String>>
 
 /// Legacy's `{ tool } | { error }` discriminated result (`:103`), for a caller
 /// that wants to forward the shape rather than match on the `Result`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn to_legacy_create_json(result: &Result<SyntheticOutputTool, CreateToolError>) -> Value {
     match result {
         Ok(tool) => {
@@ -1403,6 +1415,7 @@ pub fn to_legacy_create_json(result: &Result<SyntheticOutputTool, CreateToolErro
 /// claims no closed set, so `input_fields` must be `None` and extra keys reach
 /// `call` untouched — which is what makes `structured_output` able to echo a
 /// key the static schema never declared.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn input_fields() -> Option<(&'static [&'static str], &'static [&'static str])> {
     None
 }
@@ -1419,6 +1432,7 @@ pub fn wire_input_schema(json_schema: &Value) -> Value {
 
 /// Kept so the map types above stay honest about what a tool input can hold;
 /// also the shape `renderToolUseMessage` reads keys from.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub type InputObject = Map<String, Value>;
 
 #[cfg(test)]

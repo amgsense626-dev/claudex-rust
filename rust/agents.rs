@@ -1,4 +1,4 @@
-//! Subagent definitions, tool resolution, and execution.
+﻿//! Subagent definitions, tool resolution, and execution.
 //!
 //! Ports `src/tools/AgentTool/`:
 //!
@@ -267,6 +267,7 @@ pub enum IsolationMode {
 }
 
 impl IsolationMode {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Worktree => "worktree",
@@ -398,6 +399,7 @@ impl AgentDefinition {
         self.source == AgentSource::BuiltIn
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_plugin(&self) -> bool {
         self.source == AgentSource::Plugin
     }
@@ -859,6 +861,7 @@ pub const BUILTIN_EXPLORE_PLAN_AGENTS_ENABLED: bool = false;
 /// # Returns
 ///
 /// Vector of all built-in agent definitions with full tool access.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn built_in_agents() -> Vec<AgentDefinition> {
     built_in_agents_for(BuiltinAgentGates::all())
 }
@@ -1603,6 +1606,7 @@ pub fn parse_agent_markdown(path: &Path, source: AgentSource) -> Result<AgentDef
 /// let agent = parse_agent_json("my-agent", &definition, AgentSource::User)?;
 /// # Ok::<(), anyhow::Error>(())
 /// ```
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn parse_agent_json(
     name: &str,
     definition: &Value,
@@ -1831,6 +1835,7 @@ pub fn discover(root: &Path, source: AgentSource) -> Vec<AgentDefinition> {
 /// # Returns
 ///
 /// Tuple of (successful agents, failed files with error messages).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn discover_with_failures(
     root: &Path,
     source: AgentSource,
@@ -2132,6 +2137,7 @@ fn plugin_agent_roots(plugin: &crate::plugins::PluginDescriptor) -> Vec<PathBuf>
 /// let result = load_agents(&sources);
 /// println!("Loaded {} agents", result.agents.len());
 /// ```
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn load_agents(sources: &BTreeSet<String>) -> AgentLoadResult {
     let (cwd, home, config_dir) = default_agent_roots();
     let legacy_home = crate::session::legacy_config_home().ok();
@@ -2171,6 +2177,7 @@ fn default_agent_roots() -> (PathBuf, Option<PathBuf>, Option<PathBuf>) {
 /// # Returns
 ///
 /// [`AgentLoadResult`] with loaded agents and failures.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn load_agents_from(
     sources: &BTreeSet<String>,
     cwd: &Path,
@@ -2550,6 +2557,7 @@ pub fn load_agents_with_default_plugins(sources: &BTreeSet<String>) -> AgentLoad
 /// # Returns
 ///
 /// [`AgentLoadResult`] with agents from specified directories only.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn load_agents_from_with_plugins(
     sources: &BTreeSet<String>,
     cwd: &Path,
@@ -2934,6 +2942,7 @@ pub struct AgentToolResult {
 }
 
 impl AgentToolResult {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         let mut value = json!({
             "agentId": self.agent_id,
@@ -3214,6 +3223,7 @@ pub struct SubagentRunOptions {
     /// The parent's effective model (`getAgentModel`'s `parentModel`,
     /// `src/utils/model/agent.ts:38-51`). On Bedrock its cross-region prefix
     /// is inherited by a child model spec that carries none of its own.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub parent_model: Option<String>,
 }
 
@@ -3648,6 +3658,7 @@ pub fn remove_agent_worktree(worktree: &AgentWorktree) -> bool {
 ///
 /// Legacy's `if (headCommit)` gate is reproduced: a missing creation head is
 /// treated as "cannot prove it is clean", so the tree is kept.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn keep_or_remove_agent_worktree(
     worktree: &AgentWorktree,
 ) -> Option<(PathBuf, Option<String>)> {
@@ -3973,6 +3984,7 @@ fn run_hook_set(
 /// The synchronous settlement happens below; the asynchronous one happens in
 /// [`SubagentRunnerImpl::spawn_background`](crate::api::subagent_runner::SubagentRunnerImpl::spawn_background),
 /// which is why the background handle carries the [`AgentWorktree`].
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn run_subagent(
     definition: &AgentDefinition,
     input: &AgentToolInput,
@@ -4361,6 +4373,7 @@ impl ForkAbortController {
         }
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn abort(&self) {
         self.abort_with_reason("the parent run was aborted");
     }
@@ -4891,6 +4904,7 @@ pub struct ForkedCommand<'a> {
 /// `PreparedForkedContext` (`forkedAgent.ts:176-185`).
 #[derive(Clone, Debug)]
 pub struct PreparedForkedContext {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub skill_content: String,
     /// The parsed grant list, which the runner applies to the child's policy.
     pub allowed_tools: Vec<String>,
@@ -5035,6 +5049,7 @@ pub struct ForkedAgentParams<'a> {
 /// intermediate turns; `outcome` keeps the transcript path and usage detail.
 #[derive(Clone, Debug)]
 pub struct ForkedAgentResult {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fork_label: String,
     pub query_source: String,
     pub messages: Vec<RichMessage>,
@@ -5942,6 +5957,7 @@ fn memory_path_key(path: &Path) -> String {
 
 /// `isMemoryFilePath` — CLAUDE.md / CLAUDE.local.md anywhere, plus `.md` files
 /// under a `.claude/rules/` (or `.claudex/rules/`) directory.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_memory_file_path(path: &Path) -> bool {
     let name = path
         .file_name()
@@ -6321,6 +6337,7 @@ fn read_memory_file_text(path: &Path) -> Result<String, MemoryReadError> {
 }
 
 /// Read one memory file and its `@path` includes, parent first.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn push_memory_file(
     path: PathBuf,
     kind: crate::config::MemoryType,
@@ -6526,6 +6543,7 @@ fn looks_absolute(path: &str) -> bool {
 
 /// `processMdRules` with `conditionalRule: false` — every unconditional `.md`
 /// rule under a directory, recursing into subdirectories in name order.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn push_rules_dir(
     rules_dir: PathBuf,
     kind: crate::config::MemoryType,
@@ -7191,6 +7209,7 @@ fn lazy_globs_match(base: &Path, target: &Path, globs: &[String]) -> Result<bool
 /// ancestor whose `paths:` glob matches the target relative to that ancestor.
 /// This is `processConditionedMdRules`, used when a tool touches a file deep in
 /// the tree and a scoped rule applies.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn conditional_rules_for_target(
     paths: &crate::config::SettingsPaths,
     target: &Path,
@@ -7242,6 +7261,7 @@ pub fn conditional_rules_for_target(
 
 /// Do any of a rule's `paths:` globs cover `target`, relative to the directory
 /// that owns `.claude/rules`? A target outside that base can never match.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn globs_match(base: &Path, target: &Path, globs: &[String]) -> bool {
     let resolved_target = resolve_memory_path(target);
     let relative = match target
@@ -7273,6 +7293,7 @@ fn globs_match(base: &Path, target: &Path, globs: &[String]) -> bool {
 ///   `.claude/rules/a/b.md`.
 /// * `**` as a whole segment spans any number of segments; `*` and `?` stay
 ///   inside one segment.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn gitignore_style_match(pattern: &str, path: &str) -> bool {
     let pattern = pattern.trim_start_matches('/');
     let path = path.trim_start_matches('/');

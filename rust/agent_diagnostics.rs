@@ -1,4 +1,4 @@
-//! Agent diagnostics and reporting system
+﻿//! Agent diagnostics and reporting system
 //!
 //! Provides comprehensive diagnostic reports combining lifecycle state,
 //! execution metrics, health status, and actionable recommendations.
@@ -21,6 +21,7 @@ use crate::agent_metrics::{AgentSystemSummary, MetricsCollector, MetricsSnapshot
 /// Export format for diagnostics
 #[derive(Clone, Copy, Debug)]
 pub enum ExportFormat {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     Json,
     Prometheus,
     Text,
@@ -352,6 +353,7 @@ impl DiagnosticReporter {
         Self {}
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn generate_system_summary(&self, summary: &AgentSystemSummary) -> String {
         format!(
             "=== Agent System Summary ===\n\
@@ -406,6 +408,7 @@ pub enum AgentTerminalOutcome {
 /// Result of settling a monitored run.
 #[derive(Clone, Debug)]
 pub struct AgentFinishReport {
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub diagnostics: String,
     pub cleanup_error: Option<String>,
 }
@@ -536,6 +539,7 @@ impl AgentRuntimeMonitor {
         Ok(())
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn last_diagnostics(&self, agent_id: &str) -> Option<&str> {
         self.diagnostics.get(agent_id).map(String::as_str)
     }
@@ -731,6 +735,7 @@ impl AgentRunMonitor {
             .unwrap_or(false)
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn is_cancelled(&self) -> bool {
         self.with_context(|context| Ok(context.is_cancelled()))
             .unwrap_or(true)

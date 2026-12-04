@@ -1,4 +1,4 @@
-use crate::i18n::locale::Locale;
+﻿use crate::i18n::locale::Locale;
 use crate::i18n::normalize_translation;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -273,6 +273,7 @@ impl TranslationLoader {
     }
 
     /// A fresh built-in loader with one overlay applied.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn with_locale_bytes(locale: Locale, bytes: &[u8]) -> Result<Self> {
         let mut loader = Self::builtin();
         loader.apply_locale_bytes(locale, bytes)?;

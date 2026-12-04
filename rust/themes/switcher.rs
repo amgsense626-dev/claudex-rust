@@ -1,8 +1,9 @@
-//! Runtime theme switching with preview support
+﻿//! Runtime theme switching with preview support
 
 use super::ThemeConfig;
 
 /// Theme switcher for runtime theme changes with preview
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct ThemeSwitcher {
     /// Original theme before preview
     original: Option<ThemeConfig>,
@@ -10,6 +11,7 @@ pub struct ThemeSwitcher {
 
 impl ThemeSwitcher {
     /// Create new theme switcher
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn new() -> Self {
         Self { original: None }
     }

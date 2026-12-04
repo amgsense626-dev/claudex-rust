@@ -1,4 +1,4 @@
-pub mod config;
+﻿pub mod config;
 mod formatter;
 mod loader;
 mod locale;
@@ -49,6 +49,7 @@ pub fn normalize_translation(text: &str) -> String {
 /// The value is sanitized before measurement, truncation keeps whole terminal
 /// graphemes, and the ellipsis counts against `max_width`. A zero budget yields
 /// an empty string; a one-column budget is the ellipsis alone.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn truncate_to_width(text: &str, max_width: usize) -> String {
     use ratatui::{style::Style, text::Span};
 
@@ -263,6 +264,7 @@ impl I18n {
     }
 
     /// Translate with count-based pluralization
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn t_plural(&self, key: &str, count: usize) -> String {
         let locale = self.current_locale();
         if let Some(value) = self.plural_translation(locale, key, count) {

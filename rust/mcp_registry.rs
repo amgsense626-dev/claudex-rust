@@ -1,4 +1,4 @@
-//! Port of `src/services/mcp/officialRegistry.ts`.
+﻿//! Port of `src/services/mcp/officialRegistry.ts`.
 //!
 //! Legacy keeps one module-global `Set<string>` of normalized official MCP
 //! server URLs. A fire-and-forget fetch at startup fills it, and the analytics
@@ -163,6 +163,7 @@ fn prefetch_with(env: impl Fn(&str) -> Option<String>, fetch: impl FnOnce(&str) 
 /// `isOfficialMcpUrl` (`officialRegistry.ts:66-68`): true only for a
 /// normalized URL that a successful fetch put in the set. An undefined
 /// registry (never fetched, fetch failed, or reset) is `false`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_official_mcp_url(normalized_url: &str) -> bool {
     lock_urls()
         .as_ref()

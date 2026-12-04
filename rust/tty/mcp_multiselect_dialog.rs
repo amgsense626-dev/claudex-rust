@@ -1,4 +1,4 @@
-//! Legacy's multi-server approval — `src/components/MCPServerMultiselectDialog.tsx`
+﻿//! Legacy's multi-server approval — `src/components/MCPServerMultiselectDialog.tsx`
 //! (132 lines) with its shared copy `MCPServerDialogCopy.tsx`, reached from
 //! `src/services/mcpServerApproval.tsx` when two or more `.mcp.json` project
 //! servers are still `pending` (`getProjectMcpServerStatus() === 'pending'`).
@@ -90,12 +90,14 @@ pub fn dialog_title(server_count: usize) -> String {
 /// Pure so the gate is testable without a terminal: `mcpServerApproval.tsx`
 /// only calls this dialog when at least two servers are pending; a single one
 /// goes to the single-server dialog and an empty set skips entirely.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn show_dialog(pending_servers: &[String]) -> bool {
     pending_servers.len() >= 2
 }
 
 /// One append ignoring duplicates, first occurrence wins — the `Set`
 /// de-duplication in `[...new Set([...existing, ...new])]`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn append_deduped(existing: &[String], new: &[String]) -> Vec<String> {
     let mut out: Vec<String> = existing.to_vec();
     for name in new {
@@ -119,6 +121,7 @@ fn append_deduped(existing: &[String], new: &[String]) -> Vec<String> {
 /// it changes nothing — [`McpChoice::approved`]/[`McpChoice::rejected`] carry
 /// the partition itself for the caller's telemetry.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub struct McpSettingsUpdate {
     /// The new `enabledMcpjsonServers` (`approvedServers` appended).
     pub enabled: Vec<String>,
@@ -135,6 +138,7 @@ pub struct McpSettingsUpdate {
 /// Mirrors `onSubmit` in `MCPServerMultiselectDialog.tsx`: partition
 /// `server_names` by membership in `selected`, then append each half deduped
 /// to the matching existing list.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn apply_choice(
     server_names: &[String],
     selected: &[String],
@@ -199,6 +203,7 @@ impl McpMultiselectDialog {
             .collect()
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn focused(&self) -> usize {
         self.focused
     }
@@ -413,6 +418,7 @@ impl McpChoice {
     }
 
     /// The approved half (`approvedServers`; empty for reject-all).
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn approved(&self, server_names: &[String]) -> Vec<String> {
         match self {
             Self::Submitted(selected) => server_names

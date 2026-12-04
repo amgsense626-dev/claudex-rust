@@ -1,4 +1,4 @@
-
+﻿
 //! Skill: load a skill (or slash command) from disk and expand its prompt.
 //!
 //! Ported from `src/tools/SkillTool/SkillTool.ts`,
@@ -111,6 +111,7 @@ impl SkillOutcome {
     /// (`SkillTool.ts:315-323`) and the data `executeForkedSkill` returns
     /// (`:276-284`) — no `allowedTools`/`model`, which belong to the inline
     /// arm (`:768-773`). The inline arm is unchanged.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn to_json(&self) -> Value {
         if self.invocation.status == SkillStatus::Forked {
             return json!({
@@ -161,6 +162,7 @@ pub struct SkillForkContext<'a> {
 
 impl SkillForkContext<'_> {
     /// The context a caller with no subagent infrastructure can supply.
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     fn unavailable() -> Self {
         SkillForkContext {
             runner: None,
@@ -212,6 +214,7 @@ impl SkillSources {
         Self::new(crate::skills::skill_roots(root))
     }
 
+    #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
     pub fn dirs(&self) -> &[PathBuf] {
         &self.dirs
     }
@@ -708,6 +711,7 @@ fn replace_shorthand_index(content: &str, parsed: &[String]) -> String {
 /// here: every discovered SKILL.md is prompt-type. The ant-only
 /// `_canonical_*` remote-skill arm and `checkPermissions` live outside this
 /// layer and are not ported.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn execute(sources: &mut SkillSources, input: &Value) -> Result<SkillOutcome> {
     execute_with_fork(sources, input, &SkillForkContext::unavailable())
 }

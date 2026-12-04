@@ -1,4 +1,4 @@
-//! Swarm / agent-team core, ported from `src/utils/swarm/` (6812 lines) and
+﻿//! Swarm / agent-team core, ported from `src/utils/swarm/` (6812 lines) and
 //! `src/tools/shared/spawnMultiAgent.ts` (982 lines).
 //!
 //! The legacy tree splits this subsystem into
@@ -65,39 +65,52 @@ pub(crate) use crate::tools::ordered_json::{Object, string_array, to_pretty_stri
 
 /// `TEAM_LEAD_NAME` (`constants.ts:1`). Also re-exported by `tools/team.rs`;
 /// both are the same literal, and the on-disk team file depends on it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAM_LEAD_NAME: &str = "team-lead";
 
 /// `SWARM_SESSION_NAME` (`constants.ts:2`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SWARM_SESSION_NAME: &str = "claude-swarm";
 
 /// `SWARM_VIEW_WINDOW_NAME` (`constants.ts:3`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SWARM_VIEW_WINDOW_NAME: &str = "swarm-view";
 
 /// `TMUX_COMMAND` (`constants.ts:4`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TMUX_COMMAND: &str = "tmux";
 
 /// `HIDDEN_SESSION_NAME` (`constants.ts:5`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const HIDDEN_SESSION_NAME: &str = "claude-hidden";
 
 /// `TEAMMATE_COMMAND_ENV_VAR` (`constants.ts:21`): overrides the binary used to
 /// spawn teammates.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAMMATE_COMMAND_ENV_VAR: &str = "CLAUDE_CODE_TEAMMATE_COMMAND";
 
 /// `TEAMMATE_COLOR_ENV_VAR` (`constants.ts:27`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAMMATE_COLOR_ENV_VAR: &str = "CLAUDE_CODE_AGENT_COLOR";
 
 /// `PLAN_MODE_REQUIRED_ENV_VAR` (`constants.ts:33`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PLAN_MODE_REQUIRED_ENV_VAR: &str = "CLAUDE_CODE_PLAN_MODE_REQUIRED";
 
 /// Identity env vars the spawn path writes and `src/utils/teammate.ts` reads.
 pub const AGENT_ID_ENV_VAR: &str = "CLAUDE_CODE_AGENT_ID";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const AGENT_NAME_ENV_VAR: &str = "CLAUDE_CODE_AGENT_NAME";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAM_NAME_ENV_VAR: &str = "CLAUDE_CODE_TEAM_NAME";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const PARENT_SESSION_ID_ENV_VAR: &str = "CLAUDE_CODE_PARENT_SESSION_ID";
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TASK_LIST_ID_ENV_VAR: &str = "CLAUDE_CODE_TASK_LIST_ID";
 
 /// `getSwarmSocketName()` (`constants.ts:12-14`) — `claude-swarm-${process.pid}`.
 /// A separate socket keeps swarm tmux work away from the user's own sessions.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn get_swarm_socket_name() -> String {
     format!("{SWARM_SESSION_NAME}-{}", std::process::id())
 }
@@ -105,16 +118,19 @@ pub fn get_swarm_socket_name() -> String {
 /// `AGENT_COLORS` (`src/tools/AgentTool/agentColorManager.ts`, the eight names
 /// in declaration order — order is load-bearing because
 /// `assignTeammateColor` walks it round-robin).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const AGENT_COLORS: [&str; 8] = [
     "red", "blue", "green", "yellow", "purple", "orange", "pink", "cyan",
 ];
 
 /// `TEAM_LEAD_NAME`'s counterpart in the `<teammate-message>` XML tag
 /// (`src/constants/xml.ts:TEAMMATE_MESSAGE_TAG`).
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAMMATE_MESSAGE_TAG: &str = "teammate-message";
 
 /// `TEAMMATE_SYSTEM_PROMPT_ADDENDUM` (`teammatePromptAddendum.ts:8-18`),
 /// byte-for-byte: it is model-facing text.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const TEAMMATE_SYSTEM_PROMPT_ADDENDUM: &str = "
 # Agent Teammate Communication
 
@@ -129,18 +145,22 @@ The user interacts primarily with the team lead. Your work is coordinated throug
 
 /// `SUBAGENT_REJECT_MESSAGE` (`src/utils/messages.ts:216-217`) — the text a
 /// teammate's tool loop sees when the resolver denies or aborts.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SUBAGENT_REJECT_MESSAGE: &str = "Permission for this tool use was denied. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). Try a different approach or report the limitation to complete your task.";
 
 /// `SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX` (`messages.ts:218-219`). The
 /// caller concatenates the feedback straight after it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const SUBAGENT_REJECT_MESSAGE_WITH_REASON_PREFIX: &str = "Permission for this tool use was denied. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). The user said:\n";
 
 /// `ERROR_MESSAGE_USER_ABORT` (`src/services/compact/compact.ts`), used for the
 /// interrupt message a work-abort appends to the teammate transcript.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub const ERROR_MESSAGE_USER_ABORT: &str = "API Error: Request was aborted.";
 
 /// `isEnvTruthy` (`src/utils/envUtils.ts:32-37`): only `1|true|yes|on`
 /// (trimmed, lowercased) count as true. An allowlist, not a denylist.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn is_env_truthy(value: Option<&str>) -> bool {
     match value {
         None => false,
@@ -159,6 +179,7 @@ pub fn is_env_truthy(value: Option<&str>) -> bool {
 /// The characters `shell-quote`'s `quote()` escapes in its final fallback
 /// branch (`node_modules/shell-quote/quote.js:16`), i.e.
 /// `[#!"$&'()*,:;<=>?@[\\\]^` + backtick + `{|}]`.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn shell_quote_needs_escape(ch: char) -> bool {
     matches!(
         ch,
@@ -196,6 +217,7 @@ fn shell_quote_needs_escape(ch: char) -> bool {
 /// Rust's White_Space property also covers U+001C..U+001F and U+0085, which
 /// `\s` does not — so the two predicates do pick different branches for those
 /// five characters.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn is_js_whitespace(ch: char) -> bool {
     matches!(
         ch,
@@ -215,6 +237,7 @@ fn is_js_whitespace(ch: char) -> bool {
 /// The four branches of `quote.js` are reproduced in order, because the spawn
 /// command the leader builds is pasted into a tmux pane verbatim: a quoting
 /// difference there is a broken teammate, not a cosmetic one.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn shell_quote_arg(value: &str) -> String {
     if value.is_empty() {
         // `if (s === '') return "''"`
@@ -275,6 +298,7 @@ pub fn shell_quote_arg(value: &str) -> String {
 
 /// `quote(array)` — every element quoted and joined with a single space, which
 /// is how every legacy call site uses it.
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 pub fn shell_quote(args: &[&str]) -> String {
     args.iter()
         .map(|arg| shell_quote_arg(arg))
