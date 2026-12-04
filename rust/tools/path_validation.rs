@@ -1042,7 +1042,7 @@ pub fn strip_safe_wrappers(command: &str, user_type_is_ant: bool) -> String {
     stripped.trim().to_string()
 }
 
-/// The five `SAFE_WRAPPER_PATTERNS` anchors, applied as `String.replace` with
+/// The six `SAFE_WRAPPER_PATTERNS` anchors, applied as `String.replace` with
 /// the `g` flag.
 fn strip_wrapper_patterns(command: &str) -> String {
     let mut text = command.to_string();
@@ -1051,6 +1051,7 @@ fn strip_wrapper_patterns(command: &str) -> String {
     text = strip_nice_prefix(&text);
     text = strip_stdbuf_prefix(&text);
     text = strip_nohup_prefix(&text);
+    text = strip_env_prefix(&text);
     text
 }
 
@@ -1405,6 +1406,112 @@ fn strip_nohup_prefix(command: &str) -> String {
             i += 1;
         }
     }
+    chars[i..].iter().collect()
+}
+
+/// `/^env[ \t]+(?:(?:-[i0v]|(?:-u[ \t]+[A-Za-z_][A-Za-z0-9_]*)|(?:[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9_./:-]+))[ \t]+)*/`
+/// Strips the `env` command prefix along with its flags and variable assignments.
+fn strip_env_prefix(command: &str) -> String {
+    let chars: Vec<char> = command.chars().collect();
+    let mut i = 0;
+    if !starts_with_at(&chars, i, "env") {
+        return command.to_string();
+    }
+    i += 3;
+    if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+        return command.to_string();
+    }
+    while matches!(chars.get(i), Some(' ') | Some('\t')) {
+        i += 1;
+    }
+
+    // Strip flags and variable assignments
+    loop {
+        let start = i;
+
+        // Check for VAR=VALUE pattern
+        if chars.get(i).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+            let var_start = i;
+            i += 1;
+            while chars.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                i += 1;
+            }
+            if chars.get(i) == Some(&'=') {
+                // This is a variable assignment, skip the value
+                i += 1;
+                while chars.get(i).is_some_and(|c| {
+                    c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '-')
+                }) {
+                    i += 1;
+                }
+                // Must be followed by whitespace
+                if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+                    // Not a valid env pattern, return original
+                    return command.to_string();
+                }
+                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                    i += 1;
+                }
+                continue;
+            } else {
+                // Not a variable assignment, reset and break
+                i = var_start;
+                break;
+            }
+        }
+
+        // Check for flags: -i, -0, -v
+        if chars.get(i) == Some(&'-') {
+            if matches!(chars.get(i + 1), Some('i') | Some('0') | Some('v')) {
+                i += 2;
+                if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+                    return command.to_string();
+                }
+                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                    i += 1;
+                }
+                continue;
+            } else if chars.get(i + 1) == Some(&'u') {
+                // -u FLAG requires an argument
+                i += 2;
+                if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+                    return command.to_string();
+                }
+                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                    i += 1;
+                }
+                // Skip the variable name
+                if !chars.get(i).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+                    return command.to_string();
+                }
+                i += 1;
+                while chars.get(i).is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_') {
+                    i += 1;
+                }
+                if !matches!(chars.get(i), Some(' ') | Some('\t')) {
+                    return command.to_string();
+                }
+                while matches!(chars.get(i), Some(' ') | Some('\t')) {
+                    i += 1;
+                }
+                continue;
+            } else {
+                // Unknown flag, fail closed
+                return command.to_string();
+            }
+        }
+
+        // No more flags or assignments
+        if i == start {
+            break;
+        }
+    }
+
+    // Must have consumed something and have a command remaining
+    if i <= 4 || i >= chars.len() {
+        return command.to_string();
+    }
+
     chars[i..].iter().collect()
 }
 
@@ -2661,5 +2768,100 @@ mod tests {
                 "{command:?} is a plain redirection"
             );
         }
+    }
+
+    /// Security test: env wrapper must not bypass path validation for dangerous
+    /// removal commands. This verifies the HIGH-severity permission bypass fix
+    /// where `env rm -rf /x` could bypass dangerous removal checks.
+    #[test]
+    fn env_wrapper_does_not_bypass_dangerous_removal() {
+        let homedir = || HOMEDIR.to_string();
+        let deps = PathValidationDeps {
+            platform_windows: PLATFORM_WINDOWS,
+            user_type_is_ant: USER_TYPE_IS_ANT,
+            homedir: &homedir,
+            validate_path: &validate_stub,
+            get_directory_for_path: &get_directory_for_path_stub,
+            create_read_rule_suggestion: &create_read_rule_suggestion_stub,
+        };
+        let check = |command: &str| {
+            check_path_constraints(
+                &BashInput::from_command(command),
+                CWD,
+                &context(),
+                Some(false),
+                None,
+                None,
+                &deps,
+            )
+        };
+
+        // env-prefixed dangerous removals must trigger dangerous removal prompt
+        for command in [
+            "env rm -rf /",
+            "env rm -rf /tmp",
+            "env LANG=C rm -rf /usr",
+            "env -i rm /etc",
+            "env FOO=bar BAR=baz rm -rf ~",
+        ] {
+            let result = check(command);
+            assert_eq!(
+                result.behavior,
+                PermissionBehavior::Ask,
+                "{command:?} must ask for dangerous removal: {:?}",
+                result.message
+            );
+            assert!(
+                result
+                    .message
+                    .as_deref()
+                    .unwrap_or_default()
+                    .starts_with("Dangerous rm operation detected"),
+                "{command:?} must show dangerous removal message, got: {:?}",
+                result.message
+            );
+        }
+
+        // env-prefixed safe commands must pass through normally
+        for command in ["env ls", "env FOO=1 ls", "env LANG=C cat file.txt"] {
+            let result = check(command);
+            assert_eq!(
+                result.behavior,
+                PermissionBehavior::Passthrough,
+                "{command:?} should pass through: {:?}",
+                result.message
+            );
+        }
+    }
+
+    /// Test that strip_env_prefix correctly strips various env command patterns
+    #[test]
+    fn strip_env_prefix_handles_various_patterns() {
+        // Basic env command
+        assert_eq!(strip_env_prefix("env ls"), "ls");
+        assert_eq!(strip_env_prefix("env rm -rf /"), "rm -rf /");
+
+        // env with variable assignments
+        assert_eq!(strip_env_prefix("env FOO=bar ls"), "ls");
+        assert_eq!(strip_env_prefix("env FOO=bar BAR=baz rm -rf /"), "rm -rf /");
+        assert_eq!(strip_env_prefix("env LANG=C rm /tmp"), "rm /tmp");
+
+        // env with flags
+        assert_eq!(strip_env_prefix("env -i ls"), "ls");
+        assert_eq!(strip_env_prefix("env -0 ls"), "ls");
+        assert_eq!(strip_env_prefix("env -v ls"), "ls");
+        assert_eq!(strip_env_prefix("env -u PATH ls"), "ls");
+
+        // env with mixed flags and assignments
+        assert_eq!(strip_env_prefix("env -i FOO=bar ls"), "ls");
+        assert_eq!(strip_env_prefix("env FOO=bar -v ls"), "ls");
+
+        // env without command should return original (no stripping)
+        assert_eq!(strip_env_prefix("env"), "env");
+        assert_eq!(strip_env_prefix("env FOO=bar"), "env FOO=bar");
+
+        // non-env commands should return original
+        assert_eq!(strip_env_prefix("ls"), "ls");
+        assert_eq!(strip_env_prefix("environment"), "environment");
     }
 }
