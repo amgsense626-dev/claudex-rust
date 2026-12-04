@@ -76,6 +76,29 @@ impl EffortReport {
         }
     }
 
+    /// A concise label that describes the thinking state actually sent on the
+    /// wire, rather than what the user requested.
+    ///
+    /// - `Requested` without a budget means the provider applies adaptive
+    ///   thinking at the named level, so it shows `"<level> · adaptive"`.
+    /// - `RequestedWithBudget` shows `"<level> · <n>k tokens"` (rounded).
+    /// - `Budget` (gateway-only, no level) shows `"<n>k tokens"`.
+    /// - `Off` shows the warning form `"⚠ thinking off"`.
+    /// - `SwitchOnly` shows `"on · provider-set"`.
+    /// - Everything else falls back to [`Self::label`].
+    pub(crate) fn wire_label(&self) -> String {
+        match self {
+            Self::Requested(level) => format!("{level} · adaptive"),
+            Self::RequestedWithBudget { level, tokens } => {
+                format!("{level} · {}k tokens", tokens / 1000)
+            }
+            Self::Budget(n) => format!("{}k tokens", n / 1000),
+            Self::Off => "thinking off".into(),
+            Self::SwitchOnly => "on · provider-set".into(),
+            other => other.label(),
+        }
+    }
+
     pub(crate) fn description(&self) -> String {
         match self {
             Self::Auto => "Provider default; no effort level is sent.".into(),

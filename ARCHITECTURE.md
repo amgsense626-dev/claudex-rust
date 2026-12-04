@@ -436,7 +436,12 @@ declarations. Native plugin components are not activated.
   written to a session-private tool-result directory with sanitized path
   components.
 - MCP tool-name collisions resolve first-wins in discovery order, so an
-  ambiguous public name never silently routes to a later server.
+  ambiguous public name never silently routes to a later server. When two
+  different server config keys normalize onto the same prefix (e.g. `my.srv`
+  and `my_srv` both become `my_srv`), the losing tool is inaccessible and a
+  warning is printed to stderr at startup naming both servers. Same-server
+  collisions (a single server whose two native tool names normalize onto each
+  other) stay silent, matching legacy behavior.
 
 ### Credential Storage and Windows ACLs
 
@@ -877,7 +882,7 @@ Process-global state (current directory, environment, background registry, hook 
 ### Open Questions
 
 - **Session Format Evolution**: Versioning strategy for schema changes
-- **MCP Tool Conflicts**: Name collision resolution between servers
+- **MCP Tool Conflicts**: Cross-server collisions now warn at startup; same-server normalization collisions still silent
 - **Large Context Handling**: Incremental context windows, smart truncation
 - **Multi-Agent Coordination**: Session-to-session communication protocol
 

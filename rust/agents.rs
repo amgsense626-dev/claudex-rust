@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! Subagent definitions, tool resolution, and execution.
 //!
 //! Ports `src/tools/AgentTool/`:

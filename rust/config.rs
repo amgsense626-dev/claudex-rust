@@ -1154,9 +1154,21 @@ impl<'a> SettingsResolver<'a> {
         source: &SettingsSource,
         file: &SettingsFile,
     ) -> Result<Option<doge_config::Providers>> {
-        self.doge_root(source, file)?
+        let result = self
+            .doge_root(source, file)?
             .map(|root| doge_config::read_all(&root))
-            .transpose()
+            .transpose()?;
+        if result.as_ref().is_some_and(|list| !list.entries.is_empty()) {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                eprintln!(
+                    "[claudex] Reading legacy config from ~/.doge; \
+                     support will be removed in v1.0. Run `claudex migrate` \
+                     or move your config to ~/.claudex."
+                );
+            });
+        }
+        Ok(result)
     }
 
     fn doge_root(&self, source: &SettingsSource, file: &SettingsFile) -> Result<Option<PathBuf>> {

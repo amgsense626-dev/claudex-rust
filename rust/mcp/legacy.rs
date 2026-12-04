@@ -12661,13 +12661,33 @@ impl McpRegistry {
             };
             for definition in definitions {
                 if let Some(existing) = self.tools.get(&definition.name) {
+                    let same_server = existing.server == definition.server;
+                    // Cross-server collisions happen when two server config keys
+                    // normalize onto the same prefix (e.g. `my.srv` and `my_srv`
+                    // both become `my_srv`). The loser is inaccessible, so warn
+                    // the user so they can rename one of the servers.
+                    // Same-server collisions are a normalization artifact of a
+                    // single server's own tool list; they stay silent.
+                    if !same_server {
+                        eprintln!(
+                            "Warning: MCP tool name collision: `{}` advertised by server \
+                             `{}` conflicts with the same public name from server `{}`. \
+                             The tool from `{}` will be inaccessible. \
+                             Rename one of the conflicting servers in your MCP configuration \
+                             to resolve this.",
+                            definition.name,
+                            definition.server,
+                            existing.server,
+                            definition.server,
+                        );
+                    }
                     self.collisions.push(McpToolCollision {
                         name: definition.name.clone(),
                         winning_server: existing.server.clone(),
                         winning_native_name: existing.native_name.clone(),
                         losing_server: definition.server.clone(),
                         losing_native_name: definition.native_name.clone(),
-                        same_server: existing.server == definition.server,
+                        same_server,
                     });
                     continue;
                 }

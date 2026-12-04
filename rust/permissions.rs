@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! Permission policy primitives for tool calls.
 //!
 //! CLI parsing and interactive prompting stay outside this module.  Callers get

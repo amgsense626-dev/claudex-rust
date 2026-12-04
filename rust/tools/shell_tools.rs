@@ -3,22 +3,6 @@
 //! Shell execution tools (Bash, PowerShell) and the bounded process runner they
 //! share with the search tools.
 
-// Declared here, rather than in `rust/tools/mod.rs`, so the sandbox gate is
-// live in this tree from the commit that adds it and the main crate keeps
-// compiling without an edit owned by another lane. The `#[path]` is relative to
-// this file's directory, `rust/tools/`.
-//
-// The gate's own `use crate::…` paths are absolute, so it resolves the same way
-// whether it lives here (`crate::tools::shell_tools::bash_sandbox_gate`) or is
-// hoisted later to a sibling tool module (`crate::tools::bash_sandbox_gate`).
-//
-// ORCHESTRATOR: to hoist it, add `mod bash_sandbox_gate;` to
-// `rust/tools/mod.rs` and DELETE this declaration — leaving both would compile
-// the same file twice as two distinct modules, which is exactly the
-// duplicate-with-drift failure mode.
-#[path = "bash_sandbox_gate.rs"]
-pub mod bash_sandbox_gate;
-
 // `src/utils/shellConfig.ts`. Declared here for the same reason as the gate
 // above: the module is this lane's, and a `#[path]` keeps `rust/tools/mod.rs`
 // untouched. It is `pub(crate)` because its consumers (doctor / installer)
@@ -31,7 +15,7 @@ pub mod bash_sandbox_gate;
 #[allow(dead_code)]
 pub(crate) mod shell_config;
 
-use self::bash_sandbox_gate::{SandboxGateSettings, should_use_sandbox_for_input};
+use super::bash_sandbox_gate::{SandboxGateSettings, should_use_sandbox_for_input};
 use self::shell_config::shell_config_paths;
 use super::background_tasks::{BackgroundTasks, MAX_TASK_OUTPUT_BYTES};
 use super::bash_semantics::ShellToken;

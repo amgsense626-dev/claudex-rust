@@ -276,9 +276,11 @@ impl Identity {
         model_and_source(&self.model_display(), &self.billing)
     }
 
-    /// The status row's effort chip: symbol plus the effort label.
+    /// The status row's effort chip: symbol plus the wire label. The wire label
+    /// describes the thinking state actually sent (adaptive, budgeted, off,
+    /// provider-set), not merely what the user requested.
     pub fn effort_line(&self) -> String {
-        format!("{} {}", self.effort_symbol(), self.effort.label())
+        format!("{} {}", self.effort_symbol(), self.effort.wire_label())
     }
 
     /// The shortest effort chip the status row can show. A narrow terminal
@@ -296,13 +298,16 @@ impl Identity {
     }
 
     fn effort_symbol(&self) -> &'static str {
-        match self.effort.requested_level() {
-            Some("low") => "○",
-            Some("medium") => "◐",
-            Some("max") => "◉",
-            Some(_) => "●",
-            None if matches!(&self.effort, EffortReport::Budget(_)) => "●",
-            _ => "○",
+        match &self.effort {
+            EffortReport::Off => "⚠",
+            other => match other.requested_level() {
+                Some("low") => "○",
+                Some("medium") => "◐",
+                Some("max") => "◉",
+                Some(_) => "●",
+                None if matches!(other, EffortReport::Budget(_)) => "●",
+                _ => "○",
+            },
         }
     }
 
@@ -513,7 +518,7 @@ mod tests {
             identity.model_line(),
             "Workbench model (high effort requested) · Work proxy"
         );
-        assert_eq!(identity.effort_line(), "● high requested");
+        assert_eq!(identity.effort_line(), "● high · adaptive");
         assert_eq!(identity.effort_compact(), "● high");
         assert_eq!(identity.effort_badge(), "●");
         identity.effort = EffortReport::Auto;
