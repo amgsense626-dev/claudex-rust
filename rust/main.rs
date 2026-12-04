@@ -22771,7 +22771,22 @@ fn resume_from_legacy(
     if path.is_file() && path.extension().is_some_and(|value| value == "jsonl") {
         return import_legacy_reported(locator, path, None);
     }
-    bail!("--resume found no matching Rust-native or legacy session: {id}")
+    // Nothing matched by id, prefix, or legacy transcript. Point at the
+    // closest session titles/ids so a typo does not leave the user to
+    // rediscover the id from scratch.
+    let suggestions = locator
+        .list()
+        .map(|summaries| crate::session::suggest_sessions(&summaries, id, 3))
+        .unwrap_or_default();
+    if suggestions.is_empty() {
+        bail!(
+            "--resume found no matching Rust-native or legacy session: {id}\nRun `claudex session list` to see available sessions."
+        )
+    }
+    bail!(
+        "--resume found no matching Rust-native or legacy session: {id}\nDid you mean one of these?\n  {}\nRun `claudex session list` to see all sessions.",
+        suggestions.join("\n  ")
+    )
 }
 
 impl SessionState {
