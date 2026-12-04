@@ -7430,9 +7430,12 @@ impl ApiClient {
 
             if let Some(delay) = retry.status_delay(response.status(), response.headers(), attempt)
             {
-                attempt += 1;
-                tokio::time::sleep(delay).await;
-                continue;
+                if attempt < retry.max_retries {
+                    attempt += 1;
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                // Exhausted retries, fall through to return None
             }
 
             if !response.status().is_success() {
