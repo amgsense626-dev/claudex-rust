@@ -19,6 +19,10 @@ pub struct FullLogoData {
     pub billing: String,
     pub cwd: String,
     pub agent: Option<String>,
+    /// Git branch name, `None` when not in a repository or detached HEAD.
+    pub git_branch: Option<String>,
+    /// Number of modified files in the working tree; `0` means clean.
+    pub git_modified_count: usize,
     pub tips: Vec<String>,
     pub recent: Vec<String>,
     pub submit_key: Option<String>,
@@ -92,11 +96,15 @@ pub(super) fn rows(
     let session = super::identity::model_and_source(&model, &billing);
     let cwd = clean(&data.cwd);
     let agent = data.agent.as_deref().map(clean);
+    let git = data.git_branch.as_deref().map(|branch| {
+        main_header::git_badge(branch, data.git_modified_count)
+    });
     let [title, model_row, project_row] = main_header::rows_with(
         &clean(&data.version),
         &session,
         &cwd,
         agent.as_deref(),
+        git.as_deref(),
         columns,
     );
     let mut lines = Vec::with_capacity(budget.min(4));
@@ -140,7 +148,12 @@ pub(super) fn rows(
         && let Some(left) = main_header::model_column(&session, width)
     {
         let gap = "    ";
-        let project = main_header::project_line(&cwd, agent.as_deref(), width - left - gap.len());
+        let project = main_header::project_line(
+            &cwd,
+            agent.as_deref(),
+            git.as_deref(),
+            width - left - gap.len(),
+        );
         lines.push(Line::from(vec![
             Span::styled("Model", dim),
             Span::raw(" ".repeat(left - 5 + gap.len())),

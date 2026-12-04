@@ -113,7 +113,24 @@ fn truncate_prefix(text: &str, max_width: usize) -> String {
     result
 }
 
-pub(super) fn project_line(cwd: &str, agent: Option<&str>, width: usize) -> String {
+/// The git status appended to the project row: `main ±3` when there are
+/// modified files, the branch name alone when the tree is clean, `None` when
+/// the session is not in a repository. A narrow terminal drops the `±n`
+/// count before it drops the branch (see [`project_line`]).
+pub(super) fn git_badge(branch: &str, modified: usize) -> String {
+    if modified == 0 {
+        branch.to_owned()
+    } else {
+        format!("{branch} ±{modified}")
+    }
+}
+
+pub(super) fn project_line(
+    cwd: &str,
+    agent: Option<&str>,
+    git: Option<&str>,
+    width: usize,
+) -> String {
     use ratatui::text::Span;
     let project = cwd.rsplit(['/', '\\']).next().unwrap_or(cwd);
     let path_room = Span::raw(project).width().saturating_add(3);
@@ -128,7 +145,28 @@ pub(super) fn project_line(cwd: &str, agent: Option<&str>, width: usize) -> Stri
         })
         .unwrap_or_default();
     let room = width.saturating_sub(Span::raw(&prefix).width());
-    format!("{prefix}{}", truncate_path(cwd, room))
+    let path = truncate_path(cwd, room);
+    let path_width = Span::raw(&path).width();
+    let git_suffix = match git.filter(|badge| !badge.is_empty()) {
+        Some(badge) => {
+            const SEP: &str = " · ";
+            const SEP_W: usize = 3;
+            let available = room.saturating_sub(path_width + SEP_W);
+            if Span::raw(badge).width() <= available {
+                format!("{SEP}{badge}")
+            } else {
+                // Narrow terminal: keep the branch name, drop the `±n` count.
+                let branch = badge.split(" ±").next().unwrap_or(badge);
+                if Span::raw(branch).width() <= available {
+                    format!("{SEP}{branch}")
+                } else {
+                    String::new()
+                }
+            }
+        }
+        None => String::new(),
+    };
+    format!("{prefix}{path}{git_suffix}")
 }
 
 /// A long model or provider gets its own full row instead of losing identity
@@ -142,16 +180,17 @@ pub(super) fn model_column(identity: &str, width: usize) -> Option<usize> {
 /// The three deterministic text rows. Version/model/cwd are supplied by the
 /// live state; no machine-specific value is baked into the renderer.
 pub fn rows(version: &str, model_and_billing: &str, cwd: &str, columns: u16) -> [String; 3] {
-    rows_with(version, model_and_billing, cwd, None, columns)
+    rows_with(version, model_and_billing, cwd, None, None, columns)
 }
 
 /// [`rows`] with the optional `@agent` cwd prefix legacy prints
-/// (`CondensedLogo.tsx:80-114`).
+/// (`CondensedLogo.tsx:80-114`), and optional git status badge.
 pub fn rows_with(
     version: &str,
     model_and_billing: &str,
     cwd: &str,
     agent: Option<&str>,
+    git: Option<&str>,
     columns: u16,
 ) -> [String; 3] {
     let (model, project) = if columns >= LABELLED_WIDTH {
@@ -163,7 +202,7 @@ pub fn rows_with(
     [
         super::truncate_to_width(&title(version), usize::from(columns)),
         format!("{model}{}", session_line(model_and_billing, room)),
-        format!("{project}{}", project_line(cwd, agent, room)),
+        format!("{project}{}", project_line(cwd, agent, git, room)),
     ]
 }
 
@@ -179,6 +218,7 @@ mod tests {
                 "Sonnet 4.6 · Claude Max",
                 r"C:\work",
                 Some("writer"),
+                None,
                 100
             ),
             [
@@ -187,6 +227,55 @@ mod tests {
                 r"Project @writer · C:\work",
             ]
         );
+    }
+
+    #[test]
+    fn git_badge_appends_branch_and_modified_count_to_the_project_row() {
+        assert_eq!(
+            rows_with(
+                "1",
+                "Sonnet 4.6",
+                r"E:\work",
+                None,
+                Some("main ±3"),
+                100
+            )[2],
+            r"Project E:\work · main ±3"
+        );
+        // Clean tree: branch name only.
+        assert_eq!(
+            rows_with("1", "m", r"E:\work", None, Some("main"), 100)[2],
+            r"Project E:\work · main"
+        );
+        // No git: no suffix at all.
+        assert_eq!(
+            rows_with("1", "m", r"E:\work", None, None, 100)[2],
+            r"Project E:\work"
+        );
+    }
+
+    #[test]
+    fn narrow_terminals_keep_the_branch_and_drop_the_count() {
+        // A short row cannot fit `main ±3` after the path, but the branch
+        // alone fits: the count is sacrificed, the branch survives.
+        let badge = "feature/branch-xyz ±3";
+        let full = rows_with("1", "m", "alpha/beta", None, Some(badge), 60)[2];
+        assert!(full.contains("feature/branch-xyz ±3"), "{full}");
+        let squeezed = rows_with("1", "m", "alpha/beta", None, Some(badge), 24)[2];
+        assert!(
+            squeezed.contains("feature/branch-xyz") && !squeezed.contains("±3"),
+            "{squeezed}"
+        );
+        // Truly narrow: nothing fits, the row keeps only the path.
+        let tiny = rows_with("1", "m", "alpha/beta", None, Some(badge), 12)[2];
+        assert!(!tiny.contains("feature"), "{tiny}");
+    }
+
+    #[test]
+    fn git_badge_formats_branch_and_count() {
+        assert_eq!(git_badge("main", 0), "main");
+        assert_eq!(git_badge("main", 1), "main ±1");
+        assert_eq!(git_badge("dev", 12), "dev ±12");
     }
 
     #[test]
@@ -259,6 +348,7 @@ mod tests {
                 "Sonnet · 离线",
                 cwd,
                 Some("编辑助手"),
+                None,
                 width,
             );
             assert!(
