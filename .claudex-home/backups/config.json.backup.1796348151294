@@ -1,0 +1,84 @@
+{
+  "customApiProviders": [
+    {
+      "id": "provider-1-oauth",
+      "provider": "openai",
+      "openaiCompatMode": "chat_completions",
+      "baseURL": "http://127.0.0.1:3425/v1",
+      "savedModels": [
+        "scnet/SCNet-Max"
+      ],
+      "model": "scnet/SCNet-Max",
+      "name": "Provider 1"
+    }
+  ],
+  "numStartups": 11,
+  "customApiKeyResponses": {
+    "approved": [
+      "magpie"
+    ],
+    "rejected": []
+  },
+  "tipsHistory": {
+    "agent-flag": 6,
+    "continue": 2,
+    "custom-agents": 6,
+    "custom-commands": 11,
+    "desktop-app": 3,
+    "double-esc": 2,
+    "drag-and-drop-images": 1,
+    "enter-to-steer-in-relatime": 1,
+    "feedback-command": 6,
+    "image-paste": 3,
+    "install-github-app": 1,
+    "install-slack-app": 1,
+    "memory-command": 1,
+    "mobile-app": 3,
+    "new-user-warmup": 7,
+    "permissions": 11,
+    "plan-mode-for-complex-tasks": 6,
+    "prompt-queue": 6,
+    "shift-tab": 2,
+    "terminal-setup": 11,
+    "theme-command": 1,
+    "todo-list": 1,
+    "web-app": 3
+  },
+  "installMethod": "native",
+  "opusProMigrationComplete": true,
+  "sonnet1m45MigrationComplete": true,
+  "migrationVersion": 11,
+  "projects": {
+    "E:/test": {
+      "allowedTools": [],
+      "mcpContextUris": [],
+      "mcpServers": {},
+      "enabledMcpjsonServers": [],
+      "disabledMcpjsonServers": [],
+      "hasTrustDialogAccepted": true,
+      "projectOnboardingSeenCount": 0,
+      "hasClaudeMdExternalIncludesApproved": false,
+      "hasClaudeMdExternalIncludesWarningShown": false
+    }
+  },
+  "userID": "eb4b1c81e196e91466e6a8ce213631eb448bfc040b09256a3494a21e3819f27e",
+  "currentCustomApiProviderId": "provider-1-oauth",
+  "hasCompletedOnboarding": true,
+  "lastOnboardingVersion": "0.2.0",
+  "providers": [
+    {
+      "id": "provider-1-oauth",
+      "name": "Provider 1",
+      "api_format": "openai",
+      "provider": "openai",
+      "base_url": "http://127.0.0.1:3425/v1",
+      "model": "qz/claude-sonnet-5-5",
+      "saved_models": [
+        "scnet/SCNet-Max",
+        "raccoon/sn-deepseek-v4-1-flash-1017",
+        "qz/claude-sonnet-5-5"
+      ]
+    }
+  ],
+  "current_provider_id": "provider-1-oauth"
+}

@@ -62,8 +62,8 @@ fn effort_in_footer(view: &str, label: &str) -> bool {
         .rev()
         .take_while(|row| !row.trim_start().starts_with('❯'))
         .any(|row| {
-            row.rsplit_once(['○', '◐', '●', '◉'])
-                .is_some_and(|(_, text)| text.trim() == label)
+            row.rsplit_once("Effort ")
+                .is_some_and(|(_, value)| value.trim() == label)
         })
 }
 
@@ -420,6 +420,108 @@ fn gated_chat_request(
         screen_view_with_sizes(&cap.bytes, &cap.sizes)
     );
     post.unwrap()
+}
+
+#[test]
+fn bypass_footer_shows_model_context_input_rate_and_effort_across_a_turn() {
+    use serde_json::json;
+
+    const MODEL_WITH_WINDOW: &str = "compat/flash-effort-fixture[128k]";
+    const QUESTION: &str = "read the footer";
+    const PARTIAL: &str = "Live reply";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (cwd, config) = fixture("bypass-footer-metrics", &address);
+    let (mut session, mut cap) = start(
+        &cwd,
+        &config,
+        &["--model", MODEL_WITH_WINDOW, "--effort", "high"],
+        "auto",
+    );
+    footer(&mut session, &mut cap, "high requested");
+    submit(&mut session, &mut cap, "/bypass on");
+    // Typing the next prompt dismisses the local command's transient notice.
+    session.write_input(QUESTION.as_bytes()).unwrap();
+    let ready = cap.wait(&mut session, "bypass enabled", |view| {
+        composer_row(view, '❯', QUESTION) && view.contains("bypass permissions on")
+    });
+    let footer_content = |view: &str| {
+        let rows = view.lines().collect::<Vec<_>>();
+        let editor = rows
+            .iter()
+            .rposition(|row| row.trim_start().starts_with('❯'))
+            .unwrap();
+        let mode = rows[editor + 1..]
+            .iter()
+            .position(|row| row.contains("bypass permissions on"))
+            .unwrap();
+        assert!(
+            !view.contains("ctrl+o history"),
+            "old session row in {view}"
+        );
+        assert!(
+            !view.contains("esc to interrupt"),
+            "old cancel hint in {view}"
+        );
+        rows[editor + mode + 2..].join(" ")
+    };
+    let ready_footer = footer_content(&ready);
+    for field in [
+        MODEL_WITH_WINDOW,
+        "Context",
+        "Input (10s)",
+        "Effort high requested",
+    ] {
+        assert!(
+            ready_footer.contains(field),
+            "missing {field} below bypass:\n{ready}"
+        );
+    }
+    session.write_input(b"\r").unwrap();
+    let (mut socket, body) = gated_chat_request(&listener, &mut session, &mut cap);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["reasoning_effort"], "high");
+    let delta = json!({"choices":[{"index":0,"delta":{"content":PARTIAL}}], "usage":{"prompt_tokens":7,"completion_tokens":0}});
+    let repeated = json!({"choices":[], "usage":{"prompt_tokens":7,"completion_tokens":0}});
+    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {delta}\n\ndata: {repeated}\n\n").unwrap();
+    socket.flush().unwrap();
+    let live = cap.wait(&mut session, "live usage", |view| {
+        view.contains(PARTIAL) && view.contains("0.7 tok/s")
+    });
+    let matching_context = |text: &str, used: u32| {
+        let compact = text.to_ascii_lowercase().replace([' ', ','], "");
+        compact.contains(&format!("context{used}/128k"))
+            || compact.contains(&format!("context{used}/128000"))
+    };
+    let busy_footer = footer_content(&live);
+    assert!(matching_context(&busy_footer, 7), "{live}");
+    assert!(
+        busy_footer.contains("0.7 tok/s")
+            && busy_footer.contains(MODEL_WITH_WINDOW)
+            && busy_footer.contains("high requested"),
+        "{live}"
+    );
+    let finish = json!({"choices":[{"index":0,"delta":{"content":" done."},"finish_reason":"stop"}], "usage":{"prompt_tokens":7,"completion_tokens":6}});
+    write!(socket, "data: {finish}\n\ndata: [DONE]\n\n").unwrap();
+    socket.flush().unwrap();
+    drop(socket);
+    let idle = cap.wait(
+        &mut session,
+        "completed answer and updated footer",
+        |view| {
+            view.contains("Live reply done.")
+                && matching_context(view, 13)
+                && composer_row(view, '❯', "")
+                && !view.contains("↓ 6 tokens")
+        },
+    );
+    let idle_footer = footer_content(&idle);
+    assert!(
+        matching_context(&idle_footer, 13) && idle_footer.contains("0.7 tok/s"),
+        "{idle}"
+    );
+    assert_eq!(idle.matches("Live reply done.").count(), 1, "{idle}");
+    exit(&mut session, cap);
 }
 
 fn read_json(path: &Path) -> serde_json::Value {
@@ -850,13 +952,19 @@ fn confirming_a_shared_model_stays_on_the_current_provider() {
     submit(&mut session, &mut cap, "/model");
     cap.wait(&mut session, "active route selected", |view| {
         view.lines().any(|line| {
-            line.trim_start().starts_with('❯') && line.contains('✔') && line.contains("Fixture Chat")
+            line.trim_start().starts_with('❯')
+                && line.contains('✔')
+                && line.contains("Fixture Chat")
         })
     });
     session.write_input(b"\r").unwrap();
     footer(&mut session, &mut cap, "high requested");
     submit(&mut session, &mut cap, "check the active route");
-    fields(&live_request(&active, &mut session, &mut cap, "active gateway"), Some("high"), true);
+    fields(
+        &live_request(&active, &mut session, &mut cap, "active gateway"),
+        Some("high"),
+        true,
+    );
     wait_for_chat_reply(&mut session, &mut cap, "ACTIVE-ROUTE", "high requested");
     exit(&mut session, cap);
     assert_eq!(read_json(&path)["current_provider_id"], "gateway");
@@ -1063,7 +1171,10 @@ fn effort_status_shows_the_last_response_usage_without_sending_a_query() {
     assert_eq!(recorded["responses"], 2);
     assert_eq!(recorded["reasoning_tokens"], 4550);
     assert_eq!(recorded["output_tokens"], 8159);
-    assert_eq!(std::fs::read_to_string(cwd.join("receipt.txt")).unwrap(), "saved");
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("receipt.txt")).unwrap(),
+        "saved"
+    );
     // An HTTP rejection supplies no new response usage. Query status for the
     // first time after the error so a stale status screen cannot satisfy it.
     submit(&mut session, &mut cap, "Try the unavailable request");
@@ -1088,11 +1199,16 @@ fn effort_status_shows_the_last_response_usage_without_sending_a_query() {
     for older_format in [false, true] {
         let mut record = saved.clone();
         if older_format {
-            record["metadata"].as_object_mut().unwrap().remove("last_prompt_output_usage");
+            record["metadata"]
+                .as_object_mut()
+                .unwrap()
+                .remove("last_prompt_output_usage");
         }
         std::fs::write(&session_file, serde_json::to_vec(&record).unwrap()).unwrap();
         let (mut resumed, mut capture) = start(&cwd, &config, &["--resume", SESSION], "auto");
-        capture.wait(&mut resumed, "resumed composer", |view| composer_row(view, '❯', ""));
+        capture.wait(&mut resumed, "resumed composer", |view| {
+            composer_row(view, '❯', "")
+        });
         submit(&mut resumed, &mut capture, "/effort status");
         let view = capture.wait(&mut resumed, "reported usage after resume", |view| {
             view.contains(LATEST) && composer_row(view, '❯', "")

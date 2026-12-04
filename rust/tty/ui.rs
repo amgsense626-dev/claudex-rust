@@ -617,17 +617,18 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     let remaining = limit - input_rows;
     let progress_rows = progress.len().min(remaining.saturating_sub(minimum_footer));
     let available_footer = remaining - progress_rows;
-    // Reserve the model/effort rail before the footer is laid out, not after.
-    // The help menu needs its budget to keep its top *and* bottom border; if it
-    // rendered a taller block and was clipped later, the last row taken away
-    // would be the closing border. `suggestions` already owns its own menu and
-    // fills the footer, so leave that path alone.
-    let reserve_status_bar = state.chrome
-        && !state.show_welcome
-        && limit >= 3
-        && !suggestions
-        && (!state.help_open || available_footer >= 4);
-    let footer_budget = available_footer.saturating_sub(usize::from(reserve_status_bar));
+    let metrics = if state.chrome && !state.help_open && !suggestions && !state.multiline.active() {
+        state.identity.request_footer().rows(
+            &state.identity.effort,
+            now,
+            width,
+            available_footer.saturating_sub(1),
+            &state.theme,
+        )
+    } else {
+        Vec::new()
+    };
+    let footer_budget = available_footer - metrics.len();
     let input = state.input.text();
     let (footer, wrapped_status_rows) = if state.help_open {
         (shortcut_menu_lines(state, width, footer_budget), 0)
@@ -650,11 +651,6 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     }
     let panel_rows = panel.len().min(spare);
     spare -= panel_rows;
-    let status_bar = if reserve_status_bar {
-        vec![design::session_status_bar(state, width)]
-    } else {
-        Vec::new()
-    };
     let preview_budget = if state.chrome
         && !state.show_welcome
         && !state.transcript.is_empty()
@@ -682,26 +678,21 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
     let borders = state.chrome && design::show_editor_frame(width) && spare >= 2;
     spare -= usize::from(borders) * 2;
     let sections = design::PromptSections {
-        status: !status_bar.is_empty(),
         preview: preview.len(),
         progress: progress_rows,
         panel: panel_rows,
         header: header.len(),
         editor: input_rows + usize::from(borders) * 2,
-        footer: footer.len(),
+        footer: footer.len() + metrics.len(),
     }
     .compact_to(limit);
     debug_assert!(
         sections.rows() <= limit,
         "prompt sections overran the surface: {sections:?} > {limit}"
     );
-    let mut status_bar = status_bar;
-    if !sections.status {
-        status_bar.clear();
-    }
     let preview: Vec<_> = preview.into_iter().take(sections.preview).collect();
     let header: Vec<_> = header.into_iter().take(sections.header).collect();
-    let mut lines = status_bar;
+    let mut lines = Vec::new();
     let header_start = lines.len();
     lines.extend(header);
     let header = header_start..lines.len();
@@ -829,7 +820,7 @@ fn prompt_layout(state: &InteractiveState, width: u16, now: Instant) -> PromptLa
             dim_style(state).add_modifier(Modifier::ITALIC),
         )));
     }
-    lines.extend(footer.into_iter().take(sections.footer));
+    lines.extend(footer.into_iter().chain(metrics).take(sections.footer));
     PromptLayout {
         lines,
         caret,
@@ -980,67 +971,9 @@ fn status_rows(
             0,
         );
     }
-    let dim = dim_style(state);
-    let effort = state.chrome.then(|| {
-        (
-            state.identity.effort_line(),
-            state.identity.effort_compact(),
-            state.identity.effort_badge(),
-        )
-    });
-    // Try the widest chip first, then the compact one, then the bare symbol.
-    // The chip is a *status* indicator: losing it entirely on a narrow terminal
-    // hides which thinking strength the next request will carry, so the last
-    // resort is the symbol rather than nothing.
-    //
-    // The row is rendered once without a chip and each candidate is compared
-    // by width alone: `status_line`'s own width only shrinks when the optional
-    // Ready/Draft labels cannot fit, and those already receive `right`, so
-    // probing per candidate rendered the same row up to four times per frame.
-    let prefixed = if padding > 0 {
-        Span::raw(" ".repeat(padding)).width()
-    } else {
-        0
-    };
-    let mut status = status_line_with_hint(state, input, status_room, 0, true);
-    let chip_room = room.saturating_sub(prefixed);
-    let mut chosen: Option<String> = None;
-    if let Some((wide, compact, badge)) = &effort {
-        for candidate in [wide, compact, badge] {
-            let reserve = Span::raw(candidate.as_str()).width() + 3;
-            if status.width() + reserve <= chip_room {
-                chosen = Some(candidate.clone());
-                break;
-            }
-        }
-    }
-    let mut show_status_hint = true;
-    if let Some((_, compact, badge)) = &effort
-        && chosen.as_deref() == Some(badge.as_str())
-    {
-        // A bare `●` is not an unambiguous effort level. Before accepting it,
-        // try the compact chip with the shortcut hint yielded; the status row
-        // is the effort's home, and the hint is rediscoverable from the next
-        // frame where it fits.
-        let quiet = status_line_with_hint(state, input, status_room, 0, false);
-        let reserve = Span::raw(compact.as_str()).width() + 3;
-        if quiet.width() + reserve <= chip_room {
-            status = quiet;
-            chosen = Some(compact.clone());
-            show_status_hint = false;
-        }
-    }
-    let right = chosen.as_deref().map_or(0, |s| Span::raw(s).width() + 3);
-    if right > 0 {
-        // Re-render only when a chip was chosen: the Ready/Draft labels may
-        // now need to yield some of their width to it.
-        status = status_line_with_hint(state, input, status_room, right, show_status_hint);
-    }
+    let mut status = status_line(state, input, status_room, 0);
     if padding > 0 {
         status.spans.insert(0, Span::raw(" ".repeat(padding)));
-    }
-    if let Some(effort) = chosen {
-        status = chrome_row(width, status, &[(effort, dim)]);
     }
     let tip = if state.busy_tip_shown() {
         state.spinner_tip.tip()
@@ -2195,37 +2128,9 @@ pub(super) fn sample_spinner_verb(pool: &[String]) -> String {
     pool[index].clone()
 }
 
-/// The busy footer's text, for a given spinner frame.
-///
-/// Extracted from [`status_line`]'s busy branch so the row the viewport would
-/// paint and the row the live band paints *during* a turn come from one line
-/// of code ([`TurnFrame`] reuses it). Without this the two would drift the
-/// moment gap #4 (glyph/verb parity) is closed in either place.
-///
-/// Three parts, each with its own legacy source:
-/// `{glyph} {verb}… ({key} to interrupt)`.
-/// * glyph — `Spinner.tsx:530-531` over the table at `:41`; `frame` is already
-///   a frame index (see [`spinner_frame_index`]).
-/// * verb + `…` — `Spinner.tsx:166-170` (`sample(getSpinnerVerbs())` then
-///   `effectiveVerb + '…'`). A trailing `…` on a caller-supplied verb is
-///   trimmed first so a `settings.spinnerVerbs` entry written as `"Doing…"`
-///   cannot print two.
-/// * the hint — `PromptInputFooterLeftSide.tsx:280` resolves
-///   `useShortcutDisplay('chat:cancel', 'Chat', 'esc').toLowerCase()` and
-///   `:507` renders `"<key> to interrupt"`; `SpinnerAnimationRow.tsx:216`
-///   wraps it in parens. `interrupt_key` is the resolved string, which is why
-///   a user rebinding changes what the footer says.
-pub(super) fn busy_footer_text(frame: usize, verb: &str, interrupt_key: &str) -> String {
-    let stem = verb.trim_end_matches('…');
-    let message = if stem.is_empty() {
-        String::from("…")
-    } else {
-        format!("{stem}…")
-    };
-    format!(
-        "{} {message} ({interrupt_key} to interrupt)",
-        spinner(frame)
-    )
+/// The spinner and the verb sampled when this turn started.
+pub(super) fn busy_footer_text(frame: usize, verb: &str) -> String {
+    format!("{} {}…", spinner(frame), verb.trim_end_matches('…'))
 }
 
 /// The palette's `inactive` role — the port of legacy's `dimColor`.
@@ -3016,11 +2921,7 @@ fn status_line_with_hint(
         // `getSpinnerHintParts` appends the `ctrl+T` hint to the same row
         // the interrupt hint lives on (`:494-509`), joined by `Byline`'s
         // ` · ` separator. Both are dim, so one span carries both.
-        let mut parts = vec![busy_footer_text(
-            state.spinner,
-            &state.spinner_verb,
-            &shortcut(state, "chat:cancel", "Chat", "esc").to_lowercase(),
-        )];
+        let mut parts = vec![busy_footer_text(state.spinner, &state.spinner_verb)];
         if let Some(toggle) = toggle_hint(state) {
             parts.push(toggle);
         }
@@ -3927,39 +3828,21 @@ mod composer_frame_tests {
     }
 
     #[test]
-    fn the_effort_chip_degrades_instead_of_vanishing_on_a_narrow_status_row() {
+    fn the_effort_level_is_visible_below_the_editor_across_widths() {
         use crate::api::EffortReport;
         let mut state = editor();
         state.identity.model = "opus".into();
         state.identity.effort = EffortReport::Requested("high".into());
-        // Wide: the full chip.
-        let wide = status_rows(&state, 80, 2, "").0[0].to_string();
-        assert!(wide.contains("● high requested"), "{wide:?}");
-        // Walking down, the chip may shorten but must never carry the prose
-        // without the level: either `● high` or the bare `●` (or, on a row too
-        // narrow for even that, nothing at all).
-        let mut levels: Vec<String> = Vec::new();
-        for width in (4u16..80).rev() {
-            let row = trim_line_with_style(
-                &status_rows(&state, width, 2, "").0[0],
-                usize::from(width),
-                ellipsis_style_for(&state.theme),
-            )
-            .to_string();
-            if row.contains("requested") {
-                assert!(
-                    row.contains("● high"),
-                    "width {width}: prose without level: {row:?}"
-                );
-            }
-            if row.contains("●") && !levels.contains(&row.trim().to_owned()) {
-                levels.push(row.trim().to_owned());
-            }
+        for width in [22, 40, 80, 120] {
+            state.resize(width, 16);
+            let (frame, rows) = draw(&state);
+            let below = &rows[usize::from(frame.caret.unwrap().1) + 1..];
+            assert!(
+                below.iter().any(|row| row.contains("Effort high")),
+                "{width}: {rows:?}"
+            );
+            assert!(!rows.iter().any(|row| row.contains("ctrl+o history")));
         }
-        assert!(!levels.is_empty(), "the effort indicator never rendered");
-        // The compact chip exists as a state the row can reach on its own.
-        assert_eq!(state.identity.effort_compact(), "● high");
-        assert_eq!(state.identity.effort_badge(), "●");
     }
 
     #[test]
@@ -4061,14 +3944,14 @@ mod composer_frame_tests {
             frame.buffer[(0, y)].fg,
             state.theme.color("suggestion").unwrap()
         );
-        let effort = state.identity.effort_compact();
         let status = rows
             .iter()
-            .find(|s| s.contains("Ready · ? for shortcuts"))
+            .position(|s| s.contains("Ready · ? for shortcuts"))
             .unwrap_or_else(|| panic!("the status row is missing: {rows:?}"));
         assert!(
-            status.ends_with(&effort),
-            "the status row must carry the effort chip {effort:?}: {status:?}"
+            rows[status + 1..]
+                .iter()
+                .any(|row| row.contains("Effort auto"))
         );
         state.input.set_text("界e\u{301}");
         let (frame, rows) = draw(&state);
