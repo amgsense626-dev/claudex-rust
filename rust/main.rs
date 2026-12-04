@@ -217,6 +217,7 @@ mod remote_session;
 mod remote_settings_sync;
 mod remote_transport;
 mod retry;
+mod runtime;
 // `rg` resolution — legacy's `src/utils/ripgrep.ts`, including the vendored
 // binary the tree already ships. Kept as its own module so `/doctor`, the
 // sandbox dependency probe and the Grep/Glob executors all read ONE answer.

@@ -648,6 +648,42 @@ impl WebSetupHttp {
         Ok(Self { client })
     }
 
+    /// Async proof-of-concept: POST using tokio runtime bridge.
+    ///
+    /// This demonstrates the Phase 1 async migration pattern: blocking code
+    /// can call this method, which internally uses the tokio runtime bridge
+    /// to execute async reqwest operations.
+    #[allow(dead_code)]
+    fn post_async(&self, request: &WireRequest) -> Result<(u16, Value), String> {
+        // Bridge from blocking context to async via runtime::block_on
+        crate::runtime::block_on(async {
+            let client = reqwest::Client::builder()
+                .timeout(WEB_SETUP_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|error| error.to_string())?;
+
+            let mut call = client
+                .post(&request.url)
+                .header(reqwest::header::ACCEPT, AXIOS_DEFAULT_ACCEPT);
+            for (name, value) in &request.headers {
+                call = call.header(*name, value);
+            }
+            let body = serde_json::to_string(&request.body).map_err(|error| error.to_string())?;
+            let response = call.body(body).send().await.map_err(|error| error.to_string())?;
+            let status = response.status().as_u16();
+            let bytes = response.bytes().await.map_err(|error| error.to_string())?;
+
+            if bytes.len() > MAX_WEB_SETUP_RESPONSE_BYTES {
+                return Err(format!(
+                    "response body exceeds {MAX_WEB_SETUP_RESPONSE_BYTES} bytes"
+                ));
+            }
+            let text = String::from_utf8_lossy(&bytes);
+            Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
+        })
+    }
+
     /// One POST: `(status, response.data)`, or `err.message` where axios would
     /// have thrown. A body that does not parse reads as `Value::Null`, which is
     /// what an import 200 with an unparseable body means downstream (an absent
