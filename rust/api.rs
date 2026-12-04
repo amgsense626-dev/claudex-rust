@@ -7497,12 +7497,18 @@ fn should_preconnect(
 impl ApiClient {
     pub(crate) fn preconnect(&self) {
         if should_preconnect(self.kind, &self.base, |name| std::env::var(name).ok()) {
-            let request = self
-                .http
-                .head(self.base.clone())
-                .timeout(self.timeout.min(Duration::from_secs(10)));
-            std::thread::spawn(move || {
-                let _ = request.send();
+            let base = self.base.clone();
+            let timeout = self.timeout.min(Duration::from_secs(10));
+            crate::runtime::block_on(async move {
+                tokio::spawn(async move {
+                    let client = AsyncClient::builder()
+                        .connect_timeout(CONNECT_TIMEOUT)
+                        .timeout(timeout)
+                        .build();
+                    if let Ok(client) = client {
+                        let _ = client.head(base).send().await;
+                    }
+                });
             });
         }
     }
@@ -10179,6 +10185,19 @@ fn ingress_client() -> &'static Client {
 }
 
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+fn async_ingress_client() -> &'static AsyncClient {
+    static CLIENT: std::sync::OnceLock<AsyncClient> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        AsyncClient::builder()
+            .timeout(Duration::from_secs(20))
+            .build()
+            .unwrap_or_else(|e| {
+                panic!("Failed to build async session-ingress HTTP client (check system TLS configuration): {}", e)
+            })
+    })
+}
+
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn read_ingress_response(response: Response) -> std::result::Result<IngressResponse, String> {
     let status = response.status().as_u16();
     let headers = response
@@ -10204,6 +10223,66 @@ fn read_ingress_response(response: Response) -> std::result::Result<IngressRespo
     })
 }
 
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+async fn read_ingress_response_async(response: reqwest::Response) -> std::result::Result<IngressResponse, String> {
+    let status = response.status().as_u16();
+    let headers = response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_owned(),
+                value.to_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    let text = response.text().await.map_err(|error| error.to_string())?;
+    let body = if text.trim().is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_str(&text).unwrap_or(Value::String(text))
+    };
+    Ok(IngressResponse {
+        status,
+        headers,
+        body,
+    })
+}
+
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+async fn put_json_async(
+    url: String,
+    headers: BTreeMap<String, String>,
+    body: Value,
+) -> std::result::Result<IngressResponse, String> {
+    let payload = crate::json::to_string_js(&body)
+        .map_err(|error| format!("could not encode session ingress body: {error}"))?;
+    let mut request = async_ingress_client().put(&url);
+    if !headers.keys().any(|name| name.eq_ignore_ascii_case("content-type")) {
+        request = request.header("content-type", "application/json");
+    }
+    request = request.body(payload);
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let response = request.send().await.map_err(|error| error.to_string())?;
+    read_ingress_response_async(response).await
+}
+
+#[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
+async fn get_json_async(
+    url: String,
+    headers: BTreeMap<String, String>,
+    query: Vec<(String, String)>,
+) -> std::result::Result<IngressResponse, String> {
+    let mut request = async_ingress_client().get(&url).query(&query);
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let response = request.send().await.map_err(|error| error.to_string())?;
+    read_ingress_response_async(response).await
+}
+
 impl SessionIngressTransport for ReqwestIngressTransport {
     fn put_json(
         &self,
@@ -10211,24 +10290,11 @@ impl SessionIngressTransport for ReqwestIngressTransport {
         headers: &BTreeMap<String, String>,
         body: &Value,
     ) -> std::result::Result<IngressResponse, String> {
-        // Legacy's bridge POSTs the entry with `axios.post(url, message, …)`
-        // (`src/cli/transports/SSETransport.ts:593`), whose default transform
-        // is `JSON.stringify`. Use the JS oracle so numbers and escaping match.
-        let payload = crate::json::to_string_js(body)
-            .map_err(|error| format!("could not encode session ingress body: {error}"))?;
-        let mut request = ingress_client().put(url);
-        if !headers
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case("content-type"))
-        {
-            request = request.header("content-type", "application/json");
-        }
-        request = request.body(payload);
-        for (name, value) in headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        let response = request.send().map_err(|error| error.to_string())?;
-        read_ingress_response(response)
+        crate::runtime::block_on(put_json_async(
+            url.to_owned(),
+            headers.clone(),
+            body.clone(),
+        ))
     }
 
     fn get_json(
@@ -10237,12 +10303,11 @@ impl SessionIngressTransport for ReqwestIngressTransport {
         headers: &BTreeMap<String, String>,
         query: &[(String, String)],
     ) -> std::result::Result<IngressResponse, String> {
-        let mut request = ingress_client().get(url).query(query);
-        for (name, value) in headers {
-            request = request.header(name.as_str(), value.as_str());
-        }
-        let response = request.send().map_err(|error| error.to_string())?;
-        read_ingress_response(response)
+        crate::runtime::block_on(get_json_async(
+            url.to_owned(),
+            headers.clone(),
+            query.to_vec(),
+        ))
     }
 
     fn sleep(&self, delay: Duration) {
