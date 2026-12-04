@@ -2,7 +2,7 @@
 
 //! Model-picker host effects. UI rows contain metadata; credentials stay here.
 
-use std::{collections::BTreeMap, env, fs, io::Write, path::Path};
+use std::{collections::BTreeMap, env, fs, path::Path};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -2562,15 +2562,7 @@ fn parse_document(contents: Option<&[u8]>) -> Result<Value> {
 fn write_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().context("settings file has no parent")?;
     fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    if let Ok(metadata) = fs::metadata(path) {
-        temporary
-            .as_file()
-            .set_permissions(metadata.permissions())?;
-    }
-    temporary.write_all(bytes)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|error| error.error)?;
+    crate::fs_atomic::write_atomic(path, bytes, &crate::fs_atomic::WriteOptions::default())?;
     Ok(())
 }
 fn write_document(path: &Path, value: &Value) -> Result<()> {

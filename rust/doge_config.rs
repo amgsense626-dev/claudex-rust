@@ -1,7 +1,7 @@
 //! Compatibility with Doge's global metadata and secure provider store.
 //! Selection writes change IDs only; provider credentials never enter public DTOs.
 
-use std::{fs, io::Write, path::Path};
+use std::{fs, path::Path};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -326,19 +326,8 @@ fn write_bytes_atomic(path: &Path, contents: &[u8], secure: bool) -> Result<()> 
         .parent()
         .context("configuration file has no parent directory")?;
     fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    if let Ok(metadata) = fs::metadata(path) {
-        temporary
-            .as_file()
-            .set_permissions(metadata.permissions())?;
-    }
-    temporary.write_all(contents)?;
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist(path)
-        .map_err(|error| error.error)
-        .with_context(|| format!("could not replace configuration {}", path.display()))?;
-    Ok(())
+    crate::fs_atomic::write_atomic(path, contents, &Default::default())
+        .with_context(|| format!("could not replace configuration {}", path.display()))
 }
 
 /// Restrict a just-written credential file to the current user on Windows.
