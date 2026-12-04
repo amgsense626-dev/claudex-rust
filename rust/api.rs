@@ -33,9 +33,7 @@ pub use self::providers::{
     adapter_for,
 };
 
-/// Legacy `DEFAULT_MAX_RETRIES`.
 const DEFAULT_MAX_RETRIES: usize = 10;
-/// Legacy `BASE_DELAY_MS`.
 const BASE_DELAY_MS: u64 = 500;
 /// Legacy `getRetryDelay` default `maxDelayMs`.
 const MAX_BACKOFF_MS: u64 = 32_000;
@@ -54,9 +52,7 @@ const LEGACY_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 /// already bounds its per-frame buffers.
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const COMPAT_OUTPUT_DEFAULT: u32 = 8192;
-/// Legacy `CLIENT_REQUEST_ID_HEADER`.
 const CLIENT_REQUEST_ID_HEADER: &str = "x-client-request-id";
-/// Legacy `X-Claude-Code-Session-Id`.
 const SESSION_ID_HEADER: &str = "x-claude-code-session-id";
 /// Non-standard Anthropic header: the server's explicit retry verdict.
 const SHOULD_RETRY_HEADER: &str = "x-should-retry";
@@ -80,13 +76,9 @@ const TOKEN_COUNT_THINKING_BUDGET: u64 = 1024;
 /// and it is never absent — unlike the normal path, which omits the header when
 /// the beta list is empty.
 const TOKEN_COUNTING_BETA: &str = "token-counting-2024-11-01";
-/// Legacy `FAST_MODE_BETA_HEADER` (`src/constants/betas.ts:19`).
 const FAST_MODE_BETA_HEADER: &str = "fast-mode-2026-02-01";
-/// Legacy `FAST_MODE_FALLBACK_HOLD_MS` (`src/services/api/withRetry.ts:799`).
 const DEFAULT_FAST_MODE_FALLBACK_HOLD_MS: Duration = Duration::from_secs(30 * 60);
-/// Legacy `SHORT_RETRY_THRESHOLD_MS` (`src/services/api/withRetry.ts:800`).
 const FAST_MODE_SHORT_RETRY_THRESHOLD: Duration = Duration::from_secs(20);
-/// Legacy `MIN_COOLDOWN_MS` (`src/services/api/withRetry.ts:801`).
 const FAST_MODE_MIN_COOLDOWN: Duration = Duration::from_secs(10 * 60);
 
 /// A content block in a message.
