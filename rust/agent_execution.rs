@@ -146,22 +146,38 @@ impl ResourceLimitExceeded {
     pub fn message(&self) -> String {
         match self {
             Self::MaxTurns { limit, used } => {
-                format!("Maximum turns exceeded: {} > {}", used, limit)
+                format!("Agent resource limit exceeded: turns (used {} of {} allowed)", used, limit)
             }
             Self::MaxToolCalls { limit, used } => {
-                format!("Maximum tool calls exceeded: {} > {}", used, limit)
+                format!(
+                    "Agent resource limit exceeded: tool calls (used {} of {} allowed)",
+                    used, limit
+                )
             }
             Self::MaxInputTokens { limit, used } => {
-                format!("Maximum input tokens exceeded: {} > {}", used, limit)
+                format!(
+                    "Agent resource limit exceeded: input tokens (used {} of {} allowed)",
+                    used, limit
+                )
             }
             Self::MaxOutputTokens { limit, used } => {
-                format!("Maximum output tokens exceeded: {} > {}", used, limit)
+                format!(
+                    "Agent resource limit exceeded: output tokens (used {} of {} allowed)",
+                    used, limit
+                )
             }
             Self::MaxDuration { limit, used } => {
-                format!("Maximum duration exceeded: {:?} > {:?}", used, limit)
+                format!(
+                    "Agent resource limit exceeded: duration (used {:.1}s of {:.1}s allowed)",
+                    used.as_secs_f64(),
+                    limit.as_secs_f64()
+                )
             }
             Self::MaxMemory { limit, used } => {
-                format!("Maximum memory exceeded: {}MB > {}MB", used, limit)
+                format!(
+                    "Agent resource limit exceeded: memory (used {}MB of {}MB allowed)",
+                    used, limit
+                )
             }
         }
     }
