@@ -1550,6 +1550,38 @@ impl Session {
         self.rich_history = aligned[..boundaries[message_count]].to_vec();
         self.resumed_history_len = self.resumed_history_len.min(self.rich_history.len());
         self.messages.truncate(message_count);
+
+        // Clean up ContentReplacement entries whose tool_use_ids no longer exist
+        // after truncation. Otherwise fresh results after rewind are incorrectly
+        // treated as FROZEN (already replaced).
+        let mut remaining_tool_use_ids = std::collections::BTreeSet::new();
+        for message in &self.messages {
+            for block in &message.content {
+                if let ContentBlock::ToolUse(call) = block {
+                    remaining_tool_use_ids.insert(call.id.as_str());
+                }
+            }
+        }
+
+        self.transcript.retain_mut(|entry| {
+            if entry.kind == crate::session_jsonl::EntryKind::ContentReplacement {
+                if let Some(replacements) = entry.raw.get_mut("replacements") {
+                    if let Some(array) = replacements.as_array_mut() {
+                        array.retain(|replacement| {
+                            replacement
+                                .get("tool_use_id")
+                                .and_then(|id| id.as_str())
+                                .map(|id| remaining_tool_use_ids.contains(id))
+                                .unwrap_or(false)
+                        });
+                        // Keep the entry if it still has replacements
+                        return !array.is_empty();
+                    }
+                }
+            }
+            true
+        });
+
         self.checkpoint();
         Ok(())
     }
