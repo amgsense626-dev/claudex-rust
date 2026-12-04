@@ -94,7 +94,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyEvent, KeyEventKind};
+use crossterm::event::{self, Event, KeyEvent, KeyEventKind, MouseEvent};
 #[cfg(windows)]
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 
@@ -161,8 +161,6 @@ pub(crate) fn busy_key_route(event: InputEvent) -> BusyRoute {
         | InputEvent::ToggleTodos
         | InputEvent::Redraw
         | InputEvent::ToggleTeammatePreview
-        | InputEvent::ScrollUp
-        | InputEvent::ScrollDown
         | InputEvent::ScrollToTop
         | InputEvent::ScrollToBottom
         | InputEvent::CopySelection
@@ -299,6 +297,45 @@ impl BusyKeyboard {
         self.multiline.map_key(key, mapped)
     }
 
+    /// Map a wheel tick onto the reading key it stands for.
+    ///
+    /// The idle loop resolves `wheelup`/`wheeldown` through the `Scroll`
+    /// context (`run_tui`'s `Event::Mouse` arm); the busy pump reads the same
+    /// physical events but has no viewport to scroll, so a tick becomes the
+    /// page it would otherwise reach: up is the older review page, down is the
+    /// newer one. A user binding on `wheelup`/`wheeldown` in Global/Chat/Scroll
+    /// still wins, exactly like the page keys below, so a remap is not eaten.
+    fn map_wheel(&self, mouse: &MouseEvent) -> InputEvent {
+        let Some(stroke) = keybindings::keystroke_from_mouse(mouse) else {
+            return InputEvent::Unhandled;
+        };
+        let default = match mouse.kind {
+            crossterm::event::MouseEventKind::ScrollUp => InputEvent::ScrollUp,
+            crossterm::event::MouseEventKind::ScrollDown => InputEvent::ScrollDown,
+            _ => return InputEvent::Unhandled,
+        };
+        if self.user_bindings.is_empty() {
+            return default;
+        }
+        // A user binding is consulted with the same contexts the idle loop's
+        // `Event::Mouse` arm mounts. A scroll action the user restated keeps
+        // its direction; any other action or an explicit unbind means the
+        // tick is not a review gesture, so the pump leaves it alone.
+        match keybindings::resolve_key(
+            &stroke,
+            &["Scroll", "Global", "Chat"],
+            &self.user_bindings,
+        ) {
+            keybindings::ResolveResult::None => default,
+            keybindings::ResolveResult::Match(action) => match action.as_str() {
+                "scroll:lineUp" | "scroll:pageUp" | "scroll:top" => InputEvent::ScrollUp,
+                "scroll:lineDown" | "scroll:pageDown" | "scroll:bottom" => InputEvent::ScrollDown,
+                _ => InputEvent::Unhandled,
+            },
+            keybindings::ResolveResult::Unbound => InputEvent::Unhandled,
+        }
+    }
+
     fn pump_event(&mut self, event: Event, task_live: bool) -> Option<BusyKeyAction> {
         let input = match event {
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
@@ -306,6 +343,15 @@ impl BusyKeyboard {
             }
             Event::Paste(text) => InputEvent::Paste(text),
             Event::Resize(width, height) => InputEvent::Resize(width, height),
+            // Only wheel ticks carry an intent the band can serve. Motion,
+            // presses and drags are the selection path's business, and the
+            // pump has no viewport to hand them to, so they stay unread here
+            // (the idle loop ignores them on the keybinding path too).
+            Event::Mouse(mouse) => match mouse.kind {
+                crossterm::event::MouseEventKind::ScrollUp
+                | crossterm::event::MouseEventKind::ScrollDown => self.map_wheel(&mouse),
+                _ => return None,
+            },
             _ => return None,
         };
         Some(self.handle(input, task_live))
@@ -324,8 +370,17 @@ impl BusyKeyboard {
             self.pasted_draft = true;
         }
         let event = if self.multiline.active()
-            && matches!(event, InputEvent::PageUp | InputEvent::PageDown)
+            && matches!(
+                event,
+                InputEvent::PageUp
+                    | InputEvent::PageDown
+                    | InputEvent::ScrollUp
+                    | InputEvent::ScrollDown
+            )
         {
+            // The multiline draft is the focused editor: paging keys belong to
+            // it (PgUp/PgDn are reserved for review only in ordinary mode), and
+            // it must not page the stream out from under the text being typed.
             InputEvent::Unhandled
         } else {
             event
@@ -366,8 +421,20 @@ impl BusyKeyboard {
                     ));
                     self.bump()
                 }
-                InputEvent::PageUp => BusyKeyAction::PageStreamPreview(Direction::Older),
-                InputEvent::PageDown => BusyKeyAction::PageStreamPreview(Direction::Newer),
+                // Page/scroll keys page the live review instead of being a
+                // no-op. While the turn streams the main viewport is parked,
+                // so the band is the only transcript the reader can move;
+                // legacy routes the same wheel/PgUp to the scroll handler.
+                // `ScrollUp`/`ScrollDown` arrive here only from the wheel
+                // (`map_wheel`) or a direct call; they share the page's
+                // direction rather than pretending to move one line, because
+                // the band paints whole pages.
+                InputEvent::PageUp | InputEvent::ScrollUp => {
+                    BusyKeyAction::PageStreamPreview(Direction::Older)
+                }
+                InputEvent::PageDown | InputEvent::ScrollDown => {
+                    BusyKeyAction::PageStreamPreview(Direction::Newer)
+                }
                 InputEvent::Unhandled => BusyKeyAction::Redraw,
                 InputEvent::Char(character) => {
                     self.input.insert_char(character);
@@ -1348,6 +1415,84 @@ mod tests {
         assert_eq!(queued_texts(&queue), ["axb"]);
     }
 
+    /// PgUp during a streaming turn must page the live review, not fall into
+    /// the `Redraw` no-op the busy pump used to return. This is the behaviour
+    /// that lets a reader scroll an answer while it is still arriving.
+    #[test]
+    fn busy_page_and_wheel_reach_the_stream_preview_instead_of_a_noop_redraw() {
+        let (mut kb, _queue) = keyboard();
+        // A page with an ordinary (empty) draft: the review keys are the
+        // reader's, so the press is a preview action.
+        assert_eq!(
+            kb.pump_event(press(KeyCode::PageUp), true),
+            Some(BusyKeyAction::PageStreamPreview(Direction::Older)),
+            "PgUp during a live turn must page, not no-op"
+        );
+        assert_eq!(
+            kb.pump_event(press(KeyCode::PageDown), true),
+            Some(BusyKeyAction::PageStreamPreview(Direction::Newer))
+        );
+
+        // Wheel ticks map to the same preview pages. The idle loop resolves
+        // `wheelup` through the `Scroll` context; the busy pump has no
+        // viewport, so the tick becomes the page the review machinery takes.
+        let wheel = |kind| {
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        assert_eq!(
+            kb.pump_event(
+                wheel(crossterm::event::MouseEventKind::ScrollUp),
+                true
+            ),
+            Some(BusyKeyAction::PageStreamPreview(Direction::Older))
+        );
+        assert_eq!(
+            kb.pump_event(
+                wheel(crossterm::event::MouseEventKind::ScrollDown),
+                true
+            ),
+            Some(BusyKeyAction::PageStreamPreview(Direction::Newer))
+        );
+
+        // A non-wheel mouse event is not an input the pump should answer.
+        assert_eq!(
+            kb.pump_event(
+                wheel(crossterm::event::MouseEventKind::Moved),
+                true
+            ),
+            None
+        );
+
+        // The draft is untouched by any of the above: paging is not editing.
+        assert!(kb.input().is_empty());
+        assert_eq!(kb.version, 0);
+    }
+
+    /// A user binding on the wheel keys still wins, matching the page keys'
+    /// override rule: the review must not swallow a keystroke the user moved.
+    #[test]
+    fn busy_wheel_respects_a_user_binding() {
+        let binding = |context: &str, key: &str, action: Option<&str>| keybindings::Binding {
+            context: Some(context.into()),
+            chord: keybindings::parse_chord(key),
+            action: action.map(str::to_owned),
+        };
+        let (mut kb, _queue) = keyboard();
+        kb.user_bindings = vec![binding("Scroll", "wheelup", Some("chat:stash"))];
+        let up = Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            column: 0,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        assert_eq!(kb.pump_event(up, true), Some(BusyKeyAction::Redraw));
+    }
+
     #[test]
     fn busy_page_respects_overrides_and_the_focused_multiline_editor() {
         let (mut kb, queue) = keyboard();
@@ -1384,6 +1529,20 @@ mod tests {
         let version = kb.version;
         for key in [KeyCode::PageUp, KeyCode::PageDown] {
             assert_eq!(kb.pump_event(press(key), true), Some(BusyKeyAction::Redraw));
+        }
+        // Wheel paging is likewise the focused editor's, not the review's: it
+        // must not scroll the stream out from under the multiline draft.
+        for kind in [
+            crossterm::event::MouseEventKind::ScrollUp,
+            crossterm::event::MouseEventKind::ScrollDown,
+        ] {
+            let wheel = Event::Mouse(crossterm::event::MouseEvent {
+                kind,
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            });
+            assert_eq!(kb.pump_event(wheel, true), Some(BusyKeyAction::Redraw));
         }
         assert_eq!(kb.version, version);
         kb.pump_event(

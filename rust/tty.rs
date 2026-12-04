@@ -19439,6 +19439,30 @@ struct BandFrame {
     caret: Option<(u16, usize)>,
 }
 
+/// The earliest row index at which `next` is not repaint-equal to `previous`.
+///
+/// Returned index may equal `next.rows.len()`, meaning every shared row matched
+/// and only the caret differs (or `next` merely appended rows). [`LiveBand::repaint_at`]
+/// treats that as "clear from the bottom and rewrite nothing", which is the
+/// caret-only paint.
+///
+/// `Line`'s `PartialEq` compares spans *and* their styles, so a row whose text
+/// is unchanged but whose colour moved is a difference here. The `answer_rows`
+/// boundary is compared independently: it decides whether a row gets the
+/// band's thinking/answer attributes, so the same `Line` on the other side of
+/// the boundary is a different byte sequence even when its spans are equal.
+fn first_changed_row(previous: &BandFrame, next: &BandFrame) -> usize {
+    let common = previous.rows.len().min(next.rows.len());
+    for index in 0..common {
+        let crossed_boundary =
+            (index < previous.answer_rows) != (index < next.answer_rows);
+        if crossed_boundary || previous.rows[index] != next.rows[index] {
+            return index;
+        }
+    }
+    common
+}
+
 /// The band's own erase-and-reprint accounting, independent of
 /// [`InlineRenderer`]'s — the two never paint at the same time, because the
 /// handler runs with the viewport erased.
@@ -20128,6 +20152,39 @@ impl LiveBand {
     /// Thinking attributes end at the row boundary; answer styles end with
     /// their span. Neither leaks into the footer, the draft or the host's output.
     /// `printed` compares styles as well as text so an unchanged frame emits no bytes.
+    ///
+    /// # Incremental painting
+    ///
+    /// A streaming turn calls this once per text delta, and the block usually
+    /// changes only on its last row or two. Erasing the whole band and
+    /// reprinting every row for one appended token is what a Windows console
+    /// shows as flicker and charges as CPU, so when the new frame provably
+    /// extends the old one we repaint only from the first changed row
+    /// downward:
+    ///
+    /// * the caret (or, with no caret, the row below the last printed row) is
+    ///   the cursor's current band row; moving up to `first` leaves rows
+    ///   `0..first` — which are byte-identical — untouched;
+    /// * rows `first..` are then overwritten in place as the full path would
+    ///   write them, ending in the same caret parking, so the screen state and
+    ///   [`Self::visible`] end up identical to a full erase-and-reprint.
+    ///
+    /// A growing block needs no `Clear(FromCursorDown)` at all: every row from
+    /// `first` down either still exists (and is fully rewritten) or is new
+    /// below the old bottom, so there is no stale region to remove. Each
+    /// rewritten row is instead cleared to its end (`ClearType::UntilNewLine`)
+    /// before the new text, which removes a longer old row's residue without
+    /// touching scrollback. That is what keeps the per-delta ED count at zero:
+    /// an erase-down per token is exactly the flicker this path exists to
+    /// remove, and `\x1b[J` is the sequence such a repaint emits.
+    ///
+    /// Anything ambiguous falls back to the full path, which is the only other
+    /// writer and still the correctness authority: a shrunken row count (the
+    /// cursor cannot reach the removed bottom rows and stale rows must be
+    /// cleared), a caret parked above the first changed row (reaching it would
+    /// need `MoveDown`), or a voice change (`kind`/`level`) that would restyle
+    /// rows we would otherwise leave alone. Only the emission changes, never
+    /// the visible bytes: the same final rows are on screen either way.
     fn repaint_at<W: Write>(&mut self, out: &mut W, level: i8) -> io::Result<()> {
         self.sync_terminal_size(out)?;
         let painted = self.block_parts();
@@ -20139,6 +20196,64 @@ impl LiveBand {
                 && self.visible == painted.rows.len()
         }) {
             return Ok(());
+        }
+        // Decide the incremental seam while `printed` is only borrowed; the
+        // result is a pair of plain indices so the mutation below is free to
+        // take `&mut self`. `None` means "not provably safe — full repaint".
+        let incremental = self.printed.as_ref().and_then(|(kind, printed_level, previous)| {
+            if *kind != self.kind
+                || *printed_level != level
+                // A wrong count means the last paint and the screen disagree;
+                // only the erase path (`erase` walks back over `visible`) can
+                // re-establish it.
+                || self.visible != previous.rows.len()
+                // A shorter block cannot be reached from a cursor parked at the
+                // old bottom, and the removed rows must be cleared: the full
+                // erase is the only path that resets both.
+                || painted.rows.len() < previous.rows.len()
+                // An empty previous frame is a fresh paint (a request start,
+                // a commit, the first delta). The incremental prefix would
+                // emit a column reset and a clear-to-EOL before the first
+                // row, which is harmless on screen but breaks the byte parity
+                // every first-paint test pins; leave it to the plain path.
+                || previous.rows.is_empty()
+            {
+                return None;
+            }
+            // `first` may equal the row count when every shared row and the
+            // answer boundary matched and just the caret moved.
+            let first = first_changed_row(previous, &painted);
+            let current = previous.caret.map_or(self.visible, |(_, row)| row);
+            (first <= current).then_some((first, current))
+        });
+        if let Some((first, current)) = incremental {
+            queue!(out, MoveToColumn(0))?;
+            if current > first {
+                queue!(out, MoveUp((current - first) as u16))?;
+            }
+            for (index, row) in painted.rows.iter().enumerate().skip(first) {
+                // Clear this row before rewriting it: the old row may be
+                // longer than the new one, and `write_band_line` does not
+                // clear to EOL. `UntilNewLine` stops at the line end, so it
+                // can never eat the rows below (unlike `FromCursorDown`).
+                queue!(out, Clear(ClearType::UntilNewLine))?;
+                let attributes = if index < painted.answer_rows {
+                    attributes
+                } else {
+                    &[]
+                };
+                write_band_line(row, level, attributes, out)?;
+            }
+            self.visible = painted.rows.len();
+            if let Some((column, row)) = painted.caret {
+                queue!(
+                    out,
+                    MoveUp((self.visible - row) as u16),
+                    MoveToColumn(column)
+                )?;
+            }
+            self.printed = Some((self.kind, level, painted));
+            return out.flush();
         }
         self.erase(out)?;
         for (index, row) in painted.rows.iter().enumerate() {
@@ -21918,6 +22033,16 @@ fn run_tui(
     state.permission_mode = permission_mode;
     if let Some(client) = initial_client {
         state.identity.apply_client(client);
+    }
+    // When no provider credential is configured, say so once at startup rather
+    // than letting the first prompt fail with a bare refusal. The TUI still
+    // opens (requirement: `claudex` must start without API config) and every
+    // local command, `/login`, and `/model` keep working; this only tells the
+    // user why a turn would not.
+    if matches!(state.identity.credential_status, CredentialStatus::NotConfigured) {
+        state.status = Some(
+            "No credential configured — run /login (or /model) to start a conversation".into(),
+        );
     }
     // `--prefill`: seed the editor BEFORE the first paint, the way legacy's
     // `useState(() => consumeEarlyInput())` (`src/screens/REPL.tsx:1363`) makes
@@ -31779,6 +31904,82 @@ mod interactive_tests {
     }
 
     #[test]
+    fn streaming_deltas_repaint_incrementally_without_erasing_the_band_each_time() {
+        // Regression for the per-token erase-and-reprint: `LiveBand::apply`
+        // repaints on every AssistantText delta, and `repaint_at` used to
+        // `Clear(FromCursorDown)` and reprint every row each time. 100 single
+        // character deltas therefore emitted 100 ED (`ESC[J`) sequences — the
+        // full-band flash and the CPU cost this path removes.
+        let now = Instant::now();
+        let mut band = LiveBand::with_rows(40, STREAM_BAND_ROWS);
+        band.theme = crate::tty::theme::Theme::from_name("dark-ansi");
+        band.set_frame(TurnFrame {
+            show_status: true,
+            tip: None,
+            spinner: 0,
+            verb: "Working".into(),
+            started_at: now,
+            ticked_at: now,
+        });
+        band.refresh_footer(now);
+        // Establish prior rows first, so the deltas below exercise "old rows
+        // exist and only the tail moved" rather than a first paint.
+        band.apply(
+            &mut Vec::new(),
+            &TurnEvent::AssistantText("prior answer rows\nsecond prior row\n".into()),
+        )
+        .unwrap();
+
+        let mut emitted = Vec::new();
+        for character in "abcdefghijklmnopqrstuvwxyz0123456789".chars().cycle().take(100) {
+            let mut bytes = Vec::new();
+            band.apply(
+                &mut bytes,
+                &TurnEvent::AssistantText(character.to_string()),
+            )
+            .unwrap();
+            emitted.extend_from_slice(&bytes);
+        }
+        let text = String::from_utf8(emitted).unwrap();
+        let erases = text.matches("\u{1b}[J").count();
+        assert!(
+            erases <= 2,
+            "per-delta repaint must not erase the band each time: {erases} ED sequences in 100 deltas"
+        );
+
+        // The invariant the erase accounting rests on: the band believes it
+        // painted exactly the rows on screen.
+        let incremental_rows = band.block_rows();
+        assert_eq!(band.visible_rows(), incremental_rows.len());
+
+        // An independent full repaint of the same content must leave the same
+        // rows. Build a twin, force it through the erase path once, and compare.
+        let mut twin = LiveBand::with_rows(40, STREAM_BAND_ROWS);
+        twin.theme = crate::tty::theme::Theme::from_name("dark-ansi");
+        twin.set_frame(TurnFrame {
+            show_status: true,
+            tip: None,
+            spinner: 0,
+            verb: "Working".into(),
+            started_at: now,
+            ticked_at: now,
+        });
+        twin.refresh_footer(now);
+        let full = format!(
+            "prior answer rows\nsecond prior row\n{}",
+            "abcdefghijklmnopqrstuvwxyz0123456789".chars().cycle().take(100).collect::<String>()
+        );
+        twin.apply(&mut Vec::new(), &TurnEvent::AssistantText(full))
+            .unwrap();
+        assert_eq!(
+            incremental_rows,
+            twin.block_rows(),
+            "incremental painting must reach the full-repaint baseline"
+        );
+        assert_eq!(twin.visible_rows(), twin.block_rows().len());
+    }
+
+    #[test]
     fn live_band_strips_terminal_control_sequences_from_streamed_text() {
         let mut band = LiveBand::with_rows(80, 8);
         band.apply(
@@ -31818,7 +32019,17 @@ mod interactive_tests {
             "{frame:?}"
         );
         assert_eq!(frame.last().map(String::as_str), Some("  谢谢。"));
-        assert!(strip_ansi(&painted).ends_with(&format!("{}\r\n", frame.join("\r\n"))));
+        // The second delta changed the tail, so the repaint is incremental:
+        // it rewrites only from the first changed row and does NOT re-emit the
+        // unchanged head. The screen contract is that the changed suffix lands
+        // and the fence never leaks; the unchanged head staying put is exactly
+        // what an incremental paint guarantees (checked by the full-block row
+        // assertion above and the incremental-vs-baseline test elsewhere).
+        let tail = strip_ansi(&painted);
+        assert!(
+            tail.trim_end().ends_with("  谢谢。"),
+            "the changed tail must be the last thing painted: {painted:?}"
+        );
         assert!(!painted.contains("```"), "{painted:?}");
     }
 
@@ -32366,18 +32577,28 @@ mod interactive_tests {
         assert_eq!(painted, "● the answer is 42\r\n");
         assert_eq!(band.visible, 1, "one wrapped row on screen");
 
-        // A second chunk appends, and the repaint begins by walking back over
-        // the row it printed before — an escape sequence, not more text.
+        // A second chunk appends. The repaint is incremental: it walks back
+        // over the one row whose bytes changed and rewrites only that row, so
+        // the emission starts with a cursor move rather than reprinting the
+        // whole frame. What must be true is the SCREEN: the row holds the old
+        // and new text joined, and the clearer clears its residue.
         let mut out = Vec::new();
         band.apply(&mut out, &TurnEvent::AssistantText(" maybe 43".into()))
             .unwrap();
         let repaint = String::from_utf8(out).unwrap();
-        let erase = strip_ansi(&repaint);
         assert!(
-            repaint.starts_with('\u{1b}'),
-            "a repaint must erase before it prints: {repaint:?}"
+            repaint.starts_with("\u{1b}["),
+            "a repaint must position the caret before it prints: {repaint:?}"
         );
-        assert_eq!(erase, "● the answer is 42 maybe 43\r\n", "{repaint:?}");
+        let printed = strip_ansi(&repaint);
+        assert!(
+            printed.ends_with("● the answer is 42 maybe 43\r\n"),
+            "the changed row is rewritten in full: {repaint:?}"
+        );
+        assert!(
+            repaint.contains("\u{1b}[K"),
+            "the rewritten row is cleared to EOL first: {repaint:?}"
+        );
         assert_eq!(band.visible, 1);
 
         // `TurnFinished` leaves nothing behind and drops the count to zero, so

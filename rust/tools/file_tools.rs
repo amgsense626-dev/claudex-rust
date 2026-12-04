@@ -1,6 +1,8 @@
 //! Read, Edit and Write: the UTF-8 file tools.
 use super::shell_tools::run_bounded;
-use super::workspace::{Workspace, file_mtime_ms, path_lock};
+use super::workspace::{
+    TextEncoding as WorkspaceTextEncoding, Workspace, file_mtime_ms, path_lock,
+};
 use crate::fs_operations::{TextEncoding, find_similar_file, write_file_sync_and_flush};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -103,9 +105,10 @@ Usage:
 ///   `apply_edit_to_file(.., replace_all = true)`.
 /// * *implicitly: the file's own typography and encoding survive* — PASS:
 ///   [`find_actual_string`]/[`preserve_quote_style`] bridge curly quotes and
-///   [`read_editable_file`]/[`write_editable_file`] round-trip UTF-16LE and the
-///   original CRLF/LF choice. A `new_string` containing LF is re-expanded to CRLF
-///   for a CRLF file, which is `writeTextContent`'s job (`utils/file.ts:91-95`).
+///   [`read_editable_file`]/[`write_editable_file`] round-trip UTF-8, UTF-16LE
+///   and UTF-16BE, plus the original CRLF/LF choice. A `new_string` containing
+///   LF is re-expanded to CRLF for a CRLF file, which is `writeTextContent`'s
+///   job (`utils/file.ts:91-95`).
 /// (line 4 above) — the space before that line's newline is real and load
 /// bearing. It comes from the template in `getPreReadInstruction`
 /// (`FileEditTool/prompt.ts:5`, which ends `… without reading the file. ` with a
@@ -1569,10 +1572,16 @@ const MAX_EDIT_FILE_SIZE: u64 = 1024 * 1024 * 1024;
 /// `BufferEncoding` as far as the two writers care (`detectEncodingForResolvedPath`,
 /// `src/utils/fileRead.ts:20-49`): UTF-16LE only when the file opens with `FF FE`,
 /// UTF-8 otherwise — including for the empty file and for a UTF-8 BOM.
+///
+/// `Utf16Be` is the one non-legacy variant, added so the write half matches the
+/// Read half: `Workspace::read_utf8` decodes a `FE FF` file, so an Edit of one
+/// must write `FE FF` back. Without it Read succeeded and Edit failed with
+/// "write requires UTF-8 text", an asymmetry the model could observe.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FileEncoding {
     Utf8,
     Utf16Le,
+    Utf16Be,
 }
 
 /// What `readFileSyncWithMetadata` hands a writer: the CRLF-normalised text, the
@@ -1584,6 +1593,36 @@ pub(crate) struct EditableFile {
     pub endings: LineEndings,
 }
 
+impl FileEncoding {
+    /// The shared decoder's byte-order verdict, so Read and Edit/Write agree.
+    fn from_bytes(bytes: &[u8]) -> Self {
+        match WorkspaceTextEncoding::detect(bytes) {
+            WorkspaceTextEncoding::Utf8 => Self::Utf8,
+            WorkspaceTextEncoding::Utf16Le => Self::Utf16Le,
+            WorkspaceTextEncoding::Utf16Be => Self::Utf16Be,
+        }
+    }
+
+    /// The shared codec for this file's byte order — the same enum
+    /// `Workspace::read_utf8` decodes with, so the two readers cannot drift.
+    fn shared(self) -> WorkspaceTextEncoding {
+        match self {
+            Self::Utf8 => WorkspaceTextEncoding::Utf8,
+            Self::Utf16Le => WorkspaceTextEncoding::Utf16Le,
+            Self::Utf16Be => WorkspaceTextEncoding::Utf16Be,
+        }
+    }
+
+    /// The `fs_operations` encoder for this file's byte order.
+    fn text_encoding(self) -> TextEncoding {
+        match self {
+            Self::Utf8 => TextEncoding::Utf8,
+            Self::Utf16Le => TextEncoding::Utf16Le,
+            Self::Utf16Be => TextEncoding::Utf16Be,
+        }
+    }
+}
+
 /// The reader both writers use (`readFileSyncWithMetadata`,
 /// `src/utils/fileRead.ts:75-98`): detect the encoding from the bytes, decode,
 /// then normalise CRLF to LF for matching.
@@ -1593,41 +1632,34 @@ pub(crate) struct EditableFile {
 /// edit editable; the matching encoder in [`write_editable_file`] is what stops
 /// the decoded text from being written back as UTF-8 — a decode without the
 /// encode would be the corruption case rather than the fix.
+///
+/// Detection AND decoding are delegated to `Workspace::read_utf8`'s shared
+/// codec ([`WorkspaceTextEncoding`]) rather than re-spelled here: a local
+/// UTF-16LE-only detector was exactly how Read came to understand `FE FF` while
+/// Edit did not, so this function can no longer disagree with Read about a
+/// file's encoding — or about what counts as valid text. The shared decoder
+/// refuses an odd UTF-16 byte count and lone surrogates (it does not repair
+/// them), which is the behaviour the writer needs: decoding and then encoding
+/// back must not silently change the byte count.
+///
+/// The shared decoder reports a bare `Utf8Error`/`FromUtf16Error`; only the
+/// wrapper is local, so the sentences the tool has always shown keep their
+/// shape (`write requires UTF-8 text: …`).
 fn read_editable_file(path: &Path) -> Result<EditableFile> {
     let bytes = fs::read(path).with_context(|| format!("could not read {}", path.display()))?;
-    let encoding = if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe {
-        FileEncoding::Utf16Le
-    } else {
-        FileEncoding::Utf8
-    };
-    let text = match encoding {
-        FileEncoding::Utf8 => String::from_utf8(bytes).with_context(|| {
-            format!(
-                "write requires UTF-8 text: {} is not valid UTF-8",
-                path.display()
-            )
-        })?,
-        FileEncoding::Utf16Le => {
-            // A lone trailing byte means the file is not really UTF-16; decoding
-            // what is there and encoding it back would silently drop that byte.
-            if bytes.len() % 2 != 0 {
-                bail!(
-                    "write requires UTF-8 text: {} has a UTF-16 BOM but an odd byte length",
-                    path.display()
-                );
+    let encoding = FileEncoding::from_bytes(&bytes);
+    let text = encoding.shared().decode(&bytes).with_context(|| {
+        let reason = match encoding {
+            FileEncoding::Utf8 => "is not valid UTF-8".to_owned(),
+            // A lone trailing byte means the file is not really UTF-16.
+            FileEncoding::Utf16Le | FileEncoding::Utf16Be if bytes.len() % 2 != 0 => {
+                "has a UTF-16 BOM but an odd byte length".to_owned()
             }
-            let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                .collect();
-            String::from_utf16(&units).with_context(|| {
-                format!(
-                    "write requires UTF-8 text: {} is not valid UTF-16LE",
-                    path.display()
-                )
-            })?
-        }
-    };
+            FileEncoding::Utf16Le => "is not valid UTF-16LE".to_owned(),
+            FileEncoding::Utf16Be => "is not valid UTF-16BE".to_owned(),
+        };
+        format!("write requires UTF-8 text: {} {reason}", path.display())
+    })?;
     // Sampled BEFORE normalisation, exactly like legacy samples the raw head
     // (`:92`): after normalising, every file would look like LF.
     let endings = detect_line_endings(&text);
@@ -1644,14 +1676,13 @@ fn read_editable_file(path: &Path) -> Result<EditableFile> {
 /// ([`write_file_sync_and_flush`]). The line endings are already restored by
 /// [`apply_line_endings`] before this call, matching `writeTextContent`'s order.
 fn write_editable_file(path: &Path, content: &str, encoding: FileEncoding) -> Result<()> {
-    let encoding = match encoding {
-        FileEncoding::Utf8 => TextEncoding::Utf8,
-        FileEncoding::Utf16Le => TextEncoding::Utf16Le,
-    };
+    // `FileEncoding::text_encoding` covers all three byte orders, so a UTF-16BE
+    // file decodes and re-encodes with its own `FE FF` marker. Like the LE arm,
+    // the BOM is the leading U+FEFF the decoder retained, not an inserted byte.
     // The io error is surfaced unchanged: legacy's `writeTextContent` does not
     // wrap `writeFileSyncAndFlush_DEPRECATED`'s Node error, and callers branch on
     // its `ENOENT`/`EISDIR` text.
-    write_file_sync_and_flush(path, content, encoding, None)?;
+    write_file_sync_and_flush(path, content, encoding.text_encoding(), None)?;
     Ok(())
 }
 
@@ -5195,7 +5226,11 @@ mod tests {
     /// as UTF-8 and double the byte count of every ASCII character.
     #[test]
     fn editable_files_round_trip_their_encoding_and_endings() {
-        let root = tempfile::tempdir().unwrap();
+        // `crate::test_support::tempdir`, not `tempfile::tempdir`: on this host
+        // `%TEMP%` is refused for every test in this crate (see
+        // `rust/test_support.rs`), so the bare helper fails here before the
+        // assertions can run.
+        let root = crate::test_support::tempdir();
 
         let utf16 = root.path().join("utf16.txt");
         let body: Vec<u8> = [0xff, 0xfe]
@@ -5244,6 +5279,69 @@ mod tests {
         assert!(
             read_editable_file(&binary).is_err(),
             "an odd-length UTF-16 candidate must not be silently truncated"
+        );
+    }
+
+    /// UTF-16BE is readable *and* editable, and the edit keeps the file
+    /// big-endian.
+    ///
+    /// Before this pair was unified, `Workspace::read_utf8` decoded `FE FF`
+    /// (Read succeeded) while `read_editable_file` saw only `FF FE` and forced
+    /// UTF-8, so Edit/Write of the same file failed with
+    /// "write requires UTF-8 text: … is not valid UTF-8". The end-to-end Read ->
+    /// Edit flow is the assertion that matters: each half can pass alone while
+    /// disagreeing about the file's encoding.
+    #[test]
+    fn utf16be_files_are_read_and_edited_and_stay_big_endian() {
+        let root = crate::test_support::tempdir();
+        let path = root.path().join("big-endian.txt");
+        let big_endian = |text: &str| {
+            [0xfe, 0xff]
+                .into_iter()
+                .chain(text.encode_utf16().flat_map(u16::to_be_bytes))
+                .collect::<Vec<u8>>()
+        };
+        // CRLF too, so the test also proves the endings survive a BE round trip.
+        fs::write(&path, big_endian("alpha\r\nbeta\r\n")).unwrap();
+        let mut workspace = Workspace::new(root.path(), &[]).unwrap();
+
+        let read = execute(
+            &mut workspace,
+            "Read",
+            &json!({"file_path":"big-endian.txt"}),
+        )
+        .unwrap();
+        assert!(read.contains("alpha"), "{read}");
+        assert!(read.contains("beta"), "{read}");
+        assert!(
+            !read.contains('\u{fffd}'),
+            "replacement characters mean the bytes were decoded as UTF-8: {read:?}"
+        );
+
+        execute(
+            &mut workspace,
+            "Edit",
+            &json!({"file_path":"big-endian.txt","old_string":"beta","new_string":"BETA"}),
+        )
+        .unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(
+            &bytes[..2],
+            &[0xfe, 0xff],
+            "the file must still begin with the UTF-16BE BOM, not become UTF-8"
+        );
+        // Same proof as the LE test: the decoder kept U+FEFF in the content, so
+        // encoding the edited text reproduces the marker as an ordinary unit and
+        // the units after the BOM start at "alpha".
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        assert_eq!(
+            String::from_utf16(&units).unwrap(),
+            "alpha\r\nBETA\r\n",
+            "content and CRLF endings must round-trip in big-endian"
         );
     }
 }

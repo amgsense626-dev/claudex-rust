@@ -289,10 +289,17 @@ pub const FILE_NOT_FOUND_CWD_NOTE: &str = "Note: your current working directory 
 
 /// File encodings the editor round-trips (`BufferEncoding` as far as
 /// `detectEncodingForResolvedPath` distinguishes).
+///
+/// `Utf16Be` is an addition, not a legacy detection: legacy only recognises
+/// `FF FE`, but `rust/tools/workspace.rs` decodes a `FE FF` file on Read, so
+/// the Edit/Write side needs the same byte order to write it back instead of
+/// silently re-encoding it as UTF-8. [`detect_file_encoding`] still never
+/// returns it, so every legacy detection call site keeps its two-way answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextEncoding {
     Utf8,
     Utf16Le,
+    Utf16Be,
 }
 
 /// `LineEndingType` (`src/utils/fileRead.ts:18`).
@@ -771,22 +778,28 @@ pub fn read_file_sync_with_metadata(
     })
 }
 
-/// `Buffer.toString(encoding)` for the two encodings
-/// `detectEncodingForResolvedPath` distinguishes (`fileRead.ts:20-49`).
+/// `Buffer.toString(encoding)` for the encodings
+/// `detectEncodingForResolvedPath` distinguishes (`fileRead.ts:20-49`), plus
+/// the UTF-16BE order this port recognises on Read.
 /// Replacement semantics match Node: invalid UTF-8 bytes become U+FFFD and a
 /// trailing odd UTF-16 byte is dropped (`Buffer.toString('utf16le')`).
 #[allow(dead_code)] // PARK: awaiting wiring (TS->Rust migration)
 fn decode_text(bytes: &[u8], encoding: TextEncoding) -> String {
     match encoding {
         TextEncoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
-        TextEncoding::Utf16Le => {
-            let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                .collect();
-            String::from_utf16_lossy(&units)
-        }
+        TextEncoding::Utf16Le => utf16_lossy(bytes, u16::from_le_bytes),
+        TextEncoding::Utf16Be => utf16_lossy(bytes, u16::from_be_bytes),
     }
+}
+
+/// Decode UTF-16 bytes lossily, in whichever byte order. A trailing odd byte is
+/// dropped, matching `Buffer.toString('utf16le')` (see [`decode_text`]).
+fn utf16_lossy(bytes: &[u8], unit: fn([u8; 2]) -> u16) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| unit([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// `detectLineEndingsForString` (`src/utils/fileRead.ts:51-66`): CRLF wins
@@ -824,16 +837,7 @@ pub fn detect_line_endings(path: &Path, encoding: TextEncoding) -> LineEndingTyp
     let mut head = [0u8; 4096];
     let read = file.read(&mut head).unwrap_or(0);
     let bytes = &head[..read];
-    let content = match encoding {
-        TextEncoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
-        TextEncoding::Utf16Le => {
-            let units: Vec<u16> = bytes
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                .collect();
-            String::from_utf16_lossy(&units)
-        }
-    };
+    let content = decode_text(bytes, encoding);
     detect_line_endings_for_string(&content)
 }
 
@@ -967,6 +971,14 @@ fn encode_text(content: &str, encoding: TextEncoding) -> Vec<u8> {
         TextEncoding::Utf16Le => content
             .encode_utf16()
             .flat_map(u16::to_le_bytes)
+            .collect::<Vec<u8>>(),
+        // The big-endian inverse of the decoder above. The BOM is not added
+        // here: like the LE arm, it is an ordinary U+FEFF in `content` (the
+        // decoders keep it), so re-encoding reproduces `FE FF` only when the
+        // caller round-trips decoded text rather than inventing new content.
+        TextEncoding::Utf16Be => content
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
             .collect::<Vec<u8>>(),
     }
 }

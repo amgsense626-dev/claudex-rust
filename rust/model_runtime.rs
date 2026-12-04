@@ -747,7 +747,15 @@ impl ModelRuntime {
         Ok(changed)
     }
 
-    fn apply_session_effort(&mut self, options: &mut Options, level: Option<&str>) {
+    /// Seed the SESSION preference without writing the user settings file.
+    ///
+    /// `/effort` goes through [`Self::set_effort_level`], which persists; a
+    /// resume must restore the model runtime's session preference while
+    /// leaving the user's `settings.json` untouched, so `--resume` uses this
+    /// instead. The value is the same `options.effort`/`app_effort` pair
+    /// `set_effort_level` mutates, so `request_effort` resolves identically
+    /// afterward.
+    pub(crate) fn apply_session_effort(&mut self, options: &mut Options, level: Option<&str>) {
         options.effort = level.map(str::to_owned);
         self.app_effort = level.and_then(parse_effort);
     }

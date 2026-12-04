@@ -2402,6 +2402,23 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     let _running_version_lock = RunningVersionLock::acquire();
     let mut session_state =
         SessionState::open(&options, &settings, fresh_worktree.clone(), persist_session)?;
+    // Restore the generating configuration (`--model`/`--effort`/`--thinking`)
+    // a resumed session last ran with BEFORE the client and `ModelRuntime` are
+    // built below; an explicit resuming flag still wins. See
+    // [`apply_resumed_runtime_configuration`] for the precedence rule.
+    apply_resumed_runtime_configuration(&mut options, session_state.session.as_ref());
+    // A restored model must count as "configured" for the `model_was_missing`
+    // gate below, which otherwise reports an empty model and applies that empty
+    // string to the client, clobbering the value just restored. `settings` was
+    // resolved above, before the session opened, so it cannot know the saved
+    // model yet; mirror it here exactly when the config supplied none. When the
+    // config DID name a model, `settings.model` stays put and the restored
+    // `options.model` still wins inside `ModelRuntime`'s selection ladder.
+    if settings.model.is_empty()
+        && let Some(model) = options.model.clone()
+    {
+        settings.model = model;
+    }
     let mut roster =
         agents::load_agents_with_plugins(&agents::default_setting_sources(), &plugin_dirs).all;
     if let Some(raw) = &options.agents_json {
@@ -2884,6 +2901,20 @@ fn run_with_argv(argv: Vec<String>) -> Result<()> {
     }
     registry.fallback_policy = models.fallback_policy(&options);
     registry.effort = models.request_effort();
+    // The resumed session's saved thinking mode/budget was seeded onto
+    // `options` by `apply_resumed_runtime_configuration`; the registry was
+    // built before the session existed, so re-derive it here with the same
+    // `session_thinking` resolver the startup path uses. With no restored
+    // values this yields the identical settings/env answer it did at
+    // construction, so a fresh session is unchanged.
+    if let Some(session) = session_state.session.as_ref()
+        && (session.metadata.thinking_mode.is_some()
+            || session.metadata.thinking_budget_tokens.is_some())
+    {
+        let (mode, budget) = session_thinking(&options)?;
+        registry.thinking_mode = mode;
+        registry.thinking_budget_tokens = budget;
+    }
     registry.model_hooks = Some(ApiModelHookRunner::install(
         &mut registry.hooks,
         HookModelEndpoint::new(&client, &model_settings),
@@ -6519,6 +6550,70 @@ fn handle_action(
                     .local
                     .plan_state_mut()
                     .set_plan_slug(Some(plan_slug));
+            }
+            // The mid-session `/resume` half of the startup restore: the
+            // conversation just swapped in, and the process is still running
+            // the previous session's client/effort/thinking. Here the runtime
+            // is already built, so instead of seeding `options` for a future
+            // `ModelRuntime` we switch the LIVE client and registry to the
+            // resumed values.
+            //
+            // `apply_agent_model`, not `apply_model_name`: the latter persists
+            // the pick to the user settings file (`ModelRuntime::apply` writes
+            // `model` there), which a resume of someone else's transcript must
+            // not do. The saved id is already the resolved wire model the
+            // session ran on, so a direct switch is correct here.
+            if let Some(resumed) = state.session.as_ref()
+                && let Some(model) = resumed
+                    .metadata
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|model| !model.is_empty())
+            {
+                if let Err(error) = models.apply_agent_model(client, model.to_owned()) {
+                    // A model the current provider cannot serve must not abort
+                    // the resume; the rest of the session still loads. Report
+                    // it so the divergence is visible rather than silent.
+                    eprintln!(
+                        "claudex: resumed session requested model {model}, which could not be applied: {error}"
+                    );
+                } else {
+                    options.model = Some(model.to_owned());
+                    registry.effort = models.request_effort();
+                    client.clear_effort_rejections();
+                }
+            }
+            if let Some(resumed) = state.session.as_ref() {
+                // The resume is the moment the saved effort/thinking takes
+                // effect. `set_effort_level` would WRITE the user settings
+                // file, so seed the session-only preference through the same
+                // non-persisting path and read the resolved level back.
+                //
+                // Unlike the startup path, this does not defer to an existing
+                // `options.effort`: a MID-SESSION `/resume <id>` is itself the
+                // explicit instruction to adopt that session, and `options`
+                // may already hold the previous session's restored level. The
+                // model switch above follows the same rule.
+                if let Some(level) = resumed
+                    .metadata
+                    .effort_level
+                    .as_deref()
+                    .and_then(|level| cli_args::cli_effort_level(level.trim()))
+                    && level != "auto"
+                {
+                    models.apply_session_effort(options, Some(level));
+                    registry.effort = models.request_effort();
+                }
+                if let Some(mode) = resumed
+                    .metadata
+                    .thinking_mode
+                    .as_deref()
+                    .filter(|mode| matches!(*mode, "enabled" | "adaptive" | "disabled"))
+                {
+                    registry.thinking_mode = Some(mode.to_owned());
+                    registry.thinking_budget_tokens = resumed.metadata.thinking_budget_tokens;
+                }
             }
             install_child_runner(
                 registry,
@@ -10542,6 +10637,80 @@ fn apply_restored_session_state(registry: &mut ToolRegistry, session: Option<&Se
     registry.last_input_tokens = input_tokens_from_usage(session.metadata.last_usage.as_ref());
     registry.last_usage.clone_from(&session.metadata.last_usage);
     registry.restored_cost = session.restored_cost_state().cloned();
+}
+
+/// Reapply the model/effort/thinking configuration a resumed session last ran
+/// with, so `--resume` continues on the same generating settings instead of
+/// silently snapping back to the settings/env defaults.
+///
+/// Legacy never persisted these, so resuming a session created with
+/// `--model opus --effort high` re-resolved them from the CURRENT flags and
+/// environment — the resumed conversation quietly switched models mid-thread.
+/// The four [`session::SessionMetadata`] fields (`model`, `effort_level`,
+/// `thinking_mode`, `thinking_budget_tokens`) now carry the values that
+/// actually reached the wire, and this function seeds `options` from them.
+///
+/// Precedence — this is deliberately the SAME shape `resolved_mode` uses for
+/// permission mode, and it mirrors `ModelRuntime`'s own ladder
+/// (`settings < CLI < env`):
+///
+/// * An explicit resuming `--model`/`--effort`/`--thinking` still WINS: it is
+///   the operator correcting the saved value for this run, and legacy consults
+///   it first (`ModelRuntime::with_catalog`'s `options.model` leg,
+///   `thinking_from_sources`'s `explicit` arm). Only absent flags are filled.
+/// * `--max-thinking-tokens` is left alone when set, for the same reason.
+/// * `--effort auto` normalizes to `None` in the parser, so it does NOT count
+///   as "explicit" here: the saved level is restored, and the provider-default
+///   behavior is the session's own preference, not a per-run override.
+///   `CLAUDE_CODE_EFFORT_LEVEL` still outranks the saved level inside
+///   `ModelRuntime::request_effort`, so an environment override keeps working.
+///
+/// Only absent values are filled — the same "the CLI flag outranks the saved
+/// session value" rule `resolved_mode` applies for permission mode. The
+/// thinking fields are re-read into the registry via
+/// `session_thinking`/`thinking_from_sources`, whose `explicit` arm is the
+/// restored `--thinking` (or the operator's real flag), so the resolved mode
+/// and budget agree with a live startup.
+///
+/// Called before the `ApiClient`/`ModelRuntime` are built (see the
+/// `SessionState::open` call in `run_with_argv`), and a no-op when the resumed
+/// session predates the fields or never set them.
+fn apply_resumed_runtime_configuration(options: &mut Options, session: Option<&Session>) {
+    let Some(session) = session else {
+        return;
+    };
+    let metadata = &session.metadata;
+    if options.model.is_none()
+        && let Some(model) = metadata.model.as_deref().map(str::trim)
+        && !model.is_empty()
+    {
+        options.model = Some(model.to_owned());
+    }
+    // The saved value went through the CLI parser once, so `auto` was already
+    // normalized away; re-validate the domain anyway before putting it back on
+    // `options.effort`, which `ModelRuntime` trusts as a parseable level.
+    if options.effort.is_none()
+        && let Some(effort) = metadata.effort_level.as_deref().map(str::trim)
+        && let Some(level) = cli_args::cli_effort_level(effort)
+        && level != "auto"
+    {
+        options.effort = Some(level.to_owned());
+    }
+    // `--thinking` accepts only `enabled`/`adaptive`/`disabled`; a saved mode
+    // that somehow fails that domain is ignored rather than aborting the
+    // resume (the parser is the sole validator, and this value came off disk
+    // rather than argv).
+    if options.thinking.is_none()
+        && let Some(mode) = metadata.thinking_mode.as_deref().map(str::trim)
+        && matches!(mode, "enabled" | "adaptive" | "disabled")
+    {
+        options.thinking = Some(mode.to_owned());
+    }
+    if options.max_thinking_tokens.is_none()
+        && let Some(budget) = metadata.thinking_budget_tokens
+    {
+        options.max_thinking_tokens = Some(budget as f64);
+    }
 }
 
 fn configure_session_prompt(
@@ -21592,6 +21761,18 @@ fn ask_rich(
             // loop supplies it and refreshes it after a fallback may have
             // switched the client.
             metadata.model = Some(client.model());
+            // Persist the generating configuration on the session itself, not
+            // just the output frame: `--resume` reads it back so the next
+            // process continues on the same model/effort/thinking instead of
+            // re-resolving from settings and env. The output `metadata` is a
+            // transient per-turn value; the session metadata is the durable
+            // copy. See [`apply_resumed_runtime_configuration`].
+            if let Some(session) = state.session.as_mut() {
+                session.metadata.model = Some(client.model());
+                session.metadata.effort_level = registry.effort.clone();
+                session.metadata.thinking_mode = registry.thinking_mode.clone();
+                session.metadata.thinking_budget_tokens = registry.thinking_budget_tokens;
+            }
             let carried = state
                 .session
                 .as_ref()
@@ -21940,6 +22121,16 @@ fn ask_rich(
             // assistant message reports the model the API actually answered
             // with, so take the resolved name at emit time.
             metadata.model = Some(client.model());
+            // Same durable copy as the pre-request write above: a fallback may
+            // have swapped the client, so the model reported here is the one
+            // that actually answered, and it is what a later resume must
+            // restore.
+            if let Some(session) = state.session.as_mut() {
+                session.metadata.model = Some(client.model());
+                session.metadata.effort_level = registry.effort.clone();
+                session.metadata.thinking_mode = registry.thinking_mode.clone();
+                session.metadata.thinking_budget_tokens = registry.thinking_budget_tokens;
+            }
             // Legacy's `lastStopReason` moves with every message the provider
             // reports (`QueryEngine.ts:765-766` off the assistant message,
             // `:806-807` off the `message_delta`) and **every** terminal
@@ -25527,6 +25718,17 @@ mod lsp_plugin_reload_tests {
 #[cfg(test)]
 mod coststatus_lane_r132_tests {
     use super::*;
+    // `Options::try_parse_from` is clap's Parser trait, not an inherent method;
+    // the crate-root `use clap::Parser` is not in scope inside a module with
+    // its own `use` list.
+    use clap::Parser;
+
+    /// Parse an argv the way the binary does, for this module's resumed-config
+    /// tests. Scoped here rather than reaching into `command_queue_turn_tests`,
+    /// whose copy is private to that module.
+    fn parse_options(argv: &[&str]) -> Options {
+        Options::try_parse_from(argv.iter().copied()).expect("argv must parse")
+    }
 
     fn session_with(
         id: &str,
@@ -25576,6 +25778,74 @@ mod coststatus_lane_r132_tests {
             locator: Some(SessionLocator::new(root).unwrap()),
             session: Some(session),
         }
+    }
+
+    /// The startup precedence rule: the saved model/effort/thinking fill only
+    /// the fields the resuming command left unset, so an explicit `--model`/
+    /// `--effort`/`--thinking` still wins over the session.
+    #[test]
+    fn resumed_runtime_configuration_fills_only_unset_flags() {
+        let mut session = session_with("generating", 1, 0, None);
+        session.metadata.model = Some("claude-opus-5".into());
+        session.metadata.effort_level = Some("high".into());
+        session.metadata.thinking_mode = Some("enabled".into());
+        session.metadata.thinking_budget_tokens = Some(4096);
+
+        // No explicit flags: the saved values are restored.
+        let mut options = parse_options(&["claudex", "-p", "go"]);
+        assert!(options.model.is_none());
+        assert!(options.effort.is_none());
+        assert!(options.thinking.is_none());
+        assert!(options.max_thinking_tokens.is_none());
+        apply_resumed_runtime_configuration(&mut options, Some(&session));
+        assert_eq!(options.model.as_deref(), Some("claude-opus-5"));
+        assert_eq!(options.effort.as_deref(), Some("high"));
+        assert_eq!(options.thinking.as_deref(), Some("enabled"));
+        // `thinking_from_sources` prefers the CLI/env budget over the mode's
+        // implied one, so restoring the saved budget is what keeps an explicit
+        // `MAX_THINKING_TOKENS` from changing on resume.
+        assert_eq!(options.max_thinking_tokens, Some(4096.0));
+
+        // Explicit flags win over the saved values.
+        let mut options = parse_options(&[
+            "claudex",
+            "-p",
+            "go",
+            "--model",
+            "claude-sonnet-5",
+            "--effort",
+            "low",
+            "--thinking",
+            "disabled",
+            "--max-thinking-tokens",
+            "1024",
+        ]);
+        apply_resumed_runtime_configuration(&mut options, Some(&session));
+        assert_eq!(options.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(options.effort.as_deref(), Some("low"));
+        assert_eq!(options.thinking.as_deref(), Some("disabled"));
+        assert_eq!(options.max_thinking_tokens, Some(1024.0));
+
+        // `--effort auto` normalizes to `None` in the parser, so it is NOT an
+        // explicit override: the saved level is restored (the doc-comment's
+        // rule). `CLAUDE_CODE_EFFORT_LEVEL` still outranks it later.
+        let mut options = parse_options(&["claudex", "-p", "go", "--effort", "auto"]);
+        assert!(options.effort.is_none());
+        apply_resumed_runtime_configuration(&mut options, Some(&session));
+        assert_eq!(options.effort.as_deref(), Some("high"));
+
+        // A session that never recorded the fields leaves options untouched.
+        let mut options = parse_options(&["claudex", "-p", "go"]);
+        apply_resumed_runtime_configuration(&mut options, Some(&Session::new(None)));
+        assert!(options.model.is_none());
+        assert!(options.effort.is_none());
+        assert!(options.thinking.is_none());
+        assert!(options.max_thinking_tokens.is_none());
+
+        // No session at all is a no-op.
+        let mut options = parse_options(&["claudex", "-p", "go"]);
+        apply_resumed_runtime_configuration(&mut options, None);
+        assert!(options.model.is_none());
     }
 
     #[test]

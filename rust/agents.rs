@@ -852,7 +852,14 @@ impl BuiltinAgentGates {
 }
 
 /// Feature flag for Explore and Plan agents in this build.
-pub const BUILTIN_EXPLORE_PLAN_AGENTS_ENABLED: bool = false;
+///
+/// Enabled: both definitions are complete (disallowed edit/write tools, tool
+/// resolution tested), and the delegation guidance in the system prompt keys
+/// on `Agent` being advertised. Leaving them off meant the model had no cheap
+/// read-only explorer/architect to delegate to, a measurable quality gap on
+/// large codebases. `Explore`/`Plan` are read-only by construction, so this
+/// cannot introduce writes.
+pub const BUILTIN_EXPLORE_PLAN_AGENTS_ENABLED: bool = true;
 
 /// Returns all built-in agent definitions regardless of session gates.
 ///

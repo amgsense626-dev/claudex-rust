@@ -66,7 +66,10 @@ use crate::tools::tool_result_budget::{
     get_per_message_budget_limit, skip_tool_names,
 };
 use crate::tools::tool_result_offload::reconstruct_for_subagent_resume;
-use crate::tools::{BackgroundTasks, ToolCall, ToolDefinition, ToolResult, canonical_tool_name};
+use crate::tools::{
+    BackgroundTasks, ToolCall, ToolDefinition, ToolResult, canonical_tool_name,
+    is_parallel_batchable,
+};
 
 /// Tool execution boundary for one subagent run.
 ///
@@ -86,6 +89,41 @@ pub trait SubagentToolHost: Send + Sync {
             return ToolResult::failure(&call.id, "tool execution cancelled");
         }
         self.execute(call)
+    }
+
+    /// Execute one `is_parallel_batchable` call off the loop's thread, handing
+    /// back the `isMeta` notes the call produced alongside its result.
+    ///
+    /// The batch dispatcher hands read-only calls to workers, but the executor
+    /// sits behind the host's `&mut` lock, so it cannot be lent to a thread:
+    /// a scoped borrow cannot move a `MutexGuard`, and the lock is also what
+    /// makes two workers' calls safe. A host that CAN hand out an independent
+    /// executor (the production [`LocalToolsHost`] forks its `LocalTools`, whose
+    /// read snapshots are folded back with `LocalTools::merge_from`) overrides
+    /// this to run on a worker. The default keeps the call on the loop thread so
+    /// a host with no fork seam — a test double, a remote executor — stays a
+    /// one-at-a-time host rather than gaining a fake concurrency that the lock
+    /// would serialize anyway.
+    ///
+    /// The notes ride with the result because a forked worker's queue is not the
+    /// live executor's [`Self::take_meta_notes`] drains; returning them per call
+    /// lets the loop push them in MODEL order after their result, exactly as the
+    /// serial path does.
+    fn execute_parallel(
+        &self,
+        call: &ToolCall,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> (ToolResult, Vec<Vec<crate::api::ContentBlock>>) {
+        (self.execute_with_cancel(call, cancelled), Vec::new())
+    }
+
+    /// Whether a call may be handed to [`Self::execute_parallel`] at all.
+    ///
+    /// Parallelism is only real when the host owns a fork seam; a host that
+    /// answers `false` keeps every call serial, so the runner's batch loop
+    /// degenerates to the old in-order path with no behaviour change.
+    fn supports_parallel(&self) -> bool {
+        false
     }
 
     /// Drain this tool batch's lazy (Read-triggered) instruction targets.
@@ -617,6 +655,45 @@ impl SubagentToolHost for LocalToolsHost {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .execute_with_cancel(call, cancelled)
+    }
+
+    fn supports_parallel(&self) -> bool {
+        true
+    }
+
+    /// Run one batchable call on a forked executor.
+    ///
+    /// The lock is held only long enough to clone the executor, so two workers
+    /// execute simultaneously; the fork's recorded read snapshot is folded back
+    /// under the lock on the same short critical section. This is exactly the
+    /// parent's `run_parallel_chunk` / `execute_on_fork` shape, and it is safe
+    /// for the same reason: [`is_parallel_batchable`] admits only stateless
+    /// reads, and the loop only sends a call here after it has been advertised,
+    /// allowed, and freed of interactive/side-effect tools.
+    ///
+    /// The one-shot side channels a call can set (`Skill` grants, the shell
+    /// `Out` payload, a worktree record) live on the fork and are dropped with
+    /// it: no batchable tool sets any of them. The `Read` meta notes are the
+    /// exception — an image/PDF `Read` records one — so they are drained from
+    /// the fork and handed back with the result for the loop to place in model
+    /// order.
+    fn execute_parallel(
+        &self,
+        call: &ToolCall,
+        cancelled: &(dyn Fn() -> bool + Send + Sync),
+    ) -> (ToolResult, Vec<Vec<crate::api::ContentBlock>>) {
+        let mut fork = self
+            .tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .fork();
+        let result = fork.execute_with_cancel(call, cancelled);
+        let meta_notes = fork.take_meta_notes();
+        self.tools
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .merge_from(&fork);
+        (result, meta_notes)
     }
 
     fn take_skill_invocation(&self) -> Option<crate::tools::SkillInvocation> {
@@ -1175,6 +1252,152 @@ fn effective_tool_timeout(
         .map_or(configured, |remaining| configured.min(remaining))
 }
 
+/// The widest parallel batch the child starts, matching the parent's
+/// `DispatchOptions::default().max_parallel` (legacy `getMaxToolUseConcurrency`).
+/// A wider group would only queue on the executor's own core count without
+/// shortening the wall clock.
+const SUBAGENT_MAX_PARALLEL: usize = 4;
+
+/// A maximal run of batchable, allowed calls starting at `start`, or `None` if
+/// the call at `start` must run serially.
+///
+/// This is the child's `partitionToolCalls`: it groups only calls that are ALL
+/// of `is_parallel_batchable`, advertised, local (not MCP) and permitted
+/// (`Allow`). Anything else — `Bash`, `Edit`, `Write`, an `AskUserQuestion`, a
+/// denied call — ends the run, so the serial arms keep their existing
+/// semantics for every non-read tool.
+///
+/// Three conditions keep the whole batch serial:
+/// * a hook set is installed: `PreToolUse`/`PostToolUse` fire per call as it
+///   completes, and a batch completes out of model order, so the serial arm is
+///   the only one that can preserve the hook ordering legacy observes;
+/// * the host has no fork seam ([`SubagentToolHost::supports_parallel`]):
+///   threads that all queue on one lock buy no concurrency;
+/// * a call is an MCP tool: only local read tools are batchable, and an MCP
+///   worker would need the loop's `&mut ChildMcp`.
+///
+/// The first call (`actual`) was already hooked and decided by the caller; the
+/// rest are re-checked here against the same policy the serial arm would use.
+fn parallel_run(
+    calls: &[ToolCall],
+    start: usize,
+    actual: &ToolCall,
+    decision: PermissionDecision,
+    policy: &Permissions,
+    host_has_policy: bool,
+    host: &dyn SubagentToolHost,
+    all_definitions: &[ToolDefinition],
+    child_mcp: Option<&child_mcp::ChildMcp>,
+    hooks: Option<&crate::hooks::ProcessHooks>,
+) -> Option<(usize, Vec<ToolCall>)> {
+    let is_advertised = |name: &str| all_definitions.iter().any(|tool| tool.name == name);
+    let is_mcp = |name: &str| {
+        child_mcp.is_some_and(|mcp| mcp.definitions.iter().any(|tool| tool.name == name))
+    };
+    if hooks.is_some()
+        || !host.supports_parallel()
+        || !is_advertised(&actual.name)
+        || is_mcp(&actual.name)
+        || decision != PermissionDecision::Allow
+        || !is_parallel_batchable(&actual.name)
+    {
+        return None;
+    }
+    let allowed = |candidate: &ToolCall| {
+        // Batchable + local + advertised are preconditions. An unadvertised
+        // name must go through the serial arm, which answers it with the
+        // `No such tool available` result the model needs.
+        if !is_parallel_batchable(&candidate.name)
+            || !is_advertised(&candidate.name)
+            || is_mcp(&candidate.name)
+        {
+            return false;
+        }
+        // Replay the serial arm's decision chain for this call, in its order:
+        // blanket deny first, the policy when one is installed, else the host's
+        // verdict. A hook is absent here, and hook composition was already
+        // excluded by the `hooks.is_some()` gate above.
+        if policy.is_blanket_denied(&candidate.name) {
+            return false;
+        }
+        let decision = if host_has_policy {
+            policy.decide_call(candidate, &PermissionContext::default())
+        } else {
+            host.permission_decision(candidate)
+        };
+        decision == PermissionDecision::Allow
+    };
+    let mut end = start + 1;
+    while end < calls.len() && allowed(&calls[end]) {
+        end += 1;
+    }
+    // A single call gains nothing from a worker (and would pay a thread start),
+    // so it falls through to the serial arm.
+    if end - start < 2 {
+        return None;
+    }
+    Some((end, calls[start..end].to_vec()))
+}
+
+/// Execute one run concurrently and return `(result, meta notes)` pairs in
+/// `calls` order.
+///
+/// Each call runs on [`SubagentToolHost::execute_parallel`] in its own scoped
+/// worker. Results are collected per slot by index, so a slower earlier call
+/// cannot shift a later call's result onto the wrong id: the model's call order
+/// is the wire order regardless of completion order. A worker that panics yields
+/// an explicit failure rather than a missing slot, so the assistant turn always
+/// keeps one `tool_result` per `tool_use`.
+fn parallel_batch(
+    host: &dyn SubagentToolHost,
+    calls: &[ToolCall],
+    cancel: &CancellationToken,
+    cancellation_flag: &AtomicBool,
+) -> Vec<(ToolResult, Vec<Vec<crate::api::ContentBlock>>)> {
+    // Chunked (not one thread per call) so a wide batch cannot start more
+    // workers than the parent's own `max_parallel`.
+    let mut out: Vec<Option<(ToolResult, Vec<Vec<crate::api::ContentBlock>>)>> =
+        (0..calls.len()).map(|_| None).collect();
+    for (chunk_index, chunk) in calls.chunks(SUBAGENT_MAX_PARALLEL).enumerate() {
+        let base = chunk_index * SUBAGENT_MAX_PARALLEL;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunk.len());
+            for (offset, call) in chunk.iter().enumerate() {
+                let cancelled = || {
+                    cancellation_flag.load(Ordering::Acquire) || cancel.is_cancelled()
+                };
+                handles.push((
+                    offset,
+                    scope.spawn(move || host.execute_parallel(call, &cancelled)),
+                ));
+            }
+            for (offset, handle) in handles {
+                let slot = base + offset;
+                out[slot] = Some(handle.join().unwrap_or_else(|_| {
+                    (
+                        ToolResult::failure(
+                            &calls[slot].id,
+                            "tool execution panicked on a parallel worker",
+                        ),
+                        Vec::new(),
+                    )
+                }));
+            }
+        });
+    }
+    out.into_iter()
+        .enumerate()
+        .map(|(index, slot)| {
+            slot.unwrap_or_else(|| {
+                (
+                    ToolResult::failure(&calls[index].id, "tool execution produced no result"),
+                    Vec::new(),
+                )
+            })
+        })
+        .collect()
+}
+
 impl SubagentRunner for SubagentRunnerImpl {
     fn set_parent_turn(&self, model: String, options: &RichOptions) {
         *self.parent_turn.lock().unwrap_or_else(|e| e.into_inner()) = ParentTurn {
@@ -1495,6 +1718,15 @@ impl SubagentRunnerImpl {
         // `hasAttemptedReactiveCompact` (`query.ts:209`): one prompt-too-long
         // compaction per run, exactly like the parent turn loop.
         let mut reactive_compact = crate::compact::ReactiveCompactState::new();
+        // `AutoCompactTrackingState`: the parent's circuit breaker and
+        // recompaction chain. The child now runs the same proactive threshold
+        // check as the parent (`auto_compact_subagent_if_needed`), so it needs
+        // the same state to avoid compacting in a loop after a failed summary.
+        let mut auto_compact_tracking = crate::compact::AutoCompactTracking::default();
+        // The last input token count a provider reported for this child, used as
+        // the auto-compact estimate exactly as the parent uses
+        // `registry.last_input_tokens`. `None` falls back to the estimator.
+        let mut last_input_tokens: Option<u64> = None;
 
         loop {
             if cancelled() {
@@ -1541,6 +1773,33 @@ impl SubagentRunnerImpl {
                     client.provider(),
                 );
             }
+            // Proactive auto-compaction, before the request goes out. The child
+            // used to compact only after a prompt-too-long rejection and only
+            // once; a long run that crossed the threshold twice died on the
+            // second rejection. This is the parent's decision
+            // (`compact::auto_compact_decision`), applied to the child's
+            // conversation. HISTORY ORDER IS LOAD-BEARING: the check must run on
+            // a request copy built AFTER it, or it re-sends the pre-compaction
+            // prefix. So a compaction rebuilds the request from the rewritten
+            // `messages` and skips the send for this iteration.
+            if auto_compact_subagent_if_needed(
+                &client,
+                &mut messages,
+                &request_messages,
+                last_input_tokens,
+                &auto_compact_tracking,
+                &cancel,
+            )? {
+                auto_compact_tracking
+                    .record_auto_compact_success(crate::api::new_uuid());
+                // The compaction rewrote the history, so the provider's last
+                // input count no longer describes the prompt.
+                last_input_tokens = None;
+                // A compaction is not a model turn; carry the index over so it
+                // does not consume one of the child's `max_turns`.
+                turns = turns.saturating_sub(1);
+                continue;
+            }
             let turn_started = Instant::now();
             let mut turn = match client.send_rich(&request_messages, &options, &cancel) {
                 Ok(turn) => turn,
@@ -1581,6 +1840,21 @@ impl SubagentRunnerImpl {
                 .as_ref()
                 .map(usage_from_value)
                 .unwrap_or_default();
+            // `registry.last_input_tokens` for the child: the provider's own
+            // count of the prompt it just saw is the best estimate the next
+            // proactive check can use, exactly as the parent reads it. Same
+            // field order as `main.rs::input_tokens_from_usage` (its helper is
+            // private to that file): `input_tokens`, then the OpenAI
+            // `prompt_tokens`, then the Gemini `promptTokenCount`.
+            if let Some(tokens) = turn.usage.as_ref().and_then(|usage| {
+                usage
+                    .get("input_tokens")
+                    .or_else(|| usage.get("prompt_tokens"))
+                    .or_else(|| usage.get("promptTokenCount"))
+                    .and_then(Value::as_u64)
+            }) {
+                last_input_tokens = Some(tokens);
+            }
             match final_answer.observe(&turn, &options, continuation.awaiting_fragment()) {
                 Ok(false) => {}
                 disposition => {
@@ -1706,7 +1980,13 @@ impl SubagentRunnerImpl {
             // (`FileReadTool.ts:879-890`, `:916-945`, `:999-1016`), collected
             // here and pushed after the results, as in the parent loop.
             let mut meta_notes: Vec<Vec<crate::api::ContentBlock>> = Vec::new();
-            for (index, call) in turn.tool_calls.iter().enumerate() {
+            // The concrete index of the call being dispatched. A `while` (not
+            // `enumerate`) because the parallel arm hands a contiguous run to a
+            // worker group and the loop resumes at the run's first non-executed
+            // call.
+            let mut index = 0usize;
+            while index < turn.tool_calls.len() {
+                let call = &turn.tool_calls[index];
                 if cancelled() {
                     cancel.cancel();
                 }
@@ -1798,6 +2078,7 @@ impl SubagentRunnerImpl {
                                         &call.id,
                                         format!("tool blocked by hook: {reason}"),
                                     )));
+                                    index += 1;
                                     continue;
                                 }
                                 crate::hooks::HookOutcome::Modified { payload } => {
@@ -1817,6 +2098,7 @@ impl SubagentRunnerImpl {
                                                 "hook modification requires object tool input",
                                             ),
                                         ));
+                                        index += 1;
                                         continue;
                                     }
                                     actual.input = payload;
@@ -1836,6 +2118,7 @@ impl SubagentRunnerImpl {
                                 &call.id,
                                 format!("pre-tool hook failed: {error:#}"),
                             )));
+                            index += 1;
                             continue;
                         }
                     }
@@ -1855,6 +2138,7 @@ impl SubagentRunnerImpl {
                             actual.name
                         ),
                     )));
+                    index += 1;
                     continue;
                 }
                 let mut decision = if policy.is_blanket_denied(&actual.name) {
@@ -1969,6 +2253,48 @@ impl SubagentRunnerImpl {
                             )));
                         }
                     }
+                } else if let Some((end, calls)) = parallel_run(
+                    &turn.tool_calls,
+                    index,
+                    &actual,
+                    decision,
+                    &policy,
+                    host_policy.is_some(),
+                    host.as_ref(),
+                    &all_definitions,
+                    Some(&child_mcp),
+                    self.hooks.as_ref(),
+                ) {
+                    // A maximal run of batchable, allowed calls. The child used
+                    // to run every tool one at a time even though the parent
+                    // runs these concurrently and the system prompt tells the
+                    // model to "spawn multiple parallel tool calls" — which made
+                    // a 20-Read Explore agent ~20x slower than the same batch on
+                    // the parent. This mirrors the parent's concurrent arm while
+                    // preserving MODEL ORDER: results are pushed one per call,
+                    // in call order, and each carries its own id.
+                    let starts: Vec<Instant> = calls.iter().map(|_| Instant::now()).collect();
+                    let completed =
+                        parallel_batch(host.as_ref(), &calls, &cancel, &cancellation.flag);
+                    for ((call, (result, notes)), started) in calls
+                        .iter()
+                        .zip(completed)
+                        .zip(starts.into_iter())
+                    {
+                        monitor.complete_tool_call(
+                            &call.name,
+                            started.elapsed(),
+                            !result.is_error,
+                            result.is_error.then(|| result.content.clone()),
+                        )?;
+                        results.push(ContentBlock::ToolResult(result));
+                        // A parallel `Read` of an image/PDF records its note on
+                        // its fork; push it right after this call's result, in
+                        // model order, matching the serial arm.
+                        meta_notes.extend(notes);
+                    }
+                    index = end;
+                    continue;
                 } else {
                     let tool_timeout = effective_tool_timeout(monitor);
                     // The timeout monitor flips a PRIVATE flag on expiry; it does
@@ -2049,6 +2375,7 @@ impl SubagentRunnerImpl {
                 }
                 meta_notes.extend(host.take_meta_notes());
                 cancel.check()?;
+                index += 1;
             }
             if let Some(parent) = &parent_tool_use_id {
                 for call in &turn.tool_calls {
@@ -3691,6 +4018,58 @@ fn apply_resumed_budget(
 /// The summary-request transcript cap, matching `main.rs`'s compaction path.
 const MAX_SUBAGENT_COMPACT_TRANSCRIPT_CHARS: usize = 120_000;
 
+/// The child loop's proactive auto-compaction check.
+///
+/// The parent asks `compact::auto_compact_decision` every turn and compacts
+/// when the estimate crosses the model's threshold (`main.rs`'s
+/// `auto_compact_decision` call site). Without the same check a child only
+/// compacted REACTIVELY, on a prompt-too-long rejection, and exactly once: a
+/// long Explore/Plan run that hit a second rejection died. This reuses the
+/// parent's decision function unchanged, with the child's own query source so
+/// the recursion guards still recognize a compaction fork, and then compacts
+/// through the same [`compact_subagent_messages`] the reactive path already
+/// uses — so there is no second compaction implementation to drift.
+///
+/// `token_count` prefers the provider's last reported input (`last_input_tokens`)
+/// exactly as the parent does, falling back to the estimator over the request
+/// messages that are about to go out. `request_messages` is the budgeted
+/// request copy, so the estimate matches the prompt the model actually sees.
+fn auto_compact_subagent_if_needed(
+    client: &ApiClient,
+    messages: &mut Vec<RichMessage>,
+    request_messages: &[RichMessage],
+    last_input_tokens: Option<u64>,
+    tracking: &crate::compact::AutoCompactTracking,
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    let estimated_tokens = last_input_tokens
+        .map(|tokens| tokens as i64)
+        .unwrap_or_else(|| crate::compact::estimate_rich_messages_tokens(request_messages));
+    let decision = crate::compact::auto_compact_decision(
+        &crate::compact::AutoCompactInputs {
+            token_count: estimated_tokens,
+            // Snip compaction is a legacy stub; the child has no freed-token
+            // delta to subtract (same as the parent's call site).
+            snip_tokens_freed: 0,
+            auto_compact_threshold: crate::compact::auto_compact_threshold_for_process(
+                &client.model(),
+            ),
+            auto_compact_enabled: crate::compact::is_auto_compact_enabled_for_process(),
+            // `agent:custom` — a child `query()` fork, not the main thread, but
+            // also not one of the compaction sources `is_compaction_query_source`
+            // treats as non-recursable.
+            query_source: Some("agent:custom"),
+            gates: crate::compact::CompactFeatureGates::default(),
+        },
+        Some(tracking),
+        false,
+    );
+    if !decision.should_compact() {
+        return Ok(false);
+    }
+    compact_subagent_messages(client, messages, cancel)
+}
+
 /// Reactive compaction for one child run (`query.ts:1119-1160`).
 ///
 /// The child has no `Session` to compact and no boundary records to write, so
@@ -3935,11 +4314,41 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    /// Restores the named environment variables when dropped. The caller holds
+    /// [`crate::test_support::process_env_guard`] for the whole scope (the same
+    /// helper `compact`'s own tests use).
+    struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+    impl EnvRestore {
+        fn capture(names: &[&'static str]) -> Self {
+            Self(
+                names
+                    .iter()
+                    .map(|name| (*name, std::env::var_os(name)))
+                    .collect(),
+            )
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (name, value) in self.0.drain(..) {
+                match value {
+                    Some(value) => unsafe { std::env::set_var(name, value) },
+                    None => unsafe { std::env::remove_var(name) },
+                }
+            }
+        }
+    }
+
     pub(super) struct RecordingHost {
         pub(super) calls: StdMutex<Vec<ToolCall>>,
         reply: String,
         permission: PermissionDecision,
         budget: Option<ResumeBudget>,
+        /// Whether the double pretends to have a fork seam. Default off, so the
+        /// existing serial-path tests are unchanged.
+        parallel: bool,
     }
 
     impl RecordingHost {
@@ -3949,7 +4358,14 @@ mod tests {
                 reply: reply.to_owned(),
                 permission: PermissionDecision::Allow,
                 budget: None,
+                parallel: false,
             }
+        }
+
+        /// Opt this double into the parallel path (an independent execute seam).
+        pub(super) fn with_parallel(mut self) -> Self {
+            self.parallel = true;
+            self
         }
 
         /// Opt this double into the parent's per-message tool-result budget.
@@ -3974,6 +4390,70 @@ mod tests {
 
         fn tool_result_budget(&self) -> Option<ResumeBudget> {
             self.budget.clone()
+        }
+
+        fn supports_parallel(&self) -> bool {
+            self.parallel
+        }
+
+        fn execute_parallel(
+            &self,
+            call: &ToolCall,
+            cancelled: &(dyn Fn() -> bool + Send + Sync),
+        ) -> (ToolResult, Vec<Vec<crate::api::ContentBlock>>) {
+            (self.execute_with_cancel(call, cancelled), Vec::new())
+        }
+    }
+
+    /// A host whose batchable calls sleep for per-call durations, to prove the
+    /// child's parallel arm re-orders results back into model order.
+    ///
+    /// `durations` maps a tool-call id to how long its `execute_parallel`
+    /// sleeps, so a call the model issued FIRST can finish LAST. The call log
+    /// is shared, and `completed` records start/finish so a test can assert the
+    /// calls actually overlapped rather than merely ran to completion.
+    pub(super) struct SleepingHost {
+        pub(super) calls: StdMutex<Vec<String>>,
+        durations: BTreeMap<String, Duration>,
+    }
+
+    impl SleepingHost {
+        pub(super) fn new(durations: &[(&str, Duration)]) -> Self {
+            Self {
+                calls: StdMutex::new(Vec::new()),
+                durations: durations
+                    .iter()
+                    .map(|(id, duration)| ((*id).to_owned(), *duration))
+                    .collect(),
+            }
+        }
+    }
+
+    impl SubagentToolHost for SleepingHost {
+        fn execute(&self, call: &ToolCall) -> ToolResult {
+            ToolResult::success(&call.id, format!("serial:{}", call.id))
+        }
+
+        fn supports_parallel(&self) -> bool {
+            true
+        }
+
+        fn execute_parallel(
+            &self,
+            call: &ToolCall,
+            _cancelled: &(dyn Fn() -> bool + Send + Sync),
+        ) -> (ToolResult, Vec<Vec<crate::api::ContentBlock>>) {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(call.id.clone());
+            if let Some(duration) = self.durations.get(&call.id) {
+                thread::sleep(*duration);
+            }
+            (
+                ToolResult::success(&call.id, format!("parallel:{}", call.id)),
+                Vec::new(),
+            )
         }
     }
 
@@ -5171,6 +5651,238 @@ mod tests {
              {interrupted_after:?} and wrote its post-sleep file"
         );
         assert_eq!(tasks.get(&handle.agent_id).unwrap().status, "killed");
+    }
+
+    /// The child's batch of read-only calls runs CONCURRENTLY, yet the results
+    /// reach the provider in MODEL ORDER.
+    ///
+    /// Before this fix the child's loop dispatched every call inline, so a 20-
+    /// Read Explore subagent was ~20x slower than the same batch on the parent
+    /// while the system prompt still told the model to "spawn multiple parallel
+    /// tool calls". The double sleeps longest on the FIRST call, so if order
+    /// were completion order the wire results would be reversed; asserting the
+    /// model order proves the re-ordering, and the total elapsed proves the
+    /// calls actually overlapped (serial would be ~240 ms, concurrent ~90 ms
+    /// plus client overhead).
+    #[test]
+    fn a_parallel_read_batch_runs_concurrently_and_keeps_the_models_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls_turn = json!({
+            "content": [
+                {"type": "text", "text": "working"},
+                {"type": "tool_use", "id": "toolu_a", "name": "Read", "input": {"file_path": "a"}},
+                {"type": "tool_use", "id": "toolu_b", "name": "Read", "input": {"file_path": "b"}},
+                {"type": "tool_use", "id": "toolu_c", "name": "Read", "input": {"file_path": "c"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let (base_url, server) = scripted_server(vec![
+            calls_turn,
+            json!({
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+        ]);
+        // Serial sleeps would be 200 + 150 + 100 = 450 ms; concurrent is ~200 ms.
+        // The gap is wide enough to survive CI jitter on a loaded box.
+        let host = Arc::new(SleepingHost::new(&[
+            ("toolu_a", Duration::from_millis(200)),
+            ("toolu_b", Duration::from_millis(150)),
+            ("toolu_c", Duration::from_millis(100)),
+        ]));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host.clone(),
+            dir.path().to_path_buf(),
+        );
+        let started = Instant::now();
+        let mut child = request("read three");
+        child.tools = vec!["Read".to_owned()];
+        let outcome = runner.run(&child).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(outcome.total_tool_use_count, 3);
+
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2, "one tool turn then the final answer");
+        let body: Value =
+            serde_json::from_str(requests[1].split_once("\r\n\r\n").unwrap().1).unwrap();
+        let tool_results: Vec<&Value> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["content"].as_array())
+            .flatten()
+            .filter(|block| block["type"] == "tool_result")
+            .collect();
+        let ids: Vec<&str> = tool_results
+            .iter()
+            .filter_map(|block| block["tool_use_id"].as_str())
+            .collect();
+        assert_eq!(
+            ids,
+            ["toolu_a", "toolu_b", "toolu_c"],
+            "results must replay in the model's call order, not completion order"
+        );
+        // Each result pairs with its own call: `SleepingHost` tags the content
+        // with the id it executed, so a mismatched slot would show up here.
+        for block in &tool_results {
+            let id = block["tool_use_id"].as_str().unwrap();
+            assert!(
+                block["content"].as_str().unwrap_or_default().contains(id),
+                "result for {id} must carry that call's output: {block}"
+            );
+        }
+        // Every call actually went through the parallel seam.
+        assert_eq!(
+            host.calls.lock().unwrap().len(),
+            3,
+            "all three reads executed on the parallel seam"
+        );
+        // Concurrency, not just correctness: serial sleeps would be 450 ms; the
+        // bound is well under that but above the ~200 ms concurrent floor plus
+        // client overhead.
+        assert!(
+            elapsed < Duration::from_millis(400),
+            "the batch must overlap, not serialize; took {elapsed:?}"
+        );
+    }
+
+    /// A batch containing a non-batchable tool (`Bash`) stays serial: the run
+    /// is split at the `Bash` call, so only the leading `Read`s go parallel and
+    /// order is still preserved end to end.
+    #[test]
+    fn a_batchable_tool_parallel_run_stops_at_a_non_batchable_neighbour() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls_turn = json!({
+            "content": [
+                {"type": "text", "text": "working"},
+                {"type": "tool_use", "id": "toolu_a", "name": "Read", "input": {"file_path": "a"}},
+                {"type": "tool_use", "id": "toolu_b", "name": "Read", "input": {"file_path": "b"}},
+                {"type": "tool_use", "id": "toolu_c", "name": "Bash", "input": {"command": "echo hi"}}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 10, "output_tokens": 5}
+        });
+        let (base_url, server) = scripted_server(vec![
+            calls_turn,
+            json!({
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            }),
+        ]);
+        let host = Arc::new(RecordingHost::new("ok").with_parallel());
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host.clone(),
+            dir.path().to_path_buf(),
+        );
+        let mut child = request("read then bash");
+        child.tools = vec!["Read".to_owned(), "Bash".to_owned()];
+        runner.run(&child).unwrap();
+        let calls = host.calls.lock().unwrap();
+        let names: Vec<&str> = calls.iter().map(|call| call.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Read", "Read", "Bash"],
+            "every call still runs exactly once, in model order"
+        );
+    }
+
+    /// The child proactively auto-compacts BEFORE sending a request once its
+    /// conversation crosses the auto-compact threshold.
+    ///
+    /// Before this fix the child only compacted reactively, on a prompt-too-long
+    /// rejection and exactly once, so a long run that crossed the threshold
+    /// twice died on the second rejection. The threshold is lowered with
+    /// `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, and the first turn reports a large
+    /// `input_tokens` (the parent's `last_input_tokens` analogue) so the second
+    /// iteration decides on a count just over the threshold. The summary is a
+    /// SECOND request (the aux provider call), which the scripted server serves;
+    /// the third request must then carry the continuation summary in place of
+    /// the original large prompt.
+    #[test]
+    fn a_child_auto_compacts_before_a_request_that_crosses_the_threshold() {
+        let _serial = crate::test_support::process_env_guard();
+        let _env = EnvRestore::capture(&[
+            "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+            "DISABLE_COMPACT",
+            "DISABLE_AUTO_COMPACT",
+        ]);
+        // Threshold = 1000 - min(32000,20000) - 13000, clamped: a small window
+        // makes the effective window 0, so any positive token count is over it.
+        // The two disable names are cleared so an unrelated earlier test that
+        // leaked one cannot turn the check off under this one.
+        // SAFETY: process-global mutation serialized by `process_env_guard`.
+        unsafe {
+            std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000");
+            std::env::remove_var("DISABLE_COMPACT");
+            std::env::remove_var("DISABLE_AUTO_COMPACT");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let large_prompt = "L".repeat(20_000);
+        // The first turn MUST carry a tool call, or the loop breaks before the
+        // next iteration and the proactive check never runs. It reports
+        // `input_tokens` far over the (clamped) threshold, which is the child's
+        // `last_input_tokens`. The next iteration therefore compacts before its
+        // request: the aux summary call is served second, then the real answer.
+        let (base_url, server) = scripted_server(vec![
+            json!({
+                "content": [
+                    {"type": "text", "text": "working"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "x"}}
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 50_000, "output_tokens": 5}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "SUMMARY-OF-EARLIER-TURNS"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 10}
+            }),
+            json!({
+                "content": [{"type": "text", "text": "done"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }),
+        ]);
+        let host = Arc::new(RecordingHost::new("unused"));
+        let runner = SubagentRunnerImpl::new(
+            settings_for(base_url, dir.path().to_path_buf()),
+            host,
+            dir.path().to_path_buf(),
+        );
+        let child = request(&large_prompt);
+        let outcome = runner.run(&child).unwrap();
+        assert_eq!(outcome.content[0].text, "done");
+
+        let requests = server.join().unwrap();
+        assert_eq!(
+            requests.len(),
+            3,
+            "turn, compact summary, then the resumed turn"
+        );
+        // The first two requests still carry the raw prompt.
+        assert!(requests[0].contains(&large_prompt));
+        // The third is post-compaction: the continuation message replaces the
+        // long prompt. A missing proactive check would send the raw prompt here
+        // a second time instead.
+        let resumed = &requests[2];
+        assert!(
+            resumed.contains("This session is being continued from a previous conversation"),
+            "the post-compaction request must carry the continuation summary:\n{resumed}"
+        );
+        assert!(
+            resumed.contains("SUMMARY-OF-EARLIER-TURNS"),
+            "the summary text must be in the conversation:\n{resumed}"
+        );
+        assert!(
+            !resumed.contains(&large_prompt),
+            "the summarized prefix must no longer be re-sent"
+        );
     }
 
     #[test]

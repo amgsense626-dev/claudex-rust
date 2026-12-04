@@ -1125,10 +1125,10 @@ impl TextEncoding {
     /// write half of the round trip a UTF-16 file needs.
     ///
     /// `rust/tools/file_tools.rs`'s `write_editable_file` owns the write side of
-    /// the EDIT path and spells UTF-8/UTF-16LE itself; this copy exists so
+    /// the EDIT path and re-encodes through `fs_operations`; this copy exists so
     /// [`Workspace::verify_unchanged`] can prove "the bytes are exactly the
     /// snapshot" without decoding, and so the decoder has a tested inverse for
-    /// both byte orders.
+    /// all three byte orders.
     pub fn encode(self, text: &str) -> Vec<u8> {
         match self {
             Self::Utf8 => text.as_bytes().to_vec(),
@@ -1751,7 +1751,7 @@ mod tests {
 
     #[test]
     fn path_locks_share_live_handles_and_do_not_accumulate_dead_paths() {
-        let root = tempfile::tempdir().unwrap();
+        let root = scratch();
         let path = root.path().join("shared.txt");
         let first = path_lock(&path).unwrap();
         let second = path_lock(&path).unwrap();

@@ -3280,7 +3280,7 @@ struct ShellContent {
 ///
 /// Legacy gives the child ONE descriptor (`Shell.ts` `stdio: ['pipe', fd, fd]`),
 /// so `result.stdout` already contains stderr and the mapper sends that merged
-/// text. This runner keeps two pipes; concatenating them reproduces the byte
+/// text. This runner keeps two pipes; [`merge_streams`] reproduces the byte
 /// order of sequential writes, while a true cross-stream interleave is
 /// unrecoverable and is the named divergence (the same one `tracked_output`
 /// documents above).
@@ -3297,7 +3297,7 @@ fn bash_tool_result(
     stderr: &str,
     exit_code: Option<i32>,
 ) -> ShellContent {
-    let merged = format!("{stdout}{stderr}");
+    let merged = merge_streams(stdout, stderr);
     let code = exit_code.unwrap_or(1);
     let interpretation =
         super::bash_semantics::interpret_command_result(command, i64::from(code), &merged, "");
@@ -3322,6 +3322,35 @@ fn bash_tool_result(
             return_code_interpretation: interpretation.message,
             no_output_expected: is_silent_bash_command(command),
         }
+    }
+}
+
+/// Rebuild legacy's single merged descriptor from the two pipes this runner
+/// captures: the streams written one after the other.
+///
+/// When BOTH streams are non-empty they meet with exactly one `\n`, added only
+/// if stdout does not already end with one. A bare
+/// `format!("{stdout}{stderr}")` fused the last stdout line with the first
+/// stderr line whenever stdout had no trailing newline (`printf 'a'; printf 'b'
+/// >&2` became `ab`), inventing a token the shell never wrote. The conditional
+/// newline also leaves the common case byte-identical: stdout that ends with
+/// `\n` already separates the streams, and an unconditional join would insert a
+/// blank line that a single merged descriptor never contains.
+///
+/// A single-stream result is returned verbatim — the other common path, and
+/// what the tracking join (`tracked_output`) already does.
+///
+/// The tracking path deliberately keeps its unconditional `"{stdout}\n{stderr}"`
+/// join: `trackGitOperations` only regex-scans for whitespace-free tokens, so
+/// an extra newline there is invisible, and changing it would touch a stream
+/// the git-op transcript pins.
+fn merge_streams(stdout: &str, stderr: &str) -> String {
+    match (stdout.is_empty(), stderr.is_empty()) {
+        (false, false) if stdout.ends_with('\n') => format!("{stdout}{stderr}"),
+        (false, false) => format!("{stdout}\n{stderr}"),
+        (true, false) => stderr.to_owned(),
+        (false, true) => stdout.to_owned(),
+        (true, true) => String::new(),
     }
 }
 
@@ -5582,6 +5611,39 @@ child.wait()"#;
         assert_eq!(failed.content, "Exit code 1");
         assert_eq!(failed.return_code_interpretation, None);
         assert!(!failed.no_output_expected);
+    }
+
+    /// `printf 'a'; printf 'b' >&2` writes two lines to legacy's single merged
+    /// descriptor, but the two pipes this runner captures leave no trailing
+    /// newline on stdout. A bare `"{stdout}{stderr}"` concatenation then hands
+    /// the model the invented token `ab`; the streams must keep their one-line
+    /// boundary. Single-stream results stay byte-identical, which the
+    /// neighbouring tests pin (`"a.txt"`, `"err"`).
+    #[test]
+    fn bash_result_separates_stdout_and_stderr_that_lack_a_trailing_newline() {
+        let merged = bash_tool_result("printf a; printf b >&2", "a", "b", Some(0));
+        assert_eq!(
+            merged.content, "a\nb",
+            "`ab` is a token the shell never wrote"
+        );
+        assert!(!merged.is_error);
+
+        // A failed command goes through `formatError`'s same merge.
+        let failed = bash_tool_result("printf a; printf b >&2; exit 1", "a", "b", Some(1));
+        assert_eq!(failed.content, "Exit code 1\na\nb");
+
+        // A trailing newline on stdout already provides the boundary, so the
+        // join adds nothing: a single merged descriptor has no blank line here.
+        let newline_terminated =
+            bash_tool_result("printf 'a\\n'; printf 'b\\n' >&2", "a\n", "b\n", Some(0));
+        assert_eq!(newline_terminated.content, "a\nb");
+
+        // One stream empty: byte-identical to the bare concatenation.
+        assert_eq!(
+            bash_tool_result("ls", "a.txt\n", "", Some(0)).content,
+            "a.txt"
+        );
+        assert_eq!(bash_tool_result("ls", "", "err\n", Some(0)).content, "err");
     }
 
     /// `isSilentBashCommand` (`BashTool.tsx:178-213`) against legacy's two

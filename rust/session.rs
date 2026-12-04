@@ -596,6 +596,43 @@ pub struct SessionMetadata {
     /// [`Session::permission_modes`] and this is the newest value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// The model the last completed turn actually requested, refreshed at the
+    /// same two points the output frames' `metadata.model` is
+    /// (`main.rs`'s `ask_rich`: before the first request and again after a
+    /// fallback may have swapped the client). `--resume` applies this before
+    /// the [`crate::model_runtime::ModelRuntime`] is constructed so a session
+    /// created with `--model opus` does not silently continue on the default
+    /// model. An explicit `--model` on the resume command still wins (the CLI
+    /// flag is the first rung of `ModelRuntime`'s own selection ladder).
+    ///
+    /// Optional and skipped when absent: every session written before this
+    /// field existed deserializes with `None`, and re-saving it keeps those
+    /// files byte-compatible apart from the fields that did change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The session effort preference in force for that turn: the value
+    /// `/effort` and `--effort` set, normalized to `low`/`medium`/`high`/
+    /// `max`/`none` (or `auto` for "no preference"). It is the session half of
+    /// `ModelRuntime`'s effort ladder (`settings < CLI < env`), so a resume
+    /// restores the same rung the session was created with while an explicit
+    /// `--effort` and `CLAUDE_CODE_EFFORT_LEVEL` still outrank it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_level: Option<String>,
+    /// The thinking mode for that turn (`enabled`, `adaptive`, or `disabled`),
+    /// as resolved by `resolve_session_thinking`/`thinking_from_sources` at
+    /// startup and by the TUI's thinking toggle. Applied on resume for the
+    /// same reason `effort_level` is: the mode otherwise re-resolves from
+    /// `--thinking`/`MAX_THINKING_TOKENS`/`alwaysThinkingEnabled` and a resumed
+    /// session silently changes shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_mode: Option<String>,
+    /// The budget paired with `thinking_mode` (`MAX_THINKING_TOKENS` or
+    /// `--max-thinking-tokens`). Only meaningful while thinking is enabled;
+    /// `None` means "provider default", not zero. Persisted alongside the mode
+    /// so an explicit budget survives a resume instead of falling back to the
+    /// current environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_budget_tokens: Option<u64>,
     /// Legacy `saveCurrentSessionCosts` (`src/cost-tracker.ts:143-160`): the
     /// totals written next to the transcript so `restoreCostStateForSession`
     /// (`:130-138`) can put them back when the resumed session id matches.
@@ -1400,6 +1437,14 @@ impl Session {
     ///   `restoreAgentFromSession`; resolve it with
     ///   [`restore_agent_from_session`], which is consumer-gated for the same
     ///   reason (no main-thread agent type state).
+    /// * [`RestoredSessionState::model`], [`RestoredSessionState::effort_level`],
+    ///   [`RestoredSessionState::thinking_mode`] and
+    ///   [`RestoredSessionState::thinking_budget_tokens`] — the generating
+    ///   configuration the last turn ran with. These have no legacy
+    ///   counterpart: legacy never persisted them and re-resolved from the
+    ///   current flags/env on resume, which is the silent-switch this port
+    ///   closes. `main.rs` applies them before `ModelRuntime` is built, with an
+    ///   explicit CLI flag winning.
     pub fn restored_session_state(&self) -> RestoredSessionState {
         RestoredSessionState {
             skill_state: restore_skill_state_from_entries(&self.transcript),
@@ -1411,6 +1456,10 @@ impl Session {
             agent_setting: self.metadata.agent_setting.clone(),
             mode: self.metadata.mode.clone(),
             permission_mode: self.metadata.permission_mode.clone(),
+            model: self.metadata.model.clone(),
+            effort_level: self.metadata.effort_level.clone(),
+            thinking_mode: self.metadata.thinking_mode.clone(),
+            thinking_budget_tokens: self.metadata.thinking_budget_tokens,
             todos: extract_todos_from_entries(&self.transcript),
         }
     }
@@ -4068,6 +4117,20 @@ pub struct RestoredSessionState {
     pub mode: Option<String>,
     /// The mode at the last save, for a resume that does not rewind.
     pub permission_mode: Option<String>,
+    /// The model the last turn requested, to be reapplied on resume unless the
+    /// resume command's own `--model` wins. See
+    /// [`SessionMetadata::model`].
+    pub model: Option<String>,
+    /// The session effort preference (`low`/`medium`/`high`/`max`/`none`/
+    /// `auto`) in force at the last save. `None` on sessions that never set
+    /// one. See [`SessionMetadata::effort_level`].
+    pub effort_level: Option<String>,
+    /// The thinking mode (`enabled`/`adaptive`/`disabled`) at the last save.
+    /// See [`SessionMetadata::thinking_mode`].
+    pub thinking_mode: Option<String>,
+    /// The thinking budget at the last save, when one was configured. See
+    /// [`SessionMetadata::thinking_budget_tokens`].
+    pub thinking_budget_tokens: Option<u64>,
     pub todos: Vec<crate::tools::TodoItem>,
 }
 
@@ -12188,6 +12251,85 @@ mod restore_state_tests {
         let empty = Session::new(None).restored_session_state();
         assert_eq!(empty.attribution, None);
         assert_eq!(empty.agent_context, None);
+    }
+
+    /// A resumed session must carry the model/effort/thinking it was created
+    /// with. This round-trips a session through the real store so the serde
+    /// field names, the skip-when-absent rule and `restored_session_state`
+    /// are exercised together, then checks the backward-compatibility promise
+    /// on a document written before the fields existed.
+    #[test]
+    fn restored_state_carries_model_effort_and_thinking_through_a_save_and_reload() {
+        // `test_support::tempdir` honors `CLAUDEX_TEST_ROOT`; a bare
+        // `tempfile::tempdir` writes to `%TEMP%`, which a sandboxed host can
+        // deny (the rest of this module follows the same rule).
+        let dir = crate::test_support::tempdir();
+        let store = SessionStore::new(dir.path()).unwrap();
+        let mut session = store.create(Some("generating config".into()));
+        session.metadata.model = Some("claude-opus-5".into());
+        session.metadata.effort_level = Some("high".into());
+        session.metadata.thinking_mode = Some("enabled".into());
+        session.metadata.thinking_budget_tokens = Some(8192);
+        store.save(&session).unwrap();
+
+        let loaded = store.load(&session.id).unwrap();
+        let restored = loaded.restored_session_state();
+        assert_eq!(restored.model.as_deref(), Some("claude-opus-5"));
+        assert_eq!(restored.effort_level.as_deref(), Some("high"));
+        assert_eq!(restored.thinking_mode.as_deref(), Some("enabled"));
+        assert_eq!(restored.thinking_budget_tokens, Some(8192));
+        // The metadata round-trip is what `apply_resumed_runtime_configuration`
+        // reads, so assert the fields survived on the session value too.
+        assert_eq!(loaded.metadata.model.as_deref(), Some("claude-opus-5"));
+        assert_eq!(loaded.metadata.effort_level.as_deref(), Some("high"));
+    }
+
+    /// The compatibility half: a session file written before these fields
+    /// existed deserializes with all four as `None`, and re-serializing an
+    /// unset session does not grow the JSON with `null`s (the
+    /// `skip_serializing_if` contract).
+    #[test]
+    fn old_session_json_without_generating_config_deserializes_as_none() {
+        // A minimal document in the shape an older build wrote: no `model`,
+        // `effortLevel`, `thinkingMode` or `thinkingBudgetTokens` keys at all.
+        let old = serde_json::json!({
+            "version": SESSION_VERSION,
+            "id": "old-session",
+            "name": "legacy",
+            "created_at": 1,
+            "updated_at": 2,
+            "messages": [],
+            "metadata": {"cwd": "/repo"},
+            "checkpoints": []
+        });
+        let session: Session = serde_json::from_value(old).expect("old JSON must deserialize");
+        assert!(session.metadata.model.is_none());
+        assert!(session.metadata.effort_level.is_none());
+        assert!(session.metadata.thinking_mode.is_none());
+        assert!(session.metadata.thinking_budget_tokens.is_none());
+        let restored = session.restored_session_state();
+        assert_eq!(
+            (
+                restored.model,
+                restored.effort_level,
+                restored.thinking_mode,
+                restored.thinking_budget_tokens,
+            ),
+            (None, None, None, None)
+        );
+
+        // An unset session must not serialize the keys; that is what keeps an
+        // old/new pair of files byte-compatible apart from real changes.
+        let written = serde_json::to_value(&session).unwrap();
+        let metadata = written["metadata"].as_object().unwrap();
+        for key in [
+            "model",
+            "effort_level",
+            "thinking_mode",
+            "thinking_budget_tokens",
+        ] {
+            assert!(!metadata.contains_key(key), "{key} must be omitted when None");
+        }
     }
 
     #[test]

@@ -30,7 +30,7 @@
 //! | surrogate pair | `buffer.toString('utf16le')` yields one scalar | emoji survives an edit |
 //! | UTF-16 round trip | `writeTextContent` re-encodes (`file.ts:84-98`) | still `FF FE`, no UTF-8 |
 //! | mixed endings | `detectLineEndingsForString`, `crlfCount > lfCount` | majority wins for the whole doc |
-//! | UTF-16BE | **not legacy behaviour** — see the test's own docs | read-only addition |
+//! | UTF-16BE | **not legacy behaviour** — see the test's own docs | readable and editable, stays `FE FF` |
 //!
 //! ### The one divergence: legacy's *Read* is UTF-8-only
 //!
@@ -845,15 +845,18 @@ fn a_utf16be_file_is_readable_instead_of_mojibake() {
     assert!(text.contains("beta"), "{text:?}");
 }
 
-/// The write half of UTF-16BE is deliberately NOT wired: `FileEncoding` in
-/// `rust/tools/file_tools.rs` (LANE-TOOLS' file) knows `Utf8` and `Utf16Le`
-/// only, which is exactly what `detectEncodingForResolvedPath` returns. So a
-/// big-endian file that decodes now is REFUSED on edit instead of being rewritten
-/// as UTF-8. A loud refusal is the acceptable half-measure; silent re-encoding
-/// would be corruption. This test exists so that "we support BE reads" cannot be
-/// misread as "BE files are editable".
+/// The write half of UTF-16BE is wired the same way as the read half: the
+/// Edit round-trips the file in `FE FF` and never rewrites it as UTF-8.
+///
+/// This started as the mirror of the read test above and asserted a *refusal*
+/// while `FileEncoding` in `rust/tools/file_tools.rs` knew only `Utf8` and
+/// `Utf16Le`. `read_editable_file` now detects through `Workspace::read_utf8`'s
+/// `TextEncoding`, so a big-endian file is editable and must keep its byte
+/// order. The assertion that still matters is the byte-level one: a silent
+/// re-encoding as UTF-8 would be corruption, and a refusal would be the
+/// asymmetry this test exists to prevent.
 #[test]
-fn a_utf16be_edit_is_refused_rather_than_silently_rewritten_as_utf8() {
+fn a_utf16be_edit_round_trips_in_big_endian() {
     let dir = fixture_dir();
     let work = project(&dir);
     let original = utf16be("alpha\r\nbeta\r\n");
@@ -875,18 +878,28 @@ fn a_utf16be_edit_is_refused_rather_than_silently_rewritten_as_utf8() {
         ],
         vec![],
     );
-    let output = cli(&work, &url, "try to edit the big-endian file");
+    let output = cli(&work, &url, "edit the big-endian file");
     success(&output);
     let requests = server.join().expect("provider thread");
 
     assert!(
-        is_error(&requests, "e-be-edit"),
-        "a UTF-16BE edit is not supported yet and must say so: {}",
+        !is_error(&requests, "e-be-edit"),
+        "a UTF-16BE file is editable now; Read and Edit must agree: {}",
         content(&requests, "e-be-edit")
     );
+    let bytes = fs::read(work.join("big-endian-edit.txt")).expect("read bytes");
     assert_eq!(
-        fs::read(work.join("big-endian-edit.txt")).expect("read bytes"),
-        original,
-        "a refused edit must leave the big-endian file byte-identical"
+        &bytes[..2],
+        &[0xfe, 0xff],
+        "the edit must not turn the file into UTF-8"
+    );
+    let units: Vec<u16> = bytes[2..]
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    assert_eq!(
+        String::from_utf16(&units).expect("valid UTF-16BE"),
+        "alpha\r\nBETA\r\n",
+        "content and CRLF endings survive in the file's own byte order"
     );
 }
